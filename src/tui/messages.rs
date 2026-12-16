@@ -683,6 +683,10 @@ impl TuiApp {
                 let Some(entries) = refresh.entries else {
                     return;
                 };
+                // A configured-role refresh may have started before Codex became relevant.
+                self.limit_relevance.codex_read_due =
+                    self.limit_relevance.codex && entries.is_empty() && refresh.warning.is_none();
+                self.codex_limits_warning = harness_limit_error_summary(&entries);
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
                 self.harness_limits_warning = refresh.warning;

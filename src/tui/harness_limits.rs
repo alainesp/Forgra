@@ -1,5 +1,6 @@
 use super::*;
 mod antigravity;
+mod relevance;
 use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
 use crate::codex_process_pool::CodexProcessPool;
 use crate::project_environment::ProjectCommandEnvironment;
@@ -9,6 +10,7 @@ use crate::rate_limits::{
     read_codex_rate_limits,
 };
 pub(super) use antigravity::AntigravityLimits;
+pub(super) use relevance::{LimitRelevance, QuotaModel};
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const CODEX_STATIC_WARNING_PERCENT: u32 = 70;
@@ -77,15 +79,22 @@ fn codex_usage_windows(limits: &ProviderRateLimitDetails) -> Vec<CodexUsageWindo
     .collect()
 }
 
-pub(super) async fn refresh_harness_limits(base: Utf8PathBuf) -> HarnessLimitsRefresh {
-    refresh_harness_limits_with_snapshot(base, None).await
+pub(super) async fn refresh_harness_limits(
+    base: Utf8PathBuf,
+    include_codex: bool,
+) -> HarnessLimitsRefresh {
+    refresh_harness_limits_with_snapshot(base, None, include_codex).await
 }
 
 async fn refresh_harness_limits_with_snapshot(
     base: Utf8PathBuf,
     mut snapshot: Option<ProviderRateLimitDetails>,
+    include_codex: bool,
 ) -> HarnessLimitsRefresh {
-    let (harnesses, mut warning) = configured_role_harnesses(&base);
+    let (mut harnesses, warning) = configured_role_harnesses(&base);
+    if include_codex && warning.is_none() && !harnesses.contains(&HarnessKind::Codex) {
+        harnesses.push(HarnessKind::Codex);
+    }
     let mut entries = Vec::new();
     for harness in harnesses {
         let status = match harness.real_kind() {
@@ -99,12 +108,6 @@ async fn refresh_harness_limits_with_snapshot(
             }
         };
         entries.push(HarnessLimitEntry { harness, status });
-    }
-    if let Some(error_summary) = harness_limit_error_summary(&entries) {
-        warning = Some(match warning {
-            Some(warning) => format!("{warning}; {error_summary}"),
-            None => error_summary,
-        });
     }
     HarnessLimitsRefresh {
         entries: Some(entries),
@@ -419,7 +422,7 @@ impl TuiApp {
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome(
                 message,
             )));
-            let refresh = refresh_harness_limits_with_snapshot(base, snapshot).await;
+            let refresh = refresh_harness_limits_with_snapshot(base, snapshot, true).await;
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
                 generation, refresh,
             )));
@@ -479,6 +482,11 @@ fn push_codex_footer_segments(
         if limits.is_reached() {
             segments.push(HarnessLimitFooterSegment {
                 text: format!("{} Rate Limit Reached", harness_limit_label(entry.harness)),
+                tone: FooterTone::Error,
+            });
+        } else {
+            segments.push(HarnessLimitFooterSegment {
+                text: format!("{} unavailable", harness_limit_label(entry.harness)),
                 tone: FooterTone::Error,
             });
         }
@@ -623,7 +631,7 @@ fn harness_limits_footer_segments(
     if entries.is_empty() {
         return pending.then(|| {
             vec![HarnessLimitFooterSegment {
-                text: "loading".to_owned(),
+                text: "Codex loading".to_owned(),
                 tone: FooterTone::Warning,
             }]
         });
@@ -642,7 +650,7 @@ fn harness_limits_footer_segments(
             }
             HarnessLimitStatus::Error { .. } => {
                 segments.push(HarnessLimitFooterSegment {
-                    text: format!("{} error", harness_limit_label(entry.harness)),
+                    text: format!("{} unavailable", harness_limit_label(entry.harness)),
                     tone: FooterTone::Error,
                 });
             }
@@ -817,7 +825,7 @@ mod refresh_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let stale = format!(r#"{{"harness_profiles":{{"git":{{"harness":"{removed}"}}}}}}"#);
             std::fs::write(&path, &stale).unwrap();
-            let refresh = refresh_harness_limits(root.clone()).await;
+            let refresh = refresh_harness_limits(root.clone(), true).await;
             assert!(refresh.entries.unwrap().is_empty());
             assert!(
                 refresh
@@ -832,6 +840,35 @@ mod refresh_tests {
                     .0
                     .contains(&HarnessKind::Codex)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_limits_read_codex_for_charts_or_on_demand_once() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        for configured in [true, false] {
+            if !configured {
+                for info in HARNESS_ROLE_INFOS {
+                    crate::harness_config::update_role_profile(&root, info.role, |profile| {
+                        profile.harness = HarnessKind::Antigravity;
+                        profile.model = Some("Gemini".into());
+                    })
+                    .unwrap();
+                }
+            }
+            for relevant in [false, true] {
+                let refresh = refresh_harness_limits_with_snapshot(
+                    root.clone(),
+                    Some(sample_limits()),
+                    relevant,
+                )
+                .await;
+                assert_eq!(refresh.warning, None);
+                assert_eq!(
+                    refresh.entries.unwrap().len(),
+                    usize::from(configured || relevant)
+                );
+            }
         }
     }
 

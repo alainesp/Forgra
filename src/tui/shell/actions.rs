@@ -438,6 +438,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn begin_harness_limits_refresh(&mut self) -> u64 {
+        self.limit_relevance.codex_read_due = false;
         self.harness_limits_generation += 1;
         self.harness_limits_pending = true;
         self.harness_limits_refresh_due = false;
@@ -448,14 +449,18 @@ impl TuiApp {
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> bool {
-        if self.harness_limits_pending || tokio::runtime::Handle::try_current().is_err() {
+        if !self.owns_workspace()
+            || self.harness_limits_pending
+            || tokio::runtime::Handle::try_current().is_err()
+        {
             return false;
         }
+        let include_codex = self.limit_relevance.codex;
         let generation = self.begin_harness_limits_refresh();
         let base = self.state_dir.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
-            let refresh = refresh_harness_limits(base).await;
+            let refresh = refresh_harness_limits(base, include_codex).await;
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
                 generation, refresh,
             )));

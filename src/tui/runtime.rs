@@ -789,7 +789,7 @@ fn service_harness_limits_refresh(
     next_harness_limits_refresh: &mut Instant,
 ) -> bool {
     let scheduled_due = now >= *next_harness_limits_refresh;
-    if !app.harness_limits_refresh_due && !scheduled_due {
+    if !app.harness_limits_refresh_due && !scheduled_due && !app.limit_relevance.codex_read_due {
         return false;
     }
     if app.harness_limits_pending {
@@ -1092,6 +1092,7 @@ async fn run_loop(
     app.start_project_refresh_worker_if_needed(&app_tx, Instant::now());
     if app.owns_workspace() {
         app.start_model_catalog_refresh(&app_tx);
+        app.sync_limit_relevance();
         app.start_harness_limits_refresh(&app_tx);
         app.start_queue_worker_if_needed(&app_tx);
         app.restore_queued_tasks(&app_tx);

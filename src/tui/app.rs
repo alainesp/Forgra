@@ -106,6 +106,8 @@ pub struct TuiApp {
     pub(super) workflow_git_delivery: WorkflowGitDelivery,
     pub(super) model_catalog: HarnessCatalog,
     pub(super) model_catalog_pending: bool,
+    pub(super) limit_relevance: LimitRelevance,
+    pub(super) codex_limits_warning: Option<String>,
     pub(super) agy_limits: AntigravityLimits,
     pub(super) harness_limits: Vec<HarnessLimitEntry>,
     pub(super) pending_limit_observation: Option<(OffsetDateTime, Vec<HarnessLimitEntry>)>,
@@ -320,8 +322,6 @@ impl TuiApp {
         let active_side_panel = restore_side_panel(&ui_state);
         let focus_pane = restore_focus_pane(&ui_state);
         let target_input = base_dir.to_string();
-        let mut agy_limits = AntigravityLimits::default();
-        agy_limits.set_composer_repo(&state_dir, git_dir.as_deref());
         let workflow_target_settings_cache =
             load_workflow_target_settings(&state_dir, git_dir.as_deref());
 
@@ -435,7 +435,9 @@ impl TuiApp {
             workflow_git_delivery: config.workflow_git_delivery,
             model_catalog,
             model_catalog_pending: false,
-            agy_limits,
+            limit_relevance: LimitRelevance::default(),
+            codex_limits_warning: None,
+            agy_limits: AntigravityLimits::default(),
             harness_limits: Vec::new(),
             pending_limit_observation: None,
             usage_limit_estimate_snapshot,

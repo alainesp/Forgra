@@ -1417,7 +1417,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render_footer(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.sync_antigravity_models();
+        self.sync_limit_relevance();
         self.layout.footer_field_hits.clear();
         if area.height == 0 || area.width == 0 {
             return;
@@ -1519,6 +1519,7 @@ impl TuiApp {
             self.workspace_owner_warning.as_deref().map(Plain),
             self.model_catalog_warning.as_deref().map(Plain),
             self.harness_limits_warning.as_deref().map(Plain),
+            self.codex_limits_warning.as_deref().map(Plain),
             self.task_recovery_warning.as_deref().map(Plain),
             self.projection_warning.as_deref().map(Plain),
             self.project_warning.as_deref().map(Plain),
@@ -1554,26 +1555,12 @@ impl TuiApp {
             }
 
             let mut providers = Vec::new();
-            if self.harness_limits.is_empty() && self.harness_limits_pending {
+            if let Some(spans) = self.footer_field_spans(field) {
                 providers.push(FooterRenderedField {
                     field,
-                    spans: self.footer_field_spans(field).unwrap_or_default(),
-                    view: LimitsView::Overview,
+                    spans,
+                    view: LimitsView::Codex,
                 });
-            }
-            for entry in &self.harness_limits {
-                if let Some(spans) = harness_limits_footer_spans(
-                    std::slice::from_ref(entry),
-                    self.harness_limits_pending,
-                    self.palette,
-                ) {
-                    let view = if entry.harness == HarnessKind::Codex {
-                        LimitsView::Codex
-                    } else {
-                        LimitsView::Overview
-                    };
-                    providers.push(FooterRenderedField { field, spans, view });
-                }
             }
             if agy.is_empty() {
                 rendered.extend(providers);
@@ -1834,8 +1821,16 @@ impl TuiApp {
         );
     }
 
+    fn codex_loading(&self) -> bool {
+        self.harness_limits_pending
+            || (self.owns_workspace() && self.limit_relevance.codex_read_due)
+    }
+
     fn footer_field_spans(&self, field: FooterField) -> Option<Vec<Span<'static>>> {
-        if field == FooterField::HarnessLimits {
+        if field == FooterField::HarnessLimits
+            && self.limit_relevance.codex
+            && !self.harness_limits.is_empty()
+        {
             return harness_limits_footer_spans(
                 &self.harness_limits,
                 self.harness_limits_pending,
@@ -1891,7 +1886,11 @@ impl TuiApp {
                 Some((label, tone))
             }
             FooterField::HarnessLimits => {
-                harness_limits_footer(&self.harness_limits, self.harness_limits_pending)
+                if !self.limit_relevance.codex {
+                    return None;
+                }
+                harness_limits_footer(&self.harness_limits, self.codex_loading())
+                    .or_else(|| Some(("Codex unavailable".to_owned(), FooterTone::Error)))
             }
             FooterField::TaskStatus => self.footer_task_status(),
             FooterField::Harness => self
@@ -1970,6 +1969,10 @@ impl TuiApp {
                 .map(|text| (text, FooterTone::Warning)),
             self.model_catalog_warning
                 .as_ref()
+                .map(|text| (text, FooterTone::Warning)),
+            self.codex_limits_warning
+                .as_ref()
+                .filter(|_| self.limit_relevance.codex)
                 .map(|text| (text, FooterTone::Warning)),
             self.harness_limits_warning
                 .as_ref()

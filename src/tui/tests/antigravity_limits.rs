@@ -26,7 +26,7 @@ fn select_chat(app: &mut TuiApp, model: Option<&str>) {
 }
 
 fn models_footer(app: &mut TuiApp, now: i64) -> Vec<String> {
-    app.sync_antigravity_models();
+    app.sync_limit_relevance();
     app.agy_limits.footer_entries(now)
 }
 
@@ -141,7 +141,7 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
             expanded: false,
         }]);
         app.set_target_from_selected_explorer();
-        app.sync_antigravity_models();
+        app.sync_limit_relevance();
         fs::write(record.with_extension("scenario"), scenario).unwrap();
         let due = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
         assert!(app.service_antigravity_limits(&tx, due, &shutdown));
@@ -171,21 +171,34 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
 fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.composer.mode = ComposerMode::Interactive;
-    app.composer.interactive_harness = InteractiveHarness::Codex;
     app.agy_limits.finish(Ok(snapshot()), 100);
+    select_chat(&mut app, Some("unknown"));
+    for step in ["plan", "implement", "review", "git"] {
+        app.workflow_overrides
+            .entry("plan_implement_review".into())
+            .or_default()
+            .insert(
+                step.into(),
+                WorkflowNodeOverride {
+                    harness: Some(HarnessKind::Antigravity),
+                    model: Some("Gemini".into()),
+                    ..Default::default()
+                },
+            );
+    }
     let (key, id) = seed_detached_active_task(&mut app, &root, "plan_implement_review");
-    app.active_tasks.remove(&key);
     let store = ArtifactStore::open(&root, id).unwrap();
     let mut metadata = store.read_metadata().unwrap();
     metadata.set_test_graph(app.workflow_graph_for_id("plan_implement_review").unwrap());
+    metadata.runtime_options = Some(app.workflow_options("plan_implement_review"));
     metadata.steps[0].id = "implement".into();
     metadata.record_step_execution_start("implement", 1, OffsetDateTime::now_utc());
     store
         .write_runtime_metadata_preserving_user_fields(&mut metadata)
         .unwrap();
     app.refresh_tasks();
-    assert!(models_footer(&mut app, 100).is_empty());
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
+    assert!(!app.limit_relevance.codex);
     let mut resolver = dashboard_harness_invocation_audit(
         "implement_preflight_conflict_resolution",
         1,
@@ -200,26 +213,52 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
         .write_harness_invocations("implement", std::slice::from_ref(&resolver))
         .unwrap();
     app.refresh_tasks();
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
+    assert_eq!(
+        models_footer(&mut app, 100),
+        ["Agy 5h 82% wk 64%", "Agy Argon wk 93%"]
+    );
     resolver.status = HarnessInvocationStatus::Completed;
-    let implement = dashboard_harness_invocation_audit(
-        "implement",
+    let mut estimate = dashboard_harness_invocation_audit(
+        "implement_eta",
         2,
         HarnessInvocationStatus::Running,
         "gpt-5",
         StepUsageMetrics::default(),
     );
+    estimate.harness = HarnessKind::Codex;
+    estimate.role = Some(HarnessRole::Fast);
     store
-        .write_harness_invocations("implement", &[resolver, implement])
+        .write_harness_invocations("implement", &[resolver, estimate])
         .unwrap();
     app.refresh_tasks();
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
+    assert_eq!(
+        models_footer(&mut app, 100),
+        ["Agy 5h 82% wk 64%", "Agy Argon wk 93%"]
+    );
+    assert!(app.limit_relevance.codex);
+    metadata.status = TaskStatus::WaitingForUser;
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut metadata)
+        .unwrap();
+    app.refresh_tasks();
+    assert!(app.active_tasks.contains_key(&key));
+    assert!(models_footer(&mut app, 100).is_empty());
+    assert!(!app.limit_relevance.codex);
+    metadata.status = TaskStatus::Running;
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut metadata)
+        .unwrap();
+    app.refresh_tasks();
+    assert_eq!(models_footer(&mut app, 100).len(), 2);
+    assert!(app.limit_relevance.codex);
+    app.active_tasks.remove(&key);
     metadata.status = TaskStatus::Completed;
     store
         .write_runtime_metadata_preserving_user_fields(&mut metadata)
         .unwrap();
     app.refresh_tasks();
     assert!(models_footer(&mut app, 100).is_empty());
+    assert!(!app.limit_relevance.codex);
 }
 
 #[test]
@@ -228,8 +267,8 @@ fn antigravity_limits_passive_window_never_starts_a_quota_probe() {
     let owner = test_app(root.clone());
     let mut passive = test_app(root);
     assert!(owner.owns_workspace() && !passive.owns_workspace());
-    select_chat(&mut passive, None);
-    passive.sync_antigravity_models();
+    select_chat(&mut passive, Some("Gemini"));
+    passive.sync_limit_relevance();
     let (tx, _rx) = mpsc::unbounded_channel();
     let shutdown = CancellationToken::new();
     // No async runtime is present. A spawned probe would panic here.
@@ -273,6 +312,19 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
             "Agy 3P 5h 15% wk 39%"
         ]
     );
+    // Git is the only step still using Codex.
+    assert!(app.limit_relevance.codex);
+    app.workflow_overrides.get_mut(&id).unwrap().insert(
+        "git".into(),
+        WorkflowNodeOverride {
+            harness: Some(HarnessKind::Antigravity),
+            model: Some("Claude".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(models_footer(&mut app, 100).len(), 3);
+    assert!(!app.limit_relevance.codex);
+    app.workflow_overrides.get_mut(&id).unwrap().remove("git");
     let saved_options = app.workflow_options(&id);
     let graph = app.workflow_graph_for_id(&id).unwrap();
     app.workflow_overrides
@@ -377,15 +429,18 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     select_chat(&mut app, Some("Mystery Model"));
-    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    assert!(models_footer(&mut app, 100).is_empty());
     app.agy_limits
         .finish(Err("workspace trust required".into()), 100);
-    assert_eq!(models_footer(&mut app, 100), ["Agy unavailable"]);
+    assert!(models_footer(&mut app, 100).is_empty());
     app.agy_limits.finish(Ok(snapshot()), 100);
-    assert_eq!(models_footer(&mut app, 100).len(), 3);
+    assert!(models_footer(&mut app, 100).is_empty());
+    select_chat(&mut app, Some("Gemini"));
     app.agy_limits.finish(Err("please sign in".into()), 210);
     assert!(models_footer(&mut app, 279).contains(&"Agy 5h 82% wk 64% stale".into()));
     assert!(models_footer(&mut app, 280).contains(&"Agy 5h reset wk 64% stale".into()));
+    select_chat(&mut app, Some("Mystery Model"));
+    app.sync_limit_relevance();
     let lines = app
         .agy_limits
         .detail_rows(280)
@@ -470,7 +525,23 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     app.footer_config.fields.clear();
     app.footer_config.right_fields = vec![FooterField::HarnessLimits];
     app.harness_limits = vec![harness_limit_entry_with_reset_credit_expiries(1)];
-    select_chat(&mut app, Some("future model"));
+    select_chat(&mut app, Some("Gemini"));
+    for (harness, model) in [
+        (InteractiveHarness::Codex, "gpt"),
+        (InteractiveHarness::Antigravity, "Claude"),
+    ] {
+        let mut chat = InteractiveSessionRecord::new(
+            harness,
+            "Chat".into(),
+            app.base_dir.clone(),
+            None,
+            vec![],
+            vec![],
+            1,
+        );
+        chat.push_running_turn(Some(model.into()), None);
+        app.interactive_sessions.push(chat);
+    }
     app.agy_limits
         .finish(Ok(snapshot()), OffsetDateTime::now_utc().unix_timestamp());
     let key = |app: &mut TuiApp, code| {
@@ -481,7 +552,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         let text = render_to_text(&mut app, width, 14);
         let footer = text.lines().last().unwrap();
         if width == 33 {
-            assert!(footer.contains("Agy +3"), "{footer}");
+            assert!(footer.contains("Agy +2"), "{footer}");
         }
         if width == 150 {
             assert!(footer.contains("Agy 5h 82% wk 64%"));
@@ -572,4 +643,211 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     key(&mut app, KeyCode::Enter);
     let text = render_to_text(&mut app, 120, 42);
     assert!(text.contains("Codex Usage") && text.contains("Argon") && text.contains("3rdParty"));
+}
+
+#[test]
+fn harness_limits_empty_selection_hides_both_zones_and_only_provider_warnings() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.footer_config.fields = vec![FooterField::HarnessLimits];
+    app.footer_config.right_fields = vec![FooterField::HarnessLimits];
+    app.status_message = None;
+    select_chat(&mut app, None);
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        app.harness_limits_generation,
+        HarnessLimitsRefresh {
+            entries: Some(vec![HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status: HarnessLimitStatus::Error {
+                    message: "provider failed".into(),
+                },
+            }]),
+            warning: Some("configuration warning".into()),
+        },
+    )));
+    for model in [None, Some("Auto"), Some("unknown")] {
+        select_chat(&mut app, model);
+        let text = render_to_text(&mut app, 120, 14);
+        assert!(text.lines().last().unwrap().trim().is_empty());
+        assert!(app.layout.footer_field_hits.is_empty());
+        assert_eq!(app.footer_message().unwrap().0, "configuration warning");
+    }
+    assert!(
+        app.codex_limits_warning
+            .as_ref()
+            .unwrap()
+            .contains("provider failed")
+    );
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    let text = render_to_text(&mut app, 120, 14);
+    let footer = text.lines().last().unwrap();
+    assert_eq!(footer.matches("Codex unavailable").count(), 2);
+    assert_eq!(app.layout.footer_field_hits.len(), 2);
+    assert!(app.footer_message().unwrap().0.contains("provider failed"));
+}
+
+#[test]
+fn harness_limits_named_loading_failures_and_inherited_background_model() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    select_chat(&mut app, Some("Neon"));
+    let mut chat = InteractiveSessionRecord::new(
+        InteractiveHarness::Antigravity,
+        "Chat".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    chat.push_running_turn(Some("Claude".into()), None);
+    chat.turns[0].status = InteractiveSessionTurnStatus::Completed;
+    chat.push_running_turn(None, None);
+    app.interactive_sessions.push(chat);
+    assert_eq!(
+        models_footer(&mut app, 100),
+        ["Agy loading", "Agy 3P loading"]
+    );
+    select_chat(&mut app, Some("GPT"));
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
+    app.agy_limits.finish(Err("read failed".into()), 100);
+    select_chat(&mut app, Some("Argon"));
+    assert_eq!(
+        models_footer(&mut app, 100),
+        ["Agy Argon unavailable", "Agy 3P unavailable"]
+    );
+    app.interactive_sessions[0].turns[1].status = InteractiveSessionTurnStatus::Completed;
+    assert_eq!(models_footer(&mut app, 100), ["Agy Argon unavailable"]);
+}
+
+#[test]
+fn harness_limits_concurrent_codex_tasks_release_the_last_group_on_completion() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    select_chat(&mut app, Some("unknown"));
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (key, id) = seed_detached_active_task(&mut app, &root, "ask");
+        let path = task_metadata_path(&task_root(&root, id));
+        let mut metadata: TaskMetadata = read_json(&path).unwrap();
+        metadata.set_test_graph(app.workflow_graph_for_id("ask").unwrap());
+        app.capture_run_quota_models(&metadata);
+        app.sync_limit_relevance();
+        assert!(app.limit_relevance.codex);
+        write_json(path, &metadata).unwrap();
+        app.active_tasks.remove(&key);
+        ids.push(id);
+    }
+    app.refresh_tasks();
+    for (index, id) in ids.into_iter().enumerate() {
+        for status in [
+            TaskStatus::Queued,
+            TaskStatus::WaitingForUser,
+            TaskStatus::WaitingForDependencies,
+            TaskStatus::Blocked,
+            TaskStatus::Stopped,
+            TaskStatus::Failed,
+            TaskStatus::CompletedPendingDelivery,
+            TaskStatus::Completed,
+        ] {
+            app.recent_tasks
+                .iter_mut()
+                .find(|task| task.metadata.id == id)
+                .unwrap()
+                .metadata
+                .status = status;
+            app.sync_limit_relevance();
+            assert_eq!(app.limit_relevance.codex, index == 0, "{status:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn harness_limits_codex_demand_coalesces_and_respects_ownership_and_cache() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut passive = test_app(root);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert!(!passive.start_harness_limits_refresh(&tx));
+    select_chat(&mut app, Some("Gemini"));
+    app.sync_limit_relevance();
+    let generation = app.begin_harness_limits_refresh();
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.codex_read_due);
+    assert!(!app.start_harness_limits_refresh(&tx));
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        generation,
+        HarnessLimitsRefresh {
+            entries: Some(vec![]),
+            warning: None,
+        },
+    )));
+    assert!(app.limit_relevance.codex_read_due);
+    let generation = app.begin_harness_limits_refresh();
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        generation,
+        HarnessLimitsRefresh {
+            entries: Some(vec![codex_available_limit_entry(20.0, 30.0, None, None)]),
+            warning: None,
+        },
+    )));
+    select_chat(&mut app, Some("Gemini"));
+    app.sync_limit_relevance();
+    assert!(!app.limit_relevance.codex);
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.codex);
+    assert!(!app.limit_relevance.codex_read_due);
+}
+
+#[test]
+fn harness_limits_refresh_target_profiles_with_the_workflow_preview() {
+    let (_temp, root) = temp_git_root();
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    init_git_repo(&nested);
+    let mut app = test_app(root);
+    app.explorer.replace_rows(vec![ExplorerRow {
+        name: "nested".into(),
+        path: nested.clone(),
+        depth: 0,
+        is_dir: true,
+        expanded: false,
+    }]);
+    app.set_target_from_selected_explorer();
+    assert!(models_footer(&mut app, 100).is_empty());
+    write_forgra_config(
+        &nested,
+        r#"{
+            "harness_profiles": {"git": {"harness": "antigravity", "model": "Gemini 3.5 Flash"}},
+            "roles": {"git": "git"}
+        }"#,
+    );
+    app.refresh_project_state();
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    assert!(app.limit_relevance.codex);
+}
+
+#[test]
+fn harness_limits_codex_demand_refreshes_if_either_window_has_reset() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    for (short, weekly, due) in [
+        (i64::MAX, i64::MAX, false),
+        (1, i64::MAX, true),
+        (i64::MAX, 1, true),
+    ] {
+        select_chat(&mut app, Some("Gemini"));
+        app.sync_limit_relevance();
+        app.harness_limits = vec![codex_available_limit_entry(
+            100.0,
+            20.0,
+            Some(short),
+            Some(weekly),
+        )];
+        app.composer.interactive_harness = InteractiveHarness::Codex;
+        app.sync_limit_relevance();
+        assert_eq!(app.limit_relevance.codex_read_due, due);
+    }
 }

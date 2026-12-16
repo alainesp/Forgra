@@ -1,24 +1,13 @@
 use super::*;
 use crate::antigravity_limits::{Bucket, Model, Snapshot};
-use crate::task_runner::resolved_step_harness_options;
 
 #[derive(Default)]
 pub(in crate::tui) struct AntigravityLimits {
-    models: Vec<Option<String>>,
-    composer_graph: Option<ComposerGraph>,
-    composer_repo_settings: Option<(crate::harness_config::ForgraConfig, HarnessCatalog)>,
-    running: BTreeMap<Uuid, Vec<Option<String>>>,
+    pub(super) models: Vec<Option<String>>,
     sample: Option<QuotaSample>,
     pending: bool,
     next_refresh: Option<Instant>,
     error: Option<String>,
-}
-
-struct ComposerGraph {
-    workflow: String,
-    prompt: String,
-    target: String,
-    graph: Option<WorkflowGraph>,
 }
 
 struct QuotaSample {
@@ -106,9 +95,7 @@ impl QuotaSample {
         let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
         if words.contains(&"argon") || name == "gemini-pro-orchestrator-g1-pro" {
             Some("gemini-argon-wtu")
-        } else if words.contains(&"gemini")
-            || (words.contains(&"orchestrator") && words.contains(&"neon"))
-        {
+        } else if words.contains(&"gemini") || words.contains(&"neon") {
             Some("gemini")
         } else if words.contains(&"claude") || words.contains(&"gpt") {
             Some("3p")
@@ -118,19 +105,17 @@ impl QuotaSample {
     }
 
     fn selected_groups<'a>(
-        &'a self,
+        provider: Option<&'a Model>,
         models: &'a [Option<String>],
     ) -> (Vec<&'a str>, Vec<Option<&'a str>>) {
         let mut groups = Vec::new();
         let mut unknown = Vec::new();
         for model in models {
-            let provider = self.model.as_ref();
+            let model = model.as_deref().filter(|m| !m.eq_ignore_ascii_case("auto"));
             let id = model
-                .as_deref()
                 .or_else(|| provider?.id.as_deref())
                 .filter(|s| !s.trim().is_empty());
             let display = model
-                .as_deref()
                 .or_else(|| provider?.display_name.as_deref())
                 .filter(|s| !s.trim().is_empty());
             if let Some(group) = display
@@ -144,11 +129,6 @@ impl QuotaSample {
                 let name = id.or(display);
                 if !unknown.contains(&name) {
                     unknown.push(name);
-                }
-                for group in self.groups.keys() {
-                    if !groups.contains(&group.as_str()) {
-                        groups.push(group);
-                    }
                 }
             }
         }
@@ -183,20 +163,9 @@ fn group_heading(group: &str) -> &str {
 }
 
 impl AntigravityLimits {
-    pub(in crate::tui) fn set_composer_repo(
-        &mut self,
-        workspace: &Utf8Path,
-        root: Option<&Utf8Path>,
-    ) {
-        self.composer_repo_settings = root
-            .filter(|root| *root != workspace)
-            .and_then(|root| super::super::scheduler::load_harness_settings(root).ok());
-    }
-
     pub(in crate::tui) fn minimum_footer_width(&self, entries: &[String]) -> u16 {
         match entries.first() {
             None => 0,
-            Some(status) if self.sample.is_none() => status.len() as u16,
             Some(_) => format!("Agy +{}", entries.len()).len() as u16,
         }
     }
@@ -262,20 +231,8 @@ impl AntigravityLimits {
     }
 
     pub(in crate::tui) fn footer_entries(&self, now: i64) -> Vec<String> {
-        if !self.is_relevant() {
-            return Vec::new();
-        }
-        let Some(sample) = &self.sample else {
-            return vec![
-                if self.error.is_some() {
-                    "Agy unavailable"
-                } else {
-                    "Agy loading"
-                }
-                .into(),
-            ];
-        };
-        let (groups, _) = sample.selected_groups(&self.models);
+        let provider = self.sample.as_ref().and_then(|s| s.model.as_ref());
+        let (groups, _) = QuotaSample::selected_groups(provider, &self.models);
         groups
             .into_iter()
             .map(|group| {
@@ -283,6 +240,13 @@ impl AntigravityLimits {
                     "gemini" => "Agy".to_owned(),
                     "3p" => "Agy 3P".to_owned(),
                     _ => format!("Agy {}", group_heading(group)),
+                };
+                let Some(sample) = &self.sample else {
+                    return if self.error.is_some() {
+                        format!("{text} unavailable")
+                    } else {
+                        format!("{text} loading")
+                    };
                 };
                 let Some(windows) = sample.groups.get(group) else {
                     return format!("{text} unavailable");
@@ -315,7 +279,8 @@ impl AntigravityLimits {
                 "Refreshed"
             };
             lines.push(format!("{label}: {age}"));
-            let (groups, unknown) = sample.selected_groups(&self.models);
+            let (groups, unknown) =
+                QuotaSample::selected_groups(sample.model.as_ref(), &self.models);
             for group in groups {
                 if !sample.groups.contains_key(group) {
                     lines.push(format!(
@@ -351,209 +316,7 @@ impl AntigravityLimits {
     }
 }
 
-fn workflow_models(
-    graph: &WorkflowGraph,
-    options: &TaskOptions,
-    config: &crate::harness_config::ForgraConfig,
-    catalog: &HarnessCatalog,
-) -> Vec<Option<String>> {
-    graph
-        .steps()
-        .iter()
-        .filter(|step| composer_workflow_step_has_profile(step))
-        .filter_map(|step| {
-            let (harness, options) = resolved_step_harness_options(step, options, config, catalog);
-            (harness.real_kind() == HarnessKind::Antigravity).then_some(options.model)
-        })
-        .collect()
-}
-
-fn target_run_models(base: &Utf8Path, metadata: &TaskMetadata) -> Option<Vec<Option<String>>> {
-    let graph = metadata.graph.as_ref()?;
-    let (config, catalog) =
-        super::super::scheduler::load_limit_forecast_harness_settings(base, metadata).ok()?;
-    Some(workflow_models(
-        graph,
-        metadata
-            .runtime_options
-            .as_ref()
-            .unwrap_or(&TaskOptions::default()),
-        &config,
-        &catalog,
-    ))
-}
-
-impl RecentTaskCache {
-    pub(in crate::tui) fn refresh_target_quota_models(
-        &mut self,
-        base: &Utf8Path,
-        tasks: &[RecentTask],
-    ) {
-        let mut previous = std::mem::take(&mut self.target_quota_models);
-        for task in tasks {
-            let metadata = &task.metadata;
-            if metadata.status == TaskStatus::Running
-                && metadata.target != base
-                && let Some(models) = previous
-                    .remove(&metadata.id)
-                    .or_else(|| target_run_models(base, metadata))
-            {
-                self.target_quota_models.insert(metadata.id, models);
-            }
-        }
-    }
-}
-
 impl TuiApp {
-    fn composer_quota_models(&mut self) -> Vec<Option<String>> {
-        if self.composer.mode == ComposerMode::Interactive {
-            if self.composer.interactive_harness != InteractiveHarness::Antigravity {
-                return Vec::new();
-            }
-            if let Some(tab) = self.focused_acp_session()
-                && let Some(settings) = &tab.acp_settings
-            {
-                return vec![
-                    settings
-                        .model_label(tab.acp_edits.model.as_deref())
-                        .map(str::to_owned),
-                ];
-            }
-            return vec![
-                self.composer_launch_target_config(
-                    InteractiveHarness::Antigravity,
-                    self.composer.interactive_preset,
-                    &self.forgra_config,
-                )
-                .harness_options()
-                .model,
-            ];
-        }
-        let id = &self.composer.workflow_id;
-        if self.agy_limits.composer_graph.as_ref().is_none_or(|cache| {
-            cache.workflow != *id
-                || cache.target != self.target_input
-                || cache.prompt != self.composer.prompt
-        }) {
-            self.agy_limits.composer_graph = Some(ComposerGraph {
-                workflow: id.clone(),
-                target: self.target_input.clone(),
-                prompt: self.composer.prompt.clone(),
-                graph: self.workflow_graph_for_id(id).ok(),
-            });
-        }
-        self.agy_limits
-            .composer_graph
-            .as_ref()
-            .and_then(|cache| cache.graph.as_ref())
-            .map(|graph| {
-                let (config, catalog) = self
-                    .agy_limits
-                    .composer_repo_settings
-                    .as_ref()
-                    .map(|(config, catalog)| (config, catalog))
-                    .unwrap_or((&self.forgra_config, &self.model_catalog));
-                workflow_models(graph, &self.workflow_options(id), config, catalog)
-            })
-            .unwrap_or_default()
-    }
-
-    pub(in crate::tui) fn capture_run_quota_models(&mut self, metadata: &TaskMetadata) {
-        if let Some(graph) = &metadata.graph {
-            let models = (metadata.target != self.state_dir)
-                .then(|| target_run_models(&self.state_dir, metadata))
-                .flatten()
-                .unwrap_or_else(|| self.workspace_run_quota_models(metadata, graph));
-            self.agy_limits.running.insert(metadata.id, models);
-        }
-    }
-
-    fn workspace_run_quota_models(
-        &self,
-        metadata: &TaskMetadata,
-        graph: &WorkflowGraph,
-    ) -> Vec<Option<String>> {
-        workflow_models(
-            graph,
-            metadata
-                .runtime_options
-                .as_ref()
-                .unwrap_or(&TaskOptions::default()),
-            &self.forgra_config,
-            &self.model_catalog,
-        )
-    }
-
-    pub(in crate::tui) fn sync_antigravity_models(&mut self) {
-        let mut models = self.composer_quota_models();
-        let mut running: BTreeSet<_> = self
-            .active_tasks
-            .values()
-            .filter(|task| task.phase == ActiveTaskPhase::Running && !task.worker_exited)
-            .filter_map(|task| task.task_id)
-            .collect();
-        for task in &self.recent_tasks {
-            let metadata = &task.metadata;
-            if metadata.status == TaskStatus::Running {
-                running.insert(metadata.id);
-            }
-            if running.contains(&metadata.id)
-                && !self.agy_limits.running.contains_key(&metadata.id)
-                && let Some(graph) = &metadata.graph
-            {
-                let groups = self
-                    .recent_task_cache
-                    .target_quota_models
-                    .get(&metadata.id)
-                    .cloned()
-                    .unwrap_or_else(|| self.workspace_run_quota_models(metadata, graph));
-                self.agy_limits.running.insert(metadata.id, groups);
-            }
-        }
-        self.agy_limits.running.retain(|id, _| running.contains(id));
-        models.extend(self.agy_limits.running.values().flatten().cloned());
-        for id in running {
-            if let Some(projection) = self.dashboard_task_projections.get(&id) {
-                models.extend(projection.antigravity_models.iter().cloned());
-            }
-        }
-        for session in &self.interactive_sessions {
-            if session.harness == InteractiveHarness::Antigravity && session.status.is_running() {
-                let settings = session
-                    .live_tab_id
-                    .and_then(|id| self.tab_by_id(id))
-                    .and_then(|tab| match &tab.kind {
-                        MainTabKind::CodexSession(chat) if chat.session_id == session.id => {
-                            chat.acp_settings.as_ref()
-                        }
-                        _ => None,
-                    });
-                for (index, turn) in session
-                    .turns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.status.is_running())
-                {
-                    let requested = turn.requested_model.as_deref();
-                    let model = settings
-                        .and_then(|s| s.model_label(requested))
-                        .or(requested)
-                        .or_else(|| {
-                            session.turns[..index]
-                                .iter()
-                                .rev()
-                                .filter(|prior| {
-                                    prior.status == InteractiveSessionTurnStatus::Completed
-                                })
-                                .find_map(|prior| prior.requested_model.as_deref())
-                        });
-                    models.push(model.map(str::to_owned));
-                }
-            }
-        }
-        self.agy_limits.models = models;
-    }
-
     pub(in crate::tui) fn service_antigravity_limits(
         &mut self,
         tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -671,7 +434,7 @@ mod tests {
         .unwrap();
         limits.finish(Ok(sample), 100);
         limits.models.push(None);
-        assert_eq!(limits.footer_entries(100), ["Agy 3P wk 12", "Agy 5h <1%"]);
+        assert!(limits.footer_entries(100).is_empty());
         assert!(details(&limits).contains("did not report the default model"));
         set_models(
             &mut limits,
@@ -690,7 +453,7 @@ mod tests {
         set_models(&mut limits, &["Gemini", "future", "Argon", "future"]);
         assert_eq!(
             limits.footer_entries(100),
-            ["Agy 5h <1%", "Agy 3P wk 12", "Agy Argon unavailable"]
+            ["Agy 5h <1%", "Agy Argon unavailable"]
         );
         assert_eq!(
             details(&limits).matches("Unmatched model: future").count(),
@@ -699,11 +462,7 @@ mod tests {
         limits.finish(Err("Invalid agy usage response.".into()), 150);
         assert_eq!(
             limits.footer_entries(200),
-            [
-                "Agy 5h <1% stale",
-                "Agy 3P wk 12 stale",
-                "Agy Argon unavailable"
-            ]
+            ["Agy 5h <1% stale", "Agy Argon unavailable"]
         );
         assert!(details(&limits).contains("Stale balances"));
         let fewer = serde_json::from_value(json!({"quota": {

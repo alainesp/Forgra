@@ -234,7 +234,7 @@ struct DashboardInvocationCost {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
-    pub(in crate::tui) antigravity_models: BTreeSet<Option<String>>,
+    pub(in crate::tui) quota_models: BTreeSet<QuotaModel>,
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
     pub(in crate::tui) steps: BTreeMap<String, DashboardStepProjection>,
@@ -459,15 +459,14 @@ fn load_dashboard_task_projection(
             if let Some(record) = historical_acp_aggregate(invocation) {
                 step.historical_acp_aggregates.push(record);
             }
-            if invocation.harness.real_kind() == HarnessKind::Antigravity {
-                projection.antigravity_models.insert(
-                    invocation
-                        .actual
-                        .as_ref()
-                        .and_then(|actual| actual.model.clone())
-                        .or_else(|| invocation.requested_model.clone()),
-                );
-            }
+            projection.quota_models.insert(QuotaModel::new(
+                invocation.harness,
+                invocation
+                    .actual
+                    .as_ref()
+                    .and_then(|actual| actual.model.clone())
+                    .or_else(|| invocation.requested_model.clone()),
+            ));
             let cost =
                 estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);
             step.cost.add_invocation(cost.as_ref());

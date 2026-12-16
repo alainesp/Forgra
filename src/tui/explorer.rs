@@ -378,8 +378,6 @@ impl TuiApp {
                 &self.state_dir,
                 self.workflow_target_git_root.as_deref(),
             );
-            self.agy_limits
-                .set_composer_repo(&self.state_dir, self.workflow_target_git_root.as_deref());
             self.status_message = Some(format!("target set to {}", row.path));
         } else {
             self.error_message = Some("select a directory to set the task target".to_owned());

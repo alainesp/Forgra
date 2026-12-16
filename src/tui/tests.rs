@@ -24008,7 +24008,8 @@ fn default_footer_omits_harness_when_active_task_has_executor() {
     let footer = text.lines().nth(9).unwrap();
 
     assert!(footer.contains("running 1"));
-    assert!(!footer.contains("Codex"));
+    assert_eq!(footer.matches("Codex").count(), 1);
+    assert!(footer.contains("Codex loading"));
 }
 
 #[test]
@@ -24029,7 +24030,7 @@ fn footer_left_fields_truncate_before_right_fields() {
     let text = render_to_text(&mut app, 24, 10);
     let footer = text.lines().nth(9).unwrap();
 
-    assert!(footer.ends_with("Codex error"));
+    assert!(footer.ends_with("Codex unavailable"));
     assert!(!footer.contains(root.as_str()));
 }
 
@@ -24281,7 +24282,7 @@ fn codex_usage_status_with_windows_reset_credits_and_expiry(
 fn harness_limits_footer_covers_loading_available_unavailable_and_error() {
     assert_eq!(
         harness_limits_footer(&[], true).unwrap(),
-        ("loading".to_owned(), FooterTone::Warning)
+        ("Codex loading".to_owned(), FooterTone::Warning)
     );
     assert_eq!(harness_limits_footer(&[], false), None);
 
@@ -24311,7 +24312,7 @@ fn harness_limits_footer_covers_loading_available_unavailable_and_error() {
     }];
     assert_eq!(
         harness_limits_footer(&error, false).unwrap(),
-        ("Codex error".to_owned(), FooterTone::Error)
+        ("Codex unavailable".to_owned(), FooterTone::Error)
     );
 }
 

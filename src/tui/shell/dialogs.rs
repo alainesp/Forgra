@@ -7756,7 +7756,7 @@ impl TuiApp {
                     .transpose()
                     .ok()
                     .flatten();
-                let options = value
+                let mut options = value
                     .get("options")
                     .cloned()
                     .map(serde_json::from_value::<Vec<UserQuestionOption>>)
@@ -7764,6 +7764,10 @@ impl TuiApp {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
+                // Older ACP questions stored extra actions after the custom answer.
+                if let Some(HarnessQuestionKind::AcpQuestion { other_index }) = question_kind {
+                    options.truncate(other_index.saturating_add(1));
+                }
                 Some((question, presentation, question_kind, options, Some(value)))
             }
             TaskStatus::Blocked => {

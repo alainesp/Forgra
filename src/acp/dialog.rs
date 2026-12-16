@@ -348,7 +348,7 @@ fn ask_question_fields<'a>(
         || pair_count == 0
         || !properties.len().is_multiple_of(2)
         || min > pair_count as u64
-        || min > max
+        || max < pair_count as u64
         || schema.get("required").is_some_and(|v| v != &json!([]))
         // Other object constraints can couple fields or require both halves of a pair.
         || !schema.as_object()?.keys().all(|key| matches!(key.as_str(),
@@ -404,6 +404,20 @@ fn ask_question_fields<'a>(
             {
                 return None;
             }
+            // Without Skip, each pair needs a known valid answer. A single
+            // suggestion may fall short of the batch minimum checked above.
+            if !choices.iter().any(|(_, value)| {
+                form.validator
+                    .iter_errors(&json!({(id.as_str()): value}))
+                    .all(|error| {
+                        matches!(
+                            error.kind,
+                            jsonschema::error::ValidationErrorKind::MinProperties { .. }
+                        )
+                    })
+            }) {
+                return None;
+            }
             Some(AskQuestionField {
                 id,
                 other_id,
@@ -434,19 +448,10 @@ where
                     json!({"action":"accept","content":content}),
                 ));
             };
-            use jsonschema::error::ValidationErrorKind;
             let property = error.instance_path.as_str().strip_prefix('/');
             let field = fields
                 .iter()
-                .find(|field| {
-                    let answered =
-                        content.get(&field.id).is_some() || content.get(&field.other_id).is_some();
-                    match error.kind {
-                        ValidationErrorKind::MinProperties { .. } => !answered,
-                        ValidationErrorKind::MaxProperties { .. } => answered,
-                        _ => property.is_some_and(|id| id == field.id || id == field.other_id),
-                    }
-                })
+                .find(|field| property.is_some_and(|id| id == field.id || id == field.other_id))
                 .with_context(|| format!("Invalid Antigravity question form: {error}"))?;
             (field, Some(error.to_string()))
         };
@@ -459,12 +464,7 @@ where
             .map(|(label, _)| option(label, ""))
             .collect();
         let other_index = options.len();
-        options.extend([
-            option("Other", "Write your own answer"),
-            option("Skip", "Leave this question unanswered"),
-            option("Cancel form", "Dismiss this request"),
-            option("Decline", "Decline this request"),
-        ]);
+        options.push(option("Other", "Write your own answer"));
         let mut question = HarnessUserQuestion {
             kind: HarnessQuestionKind::AcpQuestion { other_index },
             question: field.prompt.to_owned(),
@@ -481,19 +481,14 @@ where
                 values.insert(field.id.clone(), value.clone());
                 break;
             }
-            match answer.selected_index - other_index {
-                0 => {
-                    let notes = answer.notes.as_deref().unwrap_or_default().trim();
-                    if notes.is_empty() {
-                        continue;
-                    }
-                    values.insert(field.other_id.clone(), json!(notes));
-                }
-                1 => {}
-                2 => return Ok(DialogAnswer::Reply(json!({"action":"cancel"}))),
-                3 => return Ok(DialogAnswer::Reply(json!({"action":"decline"}))),
-                _ => bail!("Unavailable ACP question selection"),
+            if answer.selected_index != other_index {
+                bail!("Unavailable ACP question selection");
             }
+            let notes = answer.notes.as_deref().unwrap_or_default().trim();
+            if notes.is_empty() {
+                continue;
+            }
+            values.insert(field.other_id.clone(), json!(notes));
             break;
         }
     }

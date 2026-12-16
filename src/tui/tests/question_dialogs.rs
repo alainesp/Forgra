@@ -30,6 +30,52 @@ fn show_question(
 }
 
 #[test]
+fn reopened_acp_question_hides_only_actions_after_recorded_other() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "ask",
+        "confirm",
+        "Choose an answer",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let path = pending_question_path(&run, "confirm");
+    let mut saved: serde_json::Value = read_json(&path).unwrap();
+    saved["question_kind"] = serde_json::json!(HarnessQuestionKind::AcpQuestion { other_index: 2 });
+    saved["options"] = serde_json::json!([
+        {"label":"Skip","recommended":true}, {"label":"Decline"}, {"label":"Other"},
+        {"label":"Skip"}, {"label":"Cancel form"}, {"label":"Decline"}
+    ]);
+    write_json(&path, &saved).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(!text.contains("Cancel form"));
+    let dialog = app.pending_user_question_dialog().unwrap();
+    assert_eq!(
+        dialog
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Skip", "Decline", "Other"]
+    );
+    assert!(dialog.options[0].recommended);
+    assert_eq!(
+        app.layout
+            .user_question_option_hits
+            .iter()
+            .map(|hit| hit.option_index)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn workflow_question_uses_available_height_before_scrolling() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(

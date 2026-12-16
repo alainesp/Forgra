@@ -658,33 +658,87 @@ async fn whole_form_retries_invalid_json_and_schema_errors_with_local_references
 }
 
 #[tokio::test]
-async fn acp_question_actions_and_combined_schema_validation() {
-    let dialog = plan_question_dialog(|schema| schema["minProperties"] = json!(1));
-    for (actions, expected) in [
-        (
-            vec!["Skip", "Other"],
-            json!({"action":"accept","content":{"q1_other":"custom"}}),
-        ),
-        (vec!["Cancel form"], json!({"action":"cancel"})),
-        (vec!["Decline"], json!({"action":"decline"})),
+async fn acp_question_preserves_model_choices_and_requires_nonblank_other() {
+    let dialog = plan_question_dialog(|schema| {
+        schema["properties"]["q1"] =
+            json!({"title":"Choose", "enum":[42,false], "enumNames":["Skip","Decline"]});
+    });
+    for (index, expected) in [
+        (0, json!({"q1":42})),
+        (1, json!({"q1":false})),
+        (2, json!({"q1_other":"custom"})),
     ] {
-        let mut actions = actions.into_iter().enumerate();
+        let mut attempts = 0;
         let result = dialog
             .interact(|q| {
-                let (attempt, action) = actions.next().expect("unexpected follow-up dialog");
-                assert_eq!(q.question.contains("Form validation failed"), attempt > 0);
-                let selected_index = q.options.iter().position(|o| o.label == action).unwrap();
-                std::future::ready(Ok(HarnessLiveAnswer {
-                    selected_index,
-                    answer: Value::Null,
-                    notes: Some("custom".into()),
-                }))
+                attempts += 1;
+                assert_eq!(
+                    q.options
+                        .iter()
+                        .map(|o| o.label.as_str())
+                        .collect::<Vec<_>>(),
+                    ["Skip", "Decline", "Other"]
+                );
+                let notes = if attempts == 1 { " " } else { " custom " };
+                std::future::ready(Ok(live_answer(index, notes)))
             })
             .await
             .unwrap();
-        assert!(actions.next().is_none());
-        assert!(matches!(result, DialogAnswer::Reply(v) if v == expected));
+        assert_eq!(attempts, if index == 2 { 2 } else { 1 });
+        assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+            json!({"action":"accept","content":expected})));
     }
+    for index in 3..=5 {
+        let result = dialog
+            .interact(|_| std::future::ready(Ok(live_answer(index, ""))))
+            .await;
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn acp_question_without_a_valid_answer_can_be_omitted_in_general_form() {
+    let dialog = plan_question_dialog(|schema| {
+        schema["properties"]["q1"] = json!({"title":"Choose","type":"string","enum":[1,2]});
+        schema["properties"]["q1_other"]["maxLength"] = json!(0);
+    });
+    let mut actions = ["Skip", "Skip", "Submit"].into_iter();
+    let result = dialog
+        .interact(|q| {
+            let action = actions.next().expect("unexpected follow-up dialog");
+            let index = q.options.iter().position(|o| o.label == action).unwrap();
+            std::future::ready(Ok(live_answer(index, "")))
+        })
+        .await
+        .unwrap();
+    assert!(actions.next().is_none());
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":{}})));
+}
+
+#[tokio::test]
+async fn acp_question_batch_with_too_few_allowed_answers_uses_general_form() {
+    let dialog = plan_question_dialog(|schema| {
+        schema["maxProperties"] = json!(1);
+        schema["properties"]["q2"] = json!({"title":"Second", "enum":["yes","no"]});
+        schema["properties"]["q2_other"] = json!({"type":"string"});
+    });
+    let result = dialog
+        .interact(|q| {
+            assert_eq!(
+                q.kind,
+                crate::harness_adapters::HarnessQuestionKind::AcpForm
+            );
+            let index = q
+                .options
+                .iter()
+                .position(|o| o.label == "Cancel form")
+                .unwrap();
+            std::future::ready(Ok(live_answer(index, "")))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"cancel"})));
 }
 
 #[tokio::test]
@@ -719,6 +773,7 @@ async fn acp_question_pair_requiring_both_values_uses_the_field_and_review_flow(
 #[tokio::test]
 async fn acp_question_batch_reopens_only_the_invalid_answer() {
     let dialog = plan_question_dialog(|schema| {
+        schema["minProperties"] = json!(3);
         for n in 1..=3 {
             schema["properties"][format!("q{n}")] =
                 json!({"title":format!("Question {n}"),"enum":["listed"]});
@@ -792,7 +847,7 @@ async fn acp_unrelated_field_keeps_whole_form_in_field_and_review_flow() {
 }
 
 #[tokio::test]
-async fn acp_question_batch_skips_optional_pairs_in_numbered_order() {
+async fn acp_question_batch_answers_all_pairs_in_numbered_order() {
     let dialog = plan_question_dialog(|schema| {
         let fields = &mut schema["properties"];
         for n in 1..=10 {
@@ -805,19 +860,17 @@ async fn acp_question_batch_skips_optional_pairs_in_numbered_order() {
         .interact(|q| {
             count += 1;
             assert_eq!(q.question, format!("Question {count}"));
-            let selected_index = q.options.iter().position(|o| o.label == "Skip").unwrap();
-            std::future::ready(Ok(HarnessLiveAnswer {
-                selected_index,
-                notes: None,
-                answer: Value::Null,
-            }))
+            std::future::ready(Ok(live_answer(0, "")))
         })
         .await
         .unwrap();
     assert_eq!(count, 10);
-    assert!(
-        matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{}}))
-    );
+    let mut expected = json!({});
+    for n in 1..=10 {
+        expected[format!("q{n}")] = json!("yes");
+    }
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":expected})));
 }
 
 #[tokio::test]

@@ -604,9 +604,10 @@ enum VtReport {
     Unrecognized,
 }
 
-// Decode Escape and keypad CSI u reports before Termwiz sees lock-state bits.
+// Decode Enter, Escape and keypad CSI u reports before Termwiz sees lock-state bits.
 #[cfg(any(windows, test))]
 const CSI_U_CODES: &[(&[u8], KeyCode)] = &[
+    (b"13", KeyCode::Enter),
     (b"27", KeyCode::Esc),
     (b"57399", KeyCode::Char('0')),
     (b"57400", KeyCode::Char('1')),
@@ -2044,6 +2045,31 @@ mod terminal_mode_tests {
     }
 
     #[test]
+    fn windows_vt_enter_preserves_modifiers_across_reads_and_ignores_locks() {
+        for locks in [0, 64, 128, 192] {
+            for (value, modifiers) in [
+                (1, KeyModifiers::NONE),
+                (2, KeyModifiers::SHIFT),
+                (3, KeyModifiers::ALT),
+            ] {
+                let report = format!("\x1b[13;{}u", locks + value);
+                for split in 0..report.len() {
+                    let (first, second) = report.as_bytes().split_at(split);
+                    let mut converter = WindowsVtInputConverter::new();
+                    assert!(converter.parse_bytes(first, true).is_empty());
+                    let mut events = converter.parse_bytes(second, false);
+                    events.extend(converter.flush());
+                    assert_eq!(
+                        events,
+                        [Event::Key(KeyEvent::new(KeyCode::Enter, modifiers))],
+                        "{report:?} split at {split}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn windows_vt_keypad_reports_decode_once_with_or_without_num_lock() {
         let keys = "0123456789./*-+".chars().map(KeyCode::Char).chain([
             KeyCode::Enter,
@@ -2149,14 +2175,14 @@ mod terminal_mode_tests {
     }
 
     #[test]
-    fn windows_vt_keypad_reports_inside_paste_stay_text() {
+    fn windows_vt_enter_and_keypad_reports_inside_paste_stay_text() {
         let mut converter = WindowsVtInputConverter::new();
-        let mut events = converter.parse_bytes(b"\x1b[200~\x1b[574", true);
+        let mut events = converter.parse_bytes(b"\x1b[200~\x1b[13;130u\x1b[574", true);
         events.extend(converter.parse_bytes(b"00;129u\x1b[57414u\x1b[201~\x1b[57414u", false));
         assert_eq!(
             events,
             [
-                Event::Paste("\x1b[57400;129u\x1b[57414u".to_owned()),
+                Event::Paste("\x1b[13;130u\x1b[57400;129u\x1b[57414u".to_owned()),
                 Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             ]
         );

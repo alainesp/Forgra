@@ -37437,6 +37437,27 @@ fn windows_vt_win32_backspace_edits_the_prompt_once_per_press() {
 }
 
 #[test]
+fn windows_vt_modified_enter_inserts_one_newline_without_submitting() {
+    for (input, expected) in [
+        ("a\x1b[13;130ub", "a\nb"),
+        ("a\x1b[13;131ub", "a\nb"),
+        ("[13;130u", "[13;130u"),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let mut converter = WindowsVtInputConverter::new();
+        let mut events = converter.parse_bytes(input.as_bytes(), false);
+        events.extend(converter.flush());
+        handle_terminal_event_batch_direct(&mut app, &app_tx, &log_tx, events, Instant::now())
+            .unwrap();
+
+        assert_eq!(app.composer.prompt, expected, "{input:?}");
+        assert!(app.confirmation.is_none());
+        assert!(app.active_tasks.is_empty());
+    }
+}
+
+#[test]
 fn windows_vt_keypad_types_arithmetic_into_prompt() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);

@@ -5,12 +5,18 @@ use unicode_width::UnicodeWidthStr;
 use super::{MarkdownSourceLineSpan, merge_optional_source_span};
 use crate::tui::config::ThemePalette;
 
+#[derive(Debug, Default)]
+struct Cell {
+    text: String,
+    references: Vec<std::ops::Range<usize>>,
+}
+
 #[derive(Debug)]
 pub(super) struct TableState {
     alignments: Vec<MarkdownAlignment>,
-    rows: Vec<Vec<String>>,
-    current_row: Vec<String>,
-    current_cell: String,
+    rows: Vec<Vec<Cell>>,
+    current_row: Vec<Cell>,
+    current_cell: Cell,
     in_cell: bool,
     header_rows: usize,
     source_span: Option<MarkdownSourceLineSpan>,
@@ -25,7 +31,7 @@ impl TableState {
             alignments,
             rows: Vec::new(),
             current_row: Vec::new(),
-            current_cell: String::new(),
+            current_cell: Cell::default(),
             in_cell: false,
             header_rows: 0,
             source_span,
@@ -51,13 +57,13 @@ impl TableState {
     }
 
     pub(super) fn start_cell(&mut self) {
-        self.current_cell.clear();
+        self.current_cell = Cell::default();
         self.in_cell = true;
     }
 
     pub(super) fn end_cell(&mut self) {
-        self.current_row.push(self.current_cell.trim().to_owned());
-        self.current_cell.clear();
+        self.current_row
+            .push(std::mem::take(&mut self.current_cell));
         self.in_cell = false;
     }
 
@@ -68,18 +74,22 @@ impl TableState {
 
     pub(super) fn append_text(&mut self, text: &str) {
         if self.in_cell {
-            self.current_cell.push_str(text);
+            self.current_cell.text.push_str(text);
         }
+    }
+
+    pub(super) fn append_reference(&mut self, suffix: String) {
+        let cell = &mut self.current_cell;
+        let start = cell.text.len();
+        cell.text.push_str(&suffix);
+        cell.references.push(start..cell.text.len());
     }
 
     pub(super) fn render_lines(&self, palette: ThemePalette) -> Vec<Line<'static>> {
         let widths = self.widths();
         let mut lines = Vec::new();
         for (index, row) in self.rows.iter().enumerate() {
-            lines.push(Line::from(Span::styled(
-                self.row(row, &widths),
-                palette.text_style(),
-            )));
+            lines.push(self.row(row, &widths, palette));
             if index + 1 == self.header_rows {
                 lines.push(Line::from(Span::styled(
                     self.separator(&widths),
@@ -103,7 +113,7 @@ impl TableState {
                 self.rows
                     .iter()
                     .filter_map(|row| row.get(column))
-                    .map(|cell| UnicodeWidthStr::width(cell.as_str()))
+                    .map(|cell| UnicodeWidthStr::width(cell.text.trim()))
                     .max()
                     .unwrap_or(0)
                     .max(3)
@@ -111,19 +121,42 @@ impl TableState {
             .collect()
     }
 
-    fn row(&self, row: &[String], widths: &[usize]) -> String {
-        let cells = widths
-            .iter()
-            .enumerate()
-            .map(|(column, width)| {
-                align_cell(
-                    row.get(column).map_or("", String::as_str),
-                    *width,
-                    self.alignment(column),
-                )
-            })
-            .collect::<Vec<_>>();
-        format!("| {} |", cells.join(" | "))
+    fn row(&self, row: &[Cell], widths: &[usize], palette: ThemePalette) -> Line<'static> {
+        let mut spans = Vec::new();
+        let mut text = String::from("|");
+        for (column, &width) in widths.iter().enumerate() {
+            let cell = row.get(column);
+            let raw = cell.map_or("", |cell| cell.text.as_str());
+            let trimmed = raw.trim();
+            let padding = width.saturating_sub(UnicodeWidthStr::width(trimmed));
+            let left = match self.alignment(column) {
+                MarkdownAlignment::Right => padding,
+                MarkdownAlignment::Center => padding / 2,
+                _ => 0,
+            };
+            text.push_str(&" ".repeat(left + 1));
+            let mut pos = raw.len() - raw.trim_start().len();
+            let end = pos + trimmed.len();
+            if let Some(cell) = cell {
+                for range in &cell.references {
+                    text.push_str(&raw[pos..range.start.max(pos)]);
+                    spans.push(Span::styled(
+                        std::mem::take(&mut text),
+                        palette.text_style(),
+                    ));
+                    spans.push(Span::styled(
+                        raw[range.start.max(pos)..range.end].to_owned(),
+                        palette.muted_style(),
+                    ));
+                    pos = range.end;
+                }
+            }
+            text.push_str(&raw[pos..end]);
+            text.push_str(&" ".repeat(padding - left + 1));
+            text.push('|');
+        }
+        spans.push(Span::styled(text, palette.text_style()));
+        Line::from(spans)
     }
 
     fn separator(&self, widths: &[usize]) -> String {
@@ -154,21 +187,5 @@ impl TableState {
             .get(column)
             .copied()
             .unwrap_or(MarkdownAlignment::None)
-    }
-}
-
-fn align_cell(cell: &str, width: usize, alignment: MarkdownAlignment) -> String {
-    let len = UnicodeWidthStr::width(cell);
-    let padding = width.saturating_sub(len);
-    match alignment {
-        MarkdownAlignment::Right => format!("{}{}", " ".repeat(padding), cell),
-        MarkdownAlignment::Center => {
-            let left = padding / 2;
-            let right = padding - left;
-            format!("{}{}{}", " ".repeat(left), cell, " ".repeat(right))
-        }
-        MarkdownAlignment::None | MarkdownAlignment::Left => {
-            format!("{}{}", cell, " ".repeat(padding))
-        }
     }
 }

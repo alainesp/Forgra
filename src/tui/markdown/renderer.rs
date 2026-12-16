@@ -4,6 +4,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 
+use super::reference::LinkCapture;
 use super::table::TableState;
 use super::{
     MarkdownPreviewOptions, MarkdownPreviewText, MarkdownSourceLineSpan, merge_optional_source_span,
@@ -104,12 +105,35 @@ impl MarkdownRenderer {
         self.render_with_source_spans(source).text
     }
 
-    pub(super) fn render_with_source_spans(mut self, source: &str) -> MarkdownPreviewText {
+    pub(super) fn render_assistant(self, source: &str) -> Text<'static> {
+        self.render_source(source, true).text
+    }
+
+    pub(super) fn render_with_source_spans(self, source: &str) -> MarkdownPreviewText {
+        self.render_source(source, false)
+    }
+
+    fn render_source(mut self, source: &str, assistant: bool) -> MarkdownPreviewText {
+        let mut link = None;
         self.source_line_starts = source_line_starts(source);
         let source_lines = source.split('\n').map(str::to_owned).collect::<Vec<_>>();
-        let parser = Parser::new_ext(source, markdown_options()).into_offset_iter();
-        for (event, range) in parser {
+        let mut parser = Parser::new_ext(source, markdown_options()).into_offset_iter();
+        while let Some((event, range)) = parser.next() {
+            let markup = &source[range.clone()];
             self.event_source_span = source_line_span_for_range(&self.source_line_starts, range);
+            if assistant
+                && self.image_alt.is_none()
+                && let Some(suffix) = LinkCapture::observe(&mut link, &event, markup, |id| {
+                    let definition = parser.reference_definitions().get(id)?;
+                    Some(&source[definition.span.clone()])
+                })
+            {
+                if let Some(table) = self.active_table_mut() {
+                    table.append_reference(suffix);
+                } else {
+                    self.append_styled_text(&suffix, self.palette.muted_style());
+                }
+            }
             if self.active_block.is_some() {
                 self.handle_active_block_event(event);
             } else {

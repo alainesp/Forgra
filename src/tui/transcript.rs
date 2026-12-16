@@ -986,8 +986,7 @@ fn push_agent_body_lines_with_options(
         push_agent_body_lines(lines, &body, style);
         return;
     };
-    let source = body.lines().map(str::to_owned).collect::<Vec<_>>();
-    let mut rendered = markdown_preview_text(&source, palette, markdown_options);
+    let mut rendered = assistant_markdown_text(&body, palette, markdown_options);
     trim_empty_edge_lines(&mut rendered.lines);
     lines.extend(rendered.lines);
 }

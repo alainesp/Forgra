@@ -18491,7 +18491,7 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     let (_temp, root) = temp_root();
     let events = vec![
         TranscriptEvent::agent(
-            "# Semantic heading\n\nRendered **bold text** with `inline code`.\n\n```rust\nfn semantic_probe() -> bool { true }\n```",
+            "# Semantic heading\n\nRendered **bold text** with `inline code`. [bench.py](src/bench.py#L717)\n\n```rust\nfn semantic_probe() -> bool { true }\n```",
         ),
         TranscriptEvent::tool_output(
             Some("item/commandExecution/outputDelta".to_owned()),
@@ -18576,6 +18576,7 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     );
     assert!(!live_text.contains("**bold text**"), "{live_text}");
     assert!(!live_text.contains("```rust"), "{live_text}");
+    assert!(live_text.contains("bench.py:717"), "{live_text}");
     let live_markdown_styles = semantic_markdown_fixture_styles(&live);
     assert_eq!(live_markdown_styles[0].0, app.palette.accent);
     assert!(live_markdown_styles[0].1.contains(Modifier::BOLD));
@@ -18610,6 +18611,11 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
         "{completed_text}"
     );
     assert!(!completed_text.contains("```rust"), "{completed_text}");
+    assert!(completed_text.contains("bench.py:717"), "{completed_text}");
+    let path = store.transcript_artifact_path("plan");
+    let copied = read_copyable_artifact_text(&path).unwrap();
+    assert!(copied.contains("[bench.py](src/bench.py#L717)"));
+    assert_eq!(fs::read_to_string(path).unwrap(), transcript);
     let completed_markdown_styles = semantic_markdown_fixture_styles(&completed);
     assert_eq!(completed_markdown_styles, live_markdown_styles);
     let completed_styles = semantic_transcript_fixture_styles(&completed);
@@ -55171,11 +55177,11 @@ fn codex_session_folded_output_keeps_agent_text_on_resize_and_copy() {
         command("item/started"),
         TranscriptEvent::agent("The first 119 cases passed. The run has reached the Ker"),
         command("item/completed").with_status(Some("exit 0".into())),
-        TranscriptEvent::agent("beros sample cases."),
+        TranscriptEvent::agent("beros sample cases. [Notes](src/README.md#L319)"),
     ];
     app.focus_pane = FocusPane::Main;
     let id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
-    for width in [140, 60, 140] {
+    for width in [140, 60, 28, 140] {
         {
             let _guard = super::guarded_fs::forbid_io();
             let first = render_to_text(&mut app, width, 24);
@@ -55188,7 +55194,7 @@ fn codex_session_folded_output_keeps_agent_text_on_resize_and_copy() {
         let copied = take_test_clipboard_text().unwrap();
         assert!(
             copied.ends_with(
-                "The first 119 cases passed. The run has reached the Kerberos sample cases."
+                "The first 119 cases passed. The run has reached the Kerberos sample cases. Notes (README.md:319)"
             ),
             "{copied}"
         );

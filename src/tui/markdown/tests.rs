@@ -305,3 +305,100 @@ fn plain_text(text: &Text<'_>) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[test]
+fn assistant_references_render_hash_suite_examples() {
+    // Hash_Suite c2fadcf0, turns 4 and 5, with synthetic parent directories.
+    let palette = ThemePalette::default();
+    let source = r"[Benchmark **accounting** notes](C:\repo\README.md#L319)
+
+[Diagnostic trace](/tmp/sha256-boot-xts-512-60s.log)
+
+[GPU accounting code](../src/format_VeraCrypt.cpp:4375:2)
+
+[bench.py](bench.py:717)
+
+[performance.xlsx](./performance.xlsx)
+
+[Release notes](https://github.com:443/project/releases?q=x#latest)";
+    let text = assistant_markdown_text(source, palette, Default::default());
+    let plain = plain_text(&text);
+    assert_eq!(
+        plain
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>(),
+        [
+            "Benchmark accounting notes (README.md:319)",
+            "Diagnostic trace (sha256-boot-xts-512-60s.log)",
+            "GPU accounting code (format_VeraCrypt.cpp:4375)",
+            "bench.py:717",
+            "performance.xlsx",
+            "Release notes (github.com)",
+        ]
+    );
+    assert!(
+        text.lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| { span.content == ":717" && span.style == palette.muted_style() })
+    );
+}
+
+#[test]
+fn assistant_references_tables_streaming_and_literal_content() {
+    let palette = ThemePalette::default();
+    let render = |source| assistant_markdown_text(source, palette, Default::default());
+    let table = render(
+        "| Ref | Site |\n| --- | --- |\n| [`bench.py`](./bench.py#L717-L720) | [**news**](http://example.org/path) |",
+    );
+    let plain = plain_text(&table);
+    assert!(
+        plain.contains("| `bench.py`:717 | news (example.org) |"),
+        "{plain}"
+    );
+    for suffix in [":717", " (example.org)"] {
+        assert!(
+            table
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| { span.content == suffix && span.style == palette.muted_style() })
+        );
+    }
+    for (source, expected) in [
+        (r"[docs](C:\src\_internal.rs#L42)", "docs (_internal.rs:42)"),
+        (
+            "[docs][ref]\n\n[ref]: C:\\src\\_internal.rs#L42",
+            "docs (_internal.rs:42)",
+        ),
+        (r#"[docs](<C:\my src\.config> "title")"#, "docs (.config)"),
+        ("[build recipe](Makefile:42)", "build recipe (Makefile:42)"),
+        ("[part-2.rs](src/part-2.rs#L2)", "part-2.rs:2"),
+        ("[part-L2.rs](src/part-L2.rs#L2)", "part-L2.rs:2"),
+        (r"[docs](src/a\(b\).rs)", "docs (a(b).rs)"),
+        ("[bench.py#L717C2](src/bench.py#L717C2)", "bench.py#L717C2"),
+        ("[bench.py:717](./bench.py#L717)", "bench.py:717"),
+        ("[line 717](./bench.py#L717)", "line 717 (bench.py)"),
+        ("[GitHub.com](https://github.com/path)", "GitHub.com"),
+        (
+            "[report](file:///a/my%20report.pdf)",
+            "report (my report.pdf)",
+        ),
+        ("[mail](mailto:user@example.org)", "mail"),
+        ("[call](tel:1234)", "call"),
+        ("[mybench.py](bench.py:717)", "mybench.py (bench.py:717)"),
+        ("[jump](#anchor)", "jump"),
+        ("[note](src/a.rs#L1", "[note](src/a.rs#L1"),
+        ("[note](src/a.rs#L1)", "note (a.rs:1)"),
+        ("`[note](a.rs)`", "`[note](a.rs)`"),
+        ("```\n[note](a.rs)\n```", "[note](a.rs)"),
+    ] {
+        assert_eq!(plain_text(&render(source)).trim(), expected, "{source}");
+    }
+    let image = "[![alt](img.png)](docs/page.md)";
+    assert_eq!(
+        render(image),
+        markdown_preview_text(&[image.into()], palette, Default::default())
+    );
+}

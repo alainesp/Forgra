@@ -867,6 +867,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "mermaid-text",
+ "percent-encoding",
  "portable-pty",
  "predicates",
  "pulldown-cmark",

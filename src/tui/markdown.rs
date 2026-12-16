@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 mod ansi;
 mod mermaid;
+mod reference;
 mod renderer;
 mod table;
 
@@ -63,6 +64,14 @@ impl MarkdownSourceLineSpan {
             end: self.end.max(other.end),
         }
     }
+}
+
+pub(super) fn assistant_markdown_text(
+    source: &str,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> Text<'static> {
+    renderer::MarkdownRenderer::new(palette, options).render_assistant(source)
 }
 
 pub(super) fn markdown_preview_text(

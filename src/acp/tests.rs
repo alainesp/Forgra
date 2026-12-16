@@ -26,6 +26,8 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         live: None,
         idle_timeout: None,
         opened: false,
+        continuation: None,
+        progress: Default::default(),
         snapshots: vec![],
         counts: vec![],
         usage_receipts: None,
@@ -57,6 +59,8 @@ fn test_turn<'a>(
 
 type ReplySender = oneshot::Sender<Value>;
 struct TestHost {
+    continuation: Option<String>,
+    progress: crate::agent_progress::Progress,
     live: Option<live_usage::LiveUsageHandle>,
     idle_timeout: Option<Duration>,
     opened: bool,
@@ -67,6 +71,17 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    async fn finish_prompt(&mut self, _: &mut String) -> Result<PromptAction> {
+        Ok(self
+            .continuation
+            .take()
+            .map_or(PromptAction::Complete, PromptAction::Continue))
+    }
+
+    fn progress(&mut self, update: crate::agent_progress::Update) {
+        self.progress.apply(update);
+    }
+
     fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
         self.live.clone()
     }
@@ -214,6 +229,43 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
         session.available_commands(),
         [("late".into(), String::new())]
     );
+}
+
+#[tokio::test]
+async fn agent_progress_resets_on_primary_continuation() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    host.continuation = Some("answer".into());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","used":42,"size":100}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","entries":[
+                {"content":"Ask","priority":"medium","status":"in_progress"}
+            ]}),
+        )
+        .await;
+        finish(&mut server, &primary, json!({"inputTokens":7})).await;
+        let next = server.read().await.unwrap();
+        assert_eq!(next["params"]["prompt"][0]["text"], "answer");
+        finish(&mut server, &next, json!({"inputTokens":3})).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert_eq!(result.unwrap().usage.tokens_read, 10);
+    assert_eq!(host.progress, Default::default());
 }
 
 #[tokio::test]
@@ -366,6 +418,18 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         second.send(json!({"choice":2})).unwrap();
         assert_eq!(server.read().await.unwrap()["id"], 102);
         let steering = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","entries":[
+                {"content":"Review","priority":"medium","status":"in_progress"}
+            ]}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","used":42,"size":100}),
+        )
+        .await;
         let live = json!({"sessionUpdate":"usage_update","promptId":steering["id"],"usage":{"inputTokens":8,"outputTokens":3,"model":"Claude Sonnet 4.6 (Thinking)"}});
         update(&mut server, live.clone()).await;
         update(&mut server, live).await;
@@ -381,6 +445,18 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
             json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}),
         )
         .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","promptId":original["id"],"entries":[]}),
+        )
+        .await;
+        server
+            .send(
+                json!({"method":"session/update","params":{"sessionId":"other",
+            "update":{"sessionUpdate":"usage_update","used":99,"size":100}}}),
+            )
+            .await
+            .unwrap();
         steer.send("last steer".into()).unwrap();
         let late = server.read().await.unwrap();
         steer.send("refused".into()).unwrap();
@@ -408,6 +484,8 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     .unwrap();
     let result = result.unwrap();
     assert!(host.opened);
+    assert_eq!(host.progress.context.unwrap().percent(), Some(42));
+    assert_eq!(host.progress.entries[0].text, "Review");
     assert_eq!(result.text, "done");
     assert_eq!(result.usage.tool_calls, 2);
     assert_eq!(result.usage.tokens_read, 8);
@@ -1070,6 +1148,7 @@ async fn live_usage_counts_unicode_and_merged_tools_without_changing_saved_repor
         script
     );
     let result = result.unwrap();
+    assert!(host.progress.context.is_none());
     assert_eq!(result.usage.tokens_read, 51);
     assert_eq!(result.usage.tokens_written, 0);
     assert_eq!(result.request_usage[1].output_tokens, 0);
@@ -2689,6 +2768,11 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
                 .await
                 .unwrap();
             let prompt = server.read().await.unwrap();
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","used":42,"size":100}),
+            )
+            .await;
             update(&mut server, completion(method)).await;
             update(&mut server, completion("live")).await;
             finish(&mut server, &prompt, Value::Null).await;
@@ -2702,6 +2786,10 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
             u64::from(!resume)
         );
         assert_eq!(host.events.len(), usize::from(!resume));
+        assert_eq!(
+            host.progress.context.map(|ctx| ctx.used),
+            resume.then_some(42)
+        );
         let saved = read_json::<Session>(&path).unwrap();
         assert!(saved.completed_compaction_ids.contains(method));
         assert!(saved.completed_compaction_ids.contains("live"));

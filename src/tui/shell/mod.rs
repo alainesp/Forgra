@@ -3,6 +3,7 @@ use super::*;
 // Impl-only shell behavior.
 mod actions;
 mod input;
+mod progress;
 mod render;
 mod tabs;
 

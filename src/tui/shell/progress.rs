@@ -1,0 +1,219 @@
+use super::*;
+use crate::agent_progress::{Context, Progress, Status};
+
+impl Context {
+    pub(in crate::tui) fn label(self) -> String {
+        match self.percent() {
+            Some(percent) => format!("Ctx {percent}%"),
+            None if self.used >= 1000 => format!("Ctx {}k", self.used / 1000),
+            None => format!("Ctx {}", self.used),
+        }
+    }
+
+    pub(in crate::tui) fn style(self, base: Style, palette: ThemePalette) -> Style {
+        match self.percent() {
+            Some(95..) => base.fg(palette.error),
+            Some(80..) => base.fg(palette.warning),
+            _ => base,
+        }
+    }
+}
+
+impl Progress {
+    pub(in crate::tui) fn count_label(&self) -> Option<String> {
+        let total = self.entries.len();
+        let done = self
+            .entries
+            .iter()
+            .filter(|e| e.status == Status::Completed)
+            .count();
+        (total > 0).then(|| format!("{done}/{total}"))
+    }
+
+    fn summary(&self, palette: ThemePalette) -> Line<'static> {
+        let base = Style::default().fg(palette.accent);
+        let mut spans = Vec::new();
+        if let Some(ctx) = self.context {
+            spans.push(Span::styled(ctx.label(), ctx.style(base, palette)));
+        }
+        if let Some(count) = self.count_label() {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" · "));
+            }
+            spans.push(Span::styled(format!("Checklist {count}"), base));
+            let mut active = self.entries.iter().filter(|e| e.status == Status::Active);
+            if let Some(first) = active.next() {
+                spans.push(Span::styled(format!(" · {}", first.text), base));
+                let more = active.count();
+                if more > 0 {
+                    spans.push(Span::styled(format!(" +{more}"), base));
+                }
+            }
+        }
+        Line::from(spans)
+    }
+
+    fn details(&self, icons: IconMode, palette: ThemePalette) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if let Some(ctx) = self.context {
+            let mut text = format!("Context window   {}", grouped(ctx.used));
+            if let (Some(cap), Some(percent)) = (ctx.capacity, ctx.percent()) {
+                text.push_str(&format!(" / {} tokens ({percent}%)", grouped(cap)));
+            } else {
+                text.push_str(" tokens");
+            }
+            lines.push(Line::styled(
+                text,
+                ctx.style(Style::default().fg(palette.text), palette),
+            ));
+        }
+        if let Some(count) = self.count_label() {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled(
+                format!("Checklist   {count}"),
+                Style::default().fg(palette.accent),
+            ));
+            for entry in &self.entries {
+                let (symbol, ascii, color) = match entry.status {
+                    Status::Completed => ("✓", "[x]", palette.muted),
+                    Status::Active => ("›", ">", palette.accent),
+                    Status::Pending => ("○", "[ ]", palette.text),
+                };
+                let icon = if icons == IconMode::Ascii {
+                    ascii
+                } else {
+                    symbol
+                };
+                lines.push(Line::styled(
+                    format!("  {icon} {}", entry.text),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::from("No progress reported"));
+        }
+        lines
+    }
+}
+
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut result = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result
+}
+
+impl TuiApp {
+    pub(super) fn tab_progress(&self, id: u64) -> Option<&Progress> {
+        match &self.tab_by_id(id)?.kind {
+            MainTabKind::ActiveTask(tab) => Some(&self.active_tasks.get(&tab.task_key?)?.progress),
+            MainTabKind::Task(tab) => Some(
+                self.active_task_key_for_task_id(tab.task_id)
+                    .map(|key| &self.active_tasks[&key].progress)
+                    .unwrap_or(&tab.progress),
+            ),
+            MainTabKind::CodexSession(tab) => Some(&tab.progress),
+            _ => None,
+        }
+    }
+
+    pub(in crate::tui) fn progress_content_area(&self, mut area: Rect, id: u64) -> Rect {
+        if area.height >= 2
+            && area.width > 0
+            && let Some(progress) = self.tab_progress(id)
+            && (progress.context.is_some() || !progress.entries.is_empty())
+        {
+            area.y += 1;
+            area.height -= 1;
+        }
+        area
+    }
+
+    pub(super) fn render_progress_summary(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        id: u64,
+    ) -> Rect {
+        let content = self.progress_content_area(area, id);
+        if content != area
+            && let Some(progress) = self.tab_progress(id)
+        {
+            let row = Rect { height: 1, ..area };
+            frame.render_widget(progress.summary(self.palette), row);
+            self.layout.progress_hits.push((row, id));
+        }
+        content
+    }
+
+    pub(super) fn progress_key(&mut self, key: KeyCode) {
+        let Some((_, scroll)) = &mut self.progress_dialog else {
+            return;
+        };
+        match key {
+            KeyCode::Esc => self.progress_dialog = None,
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = usize::MAX,
+            _ => {}
+        }
+    }
+
+    pub(super) fn render_progress_dialog(&mut self, frame: &mut Frame<'_>, root: Rect) {
+        let Some((id, offset)) = self.progress_dialog else {
+            return;
+        };
+        let Some(progress) = self.tab_progress(id) else {
+            self.progress_dialog = None;
+            return;
+        };
+        let area = centered_rect(76, 22, root);
+        let block = panel_block("Agent Progress", self.palette);
+        let inner = block.inner(area);
+        let lines = progress
+            .details(self.icon_mode, self.palette)
+            .iter()
+            .flat_map(|line| soft_wrap_line(line, inner.width.max(1)))
+            .collect::<Vec<_>>();
+        let offset = offset.min(lines.len().saturating_sub(inner.height as usize));
+        self.progress_dialog = Some((id, offset));
+        self.set_cursor_target(None);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        frame.render_widget(Paragraph::new(lines[offset..].to_vec()), inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_progress_context_thresholds() {
+        let palette = ThemePalette::default();
+        let base = palette.muted_style();
+        for (used, color) in [
+            (799, palette.muted),
+            (800, palette.warning),
+            (949, palette.warning),
+            (950, palette.error),
+        ] {
+            let ctx = Context {
+                used,
+                capacity: Some(1000),
+            };
+            assert_eq!(ctx.style(base, palette).fg, Some(color));
+        }
+    }
+}

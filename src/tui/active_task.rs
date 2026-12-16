@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct ActiveTask {
+    pub(super) progress: crate::agent_progress::Progress,
     pub(super) phase: ActiveTaskPhase,
     pub(super) worker_exited: bool,
     pub(super) cancellation_token: CancellationToken,
@@ -313,6 +314,7 @@ impl ActiveTask {
             detached,
             serial_predecessors: Vec::new(),
             log_tail: Vec::new(),
+            progress: Default::default(),
             semantic_transcript: ActiveTaskSemanticTranscriptState::new(),
             terminal: ActiveTaskTerminalState::new(terminal_size),
             live_answer_sender: None,

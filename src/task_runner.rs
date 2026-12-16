@@ -1556,7 +1556,9 @@ fn record_harness_invocation_event(
         }
     }
     // Auxiliary invocations (e.g. conflict resolution) belong to the live workflow step.
-    if let HarnessStreamEvent::RateLimit { step_id, .. } = &mut event {
+    if let HarnessStreamEvent::RateLimit { step_id, .. }
+    | HarnessStreamEvent::Progress { step_id, .. } = &mut event
+    {
         if step_id != invocation_step_id {
             return Ok(());
         }
@@ -3009,6 +3011,16 @@ impl TaskRunner {
             && step.artifact_format == StepArtifactFormat::Markdown;
 
         loop {
+            if step_started {
+                // A retry can fail before preflight reaches the provider.
+                forward_harness_event(
+                    control,
+                    HarnessStreamEvent::Progress {
+                        step_id: step.id.clone(),
+                        update: crate::agent_progress::Update::Reset,
+                    },
+                );
+            }
             self.stop_if_provider_rate_limited(
                 ProviderRateLimitRequest {
                     harness,
@@ -8586,7 +8598,8 @@ fn record_and_forward_batched_harness_events(
                     )?;
                 }
             }
-            HarnessStreamEvent::UserQuestion { .. }
+            HarnessStreamEvent::Progress { .. }
+            | HarnessStreamEvent::UserQuestion { .. }
             | HarnessStreamEvent::Eta { .. }
             | HarnessStreamEvent::RateLimit { .. }
             | HarnessStreamEvent::Usage { .. } => {}
@@ -8684,6 +8697,7 @@ fn record_and_forward_harness_event(
                 events,
             )?;
         }
+        progress @ HarnessStreamEvent::Progress { .. } => forward_harness_event(control, progress),
         immediate @ (HarnessStreamEvent::UserQuestion { .. }
         | HarnessStreamEvent::Eta { .. }
         | HarnessStreamEvent::RateLimit { .. }) => {
@@ -25993,8 +26007,9 @@ exit 1
             adapter.clone(),
         );
 
+        let (event_sender, mut events) = mpsc::unbounded_channel();
         let completed = runner
-            .start(
+            .start_controlled(
                 "implement_preflight",
                 WorkflowInput {
                     user_prompt: "test".into(),
@@ -26003,6 +26018,10 @@ exit 1
                     image_attachments: Vec::new(),
                 },
                 1,
+                TaskControl {
+                    event_sender: Some(event_sender),
+                    ..TaskControl::default()
+                },
             )
             .await
             .unwrap();
@@ -26012,6 +26031,18 @@ exit 1
             adapter.calls(),
             ["plan", "implement", "implement", "implement"]
         );
+        let resets = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    TaskEvent::Harness(HarnessStreamEvent::Progress {
+                        step_id,
+                        update: crate::agent_progress::Update::Reset,
+                    }) if step_id == "implement"
+                )
+            })
+            .count();
+        assert_eq!(resets, 2);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

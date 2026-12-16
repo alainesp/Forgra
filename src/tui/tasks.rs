@@ -2390,6 +2390,7 @@ impl TuiApp {
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
                     active.task_dir = Some(task_dir);
+                    active.progress = Default::default();
                     active.eta_deadline = None;
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
@@ -2434,6 +2435,7 @@ impl TuiApp {
                     });
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.task_id = Some(task_id);
+                    active.progress = Default::default();
                     active.eta_deadline = None;
                     active.rate_limit_started_at = None;
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
@@ -2454,6 +2456,19 @@ impl TuiApp {
                     tab.task_id = Some(task_id);
                 }
                 self.request_workflow_refresh(worktree.is_some());
+                return;
+            }
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Progress {
+                step_id,
+                update,
+            }) => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key)
+                    && active.phase == ActiveTaskPhase::Running
+                    && !active.worker_exited
+                    && active.semantic_transcript.accepts_step(&step_id)
+                {
+                    active.progress.apply(update);
+                }
                 return;
             }
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Eta {
@@ -2970,6 +2985,7 @@ impl TuiApp {
             MainTabKind::ActiveTask(tab) => tab.task_id,
             _ => None,
         };
+        let content = self.progress_content_area(content, tab_id);
         let (content, _) = task_output_notice(content, id.and_then(|id| self.recent_task(id)));
         let area = match task_output_split_layout(content) {
             Some((_, content)) => content,
@@ -3153,7 +3169,8 @@ fn task_event_is_batchable(event: &TaskEvent) -> bool {
     matches!(
         event,
         TaskEvent::Harness(
-            crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
+            crate::harness_adapters::HarnessStreamEvent::Progress { .. }
+                | crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
                 | crate::harness_adapters::HarnessStreamEvent::Stderr { .. }
                 | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
                 | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
@@ -3175,6 +3192,18 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
             step_id,
             event,
         }) => step_id.len().saturating_add(event.body().len()),
+        TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Progress {
+            step_id,
+            update,
+        }) => {
+            step_id.len()
+                + match update {
+                    crate::agent_progress::Update::Checklist(items) => {
+                        items.iter().map(|item| item.text.len()).sum()
+                    }
+                    _ => 0,
+                }
+        }
         TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage {
             step_id, ..
         }) => step_id
@@ -3297,6 +3326,7 @@ impl TaskTab {
     pub(super) fn output(task_id: Uuid) -> Self {
         Self {
             task_id,
+            progress: Default::default(),
             output: TaskOutputViewState::saved_default(),
         }
     }

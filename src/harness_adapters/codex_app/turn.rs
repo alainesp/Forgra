@@ -57,6 +57,15 @@ async fn report_effort_warning(
     append_stderr(request, stderr, &note).await
 }
 
+fn emit_progress(request: &HarnessRequest, update: crate::agent_progress::Update) {
+    if let Some(sender) = &request.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::Progress {
+            step_id: request.step_id.clone(),
+            update,
+        });
+    }
+}
+
 pub(super) async fn run_codex_app_server_turn(
     request: &mut HarnessRequest,
     original_prompt: &mut String,
@@ -66,6 +75,7 @@ pub(super) async fn run_codex_app_server_turn(
     deadline: Option<tokio::time::Instant>,
     retained_usage: (StepUsageMetrics, Vec<RequestUsageRecord>),
 ) -> Result<CodexAppServerTurnResult> {
+    emit_progress(request, crate::agent_progress::Update::Reset);
     let CodexStartedTurn {
         mut client,
         thread_id,
@@ -553,6 +563,11 @@ async fn handle_codex_turn_message(
             } else if runtime.rate_limited && ends_rate_limit_wait(&method, &params) {
                 runtime.set_rate_limit(None);
             }
+            if let Some(update) =
+                crate::agent_progress::codex(&method, &params, runtime.thread_id, runtime.turn_id)
+            {
+                emit_progress(runtime.request, update);
+            }
             if let Some(usage) = runtime.usage_tracker.observe_notification(&method, &params) {
                 emit_usage_snapshot(
                     runtime.request,
@@ -564,6 +579,12 @@ async fn handle_codex_turn_message(
                 .compaction_notice_tracker
                 .observe_notification(&method, &params)
             {
+                if key.matches(runtime.thread_id, runtime.turn_id) {
+                    emit_progress(
+                        runtime.request,
+                        crate::agent_progress::Update::Context(None),
+                    );
+                }
                 emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
             }
             runtime
@@ -571,7 +592,11 @@ async fn handle_codex_turn_message(
                 .observe(&method, &params, runtime.thread_id, runtime.turn_id);
             if method == "thread/settings/updated" {
                 let model = effective_model_from_settings(&params);
-                if model.is_some() {
+                if model.is_some() && model != runtime.actual_invocation.model {
+                    emit_progress(
+                        runtime.request,
+                        crate::agent_progress::Update::Context(None),
+                    );
                     runtime.actual_invocation.model = model.clone();
                 }
                 let service_tier = effective_service_tier_from_settings(&params);
@@ -964,6 +989,7 @@ async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value
     *runtime.final_message = CodexFinalMessageTracker::default();
     runtime.last_activity = tokio::time::Instant::now();
     *runtime.evidence = Evidence::started(&started, runtime.thread_id);
+    emit_progress(runtime.request, crate::agent_progress::Update::Reset);
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);
     merge_turn_selection(

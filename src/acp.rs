@@ -352,6 +352,9 @@ pub(crate) trait Host {
     async fn delivery(&mut self, _id: uuid::Uuid, _state: Delivery) -> Result<()> {
         Ok(())
     }
+
+    fn progress(&mut self, _update: crate::agent_progress::Update) {}
+
     fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
         None
     }
@@ -958,8 +961,16 @@ fn prompt_blocks(text: &str, images: &[HarnessImageAttachment]) -> Result<Vec<Va
     Ok(prompt)
 }
 
+fn current_prompt_update(update: &Value, outstanding: &BTreeMap<u64, PromptKind>) -> bool {
+    !outstanding.is_empty()
+        && update
+            .get("promptId")
+            .is_none_or(|id| id.as_u64().is_some_and(|id| outstanding.contains_key(&id)))
+}
+
 async fn handle_compaction(
     message: &Value,
+    outstanding: &BTreeMap<u64, PromptKind>,
     turn: &Turn<'_>,
     session: &mut Session,
     usage: &mut TurnUsage,
@@ -978,6 +989,9 @@ async fn handle_compaction(
     };
     if session.completed_compaction_ids.contains(id) {
         return Ok(());
+    }
+    if current_prompt_update(&params["update"], outstanding) {
+        host.progress(crate::agent_progress::Update::Context(None));
     }
 
     // Leave partial lines buffered so redaction still spans message chunks.
@@ -1034,6 +1048,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
     let mut calls = BTreeMap::<String, Value>::new();
     let mut assistant_message = None::<String>;
+    host.progress(crate::agent_progress::Update::Reset);
+    let mut progress_model = session
+        .model_label(turn.options.model.as_deref())
+        .map(str::to_owned);
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut steers = BTreeMap::new();
     let mut idle_recoveries = 0;
@@ -1095,6 +1113,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         last_activity = tokio::time::Instant::now();
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
+                if kind == PromptKind::Primary {
+                    host.progress(crate::agent_progress::Update::Reset);
+                }
                 let (submission, blocks) = match steer {
                     Some((id, blocks)) => (Some(id), blocks),
                     None => (None, prompt_blocks(&input, &[])?),
@@ -1129,8 +1150,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 while !outstanding_prompts.is_empty()
                     && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
                 {
-                    handle_compaction(&message, &turn, &mut session, &mut usage, &mut result, host)
-                        .await?;
+                    handle_compaction(
+                        &message,
+                        &outstanding_prompts,
+                        &turn,
+                        &mut session,
+                        &mut usage,
+                        &mut result,
+                        host,
+                    )
+                    .await?;
                     usage.observe_message(&message, &outstanding_prompts, &session);
                     if message.get("method").is_none()
                         && let Some(id) = message["id"].as_u64()
@@ -1156,7 +1185,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
             }
             TurnEvent::Message(mut msg) => {
-                handle_compaction(&msg, &turn, &mut session, &mut usage, &mut result, host).await?;
+                handle_compaction(
+                    &msg,
+                    &outstanding_prompts,
+                    &turn,
+                    &mut session,
+                    &mut usage,
+                    &mut result,
+                    host,
+                )
+                .await?;
                 usage.observe_message(&msg, &outstanding_prompts, &session);
                 let Some(method) = msg["method"].as_str() else {
                     if let Some(reply_id) = msg["id"].as_u64()
@@ -1245,6 +1283,22 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     }
                 } else if method == "session/update" {
                     let u = &params["update"];
+                    let current = current_prompt_update(u, &outstanding_prompts);
+                    if current {
+                        if u["sessionUpdate"] == "usage_update"
+                            && let Some(model) =
+                                u["usage"]["model"].as_str().filter(|s| !s.is_empty())
+                        {
+                            let label = session.option_label("model", model).unwrap_or(model);
+                            if progress_model.as_deref().is_some_and(|old| old != label) {
+                                host.progress(crate::agent_progress::Update::Context(None));
+                            }
+                            progress_model = Some(label.to_owned());
+                        }
+                        if let Some(update) = crate::agent_progress::acp(u) {
+                            host.progress(update);
+                        }
+                    }
                     match u["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") => {
                             if let Some(s) = u
@@ -1291,6 +1345,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         }
                         Some("config_option_update") => {
                             session.config = u["configOptions"].clone();
+                            if current
+                                && let Some(model) = session.model_label(None)
+                                && progress_model.as_deref() != Some(model)
+                            {
+                                progress_model = Some(model.to_owned());
+                                host.progress(crate::agent_progress::Update::Context(None));
+                            }
                             usage.observe_model(u, &outstanding_prompts, &session);
                             save_session(&turn, host, &session)?;
                         }

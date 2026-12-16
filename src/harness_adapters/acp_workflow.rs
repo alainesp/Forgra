@@ -552,6 +552,15 @@ impl Host for WorkflowHost<'_> {
         }
         Ok(())
     }
+    fn progress(&mut self, update: crate::agent_progress::Update) {
+        if let Some(sender) = &self.request.execution.output.event_sender {
+            let _ = sender.send(HarnessStreamEvent::Progress {
+                step_id: self.request.step_id.clone(),
+                update,
+            });
+        }
+    }
+
     async fn usage(
         &mut self,
         usage: crate::artifacts::StepUsageMetrics,

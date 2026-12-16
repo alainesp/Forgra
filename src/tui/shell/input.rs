@@ -77,6 +77,10 @@ impl TuiApp {
             self.handle_task_label_editor_key(key);
             return Ok(false);
         }
+        if self.progress_dialog.is_some() {
+            self.progress_key(key.code);
+            return Ok(false);
+        }
         if self.command_palette.is_some() {
             self.handle_command_palette_key(key, app_tx);
             return Ok(false);
@@ -169,6 +173,9 @@ impl TuiApp {
         if self.task_label_editor.is_some() {
             self.clear_transient_overlays();
             self.handle_task_label_editor_paste(text);
+            return Ok(());
+        }
+        if self.progress_dialog.is_some() {
             return Ok(());
         }
         if self.command_palette.is_some() {
@@ -626,6 +633,28 @@ impl TuiApp {
                 _ => {}
             }
             return Ok(false);
+        }
+        if self.select_visible_modal_dialog().is_none() {
+            if self.progress_dialog.is_some() {
+                match mouse.kind {
+                    MouseEventKind::ScrollDown => self.progress_key(KeyCode::Down),
+                    MouseEventKind::ScrollUp => self.progress_key(KeyCode::Up),
+                    _ => {}
+                }
+                return Ok(false);
+            }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && !self.non_footer_transient_overlay_open()
+                && self.harness_limits_overlay.is_none()
+                && let Some((_, id)) = self
+                    .layout
+                    .progress_hits
+                    .iter()
+                    .find(|(area, _)| point_in_rect(mouse.column, mouse.row, *area))
+            {
+                self.progress_dialog = Some((*id, 0));
+                return Ok(false);
+            }
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right)

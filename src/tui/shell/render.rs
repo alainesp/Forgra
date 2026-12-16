@@ -469,6 +469,7 @@ impl TuiApp {
         {
             self.harness_limits_overlay = None;
         }
+        self.render_progress_dialog(frame, root);
         if self.command_palette.is_some() {
             self.set_cursor_target(None);
             self.render_command_palette(frame, root);
@@ -511,7 +512,8 @@ impl TuiApp {
     }
 
     pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
-        self.command_palette.is_some()
+        self.progress_dialog.is_some()
+            || self.command_palette.is_some()
             || self.task_label_editor.is_some()
             || self.branch_picker.is_some()
             || self.settings.popover.is_some()
@@ -1041,6 +1043,7 @@ impl TuiApp {
             return;
         };
 
+        let area = self.render_progress_summary(frame, area, tab_id);
         if let MainTabKind::BacklogDetail(detail) = &self.tabs[index].kind {
             let item = self
                 .backlog_items

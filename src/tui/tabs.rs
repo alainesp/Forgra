@@ -56,6 +56,7 @@ pub(super) struct BacklogDetailTab {
 
 #[derive(Debug, Clone)]
 pub(super) struct TaskTab {
+    pub(super) progress: crate::agent_progress::Progress,
     pub(super) task_id: Uuid,
     pub(super) output: TaskOutputViewState,
 }

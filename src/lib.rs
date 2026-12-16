@@ -1,4 +1,5 @@
 pub(crate) mod acp;
+pub mod agent_progress;
 mod antigravity_limits;
 pub mod artifacts;
 pub mod automation;

@@ -45,7 +45,7 @@ Active task and queue projections reconcile external changes every 500 ms. Idle 
 
 Each task projection is keyed by task-metadata and harness-audit signatures and the current pricing period. Every execution audit is loaded at most once for a matching generation, and total cost, per-step cost, and context-window compactions are derived in that pass. Dashboard cards and grid layouts are cached by projection generations, current in-memory runtime state, width, and icon mode. Elapsed and idle displays derive from timestamps already in memory. Dashboard animation ticks are scheduled only while a Dashboard pane is visible.
 
-Antigravity workflows, chats and Ask follow-ups show an inline `Context compacted` notice when the ACP provider reports a completed compaction. Forgra counts each compaction ID once per saved session, including across restarts. Completions received while opening or configuring a session are remembered silently. Workflow cards show `ctx N` and usage summaries include the count. Chats save the count with the turn and keep their dashboard cards unchanged. Providers that send no completion notifications show no notices. Changes in token usage, context occupancy or assistant text never trigger a notice.
+Antigravity workflows, chats and Ask follow-ups show an inline `Context compacted` notice when the ACP provider reports a completed compaction. Forgra counts each compaction ID once per saved session, including across restarts. Completions received while opening or configuring a session are remembered silently. Workflow cards show `Compactions N` and usage summaries include the count. Chats save the count with the turn and omit it from their Dashboard cards. Providers that send no completion notifications show no notices. Changes in token usage, context occupancy or assistant text never trigger a notice.
 
 When Codex automatically retries HTTP 429 during a workflow step, the card replaces its idle label with a warning-colored `↻ Rate limited · 0s`. The timer advances once per second from the first retry, even across further 429s, heartbeats, diagnostics, and usage updates. Reasoning, assistant or plan output, tool activity, a question, or the end of the turn, step, or task clears the warning. The running status, step animation, and border keep their usual appearance.
 
@@ -165,6 +165,16 @@ For each provider, Forgra matches the unfinished steps to successful runs of the
 Running steps and continuing user questions get credit for the current attempt. If a step consistently costs $10 and has already used $8, Forgra reserves $2. A fresh retry or rework reserves the full $10. Completed and skipped steps need no further reservation. Even if continuing progress covers every sample, active work alone can still trigger a warning.
 
 Each estimate requires at least five samples. Forgra tries the last 90 days first, then all available history. If too few runs cover all relevant steps, it uses whole runs of the same workflow, then whole runs across the provider. It deducts completed work and continuing progress once from each whole-run sample. Without enough history or a usable [provider allowance](#provider-quotas), Forgra cannot warn for that provider.
+
+### Agent Progress
+
+Running Dashboard cards show `Ctx 62% · List 2/5` when space allows. A grouped card follows the displayed child. Narrow cards drop the list first, then context. `Compactions 2` counts completed compactions separately and shortens to `Cmp 2` on narrow cards.
+
+In a workflow or chat tab, click the progress line or choose **Agent Progress** in the command palette. The line shows completed items out of the total, the first active item and `+N` for other active items. The read-only dialog shows exact token counts and the ordered checklist. Use the arrow keys, Page Up, Page Down, Home, End or the mouse wheel to scroll. Escape closes it.
+
+Context uses the provider’s last reported window usage. The warning color starts at 80% and the critical color at 95%. Neither threshold triggers an action. Without a positive capacity, the line shows a token count such as `Ctx 42k`. Missing readings stay hidden. Some versions of Antigravity may never send a structured checklist.
+
+Readings belong to the running task or chat and survive detaching its view. A new step, attempt or turn clears both. A confirmed compaction or model change clears context until another reading arrives. An open tab keeps the final snapshot, including when a workflow switches to artifacts. Closing that tab discards the snapshot. Reopening saved output or restarting Forgra does not reconstruct it.
 
 ### Implement estimates
 

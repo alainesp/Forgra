@@ -127,6 +127,9 @@ impl DashboardTaskFeed {
 
 #[derive(Debug, Clone)]
 struct DashboardAggregateMetadata {
+    context: Option<crate::agent_progress::Context>,
+    checklist: Option<String>,
+    compactions: u64,
     parts: Vec<DashboardAggregateMetadataPart>,
 }
 
@@ -303,7 +306,20 @@ impl<'a> DashboardRecentCardSnapshot<'a> {
 
 impl DashboardAggregateMetadata {
     fn from_parts(parts: Vec<DashboardAggregateMetadataPart>) -> Self {
-        Self { parts }
+        Self {
+            parts,
+            context: None,
+            checklist: None,
+            compactions: 0,
+        }
+    }
+
+    fn with_progress(mut self, progress: Option<&crate::agent_progress::Progress>) -> Self {
+        if let Some(progress) = progress {
+            self.context = progress.context;
+            self.checklist = progress.count_label();
+        }
+        self
     }
 
     #[cfg(test)]
@@ -978,6 +994,7 @@ impl TuiApp {
         }
         for (task_key, active) in &self.active_tasks {
             task_key.hash(&mut hasher);
+            active.progress.hash(&mut hasher);
             active.task_id.hash(&mut hasher);
             format!("{:?}", active.phase).hash(&mut hasher);
             active.pending_live_question.is_some().hash(&mut hasher);
@@ -1002,6 +1019,12 @@ impl TuiApp {
             session.id.hash(&mut hasher);
             format!("{:?}", session.status).hash(&mut hasher);
             session.turns.len().hash(&mut hasher);
+        }
+        for tab in &self.tabs {
+            if let MainTabKind::CodexSession(chat) = &tab.kind {
+                chat.session_id.hash(&mut hasher);
+                chat.progress.hash(&mut hasher);
+            }
         }
         self.modal_dialog_reveal_override.hash(&mut hasher);
         self.composer.prompt.trim().is_empty().hash(&mut hasher);
@@ -1622,7 +1645,8 @@ impl TuiApp {
                 DashboardAggregateMetadataPart::muted(
                     interactive_session_cost_summary(record).text(),
                 ),
-            ]),
+            ])
+            .with_progress(self.session_progress(record.id)),
             running,
             done,
             actions: if running {
@@ -1633,6 +1657,13 @@ impl TuiApp {
             steps: interactive_session_step_summaries(record, now),
             synthetic_step_state: Some(interactive_session_step_state(record.status)),
         }
+    }
+
+    fn session_progress(&self, id: Uuid) -> Option<&crate::agent_progress::Progress> {
+        self.tabs.iter().find_map(|tab| match &tab.kind {
+            MainTabKind::CodexSession(chat) if chat.session_id == id => Some(&chat.progress),
+            _ => None,
+        })
     }
 
     fn dashboard_active_task_cards(
@@ -1685,7 +1716,8 @@ impl TuiApp {
                             None => {
                                 dashboard_aggregate_metadata("0s".into(), "$--".into(), retry, 0)
                             }
-                        },
+                        }
+                        .with_progress(Some(&active.progress)),
                         running: dashboard_active_card_running(recent),
                         done: false,
                         actions: self.dashboard_actions_for_active(
@@ -1816,18 +1848,28 @@ impl TuiApp {
                     .and_then(|(_, active)| active.eta_deadline),
                 action_selection: snapshot.action_selection,
                 queued_active_fallback: false,
-                aggregate_metadata: self.dashboard_card_aggregate_metadata(
-                    snapshot.parent,
-                    snapshot.display,
-                    now,
-                    indexes
-                        .active_for_run(snapshot.display.metadata.id)
-                        .filter(|_| feed == DashboardTaskFeed::Dashboard)
-                        .and_then(|(_, active)| {
-                            self.dashboard_rate_limit_metadata(active, Some(snapshot.display))
-                        }),
-                    indexes,
-                ),
+                aggregate_metadata: self
+                    .dashboard_card_aggregate_metadata(
+                        snapshot.parent,
+                        snapshot.display,
+                        now,
+                        indexes
+                            .active_for_run(snapshot.display.metadata.id)
+                            .filter(|_| feed == DashboardTaskFeed::Dashboard)
+                            .and_then(|(_, active)| {
+                                self.dashboard_rate_limit_metadata(active, Some(snapshot.display))
+                            }),
+                        indexes,
+                    )
+                    .with_progress(
+                        indexes
+                            .active_for_run(snapshot.display.metadata.id)
+                            .map(|(_, active)| &active.progress)
+                            .or_else(|| {
+                                self.ask_for_task(snapshot.display.metadata.id)
+                                    .and_then(|chat| self.session_progress(chat.id))
+                            }),
+                    ),
                 running: replying || snapshot.display.metadata.status == TaskStatus::Running,
                 done,
                 actions,
@@ -3607,6 +3649,11 @@ fn dashboard_card_content_width(card: &DashboardCard, mode: IconMode) -> usize {
         )
         + 2
         + card.aggregate_metadata.display_width()
+        // Keep the original three-letter counter budget for card layout.
+        + match card.aggregate_metadata.compactions {
+            0 => 0,
+            count => display_width(&format!("  Cmp {count}")),
+        }
         + 2
         + display_width(&card.status);
     let non_favorite_action_count = card
@@ -4094,12 +4141,9 @@ fn dashboard_aggregate_metadata(
     if let Some(idle) = idle {
         parts.push(idle);
     }
-    if compactions > 0 {
-        parts.push(DashboardAggregateMetadataPart::muted(format!(
-            "ctx {compactions}"
-        )));
-    }
-    DashboardAggregateMetadata::from_parts(parts)
+    let mut metadata = DashboardAggregateMetadata::from_parts(parts);
+    metadata.compactions = compactions;
+    metadata
 }
 
 fn dashboard_active_task_idle_metadata(
@@ -5366,6 +5410,41 @@ fn dashboard_status_metadata(
         DashboardStyledTextSegment::new("  ", style),
     ];
     segments.extend(metadata.styled_segments(style, palette));
+    if metadata.compactions > 0 {
+        let used = dashboard_styled_segments_display_width(&segments);
+        for label in ["Compactions", "Cmp"] {
+            let text = format!("{label} {}", metadata.compactions);
+            if used + 2 + display_width(&text) <= width {
+                segments.push(DashboardStyledTextSegment::new("  ", style));
+                segments.push(DashboardStyledTextSegment::new(text, style));
+                break;
+            }
+        }
+    }
+    if card.running {
+        let mut used = dashboard_styled_segments_display_width(&segments);
+        if let Some(context) = metadata.context {
+            let label = format!("  {}", context.label());
+            used += display_width(&label);
+            if used <= width {
+                segments.push(DashboardStyledTextSegment::new(
+                    label,
+                    context.style(style, palette),
+                ));
+            }
+        }
+        if let Some(count) = &metadata.checklist {
+            let separator = if metadata.context.is_some() {
+                " · "
+            } else {
+                "  "
+            };
+            let label = format!("{separator}List {count}");
+            if used + display_width(&label) <= width {
+                segments.push(DashboardStyledTextSegment::new(label, style));
+            }
+        }
+    }
     segments
 }
 
@@ -6342,10 +6421,30 @@ mod tests {
                 Some(DashboardAggregateMetadataPart::rate_limit(mode, 64)),
                 2,
             );
+            card.actions.clear();
+            card.steps.clear();
+            let compact_width = dashboard_card_content_width(&card, mode);
+            card.aggregate_metadata.compactions = 0;
+            assert_eq!(
+                compact_width,
+                dashboard_card_content_width(&card, mode) + display_width("  ctx 2")
+            );
+            card.aggregate_metadata.compactions = 2;
+            card.aggregate_metadata.context = Some(crate::agent_progress::Context {
+                used: 95,
+                capacity: Some(100),
+            });
+            card.aggregate_metadata.checklist = Some("2/5".into());
+            let wide = dashboard_status_line(&card, 110, status, palette.muted_style(), palette);
+            assert!(wide.to_string().contains("Ctx 95% · List 2/5"));
             let full = format!("{icon} Rate limited · 1m04s");
             let short = format!("{icon} 429 · 1m04s");
             for (left, indicator) in [
-                (format!("  {id}  19m14s  $1.75  {full}  ctx 2"), &full),
+                (
+                    format!("  {id}  19m14s  $1.75  {full}  Compactions 2"),
+                    &full,
+                ),
+                (format!("  {id}  19m14s  $1.75  {full}  Cmp 2"), &full),
                 (format!("  {id}  19m14s  $1.75  {full}"), &full),
                 (format!("  {id}  19m14s  {full}"), &full),
                 (format!("  {id}  {full}"), &full),
@@ -6476,9 +6575,9 @@ mod tests {
             .collect::<String>();
 
         assert_eq!(display_width(&text), 80);
-        assert!(text.starts_with("  --------  12m  $1.75  idle 3m  ctx 2"));
+        assert!(text.starts_with("  --------  12m  $1.75  idle 3m  Compactions 2"));
         assert!(text.ends_with("RUNNING"));
-        for expected in ["--------", "12m", "$1.75", "ctx 2"] {
+        for expected in ["--------", "12m", "$1.75", "Compactions 2"] {
             let span = line
                 .spans
                 .iter()

@@ -219,7 +219,8 @@ impl TuiBacklogMessage {
 fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
     match event {
         TaskEvent::Harness(
-            crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
+            crate::harness_adapters::HarnessStreamEvent::Progress { .. }
+            | crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
             | crate::harness_adapters::HarnessStreamEvent::Stderr { .. }
             | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
             | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
@@ -939,24 +940,23 @@ impl TuiApp {
     }
 
     pub(super) fn replace_active_task_tab(&mut self, task_key: TaskKey, task_id: Uuid) {
-        let Some(tab_id) = self
-            .active_tasks
-            .get(&task_key)
-            .and_then(|active| active.tab_id)
-        else {
+        self.save_live_transcript_view(task_key);
+        let Some(active) = self.active_tasks.get(&task_key) else {
             return;
         };
-        self.save_live_transcript_view(task_key);
-        if let Some(tab) = self.tab_mut_by_id(tab_id) {
-            let replacement = match &tab.kind {
-                MainTabKind::ActiveTask(active) => {
+        for tab in &mut self.tabs {
+            match &mut tab.kind {
+                MainTabKind::ActiveTask(view) if view.task_key == Some(task_key) => {
                     let mut run = TaskTab::output(task_id);
-                    run.output = active.output.clone();
-                    run
+                    run.progress = active.progress.clone();
+                    run.output = view.output.clone();
+                    tab.kind = MainTabKind::Task(run);
                 }
-                _ => TaskTab::output(task_id),
-            };
-            tab.kind = MainTabKind::Task(replacement);
+                MainTabKind::Task(run) if run.task_id == task_id => {
+                    run.progress = active.progress.clone();
+                }
+                _ => {}
+            }
         }
     }
 

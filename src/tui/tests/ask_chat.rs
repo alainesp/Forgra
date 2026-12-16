@@ -732,9 +732,14 @@ async fn failed_resume_replaces_worker_and_interruption_preserves_final_watermar
         app.codex_session_tab_mut_by_id(tab).unwrap().thread_id = Some(thread.into());
         app.submit_focused_codex_session_turn(codex_launch_options(prompt), &tx);
         let mut interrupted = false;
+        let mut readings = Vec::new();
         while codex_session_tab_ref(&app, tab).status.is_running() {
             let msg = receive_tui_message(&mut rx).await;
             app.handle_tui_message_with_sender(msg, &tx);
+            let context = codex_session_tab_ref(&app, tab).progress.context;
+            if readings.last().copied().flatten() != context {
+                readings.push(context);
+            }
             if prompt == "interrupt-me"
                 && !interrupted
                 && app
@@ -752,6 +757,15 @@ async fn failed_resume_replaces_worker_and_interruption_preserves_final_watermar
             }
         }
         assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        if prompt == "terminal-only" {
+            let percentages: Vec<_> = readings
+                .into_iter()
+                .map(|reading| reading.and_then(|ctx| ctx.percent()))
+                .collect();
+            assert_eq!(percentages, [Some(80), None, Some(30), None, Some(42)]);
+            let progress = &codex_session_tab_ref(&app, tab).progress;
+            assert_eq!(progress.entries[0].text, "Check output");
+        }
     }
     let chat = key.load(&root).unwrap().unwrap();
     assert_eq!(chat.ask.unwrap().notices.len(), 2);

@@ -58,6 +58,13 @@ impl Host for ChatHost<'_> {
         Ok(())
     }
 
+    fn progress(&mut self, update: crate::agent_progress::Update) {
+        let _ = self.context.app_tx.send(codex_session_event_message(
+            self.context.identity,
+            CodexSessionEvent::Progress(update),
+        ));
+    }
+
     async fn usage(
         &mut self,
         usage: StepUsageMetrics,

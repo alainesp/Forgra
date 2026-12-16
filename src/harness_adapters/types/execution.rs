@@ -36,6 +36,10 @@ pub enum EtaUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessStreamEvent {
+    Progress {
+        step_id: String,
+        update: crate::agent_progress::Update,
+    },
     Eta {
         step_id: String,
         update: EtaUpdate,

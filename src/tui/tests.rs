@@ -899,6 +899,28 @@ fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
     app.open_or_focus_active_task_output(second_key);
     app.close_active_tab();
     assert!(app.active_tasks[&second_key].detached);
+    // Leave enough spare width on the card for optional readings.
+    for child in &mut app.recent_tasks[1..] {
+        child.metadata.labels = vec![
+            "implementation".into(),
+            "verification".into(),
+            "review".into(),
+        ];
+    }
+    for (task_key, step, used) in [(first_key, "done", 42), (second_key, "current", 63)] {
+        app.handle_task_event(
+            task_key,
+            TaskEvent::Harness(HarnessStreamEvent::Progress {
+                step_id: step.into(),
+                update: crate::agent_progress::Update::Context(Some(
+                    crate::agent_progress::Context {
+                        used,
+                        capacity: Some(100),
+                    },
+                )),
+            }),
+        );
+    }
     send(&mut app, second_key, "current", Instant::now());
     assert!(!render_to_text(&mut app, 180, 40).contains("ETA "));
     send(
@@ -910,9 +932,13 @@ fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
     let text = render_to_text(&mut app, 180, 40);
     assert_eq!(text.matches("ETA ").count(), 1, "{text}");
     assert!(text.contains("ETA ~12m"), "{text}");
+    assert!(text.contains("Ctx 42%"), "{text}");
+    assert!(!text.contains("Ctx 63%"));
     app.active_tasks.remove(&first_key);
     app.recent_tasks[1].metadata.status = TaskStatus::Completed;
-    assert!(render_to_text(&mut app, 180, 40).contains("ETA overdue"));
+    let text = render_to_text(&mut app, 180, 40);
+    assert!(text.contains("ETA overdue"));
+    assert!(text.contains("Ctx 63%"), "{text}");
     send_step_started(&mut app, second_key, id);
     send(&mut app, second_key, "current", Instant::now());
     assert!(app.active_tasks[&second_key].eta_deadline.is_none());
@@ -3915,8 +3941,11 @@ fn dashboard_card_aggregate_cost_and_ctx_use_harness_audit_data() {
 
     let text = render_to_text(&mut app, 150, 28);
 
-    assert!(text.contains(&format!("{}  1m04s  ~$1.75  ctx 2", short_task_id(task_id))));
-    assert!(!text.contains("ctx 99"));
+    assert!(
+        text.contains(&format!("{}  1m04s  ~$1.75  Cmp 2", short_task_id(task_id))),
+        "{text}"
+    );
+    assert!(!text.contains("Cmp 99"));
 }
 
 #[test]
@@ -53806,6 +53835,10 @@ fn codex_session_clicking_outside_transcript_clears_selection() {
     clear_startup_tab(&mut app);
     let mut session = codex_session_stub("Codex session");
     session.transcript = vec!["selected transcript".to_owned()];
+    session.progress.context = Some(crate::agent_progress::Context {
+        used: 800,
+        capacity: Some(1000),
+    });
     app.focus_pane = FocusPane::Main;
     app.push_tab(MainTabKind::CodexSession(Box::new(session)));
     render_to_text(&mut app, 100, 24);
@@ -54310,7 +54343,12 @@ fn codex_running_composer_enter_enqueues_prompt_without_rendering_until_turn_sta
         let MainTabKind::CodexSession(session) = active_tab_kind_mut(&mut app).unwrap() else {
             panic!("expected Codex session tab");
         };
+        session.progress.context = Some(crate::agent_progress::Context {
+            used: 42,
+            capacity: None,
+        });
         prepare_next_queued_codex_session_turn(tab_id, session).expect("queued turn");
+        assert_eq!(session.progress, Default::default());
     }
     let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("> next prompt"), "{text}");
@@ -54839,6 +54877,7 @@ fn steering_survives_stop_and_picker_protects_draft() {
                         commands: Default::default(),
                         images: None,
                         last_session_usd: None,
+                        completed_compaction_ids: Default::default(),
                     },
                 },
             );
@@ -58789,6 +58828,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         .join("stub-codex-session.jsonl");
     let (tx, _rx) = mpsc::unbounded_channel();
     CodexSessionTab {
+        progress: Default::default(),
         is_draft: false,
         pending_first_send: None,
         ask: None,
@@ -63539,4 +63579,139 @@ fn test_channels() -> (
     let (app_tx, _) = mpsc::unbounded_channel();
     let (log_tx, _) = mpsc::unbounded_channel();
     (app_tx, log_tx)
+}
+
+#[test]
+fn agent_progress_dialog_is_live_and_turn_scoped() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
+        "Chat",
+    ))));
+    let send = |app: &mut TuiApp, generation, update| {
+        app.handle_codex_session_event_with_sender(
+            id,
+            generation,
+            CodexSessionEvent::Progress(update),
+            None,
+        );
+    };
+    send(
+        &mut app,
+        1,
+        Update::Context(Some(Context {
+            used: 169240,
+            capacity: Some(272000),
+        })),
+    );
+    send(
+        &mut app,
+        1,
+        Update::Checklist(
+            (0..40)
+                .map(|i| Entry {
+                    status: match i {
+                        0 => Status::Completed,
+                        1 | 2 => Status::Active,
+                        _ => Status::Pending,
+                    },
+                    text: format!("Item {i}"),
+                })
+                .collect(),
+        ),
+    );
+    send(&mut app, 0, Update::Reset);
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(
+        text.contains("Ctx 62% · Checklist 1/40 · Item 1 +1"),
+        "{text}"
+    );
+    assert!(
+        app.palette_entries("")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
+    let (area, _) = app.layout.progress_hits[0];
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: area.x,
+        row: area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Agent Progress"));
+    assert!(text.contains("169,240 / 272,000 tokens (62%)"));
+    let (tx, _) = mpsc::unbounded_channel();
+    let (log, _) = mpsc::unbounded_channel();
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(render_to_text(&mut app, 66, 20).contains("Item 39"));
+    send(&mut app, 1, Update::Checklist(Vec::new()));
+    assert!(!render_to_text(&mut app, 90, 24).contains("Item 39"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(app.progress_dialog.is_none());
+    assert!(
+        codex_session_tab_ref(&app, id)
+            .semantic_transcript
+            .is_empty()
+    );
+}
+
+#[test]
+fn agent_progress_survives_detach_and_artifacts_but_resets_on_retry() {
+    use crate::agent_progress::{Context, Update};
+    use crate::harness_adapters::HarnessStreamEvent;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (key, id) = seed_detached_active_task(&mut app, &root, "implement");
+    let report = |app: &mut TuiApp, step: &str| {
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(HarnessStreamEvent::Progress {
+                step_id: step.into(),
+                update: Update::Context(Some(Context {
+                    used: 42000,
+                    capacity: None,
+                })),
+            }),
+        );
+    };
+    send_step_started(&mut app, key, id);
+    report(&mut app, "step");
+    assert!(app.active_tasks[&key].progress.context.is_some());
+    send_step_started(&mut app, key, id);
+    report(&mut app, "old");
+    assert!(app.active_tasks[&key].progress.context.is_none());
+    let dashboard = app.open_dashboard_task_output_tab(id).unwrap();
+    assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    let height = app.task_output_content_viewport_height(dashboard);
+    report(&mut app, "step");
+    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    assert_eq!(
+        app.task_output_content_viewport_height(dashboard),
+        height - 1
+    );
+    app.open_or_focus_active_task_output(key);
+    let first = app.active_pane_tab_id().unwrap();
+    let second = app.push_tab(MainTabKind::ActiveTask(super::tasks::active_task_tab(
+        Some(key),
+        "implement".into(),
+        Some(id),
+    )));
+    app.active_tasks.get_mut(&key).unwrap().tab_id = Some(second);
+    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    app.replace_active_task_tab(key, id);
+    app.active_tasks.remove(&key);
+    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    app.close_active_tab();
+    app.activate_tab_by_id(first);
+    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    app.close_active_tab();
+    app.activate_tab_by_id(dashboard);
+    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    app.close_active_tab();
+    app.push_tab(MainTabKind::Task(TaskTab::output(id)));
+    assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
 }

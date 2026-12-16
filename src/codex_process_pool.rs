@@ -1313,6 +1313,14 @@ fn main() {
                     } else if line.contains("interrupt-me") {
                         stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":100,\"outputTokens\":2,\"cachedInputTokens\":0}}}}\n").unwrap();
                     } else if line.contains("terminal-only") {
+                        stdout.write_all(b"{\"method\":\"turn/plan/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"plan\":[{\"step\":\"Check output\",\"status\":\"inProgress\"}]}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"tokenUsage\":{\"last\":{\"totalTokens\":80},\"modelContextWindow\":100}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\"}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"tokenUsage\":{\"last\":{\"totalTokens\":30},\"modelContextWindow\":100}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"threadSettings\":{\"model\":\"another-model\"}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"tokenUsage\":{\"last\":{\"totalTokens\":42},\"modelContextWindow\":100}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"turn/plan/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"stale\",\"plan\":[]}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"stale\",\"turnId\":\"reply\"}}\n").unwrap();
                         stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":140,\"outputTokens\":11,\"cachedInputTokens\":0}}}}\n{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"Terminal answer\"}]}}}\n").unwrap();
                     } else {
                         stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Codex reply\"}}\n{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"Codex reply\"}]}}}\n").unwrap();

@@ -30,6 +30,7 @@ pub(super) struct PendingFirstSend {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionTab {
+    pub(super) progress: crate::agent_progress::Progress,
     pub(super) is_draft: bool,
     pub(super) pending_first_send: Option<Box<PendingFirstSend>>,
     pub(super) ask: Option<AskKey>,
@@ -120,6 +121,7 @@ impl CodexSessionTab {
             markdown_log_path,
             jsonl_log_path,
             status: CodexSessionStatus::Idle,
+            progress: Default::default(),
             turn_generation: 0,
             active_turn_generation: None,
             active_turn_index: None,
@@ -245,6 +247,7 @@ pub(super) enum CodexSessionEvent {
         status: Delivery,
         saved: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    Progress(crate::agent_progress::Update),
     AskOpened {
         thread_id: String,
         notice: Option<String>,
@@ -791,6 +794,10 @@ impl TuiApp {
                 saved,
             } => {
                 let _ = saved.send(self.record_delivery(tab_id, session, id, status));
+            }
+            CodexSessionEvent::Progress(update) => {
+                tab.progress.apply(update);
+                return;
             }
             CodexSessionEvent::AskOpened {
                 thread_id,
@@ -2031,6 +2038,7 @@ fn begin_codex_session_turn(
     options: InteractiveLaunchOptions,
     turn_index: Option<u32>,
 ) -> CodexSessionTurnLaunch {
+    tab.progress = Default::default();
     tab.turn_generation = tab.turn_generation.saturating_add(1);
     tab.active_turn_generation = Some(tab.turn_generation);
     tab.active_turn_index = turn_index;
@@ -2477,8 +2485,11 @@ async fn run_codex_session_turn(
             app_tx: app_tx.clone(),
         },
         &mut log_writer,
-        &thread_id,
-        &turn_id,
+        CodexProviderTurn {
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+            model,
+        },
         &mut usage_tracker,
     )
     .await;
@@ -2681,15 +2692,32 @@ impl AskAnswer {
     }
 }
 
+struct CodexProviderTurn<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    model: Option<&'a str>,
+}
+
 async fn wait_for_codex_session_turn(
     client: &mut CodexPooledClient,
     mut steer: Option<mpsc::UnboundedReceiver<Steer>>,
     mut context: CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
-    thread_id: &str,
-    turn_id: &str,
+    turn: CodexProviderTurn<'_>,
     usage_tracker: &mut CodexUsageTracker,
 ) -> Result<CodexSessionTurnOutcome> {
+    let CodexProviderTurn {
+        thread_id,
+        turn_id,
+        model,
+    } = turn;
+    let mut progress_model = model.map(str::to_owned);
+    let progress = |update| {
+        let _ = context.app_tx.send(codex_session_event_message(
+            context.identity,
+            CodexSessionEvent::Progress(update),
+        ));
+    };
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let mut answer = context.ask.map(|_| AskAnswer::default());
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
@@ -2787,6 +2815,26 @@ async fn wait_for_codex_session_turn(
                         },
                     ));
                 }
+                if let Some(update) =
+                    crate::agent_progress::codex(&method, &params, thread_id, turn_id)
+                {
+                    progress(update);
+                }
+                if method == "thread/settings/updated"
+                    && params["threadId"] == thread_id
+                    && params.get("turnId").is_none_or(|id| id == turn_id)
+                {
+                    let settings = params.get("threadSettings").unwrap_or(&params);
+                    if let Some(model) = ["model", "modelId", "model_id"]
+                        .iter()
+                        .find_map(|key| settings[*key].as_str())
+                        .filter(|s| !s.is_empty())
+                        && progress_model.as_deref() != Some(model)
+                    {
+                        progress_model = Some(model.to_owned());
+                        progress(crate::agent_progress::Update::Context(None));
+                    }
+                }
                 if let Some(usage) = usage_tracker.observe_notification(&method, &params) {
                     let _ = context.app_tx.send(codex_session_event_message(
                         context.identity,
@@ -2800,6 +2848,9 @@ async fn wait_for_codex_session_turn(
                 if let Some(key) =
                     compaction_notice_tracker.observe_notification(method.as_str(), &params)
                 {
+                    if key.matches(thread_id, turn_id) {
+                        progress(crate::agent_progress::Update::Context(None));
+                    }
                     let event = key.into_transcript_notice();
                     log_writer.write_semantic_event(&event)?;
                     push_codex_session_semantic_event(

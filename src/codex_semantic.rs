@@ -141,6 +141,10 @@ fn codex_completed_context_compaction_key(
 }
 
 impl CodexContextCompactionKey {
+    pub(crate) fn matches(&self, thread: &str, turn: &str) -> bool {
+        self.thread_id == thread && self.turn_id == turn
+    }
+
     pub(crate) fn into_transcript_notice(self) -> TranscriptEvent {
         let item_id = format!("{}:{}", self.thread_id, self.turn_id);
         TranscriptEvent::context_compaction().with_item_id(Some(item_id))

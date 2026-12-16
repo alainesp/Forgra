@@ -26,6 +26,7 @@ pub(in crate::tui) enum PaletteEntryKind {
     ActiveTask(TaskKey),
     PlanApproval { key: UserQuestionKey },
     CodexQuestion { key: UserQuestionKey, tab_id: u64 },
+    AgentProgress,
     SplitRight,
     SplitDown,
     FocusPane(PaneFocusDirection),
@@ -118,6 +119,16 @@ impl TuiApp {
     pub(in crate::tui) fn palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
         let query = normalize_palette_query(query);
         let mut entries = self.default_palette_entries();
+        if self
+            .active_tab_id()
+            .and_then(|id| self.tab_progress(id))
+            .is_some()
+        {
+            entries.push(PaletteEntry::new(
+                "Agent Progress",
+                PaletteEntryKind::AgentProgress,
+            ));
+        }
         if !query.is_empty() {
             entries.extend(self.query_only_palette_entries());
         }
@@ -308,6 +319,9 @@ impl TuiApp {
                 self.dismissed_user_questions.remove(&key);
                 self.modal_dialog_reveal_override = true;
                 self.activate_tab_by_id(tab_id);
+            }
+            PaletteEntryKind::AgentProgress => {
+                self.progress_dialog = self.active_tab_id().map(|id| (id, 0));
             }
             PaletteEntryKind::SplitRight => self.split_active_pane_right(),
             PaletteEntryKind::SplitDown => self.split_active_pane_down(),

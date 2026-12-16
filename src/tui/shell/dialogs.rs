@@ -7748,6 +7748,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn clear_transient_overlays(&mut self) {
+        self.progress_dialog = None;
         self.command_palette = None;
         self.branch_picker = None;
         self.settings.popover = None;

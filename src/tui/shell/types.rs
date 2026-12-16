@@ -793,6 +793,7 @@ pub(in crate::tui) struct OnboardingBodyHit {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct UiLayout {
+    pub(in crate::tui) progress_hits: Vec<(Rect, u64)>,
     pub(in crate::tui) main_content: Option<Rect>,
     pub(in crate::tui) composer: Option<Rect>,
     pub(in crate::tui) composer_prompt: Option<Rect>,

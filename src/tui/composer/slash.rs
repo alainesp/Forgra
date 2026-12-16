@@ -7,6 +7,7 @@ const AUDIT_CODEBASE_DEFAULT_MAX_MODULES: usize = 6;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum SlashCommandKind {
     Acp,
+    ChatMode(InteractivePreset),
     WorkflowSelector {
         workflow_id: String,
     },
@@ -200,6 +201,33 @@ pub(in crate::tui) struct ForEachCommand {
     pub(in crate::tui) max_items: usize,
 }
 
+pub(super) struct ChatModeInput<'a> {
+    pub preset: InteractivePreset,
+    pub rest: &'a str,
+    pub skill: Option<&'a str>,
+    pub prompt: &'a str,
+}
+
+pub(super) fn chat_mode_input<'a>(input: &'a str, skills: &[String]) -> Option<ChatModeInput<'a>> {
+    let (token, rest) = split_slash_command_line(slash_command_line(input)?);
+    let preset = InteractivePreset::from_id(token.strip_prefix('/')?)?;
+    let rest = rest.trim_start();
+    let (next, args) = split_slash_command_line(rest);
+    let skill = next
+        .strip_prefix('/')
+        .filter(|name| skills.iter().any(|s| s == name));
+    Some(ChatModeInput {
+        preset,
+        rest,
+        skill,
+        prompt: if skill.is_some() {
+            args.trim_start()
+        } else {
+            rest
+        },
+    })
+}
+
 pub(in crate::tui) fn slash_command_line(prompt: &str) -> Option<&str> {
     let line = prompt.trim_start();
     line.starts_with('/').then_some(line)
@@ -295,6 +323,7 @@ fn slash_command_generic_hint(command: &SlashCommandMetadata) -> Option<&'static
         SlashCommandKind::Terminal => Some("[command]"),
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::ForEach
@@ -433,6 +462,7 @@ fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
         }
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::ForEach
@@ -475,6 +505,7 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
             _ => None,
         },
         SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
         | SlashCommandKind::SuggestFeatures
@@ -631,6 +662,7 @@ pub(in crate::tui) fn slash_command_spec(prompt: &str) -> Result<Option<ProcessC
     let spec = match &command.kind {
         SlashCommandKind::Acp => bail!("ACP commands run in the active session"),
         SlashCommandKind::WorkflowSelector { .. }
+        | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::InteractiveSelector { .. } => {
             bail!("selector slash commands are handled by the composer")
         }
@@ -1157,6 +1189,24 @@ pub(in crate::tui) fn slash_command_rejects_image_attachments(token: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_mode_requires_an_exact_first_token_and_parses_only_one_skill() {
+        let skills = vec!["inspect".to_owned()];
+        for input in ["/Plan", "/reviewing", "/default!", "text /plan"] {
+            assert!(chat_mode_input(input, &skills).is_none());
+        }
+        for rest in ["/review", "/exit now", "/ins", "text /inspect"] {
+            let input = format!(" \t/plan\n{rest}");
+            let parsed = chat_mode_input(&input, &skills).unwrap();
+            assert_eq!(parsed.preset, InteractivePreset::Plan);
+            assert_eq!(parsed.prompt, rest);
+            assert!(parsed.skill.is_none());
+        }
+        let parsed = chat_mode_input("/review /inspect /default", &skills).unwrap();
+        assert_eq!(parsed.skill, Some("inspect"));
+        assert_eq!(parsed.prompt, "/default");
+    }
 
     #[test]
     fn for_each_parser_accepts_literal_items_and_options() {

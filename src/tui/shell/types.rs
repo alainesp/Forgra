@@ -266,7 +266,6 @@ pub(in crate::tui) enum PopoverHitKind {
     ChartsPickerEntry(usize),
     ComposerModeEntry(usize),
     ComposerTargetEntry(usize),
-    ComposerPresetEntry(usize),
     ComposerModelPreset(usize),
     ComposerEffortEntry(usize),
     ComposerSpeedEntry(usize),

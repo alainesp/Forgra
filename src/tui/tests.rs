@@ -6320,10 +6320,6 @@ fn composer_mode_metadata_round_trips_in_popover_order() {
 fn composer_focus_cycles_by_mode_order() {
     assert_eq!(
         next_composer_focus_for_mode(ComposerFocus::Target, ComposerMode::Interactive),
-        ComposerFocus::Preset
-    );
-    assert_eq!(
-        next_composer_focus_for_mode(ComposerFocus::Preset, ComposerMode::Interactive),
         ComposerFocus::Model
     );
     assert_eq!(
@@ -43842,7 +43838,7 @@ fn chat_draft_transfer_isolated_reuse_and_discard() {
         let empty = app.active_pane_tab_id().unwrap();
         assert_ne!(empty, id);
         app.composer.targets.entry(harness).or_default().model = Some("custom".into());
-        app.composer.popover = Some(ComposerPopover::Preset { selected: 1 });
+        app.composer.popover = Some(ComposerPopover::Target { selected: 1 });
         app.activate_tab_by_id(dashboard);
         app.open_chat_draft(harness, preset, 0);
         assert_eq!(app.active_pane_tab_id(), Some(empty));
@@ -43876,6 +43872,240 @@ fn chat_draft_transfer_isolated_reuse_and_discard() {
         assert!(!app.request_quit());
         assert!(app.confirmation.unwrap().0.contains("draft"));
     }
+}
+
+#[test]
+fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
+    for harness in InteractiveHarness::all() {
+        for preset in InteractivePreset::all() {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            app.captured_chat_launches = Some(Vec::new());
+            app.cached_skill_names = vec!["plan".into(), "my-skill".into()];
+            let dashboard = app.active_pane_tab_id().unwrap();
+            app.composer.set_prompt("/".into());
+            assert!(
+                !app.composer_slash_command_matches()
+                    .iter()
+                    .any(|c| matches!(c.kind, SlashCommandKind::ChatMode(_)))
+            );
+            app.composer.clear_prompt();
+            app.open_chat_draft(harness, InteractivePreset::Review, 0);
+            let id = app.active_pane_tab_id().unwrap();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            let command = format!("/{}", preset.id());
+            app.add_composer_png_attachment(composer_png_attachment("mode.png", 2, 1, 8))
+                .unwrap();
+            for _ in 0..2 {
+                app.composer.set_prompt(command.clone());
+                app.refresh_slash_completion(false);
+                assert!(
+                    matches!(app.composer_slash_command_matches()[0].kind, SlashCommandKind::ChatMode(mode) if mode == preset)
+                );
+                app.handle_key(enter, &tx, &logs).unwrap();
+                assert_eq!(app.composer.interactive_preset, preset);
+                assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+                assert_eq!(app.composer.image_attachments.len(), 1);
+                assert_eq!(app.composer.prompt_history.last(), Some(&command));
+                assert!(app.composer.prompt.is_empty());
+                assert!(app.interactive_sessions.is_empty());
+            }
+            assert_eq!(load_tui_config(&root).0.composer.interactive_preset, preset);
+            let input = format!("  {command} /my-skill inspect\nrouting\nnow");
+            app.handle_composer_paste_text(&input);
+            app.handle_key(enter, &tx, &logs).unwrap();
+            let first = &app.captured_chat_launches.as_ref().unwrap()[0];
+            assert_eq!(first.preset, preset);
+            assert_eq!(first.skill.as_deref(), Some("my-skill"));
+            assert!(first.prompt.contains("inspect\nrouting\nnow"));
+            assert!(!first.prompt.contains("/my-skill"));
+            assert_eq!(first.image_attachments.len(), 1);
+            app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+            assert_eq!(app.composer.prompt_history.last(), Some(&input));
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+            assert_eq!(app.composer.prompt, input);
+            app.composer.clear_prompt();
+            for mode in InteractivePreset::all() {
+                app.composer
+                    .set_prompt(format!("/{} /exit literal", mode.id()));
+                app.handle_key(enter, &tx, &logs).unwrap();
+            }
+            app.composer.set_prompt("/plan".into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            for (index, mode) in InteractivePreset::all().enumerate() {
+                let queued = &app.focused_chat().unwrap().queued_turns[index];
+                assert_eq!(queued.preset, mode);
+                assert!(queued.prompt.contains("/exit literal"));
+                assert!(queued.skill.is_none());
+            }
+            app.activate_tab_by_id(dashboard);
+            assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+            app.open_chat_draft(harness, InteractivePreset::Default, 0);
+            app.composer.set_prompt("/review".into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            app.activate_tab_by_id(id);
+            assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+            app.composer.targets.entry(harness).or_default().model = Some("older".into());
+            app.persist_composer_config();
+            app.activate_tab_by_id(dashboard);
+            assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+            assert_eq!(
+                load_tui_config(&root).0.composer.interactive_preset,
+                InteractivePreset::Review
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_modes_enter_sends_partial_skill_literally() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(Vec::new());
+        app.cached_skill_names = vec!["inspect".into()];
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        app.handle_composer_paste_text("/plan /ins");
+        assert!(app.composer.slash_completion.is_some());
+        assert_eq!(app.composer_slash_command_matches()[0].name, "/inspect");
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
+        assert_eq!(launch.preset, InteractivePreset::Plan);
+        assert!(launch.skill.is_none());
+        assert!(launch.prompt.contains("/ins"));
+        assert!(!launch.prompt.contains("/inspect"));
+    }
+}
+
+#[test]
+fn chat_modes_click_scrolled_mode_and_skill_rows() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.cached_skill_names = (0..10).map(|i| format!("skill{i}")).collect();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    for (input, name) in [("/", "/review"), ("/review /", "/skill8")] {
+        app.composer.set_prompt(input.into());
+        app.refresh_slash_completion(false);
+        let index = app
+            .composer_slash_command_matches()
+            .iter()
+            .position(|command| command.name == name)
+            .unwrap();
+        assert!(index >= 6);
+        for _ in 0..index {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+        let screen = render_to_text(&mut app, 120, 28);
+        let hit = popover_hit(
+            &app,
+            |kind| matches!(kind, PopoverHitKind::ComposerSlashCommand(i) if *i == index),
+        );
+        assert!(
+            screen
+                .lines()
+                .nth(hit.area.y as usize)
+                .unwrap()
+                .contains(name)
+        );
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.area.x,
+                hit.area.y,
+            ),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+        assert_eq!(app.composer.interactive_harness, InteractiveHarness::Codex);
+    }
+    assert_eq!(app.composer.prompt, "/review /skill8 ");
+}
+
+#[test]
+fn chat_modes_skill_completion_preserves_prefix() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.cached_skill_names = vec!["my-skill".into()];
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    app.handle_composer_paste_text("  /rev");
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(app.composer.prompt, "  /review ");
+    for click in [false, true] {
+        app.composer.set_prompt("  /review  /my".into());
+        app.refresh_slash_completion(false);
+        assert_eq!(app.composer_slash_command_matches().len(), 1);
+        if click {
+            render_to_text(&mut app, 120, 28);
+            let hit = popover_hit(&app, |kind| {
+                matches!(kind, PopoverHitKind::ComposerSlashCommand(0))
+            });
+            app.handle_mouse_event_with_channels(
+                mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    hit.area.x,
+                    hit.area.y,
+                ),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        } else {
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+        assert_eq!(app.composer.prompt, "  /review  /my-skill ");
+        assert_eq!(app.composer.cursor, app.composer.prompt.len());
+        assert_eq!(
+            composer_prompt_syntax_ranges(&app.composer.prompt, &[], &app.cached_skill_names, true)
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn chat_modes_header_aligns_and_prioritizes_notice() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Review, 0);
+    let buffer = render_to_buffer(&mut app, 120, 28);
+    let area = app.layout.composer.unwrap();
+    let x = area.right() - 6;
+    assert_eq!(
+        text_position_in_row(&buffer, "Review", area.y),
+        Some((x, area.y))
+    );
+    assert_eq!(buffer[(x, area.y)].fg, app.palette.accent);
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, area.y));
+    assert!(app.composer.popover.is_none());
+    app.composer.set_prompt("draft".into());
+    app.confirmation = Some((
+        "Apply?".into(),
+        ConfirmAction::ApplyFinal {
+            task_id: uuid::Uuid::new_v4(),
+        },
+    ));
+    let buffer = render_to_buffer(&mut app, 120, 28);
+    let hit = app.layout.composer_dialog_notice_hit.unwrap();
+    assert_eq!(hit.right() + 1, x);
+    assert_eq!(buffer[(x, area.y)].fg, app.palette.accent);
+    let buffer = render_to_buffer(&mut app, 28, 28);
+    let area = app.layout.composer.unwrap();
+    let hit = app.layout.composer_dialog_notice_hit.unwrap();
+    assert_eq!(hit.right(), area.right());
+    assert!(text_position_in_row(&buffer, "Review", area.y).is_none());
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+    assert!(app.modal_dialog_reveal_override);
 }
 
 #[test]
@@ -43935,7 +44165,7 @@ fn chat_draft_async_start_failure_restores_inactive_draft() {
         let dashboard = app.active_pane_tab_id().unwrap();
         app.open_chat_draft(harness, InteractivePreset::Review, 0);
         let id = app.active_pane_tab_id().unwrap();
-        app.composer.set_prompt("try again".into());
+        app.composer.set_prompt("/plan try again".into());
         app.add_composer_png_attachment(composer_png_attachment("sample.png", 2, 1, 8))
             .unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -43952,7 +44182,7 @@ fn chat_draft_async_start_failure_restores_inactive_draft() {
         assert!(app.interactive_sessions[0].live_tab_id.is_none());
         app.activate_tab_by_id(id);
         assert!(app.focused_chat().unwrap().is_draft);
-        assert_eq!(app.composer.prompt, "try again");
+        assert_eq!(app.composer.prompt, "/plan try again");
         assert_eq!(app.composer.image_attachments.len(), 1);
         assert!(app.composer.prompt_history.is_empty());
         app.focus_pane = FocusPane::Composer;
@@ -43960,7 +44190,7 @@ fn chat_draft_async_start_failure_restores_inactive_draft() {
         assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 2);
         app.activate_tab_by_id(dashboard);
         app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
-        assert_eq!(app.composer.prompt_history, ["try again"]);
+        assert_eq!(app.composer.prompt_history, ["/plan try again"]);
         app.activate_tab_by_id(id);
         assert!(!app.composer.has_chat_input());
     }
@@ -47827,7 +48057,7 @@ fn interactive_composer_header_keeps_model_and_effort() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / Astra 6.3 / high"));
+    assert!(header_line.contains("Interactive: Codex / Astra 6.3 / high"));
     assert!(!header_line.contains("[Interactive]"));
     assert!(!header_line.contains("Model:"));
     assert!(!header_line.contains("Effort:"));
@@ -47878,7 +48108,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
     let header_line = lines[composer.y as usize];
 
     assert!(header_line.contains("gpt-default"));
-    assert!(header_line.contains("Default"));
+    assert!(!header_line.contains("Default"));
     assert!(header_line.contains("high"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
@@ -47901,7 +48131,7 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Default / Astra 6.3 / high"));
+    assert!(header_line.contains("Interactive: Codex / Astra 6.3 / high"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
@@ -47926,7 +48156,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let plan_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let plan_header = plan_text.lines().nth(composer.y as usize).unwrap();
-    assert!(plan_header.contains("Interactive: Codex / Plan / Astra 6.3 / xhigh"));
+    assert!(plan_header.contains("Interactive: Codex / Astra 6.3 / xhigh"));
     let plan_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Plan);
     assert_eq!(plan_options.effort.as_deref(), Some("xhigh"));
@@ -47935,7 +48165,7 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let review_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let review_header = review_text.lines().nth(composer.y as usize).unwrap();
-    assert!(review_header.contains("Interactive: Codex / Review / Astra 6.3 / xhigh"));
+    assert!(review_header.contains("Interactive: Codex / Astra 6.3 / xhigh"));
     let review_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Review);
     assert_eq!(review_options.effort.as_deref(), Some("xhigh"));
@@ -47960,7 +48190,7 @@ fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning
     let header_line = lines[composer.y as usize];
 
     assert!(
-        header_line.contains("Interactive: Antigravity / Default / Neon / High"),
+        header_line.contains("Interactive: Antigravity / Neon / High"),
         "{header_line}"
     );
     let options = app
@@ -48776,7 +49006,6 @@ fn composer_dropdowns_open_upward_from_active_chip() {
     for (focus, chip) in [
         (ComposerFocus::Mode, ComposerChip::Mode),
         (ComposerFocus::Target, ComposerChip::Target),
-        (ComposerFocus::Preset, ComposerChip::Preset),
         (ComposerFocus::Effort, ComposerChip::Effort),
     ] {
         app.composer.focus = focus;
@@ -49090,41 +49319,6 @@ fn composer_effort_combo_accepts_custom_text() {
             .and_then(|target| target.effort.as_deref()),
         Some("deep")
     );
-}
-
-#[test]
-fn composer_preset_popover_updates_interactive_preset() {
-    let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.composer.mode = ComposerMode::Interactive;
-    app.composer.focus = ComposerFocus::Preset;
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(matches!(
-        app.composer.popover,
-        Some(ComposerPopover::Preset { selected: 0 })
-    ));
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-
-    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
-    assert!(app.composer.popover.is_none());
 }
 
 #[test]

@@ -62,6 +62,14 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     assert_eq!(session.cwd, root);
     let session_id = session.session_id;
     let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Read-only"), "{text}");
+    app.composer.set_prompt("/plan".into());
+    assert!(app.composer_slash_command_matches().is_empty());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(app.error_message.take().unwrap().contains("read-only"));
+    assert_eq!(app.composer.prompt, "/plan");
+    app.composer.clear_prompt();
     assert_eq!(text.matches("Unique answer").count(), 1, "{text}");
     assert!(text.contains("Question"), "{text}");
     assert!(app.ask_for_task(id).unwrap().turns.is_empty());

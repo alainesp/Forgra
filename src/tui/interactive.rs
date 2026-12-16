@@ -102,7 +102,6 @@ impl InteractivePreset {
         INTERACTIVE_PRESET_INFOS.iter().map(|info| info.preset)
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         INTERACTIVE_PRESET_INFOS
             .iter()

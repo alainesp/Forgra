@@ -104,7 +104,6 @@ pub(super) enum ComposerFocus {
     Prompt,
     Mode,
     Target,
-    Preset,
     Model,
     Effort,
     Speed,
@@ -114,7 +113,6 @@ const INTERACTIVE_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
     ComposerFocus::Prompt,
     ComposerFocus::Mode,
     ComposerFocus::Target,
-    ComposerFocus::Preset,
     ComposerFocus::Model,
     ComposerFocus::Effort,
     ComposerFocus::Speed,
@@ -129,7 +127,6 @@ const WORKFLOW_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
 pub(super) enum ComposerChip {
     Mode,
     Target,
-    Preset,
     Model,
     Effort,
     Speed,
@@ -798,9 +795,6 @@ pub(super) enum ComposerPopover {
     Target {
         selected: usize,
     },
-    Preset {
-        selected: usize,
-    },
     Model {
         value: String,
         selected_preset: Option<usize>,
@@ -1229,8 +1223,12 @@ impl TuiApp {
         let visual_rows =
             prompt_visual_rows_for_viewport(&display_model.text, prompt_width, Some(COMPOSER_HINT));
         let mention_ranges = prompt_file_mention_ranges(&display_model.text);
-        let syntax_ranges =
-            composer_prompt_syntax_ranges(&display_model.text, &self.workflows, &skill_names);
+        let syntax_ranges = composer_prompt_syntax_ranges(
+            &display_model.text,
+            &self.workflows,
+            &skill_names,
+            self.chat_modes_enabled(),
+        );
         let data = ComposerPromptRenderData {
             display_model,
             visual_rows,
@@ -1312,18 +1310,15 @@ impl TuiApp {
                     self.composer.interactive_harness.label().to_owned(),
                 );
                 self.push_composer_header_separator(&mut spans, &mut x);
-                self.push_composer_control(
-                    &mut spans,
-                    &mut x,
-                    y,
-                    ComposerChip::Preset,
-                    if self.focused_ask().is_some() {
-                        "Read-only".to_owned()
-                    } else {
-                        self.composer.interactive_preset.label().to_owned()
-                    },
-                );
-                self.push_composer_header_separator(&mut spans, &mut x);
+                if self.focused_ask().is_some() {
+                    push_styled(
+                        &mut spans,
+                        &mut x,
+                        "Read-only",
+                        Style::default().fg(self.palette.skipped),
+                    );
+                    self.push_composer_header_separator(&mut spans, &mut x);
+                }
                 self.push_composer_control(
                     &mut spans,
                     &mut x,
@@ -1368,26 +1363,36 @@ impl TuiApp {
             .as_ref()
             .map(|spans| spans_width(spans))
             .unwrap_or(0);
-        let left_max_width = if notice_width > 0 {
-            area.width.saturating_sub(notice_width.saturating_add(1))
-        } else {
-            area.width
-        };
+        let mode = (self.composer.mode == ComposerMode::Interactive
+            && self.focused_ask().is_none()
+            && self.composer.interactive_preset != InteractivePreset::Default)
+            .then(|| self.composer.interactive_preset.label())
+            .filter(|label| {
+                usize::from(notice_width) + usize::from(notice_width > 0) + label.len()
+                    <= usize::from(area.width)
+            });
+        let mode_width = mode.map_or(0, |label| label.len() as u16);
+        let right_width = notice_width + mode_width + u16::from(mode_width > 0 && notice_width > 0);
+        let left_max_width = area
+            .width
+            .saturating_sub(right_width.saturating_add(u16::from(right_width > 0)));
         let mut spans = truncate_spans_to_width(spans, left_max_width);
         let left_width = spans_width(&spans);
         self.layout
             .composer_control_hits
             .retain(|hit| hit.y != y || hit.x_end < area.x.saturating_add(left_width));
-        if let Some(notice) = notice_spans.take() {
+        if right_width > 0 {
             let gap = area
                 .width
-                .saturating_sub(left_width.saturating_add(notice_width));
+                .saturating_sub(left_width.saturating_add(right_width));
             if gap > 0 {
                 spans.push(Span::raw(" ".repeat(usize::from(gap))));
             }
+        }
+        if let Some(notice) = notice_spans.take() {
             let notice_x = area
                 .x
-                .saturating_add(area.width.saturating_sub(notice_width));
+                .saturating_add(area.width.saturating_sub(right_width));
             self.layout.composer_dialog_notice_hit = Some(Rect {
                 x: notice_x,
                 y,
@@ -1395,6 +1400,15 @@ impl TuiApp {
                 height: 1,
             });
             spans.extend(notice);
+            if mode.is_some() {
+                spans.push(Span::raw(" "));
+            }
+        }
+        if let Some(label) = mode {
+            spans.push(Span::styled(
+                label,
+                Style::default().fg(self.palette.accent),
+            ));
         }
         Line::from(spans)
     }
@@ -1860,20 +1874,6 @@ impl TuiApp {
                     },
                 );
             }
-            ComposerPopover::Preset { selected } => {
-                let entries = composer_preset_entries();
-                self.render_composer_list_popover(
-                    frame,
-                    area,
-                    ComposerChip::Preset,
-                    ListPopoverRender {
-                        title: "Preset",
-                        entries: &entries,
-                        selected: *selected,
-                        hit_kind: PopoverHitKind::ComposerPresetEntry,
-                    },
-                );
-            }
             ComposerPopover::Model {
                 value,
                 selected_preset,
@@ -2078,7 +2078,6 @@ impl TuiApp {
         let mut state = ListState::default();
         if !matches.is_empty() {
             state.select(Some(completion.selected.min(matches.len() - 1)));
-            self.push_popover_row_hits(popup, matches.len(), PopoverHitKind::ComposerSlashCommand);
         }
         frame.render_stateful_widget(
             List::new(items)
@@ -2087,6 +2086,12 @@ impl TuiApp {
                 .highlight_symbol("> "),
             popup,
             &mut state,
+        );
+        self.push_popover_row_hits_from(
+            popup,
+            state.offset()..matches.len(),
+            0,
+            PopoverHitKind::ComposerSlashCommand,
         );
     }
 
@@ -3059,6 +3064,9 @@ impl TuiApp {
                 if let Some(command) =
                     matches.get(completion.selected.min(matches.len().saturating_sub(1)))
                 {
+                    if self.mode_skill_completion().is_some() {
+                        return Ok(Some(self.submit_slash_command(app_tx, log_tx)?));
+                    }
                     let command_token_is_complete = self.composer_slash_command_token_is_complete();
                     if command_token_is_complete
                         && matches!(command.kind, SlashCommandKind::WorkflowSelector { .. })
@@ -3082,7 +3090,12 @@ impl TuiApp {
     }
 
     pub(super) fn complete_slash_command(&mut self, command: &SlashCommandMetadata) {
-        let completed = completed_slash_prompt(&self.composer.prompt, command);
+        let prompt = &self.composer.prompt;
+        let suffix = self.mode_skill_completion().unwrap_or(prompt);
+        let offset = prompt.len() - suffix.len();
+        let mut completed = completed_slash_prompt(suffix, command);
+        completed.prompt.insert_str(0, &prompt[..offset]);
+        completed.cursor += offset;
         self.composer.set_prompt(completed.prompt);
         self.reset_file_mention_candidate_refresh_session();
         self.composer.cursor = completed.cursor;
@@ -3172,6 +3185,10 @@ impl TuiApp {
                 self.composer.mode = ComposerMode::Workflow;
                 self.composer.workflow_id = workflow_id.clone();
             }
+            SlashCommandKind::ChatMode(preset) => {
+                self.select_chat_mode(*preset, true);
+                return true;
+            }
             SlashCommandKind::InteractiveSelector { harness, preset } => {
                 if !self.ensure_workspace_owner("update composer selection") {
                     return true;
@@ -3187,7 +3204,7 @@ impl TuiApp {
                 } else {
                     self.composer.strip_selector(end);
                     self.composer.interactive_harness = *harness;
-                    self.composer.interactive_preset = *preset;
+                    self.set_chat_preset(*preset);
                     self.composer.slash_completion = None;
                     self.composer.focus = ComposerFocus::Prompt;
                     self.focus_pane = FocusPane::Composer;
@@ -3230,7 +3247,9 @@ impl TuiApp {
         } else {
             0
         };
-        self.composer.slash_completion = slash_command_line(&self.composer.prompt)
+        self.composer.slash_completion = self
+            .mode_skill_completion()
+            .or_else(|| slash_command_line(&self.composer.prompt))
             .filter(|line| line.find(char::is_whitespace).is_none())
             .map(|_| {
                 let matches = self.composer_slash_command_matches();
@@ -3308,7 +3327,35 @@ impl TuiApp {
         }
     }
 
+    fn chat_modes_enabled(&self) -> bool {
+        self.focused_chat().is_some_and(|chat| chat.ask.is_none())
+    }
+
+    fn mode_skill_completion(&self) -> Option<&str> {
+        if !self.chat_modes_enabled() {
+            return None;
+        }
+        let mode = chat_mode_input(&self.composer.prompt, self.discovered_skill_names())?;
+        mode.rest.starts_with('/').then_some(mode.rest)
+    }
+
     pub(in crate::tui) fn composer_slash_command_matches(&self) -> Vec<SlashCommandMetadata> {
+        if let Some(prefix) = self.mode_skill_completion() {
+            let mut matches: Vec<_> = self
+                .discovered_skill_names()
+                .iter()
+                .filter(|name| name.starts_with(&prefix[1..]))
+                .map(|skill| SlashCommandMetadata {
+                    name: format!("/{skill}"),
+                    description: "Use skill in interactive mode".into(),
+                    kind: SlashCommandKind::Skill {
+                        skill: skill.clone(),
+                    },
+                })
+                .collect();
+            matches.sort_by_key(|command| command.name != prefix);
+            return matches;
+        }
         let mut matches = slash_command_matches_with_skills(
             &self.composer.prompt,
             &self.workflows,
@@ -3342,6 +3389,23 @@ impl TuiApp {
             }
         }
         matches.retain(|command| self.chat_command_allowed(command));
+        if self.chat_modes_enabled()
+            && let Some(line) = slash_command_line(&self.composer.prompt)
+        {
+            let (prefix, _) = split_slash_command_line(line);
+            for preset in InteractivePreset::all() {
+                let name = format!("/{}", preset.id());
+                if name.starts_with(prefix) {
+                    matches.retain(|command| command.name != name);
+                    matches.push(SlashCommandMetadata {
+                        name,
+                        description: format!("Switch to {} mode", preset.label()),
+                        kind: SlashCommandKind::ChatMode(preset),
+                    });
+                }
+            }
+            matches.sort_by_key(|command| command.name != prefix);
+        }
         matches
     }
 
@@ -3354,9 +3418,10 @@ impl TuiApp {
                 SlashCommandKind::InteractiveSelector { harness, .. } => {
                     chat.is_draft || chat.harness == harness
                 }
-                SlashCommandKind::Skill { .. } | SlashCommandKind::Exit | SlashCommandKind::Acp => {
-                    true
-                }
+                SlashCommandKind::ChatMode(_)
+                | SlashCommandKind::Skill { .. }
+                | SlashCommandKind::Exit
+                | SlashCommandKind::Acp => true,
                 _ => false,
             }
     }
@@ -3385,7 +3450,6 @@ impl TuiApp {
             .is_some_and(|chat| match self.composer.focus {
                 ComposerFocus::Mode => true,
                 ComposerFocus::Target => !chat.is_draft,
-                ComposerFocus::Preset => chat.ask.is_some(),
                 _ => false,
             })
     }
@@ -3416,13 +3480,6 @@ impl TuiApp {
                         .unwrap_or(0),
                 };
                 Some(ComposerPopover::Target { selected })
-            }
-            ComposerFocus::Preset if self.composer.mode == ComposerMode::Interactive => {
-                Some(ComposerPopover::Preset {
-                    selected: InteractivePreset::all()
-                        .position(|preset| preset == self.composer.interactive_preset)
-                        .unwrap_or(0),
-                })
             }
             ComposerFocus::Model if self.composer.mode == ComposerMode::Interactive => {
                 let value = self
@@ -3466,7 +3523,6 @@ impl TuiApp {
                 Some(ComposerPopover::Speed { selected })
             }
             ComposerFocus::Prompt
-            | ComposerFocus::Preset
             | ComposerFocus::Model
             | ComposerFocus::Effort
             | ComposerFocus::Speed => None,
@@ -3992,28 +4048,6 @@ impl TuiApp {
                     _ => self.composer.popover = Some(ComposerPopover::Target { selected }),
                 }
             }
-            ComposerPopover::Preset { mut selected } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Down | KeyCode::Tab => {
-                    selected = next_index(selected, InteractivePreset::all().count());
-                    self.composer.popover = Some(ComposerPopover::Preset { selected });
-                }
-                KeyCode::Up | KeyCode::BackTab => {
-                    selected = previous_index(selected, InteractivePreset::all().count());
-                    self.composer.popover = Some(ComposerPopover::Preset { selected });
-                }
-                KeyCode::Enter => {
-                    if !self.ensure_workspace_owner("update composer settings") {
-                        self.composer.popover = Some(ComposerPopover::Preset { selected });
-                        return;
-                    }
-                    if let Some(preset) = InteractivePreset::all().nth(selected) {
-                        self.composer.interactive_preset = preset;
-                        self.persist_composer_config();
-                    }
-                }
-                _ => self.composer.popover = Some(ComposerPopover::Preset { selected }),
-            },
             ComposerPopover::Model {
                 mut value,
                 mut selected_preset,
@@ -5072,6 +5106,32 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn set_chat_preset(&mut self, preset: InteractivePreset) {
+        self.composer.interactive_preset = preset;
+        if let Some((_, dashboard)) = &mut self.chat_composer {
+            dashboard.interactive_preset = preset;
+        }
+    }
+
+    fn select_chat_mode(&mut self, preset: InteractivePreset, standalone: bool) -> bool {
+        if !self.ensure_workspace_owner("update composer selection") {
+            return false;
+        }
+        self.set_chat_preset(preset);
+        self.composer.focus = ComposerFocus::Prompt;
+        self.focus_pane = FocusPane::Composer;
+        self.composer.slash_completion = None;
+        self.persist_composer_config();
+        if standalone {
+            self.record_history_entry(format!("/{}", preset.id()));
+            self.composer.clear_prompt();
+            self.reset_file_mention_candidate_refresh_session();
+            self.composer.file_completion = None;
+            self.error_message = None;
+        }
+        true
+    }
+
     pub(in crate::tui) fn submit_slash_command(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -5083,6 +5143,19 @@ impl TuiApp {
         }
         if let Some(line) = slash_command_line(&self.composer.prompt) {
             let line = line.to_owned();
+            if self.chat_modes_enabled()
+                && let Some(mode) = chat_mode_input(&line, self.discovered_skill_names())
+            {
+                let standalone = mode.rest.is_empty();
+                if self.select_chat_mode(mode.preset, standalone) && !standalone {
+                    self.submit_interactive_launch(
+                        mode.skill.map(str::to_owned),
+                        mode.prompt,
+                        app_tx,
+                    )?;
+                }
+                return Ok(false);
+            }
             let (token, rest) = split_slash_command_line(&line);
             if let Some(session) = self.focused_acp_session() {
                 if token == "/fresh" {
@@ -6864,7 +6937,6 @@ impl TuiApp {
         }
         let config = if let Some((_, dashboard)) = &mut self.chat_composer {
             dashboard.interactive_harness = self.composer.interactive_harness;
-            dashboard.interactive_preset = self.composer.interactive_preset;
             let harness = self.composer.interactive_harness;
             if let Some(target) = self.composer.targets.get(&harness) {
                 dashboard.targets.insert(harness, target.clone());
@@ -6951,7 +7023,6 @@ pub(super) fn composer_chip_style(
     let color = match chip {
         ComposerChip::Mode => palette.accent,
         ComposerChip::Target => palette.renamed,
-        ComposerChip::Preset => palette.skipped,
         ComposerChip::Model => palette.warning,
         ComposerChip::Effort => palette.success,
         ComposerChip::Speed => palette.accent,
@@ -7028,7 +7099,6 @@ pub(super) fn composer_focus_for_chip(chip: ComposerChip) -> ComposerFocus {
     match chip {
         ComposerChip::Mode => ComposerFocus::Mode,
         ComposerChip::Target => ComposerFocus::Target,
-        ComposerChip::Preset => ComposerFocus::Preset,
         ComposerChip::Model => ComposerFocus::Model,
         ComposerChip::Effort => ComposerFocus::Effort,
         ComposerChip::Speed => ComposerFocus::Speed,
@@ -7123,12 +7193,6 @@ fn cycle_composer_focus(
 fn composer_mode_entries() -> Vec<String> {
     ComposerMode::all()
         .map(|mode| mode.label().to_owned())
-        .collect()
-}
-
-fn composer_preset_entries() -> Vec<String> {
-    InteractivePreset::all()
-        .map(|preset| preset.label().to_owned())
         .collect()
 }
 

@@ -387,6 +387,7 @@ pub(in crate::tui) fn composer_prompt_syntax_ranges(
     prompt: &str,
     workflows: &[WorkflowSummary],
     skills: &[String],
+    chat_modes: bool,
 ) -> Vec<ComposerSyntaxRange> {
     let leading_len = prompt.len().saturating_sub(prompt.trim_start().len());
     let line = &prompt[leading_len..];
@@ -395,7 +396,10 @@ pub(in crate::tui) fn composer_prompt_syntax_ranges(
     }
 
     let (token, _) = split_slash_command_line(line);
-    if token.is_empty() || !slash_command_token_has_syntax_match(token, workflows, skills) {
+    let mode = chat_modes.then(|| chat_mode_input(line, skills)).flatten();
+    let mode_prefix =
+        chat_modes && InteractivePreset::all().any(|preset| preset.id().starts_with(&token[1..]));
+    if !mode_prefix && !slash_command_token_has_syntax_match(token, workflows, skills) {
         return Vec::new();
     }
 
@@ -407,6 +411,24 @@ pub(in crate::tui) fn composer_prompt_syntax_ranges(
         ComposerSyntaxKind::Command,
     );
 
+    if let Some(mode) = mode {
+        let (next, rest) = split_slash_command_line(mode.rest);
+        if mode.skill.is_some()
+            || (rest.is_empty()
+                && next
+                    .strip_prefix('/')
+                    .is_some_and(|prefix| skills.iter().any(|skill| skill.starts_with(prefix))))
+        {
+            let start = prompt.len() - mode.rest.len();
+            push_composer_syntax_range(
+                &mut ranges,
+                start,
+                start + next.len(),
+                ComposerSyntaxKind::Command,
+            );
+        }
+        return ranges;
+    }
     let rest_start = leading_len + token.len();
     if token == "/for-each" {
         push_for_each_syntax_ranges(prompt, rest_start, &mut ranges);

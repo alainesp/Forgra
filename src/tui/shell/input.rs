@@ -1636,10 +1636,6 @@ impl TuiApp {
                 self.composer.popover = Some(ComposerPopover::Target { selected: index });
                 self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
-            PopoverHitKind::ComposerPresetEntry(index) => {
-                self.composer.popover = Some(ComposerPopover::Preset { selected: index });
-                self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            }
             PopoverHitKind::ComposerModelPreset(index) => {
                 if let Some(ComposerPopover::Model { value, .. }) = self.composer.popover.clone() {
                     self.composer.popover = Some(ComposerPopover::Model {

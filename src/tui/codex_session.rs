@@ -361,7 +361,7 @@ impl TuiApp {
         self.composer.set_prompt(prompt);
         self.composer.collapsed_pastes = pastes;
         self.composer.image_attachments = images;
-        self.composer.interactive_preset = preset;
+        self.set_chat_preset(preset);
         self.composer.focus = ComposerFocus::Prompt;
         self.focus_pane = FocusPane::Composer;
         self.persist_composer_config();

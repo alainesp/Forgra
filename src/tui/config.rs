@@ -324,6 +324,7 @@ pub(super) struct ReviewFocusColors {
 pub(super) struct ThemePalette {
     pub(super) text: Color,
     pub(super) muted: Color,
+    pub(super) activity_summary: Color,
     pub(super) border: Color,
     pub(super) separator: Color,
     pub(super) accent: Color,
@@ -367,6 +368,7 @@ impl ThemePalette {
         Self {
             text: Color::Reset,
             muted: Color::Gray,
+            activity_summary: Color::DarkGray,
             border: Color::DarkGray,
             separator: Color::DarkGray,
             accent: Color::Cyan,
@@ -397,6 +399,7 @@ impl ThemePalette {
         Self {
             text: Color::Gray,
             muted: Color::DarkGray,
+            activity_summary: Color::DarkGray,
             accent: Color::LightCyan,
             composer_bg: Color::Rgb(18, 18, 18),
             composer_hint: Color::DarkGray,
@@ -418,6 +421,7 @@ impl ThemePalette {
         Self {
             text: Color::Black,
             muted: Color::DarkGray,
+            activity_summary: Color::DarkGray,
             border: Color::Gray,
             separator: Color::Gray,
             accent: Color::Blue,
@@ -444,6 +448,7 @@ impl ThemePalette {
         Self {
             text: Color::White,
             muted: Color::White,
+            activity_summary: Color::White,
             border: Color::White,
             separator: Color::White,
             accent: Color::LightCyan,
@@ -973,7 +978,10 @@ fn color_from_value(value: ColorValue) -> Color {
 fn apply_color_override(theme: &mut ThemePalette, token: ColorToken, color: Color) {
     match token {
         ColorToken::Text => theme.text = color,
-        ColorToken::Muted => theme.muted = color,
+        ColorToken::Muted => {
+            theme.muted = color;
+            theme.activity_summary = color;
+        }
         ColorToken::Border => theme.border = color,
         ColorToken::Separator => theme.separator = color,
         ColorToken::Accent => theme.accent = color,

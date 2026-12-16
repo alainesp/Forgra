@@ -344,6 +344,7 @@ fn marker(mode: IconMode, open: bool) -> &'static str {
 
 fn summary_spans(
     calls: &[Call],
+    connected: bool,
     running: Option<&Call>,
     open: bool,
     width: usize,
@@ -361,11 +362,16 @@ fn summary_spans(
         .filter(|call| call.lifecycle() == CommandLifecycle::Failed)
         .count();
     let spinner = tui_running_status_icon(mode, options.animation_frame);
+    let indent = match (connected, mode) {
+        (false, _) => "  ",
+        (true, IconMode::Ascii) => "\\ ",
+        (true, _) => "└ ",
+    };
     let prefix = running.map_or_else(
-        || format!("  {} ", marker(mode, open)),
+        || format!("{indent}{} ", marker(mode, open)),
         |call| {
             format!(
-                "  {spinner} Running {}{}{sep}",
+                "{indent}{spinner} Running {}{}{sep}",
                 if matches!(call.category, "edit" | "other tool") {
                     "an "
                 } else {
@@ -395,47 +401,54 @@ fn summary_spans(
             short.push(format!("{n} {abbr}"));
         }
     }
+    let mut failure_sep = if failures > 0 { sep } else { "" };
     let mut failure = if failures > 0 {
-        format!("{sep}{failures} failed")
+        format!("{failures} failed")
     } else {
         String::new()
     };
-    let mut title = [
+    let suffix_width = display_width(failure_sep) + display_width(&failure);
+    let title = [
         full.join(sep),
         short.join(sep),
         format!("{} total", calls.len()),
     ]
     .into_iter()
     .map(|counts| format!("{prefix}{counts}"))
-    .find(|s| display_width(s) + display_width(&failure) <= width)
+    .find(|s| display_width(s) + suffix_width <= width)
     .unwrap_or_else(|| {
-        format!(
-            "{} {}",
-            if running.is_some() {
-                spinner
-            } else {
-                marker(mode, open)
-            },
-            calls.len()
-        )
-    });
-    if display_width(&title) + display_width(&failure) > width {
-        failure = format!(" !{failures}");
-        if failures == 0 {
-            failure.clear();
+        let icon = if running.is_some() {
+            spinner
+        } else {
+            marker(mode, open)
+        };
+        let compact = format!("{icon} {}", calls.len());
+        let compact_width = display_width(&compact);
+        let connector_width = if connected { display_width(indent) } else { 0 };
+        if failures > 0 && connector_width + compact_width + suffix_width > width {
+            failure_sep = " ";
+            failure = format!("!{failures}");
         }
-        if display_width(&title) + display_width(&failure) > width {
-            title = if running.is_some() {
+        let needed = compact_width + display_width(failure_sep) + display_width(&failure);
+        if connected && needed + connector_width <= width {
+            format!("{indent}{compact}")
+        } else if needed <= width {
+            compact
+        } else {
+            failure_sep = "";
+            if running.is_some() {
                 spinner.into()
             } else if failures == 0 {
                 calls.len().to_string()
             } else {
                 String::new()
-            };
-            failure = failure.trim().to_owned();
+            }
         }
-    }
-    let mut spans = vec![Span::styled(title, Style::default().fg(palette.muted))];
+    });
+    let mut spans = vec![Span::styled(
+        format!("{title}{failure_sep}"),
+        Style::default().fg(palette.activity_summary),
+    )];
     if !failure.is_empty() {
         spans.push(Span::styled(
             failure,
@@ -451,6 +464,7 @@ pub(super) fn render_activity(
     lines: &mut Vec<Line<'static>>,
     headers: &mut Vec<(usize, FoldId)>,
     calls: &[Call],
+    connected: bool,
     state: &TranscriptFoldState,
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
@@ -472,7 +486,7 @@ pub(super) fn render_activity(
         .rev()
         .find(|call| call.lifecycle() == CommandLifecycle::Running);
     let spinner = tui_running_status_icon(mode, options.animation_frame);
-    let spans = summary_spans(calls, running, open, width, palette, options);
+    let spans = summary_spans(calls, connected, running, open, width, palette, options);
     let mut header = |lines: &mut Vec<Line<'static>>, id, spans| {
         headers.push((lines.len(), id));
         let mut line = Line::from(truncate_spans_to_width(

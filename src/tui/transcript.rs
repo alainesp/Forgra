@@ -321,7 +321,9 @@ fn render_blocks(
         Some(offset) => conversation_blocks(events, offset),
         None => (0..events.len()).map(ConversationBlock::Message).collect(),
     };
+    let mut follows_comment = false;
     for block in blocks {
+        let connected = std::mem::take(&mut follows_comment);
         let event_index = match block {
             ConversationBlock::Activity(mut calls) => {
                 if fold_state.turn_ended {
@@ -331,6 +333,7 @@ fn render_blocks(
                     &mut lines,
                     &mut header_lines,
                     &calls,
+                    connected,
                     fold_state,
                     palette,
                     options,
@@ -360,6 +363,7 @@ fn render_blocks(
             continue;
         }
         if let Some(body) = structured_stdout_body(event) {
+            let start = lines.len();
             push_agent_body_lines_with_options(
                 &mut lines,
                 &body,
@@ -367,6 +371,7 @@ fn render_blocks(
                 palette,
                 options,
             );
+            follows_comment = lines[start..].iter().any(|line| !line_is_empty(line));
             continue;
         }
         if offset.is_some() && !matches!(event, TranscriptEvent::Agent { .. }) {
@@ -414,6 +419,7 @@ fn render_blocks(
         }
         match event {
             TranscriptEvent::Agent { body } => {
+                let start = lines.len();
                 push_human_body_lines_with_options(
                     &mut lines,
                     body,
@@ -421,6 +427,7 @@ fn render_blocks(
                     palette,
                     options,
                 );
+                follows_comment = lines[start..].iter().any(|line| !line_is_empty(line));
             }
             TranscriptEvent::ToolCall { params, body, .. } => {
                 push_tool_header(&mut lines, event, palette);
@@ -1627,7 +1634,7 @@ mod tests {
         let text = line_strings(&render.text).join("\n");
         assert!(
             text.contains(
-                "Investigating\n  ▸ 1 edit · 1 other tool\n\nChecking\n  ▸ 2 other tools · 1 failed"
+                "Investigating\n└ ▸ 1 edit · 1 other tool\n\nChecking\n└ ▸ 2 other tools · 1 failed"
             ),
             "{text}"
         );
@@ -1727,8 +1734,94 @@ mod tests {
     }
 
     #[test]
+    fn intervening_messages_leave_activity_unconnected() {
+        for message in [
+            codex_session_prompt_marker_event(1, "Continue").unwrap(),
+            TranscriptEvent::tool_call("item/requestApproval", None, json!({}), ""),
+            TranscriptEvent::tool_output(Some("warning".into()), None, "Warning"),
+            TranscriptEvent::context_compaction(),
+            TranscriptEvent::agent("  "),
+            TranscriptEvent::agent(r#"{"summary":" "}"#),
+            TranscriptEvent::tool_output(
+                Some("workflow/stdout".into()),
+                None,
+                r#"{"summary":"[ref]: https://example.com"}"#,
+            ),
+        ] {
+            let events = [
+                TranscriptEvent::agent("Checking"),
+                message,
+                TranscriptEvent::tool_output(Some("search".into()), None, "result"),
+            ];
+            let render = render_semantic_transcript_with_options(
+                &events,
+                &Default::default(),
+                Default::default(),
+                SemanticTranscriptRenderOptions {
+                    agent_markdown: Some(MarkdownPreviewOptions {
+                        max_width: Some(80),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(line_strings(&render.text).last().unwrap(), "  ▸ 1 search");
+        }
+    }
+
+    #[test]
+    fn structured_comments_connect_mixed_activity_across_modes_and_themes() {
+        let events = [
+            TranscriptEvent::tool_output(
+                Some("workflow/stdout".into()),
+                None,
+                r#"{"summary":"Checking"}"#,
+            ),
+            TranscriptEvent::tool_output(Some("read_file".into()), None, "contents"),
+            TranscriptEvent::tool_output(Some("search".into()), None, "failed")
+                .with_status(Some("failed".into())),
+        ];
+        for (mode, closed, open, sep) in [
+            (IconMode::Ascii, "\\ >", "\\ v", " | "),
+            (IconMode::Unicode, "└ ▸", "└ ▾", " · "),
+            (IconMode::Nerd, "└ ▸", "└ ▾", " · "),
+        ] {
+            for (palette, color) in [
+                (ThemePalette::default(), Color::DarkGray),
+                (ThemePalette::dark(), Color::DarkGray),
+                (ThemePalette::light(), Color::DarkGray),
+                (ThemePalette::high_contrast(), Color::White),
+            ] {
+                let mut folds = TranscriptFoldState::default();
+                for prefix in [closed, open] {
+                    let render = render_semantic_transcript_with_options(
+                        &events,
+                        &folds,
+                        palette,
+                        SemanticTranscriptRenderOptions {
+                            icon_mode: mode,
+                            ..Default::default()
+                        },
+                    );
+                    let line = &render.text.lines[1];
+                    assert_eq!(
+                        line.to_string(),
+                        format!("{prefix} 1 read{sep}1 search{sep}1 failed")
+                    );
+                    assert_eq!(line.spans[0].style.fg, Some(color));
+                    let failure = span_style(line, "1 failed").unwrap();
+                    assert_eq!(failure.fg, Some(palette.error));
+                    assert!(failure.add_modifier.contains(Modifier::BOLD));
+                    folds.toggle(FoldId::Group(1));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn narrow_activity_keeps_running_and_failure_markers() {
-        let events = ["exit 1", "running"].map(|status| {
+        let mut events = vec![TranscriptEvent::agent("Testing")];
+        events.extend(["exit 1", "running"].map(|status| {
             TranscriptEvent::tool_output(
                 Some("item/commandExecution/outputDelta".into()),
                 Some("command".into()),
@@ -1736,9 +1829,14 @@ mod tests {
             )
             .with_command(Some("test".into()))
             .with_status(Some(status.into()))
-        });
+        }));
         for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
-            for width in [8, 16, 28, 60] {
+            let connector = if mode == IconMode::Ascii {
+                "\\ "
+            } else {
+                "└ "
+            };
+            for width in [6, 7, 8, 14, 16, 28, 60] {
                 let render = render_semantic_transcript_with_options(
                     &events,
                     &TranscriptFoldState::default(),
@@ -1753,14 +1851,12 @@ mod tests {
                         animation_frame: 0,
                     },
                 );
-                let lines = line_strings(&render.text);
-                assert_eq!(lines.len(), 1);
-                assert!(display_width(&lines[0]) <= width);
-                assert!(lines[0].contains(tui_running_status_icon(mode, 0)));
-                assert!(
-                    lines[0].contains("1 failed") || lines[0].contains("!1"),
-                    "{lines:?}"
-                );
+                let line = render.text.lines.last().unwrap().to_string();
+                assert!(display_width(&line) <= width);
+                assert_eq!(line.starts_with(connector), width >= 8, "{line}");
+                assert!(line.contains(tui_running_status_icon(mode, 0)));
+                assert!(line.contains('2'));
+                assert!(line.contains("1 failed") || line.contains("!1"), "{line}");
             }
         }
     }
@@ -1870,7 +1966,7 @@ mod tests {
 
         assert_eq!(lines[0], "  ▸ 1 command · 1 failed");
         assert_eq!(
-            span_style(&render.text.lines[0], " · 1 failed").unwrap().fg,
+            span_style(&render.text.lines[0], "1 failed").unwrap().fg,
             Some(palette.error)
         );
         assert!(!render.has_running_commands);

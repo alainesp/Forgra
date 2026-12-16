@@ -18494,6 +18494,9 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
         .collect::<String>();
     let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
     write_test_execution_transcript(&store, "plan", &transcript);
+    let replay = task_transcript_text_for(&run);
+    assert!(replay.contains("└ "), "{replay}");
+    assert!(!replay.contains('\x1b'));
 
     let mut app = test_app(root);
     app.set_side_panel_visible(false);
@@ -18547,8 +18550,10 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     assert_eq!(live_styles[4].0, app.palette.accent);
     assert_eq!(live_styles[5].0, app.palette.success);
     assert_eq!(live_styles[6].0, app.palette.error);
-    assert_eq!(live_styles[7].0, app.palette.muted);
+    assert_eq!(live_styles[7].0, Color::DarkGray);
     assert_eq!(live_styles[8].0, app.palette.error);
+    assert!(live_styles[8].1.contains(Modifier::BOLD));
+    assert_eq!(live_styles[9].0, Color::DarkGray);
     let task_id = app.recent_tasks[0].metadata.id;
     app.recent_tasks[0].metadata.status = TaskStatus::Completed;
     app.recent_tasks[0].metadata.steps[0].status = StepStatus::Completed;
@@ -18958,6 +18963,7 @@ fn codex_session_uses_semantic_transcript_renderer_and_fold_state() {
 fn chat_transcript_pauses_on_expand_and_follows_after_end() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.icon_mode = IconMode::Unicode;
     clear_startup_tab(&mut app);
     let mut session = codex_session_stub("Chat activity");
     session.follow_tail = true;
@@ -18978,7 +18984,7 @@ fn chat_transcript_pauses_on_expand_and_follows_after_end() {
         app.handle_codex_session_tab_key(KeyEvent::new(code, KeyModifiers::NONE))
     };
     let compact = render_to_text(&mut app, 100, 24);
-    assert!(compact.contains("1 read"));
+    assert!(compact.contains("└ ▸ 1 read"), "{compact}");
     let hit = app.layout.codex_session_transcript_body_hits[0];
     assert!(app.handle_codex_session_transcript_mouse_down(hit.area.x, hit.area.y));
     app.finish_codex_session_transcript_selection_drag();
@@ -32780,6 +32786,7 @@ fn theme_config_accepts_color_overrides_and_hex_colors() {
             "theme": "light",
             "colors": {
                 "accent": "cyan",
+                "muted": "#112233",
                 "error": "#ff5555",
                 "composer_bg": "#101112",
                 "composer_hint": "dark gray",
@@ -32793,6 +32800,7 @@ fn theme_config_accepts_color_overrides_and_hex_colors() {
     .unwrap();
 
     assert_eq!(config.theme.accent, Color::Cyan);
+    assert_eq!(config.theme.activity_summary, Color::Rgb(17, 34, 51));
     assert_eq!(config.theme.error, Color::Rgb(255, 85, 85));
     assert_eq!(config.theme.composer_bg, Color::Rgb(16, 17, 18));
     assert_eq!(config.theme.composer_hint, Color::DarkGray);
@@ -62178,6 +62186,7 @@ fn semantic_transcript_fixture_styles(buffer: &Buffer) -> Vec<(Color, Modifier)>
         marker("$ failureprobe failure-argument"),
         style("3 commands", "3 commands"),
         style("1 failed", "1 failed"),
+        style("\\ ", "\\"),
     ]
 }
 

@@ -44288,6 +44288,62 @@ fn chat_modes_skill_completion_preserves_prefix() {
 }
 
 #[test]
+fn chat_header_context_fits_after_controls_and_before_mode() {
+    for harness in InteractiveHarness::all() {
+        for preset in InteractivePreset::all() {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            app.captured_chat_launches = Some(Vec::new());
+            app.open_chat_draft(harness, preset, 0);
+            let id = app.active_pane_tab_id().unwrap();
+            let buffer = render_to_buffer(&mut app, 120, 28);
+            let area = app.layout.composer.unwrap();
+            let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+            assert!(header.trim_start().starts_with(harness.label()), "{header}");
+            assert!(!header.contains("Ctx"));
+            assert_eq!(
+                app.focused_chat().unwrap().title,
+                format!("{} draft", harness.label())
+            );
+            app.composer.set_prompt("initial".into());
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+            assert_eq!(app.focused_chat().unwrap().title, harness.label());
+            let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+            tab.progress.context = Some(crate::agent_progress::Context {
+                used: 95,
+                capacity: Some(100),
+            });
+            let buffer = render_to_buffer(&mut app, 120, 28);
+            let area = app.layout.composer.unwrap();
+            let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+            let suffix = match preset {
+                InteractivePreset::Default => "Ctx 95%",
+                InteractivePreset::Plan => "Ctx 95% · Plan",
+                InteractivePreset::Review => "Ctx 95% · Review",
+            };
+            assert!(header.ends_with(suffix), "{header}");
+            let [(hit, owner)] = app.layout.progress_hits.as_slice() else {
+                panic!("expected one context hit")
+            };
+            assert_eq!(*owner, id);
+            assert_eq!(buffer_row_text(&buffer, hit.y, hit.x, hit.width), "Ctx 95%");
+            assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.error);
+            if preset != InteractivePreset::Default {
+                assert_eq!(buffer[(area.right() - 1, area.y)].fg, app.palette.renamed);
+            }
+            render_to_text(&mut app, 32, 28);
+            assert!(app.layout.progress_hits.is_empty());
+        }
+    }
+}
+
+#[test]
 fn chat_modes_header_aligns_and_prioritizes_notice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -44299,7 +44355,7 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
         text_position_in_row(&buffer, "Review", area.y),
         Some((x, area.y))
     );
-    assert_eq!(buffer[(x, area.y)].fg, app.palette.accent);
+    assert_eq!(buffer[(x, area.y)].fg, app.palette.renamed);
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, area.y));
     assert!(app.composer.popover.is_none());
     app.composer.set_prompt("draft".into());
@@ -44312,7 +44368,7 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
     let buffer = render_to_buffer(&mut app, 120, 28);
     let hit = app.layout.composer_dialog_notice_hit.unwrap();
     assert_eq!(hit.right() + 1, x);
-    assert_eq!(buffer[(x, area.y)].fg, app.palette.accent);
+    assert_eq!(buffer[(x, area.y)].fg, app.palette.renamed);
     let buffer = render_to_buffer(&mut app, 28, 28);
     let area = app.layout.composer.unwrap();
     let hit = app.layout.composer_dialog_notice_hit.unwrap();
@@ -53401,39 +53457,39 @@ fn codex_session_tab_titles_include_state_markers() {
     clear_startup_tab(&mut app);
     app.icon_mode = IconMode::Unicode;
     app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
-        "Codex session",
+        "Codex",
     ))));
 
     assert_working_tab_title(
         &app.tab_title(&app.tabs[app.active_tab]),
-        "Codex session",
+        "Codex",
         IconMode::Unicode,
     );
 
     {
         let MainTabKind::CodexSession(tab) = &mut app.tabs[app.active_tab].kind else {
-            panic!("expected Codex session tab");
+            panic!("expected Codex tab");
         };
         tab.pending_question = Some(codex_session_pending_question_stub());
     }
-    assert_eq!(app.tab_title(&app.tabs[app.active_tab]), "? Codex session");
+    assert_eq!(app.tab_title(&app.tabs[app.active_tab]), "? Codex");
 
     {
         let MainTabKind::CodexSession(tab) = &mut app.tabs[app.active_tab].kind else {
-            panic!("expected Codex session tab");
+            panic!("expected Codex tab");
         };
         tab.pending_question = None;
         tab.status = CodexSessionStatus::Idle;
     }
-    assert_eq!(app.tab_title(&app.tabs[app.active_tab]), "✓ Codex session");
+    assert_eq!(app.tab_title(&app.tabs[app.active_tab]), "✓ Codex");
 
     {
         let MainTabKind::CodexSession(tab) = &mut app.tabs[app.active_tab].kind else {
-            panic!("expected Codex session tab");
+            panic!("expected Codex tab");
         };
         tab.status = CodexSessionStatus::Failed("session failed".to_owned());
     }
-    assert_eq!(app.tab_title(&app.tabs[app.active_tab]), "! Codex session");
+    assert_eq!(app.tab_title(&app.tabs[app.active_tab]), "! Codex");
 }
 
 #[test]
@@ -54834,16 +54890,24 @@ fn steering_survives_stop_and_picker_protects_draft() {
         app.handle_key(enter, &tx, &logs).unwrap();
         app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
         app.composer.set_prompt("explicit".into());
-        render_to_text(&mut app, 100, 24);
-        let hit = app
-            .layout
-            .codex_composer_control_hits
-            .iter()
-            .find(|h| h.queue)
-            .unwrap()
-            .area;
-        app.handle_mouse_event_with_channels(
-            mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y),
+        for width in [32, 50, 100] {
+            let text = render_to_text(&mut app, width, 24);
+            let composer = app.layout.composer.unwrap();
+            assert_eq!(app.layout.codex_composer_control_hits.len(), 1);
+            assert_eq!(
+                app.layout.codex_composer_control_hits[0].area.right(),
+                composer.right()
+            );
+            assert!(
+                !text
+                    .lines()
+                    .nth(composer.y as usize + 1)
+                    .unwrap()
+                    .contains("Queue")
+            );
+        }
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
             &tx,
             &logs,
         )
@@ -63610,7 +63674,7 @@ fn agent_progress_dialog_is_live_and_turn_scoped() {
     send(&mut app, 0, Update::Reset);
     let text = render_to_text(&mut app, 130, 36);
     assert!(
-        text.contains("Ctx 62% · Checklist 1/40 · Item 1 +1"),
+        text.contains("Checklist 1/40 · Item 1 +1") && text.matches("Ctx 62%").count() == 1,
         "{text}"
     );
     assert!(
@@ -63618,7 +63682,8 @@ fn agent_progress_dialog_is_live_and_turn_scoped() {
             .iter()
             .any(|entry| entry.label == "Agent Progress")
     );
-    let (area, _) = app.layout.progress_hits[0];
+    let (area, _) = app.layout.progress_hits[1];
+    assert_eq!(area.y, app.layout.composer.unwrap().y);
     app.handle_mouse_event(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: area.x,

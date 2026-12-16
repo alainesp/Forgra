@@ -396,7 +396,7 @@ impl TuiApp {
         let mut tab = CodexSessionTab::new(
             InteractiveHarness::Antigravity,
             record.id,
-            record.title.clone(),
+            record.harness.label().to_owned(),
             record.cwd.clone(),
             self.state_dir.clone(),
             environment,

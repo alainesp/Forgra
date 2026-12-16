@@ -172,7 +172,9 @@ Running Dashboard cards, including chats, show checklist progress and context us
 
 Narrow cards reserve space for context first, then the checklist. The card skips any reading that is missing or too wide. If neither reading fits, the border stays plain. Readings never truncate or resize the card.
 
-In a workflow or chat tab, click the progress line or choose **Agent Progress** in the command palette. The line shows completed items out of the total, the first active item and `+N` for other active items. The read-only dialog shows exact token counts and the ordered checklist. Use the arrow keys, Page Up, Page Down, Home, End or the mouse wheel to scroll. Escape closes it.
+Chat tabs and transcript borders show the provider name and tabs retain their status icons. Drafts and Ask chats keep their own titles. The embedded composer starts with the provider, read-only status when applicable, model, effort and any speed control. The right side shows context and the purple Plan or Review label, for example `Ctx 11% · Plan`. Default and Ask show context alone. Context hides when the composer is absent or space is needed for controls, notices or the mode label. The Dashboard keeps its Interactive picker.
+
+In chats, the top progress line appears only for a checklist. Workflow tabs keep context on the progress line. Click the chat context reading or the progress line, or choose **Agent Progress** in the command palette. The line shows completed items out of the total, the first active item and `+N` for other active items. The read-only dialog shows exact token counts and the ordered checklist. Use the arrow keys, Page Up, Page Down, Home, End or the mouse wheel to scroll. Escape closes it.
 
 Context uses the provider’s last reported window usage. The warning color starts at 80% and the critical color at 95%. Neither threshold triggers an action. Without a positive capacity, the line shows a token count such as `Ctx 42k`. Missing readings stay hidden. Some versions of Antigravity may never send a structured checklist.
 
@@ -199,7 +201,7 @@ In a running Codex or Antigravity chat, press **Enter** to correct the current t
 | Shortcut | While a reply is running |
 | --- | --- |
 | Enter | Send a correction, including supported images or an image alone |
-| Ctrl+Enter or **Queue** beside Stop | Save a separate follow-up. Use the shortcut if the terminal is too narrow for the button. |
+| Ctrl+Enter | Explicitly queue a separate follow-up. This action is keyboard-only. Stop sits at the right edge of the prompt. |
 | Shift+Enter | Insert a newline |
 | Alt+Enter | Steer a standalone Antigravity chat or use the usual newline shortcut elsewhere |
 | Ctrl+R | Pick an unconfirmed or unsent message to restore |

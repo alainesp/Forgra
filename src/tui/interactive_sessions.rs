@@ -2117,6 +2117,7 @@ mod tests {
         let MainTabKind::CodexSession(tab) = &mut app.tabs[index].kind else {
             panic!("ACP chat did not reopen");
         };
+        assert_eq!(tab.title, "Antigravity");
         assert!(
             tab.semantic_transcript
                 .iter()

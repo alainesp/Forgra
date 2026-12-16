@@ -23,6 +23,19 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
         let mut app = test_app(root.clone());
         app.continue_ask(id);
         assert!(app.focused_ask().is_some());
+        let tab_id = app.active_pane_tab_id().unwrap();
+        let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
+        tab.progress.context = Some(crate::agent_progress::Context {
+            used: 42000,
+            capacity: None,
+        });
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let area = app.layout.composer.unwrap();
+        let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+        assert!(
+            header.contains("Read-only") && header.ends_with("Ctx 42k"),
+            "{header}"
+        );
         let text = render_to_text(&mut app, 100, 30);
         for part in ["Commentary", "First line", "Context compacted", "Last line"] {
             assert_eq!(text.matches(part).count(), 1, "{text}");

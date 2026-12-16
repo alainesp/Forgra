@@ -449,18 +449,7 @@ impl TuiApp {
                 return;
             }
         };
-        let tab_title = if harness == InteractiveHarness::Codex {
-            codex_session_title(&options)
-        } else {
-            format!(
-                "Antigravity {}",
-                match options.preset {
-                    InteractivePreset::Default => "chat",
-                    InteractivePreset::Plan => "plan",
-                    InteractivePreset::Review => "review",
-                }
-            )
-        };
+        let tab_title = harness.label().to_owned();
         let mut tab = CodexSessionTab::new(
             harness,
             Uuid::new_v4(),
@@ -1132,8 +1121,7 @@ impl TuiApp {
                 codex_session_agent_state(tab),
                 AgentSessionState::Working | AgentSessionState::WaitingForInput
             ) {
-            let width = display_width(codex_session_stop_button_text(icon_mode))
-                + queue_label(area.width).len();
+            let width = display_width(codex_session_stop_button_text(icon_mode));
             width.min(usize::from(area.width)) as u16
         } else {
             0
@@ -1309,12 +1297,9 @@ impl TuiApp {
         }
 
         let prompt_area = self.render_composer_with_prompt_right_gutter(frame, area, stop_width);
-        let Some(mut hit_area) = codex_session_stop_button_area(prompt_area, stop_width) else {
+        let Some(hit_area) = codex_session_stop_button_area(prompt_area, stop_width) else {
             return;
         };
-        let queue = queue_label(area.width);
-        let queue_width = (queue.len() as u16).min(hit_area.width.saturating_sub(1));
-        hit_area.width -= queue_width;
         let button_style = Style::default()
             .fg(self.palette.composer_bg)
             .bg(self.palette.error)
@@ -1336,33 +1321,7 @@ impl TuiApp {
                 tab_id,
                 area: hit_area,
                 enabled: true,
-                queue: false,
             });
-        if queue_width > 0 {
-            let area = Rect {
-                x: hit_area.right(),
-                width: queue_width,
-                ..hit_area
-            };
-            let style = button_style.bg(self.palette.accent);
-            frame.render_widget(Paragraph::new("").style(style), area);
-            frame.render_widget(
-                Paragraph::new(queue).style(style),
-                Rect {
-                    y: label_area.y,
-                    height: 1,
-                    ..area
-                },
-            );
-            self.layout
-                .codex_composer_control_hits
-                .push(CodexComposerControlHit {
-                    tab_id,
-                    area,
-                    enabled: true,
-                    queue: true,
-                });
-        }
     }
 
     fn push_codex_session_transcript_body_hit(
@@ -3348,14 +3307,6 @@ fn codex_session_collaboration_mode(options: &InteractiveLaunchOptions) -> &'sta
     }
 }
 
-fn codex_session_title(options: &InteractiveLaunchOptions) -> String {
-    match options.preset {
-        InteractivePreset::Plan => "Codex plan".to_owned(),
-        InteractivePreset::Review => "Codex review".to_owned(),
-        InteractivePreset::Default => "Codex session".to_owned(),
-    }
-}
-
 fn codex_session_stop_button_text(mode: IconMode) -> &'static str {
     match mode {
         IconMode::Ascii => " Stop ",
@@ -3551,14 +3502,6 @@ struct CodexSessionTranscriptBody {
     body: SelectableTextBody,
     header_lines: Vec<(usize, FoldId)>,
     has_running_commands: bool,
-}
-
-fn queue_label(width: u16) -> &'static str {
-    match width {
-        0..=33 => "",
-        34..=58 => " Queue ",
-        _ => " Queue Ctrl+Enter ",
-    }
 }
 
 fn codex_session_stop_button_area(prompt_area: Rect, width: u16) -> Option<Rect> {

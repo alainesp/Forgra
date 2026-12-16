@@ -770,7 +770,6 @@ pub(in crate::tui) struct GitDiffFoldHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct CodexComposerControlHit {
-    pub(in crate::tui) queue: bool,
     pub(in crate::tui) tab_id: u64,
     pub(in crate::tui) area: Rect,
     pub(in crate::tui) enabled: bool,

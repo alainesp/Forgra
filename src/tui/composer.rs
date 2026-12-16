@@ -1274,9 +1274,7 @@ impl TuiApp {
         let mut spans = Vec::new();
         let mut x = area.x;
         push_raw(&mut spans, &mut x, " ");
-        if self.focused_chat().is_some() {
-            push_raw(&mut spans, &mut x, "Interactive");
-        } else {
+        if self.focused_chat().is_none() {
             self.push_composer_control(
                 &mut spans,
                 &mut x,
@@ -1284,8 +1282,8 @@ impl TuiApp {
                 ComposerChip::Mode,
                 self.composer.mode.label().to_owned(),
             );
+            push_raw(&mut spans, &mut x, ": ");
         }
-        push_raw(&mut spans, &mut x, ": ");
         match self.composer.mode {
             ComposerMode::Workflow => {
                 self.push_composer_control(
@@ -1377,7 +1375,29 @@ impl TuiApp {
                     <= usize::from(area.width)
             });
         let mode_width = mode.map_or(0, |label| label.len() as u16);
-        let right_width = notice_width + mode_width + u16::from(mode_width > 0 && notice_width > 0);
+        let separator = if mode.is_some() { " · " } else { "" };
+        let mut right_width =
+            notice_width + mode_width + u16::from(mode_width > 0 && notice_width > 0);
+        let mut context = None;
+        if let Some(ctx) = self.focused_chat().and_then(|tab| tab.progress.context)
+            && let Some(id) = self.active_pane_tab_id()
+        {
+            let base = Style::default().fg(self.palette.accent);
+            let span = Span::styled(ctx.label(), ctx.style(base, self.palette));
+            let width = span.width() as u16;
+            let suffix = mode_width + display_width(separator) as u16;
+            let notice_prefix = notice_width.saturating_add(u16::from(notice_width > 0));
+            let remaining = area
+                .width
+                .saturating_sub(spans_width(&spans))
+                .saturating_sub(notice_prefix);
+            if width + suffix < remaining {
+                right_width = notice_prefix + width + suffix;
+                let rect = Rect::new(area.right() - suffix - width, y, width, 1);
+                self.layout.progress_hits.push((rect, id));
+                context = Some(span);
+            }
+        }
         let left_max_width = area
             .width
             .saturating_sub(right_width.saturating_add(u16::from(right_width > 0)));
@@ -1405,14 +1425,18 @@ impl TuiApp {
                 height: 1,
             });
             spans.extend(notice);
-            if mode.is_some() {
+            if mode.is_some() || context.is_some() {
                 spans.push(Span::raw(" "));
             }
+        }
+        if let Some(span) = context {
+            spans.push(span);
+            spans.push(Span::raw(separator));
         }
         if let Some(label) = mode {
             spans.push(Span::styled(
                 label,
-                Style::default().fg(self.palette.accent),
+                Style::default().fg(self.palette.renamed),
             ));
         }
         Line::from(spans)

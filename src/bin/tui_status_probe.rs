@@ -2460,6 +2460,19 @@ fn run_codex_powershell_command_scenario(ctx: &ProbeContext, state: &mut Report)
         state,
         &mut scenario,
         &session,
+        "Codex command group ready",
+        &["1 command", "PowerShell display probe complete"],
+        true,
+        ctx.timeout.min(Duration::from_secs(30)),
+    )?;
+    if let Some((x, y)) = screen_text_position(&session, "1 command", &[]) {
+        session.send(sgr_mouse_click(x, y).as_bytes())?;
+    }
+    wait_for_capture_step(
+        ctx,
+        state,
+        &mut scenario,
+        &session,
         "PowerShell payload visible without launcher",
         &[
             "Codex",
@@ -2886,7 +2899,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             &[
                 format!("{label} draft"),
                 "Target: ".to_owned(),
-                format!("Interactive: {label}"),
+                format!("{label} / "),
                 format!("> probe {harness} interactive session"),
             ],
             true,

@@ -30,10 +30,10 @@ impl Progress {
         (total > 0).then(|| format!("{done}/{total}"))
     }
 
-    fn summary(&self, palette: ThemePalette) -> Line<'static> {
+    fn summary(&self, palette: ThemePalette, show_context: bool) -> Line<'static> {
         let base = Style::default().fg(palette.accent);
         let mut spans = Vec::new();
-        if let Some(ctx) = self.context {
+        if show_context && let Some(ctx) = self.context {
             spans.push(Span::styled(ctx.label(), ctx.style(base, palette)));
         }
         if let Some(count) = self.count_label() {
@@ -125,11 +125,19 @@ impl TuiApp {
         }
     }
 
+    fn show_progress_context(&self, id: u64) -> bool {
+        !matches!(
+            self.tab_by_id(id).map(|tab| &tab.kind),
+            Some(MainTabKind::CodexSession(_))
+        )
+    }
+
     pub(in crate::tui) fn progress_content_area(&self, mut area: Rect, id: u64) -> Rect {
         if area.height >= 2
             && area.width > 0
             && let Some(progress) = self.tab_progress(id)
-            && (progress.context.is_some() || !progress.entries.is_empty())
+            && (!progress.entries.is_empty()
+                || (progress.context.is_some() && self.show_progress_context(id)))
         {
             area.y += 1;
             area.height -= 1;
@@ -148,7 +156,10 @@ impl TuiApp {
             && let Some(progress) = self.tab_progress(id)
         {
             let row = Rect { height: 1, ..area };
-            frame.render_widget(progress.summary(self.palette), row);
+            frame.render_widget(
+                progress.summary(self.palette, self.show_progress_context(id)),
+                row,
+            );
             self.layout.progress_hits.push((row, id));
         }
         content

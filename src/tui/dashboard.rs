@@ -910,9 +910,12 @@ impl TuiApp {
                 card,
                 render_parts.step_rows.as_deref(),
             );
-            let border = Block::default()
+            let mut border = Block::default()
                 .borders(Borders::ALL)
                 .border_style(border_style);
+            if let Some(label) = dashboard_progress_label(card, card_area.width, self.palette) {
+                border = border.title_bottom(label);
+            }
             frame.render_widget(border, card_area);
             let body = SelectableTextBody::from_exact_text(
                 Text::from(render_parts.lines.clone()),
@@ -3762,6 +3765,46 @@ fn dashboard_action_segment(action: DashboardCardAction, mode: IconMode) -> Stri
     )
 }
 
+fn dashboard_progress_label(
+    card: &DashboardCard,
+    width: u16,
+    palette: ThemePalette,
+) -> Option<Line<'static>> {
+    if !card.running {
+        return None;
+    }
+
+    let muted = palette.muted_style();
+    let metadata = &card.aggregate_metadata;
+    // Reserve the corners, two border cells and the spaces around the label.
+    let mut remaining = usize::from(width).checked_sub(6)?;
+    let separator = " · ";
+    let mut gap = 0;
+    let mut fit = |span: Span<'static>| {
+        remaining = remaining.checked_sub(gap + span.width())?;
+        gap = display_width(separator);
+        Some(span)
+    };
+
+    // Allocate space in priority order, then render in reading order.
+    let context = metadata
+        .context
+        .and_then(|ctx| fit(Span::styled(ctx.label(), ctx.style(muted, palette))));
+    let list = metadata
+        .checklist
+        .as_ref()
+        .and_then(|count| fit(Span::styled(format!("List {count}"), muted)));
+
+    let mut readings = [list, context].into_iter().flatten();
+    let mut spans = vec![Span::styled(" ", muted), readings.next()?];
+    for reading in readings {
+        spans.push(Span::styled(separator, muted));
+        spans.push(reading);
+    }
+    spans.push(Span::styled(" ", muted));
+    Some(Line::from(spans).right_aligned())
+}
+
 fn dashboard_card_border_style_for_queue_presentation(
     presentation: TaskDeliveryQueuePresentation,
     run: Option<&RecentTask>,
@@ -5334,7 +5377,7 @@ fn dashboard_status_metadata(
         && let Some(DashboardRetry { icon, duration }) = &activity.retry
         && 4 + display_width(&id) + metadata.display_width() > width
     {
-        // Drop context first. Keep the wait intact as optional fields fall away.
+        // Keep the wait intact as optional fields fall away.
         let short = format!("{icon} 429 · {duration}");
         let timer = format!("{icon} {duration}");
         let warning = activity.tone.style(style, palette);
@@ -5374,30 +5417,6 @@ fn dashboard_status_metadata(
                 segments.push(DashboardStyledTextSegment::new("  ", style));
                 segments.push(DashboardStyledTextSegment::new(text, style));
                 break;
-            }
-        }
-    }
-    if card.running {
-        let mut used = dashboard_styled_segments_display_width(&segments);
-        if let Some(context) = metadata.context {
-            let label = format!("  {}", context.label());
-            used += display_width(&label);
-            if used <= width {
-                segments.push(DashboardStyledTextSegment::new(
-                    label,
-                    context.style(style, palette),
-                ));
-            }
-        }
-        if let Some(count) = &metadata.checklist {
-            let separator = if metadata.context.is_some() {
-                " · "
-            } else {
-                "  "
-            };
-            let label = format!("{separator}List {count}");
-            if used + display_width(&label) <= width {
-                segments.push(DashboardStyledTextSegment::new(label, style));
             }
         }
     }
@@ -5511,6 +5530,65 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+
+    #[test]
+    fn dashboard_progress_prioritizes_complete_readings_and_preserves_colors() {
+        use crate::agent_progress::Context;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
+        let mut card = app.dashboard_cards().remove(0);
+        let palette = app.palette;
+        let label = |card: &DashboardCard, w| dashboard_progress_label(card, w, palette);
+        assert!(label(&card, 80).is_none());
+        card.aggregate_metadata.checklist = Some("2/5".into());
+        assert!(label(&card, 13).is_none());
+        assert_eq!(label(&card, 14).unwrap().to_string(), " List 2/5 ");
+        card.aggregate_metadata.context = Some(Context {
+            used: 16,
+            capacity: Some(100),
+        });
+        for (width, expected) in [
+            (24, " List 2/5 · Ctx 16% "),
+            (23, " Ctx 16% "),
+            (13, " Ctx 16% "),
+        ] {
+            let line = label(&card, width).unwrap();
+            assert_eq!(line.to_string(), expected);
+            assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
+        }
+        assert!(label(&card, 12).is_none());
+
+        for (used, color) in [
+            (79, palette.muted),
+            (80, palette.warning),
+            (95, palette.error),
+        ] {
+            card.aggregate_metadata.context = Some(Context {
+                used,
+                capacity: Some(100),
+            });
+            let line = label(&card, 24).unwrap();
+            assert_eq!(line.to_string(), format!(" List 2/5 · Ctx {used}% "));
+            for span in line.spans {
+                let expected = if span.content.starts_with("Ctx") {
+                    color
+                } else {
+                    palette.muted
+                };
+                assert_eq!(span.style.fg, Some(expected));
+            }
+        }
+        card.aggregate_metadata.context = Some(Context {
+            used: 123_456_000,
+            capacity: None,
+        });
+        assert_eq!(label(&card, 14).unwrap().to_string(), " List 2/5 ");
+        card.running = false;
+        assert!(label(&card, 80).is_none());
+    }
 
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {
         let mut metadata =
@@ -6363,7 +6441,10 @@ mod tests {
             });
             card.aggregate_metadata.checklist = Some("2/5".into());
             let wide = dashboard_status_line(&card, 110, status, palette.muted_style(), palette);
-            assert!(wide.to_string().contains("Ctx 95% · List 2/5"));
+            assert!(!wide.to_string().contains("Ctx"));
+            assert!(!wide.to_string().contains("List"));
+            assert!(wide.to_string().contains("Compactions 2"));
+            assert_eq!(compact_width, dashboard_card_content_width(&card, mode));
             let full = format!("{icon} Rate limited · 1m04s");
             let short = format!("{icon} 429 · 1m04s");
             for (left, indicator) in [

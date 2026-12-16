@@ -911,13 +911,15 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
     }
     let text = render_to_text(&mut app, 180, 40);
     assert!(!text.contains("ETA "));
-    assert!(text.contains("Ctx 42%"), "{text}");
+    assert!(text.contains(" Ctx 42% ┘"), "{text}");
+    assert_eq!(text.matches("Ctx ").count(), 1, "{text}");
     assert!(!text.contains("Ctx 63%"));
     app.active_tasks.remove(&first_key);
     app.recent_tasks[1].metadata.status = TaskStatus::Completed;
     let text = render_to_text(&mut app, 180, 40);
     assert!(!text.contains("ETA "));
-    assert!(text.contains("Ctx 63%"), "{text}");
+    assert!(text.contains(" Ctx 63% ┘"), "{text}");
+    assert_eq!(text.matches("Ctx ").count(), 1, "{text}");
     app.abort_all_active_tasks();
 }
 
@@ -1022,6 +1024,63 @@ fn dashboard_and_archived_subtask_group_cards_sum_child_costs() {
         archived_text.contains(&format!("{}  0s  ~$5.25", short_task_id(second_id))),
         "{archived_text}"
     );
+}
+
+#[test]
+fn dashboard_running_chat_progress_stays_on_border_and_out_of_copied_text() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let title = "Review changes";
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        title.into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    let mut chat = codex_session_stub(title);
+    chat.session_id = record.id;
+    app.interactive_sessions = vec![record];
+    app.open_core_tab(MainView::Dashboard);
+    let scope = TaskDetailHitScope::Dashboard;
+    let area = |app: &TuiApp| {
+        main_hit_with_scope(app, scope, |kind| {
+            matches!(kind, MainContentHitKind::DashboardCard(_))
+        })
+        .area
+    };
+    render_to_text(&mut app, 140, 30);
+    let before = area(&app);
+    chat.progress.context = Some(Context {
+        used: 42_000,
+        capacity: None,
+    });
+    chat.progress.entries.push(Entry {
+        text: "Read changes".into(),
+        status: Status::Completed,
+    });
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::Dashboard);
+    let buffer = render_to_buffer(&mut app, 140, 30);
+    let card = area(&app);
+    assert_eq!(card, before);
+    let border = buffer_row_text(&buffer, card.bottom() - 1, card.x, card.width);
+    assert!(border.starts_with('└'), "{border}");
+    assert!(border.ends_with(" List 1/1 · Ctx 42k ┘"), "{border}");
+    let text = buffer_to_text(&buffer);
+    assert_eq!(text.matches("Ctx ").count(), 1);
+    assert_eq!(text.matches("List ").count(), 1);
+
+    take_test_clipboard_text();
+    app.select_all_dashboard_card_text_for_scope(scope);
+    app.copy_dashboard_card_text_selection_for_scope(scope);
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains(title));
+    assert!(!copied.contains("Ctx") && !copied.contains("List"));
 }
 
 #[test]

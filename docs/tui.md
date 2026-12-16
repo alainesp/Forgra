@@ -168,7 +168,9 @@ Each estimate requires at least five samples. Forgra tries the last 90 days firs
 
 ### Agent Progress
 
-Running Dashboard cards show `Ctx 62% · List 2/5` when space allows. A grouped card follows the displayed child. Narrow cards drop the list first, then context. `Compactions 2` counts completed compactions separately and shortens to `Cmp 2` on narrow cards.
+Running Dashboard cards, including chats, show checklist progress and context usage on the bottom-right border, for example `List 2/5 · Ctx 16%`. A grouped card follows the displayed child. The border stays outside copied card text. The status row keeps the completed compaction count (`Compactions 2` or `Cmp 2` on narrow cards).
+
+Narrow cards reserve space for context first, then the checklist. The card skips any reading that is missing or too wide. If neither reading fits, the border stays plain. Readings never truncate or resize the card.
 
 In a workflow or chat tab, click the progress line or choose **Agent Progress** in the command palette. The line shows completed items out of the total, the first active item and `+N` for other active items. The read-only dialog shows exact token counts and the ordered checklist. Use the arrow keys, Page Up, Page Down, Home, End or the mouse wheel to scroll. Escape closes it.
 

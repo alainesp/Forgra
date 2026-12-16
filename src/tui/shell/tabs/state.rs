@@ -143,6 +143,9 @@ impl TuiApp {
         self.sync_chat_composer();
         self.sync_active_tab_index_from_pane();
         if let Some(tab_id) = self.active_pane_tab_id() {
+            if let Some(chat) = self.codex_session_tab_mut_by_id(tab_id) {
+                chat.detached_by_clear = false;
+            }
             self.restore_dismissed_codex_session_question_for_tab(tab_id);
         }
         enum ActiveTabContext {

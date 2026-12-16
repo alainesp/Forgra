@@ -331,6 +331,11 @@ impl PaneNode {
         Some(self.leaf_ref(pane_id)?.tab_ids())
     }
 
+    pub(super) fn replace_active_tab(&mut self, pane_id: u64, id: u64) {
+        let leaf = self.leaf_mut(pane_id).expect("active chat pane");
+        leaf.tab_ids[leaf.active] = id;
+    }
+
     pub(super) fn set_active_tab_for_pane(
         &mut self,
         pane_id: u64,

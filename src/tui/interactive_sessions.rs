@@ -1204,6 +1204,14 @@ impl TuiApp {
         }
         match cleanup_interactive_session(&self.state_dir, session_id) {
             Ok(()) => {
+                if let Some(draft) = self.failed_chat_drafts.remove(&session_id)
+                    && let Some(index) = self.tabs.iter().position(|t| {
+                        matches!(&t.kind, MainTabKind::CodexSession(c) if c.is_draft && c.session_id == draft)
+                    })
+                    && self.pane_tree.pane_for_tab(self.tabs[index].id).is_none()
+                {
+                    self.remove_tab_by_index(index);
+                }
                 self.interactive_sessions
                     .retain(|record| record.id != session_id);
                 if self.selected_task_card == Some(TaskCardSelection::Session(session_id)) {
@@ -1244,6 +1252,61 @@ impl TuiApp {
         }
     }
 
+    fn can_reopen_chat(&self, record: &InteractiveSessionRecord) -> bool {
+        let native = record.harness == InteractiveHarness::Codex
+            && record.turns.iter().any(|t| {
+                t.acp_launch
+                    .as_ref()
+                    .and_then(|l| l.native_thread.as_deref())
+                    .is_some_and(|id| !id.trim().is_empty())
+            });
+        (record.acp == Some(true) || native)
+            && self.owns_workspace()
+            && record.status != InteractiveSessionStatus::Running
+            && read_terminal_result(
+                &interactive_session_terminal_result_path(&self.state_dir, record.id),
+                record.id,
+            )
+            .is_ok()
+    }
+
+    pub(super) fn release_saved_chat(&mut self, tab_id: u64) {
+        if self.pane_tree.pane_for_tab(tab_id).is_some() {
+            return;
+        }
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let MainTabKind::CodexSession(chat) = &self.tabs[index].kind else {
+            return;
+        };
+        if !chat.detached_by_clear
+            || chat.is_draft
+            || chat.ask.is_some()
+            || !matches!(chat.status, CodexSessionStatus::Idle)
+            || chat.pending_first_send.is_some()
+            || chat.pending_question.is_some()
+            || !chat.queued_turns.is_empty()
+            || self.has_unsent_chat(&self.tabs[index])
+        {
+            return;
+        }
+        if self.interactive_sessions.iter().any(|r| {
+            r.id == chat.session_id
+                && r.live_tab_id == Some(tab_id)
+                && r.status.is_terminal()
+                && r.transcript_path
+                    .as_ref()
+                    .is_some_and(|path| path.is_file())
+                && self.can_reopen_chat(r)
+                && self.read_chat_replay(r).is_ok()
+        }) {
+            self.cleanup_removed_tab(tab_id, index);
+            self.tabs.remove(index);
+            self.sync_active_tab_index_from_pane();
+        }
+    }
+
     pub(super) fn open_interactive_session_card(&mut self, session_id: Uuid) {
         let Some(record) = self
             .interactive_sessions
@@ -1259,6 +1322,14 @@ impl TuiApp {
             }
             return;
         };
+        if let Some(draft_id) = self.failed_chat_drafts.get(&session_id)
+            && let Some(tab) = self.tabs.iter().find(|t| {
+                matches!(&t.kind, MainTabKind::CodexSession(c) if c.is_draft && c.session_id == *draft_id)
+            })
+        {
+            self.activate_tab_by_id(tab.id);
+            return;
+        }
         if let Some(tab_id) = record.live_tab_id
             && self.session_tab_matches(tab_id, session_id)
         {
@@ -1268,22 +1339,7 @@ impl TuiApp {
             self.activate_tab_by_id(tab_id);
             return;
         }
-        let native = record.harness == InteractiveHarness::Codex
-            && record.turns.iter().any(|t| {
-                t.acp_launch
-                    .as_ref()
-                    .and_then(|l| l.native_thread.as_deref())
-                    .is_some_and(|id| !id.trim().is_empty())
-            });
-        if (record.acp == Some(true) || native)
-            && self.owns_workspace()
-            && record.status != InteractiveSessionStatus::Running
-            && read_terminal_result(
-                &interactive_session_terminal_result_path(&self.state_dir, record.id),
-                record.id,
-            )
-            .is_ok()
-        {
+        if self.can_reopen_chat(&record) {
             if let Err(error) = self.reopen_acp_session(&record) {
                 self.error_message = Some(format!("{error:#}"));
             }

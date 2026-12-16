@@ -300,11 +300,14 @@ impl TuiApp {
         self.codex_session_tab_mut_by_id(self.active_pane_tab_id()?)
             .filter(|tab| tab.harness == InteractiveHarness::Antigravity)
     }
-    pub(in crate::tui) fn reopen_acp_session(
-        &mut self,
+    pub(in crate::tui) fn read_chat_replay(
+        &self,
         record: &InteractiveSessionRecord,
-    ) -> Result<()> {
-        let id = self.next_tab_id;
+    ) -> Result<(
+        Utf8PathBuf,
+        Utf8PathBuf,
+        Vec<crate::artifacts::TranscriptEvent>,
+    )> {
         let log_dir = forgra_root(&self.state_dir).join(CODEX_SESSION_LOG_DIR);
         let checkout = crate::path_containment::ContainmentRoots::from_existing_dirs([(
             self.state_dir.as_path(),
@@ -345,7 +348,7 @@ impl TuiApp {
                 .context("ACP session has no log path")?,
             "jsonl",
         )?;
-        let mut events = if markdown.try_exists()? {
+        let events = if markdown.try_exists()? {
             use crate::tui::tasks::{
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT,
                 TranscriptAwareContent, read_transcript_aware_tail,
@@ -403,6 +406,15 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        Ok((markdown, jsonl, events))
+    }
+
+    pub(in crate::tui) fn reopen_acp_session(
+        &mut self,
+        record: &InteractiveSessionRecord,
+    ) -> Result<()> {
+        let id = self.next_tab_id;
+        let (markdown, jsonl, mut events) = self.read_chat_replay(record)?;
         super::project_saved_commands(record, &mut events);
         let codex = record.harness == InteractiveHarness::Codex;
         let (thread_id, reopen_error, acp_settings) = if codex {

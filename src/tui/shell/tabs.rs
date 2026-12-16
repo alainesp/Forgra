@@ -19,7 +19,7 @@ impl TuiApp {
         self.sync_context_from_active_tab();
     }
 
-    fn cleanup_removed_tab(&mut self, tab_id: u64, index: usize) {
+    pub(in crate::tui) fn cleanup_removed_tab(&mut self, tab_id: u64, index: usize) {
         let removed_session_id = match &self.tabs[index].kind {
             MainTabKind::CodexSession(session) => Some(session.session_id),
             _ => None,
@@ -33,6 +33,7 @@ impl TuiApp {
             active.detached = true;
         }
         if let Some(session_id) = removed_session_id {
+            self.failed_chat_drafts.retain(|_, id| *id != session_id);
             self.chat_drafts.remove(&session_id);
             self.detach_interactive_session_live_tab(session_id);
         }

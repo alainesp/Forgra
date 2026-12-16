@@ -14,6 +14,7 @@ pub struct TuiApp {
     #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) captured_chat_launches: Option<Vec<InteractiveLaunchOptions>>,
     pub(super) chat_composer: Option<(Uuid, ComposerState)>,
+    pub(super) failed_chat_drafts: BTreeMap<Uuid, Uuid>,
     pub(super) chat_drafts: BTreeMap<Uuid, ComposerState>,
     pub(super) recovery_picker: Option<(Uuid, usize)>,
     pub(super) interactive_sessions: Vec<InteractiveSessionRecord>,
@@ -349,6 +350,7 @@ impl TuiApp {
             #[cfg(all(test, feature = "tui-harness-tests"))]
             captured_chat_launches: None,
             chat_composer: None,
+            failed_chat_drafts: BTreeMap::new(),
             chat_drafts: BTreeMap::new(),
             recovery_picker: None,
             interactive_sessions,

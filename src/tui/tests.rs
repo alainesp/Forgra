@@ -635,6 +635,7 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
         config: serde_json::Value::Null,
         commands: json!([
             {"name": "compact", "description": "Compact context"},
+            {"name": "customize", "description": "Provider command"},
             {"name": "exit", "description": "Provider exit"}
         ]),
         images: Some(true),
@@ -659,6 +660,16 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
     });
     app.refresh_slash_completion(true);
     assert_eq!(app.composer.slash_completion.unwrap().selected, compact_idx);
+
+    app.composer.set_prompt("/cus".into());
+    app.refresh_slash_completion(false);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.composer.prompt.trim(), "/customize");
 
     // Built-in /exit must still quit Forgra instead of being hijacked by an ACP command of the same name.
     app.composer.set_prompt("/exit".into());
@@ -43320,7 +43331,8 @@ fn composer_quit_slash_prompts_for_live_terminal_and_interactive_sessions() {
     ))));
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
-    app.composer.set_prompt("/quit".to_owned());
+    app.composer.set_prompt("/qu".to_owned());
+    app.refresh_slash_completion(false);
 
     let should_quit = app
         .handle_key(
@@ -45237,6 +45249,316 @@ fn chat_draft_git_prefill_is_delivered_to_dashboard() {
 }
 
 #[test]
+fn chat_clear_recovers_failed_start_from_dashboard_in_split_pane() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        render_to_text(&mut app, 180, 45);
+        app.split_active_pane_right();
+        assert_eq!(app.pane_tree.leaf_count(), 2);
+        let pane = app.active_pane_id;
+        app.focus_pane = FocusPane::Composer;
+        let old = app.active_pane_tab_id().unwrap();
+        app.composer.set_prompt("first message".into());
+        app.add_composer_png_attachment(composer_png_attachment("first.png", 2, 1, 8))
+            .unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let session = app.focused_chat().unwrap().session_id;
+        let cwd = app.focused_chat().unwrap().cwd.clone();
+        let config = app.composer.config();
+        assert!(!app.composer.has_chat_input());
+        for c in "/cl".chars() {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let new = app.active_pane_tab_id().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(app.active_pane_id, pane);
+        assert_eq!(app.pane_tree.tab_ids_for_pane(pane).unwrap(), [new]);
+        assert_eq!(app.pane_tree.leaf_count(), 2);
+        assert_eq!(app.composer.config(), config);
+        assert_eq!(app.focused_chat().unwrap().cwd, cwd);
+        assert!(!app.composer.has_chat_input());
+        assert_eq!(app.focus_pane, FocusPane::Composer);
+        app.composer.set_prompt("new input".into());
+        app.handle_codex_session_event(
+            old,
+            CodexSessionEvent::Failed {
+                error: "startup failed".into(),
+            },
+        );
+        assert_eq!(app.composer.prompt, "new input");
+        assert!(app.pane_tree.pane_for_tab(old).is_none());
+        assert!(app.composer.prompt_history.is_empty());
+        app.open_interactive_session_card(session);
+        assert_eq!(app.active_pane_tab_id(), Some(old));
+        assert_eq!(app.composer.prompt, "first message");
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+        app.activate_tab_by_id(new);
+        assert_eq!(app.composer.prompt, "new input");
+    }
+}
+
+#[test]
+fn chat_clear_completion_input_and_render_are_disk_free() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.open_chat_draft(harness, InteractivePreset::Review, 0);
+        let id = app.active_pane_tab_id();
+        app.cached_skill_names = vec!["clean".into(), "cl".into()];
+        app.composer.prompt_history.push("shared".into());
+        for click in [false, true] {
+            app.add_composer_png_attachment(composer_png_attachment("discard.png", 2, 1, 8))
+                .unwrap();
+            {
+                let _guard = super::guarded_fs::forbid_io();
+                for c in "/cl".chars() {
+                    app.handle_key(
+                        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
+                    render_to_text(&mut app, 120, 30);
+                }
+                let rows = app.composer_slash_command_matches();
+                assert_eq!(rows[0].name, "/cl");
+                assert_eq!(rows[1].name, "/clear");
+                assert!(app.slash_enter_submits_prompt());
+                app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+                    .unwrap();
+                assert!(!app.slash_enter_submits_prompt());
+                render_to_text(&mut app, 120, 30);
+            }
+            if click {
+                let hit = popover_hit(&app, |kind| {
+                    matches!(kind, PopoverHitKind::ComposerSlashCommand(1))
+                });
+                app.handle_mouse_event_with_channels(
+                    mouse(
+                        MouseEventKind::Down(MouseButton::Left),
+                        hit.area.x,
+                        hit.area.y,
+                    ),
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+            } else {
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+            }
+            assert_eq!(app.active_pane_tab_id(), id);
+            assert!(!app.composer.has_chat_input());
+            assert!(app.composer.slash_completion.is_none());
+            assert_eq!(app.composer.prompt_history, ["shared"]);
+            assert!(app.interactive_sessions.is_empty());
+            assert_eq!(app.tabs.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn chat_clear_keeps_queue_and_reopens_idle_or_failed_sessions() {
+    for harness in InteractiveHarness::all() {
+        for running in [true, false] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            app.captured_chat_launches = Some(vec![]);
+            app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+            let old = app.active_pane_tab_id().unwrap();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            app.composer.set_prompt("original".into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            app.handle_codex_session_event(old, CodexSessionEvent::PromptSent);
+            let session = app.focused_chat().unwrap().session_id;
+            if running {
+                app.composer.set_prompt("next".into());
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+            } else {
+                app.handle_codex_session_event(
+                    old,
+                    CodexSessionEvent::Failed {
+                        error: "failed".into(),
+                    },
+                );
+            }
+            app.composer.set_prompt("/clear".into());
+            app.refresh_slash_completion(false);
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(app.pane_tree.pane_for_tab(old).is_none());
+            assert!(app.focused_chat().unwrap().queued_turns.is_empty());
+            assert_eq!(app.interactive_sessions.len(), 1);
+            assert!(app.focused_chat().unwrap().is_draft);
+            app.composer.interactive_preset = InteractivePreset::Review;
+            app.persist_composer_config();
+            app.open_interactive_session_card(session);
+            assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+            assert!(!app.composer.has_chat_input());
+            assert_eq!(app.active_pane_tab_id(), Some(old));
+            assert_eq!(
+                app.focused_chat().unwrap().queued_turns.len(),
+                usize::from(running)
+            );
+            assert_eq!(app.focused_chat().unwrap().status.is_running(), running);
+        }
+    }
+}
+
+#[test]
+fn chat_clear_linked_startup_recovers_images_and_cleanup_discards_hidden_input() {
+    for harness in InteractiveHarness::all() {
+        for cleanup in [false, true] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            app.captured_chat_launches = Some(vec![]);
+            app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+            let id = app.active_pane_tab_id().unwrap();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            app.composer.set_prompt("first".into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+            app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+            app.composer.set_prompt("/fresh second".into());
+            app.add_composer_png_attachment(composer_png_attachment("second.png", 2, 1, 8))
+                .unwrap();
+            app.handle_key(enter, &tx, &logs).unwrap();
+            let linked = app.active_pane_tab_id().unwrap();
+            assert_ne!(linked, id, "{:?}", app.error_message);
+            let session = app.focused_chat().unwrap().session_id;
+            app.clear_chat_in_place();
+            app.composer.set_prompt("unrelated".into());
+            app.handle_codex_session_event(
+                linked,
+                CodexSessionEvent::Failed {
+                    error: "startup failed".into(),
+                },
+            );
+            assert_eq!(app.composer.prompt, "unrelated");
+            if cleanup {
+                let draft = app.failed_chat_drafts[&session];
+                app.cleanup_interactive_session_card(session);
+                assert!(!app.failed_chat_drafts.contains_key(&session));
+                assert!(!app.chat_drafts.contains_key(&draft));
+                assert!(app.tab_index_by_id(linked).is_none());
+            } else {
+                app.open_interactive_session_card(session);
+                assert_eq!(app.composer.prompt, "second");
+                assert_eq!(app.composer.image_attachments.len(), 1);
+            }
+            assert_eq!(app.captured_chat_launches.unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn chat_clear_detached_codex_releases_only_replayable_stopped_turns() {
+    for (valid, failed) in [(true, false), (false, false), (true, true)] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        app.composer.set_prompt("first".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+        app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+        let record = &mut app.interactive_sessions[0];
+        let session = record.id;
+        record.turns[0].acp_launch.as_mut().unwrap().native_thread = Some("thread".into());
+        let content = if valid {
+            encode_transcript_event(&TranscriptEvent::agent("answer")).unwrap()
+        } else {
+            "<!-- forgra:transcript-v2 {} -->".into()
+        };
+        fs::write(record.transcript_path.as_ref().unwrap(), content).unwrap();
+        app.clear_chat_in_place();
+        if failed {
+            app.handle_codex_session_event(
+                id,
+                CodexSessionEvent::Failed {
+                    error: "provider failure".into(),
+                },
+            );
+        } else {
+            app.abort_interactive_session_card(session);
+        }
+        assert_eq!(app.tab_index_by_id(id).is_none(), valid && !failed);
+        app.open_interactive_session_card(session);
+        assert_eq!(app.focused_chat().unwrap().session_id, session);
+        if failed {
+            assert!(
+                matches!(&app.focused_chat().unwrap().status, CodexSessionStatus::Failed(e) if e == "provider failure")
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_clear_prefix_shortcuts_and_quit() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let key = |app: &mut TuiApp, code, mods| {
+        app.handle_key(KeyEvent::new(code, mods), &tx, &logs)
+            .unwrap()
+    };
+    for (prefix, code, mods, expected) in [
+        ("/cl", KeyCode::Tab, KeyModifiers::NONE, "/clear"),
+        ("/cl", KeyCode::Esc, KeyModifiers::NONE, "/cl"),
+        ("/cl", KeyCode::Enter, KeyModifiers::SHIFT, "/cl\n"),
+        ("/pl", KeyCode::Enter, KeyModifiers::NONE, ""),
+    ] {
+        app.composer.clear_prompt();
+        for c in prefix.chars() {
+            key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        key(&mut app, code, mods);
+        assert_eq!(app.composer.prompt.trim_end_matches(' '), expected);
+    }
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+    for c in "/agy-r".chars() {
+        key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        app.composer.interactive_harness,
+        InteractiveHarness::Antigravity
+    );
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+    assert!(app.composer.prompt.is_empty());
+    for c in "/qui".chars() {
+        key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    assert!(key(&mut app, KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.composer.prompt_history.last().unwrap(), "/quit");
+}
+
+#[test]
 fn chat_draft_clear_preserves_busy_codex_and_fresh_replays() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
@@ -45256,7 +45578,8 @@ fn chat_draft_clear_preserves_busy_codex_and_fresh_replays() {
     assert!(app.focused_chat().unwrap().status.is_running());
     app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
     app.focus_pane = FocusPane::Composer;
-    app.composer.set_prompt("/fresh".into());
+    app.composer.set_prompt("/fr".into());
+    app.refresh_slash_completion(false);
     app.handle_key(enter, &tx, &logs).unwrap();
     assert_eq!(app.captured_chat_launches.unwrap()[1].prompt, "original");
 }
@@ -56094,7 +56417,15 @@ async fn acp_compact_requires_advertisement_and_skips_plan_wrapping() {
         .unwrap()
         .commands = json!([{"name":"compact"}]);
     fs::write(root.join("advertise-compact"), "").unwrap();
-    app.submit_slash_command(&tx, &logs).unwrap();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("/com".into());
+    app.refresh_slash_completion(false);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
     while app.focused_chat().unwrap().status.is_running() {
         let msg = receive_tui_message(&mut rx).await;
         app.handle_tui_message_with_sender(msg, &tx);
@@ -56331,6 +56662,20 @@ async fn codex_reopen_compact_and_queue() {
             .semantic_transcript
             .iter()
             .any(|event| event.body().contains("Compaction unconfirmed"))
+    );
+    let idle = app.active_pane_tab_id().unwrap();
+    let settings = app.composer.config();
+    app.composer.set_prompt("/clear".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(app.focused_chat().unwrap().is_draft);
+    assert_eq!(app.composer.config(), settings);
+    assert!(app.tab_by_id(idle).is_none());
+    assert!(app.interactive_sessions[0].live_tab_id.is_none());
+    app.open_interactive_session_card(session);
+    assert_eq!(app.focused_chat().unwrap().session_id, session);
+    assert_eq!(
+        app.focused_chat().unwrap().thread_id.as_deref(),
+        Some("saved")
     );
     drop(app);
     let mut app = test_app(root.clone());
@@ -60458,6 +60803,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
     CodexSessionTab {
         progress: Default::default(),
         is_draft: false,
+        detached_by_clear: false,
         pending_first_send: None,
         ask: None,
         ask_lock: None,

@@ -2916,6 +2916,17 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             true,
             launch_timeout,
         )?;
+        session.send(b"/cl\r")?;
+        wait_for_capture_step(
+            ctx,
+            state,
+            &mut scenario,
+            &session,
+            &format!("{label} clears to a draft with one Enter"),
+            &[format!("{label} draft"), format!("{label} / ")],
+            true,
+            launch_timeout,
+        )?;
         session.send(b"\x17")?;
         wait_for_capture_step(
             ctx,
@@ -2974,7 +2985,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         true,
         launch_timeout,
     )?;
-    let step = "Codex session card reopens native chat";
+    let step = "Codex session card reopens native chat with persisted transcript";
     if let Some((x, y)) = screen_text_position(&restarted, "Probe codex interactive", &[]) {
         restarted.send(sgr_mouse_click(x, y).as_bytes())?;
         restarted.send(b"\r")?;
@@ -2986,7 +2997,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             step,
             &[
                 "Codex / Codex 5.3",
-                "probe codex interactive session",
+                "> probe codex interactive session",
                 "fake probe response",
             ],
             true,

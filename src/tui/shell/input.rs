@@ -1739,10 +1739,8 @@ impl TuiApp {
                 self.handle_composer_workflow_popover_mouse_commit(kind);
             }
             PopoverHitKind::ComposerSlashCommand(index) => {
-                if let Some(command) = self.composer_slash_command_matches().get(index)
-                    && !self.apply_slash_selector_command(command)
-                {
-                    self.complete_slash_command(command);
+                if let Some(command) = self.composer_slash_command_matches().get(index) {
+                    self.click_slash_command(command);
                 }
             }
             PopoverHitKind::ComposerFileMention(index) => {

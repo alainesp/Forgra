@@ -1224,6 +1224,29 @@ impl TuiApp {
                 self.select_git_diff_tab_row(hit.tab_id, hit.display_index);
                 return Ok(false);
             }
+            if let Some(&(_, tab_id, target)) = self
+                .layout
+                .new_output_hits
+                .iter()
+                .find(|(area, _, _)| point_in_rect(column, row, *area))
+            {
+                if self.active_tab_id() != Some(tab_id) {
+                    self.activate_tab_by_id(tab_id);
+                    if self.active_tab_id() != Some(tab_id) {
+                        return Ok(false);
+                    }
+                    self.focus_pane = FocusPane::Main;
+                    self.set_task_output_focus(tab_id, TaskOutputFocus::Content);
+                }
+                self.codex_session_transcript_selection = None;
+                self.mouse.pending_codex_session_fold_click = None;
+                match target {
+                    NewOutputTarget::Chat => self.follow_chat_tail(tab_id),
+                    NewOutputTarget::Live => self.follow_live_tail(tab_id),
+                    NewOutputTarget::Artifact(max) => self.follow_artifact_tail(tab_id, max),
+                }
+                return Ok(false);
+            }
             if self.handle_codex_session_transcript_mouse_down(column, row) {
                 return Ok(false);
             }

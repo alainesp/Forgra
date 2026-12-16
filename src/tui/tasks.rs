@@ -440,13 +440,16 @@ impl TuiApp {
             animation_frame: cached_has_running_commands.then_some(animation_frame),
         };
         if !active.semantic_transcript.render_cache_matches(&key) {
-            let rendered = render_semantic_transcript_preview(
+            let rendered = render_semantic_at(
                 active.semantic_transcript.events(),
                 &fold_state,
                 self.palette,
-                markdown_options,
-                self.icon_mode,
-                animation_frame,
+                SemanticTranscriptRenderOptions {
+                    viewport_width: Some(usize::from(viewport_width)),
+                    agent_markdown: Some(markdown_options),
+                    icon_mode: self.icon_mode,
+                    animation_frame,
+                },
                 |i| start + i.saturating_sub(marker),
             );
             let key = LiveSemanticTranscriptRenderCacheKey {
@@ -888,7 +891,12 @@ impl TuiApp {
                             .map(|line| line.spans.as_slice()),
                     )
                 {
-                    render_new_output(frame, inner, self.icon_mode, self.palette);
+                    self.paint_new_output(
+                        frame,
+                        inner,
+                        tab_id,
+                        NewOutputTarget::Artifact(max_scroll),
+                    );
                 }
                 self.push_transcript_fold_hits(
                     inner,
@@ -931,7 +939,7 @@ impl TuiApp {
         ) {
             frame.render_widget(Paragraph::new(viewport.text), area);
             if viewport.new_output {
-                render_new_output(frame, area, self.icon_mode, self.palette);
+                self.paint_new_output(frame, area, tab_id, NewOutputTarget::Live);
             }
             self.push_transcript_fold_hits(area, tab_id, viewport.scroll, &viewport.header_lines);
             return;
@@ -1404,7 +1412,8 @@ impl TuiApp {
                         KeyCode::Home => self.set_task_output_content_scroll_by_id(tab_id, 0),
                         KeyCode::End => {
                             let scroll = self.task_output_content_max_scroll_by_id(tab_id);
-                            self.set_task_output_content_scroll_by_id(tab_id, scroll);
+                            self.pin_active_task_output_selection(tab_id);
+                            self.update_task_output_scroll(tab_id, scroll, scroll);
                         }
                         _ => {}
                     }
@@ -1443,6 +1452,10 @@ impl TuiApp {
                 };
                 self.set_task_transcript_scroll_by_id(tab_id, scroll, false);
             }
+            KeyCode::End if self.active_task_tab_is_live(tab_id) => {
+                self.pin_active_task_output_selection(tab_id);
+                self.follow_live_tail(tab_id);
+            }
             KeyCode::End => {
                 let scroll = if self.task_transcript_scroll_is_tail_relative(tab_id) {
                     0
@@ -1452,6 +1465,25 @@ impl TuiApp {
                 self.set_task_transcript_scroll_by_id(tab_id, scroll, true);
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn follow_live_tail(&mut self, tab_id: u64) {
+        if let Some(state) = self.transcript_fold_states.get_mut(&tab_id) {
+            state.paused_top = None;
+        }
+        if let Some(MainTabKind::ActiveTask(run)) = self.tab_mut_by_id(tab_id).map(|t| &mut t.kind)
+        {
+            run.output.transcript_scroll = 0;
+            run.follow_tail = true;
+        }
+    }
+
+    pub(super) fn follow_artifact_tail(&mut self, tab_id: u64, max_scroll: usize) {
+        // Use the painted preview without rediscovering files on a click.
+        if let Some(preview) = self.task_artifact_preview_cache.get(&tab_id) {
+            let path = preview.key.path.clone();
+            self.apply_task_output_scroll(tab_id, Some(path), max_scroll, max_scroll);
         }
     }
 
@@ -1546,8 +1578,19 @@ impl TuiApp {
     }
 
     fn update_task_output_scroll(&mut self, tab_id: u64, scroll: usize, max_scroll: usize) {
+        let path = self.selected_artifact_preview_path(tab_id);
+        self.apply_task_output_scroll(tab_id, path, scroll, max_scroll);
+    }
+
+    fn apply_task_output_scroll(
+        &mut self,
+        tab_id: u64,
+        path: Option<Utf8PathBuf>,
+        scroll: usize,
+        max_scroll: usize,
+    ) {
         let scroll = scroll.min(max_scroll);
-        if let Some(path) = self.selected_artifact_preview_path(tab_id)
+        if let Some(path) = path
             && artifact_name_is_transcript(path.as_str())
         {
             self.task_artifact_views

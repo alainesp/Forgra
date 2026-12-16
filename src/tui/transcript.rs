@@ -158,14 +158,35 @@ impl TranscriptFoldState {
     }
 }
 
-pub(super) fn render_new_output(
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NewOutputTarget {
+    Chat,
+    Live,
+    Artifact(usize),
+}
+
+impl TuiApp {
+    pub(super) fn paint_new_output(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        tab_id: u64,
+        target: NewOutputTarget,
+    ) {
+        if let Some(rect) = render_new_output(frame, area, self.icon_mode, self.palette) {
+            self.layout.new_output_hits.push((rect, tab_id, target));
+        }
+    }
+}
+
+fn render_new_output(
     frame: &mut Frame<'_>,
     area: Rect,
     mode: IconMode,
     palette: ThemePalette,
-) {
+) -> Option<Rect> {
     if area.is_empty() {
-        return;
+        return None;
     }
     let text = if mode == IconMode::Ascii {
         "v New output"
@@ -173,14 +194,16 @@ pub(super) fn render_new_output(
         "↓ New output"
     };
     let width = area.width.min(display_width(text) as u16);
+    let rect = Rect::new(area.right() - width, area.bottom() - 1, width, 1);
     frame.render_widget(
         Paragraph::new(text).style(
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::REVERSED),
         ),
-        Rect::new(area.right() - width, area.bottom() - 1, width, 1),
+        rect,
     );
+    Some(rect)
 }
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
@@ -191,6 +214,7 @@ pub(super) struct SemanticTranscriptRender {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct SemanticTranscriptRenderOptions {
+    pub(super) viewport_width: Option<usize>,
     pub(super) agent_markdown: Option<MarkdownPreviewOptions>,
     pub(super) icon_mode: IconMode,
     pub(super) animation_frame: usize,
@@ -363,7 +387,7 @@ fn render_blocks(
             continue;
         }
         if let Some(body) = context_compaction_notice_body(event) {
-            push_context_compaction_notice_lines(&mut lines, body, palette);
+            push_context_compaction_notice_lines(&mut lines, body, palette, options);
             continue;
         }
         if let Some(body) = structured_stdout_body(event) {
@@ -536,7 +560,7 @@ pub(super) fn context_compaction_notice_body(event: &TranscriptEvent) -> Option<
         TranscriptEvent::ToolOutput {
             method, name, body, ..
         } if method.as_deref() == Some(TRANSCRIPT_CONTEXT_COMPACTION_METHOD)
-            || name.as_deref() == Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME) =>
+            && name.as_deref() == Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME) =>
         {
             Some(body)
         }
@@ -548,12 +572,49 @@ fn push_context_compaction_notice_lines(
     lines: &mut Vec<Line<'static>>,
     body: &str,
     palette: ThemePalette,
+    options: SemanticTranscriptRenderOptions,
 ) {
-    push_body_lines(
-        lines,
-        body.strip_suffix('\n').unwrap_or(body),
-        Style::default().fg(palette.muted),
-    );
+    let Some(width) = options.viewport_width else {
+        push_body_lines(
+            lines,
+            body.strip_suffix('\n').unwrap_or(body),
+            Style::default().fg(palette.muted),
+        );
+        return;
+    };
+    let label = "Context compacted";
+    let accent = Style::default().fg(palette.accent);
+    let bold = accent.add_modifier(Modifier::BOLD);
+    if width < display_width(label) {
+        for word in label.split_ascii_whitespace() {
+            for mut row in soft_wrap_line(&Line::styled(word, bold), width.max(1) as u16) {
+                let padding = width.saturating_sub(row.width()) / 2;
+                row.spans
+                    .insert(0, Span::styled(" ".repeat(padding), accent));
+                lines.push(row);
+            }
+        }
+        return;
+    }
+    let spare = width - display_width(label);
+    let left = spare / 2;
+    if spare < 4 {
+        lines.push(Line::from(vec![
+            Span::styled(" ".repeat(left), accent),
+            Span::styled(label, bold),
+        ]));
+        return;
+    }
+    let rule = if options.icon_mode == IconMode::Ascii {
+        "-"
+    } else {
+        "─"
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{} ", rule.repeat(left - 1)), accent),
+        Span::styled(label, bold),
+        Span::styled(format!(" {}", rule.repeat(spare - left - 1)), accent),
+    ]));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1168,6 +1229,109 @@ mod tests {
 
         assert_eq!(line_strings(&render.text), vec!["Context compacted"]);
         assert!(render.header_lines.is_empty());
+    }
+
+    #[test]
+    fn context_compaction_dividers_reflow_and_copy_only_confirmed_events() {
+        let palette = ThemePalette::default();
+        let events = [
+            TranscriptEvent::agent("Context compacted"),
+            TranscriptEvent::context_compaction(),
+            TranscriptEvent::context_compaction(),
+        ];
+        for (icon_mode, width, expected) in [
+            (IconMode::Unicode, 23, "── Context compacted ──"),
+            (IconMode::Nerd, 24, "── Context compacted ───"),
+            (IconMode::Ascii, 21, "- Context compacted -"),
+            (IconMode::Ascii, 19, " Context compacted"),
+            (IconMode::Unicode, 17, "Context compacted"),
+        ] {
+            let render = render_semantic_transcript_with_options(
+                &events,
+                &Default::default(),
+                palette,
+                SemanticTranscriptRenderOptions {
+                    viewport_width: Some(width),
+                    icon_mode,
+                    ..Default::default()
+                },
+            );
+            let lines = &render.text.lines;
+            assert_eq!(lines[0].to_string(), "Context compacted");
+            let dividers: Vec<_> = lines
+                .iter()
+                .skip(1)
+                .filter(|line| line.width() > 0)
+                .collect();
+            assert_eq!(dividers.len(), 2);
+            for line in dividers {
+                assert_eq!(line.to_string(), expected);
+                for span in &line.spans {
+                    assert_eq!(span.style.fg, Some(palette.accent));
+                    assert_eq!(
+                        span.style.add_modifier.contains(Modifier::BOLD),
+                        span.content == "Context compacted"
+                    );
+                }
+            }
+            let body = SelectableTextBody::from_exact_text(render.text, width);
+            let (anchor, focus) = body.select_all_positions().unwrap();
+            let copied = body
+                .selected_text(SelectableTextRange { anchor, focus })
+                .unwrap();
+            assert!(copied.ends_with(expected), "{copied}");
+        }
+    }
+
+    #[test]
+    fn context_compaction_centers_each_wrapped_row() {
+        for (width, expected) in [
+            (16, "    Context\n   compacted"),
+            (8, "Context\ncompacte\n   d"),
+        ] {
+            let render = render_semantic_transcript_with_options(
+                &[TranscriptEvent::context_compaction()],
+                &Default::default(),
+                ThemePalette::default(),
+                SemanticTranscriptRenderOptions {
+                    viewport_width: Some(width),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(line_strings(&render.text).join("\n"), expected);
+            let body = SelectableTextBody::from_exact_text(render.text, width);
+            let (anchor, focus) = body.select_all_positions().unwrap();
+            assert_eq!(
+                body.selected_text(SelectableTextRange { anchor, focus }),
+                Some(expected.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn context_compaction_tool_name_alone_is_ordinary_output() {
+        for method in ["tool_call_update", "output"] {
+            let event = TranscriptEvent::tool_output(
+                Some(method.to_owned()),
+                Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME.to_owned()),
+                "actual output",
+            );
+            let mut folds = TranscriptFoldState::default();
+            folds.toggle(FoldId::Group(0));
+            folds.toggle(FoldId::Call(0));
+            let render = render_semantic_transcript_with_options(
+                &[event],
+                &folds,
+                ThemePalette::default(),
+                SemanticTranscriptRenderOptions {
+                    viewport_width: Some(60),
+                    ..Default::default()
+                },
+            );
+            let text = line_strings(&render.text).join("\n");
+            assert!(text.contains("actual output"), "{text}");
+            assert!(!text.contains("Context compacted"), "{text}");
+        }
     }
 
     #[test]
@@ -1991,6 +2155,7 @@ mod tests {
                         }),
                         icon_mode: mode,
                         animation_frame: 0,
+                        ..Default::default()
                     },
                 );
                 let line = render.text.lines.last().unwrap().to_string();

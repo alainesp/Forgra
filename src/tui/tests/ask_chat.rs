@@ -117,6 +117,8 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
             used: 42000,
             capacity: None,
         });
+        app.icon_mode = IconMode::Unicode;
+        let _guard = crate::tui::guarded_fs::forbid_io();
         let buffer = render_to_buffer(&mut app, 100, 30);
         let area = app.layout.composer.unwrap();
         let header = buffer_row_text(&buffer, area.y, area.x, area.width);
@@ -125,7 +127,12 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
             "{header}"
         );
         let text = render_to_text(&mut app, 100, 30);
-        for part in ["Commentary", "First line", "Context compacted", "Last line"] {
+        for part in [
+            "Commentary",
+            "First line",
+            "─ Context compacted ─",
+            "Last line",
+        ] {
             assert_eq!(text.matches(part).count(), 1, "{text}");
         }
         assert!(text.find("First line") < text.find("Context compacted"));

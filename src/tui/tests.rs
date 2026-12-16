@@ -370,14 +370,24 @@ fn interactive_session_card_opens_live_tab_or_persisted_transcript() {
         )
         .unwrap()
     };
-    fs::write(&path, snapshot("partial") + &snapshot("complete snapshot")).unwrap();
+    fs::write(
+        &path,
+        snapshot("partial")
+            + &snapshot("complete snapshot")
+            + &encode_transcript_event(&TranscriptEvent::context_compaction()).unwrap(),
+    )
+    .unwrap();
     app.interactive_sessions
         .iter_mut()
         .find(|r| r.id == completed_record.id)
         .unwrap()
         .transcript_path = Some(path);
     app.open_interactive_session_card(completed_record.id);
+    app.icon_mode = IconMode::Unicode;
+    let _guard = super::guarded_fs::forbid_io();
     let compact = render_to_text(&mut app, 120, 32);
+    assert!(compact.contains("─ Context compacted ─"), "{compact}");
+    assert!(render_to_text(&mut app, 120, 32).contains("─ Context compacted ─"));
     assert!(
         compact.contains("1 read") && !compact.contains("complete snapshot"),
         "{compact}"
@@ -18036,11 +18046,34 @@ fn task_output_transcript_artifact_manual_scroll_survives_rerender_and_reselect(
     let manual_scroll = active_task_output_scroll(&app).unwrap();
     assert_eq!(manual_scroll, initial_scroll.saturating_sub(5));
 
+    app.move_task_output_selection(tab_id, -1);
+    app.set_task_output_focus(tab_id, TaskOutputFocus::Content);
+    render_to_text(&mut app, 120, 18);
+    app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     render_to_text(&mut app, 120, 18);
     app.activate_task_output_index(tab_id, 1);
     render_to_text(&mut app, 120, 18);
 
     assert_eq!(active_task_output_scroll(&app), Some(manual_scroll));
+    fs::write(
+        &attempt_path,
+        transcript_artifact_fixture("attempt transcript line", 100),
+    )
+    .unwrap();
+    let paused = render_to_text(&mut app, 120, 18);
+    assert!(paused.contains("New output"), "{paused}");
+    let (label, _, _) = app.layout.new_output_hits[0];
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            label.right() - 1,
+            label.y,
+        ));
+    }
+    let tail = render_to_text(&mut app, 120, 18);
+    assert!(tail.contains("transcript line 99"), "{tail}");
+    assert!(app.layout.new_output_hits.is_empty());
 }
 
 #[test]
@@ -18150,9 +18183,10 @@ fn task_output_v3_transcript_renders_context_compaction_notice_inline() {
     app.recent_tasks = vec![run];
     app.open_task_tab(task_id);
 
+    app.icon_mode = IconMode::Unicode;
     let text = render_to_text(&mut app, 120, 22);
 
-    assert!(text.contains("Context compacted"), "{text}");
+    assert!(text.contains("─ Context compacted ─"), "{text}");
     assert!(!text.contains("+ context_compaction output"), "{text}");
 }
 
@@ -18240,9 +18274,12 @@ fn active_task_v3_transcript_renders_context_compaction_notice_inline() {
         ),
     );
 
+    app.icon_mode = IconMode::Unicode;
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_text(&mut app, 110, 20);
     let text = render_to_text(&mut app, 110, 20);
 
-    assert!(text.contains("Context compacted"), "{text}");
+    assert!(text.contains("─ Context compacted ─"), "{text}");
     assert!(!text.contains("+ context_compaction output"), "{text}");
 }
 
@@ -18986,6 +19023,7 @@ fn chat_transcript_pauses_on_expand_and_follows_after_end() {
     let press = |app: &mut TuiApp, code| {
         app.handle_codex_session_tab_key(KeyEvent::new(code, KeyModifiers::NONE))
     };
+    let _guard = super::guarded_fs::forbid_io();
     let compact = render_to_text(&mut app, 100, 24);
     assert!(compact.contains("└ ▸ 1 read"), "{compact}");
     let hit = app.layout.codex_session_transcript_body_hits[0];
@@ -19012,12 +19050,42 @@ fn chat_transcript_pauses_on_expand_and_follows_after_end() {
         paused.contains("New output") && !paused.contains("Final message"),
         "{paused}"
     );
-    press(&mut app, KeyCode::End);
+    let (label, target, _) = app.layout.new_output_hits[0];
+    assert_eq!(target, tab_id);
+    assert_eq!(label.width, 12);
+    let down = |x| mouse(MouseEventKind::Down(MouseButton::Left), x, label.y);
+    app.handle_mouse_event(down(label.x - 1));
+    assert!(!codex_session_tab_ref(&app, tab_id).follow_tail);
+    app.finish_codex_session_transcript_selection_drag();
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(app.codex_session_transcript_selection.is_some());
+    app.focus_pane = FocusPane::Composer;
+    app.composer.prompt = "draft".into();
+    app.composer.cursor = 2;
+    let folds = app.transcript_fold_states[&tab_id].signature();
+    app.push_transcript_fold_hits(label, tab_id, 0, &[(0, FoldId::Group(1))]);
+    app.handle_mouse_event(down(label.x));
+    assert!(app.codex_session_transcript_selection.is_none());
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+    assert_eq!(app.transcript_fold_states[&tab_id].signature(), folds);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.prompt, "draft");
+    assert_eq!(app.composer.cursor, 2);
     let tail = render_to_text(&mut app, 80, 20);
     assert!(
         tail.contains("Final message") && !tail.contains("New output"),
         "{tail}"
     );
+    assert!(app.layout.new_output_hits.is_empty());
+    let session = app.codex_session_tab_mut_by_id(tab_id).unwrap();
+    session
+        .semantic_transcript
+        .push(TranscriptEvent::agent("\nNext response"));
+    session.semantic_transcript_version += 1;
+    assert!(render_to_text(&mut app, 80, 20).contains("Next response"));
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::End);
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
 }
 
 #[test]
@@ -20833,6 +20901,48 @@ fn task_output_browser_compact_mode_switches_between_list_and_content() {
     app.handle_tabbed_task_details_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx);
     let text = render_to_text(&mut app, 90, 18);
     assert!(text.contains("Narrow Artifact"));
+}
+
+#[test]
+fn live_new_output_activates_its_split_pane_and_resumes_following() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (task_key, tab_id) = seed_active_task_tab(&mut app, "test");
+    let append = |app: &mut TuiApp, text: String| {
+        app.handle_task_event(
+            task_key,
+            TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                    step_id: "implement".into(),
+                    event: TranscriptEvent::agent(text),
+                },
+            ),
+        );
+    };
+    append(&mut app, "earlier\n".repeat(70));
+    render_to_text(&mut app, 180, 26);
+    app.split_active_pane_right();
+    render_to_text(&mut app, 180, 26);
+    app.scroll_task_transcript_by_id(tab_id, -1, 12);
+    render_to_text(&mut app, 180, 26);
+    assert!(app.layout.new_output_hits.is_empty());
+    let other = app.tabs.iter().find(|tab| tab.id != tab_id).unwrap().id;
+    app.activate_tab_by_id(other);
+    append(&mut app, "latest line".into());
+    let paused = render_to_text(&mut app, 180, 26);
+    assert!(paused.contains("New output"), "{paused}");
+    let (label, target, _) = app.layout.new_output_hits[0];
+    assert_eq!(target, tab_id);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        label.x,
+        label.y,
+    ));
+    assert_eq!(app.active_pane_tab_id(), Some(tab_id));
+    assert!(render_to_text(&mut app, 180, 26).contains("latest line"));
+    assert!(app.layout.new_output_hits.is_empty());
+    append(&mut app, "\nfollowing line".into());
+    assert!(render_to_text(&mut app, 180, 26).contains("following line"));
 }
 
 #[test]

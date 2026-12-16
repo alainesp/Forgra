@@ -1546,7 +1546,7 @@ impl TuiApp {
                     .map(|row| row.spans.as_slice()),
             )
         {
-            render_new_output(frame, inner, icon_mode, palette);
+            self.paint_new_output(frame, inner, tab_id, NewOutputTarget::Chat);
         }
         self.push_codex_session_transcript_body_hit(inner, tab_id, scroll, row_count);
         self.push_transcript_fold_hits(inner, tab_id, scroll, &header_lines);
@@ -1725,16 +1725,18 @@ impl TuiApp {
             KeyCode::Left | KeyCode::Right => {
                 self.navigate_chat_fold(tab_id, if key.code == KeyCode::Left { -1 } else { 1 });
             }
-            KeyCode::End => {
-                if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
-                    tab.follow_tail = true;
-                }
-            }
+            KeyCode::End => self.follow_chat_tail(tab_id),
             KeyCode::Down => self.scroll_codex_session_by_id(tab_id, 1),
             KeyCode::Up => self.scroll_codex_session_by_id(tab_id, -1),
             KeyCode::PageDown => self.scroll_codex_session_by_id(tab_id, 10),
             KeyCode::PageUp => self.scroll_codex_session_by_id(tab_id, -10),
             _ => {}
+        }
+    }
+
+    pub(super) fn follow_chat_tail(&mut self, tab_id: u64) {
+        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+            tab.follow_tail = true;
         }
     }
 
@@ -4157,6 +4159,7 @@ fn codex_session_transcript_text(
         fold_state,
         palette,
         SemanticTranscriptRenderOptions {
+            viewport_width: markdown_options.max_width,
             agent_markdown: Some(markdown_options),
             icon_mode,
             animation_frame,

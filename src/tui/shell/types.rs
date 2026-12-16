@@ -847,6 +847,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) git_diff_row_hits: Vec<GitDiffRowHit>,
     pub(in crate::tui) git_diff_fold_hits: Vec<GitDiffFoldHit>,
     pub(in crate::tui) codex_composer_control_hits: Vec<CodexComposerControlHit>,
+    pub(in crate::tui) new_output_hits: Vec<(Rect, u64, NewOutputTarget)>,
     pub(in crate::tui) codex_session_transcript_body_hits: Vec<CodexSessionTranscriptBodyHit>,
 }
 

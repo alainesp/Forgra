@@ -43,28 +43,6 @@ pub(in crate::tui) struct ArtifactPreviewSource {
     tail_bytes: Option<u64>,
 }
 
-pub(in crate::tui::tasks) fn render_semantic_transcript_preview(
-    events: &[crate::artifacts::TranscriptEvent],
-    fold_state: &TranscriptFoldState,
-    palette: ThemePalette,
-    markdown_options: MarkdownPreviewOptions,
-    icon_mode: IconMode,
-    animation_frame: usize,
-    offset: impl Fn(usize) -> usize,
-) -> SemanticTranscriptRender {
-    render_semantic_at(
-        events,
-        fold_state,
-        palette,
-        SemanticTranscriptRenderOptions {
-            agent_markdown: Some(markdown_options),
-            icon_mode,
-            animation_frame,
-        },
-        offset,
-    )
-}
-
 impl ArtifactPreviewSource {
     pub(in crate::tui) fn session(
         path: &Utf8Path,
@@ -128,13 +106,16 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 fold_state.retain_from(start, previous);
             }
             warning = semantic.warning.clone();
-            let rendered = render_semantic_transcript_preview(
+            let rendered = render_semantic_at(
                 &semantic.events,
                 fold_state,
                 palette,
-                markdown_options,
-                key.icon_mode,
-                animation_frame,
+                SemanticTranscriptRenderOptions {
+                    viewport_width: Some(usize::from(key.preview_width)),
+                    agent_markdown: Some(markdown_options),
+                    icon_mode: key.icon_mode,
+                    animation_frame,
+                },
                 |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {

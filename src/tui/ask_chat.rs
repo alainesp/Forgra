@@ -223,6 +223,7 @@ fn replay_original(
         .into_iter()
         .collect();
     let mut activity = events(&store.execution(key.sequence)?.transcript_path())?;
+    let mut keep_streamed_answer = false;
     // The last agent message can contain both commentary and the streamed answer.
     if let Some(index) = activity
         .iter()
@@ -230,16 +231,29 @@ fn replay_original(
     {
         let first = activity[..index]
             .iter()
-            .rposition(|e| !matches!(e, TranscriptEvent::Agent { .. }))
+            .rposition(|e| {
+                !matches!(e, TranscriptEvent::Agent { .. })
+                    && context_compaction_notice_body(e).is_none()
+            })
             .map_or(0, |i| i + 1);
-        let tail = activity[first..=index]
+        let message = &activity[first..=index];
+        let tail = message
             .iter()
+            .filter(|e| matches!(e, TranscriptEvent::Agent { .. }))
             .map(TranscriptEvent::body)
             .collect::<String>();
         if let Some(commentary) = tail.trim_end().strip_suffix(answer.trim()) {
-            let retained =
-                (!commentary.trim().is_empty()).then(|| TranscriptEvent::agent(commentary));
-            activity.splice(first..=index, retained);
+            // Replacing the stream with a single answer would lose inline notices.
+            if message
+                .iter()
+                .any(|e| context_compaction_notice_body(e).is_some())
+            {
+                keep_streamed_answer = true;
+            } else {
+                let retained =
+                    (!commentary.trim().is_empty()).then(|| TranscriptEvent::agent(commentary));
+                activity.splice(first..=index, retained);
+            }
         }
     }
     result.extend(
@@ -247,7 +261,9 @@ fn replay_original(
             .into_iter()
             .filter(|e| native_prompt_text(e).is_none()),
     );
-    result.push(TranscriptEvent::agent(format!("\n\n{answer}")));
+    if !keep_streamed_answer {
+        result.push(TranscriptEvent::agent(format!("\n\n{answer}")));
+    }
     Ok(result)
 }
 

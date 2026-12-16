@@ -313,7 +313,7 @@ fn harness_answer_quote_body(event: &TranscriptEvent) -> Option<&str> {
     }
 }
 
-fn context_compaction_notice_body(event: &TranscriptEvent) -> Option<&str> {
+pub(super) fn context_compaction_notice_body(event: &TranscriptEvent) -> Option<&str> {
     match event {
         TranscriptEvent::ToolOutput {
             method, name, body, ..

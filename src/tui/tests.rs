@@ -597,6 +597,7 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
     tab.harness = InteractiveHarness::Antigravity;
     tab.status = CodexSessionStatus::Idle;
     tab.acp_settings = Some(crate::acp::Session {
+        completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s-1".into(),
         cwd: root.clone(),
@@ -18036,7 +18037,7 @@ fn task_output_v3_transcript_renders_context_compaction_notice_inline() {
     fs::create_dir_all(attempt_path.parent().unwrap()).unwrap();
     fs::write(
         &attempt_path,
-        encoded_transcript(&crate::codex_semantic::codex_context_compaction_transcript_event()),
+        encoded_transcript(&crate::artifacts::TranscriptEvent::context_compaction()),
     )
     .unwrap();
 
@@ -18130,7 +18131,7 @@ fn active_task_v3_transcript_renders_context_compaction_notice_inline() {
         TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
                 step_id: "implement".to_owned(),
-                event: crate::codex_semantic::codex_context_compaction_transcript_event(),
+                event: crate::artifacts::TranscriptEvent::context_compaction(),
             },
         ),
     );
@@ -18810,7 +18811,7 @@ fn codex_session_uses_semantic_transcript_renderer_and_fold_state() {
     tab.semantic_transcript
         .push(TranscriptEvent::agent("# Answer\n\n- **item**"));
     tab.semantic_transcript
-        .push(crate::codex_semantic::codex_context_compaction_transcript_event());
+        .push(crate::artifacts::TranscriptEvent::context_compaction());
     tab.semantic_transcript.push(TranscriptEvent::tool_output(
         Some("process/outputDelta".to_owned()),
         Some("process".to_owned()),
@@ -48334,6 +48335,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     session.harness = InteractiveHarness::Antigravity;
     session.cwd = root.clone();
     session.acp_settings = Some(crate::acp::Session {
+        completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s".into(),
         cwd: root,

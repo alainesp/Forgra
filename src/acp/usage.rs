@@ -181,6 +181,7 @@ fn reconcile_counter(total: &mut u64, reported: &Value, regressed: &mut bool) ->
 /// ACP prompt replies are aggregates. Steering and idle recovery can overlap, but all
 /// their replies and the cumulative session charge belong to one Forgra turn.
 pub(super) struct TurnUsage {
+    compactions: u64,
     live: Option<LiveTracker>,
     turn_id: String,
     prompts: BTreeMap<u64, PromptUsage>,
@@ -194,6 +195,7 @@ pub(super) struct TurnUsage {
 impl TurnUsage {
     pub(super) fn new(session: &Session, live: Option<LiveUsageHandle>) -> Self {
         Self {
+            compactions: 0,
             live: live.map(|handle| LiveTracker {
                 handle,
                 arguments: BTreeMap::new(),
@@ -527,6 +529,10 @@ impl TurnUsage {
         }
     }
 
+    pub(super) fn record_compaction(&mut self) {
+        self.compactions = self.compactions.saturating_add(1);
+    }
+
     pub(super) async fn publish(
         &self,
         result: &mut Outcome,
@@ -556,8 +562,13 @@ impl TurnUsage {
         if session.last_session_usd != balance {
             invalidate_balance(turn, host, session)?;
         }
-        if records != result.request_usage {
-            let mut usage = StepUsageMetrics::default();
+        if records != result.request_usage
+            || self.compactions != result.usage.context_window_compactions
+        {
+            let mut usage = StepUsageMetrics {
+                context_window_compactions: self.compactions,
+                ..StepUsageMetrics::default()
+            };
             for record in &records {
                 usage.saturating_add_assign(record.usage());
             }

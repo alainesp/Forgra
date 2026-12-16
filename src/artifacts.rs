@@ -55,14 +55,16 @@ pub use self::records::{
 pub(crate) use self::rework::reset_rework_descendants;
 pub(crate) use self::store::TaskExecutionLock;
 pub use self::store::{ArtifactStore, ExecutionArtifactStore};
+#[cfg(test)]
+pub(crate) use self::transcript::TRANSCRIPT_CONTEXT_COMPACTION_BODY;
 pub(crate) use self::transcript::{
-    DecodedTranscriptEventBlock, TRANSCRIPT_CONTEXT_COMPACTION_BODY,
-    TRANSCRIPT_CONTEXT_COMPACTION_METHOD, TRANSCRIPT_CONTEXT_COMPACTION_NAME,
-    TRANSCRIPT_HARNESS_ANSWER_METHOD, TRANSCRIPT_HARNESS_ANSWER_NAME, TRANSCRIPT_V3_MARKER_PREFIX,
-    TranscriptStreamCapture, TranscriptStreamKind, decode_transcript_event_blocks,
-    decode_transcript_events_lossy, first_semantic_marker, for_each_visible_transcript_segment,
-    transcript_probe_body_range, transcript_source_has_semantic_markers,
-    transcript_stderr_for_harness_response, transcript_stdout_for_harness_response,
+    DecodedTranscriptEventBlock, TRANSCRIPT_CONTEXT_COMPACTION_METHOD,
+    TRANSCRIPT_CONTEXT_COMPACTION_NAME, TRANSCRIPT_HARNESS_ANSWER_METHOD,
+    TRANSCRIPT_HARNESS_ANSWER_NAME, TRANSCRIPT_V3_MARKER_PREFIX, TranscriptStreamCapture,
+    TranscriptStreamKind, decode_transcript_event_blocks, decode_transcript_events_lossy,
+    first_semantic_marker, for_each_visible_transcript_segment, transcript_probe_body_range,
+    transcript_source_has_semantic_markers, transcript_stderr_for_harness_response,
+    transcript_stdout_for_harness_response,
 };
 pub use self::transcript::{
     TranscriptEvent, TranscriptEventKind, TranscriptEventMetadata, decode_transcript_events,

@@ -944,6 +944,11 @@ fn replay_acp_questions(record_path: &Path) {
                     println!("{form}");
                     writeln!(replies, "{}", lines.next().expect("ACP form reply")).unwrap();
                 }
+                if stream.is_some() {
+                    println!(
+                        r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"compaction_update","status":"completed","compactionId":"one"}}}}}}"#
+                    );
+                }
                 println!(
                     r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Questions answered."}}}}}}}}"#
                 );

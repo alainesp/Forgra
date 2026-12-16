@@ -61,6 +61,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
     let mut tab = codex_session_stub("Antigravity chat");
     tab.harness = InteractiveHarness::Antigravity;
     tab.acp_settings = Some(crate::acp::Session {
+        completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s-1".into(),
         cwd: root.clone(),

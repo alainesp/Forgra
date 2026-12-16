@@ -2,9 +2,11 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use crate::artifacts::TranscriptEvent;
+#[cfg(test)]
 use crate::artifacts::{
     TRANSCRIPT_CONTEXT_COMPACTION_BODY, TRANSCRIPT_CONTEXT_COMPACTION_METHOD,
-    TRANSCRIPT_CONTEXT_COMPACTION_NAME, TranscriptEvent,
+    TRANSCRIPT_CONTEXT_COMPACTION_NAME,
 };
 use crate::command_display::{command_display_from_fields, json_value_display_text};
 
@@ -138,18 +140,10 @@ fn codex_completed_context_compaction_key(
     })
 }
 
-pub(crate) fn codex_context_compaction_transcript_event() -> TranscriptEvent {
-    TranscriptEvent::tool_output(
-        Some(TRANSCRIPT_CONTEXT_COMPACTION_METHOD.to_owned()),
-        Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME.to_owned()),
-        TRANSCRIPT_CONTEXT_COMPACTION_BODY,
-    )
-}
-
 impl CodexContextCompactionKey {
     pub(crate) fn into_transcript_notice(self) -> TranscriptEvent {
         let item_id = format!("{}:{}", self.thread_id, self.turn_id);
-        codex_context_compaction_transcript_event().with_item_id(Some(item_id))
+        TranscriptEvent::context_compaction().with_item_id(Some(item_id))
     }
 }
 

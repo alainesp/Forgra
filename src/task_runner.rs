@@ -12261,7 +12261,7 @@ mod tests {
         let mut stream_capture = TranscriptStreamCapture::default();
         let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Codex);
         let mut batcher = HarnessStreamBatcher::default();
-        let semantic = crate::codex_semantic::codex_context_compaction_transcript_event();
+        let semantic = crate::artifacts::TranscriptEvent::context_compaction();
 
         record_and_forward_harness_event(
             &store,

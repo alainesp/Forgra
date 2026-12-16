@@ -84,6 +84,14 @@ pub struct TranscriptEventMetadata {
 }
 
 impl TranscriptEvent {
+    pub(crate) fn context_compaction() -> Self {
+        Self::tool_output(
+            Some(TRANSCRIPT_CONTEXT_COMPACTION_METHOD.to_owned()),
+            Some(TRANSCRIPT_CONTEXT_COMPACTION_NAME.to_owned()),
+            TRANSCRIPT_CONTEXT_COMPACTION_BODY,
+        )
+    }
+
     pub fn agent(body: impl Into<String>) -> Self {
         Self::Agent { body: body.into() }
     }

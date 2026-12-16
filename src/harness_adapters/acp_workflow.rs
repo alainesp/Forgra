@@ -1095,6 +1095,7 @@ mod tests {
             fresh: false,
         });
         let session = Session {
+            completed_compaction_ids: Default::default(),
             last_session_usd: None,
             session_id: "s".into(),
             cwd: cwd.clone(),
@@ -1202,6 +1203,7 @@ mod tests {
         let mut host = WorkflowHost {
             request: &request,
             session: Some(Session {
+                completed_compaction_ids: Default::default(),
                 last_session_usd: None,
                 session_id: "s-form".into(),
                 cwd: cwd.clone(),

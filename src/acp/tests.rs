@@ -27,6 +27,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         idle_timeout: None,
         opened: false,
         snapshots: vec![],
+        counts: vec![],
         usage_receipts: None,
         events: vec![],
         questions,
@@ -60,6 +61,7 @@ struct TestHost {
     idle_timeout: Option<Duration>,
     opened: bool,
     snapshots: Vec<Vec<RequestUsageRecord>>,
+    counts: Vec<u64>,
     usage_receipts: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     events: Vec<TranscriptEvent>,
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
@@ -80,12 +82,17 @@ impl Host for TestHost {
         self.opened = true;
         Ok(())
     }
-    async fn usage(&mut self, _: StepUsageMetrics, records: &[RequestUsageRecord]) -> Result<()> {
+    async fn usage(
+        &mut self,
+        usage: StepUsageMetrics,
+        records: &[RequestUsageRecord],
+    ) -> Result<()> {
         if let Some(receipts) = &self.usage_receipts {
             let (saved, receipt) = oneshot::channel();
             receipts.send(saved).unwrap();
             receipt.await?;
         }
+        self.counts.push(usage.context_window_compactions);
         self.snapshots.push(records.to_vec());
         Ok(())
     }
@@ -105,6 +112,9 @@ async fn boot(server: &mut Wire, method: &str) {
 async fn boot_with_images(server: &mut Wire, method: &str, images: bool) {
     let init = server.read().await.unwrap();
     assert_eq!(init["method"], "initialize");
+    let caps = &init["params"]["clientCapabilities"];
+    assert_eq!(caps["elicitation"]["form"], json!({}));
+    assert_eq!(caps["session"]["compaction"], json!({}));
     server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":images}}}})).await.unwrap();
     let new = server.read().await.unwrap();
     assert_eq!(new["method"], method);
@@ -153,6 +163,7 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
             .await
             .unwrap();
         let new = server.read().await.unwrap();
+        update(&mut server, completion("opening")).await;
         let mut config =
             json!([{"id":"model","currentValue":"first","options":[{"value":"second"}]}]);
         update(
@@ -183,6 +194,7 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
             .unwrap();
         let effort = server.read().await.unwrap();
         assert_eq!(effort["params"]["value"], "high");
+        update(&mut server, completion("config")).await;
         update(&mut server, json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/late"}]})).await;
         server.send(json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"config_option_update","configOptions":[]}}})).await.unwrap();
         server
@@ -192,6 +204,10 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
     };
     let (opened, ()) = tokio::join!(client.open(&turn, &mut host), script);
     let (session, _) = opened.unwrap();
+    assert_eq!(
+        session.completed_compaction_ids,
+        BTreeSet::from(["opening".into(), "config".into()])
+    );
     assert_eq!(session.current_value("model"), Some("second"));
     assert_eq!(session.current_value("thought_level"), Some("low"));
     assert_eq!(
@@ -293,6 +309,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     write_json(
         &path,
         &Session {
+            completed_compaction_ids: Default::default(),
             last_session_usd: None,
             session_id: "s".into(),
             cwd: root.clone(),
@@ -484,6 +501,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
             write_json(
                 &path,
                 &Session {
+                    completed_compaction_ids: Default::default(),
                     last_session_usd: None,
                     session_id: "missing".into(),
                     cwd: root.clone(),
@@ -1179,6 +1197,7 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
     let script = async {
         boot(&mut server, "session/new").await;
         let _ = server.read().await.unwrap();
+        update(&mut server, completion("before")).await;
         permission(&mut server, 82).await;
         let (_, answer) = rx.recv().await.unwrap();
         assert_eq!(live.lock().prompts.len(), 1);
@@ -1189,6 +1208,8 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
             server.read().await.unwrap()["params"]["prompt"][0]["text"],
             "continue"
         );
+        update(&mut server, completion("before")).await;
+        update(&mut server, completion("after")).await;
         let prompts = live.lock().prompts.clone();
         assert_eq!(
             prompts
@@ -1207,6 +1228,7 @@ async fn acp_idle_recovers_once_after_user_answer_then_reports_stall() {
     .await
     .unwrap();
     assert_eq!(result.err().unwrap().to_string(), "test idle stall");
+    assert_eq!(host.counts.last(), Some(&2));
 }
 
 #[tokio::test]
@@ -1337,6 +1359,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             write_json(
                 &path,
                 &Session {
+                    completed_compaction_ids: Default::default(),
                     last_session_usd: None,
                     session_id: "s".into(),
                     cwd: root.clone(),
@@ -1477,6 +1500,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
         }
     ]);
     let session = Session {
+        completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s".into(),
         cwd: root.clone(),
@@ -1574,6 +1598,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
 #[test]
 fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
     let session = Session {
+        completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s".into(),
         cwd: ".".into(),
@@ -1904,6 +1929,7 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
                 json!({"sessionUpdate":"config_option_update","configOptions":config("gemini")}),
             )
             .await;
+            update(&mut server, completion("primary")).await;
             permission(&mut server, 101).await;
             let (_, answer) = dialogs.recv().await.unwrap();
             assert_eq!(
@@ -1916,9 +1942,12 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
             let added = server.read().await.unwrap();
             assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
             update(&mut server, balance).await;
+            update(&mut server, completion("primary")).await;
             if cancel {
                 token.cancel();
                 assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+                update(&mut server, completion("drain")).await;
+                update(&mut server, completion("drain")).await;
                 server
                     .send(json!({"id":added["id"],"error":{"code":-1,"message":"declined"}}))
                     .await
@@ -1933,6 +1962,7 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
             script
         );
         assert_eq!(result.is_err(), cancel);
+        assert_eq!(host.counts.last(), Some(&(1 + u64::from(cancel))));
         let records = host.snapshots.last().unwrap();
         assert_eq!(records[0].model.as_deref(), Some("Orchestrator"));
         assert_eq!(records[0].input_tokens, 10_000);
@@ -2092,6 +2122,7 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             images: Some(false),
             commands: json!([{"name":"obsolete"}]),
             config: json!([]),
+            completed_compaction_ids: Default::default(),
             last_session_usd: saved,
         },
     )
@@ -2531,4 +2562,185 @@ async fn assert_model_switch_delta(report_switch_early: bool) {
         Some("gemini-4-argon")
     );
     assert_eq!(result.request_usage[1].input_tokens, 1_000);
+}
+
+fn completion(id: &str) -> Value {
+    json!({"sessionUpdate":"compaction_update","status":"completed","compactionId":id,
+        "summary":"private summary"})
+}
+
+#[tokio::test]
+async fn compactions_preserve_partial_text_and_usage() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        for status in ["in_progress", "failed", "cancelled", "unknown"] {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"compaction_update","status":status,
+                    "compactionId":"ignored","error":"private error","summaryChunk":"private"}),
+            )
+            .await;
+        }
+        update(
+            &mut server,
+            json!({"sessionUpdate":"compaction_update","status":"completed"}),
+        )
+        .await;
+        for id in [Value::Null, json!(42), json!("  ")] {
+            let mut malformed = completion("invalid");
+            malformed["compactionId"] = id;
+            update(&mut server, malformed).await;
+        }
+        server
+            .send(json!({"method":"session/update","params":{
+                "sessionId":"other","update":completion("foreign")}}))
+            .await
+            .unwrap();
+        let chunk = |text: &str| {
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"same",
+                "content":{"type":"text","text":text}})
+        };
+        update(&mut server, chunk("Authorization: Bearer abc")).await;
+        update(&mut server, completion("a")).await;
+        update(&mut server, completion("a")).await;
+        update(&mut server, completion("b")).await;
+        update(&mut server, chunk("defghijk")).await;
+        for used in [900, 10] {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","used":used,"size":1000,
+                    "usage":{"inputTokens":20}}),
+            )
+            .await;
+        }
+        finish(&mut server, &prompt, json!({"outputTokens":4})).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert_eq!(result.text, "Authorization: Bearer abcdefghijk");
+    assert_eq!(host.counts, [1, 2, 2, 2]);
+    assert_eq!(host.snapshots[0], host.snapshots[1]);
+    assert_eq!(result.usage.context_window_compactions, 2);
+    assert_eq!(result.usage.tokens_read, 20);
+    assert_eq!(result.usage.tokens_written, 4);
+    assert_eq!(result.usage.tool_calls, 0);
+    assert_eq!(result.request_usage.len(), 1);
+    let notice = |id| {
+        let item_id = format!("acp:{}", json!(["s", id]));
+        TranscriptEvent::context_compaction().with_item_id(Some(item_id))
+    };
+    assert_eq!(
+        host.events,
+        [
+            notice("a"),
+            notice("b"),
+            TranscriptEvent::agent("Authorization: Bearer [REDACTED]")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn compactions_are_session_scoped_and_replay_is_silent() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    for method in [
+        "session/new",
+        "session/load",
+        "session/resume",
+        "session/new",
+    ] {
+        let (mut client, mut server) = wires();
+        let (mut host, _) = test_host();
+        let resume = method != "session/new";
+        let turn = Turn {
+            session_file: Some(&path),
+            resume,
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let init = server.read().await.unwrap();
+            let caps = if method == "session/resume" {
+                json!({"sessionCapabilities":{"resume":{}}})
+            } else {
+                json!({"loadSession":true})
+            };
+            let init_result = json!({"protocolVersion":1,"agentCapabilities":caps});
+            server
+                .send(json!({"id":init["id"],"result":init_result}))
+                .await
+                .unwrap();
+            let open = server.read().await.unwrap();
+            assert_eq!(open["method"], method);
+            update(&mut server, completion(method)).await;
+            server
+                .send(json!({"id":open["id"],"result":{"sessionId":"s"}}))
+                .await
+                .unwrap();
+            let prompt = server.read().await.unwrap();
+            update(&mut server, completion(method)).await;
+            update(&mut server, completion("live")).await;
+            finish(&mut server, &prompt, Value::Null).await;
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        assert_eq!(
+            result.unwrap().usage.context_window_compactions,
+            u64::from(!resume)
+        );
+        assert_eq!(host.events.len(), usize::from(!resume));
+        let saved = read_json::<Session>(&path).unwrap();
+        assert!(saved.completed_compaction_ids.contains(method));
+        assert!(saved.completed_compaction_ids.contains("live"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn failed_compaction_usage_ack_does_not_checkpoint_id() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("session.json");
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let (receipts, mut pending) = mpsc::unbounded_channel();
+    host.usage_receipts = Some(receipts);
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let _prompt = server.read().await.unwrap();
+        update(&mut server, completion("live")).await;
+        drop(pending.recv().await.unwrap());
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert!(result.is_err());
+    assert_eq!(host.events.len(), 1);
+    let legacy = read_json::<Value>(&path).unwrap();
+    assert!(legacy.get("completed_compaction_ids").is_none());
+    assert!(
+        read_json::<Session>(&path)
+            .unwrap()
+            .completed_compaction_ids
+            .is_empty()
+    );
 }

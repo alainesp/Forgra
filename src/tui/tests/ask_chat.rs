@@ -2,6 +2,37 @@ use super::*;
 use crate::tui::ask_chat::{ask_execution, ask_turn_paths};
 
 #[test]
+fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
+    let (_temp, root) = temp_root();
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "First line\nLast line");
+    let events = [
+        TranscriptEvent::agent("Commentary\n\nFirst line\n"),
+        TranscriptEvent::context_compaction().with_item_id(Some("notice".into())),
+        TranscriptEvent::agent("Last line\n"),
+    ];
+    fs::write(
+        dir.join("01-ask/transcript.md"),
+        events
+            .iter()
+            .map(|event| encode_transcript_event(event).unwrap())
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let mut app = test_app(root.clone());
+        app.continue_ask(id);
+        assert!(app.focused_ask().is_some());
+        let text = render_to_text(&mut app, 100, 30);
+        for part in ["Commentary", "First line", "Context compacted", "Last line"] {
+            assert_eq!(text.matches(part).count(), 1, "{text}");
+        }
+        assert!(text.find("First line") < text.find("Context compacted"));
+        assert!(text.find("Context compacted") < text.find("Last line"));
+    }
+}
+
+#[test]
 fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     let (_temp, root) = temp_root();
     let (mut app, tx, log) = test_app_with_channels(root.clone());

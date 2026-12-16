@@ -5,7 +5,7 @@ mod usage;
 pub(crate) use dialog::{
     AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -38,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Session {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub completed_compaction_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_usd: Option<f64>,
     pub cwd: Utf8PathBuf,
@@ -431,13 +433,27 @@ struct Connection<W = ChildStdin, R = ChildStdout> {
 
 #[derive(Default)]
 struct SetupUpdates {
+    completed_compaction_ids: BTreeSet<String>,
     commands: Option<Value>,
     config: Option<Value>,
     usd: Option<f64>,
 }
 
+fn completed_compaction_id(update: &Value) -> Option<&str> {
+    if update["sessionUpdate"] != "compaction_update" || update["status"] != "completed" {
+        return None;
+    }
+    update["compactionId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+}
+
 impl SetupUpdates {
     fn observe(&mut self, method: &str, update: &Value) {
+        if let Some(id) = completed_compaction_id(update) {
+            self.completed_compaction_ids.insert(id.to_owned());
+            return;
+        }
         match update["sessionUpdate"].as_str() {
             Some("available_commands_update") if update["availableCommands"].is_array() => {
                 self.commands = Some(update["availableCommands"].clone());
@@ -462,7 +478,13 @@ impl SetupUpdates {
             .filter(|v| v.is_array())
             .cloned()
             .or(self.config);
-        let changed = config.is_some() || self.commands.is_some() || self.usd.is_some();
+        let changed = config.is_some()
+            || self.commands.is_some()
+            || self.usd.is_some()
+            || !self.completed_compaction_ids.is_empty();
+        session
+            .completed_compaction_ids
+            .extend(self.completed_compaction_ids);
         if let Some(config) = config {
             session.config = config;
         }
@@ -582,14 +604,17 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 json!({
                     "protocolVersion": 1,
                     "clientInfo": {"name": "Forgra", "version": env!("CARGO_PKG_VERSION")},
-                    "clientCapabilities": {"elicitation": {"form": {}}}
+                    "clientCapabilities": {
+                        "elicitation": {"form": {}},
+                        "session": {"compaction": {}}
+                    }
                 }),
             )
             .await?;
         ensure!(init["protocolVersion"] == 1, "agy must support ACP v1");
         let caps = &init["agentCapabilities"];
         let mut params = json!({"cwd":turn.cwd,"mcpServers":[]});
-        let prior = turn
+        let mut prior = turn
             .session_file
             .filter(|_| turn.resume)
             .map(read_json::<Session>)
@@ -642,6 +667,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let opening = self.setup.remove(&id).unwrap_or_default();
         let mut session = Session {
             last_session_usd: prior.as_ref().map_or(Some(0.0), |s| s.last_session_usd),
+            completed_compaction_ids: prior
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.completed_compaction_ids))
+                .unwrap_or_default(),
             session_id: id,
             cwd: turn.cwd.to_owned(),
             images: Some(images),
@@ -929,6 +958,37 @@ fn prompt_blocks(text: &str, images: &[HarnessImageAttachment]) -> Result<Vec<Va
     Ok(prompt)
 }
 
+async fn handle_compaction(
+    message: &Value,
+    turn: &Turn<'_>,
+    session: &mut Session,
+    usage: &mut TurnUsage,
+    result: &mut Outcome,
+    host: &mut impl Host,
+) -> Result<()> {
+    let params = &message["params"];
+    if message["method"] != "session/update"
+        || message.get("id").is_some()
+        || params["sessionId"] != session.session_id
+    {
+        return Ok(());
+    }
+    let Some(id) = completed_compaction_id(&params["update"]) else {
+        return Ok(());
+    };
+    if session.completed_compaction_ids.contains(id) {
+        return Ok(());
+    }
+
+    // Leave partial lines buffered so redaction still spans message chunks.
+    let item_id = format!("acp:{}", json!([session.session_id, id]));
+    host.event(TranscriptEvent::context_compaction().with_item_id(Some(item_id)))?;
+    usage.record_compaction();
+    usage.publish(result, turn, session, host).await?;
+    session.completed_compaction_ids.insert(id.to_owned());
+    save_session(turn, host, session)
+}
+
 async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
     client: &mut Connection<W, R>,
     mut turn: Turn<'_>,
@@ -1069,6 +1129,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 while !outstanding_prompts.is_empty()
                     && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
                 {
+                    handle_compaction(&message, &turn, &mut session, &mut usage, &mut result, host)
+                        .await?;
                     usage.observe_message(&message, &outstanding_prompts, &session);
                     if message.get("method").is_none()
                         && let Some(id) = message["id"].as_u64()
@@ -1094,6 +1156,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
             }
             TurnEvent::Message(mut msg) => {
+                handle_compaction(&msg, &turn, &mut session, &mut usage, &mut result, host).await?;
                 usage.observe_message(&msg, &outstanding_prompts, &session);
                 let Some(method) = msg["method"].as_str() else {
                     if let Some(reply_id) = msg["id"].as_u64()

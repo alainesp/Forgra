@@ -132,6 +132,18 @@ async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_re
     let metadata = store.read_metadata().unwrap();
     assert_eq!(metadata.status, TaskStatus::Completed);
     let step = metadata.step("ask").unwrap();
+    assert_eq!(step.usage.context_window_compactions, 1);
+    let transcript = fs::read_to_string(store.step_transcript_path("ask")).unwrap();
+    let events = crate::artifacts::decode_transcript_events(&transcript)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.body() == "Context compacted\n")
+            .count(),
+        1
+    );
     assert_eq!(step.usage.tokens_read, 0);
     assert_eq!(step.usage.tokens_written, 0);
     assert!(crate::tui::task_cost::estimate_step_cost_text(step).is_none());
@@ -708,6 +720,7 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     let mut chat = codex_session_stub("AGY");
     chat.harness = InteractiveHarness::Antigravity;
     chat.acp_settings = Some(crate::acp::Session {
+        completed_compaction_ids: Default::default(),
         last_session_usd: None,
         cwd: root,
         session_id: "s".into(),
@@ -753,12 +766,17 @@ fn acp_stop_persists_final_usage_before_releasing_the_turn() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let tab_id = open_question_chat(&mut app, &root);
+    let dir = forgra_root(&root).join(crate::tui::codex_session::CODEX_SESSION_LOG_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("chat.md");
+    let notice = TranscriptEvent::context_compaction().with_item_id(Some("acp:one".into()));
+    fs::write(&transcript, encoded_transcript(&notice)).unwrap();
     let mut record = InteractiveSessionRecord::new(
         InteractiveHarness::Antigravity,
         "Cost on cancellation".into(),
         root.clone(),
-        None,
-        vec![],
+        Some(transcript),
+        vec![dir.join("chat.jsonl")],
         vec![],
         tab_id,
     );
@@ -775,7 +793,10 @@ fn acp_stop_persists_final_usage_before_releasing_the_turn() {
         tab_id,
         CodexSessionEvent::UsageUpdated {
             persisted: None,
-            usage: Default::default(),
+            usage: crate::artifacts::StepUsageMetrics {
+                context_window_compactions: 1,
+                ..Default::default()
+            },
             request_usage: vec![RequestUsageRecord {
                 provider: Some("antigravity".into()),
                 model: Some("GPT-OSS 120B".into()),
@@ -793,6 +814,10 @@ fn acp_stop_persists_final_usage_before_releasing_the_turn() {
     );
     let sessions = load_interactive_sessions(&root).unwrap();
     assert_eq!(sessions[0].status, InteractiveSessionStatus::Killed);
+    assert_eq!(sessions[0].turns[0].usage.context_window_compactions, 1);
+    app.reopen_acp_session(&sessions[0]).unwrap();
+    let reopened = codex_session_tab_ref(&app, app.active_pane_tab_id().unwrap());
+    assert!(reopened.semantic_transcript.contains(&notice));
     assert_eq!(
         estimate_interactive_turn_cost(
             &sessions[0],

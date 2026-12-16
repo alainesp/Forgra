@@ -10,11 +10,11 @@ impl TuiApp {
             .as_ref()
             .is_some_and(|(id, _)| *id == chat.session_id)
         {
-            self.composer.has_chat_input()
+            self.composer.has_chat_input() || !self.composer.failed_inputs.is_empty()
         } else {
             self.chat_drafts
                 .get(&chat.session_id)
-                .is_some_and(ComposerState::has_chat_input)
+                .is_some_and(|state| state.has_chat_input() || !state.failed_inputs.is_empty())
         }
     }
 

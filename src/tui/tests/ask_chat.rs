@@ -2,6 +2,56 @@ use super::*;
 use crate::tui::ask_chat::{ask_execution, ask_turn_paths};
 
 #[test]
+fn ask_replay_shows_original_images_without_fallback_instructions() {
+    let custom = crate::prompt_catalog::IMAGE_ONLY_FALLBACK.replace("Inspect", "Describe");
+    for (prompt, expected) in [
+        (custom.as_str(), "[1 image(s)]"),
+        (crate::prompt_catalog::IMAGE_ONLY_FALLBACK, "[1 image(s)]"),
+        ("Question", "Question [1 image(s)]"),
+    ] {
+        let (_temp, root) = temp_root();
+        let (id, _) = write_completed_ask_task(&root, "ask", prompt, "Answer");
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        if prompt == custom {
+            let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
+            catalog
+                .save_override("tui.image_only_fallback", custom.clone(), vec![])
+                .unwrap();
+            metadata.prompt_snapshot = Some(Box::new(catalog.snapshot_for_workflow("ask")));
+            catalog
+                .save_override(
+                    "tui.image_only_fallback",
+                    custom.replace("Describe", "Check"),
+                    vec![],
+                )
+                .unwrap();
+        }
+        metadata
+            .input
+            .as_mut()
+            .unwrap()
+            .image_attachments
+            .push(HarnessImageAttachment {
+                name: "image.png".into(),
+                path: root.join("image.png"),
+                mime_type: "image/png".into(),
+                width: 1,
+                height: 1,
+                size_bytes: 1,
+            });
+        store.replace_metadata(&metadata).unwrap();
+        let mut app = test_app(root);
+        app.continue_ask(id);
+        let tab = app.focused_chat().unwrap();
+        assert_eq!(
+            native_prompt_text(&tab.semantic_transcript[0]),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn ask_replay_keeps_answer_split_by_folded_command_updates_once() {
     let (_temp, root) = temp_root();
     let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "Unique answer");
@@ -408,11 +458,52 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
         assert!(app.error_message.take().is_some());
         assert!(!codex_session_tab_ref(&app, tab).status.is_running());
         drop(fault);
+        app.composer.set_prompt(options.prompt.clone());
         app.submit_focused_codex_session_turn(options.clone(), &tx);
         assert!(app.error_message.is_none(), "{:?}", app.error_message);
         assert!(store.try_acquire_execution_lock().unwrap().is_none());
         assert!(crate::task_runner::cleanup_task(&root, id).is_err());
         assert_eq!(app.dashboard_cards()[0].status, "RUNNING");
+        assert!(
+            codex_session_tab_ref(&app, tab)
+                .pending_first_send
+                .is_some()
+        );
+        assert_eq!(
+            codex_session_tab_ref(&app, tab)
+                .semantic_transcript
+                .iter()
+                .filter_map(native_prompt_text)
+                .next_back(),
+            Some("first follow-up")
+        );
+        app.composer.set_prompt("second follow-up".into());
+        let (logs, _) = mpsc::unbounded_channel();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(codex_session_tab_ref(&app, tab).queued_turns.is_empty());
+        app.composer.prompt_history = vec!["previous".into()];
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        assert_eq!(app.composer.prompt, "previous");
+        while codex_session_tab_ref(&app, tab)
+            .pending_first_send
+            .is_some()
+        {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert_eq!(app.composer.prompt_history, ["previous", "first follow-up"]);
+        for _ in 0..2 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+        assert_eq!(app.composer.prompt, "second follow-up");
+        app.composer.clear_prompt();
         options.prompt = "second follow-up".into();
         if provider == HarnessKind::Codex {
             options.harness_options.model = Some("gpt-6.3-astra".into());
@@ -810,6 +901,17 @@ async fn ask_speed_rejection_on_resume_surfaces_without_starting_another_thread(
     }
     let error = app.error_message.unwrap();
     assert!(error.contains("unsupported serviceTier"), "{error}");
+    let mut reopened = test_app(root.clone());
+    reopened.continue_ask(id);
+    assert!(
+        !reopened
+            .focused_chat()
+            .unwrap()
+            .semantic_transcript
+            .iter()
+            .filter_map(native_prompt_text)
+            .any(|text| text == "follow-up")
+    );
     let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
     assert_eq!(log.matches("thread/resume").count(), 1);
     assert!(!log.contains("thread/start") && !log.contains("turn/start"));
@@ -908,13 +1010,29 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
                 size_bytes: 1,
             });
         }
+        app.composer.set_prompt("disconnect".into());
         app.submit_focused_codex_session_turn(failed, &tx);
+        app.composer.clear_prompt();
         while codex_session_tab_ref(&app, tab).status.is_running() {
             let msg = receive_tui_message(&mut rx).await;
             app.handle_tui_message_with_sender(msg, &tx);
         }
         assert!(app.error_message.take().is_some());
         assert!(codex_session_tab_ref(&app, tab).thread_id.is_none());
+        if provider == HarnessKind::Codex {
+            assert!(!app.composer.has_chat_input());
+            assert!(app.composer.failed_inputs.is_empty());
+            assert!(
+                app.focused_chat()
+                    .unwrap()
+                    .semantic_transcript
+                    .iter()
+                    .any(|e| native_prompt_text(e) == Some("disconnect"))
+            );
+        } else {
+            assert_eq!(app.composer.prompt, "disconnect");
+            app.composer.clear_prompt();
+        }
         let prior = key.load(&root).unwrap().unwrap().ask.unwrap();
         assert!(prior.thread_id.is_none());
         assert_eq!(prior.first_turn, 0);
@@ -956,6 +1074,11 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
             .collect::<String>();
         let mut options = codex_launch_options("next");
         key.saved_context(&root, &mut options).unwrap();
+        if provider == HarnessKind::Codex {
+            assert_eq!(text.matches("disconnect").count(), 1);
+            assert!(text.contains("Delivery uncertain"));
+            assert!(!options.prompt.contains("disconnect"));
+        }
         assert!(text.find("also include green").unwrap() < text.find("Final answer").unwrap());
         let mut record = key.load(&root).unwrap().unwrap();
         let turn = record.turns.last_mut().unwrap();

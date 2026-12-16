@@ -355,7 +355,7 @@ fn render_blocks(
             continue;
         }
         if let Some(body) = harness_answer_quote_body(event) {
-            push_harness_answer_quote_lines(&mut lines, body, Style::default().fg(palette.text));
+            push_harness_answer_quote_lines(&mut lines, body, palette);
             continue;
         }
         if let Some(body) = semantic_overflow_marker_body(event) {
@@ -479,15 +479,35 @@ fn push_codex_session_user_marker_lines(
     let marker_style = Style::default().fg(palette.accent);
     let text_style = Style::default().fg(palette.text);
     for line in body.lines() {
-        lines.push(Line::from(vec![
-            Span::styled("> ", marker_style),
-            Span::styled(line.to_owned(), text_style),
-        ]));
+        lines.push(
+            Line::from(vec![
+                Span::styled("> ", marker_style),
+                Span::styled(line.to_owned(), text_style),
+            ])
+            .style(user_row_style(palette)),
+        );
     }
 }
 
-fn push_harness_answer_quote_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
-    push_body_lines(lines, body.strip_suffix('\n').unwrap_or(body), style);
+fn user_row_style(palette: ThemePalette) -> Style {
+    Style::default()
+        .bg(blend_colors(palette.accent, palette.composer_bg, 1, 10).unwrap_or(palette.composer_bg))
+}
+
+fn push_harness_answer_quote_lines(
+    lines: &mut Vec<Line<'static>>,
+    body: &str,
+    palette: ThemePalette,
+) {
+    let start = lines.len();
+    push_body_lines(
+        lines,
+        body.strip_suffix('\n').unwrap_or(body),
+        Style::default().fg(palette.text),
+    );
+    for line in &mut lines[start..] {
+        line.style = user_row_style(palette);
+    }
 }
 
 fn push_semantic_overflow_marker_lines(

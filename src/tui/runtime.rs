@@ -203,18 +203,39 @@ impl TuiApp {
 pub(in crate::tui) struct ComposerPlainEnterPasteGuard {
     pending_enter: Option<PendingPlainEnter>,
     last_text_at: Option<Instant>,
+    burst: bool,
+    first_key: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PendingPlainEnter {
-    key: KeyEvent,
+    key: Option<KeyEvent>,
     deadline: Instant,
+}
+
+impl PendingPlainEnter {
+    fn new(app: &mut TuiApp, key: KeyEvent, now: Instant) -> Self {
+        // Keep the newline for a continuing paste, but never submit an Enter
+        // that arrived while the preceding prompt was unconfirmed.
+        let blocked = (app.composer.slash_completion.is_none() || app.slash_enter_submits_prompt())
+            && app.composer.file_completion.is_none()
+            && app
+                .focused_chat()
+                .is_some_and(|tab| tab.pending_first_send.is_some());
+        if blocked {
+            app.status_message = Some("Still sending".into());
+        }
+        Self {
+            key: (!blocked).then_some(key),
+            deadline: now + COMPOSER_PASTE_ENTER_GUARD,
+        }
+    }
 }
 
 impl ComposerPlainEnterPasteGuard {
     pub(in crate::tui) fn push_event(
         &mut self,
-        app: &TuiApp,
+        app: &mut TuiApp,
         event: Event,
         now: Instant,
     ) -> Vec<Event> {
@@ -226,16 +247,14 @@ impl ComposerPlainEnterPasteGuard {
             return events;
         }
 
-        if self.pending_enter.is_some() && now <= self.pending_deadline().unwrap_or(now) {
+        let continuing_paste = self.pending_enter.is_some();
+        if continuing_paste {
             if composer_guard_text_key(&event) {
                 events.push(guarded_composer_newline_event());
                 self.pending_enter = None;
             } else if let Some(key) = composer_guard_plain_enter_key(&event) {
                 events.push(guarded_composer_newline_event());
-                self.pending_enter = Some(PendingPlainEnter {
-                    key,
-                    deadline: now + COMPOSER_PASTE_ENTER_GUARD,
-                });
+                self.pending_enter = Some(PendingPlainEnter::new(app, key, now));
                 self.last_text_at = Some(now);
                 return events;
             } else {
@@ -244,21 +263,31 @@ impl ComposerPlainEnterPasteGuard {
         }
 
         if composer_guard_text_key(&event) {
+            self.first_key = self.last_text_at.is_none_or(|last| {
+                now.saturating_duration_since(last) > COMPOSER_PASTE_ENTER_GUARD
+            });
+            self.burst = continuing_paste
+                || self.last_text_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) <= Duration::from_millis(10)
+                });
             self.last_text_at = Some(now);
             events.push(event);
             return events;
         }
 
         if let Some(key) = composer_guard_plain_enter_key(&event)
+            && (app.composer.mode != ComposerMode::Interactive
+                || self.burst
+                || (self.first_key
+                    && self.last_text_at.is_some_and(|last| {
+                        now.saturating_duration_since(last) <= Duration::from_millis(10)
+                    })))
             && self
                 .last_text_at
                 .and_then(|last_text_at| now.checked_duration_since(last_text_at))
                 .is_some_and(|elapsed| elapsed <= COMPOSER_PASTE_ENTER_GUARD)
         {
-            self.pending_enter = Some(PendingPlainEnter {
-                key,
-                deadline: now + COMPOSER_PASTE_ENTER_GUARD,
-            });
+            self.pending_enter = Some(PendingPlainEnter::new(app, key, now));
             return events;
         }
 
@@ -285,7 +314,7 @@ impl ComposerPlainEnterPasteGuard {
     fn take_pending_events(&mut self) -> Vec<Event> {
         self.pending_enter
             .take()
-            .map(|pending| Event::Key(pending.key))
+            .and_then(|pending| pending.key.map(Event::Key))
             .into_iter()
             .collect()
     }

@@ -159,8 +159,10 @@ mod tests {
         let (_dir, mut app) = test_app();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut guard = ComposerPlainEnterPasteGuard {
+            burst: false,
+            first_key: false,
             pending_enter: Some(PendingPlainEnter {
-                key: KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                key: Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                 deadline: Instant::now(),
             }),
             last_text_at: Some(Instant::now()),

@@ -11,6 +11,7 @@ pub(in crate::tui) struct SelectableTextBody {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SelectableTextRow {
+    background: Option<Color>,
     pub(in crate::tui) spans: Vec<Span<'static>>,
     pub(in crate::tui) text: String,
     pub(in crate::tui) display_width: usize,
@@ -133,6 +134,7 @@ impl SelectableTextBody {
         }
         if rows.is_empty() {
             rows.push(SelectableTextRow {
+                background: None,
                 spans: Vec::new(),
                 text: String::new(),
                 display_width: 0,
@@ -450,7 +452,12 @@ pub(in crate::tui) fn render_selectable_text_body(
                 palette,
                 focus,
             )))
-            .style(focus.unwrap_or_else(|| palette.text_style())),
+            .style(focus.unwrap_or_else(|| {
+                palette.text_style().patch(Style {
+                    bg: row.background,
+                    ..Style::default()
+                })
+            })),
             Rect {
                 x: area.x,
                 y: area.y.saturating_add(viewport_row),
@@ -481,9 +488,11 @@ where
     F: FnMut(usize, usize) -> SelectableTextRowSource,
 {
     let width = width.max(1);
+    let background = line.style.bg;
     selectable_wrap_styled_line(line, width, indents)
         .into_iter()
         .map(|row| SelectableTextRow {
+            background,
             source: source_for_row(row.source_start_column, row.source_end_column),
             spans: row.spans,
             text: row.text,

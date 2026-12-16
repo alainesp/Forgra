@@ -1386,15 +1386,31 @@ impl TuiApp {
         let typed = (render.selected_entry.is_none() && !render.value.trim().is_empty())
             .then_some(render.value);
         let input_row = typed.filter(|_| selected.is_none());
+        // Source and warning prefixes must survive disambiguation when
+        // the user types a short label instead of a model ID.
+        let collision = typed.and_then(|value| {
+            render
+                .entries
+                .iter()
+                .enumerate()
+                .find_map(|(index, entry)| {
+                    let prefix = entry.label.strip_suffix(value)?;
+                    (selected != Some(index)
+                        && !entry.value.is_empty()
+                        && (prefix.is_empty()
+                            || (prefix.starts_with('(') && prefix.ends_with(") "))))
+                    .then(|| (index, format!("{prefix}{}", entry.value)))
+                })
+        });
         let labels: Vec<_> = input_row
             .into_iter()
             .chain(render.entries.iter().enumerate().map(|(index, entry)| {
-                // Keep a typed match literal in its highlighted row. A different
-                // entry with the same short label must show its full ID too.
                 if typed.is_some() && selected == Some(index) {
                     render.value
-                } else if typed == Some(entry.label.as_str()) && !entry.value.is_empty() {
-                    entry.value.as_str()
+                } else if let Some((i, label)) = &collision
+                    && index == *i
+                {
+                    label.as_str()
                 } else {
                     entry.label.as_str()
                 }

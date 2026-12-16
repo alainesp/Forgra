@@ -10,6 +10,7 @@ struct ChatHost<'a> {
     fallback: Option<Uuid>,
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
+    marker: Option<crate::artifacts::TranscriptEvent>,
     pending_ask: Option<(String, Option<String>)>,
 }
 impl Host for ChatHost<'_> {
@@ -64,6 +65,10 @@ impl Host for ChatHost<'_> {
                 CodexSessionEvent::PromptSent,
             ))
             .map_err(|_| anyhow!("Forgra session owner closed"))?;
+        if let Some(marker) = self.marker.take() {
+            self.writer.write_semantic_event(&marker)?;
+            self.writer.flush()?;
+        }
         if let Some((id, notice)) = self.pending_ask.take() {
             persist_ask_opened(&self.context.app_tx, self.context.identity, id, notice).await?;
         }
@@ -142,11 +147,7 @@ pub(super) async fn run_acp_chat(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionTurnOutcome> {
-    let mut writer = CodexSessionLogWriter::open(&launch.log_paths)?;
-    if let Some(marker) = launch_prompt_marker(launch.identity.turn_generation, &launch.options) {
-        writer.write_semantic_event(&marker)?;
-        writer.flush()?;
-    }
+    let writer = CodexSessionLogWriter::open(&launch.log_paths)?;
     let context = CodexSessionTurnContext {
         evidence: None,
         ask: launch.ask,
@@ -167,6 +168,7 @@ pub(super) async fn run_acp_chat(
         fallback: launch.fallback,
         context,
         writer,
+        marker: launch_prompt_marker(launch.identity.turn_generation, &launch.options),
         pending_ask: None,
     };
     let mut options = launch.options.clone();

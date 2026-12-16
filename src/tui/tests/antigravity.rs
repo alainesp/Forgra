@@ -760,7 +760,7 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     assert!(
         app.composer_model_entries()
             .iter()
-            .any(|e| e.label.contains("fresh, trust") && e.label.ends_with("Argon"))
+            .any(|e| e.label.starts_with("(trust)") && e.label.ends_with("Argon"))
     );
     assert!(render_to_text(&mut app, 160, 30).contains("Neon / XHigh"));
     check_effort_picker(

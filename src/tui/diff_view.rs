@@ -2925,7 +2925,12 @@ fn blended_diff_row_background(strong: Color, palette: ThemePalette) -> Color {
     .unwrap_or(strong)
 }
 
-fn blend_colors(strong: Color, base: Color, numerator: u16, denominator: u16) -> Option<Color> {
+pub(super) fn blend_colors(
+    strong: Color,
+    base: Color,
+    numerator: u16,
+    denominator: u16,
+) -> Option<Color> {
     let (strong_r, strong_g, strong_b) = color_rgb(strong)?;
     let (base_r, base_g, base_b) = color_rgb(base)?;
     let inverse = denominator.checked_sub(numerator)?;

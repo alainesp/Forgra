@@ -11,6 +11,7 @@ use crate::codex_semantic::{
 };
 use crate::harness_adapters::CodexUsageTracker;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod acp_chat;
 pub(super) mod steering;
@@ -23,9 +24,10 @@ pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingFirstSend {
+    pub(super) dispatch_claimed: Arc<AtomicBool>,
     draft: CodexSessionTab,
-    prompt: String,
-    images: Vec<ComposerImageAttachment>,
+    input: FailedChatInput,
+    origin: Option<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +150,7 @@ pub(super) struct CodexQueuedTurns {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexQueuedTurn {
+    input: Option<FailedChatInput>,
     fallback: Option<Uuid>,
     pub(super) options: InteractiveLaunchOptions,
     pub(super) turn_index: Option<u32>,
@@ -201,12 +204,14 @@ impl CodexQueuedTurns {
         &mut self,
         options: InteractiveLaunchOptions,
         turn_index: Option<u32>,
-    ) {
+    ) -> &mut CodexQueuedTurn {
         self.turns.push_back(CodexQueuedTurn {
+            input: None,
             fallback: None,
             options,
             turn_index,
         });
+        self.turns.back_mut().unwrap()
     }
 
     pub(super) fn pop_front(&mut self) -> Option<CodexQueuedTurn> {
@@ -515,6 +520,14 @@ impl TuiApp {
         first.acp_launch = acp_launch;
         first.requested_effort = requested_effort(harness, &options);
         tab.session_id = record.id;
+        if let Some(origin) = record.linked_session {
+            tab.pending_first_send = Some(Box::new(PendingFirstSend {
+                dispatch_claimed: Default::default(),
+                origin: Some(origin),
+                draft: tab.clone(),
+                input: self.composer.snapshot_input(self.correction_count(origin)),
+            }));
+        }
         let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
@@ -529,9 +542,10 @@ impl TuiApp {
             let mut original = self.codex_session_tab_mut_by_id(tab_id).unwrap().clone();
             original.turn_generation = tab.turn_generation;
             tab.pending_first_send = Some(Box::new(PendingFirstSend {
+                dispatch_claimed: launch.dispatch_claimed.clone(),
+                origin: None,
                 draft: original,
-                prompt: self.composer.prompt.clone(),
-                images: self.composer.image_attachments.clone(),
+                input: self.composer.snapshot_input(0),
             }));
             *self.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
         } else {
@@ -539,6 +553,8 @@ impl TuiApp {
             if let Some((preset, targets)) = linked_settings {
                 self.composer.interactive_preset = preset;
                 self.composer.targets = targets;
+                self.composer.focus = ComposerFocus::Prompt;
+                self.focus_pane = FocusPane::Composer;
             }
         }
         self.status_message = Some(format!("{} session started", harness.label()));
@@ -635,6 +651,7 @@ impl TuiApp {
             requested_effort(harness, &options),
             acp_launch,
         );
+        let corrections_before = self.correction_count(session_id);
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
             return false;
         };
@@ -649,7 +666,8 @@ impl TuiApp {
         if is_running {
             tab.acp_edits = HarnessOptions::default();
             tab.queued_turns
-                .push_back_with_turn_index(options, turn_index);
+                .push_back_with_turn_index(options, turn_index)
+                .input = Some(self.composer.snapshot_input(corrections_before));
             tab.follow_tail = true;
             self.status_message = Some(format!(
                 "queued {} prompt ({})",
@@ -664,11 +682,12 @@ impl TuiApp {
             tab.markdown_log_path.clone(),
             app_tx.clone(),
         );
-        if !options.compact && tab.thread_id.is_some() {
+        if !options.compact {
             tab.pending_first_send = Some(Box::new(PendingFirstSend {
+                dispatch_claimed: Default::default(),
+                origin: None,
                 draft: tab.as_ref().clone(),
-                prompt: self.composer.prompt.clone(),
-                images: self.composer.image_attachments.clone(),
+                input: self.composer.snapshot_input(corrections_before),
             }));
         }
         tab.resolve_acp_defaults = false;
@@ -728,6 +747,8 @@ impl TuiApp {
         options.preset = InteractivePreset::Default;
         options.skill = None;
         restrict_ask(&mut options.harness_options);
+        options.submitted = Some(false);
+        let input = self.composer.snapshot_input(self.correction_count(id));
         let update = self
             .update_interactive_session(id, |r| {
                 let index = r.push_pending_turn(
@@ -756,9 +777,16 @@ impl TuiApp {
             .context("Ask tab missing")?;
         if running {
             tab.queued_turns
-                .push_back_with_turn_index(options, Some(index));
+                .push_back_with_turn_index(options, Some(index))
+                .input = Some(input);
             self.status_message = Some("Queued Ask follow-up".into());
         } else {
+            tab.pending_first_send = Some(Box::new(PendingFirstSend {
+                dispatch_claimed: Default::default(),
+                origin: None,
+                draft: tab.clone(),
+                input,
+            }));
             tab.ask_lock = lock;
             tab.codex_process_owner = owner;
             tab.output_buffer = shared_codex_session_output_buffer(
@@ -870,7 +898,11 @@ impl TuiApp {
                 let pending = tab.pending_first_send.take();
                 let cancel = tab.cancellation_token.clone();
                 let mark_submitted = |record: &mut InteractiveSessionRecord| {
-                    if let Some(launch) = record
+                    if let Some(ask) = &mut record.ask {
+                        if let Some(launch) = index.and_then(|i| ask.launches.get_mut(&i)) {
+                            launch.submitted = Some(true);
+                        }
+                    } else if let Some(launch) = record
                         .turns
                         .iter_mut()
                         .find(|turn| Some(turn.index) == index)
@@ -879,8 +911,7 @@ impl TuiApp {
                         launch.submitted = Some(true);
                     }
                 };
-                if tab.ask.is_none()
-                    && let Some(update) = self.update_interactive_session(id, mark_submitted)
+                if let Some(update) = self.update_interactive_session(id, mark_submitted)
                     && let Err(error) = update.persistence
                 {
                     cancel.cancel();
@@ -1018,6 +1049,7 @@ impl TuiApp {
                     self.error_message = Some(format!("Saving steering failed: {error:#}"));
                     if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
                         fail_active_codex_session_turn(tab, "Saving steering failed");
+                        self.recover_queued_inputs(tab_id);
                     }
                     self.mark_interactive_session_failed(session_id);
                     self.clear_codex_session_question_dialog_state(&key);
@@ -1062,6 +1094,7 @@ impl TuiApp {
                             format!("persisting Codex terminal session update failed: {error:#}");
                         if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
                             fail_active_codex_session_turn(tab, &error);
+                            self.recover_queued_inputs(tab_id);
                         }
                         self.clear_codex_session_question_dialog_state(&key);
                         self.error_message = Some(error);
@@ -1088,9 +1121,9 @@ impl TuiApp {
                 }
                 stop_active_codex_session_turn(tab);
                 self.mark_interactive_session_killed(session_id);
+                self.status_message = Some(format!("{harness} turn stopped"));
                 self.restore_failed_first_send(tab_id, session_id);
                 self.clear_codex_session_question_dialog_state(&key);
-                self.status_message = Some(format!("{harness} turn stopped"));
             }
             CodexSessionEvent::Failed { error } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
@@ -1107,13 +1140,37 @@ impl TuiApp {
         }
     }
 
+    fn recover_queued_inputs(&mut self, tab_id: u64) {
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        let id = tab.session_id;
+        let queued = std::mem::take(&mut tab.queued_turns.turns);
+        if let Some(state) = self.chat_input_mut(id) {
+            let count = state.failed_inputs.len();
+            state
+                .failed_inputs
+                .extend(queued.into_iter().filter_map(|turn| turn.input));
+            if state.failed_inputs.len() > count {
+                self.status_message = Some("Recover unsent messages with Ctrl+R".into());
+            }
+        }
+    }
+
     fn restore_failed_first_send(&mut self, tab_id: u64, id: Uuid) {
+        self.recover_queued_inputs(tab_id);
         let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
             return;
         };
         let Some(pending) = tab.pending_first_send.take() else {
             return;
         };
+        // Cancellation and dispatch race across threads. Only one may claim the input.
+        if pending.dispatch_claimed.swap(true, Ordering::AcqRel) {
+            self.status_message =
+                Some("Delivery uncertain. Check the conversation before retrying.".into());
+            return;
+        }
         let generation = tab.turn_generation;
         *tab = pending.draft;
         tab.turn_generation = generation;
@@ -1125,43 +1182,66 @@ impl TuiApp {
         } else if let Some(state) = self.chat_drafts.remove(&id) {
             self.chat_drafts.insert(draft_id, state);
         }
+        let recipient = pending
+            .origin
+            .filter(|id| self.chat_input_mut(*id).is_some())
+            .unwrap_or(draft_id);
+        if let Some(state) = self.chat_input_mut(recipient) {
+            if state.has_chat_input() {
+                state.failed_inputs.push(pending.input);
+                self.status_message = Some("Recover unsent message with Ctrl+R".into());
+            } else {
+                state.restore_input(pending.input);
+            }
+        }
         if draft_id != id {
+            // A running Antigravity tab can have been closed before startup failed.
+            if self.pane_tree.pane_for_tab(tab_id).is_none() {
+                let active = self.active_pane_tab_id();
+                self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
+                if active.is_some() {
+                    self.pane_tree
+                        .set_active_tab_for_pane(self.active_pane_id, active);
+                } else {
+                    self.sync_context_from_active_tab();
+                }
+            }
             self.detach_interactive_session_live_tab(id);
         }
     }
 
-    fn finish_first_send(&mut self, id: Uuid, pending: PendingFirstSend) {
-        let active = self
+    fn chat_input_mut(&mut self, id: Uuid) -> Option<&mut ComposerState> {
+        if self
             .chat_composer
             .as_ref()
-            .is_some_and(|(current, _)| *current == id);
-        let state = if active {
+            .is_some_and(|(current, _)| *current == id)
+        {
             Some(&mut self.composer)
         } else {
             self.chat_drafts.get_mut(&id)
-        };
-        if let Some(state) = state
-            && state.prompt == pending.prompt
-            && state.image_attachments == pending.images
-        {
-            state.clear_submitted_prompt_and_attachments();
-            state.slash_completion = None;
-            state.file_completion = None;
-            state.reset_caret_blink();
-            if active {
-                self.reset_file_mention_candidate_refresh_session();
+        }
+    }
+
+    fn finish_first_send(&mut self, id: Uuid, pending: PendingFirstSend) {
+        if self.status_message.as_deref() == Some("Still sending") {
+            self.status_message = None;
+        }
+        if pending.draft.ask.is_some() {
+            if let Some(state) = self.chat_input_mut(id) {
+                state.record_prompt_history(pending.input.prompt);
             }
+            return;
         }
         let ask = self.focused_ask().is_some();
         if let Some((_, dashboard)) = &mut self.chat_composer {
-            dashboard.record_prompt_history(pending.prompt);
+            dashboard.record_prompt_history(pending.input.prompt);
             if !ask {
                 self.composer
                     .prompt_history
                     .clone_from(&dashboard.prompt_history);
             }
         } else {
-            self.composer.record_prompt_history(pending.prompt);
+            self.composer.record_prompt_history(pending.input.prompt);
         }
         self.persist_tui_state();
     }
@@ -2064,16 +2144,11 @@ impl TuiApp {
             // Its last usage snapshot must reach this turn before a follow-up can resume.
             tab.steer = None;
             tab.pending_question = None;
-            tab.queued_turns.clear();
         } else {
             stop_active_codex_session_turn(tab);
         }
         tab.follow_tail = true;
         let stopping = tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some();
-        if !stopping {
-            self.mark_interactive_session_killed(session_id);
-            self.restore_failed_first_send(tab_id, session_id);
-        }
         if let Some(key) = key {
             self.clear_codex_session_question_dialog_state(&key);
         }
@@ -2082,6 +2157,12 @@ impl TuiApp {
         } else {
             format!("{harness} turn stopped")
         });
+        if stopping {
+            self.recover_queued_inputs(tab_id);
+        } else {
+            self.mark_interactive_session_killed(session_id);
+            self.restore_failed_first_send(tab_id, session_id);
+        }
     }
 }
 
@@ -2129,6 +2210,11 @@ fn begin_codex_session_turn(
         tab.jsonl_log_path = paths.jsonl;
     }
     CodexSessionTurnLaunch {
+        dispatch_claimed: tab
+            .pending_first_send
+            .as_ref()
+            .map(|p| p.dispatch_claimed.clone())
+            .unwrap_or_default(),
         fallback: None,
         ask: tab.ask,
         _ask_lock: tab.ask_lock.clone(),
@@ -2156,6 +2242,7 @@ fn begin_codex_session_turn(
 }
 
 pub(super) struct CodexSessionTurnLaunch {
+    dispatch_claimed: Arc<AtomicBool>,
     fallback: Option<Uuid>,
     ask: Option<AskKey>,
     _ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
@@ -2178,6 +2265,19 @@ pub(super) fn prepare_next_queued_codex_session_turn(
     tab: &mut CodexSessionTab,
 ) -> Option<CodexSessionTurnLaunch> {
     let queued_turn = tab.queued_turns.pop_front()?;
+    if let Some(input) = queued_turn.input
+        && !queued_turn.options.compact
+    {
+        let mut draft = tab.clone();
+        draft.queued_turns.clear();
+        draft.ask_lock = None;
+        tab.pending_first_send = Some(Box::new(PendingFirstSend {
+            dispatch_claimed: Default::default(),
+            draft,
+            input,
+            origin: None,
+        }));
+    }
     let mut launch =
         begin_codex_session_turn(tab_id, tab, queued_turn.options, queued_turn.turn_index);
     launch.fallback = queued_turn.fallback;
@@ -2201,7 +2301,6 @@ fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.pending_question = None;
     tab.steer = None;
     tab.active_options = None;
-    tab.queued_turns.clear();
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     tab.status = CodexSessionStatus::Idle;
@@ -2212,7 +2311,6 @@ fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
     tab.pending_question = None;
     tab.steer = None;
     tab.active_options = None;
-    tab.queued_turns.clear();
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     append_codex_session_failure(tab, error);
@@ -2220,6 +2318,7 @@ fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
 }
 
 pub(super) fn kill_running_codex_session(tab: &mut CodexSessionTab) {
+    tab.queued_turns.clear();
     tab.cancellation_token.cancel();
     stop_active_codex_session_turn(tab);
     tab.status = CodexSessionStatus::Failed("killed".to_owned());
@@ -2337,6 +2436,7 @@ async fn run_codex_session_turn(
         return run_acp_chat(launch, app_tx).await;
     }
     let CodexSessionTurnLaunch {
+        dispatch_claimed,
         fallback,
         steer,
         ask,
@@ -2450,6 +2550,7 @@ async fn run_codex_session_turn(
     } else {
         None
     };
+    let marker = launch_prompt_marker(identity.turn_generation, &options);
     let mut notice = None;
     let (thread_id, thread_response) = if let Some(resumed) = resumed {
         resumed
@@ -2496,9 +2597,6 @@ async fn run_codex_session_turn(
         let _ = log_writer.flush();
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
-    if let Some(event) = launch_prompt_marker(identity.turn_generation, &options) {
-        log_writer.write_semantic_event(&event)?;
-    }
     // Once turn/start is sent the provider may already be processing it.
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
     if ask.is_some() {
@@ -2510,16 +2608,11 @@ async fn run_codex_session_turn(
         .as_deref()
         .or_else(|| thread_response["model"].as_str());
     effort::use_thread_model(&mut params, model);
-    if let Some(note) =
-        effort::unsupported(&state_dir, model, options.harness_options.effort.as_deref())
-    {
-        let event =
-            crate::artifacts::TranscriptEvent::tool_output(None, Some("codex".into()), note);
-        log_writer.write_semantic_event(&event)?;
-        push_codex_session_semantic_event(&output_buffer, identity.turn_generation, event);
-    }
     if let Some(id) = fallback {
         steering::save_delivery(&app_tx, identity, id, Delivery::Dispatched).await?;
+    }
+    if dispatch_claimed.swap(true, Ordering::AcqRel) {
+        return Ok(CodexSessionTurnOutcome::Stopped);
     }
     let turn = if options.compact {
         client
@@ -2529,8 +2622,21 @@ async fn run_codex_session_turn(
         client
             .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
             .await
+    };
+    // A lost acknowledgement does not prove the prompt was never delivered.
+    if let Some(event) = marker {
+        log_writer.write_semantic_event(&event)?;
     }
-    .map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
+    if let Some(note) =
+        effort::unsupported(&state_dir, model, options.harness_options.effort.as_deref())
+    {
+        let event =
+            crate::artifacts::TranscriptEvent::tool_output(None, Some("codex".into()), note);
+        log_writer.write_semantic_event(&event)?;
+        push_codex_session_semantic_event(&output_buffer, identity.turn_generation, event);
+    }
+    let turn =
+        turn.map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
     if let Some(id) = fallback
         && let Err(error) = steering::save_delivery(&app_tx, identity, id, Delivery::Queued).await
     {
@@ -3447,6 +3553,24 @@ fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {
         )))
 }
 
+impl InteractiveLaunchOptions {
+    pub(super) fn needs_legacy_marker(&self) -> bool {
+        self.display_prompt.is_none()
+            && (self.preset != InteractivePreset::Default || !self.image_attachments.is_empty())
+    }
+}
+
+pub(super) fn prompt_with_images(prompt: &str, count: usize) -> String {
+    let text = prompt.trim();
+    if count == 0 {
+        text.to_owned()
+    } else if text.is_empty() || text == crate::prompt_catalog::IMAGE_ONLY_FALLBACK {
+        format!("[{count} image(s)]")
+    } else {
+        format!("{text} [{count} image(s)]")
+    }
+}
+
 pub(super) fn launch_prompt_marker(
     generation: u64,
     options: &InteractiveLaunchOptions,
@@ -3454,7 +3578,11 @@ pub(super) fn launch_prompt_marker(
     if options.compact {
         return None;
     }
-    codex_session_prompt_marker_event(generation, &options.prompt).or_else(|| {
+    let text = prompt_with_images(
+        options.display_prompt.as_deref().unwrap_or(&options.prompt),
+        options.image_attachments.len(),
+    );
+    codex_session_prompt_marker_event(generation, &text).or_else(|| {
         let skill = options.skill.as_deref()?;
         codex_session_prompt_marker_event(generation, &format!("${skill}"))
     })
@@ -3985,6 +4113,7 @@ mod tests {
             compact: false,
             selections: None,
             native_thread: None,
+            display_prompt: None,
             submitted: None,
             prompt: prompt.to_owned(),
             skill: None,

@@ -223,7 +223,17 @@ pub(super) struct ComposerImageAttachment {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct FailedChatInput {
+    pub(super) corrections_before: usize,
+    pub(super) submitted_at: Instant,
+    pub(super) prompt: String,
+    pub(super) pastes: Vec<CollapsedPasteBlock>,
+    pub(super) images: Vec<ComposerImageAttachment>,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct ComposerState {
+    pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
     pub(super) cursor: usize,
     pub(super) selection: Option<ComposerTextSelection>,
@@ -263,6 +273,7 @@ impl ComposerState {
             prompt: String::new(),
             cursor: 0,
             selection: None,
+            failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
             prompt_render_cache: None,
             #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -398,6 +409,24 @@ impl ComposerState {
         self.detach_history_browse_for_edit();
         self.shift_collapsed_pastes_for_insert(index, text.len());
         self.prompt.insert_str(index, text);
+    }
+
+    pub(super) fn snapshot_input(&self, corrections_before: usize) -> FailedChatInput {
+        FailedChatInput {
+            corrections_before,
+            submitted_at: Instant::now(),
+            prompt: self.prompt.clone(),
+            pastes: self.collapsed_pastes.clone(),
+            images: self.image_attachments.clone(),
+        }
+    }
+
+    pub(super) fn restore_input(&mut self, input: FailedChatInput) {
+        self.set_prompt(input.prompt);
+        self.collapsed_pastes = input.pastes;
+        self.image_attachments = input.images;
+        self.file_completion = None;
+        self.slash_completion = None;
     }
 
     pub(super) fn has_chat_input(&self) -> bool {
@@ -581,7 +610,13 @@ impl ComposerState {
         self.prompt_history.retain(|entry| entry != &prompt);
         self.prompt_history.push(prompt);
         trim_prompt_history(&mut self.prompt_history);
-        self.clear_history_browse();
+        if self.history_index.is_some() {
+            self.history_index = self
+                .prompt_history
+                .iter()
+                .position(|entry| entry == &self.prompt)
+                .or_else(|| self.prompt_history.len().checked_sub(1));
+        }
         self.prompt_history != before
     }
 
@@ -887,6 +922,8 @@ pub(super) struct InteractiveLaunchOptions {
     pub(super) native_thread: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) submitted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) display_prompt: Option<String>,
     pub(super) prompt: String,
     pub(super) skill: Option<String>,
     pub(super) preset: InteractivePreset,
@@ -3496,6 +3533,17 @@ impl TuiApp {
             }
     }
 
+    pub(super) fn slash_enter_submits_prompt(&self) -> bool {
+        self.mode_skill_completion().is_some()
+            || (self.composer_slash_command_token_is_complete()
+                && self.composer_slash_command_matches().iter().any(|command| {
+                    matches!(
+                        command.kind,
+                        SlashCommandKind::Skill { .. } | SlashCommandKind::Acp
+                    )
+                }))
+    }
+
     fn composer_slash_command_token_is_complete(&self) -> bool {
         if let Some(line) = slash_command_line(&self.composer.prompt)
             && self.composer_slash_command_matches().iter().any(|c| {
@@ -5281,6 +5329,7 @@ impl TuiApp {
                     compact,
                     selections: None,
                     native_thread: None,
+                    display_prompt: None,
                     submitted: None,
                     prompt: if compact {
                         "/compact".into()
@@ -5325,6 +5374,12 @@ impl TuiApp {
                         self.error_message = Some("Empty replay. Use /fresh <prompt>.".into());
                         return Ok(false);
                     }
+                    options.display_prompt = Some(
+                        saved
+                            .display_prompt
+                            .clone()
+                            .unwrap_or_else(|| saved.prompt.clone()),
+                    );
                     options.prompt = saved.prompt.clone();
                     options.skill = saved.skill.clone();
                     options.image_attachments = saved.image_attachments.clone();
@@ -5366,14 +5421,16 @@ impl TuiApp {
                         self.persist_composer_images_for_interactive_submission()?;
                 }
                 self.error_message = None;
+                options
+                    .display_prompt
+                    .get_or_insert_with(|| options.prompt.clone());
                 let previous_id = linked.0;
                 self.open_native_chat(harness, options, app_tx, Some(linked));
-                if self.error_message.is_none() {
-                    if let Some(previous) = self.chat_drafts.get_mut(&previous_id) {
-                        previous.clear_submitted_prompt_and_attachments();
-                        previous.slash_completion = None;
-                    }
-                    self.record_history_entry(line);
+                if self.error_message.is_none()
+                    && let Some(previous) = self.chat_drafts.get_mut(&previous_id)
+                {
+                    previous.clear_submitted_prompt_and_attachments();
+                    previous.slash_completion = None;
                 }
                 return Ok(false);
             }
@@ -6643,6 +6700,13 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
     ) -> Result<()> {
+        if self
+            .focused_chat()
+            .is_some_and(|t| t.pending_first_send.is_some())
+        {
+            self.status_message = Some("Still sending".into());
+            return Ok(());
+        }
         if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
             self.error_message = Some(error.to_string());
             return Ok(());
@@ -6667,6 +6731,7 @@ impl TuiApp {
             compact: false,
             selections: None,
             native_thread: None,
+            display_prompt: Some(self.composer.prompt.clone()),
             submitted: None,
             prompt,
             skill,
@@ -6703,13 +6768,11 @@ impl TuiApp {
         if self.error_message.is_some() {
             return Ok(());
         }
-        if self.focused_chat().is_some_and(|tab| {
-            tab.pending_first_send.is_some()
-                && !tab.active_options.as_ref().is_some_and(|o| o.compact)
+        if self.focused_chat().is_none_or(|tab| {
+            tab.pending_first_send.is_none() && (steering || tab.queued_turns.is_empty())
         }) {
-            return Ok(());
+            self.record_composer_prompt_history();
         }
-        self.record_composer_prompt_history();
         self.composer.clear_submitted_prompt_and_attachments();
         self.reset_file_mention_candidate_refresh_session();
         self.composer.slash_completion = None;
@@ -6932,7 +6995,14 @@ impl TuiApp {
             } else {
                 "saved"
             };
-            entry.label = format!("({source}{warning}) {}", entry.label);
+            let label = if source == "fresh" {
+                warning.trim_start_matches(", ").to_owned()
+            } else {
+                format!("{source}{warning}")
+            };
+            if !label.is_empty() {
+                entry.label = format!("({label}) {}", entry.label);
+            }
         }
         entries
     }

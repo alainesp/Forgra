@@ -341,6 +341,7 @@ impl TuiApp {
                         (item.queued_before + inserted).min(queue.len()),
                         CodexQueuedTurn {
                             fallback: Some(item.id),
+                            input: None,
                             options,
                             turn_index: None,
                         },
@@ -456,7 +457,15 @@ impl InteractiveSessionTurnRecord {
 
 impl InteractiveSessionRecord {
     pub(in crate::tui) fn replay_steering(&self, events: &mut Vec<TranscriptEvent>) {
-        for turn in self.turns.iter().rev().filter(|t| !t.steering.is_empty()) {
+        // Legacy markers may include generated prompts or omit images. New logs already contain the display text.
+        for turn in self.turns.iter().rev() {
+            let legacy = turn
+                .acp_launch
+                .as_ref()
+                .filter(|launch| launch.needs_legacy_marker());
+            if turn.steering.is_empty() && legacy.is_none() {
+                continue;
+            }
             let Some(generation) = turn.turn_generation else {
                 continue;
             };
@@ -465,21 +474,65 @@ impl InteractiveSessionRecord {
                 .iter()
                 .position(|e| native_prompt_text(e).is_some() && e.item_id() == Some(key.as_str()))
             {
+                if let Some(launch) = legacy
+                    && let Some(marker) = launch_prompt_marker(generation, launch)
+                {
+                    events[prompt] = marker;
+                }
                 turn.insert_steering(events, prompt + 1);
             }
         }
     }
-    fn recoverable(&self) -> Vec<&SteeringSubmission> {
-        self.turns
-            .iter()
-            .rev()
-            .flat_map(|t| t.steering.iter().rev())
-            .filter(|s| matches!(s.status, NotSent | Unconfirmed))
-            .collect()
-    }
+}
+
+enum Recovery<'a> {
+    Draft(usize),
+    Correction(&'a SteeringSubmission),
 }
 
 impl TuiApp {
+    pub(super) fn correction_count(&self, session: Uuid) -> usize {
+        self.interactive_sessions
+            .iter()
+            .find(|r| r.id == session)
+            .into_iter()
+            .flat_map(|r| &r.turns)
+            .map(|turn| turn.steering.len())
+            .sum()
+    }
+
+    // Place each draft between the corrections that preceded and followed it.
+    // Queue failure order can differ from the user's submission order.
+    fn recovery_items<'a>(
+        &self,
+        record: Option<&'a InteractiveSessionRecord>,
+    ) -> Vec<Recovery<'a>> {
+        let mut items = self
+            .composer
+            .failed_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, draft)| {
+                (
+                    (draft.corrections_before, Some(draft.submitted_at)),
+                    Recovery::Draft(i),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (i, item) in record
+            .into_iter()
+            .flat_map(|r| &r.turns)
+            .flat_map(|t| &t.steering)
+            .enumerate()
+        {
+            if matches!(item.status, NotSent | Unconfirmed) {
+                items.push(((i + 1, None), Recovery::Correction(item)));
+            }
+        }
+        items.sort_by_key(|(order, _)| *order);
+        items.into_iter().rev().map(|(_, item)| item).collect()
+    }
+
     fn recovery_record(&self) -> Option<&InteractiveSessionRecord> {
         let tab = &self.active_pane_tab()?.kind;
         self.interactive_sessions.iter().find(|r| match tab {
@@ -500,16 +553,20 @@ impl TuiApp {
         {
             return false;
         }
-        let Some(record) = self.recovery_record() else {
+        let record = self.recovery_record();
+        let Some(session) = record
+            .map(|r| r.id)
+            .or_else(|| self.focused_chat().map(|t| t.session_id))
+        else {
             return false;
         };
-        let session = record.id;
         if !self.owns_workspace() {
             self.error_message = Some("Passive session is read-only".into());
             return true;
         }
-        let list = record.recoverable();
-        if list.is_empty() {
+        let list = self.recovery_items(record);
+        let count = list.len();
+        if count == 0 {
             self.status_message = Some("No messages to recover".into());
             return true;
         }
@@ -520,11 +577,25 @@ impl TuiApp {
         if id != session {
             return true;
         }
-        let index = index.min(list.len() - 1);
+        let index = index.min(count - 1);
         match key.code {
             KeyCode::Esc => {}
             KeyCode::Enter => {
-                let item = list[index].clone();
+                let item = match list[index] {
+                    Recovery::Correction(item) => item.clone(),
+                    Recovery::Draft(i) => {
+                        if self.composer.has_chat_input() {
+                            self.error_message =
+                                Some("Clear the draft before restoring a message".into());
+                        } else {
+                            let input = self.composer.failed_inputs.remove(i);
+                            self.composer.restore_input(input);
+                            self.focus_pane = FocusPane::Composer;
+                        }
+                        return true;
+                    }
+                };
+                let Some(record) = record else { return true };
                 let cwd = record.cwd.clone();
                 let ask = record.ask.as_ref().map(|a| a.key);
                 if let Err(e) = self.restore_steer(&item, &cwd, ask) {
@@ -534,7 +605,7 @@ impl TuiApp {
             _ => {
                 let next = match key.code {
                     KeyCode::Up => index.saturating_sub(1),
-                    KeyCode::Down => (index + 1).min(list.len() - 1),
+                    KeyCode::Down => (index + 1).min(count - 1),
                     _ => index,
                 };
                 self.recovery_picker = Some((id, next));
@@ -546,10 +617,28 @@ impl TuiApp {
         let Some((id, index)) = self.recovery_picker else {
             return;
         };
-        let Some(record) = self.recovery_record().filter(|r| r.id == id) else {
+        let record = self.recovery_record();
+        if record
+            .map(|r| r.id)
+            .or_else(|| self.focused_chat().map(|t| t.session_id))
+            != Some(id)
+        {
             return;
         };
-        let items = record.recoverable();
+        let items = self
+            .recovery_items(record)
+            .into_iter()
+            .map(|item| match item {
+                Recovery::Correction(item) => item.label(),
+                Recovery::Draft(i) => {
+                    let input = &self.composer.failed_inputs[i];
+                    format!(
+                        "Not sent [{} image(s)] - {}",
+                        input.images.len(),
+                        crate::log_redaction::redact_secrets(&input.prompt)
+                    )
+                }
+            });
         let height = area.height.min(9);
         let rect = Rect {
             y: area.bottom() - height,
@@ -557,12 +646,11 @@ impl TuiApp {
             ..area
         };
         let lines = items
-            .iter()
             .enumerate()
             .skip(index.saturating_sub(usize::from(height.saturating_sub(3))))
             .map(|(i, s)| {
                 Line::styled(
-                    s.label().replace(['\n', '\r'], " "),
+                    s.replace(['\n', '\r'], " "),
                     if i == index {
                         Style::default().add_modifier(Modifier::REVERSED)
                     } else {

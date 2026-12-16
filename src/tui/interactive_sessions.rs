@@ -549,8 +549,14 @@ impl InteractiveSessionRecord {
         self.live_tab_id = None;
     }
 
-    pub(super) fn has_steering(&self) -> bool {
-        self.turns.iter().any(|turn| !turn.steering.is_empty())
+    pub(super) fn needs_transcript_replay(&self) -> bool {
+        self.turns.iter().any(|turn| {
+            !turn.steering.is_empty()
+                || turn
+                    .acp_launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.needs_legacy_marker())
+        })
     }
 
     pub(super) fn last_replay(&self) -> Option<&InteractiveLaunchOptions> {
@@ -1388,7 +1394,7 @@ impl TuiApp {
         else {
             return;
         };
-        if record.transcript_path.as_ref() == Some(&path) && record.has_steering() {
+        if record.transcript_path.as_ref() == Some(&path) && record.needs_transcript_replay() {
             Self::restore_file_steering(record, tab);
         }
         tab.session_preview = tasks::ArtifactPreviewSource::session(&path, record);
@@ -1429,6 +1435,7 @@ mod tests {
                 compact: false,
                 selections: None,
                 native_thread: None,
+                display_prompt: None,
                 submitted: None,
                 prompt: "inspect queue safety".to_owned(),
                 skill: None,
@@ -1486,6 +1493,7 @@ mod tests {
             compact: false,
             selections: None,
             native_thread: None,
+            display_prompt: None,
             submitted: None,
             prompt: "test".into(),
             preset: InteractivePreset::Default,
@@ -1941,6 +1949,7 @@ mod tests {
             compact: false,
             selections: Some(Default::default()),
             native_thread: Some("thread-1".into()),
+            display_prompt: None,
             submitted: Some(false),
             prompt: "latest".into(),
             skill: None,
@@ -2198,6 +2207,7 @@ mod tests {
             compact: false,
             selections: None,
             native_thread: None,
+            display_prompt: None,
             submitted: None,
             prompt: "old prompt".into(),
             skill: None,
@@ -2248,6 +2258,7 @@ mod tests {
                     compact: false,
                     selections: None,
                     native_thread: None,
+                    display_prompt: None,
                     submitted: None,
                     prompt: prompt.into(),
                     ..launch.clone()

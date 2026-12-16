@@ -74,7 +74,7 @@ impl ArtifactPreviewSource {
         let TranscriptAwareContent::Semantic(history) = &mut source.content else {
             return None;
         };
-        if record.has_steering() {
+        if record.needs_transcript_replay() {
             restore_preview_steering(history, record);
         }
         crate::tui::codex_session::project_saved_commands(record, &mut history.events);
@@ -186,6 +186,49 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     render
 }
 
+#[cfg(test)]
+#[test]
+fn legacy_prompt_replacement_preserves_preview_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "test".into(),
+        Utf8PathBuf::from_path_buf(dir.path().into()).unwrap(),
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.push_pending_turn(None, None);
+    let turn = &mut record.turns[0];
+    turn.turn_generation = Some(1);
+    turn.acp_launch = Some(InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
+        display_prompt: None,
+        prompt: "original".into(),
+        skill: None,
+        preset: InteractivePreset::Plan,
+        harness_options: Default::default(),
+        image_attachments: vec![],
+    });
+    assert!(record.needs_transcript_replay());
+    let mut source = SemanticTranscriptSource {
+        events: vec![
+            codex_session_prompt_marker_event(1, "generated instructions and original").unwrap(),
+            crate::artifacts::TranscriptEvent::agent("reply"),
+        ],
+        event_offsets: vec![20, 200],
+        warning: None,
+        terminal_bytes: None,
+    };
+    restore_preview_steering(&mut source, &record);
+    assert_eq!(native_prompt_text(&source.events[0]), Some("original"));
+    assert_eq!(source.event_offsets, [20, 200]);
+}
+
 fn restore_preview_steering(
     source: &mut SemanticTranscriptSource,
     record: &InteractiveSessionRecord,
@@ -214,7 +257,13 @@ fn restore_preview_steering(
             (offset, remaining) = records.next().expect("replayed event has a source record");
         }
         source.event_offsets.push(offset);
-        let len = event.body().len().max(1);
+        // A replaced legacy marker consumes its whole source record,
+        // regardless of the length of the displayed prompt.
+        let len = if native_prompt_text(event).is_some() {
+            remaining
+        } else {
+            event.body().len().max(1)
+        };
         offset += len;
         remaining -= len;
     }

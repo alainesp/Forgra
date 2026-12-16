@@ -214,14 +214,37 @@ fn events(path: &Utf8Path) -> Result<Vec<TranscriptEvent>> {
 }
 
 fn replay_original(
+    base: &Utf8Path,
     key: AskKey,
     store: &ArtifactStore,
     metadata: &TaskMetadata,
 ) -> Result<Vec<TranscriptEvent>> {
     let answer = key.answer(store)?;
-    let mut result: Vec<_> = codex_session_prompt_marker_event(0, question(metadata))
-        .into_iter()
-        .collect();
+    let count = metadata
+        .input
+        .as_ref()
+        .map_or(0, |input| input.image_attachments.len());
+    let mut prompt = question(metadata);
+    if count > 0 {
+        // Older Ask snapshots omitted the fallback. Check the owner's template
+        // for those tasks, without making replay depend on a valid catalog.
+        let id = "tui.image_only_fallback";
+        let snapshot = metadata
+            .prompt_snapshot
+            .as_deref()
+            .filter(|s| s.templates.contains_key(id));
+        if let Ok(catalog) = PromptCatalog::load_from_owner(base)
+            && let Ok(fallback) =
+                catalog.render(id, snapshot, &crate::prompt_catalog::PromptValues::new())
+            && prompt.trim() == fallback.trim()
+        {
+            prompt = "";
+        }
+    }
+    let mut result: Vec<_> =
+        codex_session_prompt_marker_event(0, &prompt_with_images(prompt, count))
+            .into_iter()
+            .collect();
     let mut activity = events(&store.execution(key.sequence)?.transcript_path())?;
     let mut keep_streamed_answer = false;
     // The last agent message can contain both commentary and the streamed answer.
@@ -287,20 +310,37 @@ fn replay_replies(
         if turn.status.is_pending() {
             continue;
         }
-        if let Some(options) = ask.launches.get(&turn.index) {
-            result.extend(codex_session_prompt_marker_event(
-                turn.turn_generation.unwrap_or_default(),
-                &options.prompt,
-            ));
-        }
-        if let Some(notice) = ask.notices.get(&turn.index) {
-            result.push(TranscriptEvent::agent(format!("{notice}\n\n")));
-        }
         let mut path = ask_turn_paths(dir, turn.index).markdown;
         if !path.try_exists()? {
             path = path.with_extension("partial");
         }
         let mut reply = events(&path)?;
+        let dispatched = reply
+            .iter()
+            .any(|event| native_prompt_text(event).is_some());
+        if let Some(options) = ask.launches.get(&turn.index)
+            && (turn.status == InteractiveSessionTurnStatus::Completed
+                || dispatched
+                || options.submitted != Some(false))
+        {
+            result.extend(launch_prompt_marker(
+                turn.turn_generation.unwrap_or_default(),
+                options,
+            ));
+        }
+        if let Some(notice) = ask.notices.get(&turn.index) {
+            result.push(TranscriptEvent::agent(format!("{notice}\n\n")));
+        }
+        if dispatched
+            && ask
+                .launches
+                .get(&turn.index)
+                .is_some_and(|o| o.submitted == Some(false))
+        {
+            result.push(TranscriptEvent::agent(
+                "Delivery uncertain. Check the conversation before retrying.\n\n",
+            ));
+        }
         reply.retain(|e| native_prompt_text(e).is_none());
         turn.insert_steering(&mut reply, 0);
         result.extend(reply);
@@ -486,7 +526,7 @@ impl TuiApp {
             }
             return Ok(());
         }
-        let original = replay_original(key, &store, &metadata)?;
+        let original = replay_original(base, key, &store, &metadata)?;
         let saved = key.load(base)?;
         let summary = key.invocation(&store, &metadata)?;
         let harness = match summary

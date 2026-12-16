@@ -3752,6 +3752,11 @@ fn eta_minutes(end: Instant, now: Instant) -> u128 {
 fn eta_label(minutes: u128, width: u16, palette: ThemePalette) -> Option<Line<'static>> {
     let (label, color) = if minutes == 0 {
         (" ETA overdue ".to_owned(), palette.warning)
+    } else if minutes >= 60 {
+        (
+            format!(" ETA ~{}h{:02}m ", minutes / 60, minutes % 60),
+            palette.muted,
+        )
     } else {
         (format!(" ETA ~{minutes}m "), palette.muted)
     };
@@ -5484,10 +5489,27 @@ mod tests {
         let now = Instant::now();
         assert_eq!(eta_minutes(now, now), 0);
         assert_eq!(eta_minutes(now + Duration::from_millis(60_001), now), 2);
-        assert!(eta_label(0, 12, palette).is_none());
-        let overdue = eta_label(0, 40, palette).unwrap();
-        assert_eq!(overdue.spans[0].style.fg, Some(palette.warning));
-        assert_eq!(overdue.alignment, Some(ratatui::layout::Alignment::Right));
+        let end = now + Duration::from_secs(3600);
+        assert_eq!(eta_minutes(end, now + Duration::from_secs(59)), 60);
+        assert_eq!(eta_minutes(end, now + Duration::from_secs(60)), 59);
+
+        for (minutes, expected, color) in [
+            (0, " ETA overdue ", palette.warning),
+            (5, " ETA ~5m ", palette.muted),
+            (59, " ETA ~59m ", palette.muted),
+            (60, " ETA ~1h00m ", palette.muted),
+            (65, " ETA ~1h05m ", palette.muted),
+            (70, " ETA ~1h10m ", palette.muted),
+            (125, " ETA ~2h05m ", palette.muted),
+            (1440, " ETA ~24h00m ", palette.muted),
+        ] {
+            let width = expected.len() as u16 + 4;
+            assert!(eta_label(minutes, width - 1, palette).is_none());
+            let label = eta_label(minutes, width, palette).unwrap();
+            assert_eq!(label.to_string(), expected);
+            assert_eq!(label.spans[0].style.fg, Some(color));
+            assert_eq!(label.alignment, Some(ratatui::layout::Alignment::Right));
+        }
     }
 
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {

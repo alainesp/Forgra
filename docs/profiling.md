@@ -1,6 +1,26 @@
 # Profiling TUI Latency
 
-Use Windows Performance Recorder (WPR) and Windows Performance Analyzer (WPA) first for Forgra TUI latency. Record an optimized `forgra tui` process with the real workload reproduced in `/terminal`; inspect the system timeline before adding instrumentation.
+## Checking for UI-thread I/O
+
+The [repaint and typing rule](tui.md#disk-free-repainting-and-typing) applies to every pane, dialog and view, from frame preparation and layout through animation, resize and recovery. Ordinary typing includes helpers called while editing and the frame that follows. Check for indirect reads and writes, metadata and existence probes, directory walks, canonicalization, persistence and disk-backed Git. A fast cache validation against disk still violates the rule.
+
+Require focused regression coverage whenever changing these paths. Start with the existing [Dashboard test](../src/tui/tests.rs).
+
+```sh
+cargo nextest run --features tui-harness-tests --lib ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
+```
+
+1. Prepare fixtures before entering the guard. Include real artifact references, other visible panes and an empty cache. Exercise a warm cache and invalidation too.
+2. Hold the value returned by `guarded_fs::forbid_io()` on the UI thread through key processing, frame preparation and drawing. Drop it before fixture cleanup. Check projection load counters separately. The Dashboard test covers streaming tasks, a character, redraw, state capture and a prepared waiting question. For title rendering, seed a recorded Plan or Git artifact so the test reaches the file-backed title branch. It cannot establish coverage of other surfaces or data-dependent branches.
+3. Hold a worker response back and verify input and drawing still complete with cached data or a loading state. Release it and verify publication requests a repaint. Test explicit disk actions and worker failures outside the guarded scope. Preserve durable acknowledgments and recovery across shutdown.
+
+With `cfg(all(test, feature = "tui-harness-tests"))`, the [TUI filesystem alias](../src/tui/mod.rs) uses [guarded_fs](../src/tui/guarded_fs.rs). Its thread-local flag makes `check()` panic until guard drop. It wraps `read`, `read_to_string`, `read_dir`, `metadata`, `symlink_metadata`, `canonicalize`, `create_dir_all` and `write`. Explicit checks also cover selected artifact JSON reads, atomic persistence, store discovery, launch manifest reads, output file probes and Git command construction.
+
+Other re-exports such as `File::open`, direct standard library calls, path methods such as `is_file()`, third-party code and OS calls can bypass the guard. Workers have independent thread state. Review the call chain, instrument uncovered boundaries in future fixes and check for waits on channels, locks or worker joins. The guard cannot detect a wait for another thread's disk access.
+
+## Optional Windows tracing
+
+Use Windows Performance Recorder (WPR) and Windows Performance Analyzer (WPA) to investigate Forgra TUI latency. Record an optimized `forgra tui` process with the real workload reproduced in `/terminal`; inspect the system timeline before adding instrumentation.
 
 WPR captures CPU sampling, scheduling, context switches, disk/file I/O, child processes, and kernel waits in one ETW trace. WPA provides the matching process/thread/stack analysis. `cargo flamegraph` is useful later for a CPU-only view, but it lacks the system context commonly needed for render, PTY, transcript, scheduler, and I/O stalls.
 
@@ -59,7 +79,7 @@ The [Windows helper](../src/bin/profiler_tool.rs) defaults to the current reposi
 
 Test mode runs `cargo nextest run` with the forwarded arguments, including test build time. To profile gated scenarios, include `--test-arg=--features --test-arg=full-test-suite` and a focused filter. Follow [scheduled Tests guidance](../AGENTS.md#validation) during workflow implementation.
 
-If needed, use `--no-export`, `--wpr-profile <PROFILE>`, or `--profile-dir <DIR>`. The helper requests UAC elevation when required, saves the trace even when the profiled test command fails, and reports the workload failure afterward. TUI traces use `.forgra/profiles/tui-latency-*.etl`; test traces use `test-profile-*.etl`.
+If needed, use `--no-export`, `--wpr-profile <PROFILE>`, or `--profile-dir <DIR>`. Explicit profiles replace the defaults. For file attribution, check `wpr -profiles` and request `--wpr-profile GeneralProfile --wpr-profile CPU --wpr-profile FileIO` when available. The helper requests UAC elevation when required, saves the trace even when the profiled test command fails, and reports the workload failure afterward. TUI traces use `.forgra/profiles/tui-latency-*.etl`; test traces use `test-profile-*.etl`.
 
 ## Manual recipe
 

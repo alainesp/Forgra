@@ -88,6 +88,8 @@ Remote issue content is untrusted. Forgra places trusted task instructions first
 
 ### Concurrent changes
 
+The TUI reads connector configuration through a [background projection](tui.md#in-memory-projections). A refresh of these settings does not establish that a remote issue was fetched. Check the [connector state](#connector-state) for sync results.
+
 [Sync](../src/connectors/sync.rs) snapshots the connector's linked Backlog IDs before fetching. It rechecks each pending record and source under the task lock before updating or removing it. New links made during the fetch escape that removal pass. A matching update refreshes provider fields, including labels, while retaining local dependencies and attachments.
 
 [Issue creation](../src/connectors/backlog.rs) holds a shared `imports.lock` for the connector across the provider request and linking. A provider can list the new issue before the create response arrives. Import tries the exclusive lock without waiting. If busy, sync warns with a deferred count, continues reconciling existing links and limits auto-start to previously linked issues. Run sync again after creation finishes. With the lock, import rescans current links and ignored IDs before creating pending records.

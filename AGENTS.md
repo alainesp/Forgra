@@ -51,10 +51,16 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Harness adapter facade | `src/harness_adapters.rs`, `src/harness_adapters/types/` |
 | Codex app-server path | `src/harness_adapters/codex_app.rs`, `src/codex_app_server.rs`, `src/codex_process_pool.rs`, `src/codex_semantic.rs` |
 | Interactive Codex sessions | `src/tui/codex_session.rs` runs turns. `src/tui/interactive_sessions.rs` persists session and turn records and restores them on startup. |
+| Codex effort | `src/codex_app_server/effort.rs` sets turn parameters and evaluates turn-specific evidence. |
+| Ask and chat input | `src/tui/ask_chat.rs` binds continuations to answer executions. `src/tui/composer.rs` owns drafts and `src/tui/codex_session/steering.rs` handles corrections and recovery. |
+| Agent progress | `src/agent_progress.rs`, `src/tui/shell/progress.rs`, `src/tui/dashboard.rs` |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
 | Antigravity ACP | `src/acp.rs` owns the connection. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
 | Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs` |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
+| Background reads and writes | `src/tui/projections.rs` owns generation checks and snapshots. `src/tui/runtime.rs` services refreshes and drains the `src/tui/workspace_state.rs` writer at shutdown. |
+| Repaint and input checks | `src/tui/shell/render.rs`, `src/tui/shell/input.rs`, `src/tui/guarded_fs.rs`, `src/tui/tests.rs` |
+| Task output and transcript previews | `src/tui/tasks.rs`, `src/tui/tasks/output_entries.rs`, `src/tui/tasks/output_preview.rs`, `src/tui/tasks/transcript_reader.rs`, `src/tui/tasks/transcript_replay.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
 | Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |
 | Model labels and quotas | `src/tui/model_labels.rs`, `src/rate_limits.rs`, `src/antigravity_limits.rs`, `src/tui/harness_limits.rs`, `src/tui/harness_limits/antigravity.rs`, `src/tui/limit_forecast.rs`, `src/tui/usage_limit_estimates.rs` |
@@ -74,8 +80,12 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.
 - Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured tests, path-scope validation, then destination-specific commit or publication.
 - Keep `--jobs` at `1` by default and higher values opt-in. The runner executes graph steps sequentially. TUI and automation concurrency limits govern separate tasks.
+- Publish only current projection generations. Preserve the last good snapshot on refresh failure. Coalesce pending workspace layout and usage-limit writes independently, surface failures and drain the writer before releasing ownership.
 - Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
-- Start a queued interactive Codex follow-up only after the preceding turn's completion is durably recorded.
+- Keep Ask continuations read-only and separate from the original workflow. An accepted correction belongs to the current chat turn. Never resend uncertain input automatically. Start queued replies only after durable success of the preceding turn.
+- Set Codex effort on every turn in both `effort` and `collaborationMode.settings.reasoning_effort`. Keep requested and confirmed effort separate. Thread defaults cannot confirm a turn.
+- TUI repainting and ordinary typing must never perform synchronous filesystem or disk I/O on the UI thread. Render exclusively from in-memory state. Both paths may enqueue nonblocking background work and must never wait for disk-backed results.
+- Apply this to every view, dialog and pane, including frame preparation, layout, animation, resize and recovery repaint. Forbid direct and indirect reads, writes, metadata and existence checks, directory enumeration, canonicalization, persistence and disk-dependent Git operations. Show cached data or loading state and repaint on worker publication. Explicit actions and independent workers may access disk outside these paths. Preserve durable writes and recovery. See [TUI rules and known gaps](docs/tui.md#disk-free-repainting-and-typing).
 - Process keyboard actions only for key-press events. File and diff tabs remain read-only.
 - For terminal encoding fixes, replay the failing raw input through the decoder, cover relevant fragmentation, modifiers, lock states, releases and paste variants, and verify composer editing and submission. Preserve context-specific chat shortcuts. Run `cargo nextest run --features tui-harness-tests --lib windows_vt_ windows_composer_paste_` because the TUI probe lists harness tests without executing them.
 - Do not edit tracked ignore files for `.forgra/`, revert unrelated worktree changes, or weaken secret redaction in retained output.
@@ -96,6 +106,8 @@ The table describes the full validation gate across implementation and Tests. Us
 | Command or registry surface | Add `cargo run --bin forgra -- workflow list --json` and `cargo run --bin forgra -- doctor --json` |
 | TUI behavior | Add `cargo run --bin tui_status_probe -- --timeout 180` |
 | Broad scheduler, PTY, process, or live-session behavior | Use `cargo run --bin tui_status_probe -- --all --timeout 300` |
+
+For changes affecting repaint or ordinary typing, require [focused no-I/O regression coverage](docs/profiling.md#checking-for-ui-thread-io) with `tui-harness-tests`. Exercise cold and warm paths. OS tracing is optional.
 
 Run the TUI library suite separately with `cargo test-tui` (`tui-harness-tests`). The timed probe lists those tests, checks registry and Doctor JSON, and exercises terminal scenarios. `--all` adds scenarios, formatting and full-feature Clippy. `--timeout` bounds individual commands and waits. Leave scheduled probes to Tests. `cargo test-probe` targets the probe binary’s own tests. `cargo test-cli` runs the CLI and ACP integration targets (`cli-integration-tests`). `full-test-suite` enables both features and `probe-tests` for `coverage_probe`. See [Cargo aliases](.cargo/config.toml) and [targets](Cargo.toml).
 

@@ -22,6 +22,8 @@ The integration has two ownership levels.
 | `src/harness_adapters/codex_app.rs` | Workflow turns, native plan collaboration, output schemas, streaming, user input, approvals, sandbox/policy projection, usage, transcripts, and final artifact extraction. |
 | `src/harness_adapters/codex_approval.rs` | Decisions for command, file-change, and permission approval requests. |
 | `src/tui/codex_session.rs` | Interactive Codex tabs, resumed turns, questions, approvals, environment injection, and semantic rendering. |
+| `src/codex_app_server/effort.rs` | Turn parameters and effort evidence. |
+| `src/tui/codex_session/steering.rs` | Interactive corrections and fallback to queued replies. |
 | `src/harness_adapters/fake.rs` | Deterministic task-runner fake behavior. |
 | `src/bin/tui_status_probe.rs`, `src/bin/tui_status_probe/` | Fake app-server protocol and end-to-end TUI scenarios. |
 | `src/harness_adapters/stream_display.rs` | Presentation-only normalization of streamed JSONL/log chunks. |
@@ -103,6 +105,8 @@ Collaboration settings include the selected model and null `developer_instructio
 If Codex rejects the thread configuration, Forgra stops and reports the requested model, effort and redacted provider error. It never downgrades the effort, retries without the setting or replaces a thread to bypass a rejection. When a saved Ask thread is unavailable, its replacement receives the same resolved effort.
 
 In a read-only Astra probe with Codex CLI 0.177.4, Plan ran at `medium` and Default ran at `xhigh` on the same resumed thread without configuration warnings. The resume response still reported `medium`, even though the second turn recorded `xhigh`.
+
+An [accepted chat correction](tui.md#steering-and-recovering-chat-messages) stays in the original turn and inherits its effort. A queued follow-up starts a new turn with its saved selection after durable completion. Treat a missing steering acknowledgment as uncertain delivery and avoid automatic replay.
 
 Forgra checks explicit efforts against the target repository's model catalog, including when queue Git and conflict resolution run in isolated rehearsal directories. An unadvertised effort produces a warning and is sent unchanged. A confirmed mismatch also warns and preserves the result without retrying.
 

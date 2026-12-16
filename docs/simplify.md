@@ -121,6 +121,8 @@ Run focused tests after each coherent batch so failures identify the changed pat
 
 Add measurement only when the change affects scanning, git traversal, streams/logs, or render/input hot paths. A repeatable command timing, event count, or small fixture is usually enough; ordinary control-flow cleanup does not justify benchmark infrastructure.
 
+For repaint and ordinary typing, require [focused no-I/O tests](profiling.md#checking-for-ui-thread-io) even for a helper extraction. Follow the call through layout, cache keys, title generation and control availability. Keep loaders and persistence on workers, render cached or loading state and repaint on publication. Preserve generation checks, error handling and shutdown flushing. Test with a delayed worker and cold and warm caches. Latency measurements supplement these checks. OS tracing is optional.
+
 ## Review checklist
 
 - The touched area has fewer independent concepts or a clearly narrower contract.

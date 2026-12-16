@@ -12,6 +12,8 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
 | Harness integration | Codex app-server, Antigravity ACP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md) |
 | Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, and Charts | [TUI](tui.md) |
+| Interactive chats | In-memory drafts, live steering, queued follow-ups, grouped tool activity and read-only continuations of completed Ask answers | [Composer](tui.md#composer-workflows), [Steering](tui.md#steering-and-recovering-chat-messages) |
+| Live progress | Turn-scoped checklist and context readings on cards and in open tabs | [Agent Progress](tui.md#agent-progress) |
 | Provider usage | Quota windows, live workflow estimates, recorded token costs and limits of the offline tables | [TUI costs](tui.md#api-equivalent-cost-estimates), [Pricing audit](model-pricing.md) |
 | Editable prompt catalog | Project-scoped strict templates for workflow, lifecycle, queue, context, transport, automation, and TUI prompts, with independent fallback and reproducible snapshots | [TUI](tui.md), [Workflows](workflows.md) |
 | Tracker and code-host integration | GitHub, Linear, and Jira issue sync; trusted task preparation; GitHub branch and pull-request publication | [Connectors](connectors.md) |
@@ -25,6 +27,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 - Harness output becomes validated artifacts and, for mutating work, an inspectable root `final.patch`.
 - Task records use the execution-v1 layout: required root metadata plus flat execution-ordered directories such as `01-plan/` and `02-implement/`. Execution, attachment, and history directories appear only when their first non-empty file is written; mutating executions retain cumulative `patch.patch` snapshots.
 - The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
+- A completed Ask can continue read-only in the original target checkout. Its conversation belongs to the selected answer execution and survives worktree release.
 - Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).
 - `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
 - Failed and waiting runs retain their checkouts. For blocked work, find the editable snapshot or retained checkout in [recovery guidance](worktrees.md#refresh-and-replay).

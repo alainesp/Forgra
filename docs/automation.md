@@ -108,6 +108,8 @@ Queue draining uses the same clean checks, rehearsal, conflict, scope, and publi
 
 The operator first creates a queued task with automation source metadata. It writes `.forgra/tasks/<task-id>/tui-launch.json` and records the fire key and schedule advancement before execution. If the process exits after task preparation, the next cycle scans automation-owned tasks for recoverable manifests in creation order.
 
+When diagnosing a deferred launch, compare the saved fire key with the task manifest and check for a live owner before resetting a rule. [Prepared-launch recovery](../src/automation/launch.rs) can restore a consumed key from an existing task.
+
 The operator tries to acquire each task's execution lock and re-reads the metadata before changing any recovery record. It keeps the lock through execution and manifest cleanup. A live owner's records remain untouched.
 
 - For a repeated `(rule_id, fire_key)`, a live owner takes priority. Otherwise the earliest creation time wins, with the UUID breaking ties. The operator blocks idle duplicates and reports the task IDs.

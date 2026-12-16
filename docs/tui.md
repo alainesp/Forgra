@@ -31,13 +31,13 @@ Creating a fifth or subsequent pane hides even a manually opened panel. Returnin
 
 ### In-memory projections
 
-The Dashboard and composer use prepared task data. A task refresh reads persisted questions, checkpoint bodies, failure logs and conflict reviews on a worker. Live questions retain priority. Submission checks the saved request again, so replacing a question while a dialog is open can require another review. The workflow skill menu uses the project snapshot for both display and navigation.
+The Dashboard and composer use prepared task data. Some render helpers still bypass these snapshots. See [confirmed violations](#confirmed-violations). A task refresh reads persisted questions, checkpoint bodies, failure logs and conflict reviews on a worker. Live questions retain priority. Submission checks the saved request again, so replacing a question while a dialog is open can require another review. The workflow skill menu uses the project snapshot for both display and navigation.
 
 Step-start events carry the attempt transcript path. Live events continue to update the view while a refresh is pending. A finished worker releases its scheduler slot immediately. The next successful, current task snapshot supplies completion results and extractor artifacts. A failed or superseded refresh leaves those follow-ups pending. The scheduler uses projected manifest and dependency information for discovery and rechecks eligibility at launch.
 
 Workspace capture uses the selected output key or the projected entries for that tab. The owner sends layout changes to one ordered writer. A newer pending layout replaces an older pending one. Save errors appear in the TUI and shutdown drains pending writes before the owner lock is released. An abrupt crash can lose a pending layout change. Workflow records, answers and execution histories keep their separate persistence rules.
 
-Dashboard painting and ordinary composer input use the in-memory snapshots. The redraw regression guards common file, metadata, directory, persistence and Git operations on the UI thread. See [profiling](profiling.md#four-workflow-composer-probe) for the scope of verification. Explicit actions may start background I/O, and a durable mutation is completed before its domain is invalidated.
+The same writer coalesces pending usage-limit snapshots separately from layout changes. It takes the pending batch before writing to disk. The event loop polls acknowledgments without waiting.
 
 Task/dashboard, queue, connector-config, and repository-index domains publish immutable snapshots with runtime-only monotonic generations. Only a result for the current generation can publish. An invalidation that arrives during a load is coalesced into one follow-up refresh; overlapping workers are not started. A failed refresh keeps the last good snapshot and exposes a non-blocking warning. A later successful publication clears that warning. Before a domain's first publication, its surface shows a loading or empty-state presentation rather than falling back to synchronous disk reads.
 
@@ -49,7 +49,7 @@ Antigravity workflows, chats and Ask follow-ups show an inline `Context compacte
 
 When Codex automatically retries HTTP 429 during a workflow step, the card replaces its idle label with a warning-colored `↻ Rate limited · 0s`. The timer advances once per second from the first retry, even across further 429s, heartbeats, diagnostics, and usage updates. Reasoning, assistant or plan output, tool activity, a question, or the end of the turn, step, or task clears the warning. The running status, step animation, and border keep their usual appearance.
 
-Narrow cards drop the context count, cost, and total elapsed time in that order, shorten the label to `↻ 429 · 1m04s`, then hide the task ID as needed. The retry icon follows the selected icon mode. Grouped cards show only the displayed child's wait. The indicator stays live when you close the output tab and exists only in the TUI running the workflow. Saved tasks, external runs, interactive chats, other providers, unrelated reconnects, and terminal errors never start the timer.
+Narrow cards drop the compaction count, cost, and total elapsed time in that order, shorten the label to `↻ 429 · 1m04s`, then hide the task ID as needed. The retry icon follows the selected icon mode. Grouped cards show only the displayed child's wait. The indicator stays live when you close the output tab and exists only in the TUI running the workflow. Saved tasks, external runs, interactive chats, other providers, unrelated reconnects, and terminal errors never start the timer.
 
 The repository projection owns one file index for the project for the TUI lifetime. Explorer expansion filters that index in memory, including a successfully completed empty index. Project/git mutations invalidate the index, and branch-switch file/diff follow-up reads publish as generation-tagged background deltas.
 
@@ -72,6 +72,28 @@ Each open tab remembers expansion separately for each artifact. Reopening starts
 `.forgra/tui-owner.json` identifies the active workspace owner. If the owner lock is acquired while a prior owner file remains, startup writes a best-effort synthetic `tui_owner_lost` crash report before replacing it. Clean shutdown removes the owner file. Failure to write the synthetic report does not block startup.
 
 Crash reports are redacted Markdown under `.forgra/crashes/`; process logs are under `.forgra/logs/`. Reports from the last seven days produce a non-blocking startup warning and appear in Doctor with explicit deletion actions. Ordinary startup, task cleanup, and owner replacement do not hide or delete them.
+
+### Disk-free repainting and typing
+
+TUI repainting and ordinary typing must never perform synchronous filesystem or disk I/O on the UI thread. Render exclusively from in-memory state. Both paths may enqueue nonblocking background work and must never wait for disk-backed results.
+
+This covers every view, dialog and pane, including hidden tabs whose titles affect layout. Include frame preparation, layout calculations, animation, resize and recovery repaints. Trace ordinary edits through completion, filtering, validation, autosave and the resulting frame. Even on a cache hit, no helper may read or write files, query metadata or existence, enumerate directories, canonicalize paths, persist state or invoke disk-dependent Git operations.
+
+Show the latest snapshot or a loading state. Request missing data without blocking, discard stale replies and request a repaint when results arrive. Explicit actions such as opening a file or confirming a save and independent workers may access disk outside these paths. Keep atomic writes, failure reporting and recovery ordering. A queued save alone cannot authorize dependent work. Require [focused no-I/O tests](profiling.md#checking-for-ui-thread-io) for changes to either path. OS tracing is optional.
+
+#### Confirmed violations
+
+These paths still need fixes. They have no exemption from the rule.
+
+| Surface | Disk access during repaint |
+| --- | --- |
+| Settings > Prompts | [render_prompt_settings](../src/tui/shell/settings/prompts.rs) polls override metadata and can reload the catalog or autosave a draft. |
+| Task output browser | [Entry caching](../src/tui/tasks/output_entries.rs) computes file signatures and probes artifact availability. [Live output](../src/tui/tasks.rs) also checks for a file before displaying it. |
+| Open Artifacts Folder | When the output list renders with a resolvable selection, [task_output_folder_target_for_tab](../src/tui/tasks.rs) calls `target.is_dir()` to enable the button. This synchronous metadata check bypasses `guarded_fs` even when the entries are cached. |
+| Artifact preview and transcript replay | [Preview and replay caches](../src/tui/tasks.rs) check metadata and can [read content](../src/tui/tasks/transcript_reader.rs) on misses. [Saved transcript file tabs](../src/tui/shell/render.rs) use the same preview path. |
+| Artifact Copy | [task_artifact_file_copy_available](../src/tui/tasks.rs) can read the selected file just to enable the button. |
+| Ask Continue | [output_ask_execution](../src/tui/tasks.rs) checks for `output.md` when rendering an earlier execution. |
+| Dashboard cards, tab strips and command palette searches | [Task title helpers](../src/tui/task_labels.rs) can read Plan Markdown and Git commit JSON. This reaches [active cards](../src/tui/dashboard.rs), [tab layout](../src/tui/shell/render.rs) and [search results](../src/tui/shell/palette.rs) as the query changes. |
 
 ### Windows redraw recovery
 
@@ -162,6 +184,8 @@ Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, de
 
 ### Task usage warnings
 
+Implement no longer requests ETA forecasts or displays a countdown. Legacy `implement_eta` settings have no effect. Checklist progress and context occupancy come from live events. Usage forecasts still estimate whether work will fit within provider allowances.
+
 For each provider, Forgra matches the unfinished steps to successful runs of the same workflow, accounting for provider overrides. For each comparable run, it subtracts recorded progress from the corresponding step cost, floors each result at zero, then adds the results. The high estimate is the mean of those run totals plus one sample standard deviation. Zero totals count. For example, if five runs each cost $10, the initial estimate stays $10 even when costs vary between steps.
 
 Running steps and continuing user questions get credit for the current attempt. If a step consistently costs $10 and has already used $8, Forgra reserves $2. A fresh retry or rework reserves the full $10. Completed and skipped steps need no further reservation. Even if continuing progress covers every sample, active work alone can still trigger a warning.
@@ -170,7 +194,7 @@ Each estimate requires at least five samples. Forgra tries the last 90 days firs
 
 ### Agent Progress
 
-Running Dashboard cards, including chats, show checklist progress and context usage on the bottom-right border, for example `List 2/5 · Ctx 16%`. A grouped card follows the displayed child. The border stays outside copied card text. The status row keeps the completed compaction count (`Compactions 2` or `Cmp 2` on narrow cards).
+Running Dashboard cards, including chats, show checklist progress and context usage on the bottom-right border, for example `List 2/5 · Ctx 16%`. A grouped card follows the displayed child. The border stays outside copied card text. When space permits, the workflow status row keeps the completed compaction count (`Compactions 2` or `Cmp 2` on narrow cards).
 
 Narrow cards reserve space for context first, then the checklist. The card skips any reading that is missing or too wide. If neither reading fits, the border stays plain. Readings never truncate or resize the card.
 
@@ -231,7 +255,7 @@ Quota groups are reported by the harness. A group name does not establish [direc
 The **Harness Limits** footer shows each relevant quota group once. `Codex` covers any Codex model. Antigravity uses `Agy` for Gemini and Neon, `Agy 3P` for Claude and GPT, and `Agy Argon` for Argon. Codex appears first, followed by Antigravity groups in selection order. On narrow terminals `Agy +N` counts only hidden relevant groups. A group disappears as soon as its last source goes away. With no relevant groups the entire field disappears.
 
 - The selected workflow contributes every harness step, including harness-backed Git steps, using the target repository's profiles and workflow overrides.
-- Each running task contributes its launch settings even after you close its tab. Recorded automatic calls such as conflict resolution and time estimates also count until the task finishes. Queued, paused, blocked, completed and historical tasks contribute nothing.
+- Each running task contributes its launch settings even after you close its tab. Recorded automatic calls such as conflict resolution also count until the task finishes. Queued, paused, blocked, completed and historical tasks contribute nothing.
 - The selected standalone chat and all running chat turns count. An ACP follow-up inherits the session model unless it selects another. Idle background chats contribute nothing.
 
 Configured Codex roles keep refreshing every five minutes for Charts even while hidden. When Codex becomes relevant, the workspace owner requests a read if needed and shares any pending read. Provider errors remain available in the limits dialog. The footer shows Codex errors only while Codex is relevant.
@@ -315,6 +339,8 @@ Feature and audit results use expandable cards: the selected visible card expand
 
 ### Workflow dialogs
 
+For [Antigravity Plan interviews](workflows.md#antigravity-plan-interview), choose a model-proposed answer or **Other** for custom text. Without clear choices, type a reply. Forgra adds no built-in plan decisions. Automatic execution still pauses for answers.
+
 Questions and permission prompts grow to show the full text, choices and active answer editor. If the usual 120-column width is too narrow, the dialog uses the available terminal width. When the question still overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.
 
 Press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. If you press Esc during the 400 ms delay before an answer is sent, Forgra cancels that submission. An answer already sent stays final. The next waiting prompt appears automatically.
@@ -390,7 +416,7 @@ Durable worktree and history tabs save `layout_mode`, `collapse_unchanged`, and 
 
 Opening Charts in any pane requests a background refresh. A cold view shows a loading message. Hiding all Charts panes keeps the cache and cancels the scan between files. An in-flight file operation or Git command can finish. A visible scan can publish its cache even if the Dashboard advanced during the scan. The next pass checks the newer snapshot. The next visible refresh compares task metadata, patch and artifact signatures once per task and reuses unchanged LOC entries. Filter changes and Ask replies can arrive during a scan and are reconciled against the latest in-memory state.
 
-Charts includes only workflow tasks. The default rolling window is seven days by `TaskMetadata.created_at`; available windows are 24h, 7d, 30d, 90d, and all. Workflow and status filters include/exclude entire tasks. Harness and model filters select step contributions inside those tasks, so a task row may remain with zero matching cost/time/tokens. Empty multi-select sets mean All. All filters persist in `.forgra/tui-state.json`.
+Charts includes only workflow tasks. Ask replies count under their owning task and step. Standalone chats stay outside Charts. The default rolling window is seven days by `TaskMetadata.created_at`; available windows are 24h, 7d, 30d, 90d, and all. Workflow and status filters include/exclude entire tasks. Harness and model filters select step contributions inside those tasks, so a task row may remain with zero matching cost/time/tokens. Empty multi-select sets mean All. All filters persist in `.forgra/tui-state.json`.
 
 KPI totals include known cost, unknown-price usage, elapsed step time, token mix, changed LOC, cost per 1K changed LOC, project source LOC, unattributed cost, defect density, and code churn. Cached input and cache writes are categories within input; Token Mix splits ordinary input (`U`), written (`W`), and cached input (`C`), while the separate Cache writes KPI exposes write tokens without adding them to chart token totals. Provider limit dollar estimates are account/window scoped and deliberately ignore Charts filters.
 

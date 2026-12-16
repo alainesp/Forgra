@@ -13,6 +13,8 @@ use crate::harness_adapters::CodexUsageTracker;
 use serde_json::{Value, json};
 
 mod acp_chat;
+pub(super) mod steering;
+use crate::acp::{Delivery, Steer};
 use acp_chat::run_acp_chat;
 
 const CODEX_SESSION_METHOD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -36,7 +38,8 @@ pub(super) struct CodexSessionTab {
     pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
     pub(super) acp_settings: Option<crate::acp::Session>,
     pub(super) acp_edits: HarnessOptions,
-    pub(super) steer: Option<mpsc::UnboundedSender<String>>,
+    pub(super) steer: Option<mpsc::UnboundedSender<Steer>>,
+    pub(super) active_options: Option<InteractiveLaunchOptions>,
     pub(super) session_id: Uuid,
     pub(super) title: String,
     pub(super) cwd: Utf8PathBuf,
@@ -48,6 +51,7 @@ pub(super) struct CodexSessionTab {
     pub(super) transcript_overflow_chunks: usize,
     pub(super) semantic_transcript: Vec<crate::artifacts::TranscriptEvent>,
     pub(super) semantic_transcript_version: u64,
+    pub(super) turn_body_bytes: usize,
     pub(super) semantic_overflow: SemanticOverflowStats,
     pub(super) render_cache: Option<CodexSessionRenderCache>,
     pub(super) output_buffer: SharedCodexSessionOutputBuffer,
@@ -97,6 +101,7 @@ impl CodexSessionTab {
             acp_settings: None,
             acp_edits: HarnessOptions::default(),
             steer: None,
+            active_options: None,
             session_id,
             title,
             cwd,
@@ -108,6 +113,7 @@ impl CodexSessionTab {
             transcript_overflow_chunks: 0,
             semantic_transcript: Vec::new(),
             semantic_transcript_version: 0,
+            turn_body_bytes: 0,
             semantic_overflow: SemanticOverflowStats::default(),
             render_cache: None,
             output_buffer,
@@ -134,6 +140,7 @@ pub(super) struct CodexQueuedTurns {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexQueuedTurn {
+    fallback: Option<Uuid>,
     pub(super) options: InteractiveLaunchOptions,
     pub(super) turn_index: Option<u32>,
 }
@@ -188,6 +195,7 @@ impl CodexQueuedTurns {
         turn_index: Option<u32>,
     ) {
         self.turns.push_back(CodexQueuedTurn {
+            fallback: None,
             options,
             turn_index,
         });
@@ -231,6 +239,12 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 
 #[derive(Debug)]
 pub(super) enum CodexSessionEvent {
+    Delivery {
+        session: Uuid,
+        id: Uuid,
+        status: Delivery,
+        saved: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     AskOpened {
         thread_id: String,
         notice: Option<String>,
@@ -770,6 +784,14 @@ impl TuiApp {
         let mut clear_transcript_selection = false;
         let harness = tab.harness.label();
         match event {
+            CodexSessionEvent::Delivery {
+                session,
+                id,
+                status,
+                saved,
+            } => {
+                let _ = saved.send(self.record_delivery(tab_id, session, id, status));
+            }
             CodexSessionEvent::AskOpened {
                 thread_id,
                 notice,
@@ -899,6 +921,23 @@ impl TuiApp {
             } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 let session_id = tab.session_id;
+                if tab
+                    .active_turn_index
+                    .is_some_and(|index| index != turn_index)
+                {
+                    self.error_message = Some("ignored mismatched terminal turn index".into());
+                    return;
+                }
+                if let Err(error) = self.resolve_steering(tab_id, session_id) {
+                    self.error_message = Some(format!("Saving steering failed: {error:#}"));
+                    if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                        fail_active_codex_session_turn(tab, "Saving steering failed");
+                    }
+                    self.mark_interactive_session_failed(session_id);
+                    self.clear_codex_session_question_dialog_state(&key);
+                    return;
+                }
+                let tab = self.codex_session_tab_mut_by_id(tab_id).unwrap();
                 let continuation = app_tx.filter(|_| !tab.queued_turns.is_empty()).map(|_| {
                     let next_options = &tab.queued_turns[0];
                     let session_title = interactive_session_title(tab.harness, next_options);
@@ -1055,6 +1094,7 @@ impl TuiApp {
                     append_codex_session_chunk(tab, &chunk);
                     clear_transcript_selection |= codex_session_retention_marker(tab) != before;
                 }
+                tab.turn_body_bytes += batch.semantic_body_bytes;
                 for event in batch.semantic_events {
                     let before = codex_session_retention_marker(tab);
                     append_codex_session_semantic_event(tab, event);
@@ -1085,7 +1125,8 @@ impl TuiApp {
                 codex_session_agent_state(tab),
                 AgentSessionState::Working | AgentSessionState::WaitingForInput
             ) {
-            let width = display_width(codex_session_stop_button_text(icon_mode));
+            let width = display_width(codex_session_stop_button_text(icon_mode))
+                + queue_label(area.width).len();
             width.min(usize::from(area.width)) as u16
         } else {
             0
@@ -1188,9 +1229,12 @@ impl TuiApp {
         }
 
         let prompt_area = self.render_composer_with_prompt_right_gutter(frame, area, stop_width);
-        let Some(hit_area) = codex_session_stop_button_area(prompt_area, stop_width) else {
+        let Some(mut hit_area) = codex_session_stop_button_area(prompt_area, stop_width) else {
             return;
         };
+        let queue = queue_label(area.width);
+        let queue_width = (queue.len() as u16).min(hit_area.width.saturating_sub(1));
+        hit_area.width -= queue_width;
         let button_style = Style::default()
             .fg(self.palette.composer_bg)
             .bg(self.palette.error)
@@ -1212,7 +1256,33 @@ impl TuiApp {
                 tab_id,
                 area: hit_area,
                 enabled: true,
+                queue: false,
             });
+        if queue_width > 0 {
+            let area = Rect {
+                x: hit_area.right(),
+                width: queue_width,
+                ..hit_area
+            };
+            let style = button_style.bg(self.palette.accent);
+            frame.render_widget(Paragraph::new("").style(style), area);
+            frame.render_widget(
+                Paragraph::new(queue).style(style),
+                Rect {
+                    y: label_area.y,
+                    height: 1,
+                    ..area
+                },
+            );
+            self.layout
+                .codex_composer_control_hits
+                .push(CodexComposerControlHit {
+                    tab_id,
+                    area,
+                    enabled: true,
+                    queue: true,
+                });
+        }
     }
 
     fn push_codex_session_transcript_body_hit(
@@ -1745,6 +1815,7 @@ impl TuiApp {
             })?;
             writer.write_semantic_event(&marker)?;
             writer.flush()?;
+            tab.turn_body_bytes += marker.body().len();
         }
         let Some(request) = tab.pending_question.take() else {
             bail!("Codex session is not waiting for input");
@@ -1878,14 +1949,16 @@ fn begin_codex_session_turn(
     tab.turn_generation = tab.turn_generation.saturating_add(1);
     tab.active_turn_generation = Some(tab.turn_generation);
     tab.active_turn_index = turn_index;
+    tab.turn_body_bytes = 0;
     tab.status = CodexSessionStatus::Running;
     tab.pending_question = None;
     tab.follow_tail = true;
     tab.cancellation_token = CancellationToken::new();
-    if let Some(event) = codex_session_prompt_marker_event(tab.turn_generation, &options.prompt) {
+    if let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
         append_codex_session_semantic_event(tab, event);
     }
-    let steer = (tab.harness == InteractiveHarness::Antigravity).then(|| {
+    tab.active_options = Some(options.clone());
+    let steer = Some({
         let (tx, rx) = mpsc::unbounded_channel();
         tab.steer = Some(tx);
         rx
@@ -1899,6 +1972,7 @@ fn begin_codex_session_turn(
         tab.jsonl_log_path = paths.jsonl;
     }
     CodexSessionTurnLaunch {
+        fallback: None,
         ask: tab.ask,
         _ask_lock: tab.ask_lock.clone(),
         harness: tab.harness,
@@ -1925,11 +1999,12 @@ fn begin_codex_session_turn(
 }
 
 pub(super) struct CodexSessionTurnLaunch {
+    fallback: Option<Uuid>,
     ask: Option<AskKey>,
     _ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     harness: InteractiveHarness,
     project_environment: crate::project_environment::ProjectCommandEnvironment,
-    steer: Option<mpsc::UnboundedReceiver<String>>,
+    steer: Option<mpsc::UnboundedReceiver<Steer>>,
     pub(super) identity: CodexSessionTurnIdentity,
     pub(super) cwd: Utf8PathBuf,
     pub(super) state_dir: Utf8PathBuf,
@@ -1946,12 +2021,10 @@ pub(super) fn prepare_next_queued_codex_session_turn(
     tab: &mut CodexSessionTab,
 ) -> Option<CodexSessionTurnLaunch> {
     let queued_turn = tab.queued_turns.pop_front()?;
-    Some(begin_codex_session_turn(
-        tab_id,
-        tab,
-        queued_turn.options,
-        queued_turn.turn_index,
-    ))
+    let mut launch =
+        begin_codex_session_turn(tab_id, tab, queued_turn.options, queued_turn.turn_index);
+    launch.fallback = queued_turn.fallback;
+    Some(launch)
 }
 
 fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
@@ -1960,6 +2033,7 @@ fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
     }
     tab.pending_question = None;
     tab.steer = None;
+    tab.active_options = None;
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     tab.status = CodexSessionStatus::Idle;
@@ -1969,6 +2043,7 @@ fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.ask_lock = None;
     tab.pending_question = None;
     tab.steer = None;
+    tab.active_options = None;
     tab.queued_turns.clear();
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
@@ -1979,6 +2054,7 @@ fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
     tab.ask_lock = None;
     tab.pending_question = None;
     tab.steer = None;
+    tab.active_options = None;
     tab.queued_turns.clear();
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
@@ -2104,6 +2180,8 @@ async fn run_codex_session_turn(
         return run_acp_chat(launch, app_tx).await;
     }
     let CodexSessionTurnLaunch {
+        fallback,
+        steer,
         ask,
         identity,
         cwd,
@@ -2142,9 +2220,7 @@ async fn run_codex_session_turn(
         .unwrap_or_default()
     };
     let mut usage_tracker = CodexUsageTracker::seeded_from(&prior_request_usage);
-    if let Some(event) =
-        codex_session_prompt_marker_event(identity.turn_generation, &options.prompt)
-    {
+    if let Some(event) = launch_prompt_marker(identity.turn_generation, &options) {
         log_writer.write_semantic_event(&event)?;
     }
     push_codex_session_output(
@@ -2264,10 +2340,19 @@ async fn run_codex_session_turn(
         log_writer.write_semantic_event(&event)?;
         push_codex_session_semantic_event(&output_buffer, identity.turn_generation, event);
     }
+    if let Some(id) = fallback {
+        steering::save_delivery(&app_tx, identity, id, Delivery::Dispatched).await?;
+    }
     let turn = client
         .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
         .await
         .map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
+    if let Some(id) = fallback
+        && let Err(error) = steering::save_delivery(&app_tx, identity, id, Delivery::Queued).await
+    {
+        client.evict();
+        return Err(error);
+    }
     let turn_effective_service_tier = effective_service_tier_from_value(&turn);
     if let Some(effective) = turn_effective_service_tier.as_ref() {
         let _ = app_tx.send(codex_session_event_message(
@@ -2294,6 +2379,7 @@ async fn run_codex_session_turn(
     set_codex_session_usage_context(&mut usage_tracker, &turn, &options);
     let result = wait_for_codex_session_turn(
         &mut client,
+        steer,
         CodexSessionTurnContext {
             evidence: Some(effort::Evidence::started(&turn, &thread_id)),
             ask,
@@ -2311,6 +2397,10 @@ async fn run_codex_session_turn(
         &mut usage_tracker,
     )
     .await;
+    if result.is_err() {
+        // A failed receipt (including a dropped generation) can leave the turn running.
+        client.evict();
+    }
     let _ = log_writer.flush();
     result
 }
@@ -2508,6 +2598,7 @@ impl AskAnswer {
 
 async fn wait_for_codex_session_turn(
     client: &mut CodexPooledClient,
+    mut steer: Option<mpsc::UnboundedReceiver<Steer>>,
     mut context: CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
     thread_id: &str,
@@ -2516,6 +2607,8 @@ async fn wait_for_codex_session_turn(
 ) -> Result<CodexSessionTurnOutcome> {
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let mut answer = context.ask.map(|_| AskAnswer::default());
+    let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
+    let mut turn_complete = false;
     let mut interrupt = None;
     loop {
         if context.ask.is_some() && context.cancellation_token.is_cancelled() && interrupt.is_none()
@@ -2527,6 +2620,46 @@ async fn wait_for_codex_session_turn(
             client.evict();
             return Ok(CodexSessionTurnOutcome::Stopped);
         }
+        let now = tokio::time::Instant::now();
+        while let Some((&rpc, &(id, deadline))) = pending.first_key_value() {
+            if now < deadline {
+                break;
+            }
+            pending.remove(&rpc);
+            context.delivery(id, Delivery::Unconfirmed).await?;
+        }
+        if turn_complete && pending.is_empty() {
+            let terminal_event = persist_codex_session_terminal_success(
+                &context,
+                log_writer,
+                usage_tracker.snapshot(),
+                usage_tracker.request_usage(),
+            )?;
+            let _ = context.app_tx.send(codex_session_event_message(
+                context.identity,
+                terminal_event,
+            ));
+            return Ok(CodexSessionTurnOutcome::Finished);
+        }
+        while !turn_complete
+            && !context.cancellation_token.is_cancelled()
+            && let Some(request) = steer.as_mut().and_then(|rx| rx.try_recv().ok())
+        {
+            let mut options = context.options.clone();
+            options.prompt = request.prompt;
+            options.image_attachments = request.images;
+            options.skill = None;
+            let input = codex_session_turn_input(context.base_dir, &options)?;
+            context.delivery(request.id, Delivery::Dispatched).await?;
+            let rpc = client.begin_turn_steer(thread_id, turn_id, input).await?;
+            pending.insert(
+                rpc,
+                (
+                    request.id,
+                    tokio::time::Instant::now() + CODEX_SESSION_METHOD_TIMEOUT,
+                ),
+            );
+        }
         // Do not cancel an in-flight pooled read. It could already own the
         // last usage notification before the interrupt acknowledgement.
         let message = tokio::select! {
@@ -2534,7 +2667,17 @@ async fn wait_for_codex_session_turn(
                 let _ = client.turn_interrupt(thread_id, turn_id, Duration::from_secs(2)).await;
                 return Ok(CodexSessionTurnOutcome::Stopped);
             }
-            message = client.read_message(Duration::from_millis(250)) => message?,
+            message = client.read_message(Duration::from_millis(250)) => match message {
+                Ok(message) => message,
+                Err(_) if turn_complete => {
+                    client.evict();
+                    for (_, (id, _)) in std::mem::take(&mut pending) {
+                        context.delivery(id, Delivery::Unconfirmed).await?;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
         let Some(message) = message else {
             continue;
@@ -2636,17 +2779,7 @@ async fn wait_for_codex_session_turn(
                         } else {
                             bail!("Codex app-server turn completed notification missing turn");
                         }
-                        let terminal_event = persist_codex_session_terminal_success(
-                            &context,
-                            log_writer,
-                            usage_tracker.snapshot(),
-                            usage_tracker.request_usage(),
-                        )?;
-                        let _ = context.app_tx.send(codex_session_event_message(
-                            context.identity,
-                            terminal_event,
-                        ));
-                        return Ok(CodexSessionTurnOutcome::Finished);
+                        turn_complete = true;
                     }
                     "turn/completed" => {}
                     _ => {}
@@ -2670,15 +2803,28 @@ async fn wait_for_codex_session_turn(
                     // The UI appends the user's answer through a separate handle.
                     log_writer.flush()?;
                 }
+                // The reader cannot consume acknowledgements during a modal dialog.
+                let paused = tokio::time::Instant::now();
                 let result =
                     handle_codex_session_server_request(client, &context, &id, &method, &params)
                         .await;
+                let elapsed = paused.elapsed();
+                for (_, deadline) in pending.values_mut() {
+                    *deadline += elapsed;
+                }
                 if context.cancellation_token.is_cancelled() {
                     continue;
                 }
                 result?;
             }
-            CodexAppServerMessage::Response { .. } => {}
+            CodexAppServerMessage::Response {
+                id, result, error, ..
+            } => {
+                if let Some((id, _)) = id.as_u64().and_then(|rpc| pending.remove(&rpc)) {
+                    let state = steering::codex_delivery(turn_id, result.as_ref(), error.as_ref());
+                    context.delivery(id, state).await?;
+                }
+            }
             CodexAppServerMessage::Invalid { raw } => {
                 push_codex_session_output(
                     context.output_buffer,
@@ -2985,6 +3131,16 @@ fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {
         )))
 }
 
+pub(super) fn launch_prompt_marker(
+    generation: u64,
+    options: &InteractiveLaunchOptions,
+) -> Option<crate::artifacts::TranscriptEvent> {
+    codex_session_prompt_marker_event(generation, &options.prompt).or_else(|| {
+        let skill = options.skill.as_deref()?;
+        codex_session_prompt_marker_event(generation, &format!("${skill}"))
+    })
+}
+
 pub(super) fn codex_session_turn_input(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,
@@ -3259,6 +3415,14 @@ struct CodexSessionTranscriptBody {
     body: SelectableTextBody,
     header_lines: Vec<(usize, usize)>,
     has_running_commands: bool,
+}
+
+fn queue_label(width: u16) -> &'static str {
+    match width {
+        0..=33 => "",
+        34..=58 => " Queue ",
+        _ => " Queue Ctrl+Enter ",
+    }
 }
 
 fn codex_session_stop_button_area(prompt_area: Rect, width: u16) -> Option<Rect> {

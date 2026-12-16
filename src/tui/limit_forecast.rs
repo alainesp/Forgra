@@ -972,6 +972,7 @@ mod tests {
         InteractiveSessionTurnRecord {
             requested_effort: None,
             effective_effort: None,
+            steering: Vec::new(),
             acp_launch: None,
             index,
             status,

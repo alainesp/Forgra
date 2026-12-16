@@ -263,7 +263,8 @@ fn codex_session_user_marker_body(event: &TranscriptEvent) -> Option<&str> {
             name: Some(name),
             body,
             ..
-        } if (method == CODEX_SESSION_PROMPT_METHOD && name == CODEX_SESSION_PROMPT_NAME)
+        } if method == "forgra/steer"
+            || (method == CODEX_SESSION_PROMPT_METHOD && name == CODEX_SESSION_PROMPT_NAME)
             || (method == CODEX_SESSION_ANSWER_METHOD && name == CODEX_SESSION_ANSWER_NAME) =>
         {
             Some(body)

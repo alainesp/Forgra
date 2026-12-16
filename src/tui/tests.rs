@@ -1018,6 +1018,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
         InteractiveSessionTurnRecord {
             requested_effort: None,
             effective_effort: None,
+            steering: Vec::new(),
             acp_launch: None,
             index: 1,
             status: InteractiveSessionTurnStatus::Completed,
@@ -1036,6 +1037,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
         InteractiveSessionTurnRecord {
             requested_effort: None,
             effective_effort: None,
+            steering: Vec::new(),
             acp_launch: None,
             index: 2,
             status: InteractiveSessionTurnStatus::Completed,
@@ -1054,6 +1056,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
         InteractiveSessionTurnRecord {
             requested_effort: None,
             effective_effort: None,
+            steering: Vec::new(),
             acp_launch: None,
             index: 3,
             status: InteractiveSessionTurnStatus::Pending,
@@ -1160,6 +1163,7 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
         .map(|index| InteractiveSessionTurnRecord {
             requested_effort: None,
             effective_effort: None,
+            steering: Vec::new(),
             acp_launch: None,
             index,
             status: InteractiveSessionTurnStatus::Pending,
@@ -44171,7 +44175,12 @@ fn chat_draft_first_send_and_queued_followup() {
                 assert_eq!(app.composer.prompt_history, ["/grill-me explain"]);
             }
             app.composer.set_prompt("next".into());
-            app.handle_key(enter, &tx, &logs).unwrap();
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                &tx,
+                &logs,
+            )
+            .unwrap();
             assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
         }
     }
@@ -54359,6 +54368,343 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
 }
 
 #[tokio::test]
+async fn steering_correlates_reversed_replies_and_orders_the_fallback() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("interrupt-me".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.focused_chat().unwrap().pending_first_send.is_some() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    for (prompt, queue) in [
+        ("before", true),
+        ("hold-first", false),
+        ("after", true),
+        ("second\nline", false),
+    ] {
+        app.composer.set_prompt(prompt.into());
+        app.handle_key(
+            if queue {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
+            } else {
+                enter
+            },
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    }
+    assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 2);
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let turns = &app.interactive_sessions[0].turns;
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[0].steering[0].status, crate::acp::Delivery::Queued);
+    assert_eq!(turns[0].steering[1].status, crate::acp::Delivery::Accepted);
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    let requests = log
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    let steers = requests
+        .iter()
+        .filter(|v| v["method"] == "turn/steer")
+        .collect::<Vec<_>>();
+    assert_eq!(steers.len(), 2);
+    assert_eq!(steers[0]["params"]["expectedTurnId"], "reply");
+    assert_eq!(steers[0]["params"]["input"][0]["text"], "hold-first");
+    assert_eq!(steers[1]["params"]["input"][0]["text"], "second\nline");
+    let starts = requests
+        .iter()
+        .filter(|v| v["method"] == "turn/start")
+        .collect::<Vec<_>>();
+    for (r, prompt) in starts
+        .iter()
+        .zip(["interrupt-me", "before", "hold-first", "after"])
+    {
+        assert!(
+            r["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(prompt),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn steering_disconnect_after_completion_keeps_the_queue() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("interrupt-me".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.focused_chat().unwrap().pending_first_send.is_some() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    app.submit_focused_codex_session_turn(codex_launch_options("next"), &tx);
+    app.composer.set_prompt("complete-and-close".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let turns = &app.interactive_sessions[0].turns;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(
+        turns[0].steering[0].status,
+        crate::acp::Delivery::Unconfirmed
+    );
+    assert_eq!(turns[1].status, InteractiveSessionTurnStatus::Completed);
+}
+
+#[test]
+fn steering_interruption_reopens_image_only_as_a_new_codex_draft() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("initial".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.base_dir = root.join("nested");
+    fs::create_dir_all(&app.base_dir).unwrap();
+    let tab = app.focused_chat().unwrap();
+    let generation = tab.turn_generation;
+    push_codex_session_semantic_event(
+        &tab.output_buffer,
+        generation,
+        TranscriptEvent::agent("before"),
+    );
+    let empty = TranscriptEvent::tool_output(Some("command-start".into()), None, String::new());
+    push_codex_session_semantic_event(&tab.output_buffer, generation, empty.clone());
+    let image = composer_png_attachment("sample.png", 1, 1, 4);
+    app.add_composer_png_attachment(image).unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let record = &app.interactive_sessions[0];
+    let session = record.id;
+    let path = record.transcript_path.clone().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut skill = codex_launch_options("");
+    skill.skill = Some("inspect".into());
+    let source = [
+        launch_prompt_marker(generation, &skill).unwrap(),
+        TranscriptEvent::agent("before"),
+        empty,
+        TranscriptEvent::agent("after"),
+    ]
+    .iter()
+    .map(|event| crate::artifacts::encode_transcript_event(event).unwrap())
+    .collect::<String>();
+    fs::write(&path, source).unwrap();
+    let (saved, _) = tokio::sync::oneshot::channel();
+    let submission = record.turns[0].steering[0].id;
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::Delivery {
+            session,
+            id: submission,
+            status: crate::acp::Delivery::Dispatched,
+            saved,
+        },
+    );
+    drop(app);
+    recover_running_interactive_sessions_on_startup(&root).unwrap();
+    let mut app = test_app(root.clone());
+    app.push_tab(MainTabKind::File(read_only_file_tab(&root, path, 0, 0)));
+    let mut stale = load_interactive_sessions(&root).unwrap();
+    stale[0].turns[0].steering[0].status = crate::acp::Delivery::Pending;
+    app.publish_session_snapshot(stale);
+    app.publish_session_snapshot(load_interactive_sessions(&root).unwrap());
+    app.open_interactive_session_card(session);
+    let MainTabKind::File(file) = &app.active_pane_tab().unwrap().kind else {
+        panic!("missing transcript");
+    };
+    let FileContent::Text(lines) = &file.content else {
+        panic!("missing transcript text");
+    };
+    let text = lines.join("\n");
+    assert_eq!(text.matches("Unconfirmed").count(), 1);
+    assert!(text.find("command-start").unwrap() < text.find("Unconfirmed").unwrap());
+    assert!(text.find("Unconfirmed").unwrap() < text.find("after").unwrap());
+    assert_eq!(
+        app.interactive_sessions[0].turns[0].steering[0].status,
+        crate::acp::Delivery::Unconfirmed
+    );
+    assert!(matches!(
+        app.active_pane_tab().map(|t| &t.kind),
+        Some(MainTabKind::File(_))
+    ));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let draft = app.focused_chat().expect("new draft");
+    assert!(draft.is_draft);
+    assert_eq!(draft.cwd, root);
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert!(app.composer.prompt.is_empty());
+    assert!(
+        app.status_message
+            .unwrap()
+            .contains("without previous conversation")
+    );
+}
+
+#[test]
+fn steering_resolution_failure_persists_recoverable_input() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("initial".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.composer.set_prompt("keep me".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let tab = app.focused_chat().unwrap();
+    let turn_index = tab.active_turn_index.unwrap();
+    let metadata = interactive_session_metadata_path(&root, tab.session_id);
+    let fail_once = std::sync::atomic::AtomicBool::new(true);
+    let _fault = set_before_persist_fault_hook(move |path| {
+        if path == metadata.as_std_path()
+            && fail_once.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!("steering write failed");
+        }
+        Ok(())
+    });
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::Finished {
+            effective_effort: None,
+            turn_index,
+            requested_model: None,
+            usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
+            completed_at: OffsetDateTime::now_utc(),
+        },
+    );
+    let records = load_interactive_sessions(&root).unwrap();
+    assert_eq!(records[0].status, InteractiveSessionStatus::Failed);
+    let item = &records[0].turns[0].steering[0];
+    assert_eq!(item.status, crate::acp::Delivery::NotSent);
+    assert_eq!(item.original, "keep me");
+}
+
+#[test]
+fn steering_survives_stop_and_picker_protects_draft() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(Vec::new());
+        app.open_chat_draft(harness, InteractivePreset::Review, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let recover = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        app.composer.set_prompt("initial".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+        app.composer.set_prompt("explicit".into());
+        render_to_text(&mut app, 100, 24);
+        let hit = app
+            .layout
+            .codex_composer_control_hits
+            .iter()
+            .find(|h| h.queue)
+            .unwrap()
+            .area;
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+        if harness == InteractiveHarness::Antigravity {
+            app.handle_codex_session_event(
+                id,
+                CodexSessionEvent::AcpOpened {
+                    session: crate::acp::Session {
+                        session_id: "test".into(),
+                        cwd: app.state_dir.clone(),
+                        config: serde_json::json!([
+                            {"id":"model","currentValue":"example"},
+                            {"id":"thought_level","currentValue":"high"}
+                        ]),
+                        commands: Default::default(),
+                        images: None,
+                        last_session_usd: None,
+                    },
+                },
+            );
+        }
+        app.composer.set_prompt("recover me".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.interactive_sessions[0].turns[0].steering.len(), 1);
+        if harness == InteractiveHarness::Antigravity {
+            let saved = &app.interactive_sessions[0].turns[0].steering[0]
+                .launch
+                .harness_options;
+            assert_eq!(saved.model.as_deref(), Some("example"));
+            assert!(saved.effort.as_ref().unwrap().eq_ignore_ascii_case("high"));
+        }
+        // Setup can fail after the queued fallback is marked running.
+        use crate::acp::Delivery;
+        for (status, expected) in [
+            (Delivery::Queued, Delivery::NotSent),
+            (Delivery::Dispatched, Delivery::Unconfirmed),
+        ] {
+            let mut record = app.interactive_sessions[0].clone();
+            record.turns[0].status = InteractiveSessionTurnStatus::Completed;
+            record.turns[0].steering[0].status = status;
+            record.turns[0].steering[0].fallback_turn = Some(record.turns[1].index);
+            record.turns[1].status = InteractiveSessionTurnStatus::Running;
+            record.mark_terminal(InteractiveSessionStatus::Failed);
+            assert_eq!(record.turns[0].steering[0].status, expected);
+        }
+        app.handle_codex_session_event(id, CodexSessionEvent::Stopped);
+        assert_eq!(app.interactive_sessions[0].turns.len(), 1);
+        assert_eq!(
+            app.interactive_sessions[0].turns[0].steering[0].status,
+            crate::acp::Delivery::NotSent
+        );
+        app.composer.set_prompt("draft".into());
+        app.handle_key(recover, &tx, &logs).unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.composer.prompt, "draft");
+        app.composer.clear_prompt();
+        app.handle_key(recover, &tx, &logs).unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.composer.prompt, "recover me");
+    }
+}
+
+#[tokio::test]
 async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
     let (_temp, root) = temp_root();
@@ -58270,6 +58616,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         harness: InteractiveHarness::Codex,
         project_environment: Default::default(),
         steer: None,
+        active_options: None,
         acp_settings: None,
         acp_edits: HarnessOptions::default(),
         session_id: uuid::Uuid::new_v4(),
@@ -58283,6 +58630,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         transcript_overflow_chunks: 0,
         semantic_transcript: Vec::new(),
         semantic_transcript_version: 0,
+        turn_body_bytes: 0,
         semantic_overflow: SemanticOverflowStats::default(),
         render_cache: None,
         output_buffer: shared_codex_session_output_buffer(0, markdown_log_path.clone(), tx),
@@ -62801,7 +63149,11 @@ fn live_antigravity_native_chat_lifecycle() {
             if !steered {
                 app.composer
                     .set_prompt("Finish with the text smoke complete.".into());
-                assert!(app.steer_focused_acp_turn());
+                assert!(
+                    app.try_steering(options("Finish with the text smoke complete."))
+                        .unwrap()
+                );
+                app.composer.clear_prompt();
                 assert!(app.submit_focused_codex_session_turn(
                     options("Reply with the single word ACK."),
                     &tx

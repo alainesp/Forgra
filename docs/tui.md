@@ -181,7 +181,7 @@ Questions, approvals and provider rate-limit waits freeze all estimate timers an
 - Handle keyboard actions only for key-press events, never release or repeat events.
 - On Windows, Forgra decodes Kitty CSI u reports for regular Enter, Escape, and keypad keys even when split across console reads. In the ordinary composer, Shift+Enter and Alt+Enter insert a newline, and plain Enter submits the prompt. Digits and arithmetic keys type into the prompt, keypad Enter accepts the highlighted question option, and navigation keys retain their modifiers. Caps Lock and Num Lock state bits do not change shortcuts. Reports inside bracketed paste stay text.
 - File, diff, Backlog-detail, and task-detail views are read-only. Settings persists configuration, while Queue exposes confirm, retry, and cancel actions. Markdown opens in preview, persists source/preview mode per durable tab, and rebuilds width-aware preview caches transiently.
-- Antigravity chats open in the native composer. Enter queues a follow-up. Alt+Enter steers the active turn. If a permission dialog or form is open, Forgra delivers steering after the answer. The stop control asks for confirmation and clears queued follow-ups. Closing the tab detaches the view.
+- Antigravity chats open in the native composer. Stop asks for confirmation and clears queued follow-ups. Closing the tab detaches the view.
 - Full Access starts Antigravity chats and resumed turns with `agy acp --dangerously-skip-permissions`, including Plan and Review. Forgra answers tool permission requests without opening a dialog. It prefers Allow once, falls back to a provider-managed Always allow grant, and declines once or cancels when neither is offered. Forms and model questions still open in the TUI. [ACP permission options](https://agentclientprotocol.com/protocol/v1/tool-calls#permission-options)
 - In the TUI that owns the workspace, reopening an Antigravity dashboard card returns to the running chat or continues its saved ACP session. A passive TUI opens the saved transcript read-only. In a stopped chat, `/fresh` starts a linked session with the saved prompt and attachments. Use `/fresh <prompt>` to supply a new prompt. Antigravity records require the ACP marker. Forgra skips unsupported sessions and leaves their files untouched.
 - Queued Codex follow-ups start in submission order after the preceding turn succeeds and its completion is durably saved. A failed save blocks the next turn. Failure or stop clears pending follow-ups.
@@ -189,6 +189,26 @@ Questions, approvals and provider rate-limit waits freeze all estimate timers an
 - `/git` creates queue work; `/terminal` creates a user-controlled local process rooted at the current target and can mutate it directly. They do not share lifecycle or mutation semantics.
 - Multi-line paste never submits automatically. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text.
 - Visible live buffers are bounded while local terminal bytes and Codex/Antigravity session logs and metadata remain durable under `.forgra/terminal/`, `.forgra/interactive/`, and `.forgra/codex-sessions/`.
+
+### Steering and recovering chat messages
+
+In a running Codex or Antigravity chat, press **Enter** to correct the current turn. This works in Plan, Review and read-only Ask continuation chats. Idle chats submit normally. Workflow steps keep their existing behavior.
+
+| Shortcut | While a reply is running |
+| --- | --- |
+| Enter | Send a correction, including supported images or an image alone |
+| Ctrl+Enter or **Queue** beside Stop | Save a separate follow-up. Use the shortcut if the terminal is too narrow for the button. |
+| Shift+Enter | Insert a newline |
+| Alt+Enter | Steer a standalone Antigravity chat or use the usual newline shortcut elsewhere |
+| Ctrl+R | Pick an unconfirmed or unsent message to restore |
+
+Corrections wait for open questions and permissions. Forgra sends them in submission order and can send several before the provider acknowledges the first. Corrections can reach the model ahead of queued work. An **Accepted** correction stays in the original turn with its model, effort, speed and usage. Plan and Review receive the correction directly. Composer edits remain available for later turns.
+
+Skills, provider commands and changes to preset or permissions use separate turns. Local commands keep their usual behavior. If the provider definitively rejects steering or the turn ends before dispatch, Forgra changes **Steering** to **Queued** and uses the settings saved at submission. Follow-ups use normal image validation and the saved preset template. They start in submission order after the preceding turn succeeds and its completion is saved.
+
+If delivery is uncertain, including a Codex acknowledgement timeout, the message becomes **Unconfirmed**. Forgra never retries it automatically. Other queued work can still start. Stopping or losing the session before dispatch leaves the correction **Not sent**.
+
+Press **Ctrl+R** in the chat, use Up or Down to select a message (newest first), then Enter to restore it without sending. Esc cancels. Empty the composer first. If an attachment is unavailable, Forgra reports it and leaves the draft untouched. Check whether the model already acted on an unconfirmed correction before resubmitting. In a closed standalone Codex transcript, the workspace owner can restore into a new draft with the original working directory and preset. The new chat has no previous conversation context. Passive views stay read-only.
 
 ### Provider quotas
 

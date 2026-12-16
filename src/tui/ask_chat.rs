@@ -281,11 +281,10 @@ fn replay_replies(
         if !path.try_exists()? {
             path = path.with_extension("partial");
         }
-        result.extend(
-            events(&path)?
-                .into_iter()
-                .filter(|e| native_prompt_text(e).is_none()),
-        );
+        let mut reply = events(&path)?;
+        reply.retain(|e| native_prompt_text(e).is_none());
+        turn.insert_steering(&mut reply, 0);
+        result.extend(reply);
         match turn.status {
             InteractiveSessionTurnStatus::Failed => {
                 result.push(TranscriptEvent::agent("\n\nReply failed."))
@@ -609,6 +608,23 @@ impl AskKey {
         Ok(records)
     }
 
+    pub fn saved_image(
+        self,
+        base: &Utf8Path,
+        image: &HarnessImageAttachment,
+    ) -> Result<Utf8PathBuf> {
+        let root = self.dir(base).join("attachments");
+        let roots = ContainmentRoots::from_existing_dirs([(root.as_path(), "Ask attachments")])?;
+        let path = roots.resolve_existing_file(base, &image.path, "Ask attachment")?;
+        anyhow::ensure!(
+            image.mime_type == "image/png"
+                && image.size_bytes <= COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES as u64
+                && fs::metadata(&path)?.len() == image.size_bytes,
+            "Attachment unavailable or changed"
+        );
+        Ok(path)
+    }
+
     pub fn saved_context(
         self,
         base: &Utf8Path,
@@ -620,6 +636,7 @@ impl AskKey {
         let ask = record.ask.as_ref().context("Missing Ask link")?;
         let mut history = Vec::new();
         let mut remaining = HISTORY_BUDGET;
+        let mut correction_images = Vec::new();
         let mut notice = String::from("Using saved Ask context in a new provider session.");
         for turn in record
             .turns
@@ -633,7 +650,18 @@ impl AskKey {
                 .context("Missing saved Ask prompt")?
                 .prompt
                 .trim();
-            let reply = events(&ask_turn_paths(&self.dir(base), turn.index).markdown)?
+            let mut reply = events(&ask_turn_paths(&self.dir(base), turn.index).markdown)?;
+            reply.retain(|e| native_prompt_text(e).is_none());
+            turn.insert_steering_with(&mut reply, 0, |item| {
+                if item.status != crate::acp::Delivery::Accepted {
+                    return None;
+                }
+                codex_session_answer_marker_event(
+                    turn.turn_generation.unwrap_or_default(),
+                    &item.launch.prompt,
+                )
+            });
+            let reply = reply
                 .into_iter()
                 .filter_map(|e| match e {
                     TranscriptEvent::Agent { body } => Some(body),
@@ -654,6 +682,12 @@ impl AskKey {
             }
             remaining -= exchange.len();
             history.push(exchange);
+            correction_images.push(
+                turn.steering
+                    .iter()
+                    .filter(|s| s.status == crate::acp::Delivery::Accepted)
+                    .flat_map(|s| s.launch.image_attachments.iter()),
+            );
         }
         let mut prompt = format!(
             "Previous read-only conversation:\n\nUser:\n{}\n\nAssistant:\n{answer}",
@@ -677,6 +711,15 @@ impl AskKey {
                     }
                     _ => missing += 1,
                 }
+            }
+        }
+        for image in correction_images.into_iter().rev().flatten() {
+            match self.saved_image(base, image) {
+                Ok(path) => images.push(HarnessImageAttachment {
+                    path,
+                    ..image.clone()
+                }),
+                Err(_) => missing += 1,
             }
         }
         if missing > 0 {

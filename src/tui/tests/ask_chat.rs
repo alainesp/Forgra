@@ -774,6 +774,12 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
                     notes: Some(r#"{"choice":"blue"}"#.into()),
                     answer: json!({"acpRequest":crate::acp::question_request_token(&q.question), "answer":"blue"}),
                 };
+                app.composer.set_prompt("also include green".into());
+                assert!(
+                    app.try_steering(codex_launch_options("also include green"))
+                        .unwrap()
+                );
+                app.composer.clear_prompt();
                 app.answer_codex_session_user_question(tab, 2, answer, "blue")
                     .unwrap();
             }
@@ -793,7 +799,22 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
             .collect::<String>();
         let mut options = codex_launch_options("next");
         key.saved_context(&root, &mut options).unwrap();
-        for expected in ["blue", "Final answer"] {
+        assert!(text.find("also include green").unwrap() < text.find("Final answer").unwrap());
+        let mut record = key.load(&root).unwrap().unwrap();
+        let turn = record.turns.last_mut().unwrap();
+        let mut late = turn.steering[0].clone();
+        late.id = uuid::Uuid::new_v4();
+        late.launch.prompt = "after the reply".into();
+        late.position = 10000;
+        turn.steering.push(late);
+        save_interactive_session(&root, &record).unwrap();
+        let mut rebuilt = codex_launch_options("next");
+        key.saved_context(&root, &mut rebuilt).unwrap();
+        assert!(
+            rebuilt.prompt.find("Final answer").unwrap()
+                < rebuilt.prompt.find("after the reply").unwrap()
+        );
+        for expected in ["blue", "Final answer", "also include green"] {
             assert_eq!(text.matches(expected).count(), 1, "{provider:?}: {text}");
             assert_eq!(
                 options.prompt.matches(expected).count(),

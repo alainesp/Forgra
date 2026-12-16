@@ -146,6 +146,7 @@ impl TuiApp {
         self.render_shell(frame, chunks[0]);
         self.sync_dashboard_card_text_selection_with_layout();
         self.render_footer(frame, chunks[1]);
+        self.render_recovery_picker(frame, chunks[0]);
         let run_dialog_anchor = run_dialog_owner.and_then(|owner| {
             self.dialog_anchor_for_task_card(owner.scope, owner.selection, frame)
         });

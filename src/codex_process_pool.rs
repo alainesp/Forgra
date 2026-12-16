@@ -193,6 +193,12 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
+    BeginTurnSteer {
+        thread_id: String,
+        turn_id: String,
+        input: Vec<Value>,
+        reply: CodexWorkerReply<u64>,
+    },
     BeginTurnInterrupt {
         thread_id: String,
         turn_id: String,
@@ -592,6 +598,21 @@ impl CodexPooledClient {
         .await
     }
 
+    pub(crate) async fn begin_turn_steer(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        input: Vec<Value>,
+    ) -> Result<u64> {
+        self.call(|reply| CodexWorkerCommand::BeginTurnSteer {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            input,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn begin_turn_interrupt(
         &mut self,
         thread_id: &str,
@@ -923,6 +944,21 @@ impl CodexWorker {
                 .await;
                 send_worker_reply(reply, result);
             }
+            CodexWorkerCommand::BeginTurnSteer {
+                thread_id,
+                turn_id,
+                input,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .begin_turn_steer(&thread_id, &turn_id, input)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
             CodexWorkerCommand::BeginTurnInterrupt {
                 thread_id,
                 turn_id,
@@ -1180,6 +1216,7 @@ fn main() {
     let mut stdout = std::io::stdout();
     let mut pending_thread_read_id: Option<String> = None;
     let mut pending_ask = None::<String>;
+    let mut first_steer = None::<String>;
     for line in stdin.lock().lines() {
         let line = line.expect("read stdin");
         if ask && line.contains("\"id\":\"clarify\"") {
@@ -1239,6 +1276,25 @@ fn main() {
                 "session/prompt" if line.contains("clarification") => {
                     pending_ask = Some(id);
                     stdout.write_all(b"{\"id\":\"clarify\",\"method\":\"session/request_input\",\"params\":{\"sessionId\":\"saved\",\"message\":\"Which?\",\"requestedSchema\":{\"type\":\"object\"}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "turn/steer" if line.contains("complete-and-close")=>{
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    return;
+                }
+                "turn/steer" if line.contains("hold-first")=>{
+                    first_steer=Some(id);
+                    continue;
+                }
+                "turn/steer"=>{
+                    write_response(&mut stdout,&id,"{\"turnId\":\"reply\"}");
+                    if let Some(previous)=first_steer.take(){
+                        stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":100,\"outputTokens\":2,\"cachedInputTokens\":0}}}}\n").unwrap();
+                        writeln!(stdout,"{{\"id\":{previous},\"error\":{{\"code\":-32600,\"message\":\"no active turn to steer\"}}}}").unwrap();
+                        stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
+                    }
                     stdout.flush().unwrap();
                     continue;
                 }

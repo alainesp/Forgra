@@ -26,8 +26,8 @@ const COLLAPSED_PASTE_MIN_LINES: usize = 3;
 const PROMPT_HISTORY_LIMIT: usize = 100;
 pub(super) const AUDIT_CODEBASE_CONFIRM_TASK_THRESHOLD: usize = 100;
 pub(super) const AUDIT_CODEBASE_MODULES_TITLE: &str = "Module Detection";
-const COMPOSER_IMAGE_ATTACHMENT_LIMIT: usize = 5;
-const COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
+pub(super) const COMPOSER_IMAGE_ATTACHMENT_LIMIT: usize = 5;
+pub(super) const COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
 
 fn composer_image_attachment_limit_message() -> String {
     format!("image attachment limit is {COMPOSER_IMAGE_ATTACHMENT_LIMIT}")
@@ -249,6 +249,11 @@ pub(super) struct ComposerState {
     pub(super) history_draft: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SubmissionIntent {
+    Automatic,
+    Queue,
+}
 impl ComposerState {
     pub(super) fn from_config_with_history(
         config: ComposerConfig,
@@ -2803,8 +2808,11 @@ impl TuiApp {
         if self.composer.focus == ComposerFocus::Prompt
             && key.code == KeyCode::Enter
             && key.modifiers == KeyModifiers::ALT
-            && self.steer_focused_acp_turn()
+            && self
+                .focused_acp_session()
+                .is_some_and(|t| t.ask.is_none() && t.status.is_running())
         {
+            self.submit_composer(app_tx, log_tx)?;
             return Ok(false);
         }
         let mut should_quit = false;
@@ -2854,7 +2862,20 @@ impl TuiApp {
                         self.composer.reset_caret_blink();
                     } else {
                         self.record_before_submit();
-                        should_quit = self.submit_composer(app_tx, log_tx)?;
+                        if key.modifiers == KeyModifiers::CONTROL
+                            && self.focused_chat().is_some()
+                            && slash_command_line(&self.composer.prompt).is_none()
+                        {
+                            let prompt = self.composer.prompt.clone();
+                            self.submit_interactive_launch(
+                                None,
+                                &prompt,
+                                app_tx,
+                                SubmissionIntent::Queue,
+                            )?;
+                        } else {
+                            should_quit = self.submit_composer(app_tx, log_tx)?;
+                        }
                     }
                 } else {
                     self.open_composer_popover_for_focus();
@@ -5152,6 +5173,7 @@ impl TuiApp {
                         mode.skill.map(str::to_owned),
                         mode.prompt,
                         app_tx,
+                        SubmissionIntent::Queue,
                     )?;
                 }
                 return Ok(false);
@@ -6465,7 +6487,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let prompt = self.composer.prompt.clone();
-        self.submit_interactive_launch(None, &prompt, app_tx)
+        self.submit_interactive_launch(None, &prompt, app_tx, SubmissionIntent::Automatic)
     }
 
     fn submit_interactive_skill_command(
@@ -6479,7 +6501,7 @@ impl TuiApp {
                 Some("skill slash commands are available only in interactive mode".to_owned());
             return Ok(());
         }
-        self.submit_interactive_launch(Some(skill), prompt, app_tx)
+        self.submit_interactive_launch(Some(skill), prompt, app_tx, SubmissionIntent::Queue)
     }
 
     fn submit_interactive_launch(
@@ -6487,6 +6509,7 @@ impl TuiApp {
         skill: Option<String>,
         raw_prompt: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        intent: SubmissionIntent,
     ) -> Result<()> {
         if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
             self.error_message = Some(error.to_string());
@@ -6508,21 +6531,37 @@ impl TuiApp {
         } else {
             harness_options.model.clone()
         };
-        if !self
-            .validate_composer_image_input(selected_harness.harness_kind(), image_model.as_deref())
-        {
-            return Ok(());
-        }
-        let image_attachments = self.persist_composer_images_for_interactive_submission()?;
-        let options = InteractiveLaunchOptions {
+        let mut options = InteractiveLaunchOptions {
             prompt,
             skill,
             preset,
             harness_options,
-            image_attachments,
+            image_attachments: Vec::new(),
         };
+        let active_images = intent == SubmissionIntent::Automatic
+            && !self.composer.image_attachments.is_empty()
+            && self.can_steer_images(&options);
+        if !active_images
+            && !self.validate_composer_image_input(
+                selected_harness.harness_kind(),
+                image_model.as_deref(),
+            )
+        {
+            return Ok(());
+        }
+        options.image_attachments = self.persist_composer_images_for_interactive_submission()?;
         self.error_message = None;
-        if !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
+        let steering = match intent {
+            SubmissionIntent::Queue => false,
+            SubmissionIntent::Automatic => match self.try_steering(options.clone()) {
+                Ok(sent) => sent,
+                Err(error) => {
+                    self.error_message = Some(format!("Cannot save correction: {error:#}"));
+                    return Ok(());
+                }
+            },
+        };
+        if !steering && !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
             self.open_native_chat(selected_harness, options, app_tx, None);
         }
         if self.error_message.is_some() {
@@ -6584,7 +6623,7 @@ impl TuiApp {
             );
         }
         self.persist_composer_images_to(
-            interactive_transcript_dir(&self.base_dir)
+            interactive_transcript_dir(&self.state_dir)
                 .join("attachments")
                 .join(Uuid::new_v4().to_string()),
         )

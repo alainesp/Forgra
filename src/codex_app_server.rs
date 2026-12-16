@@ -813,6 +813,22 @@ impl CodexAppServerClient {
 
     // The workflow must still consume notifications (including usage and the
     // terminal turn) that can precede the interrupt acknowledgement.
+    pub(crate) async fn begin_turn_steer(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        input: Vec<Value>,
+    ) -> Result<u64> {
+        let id = self.next_request_id();
+        self.write_request(
+            id,
+            "turn/steer",
+            Some(json!({ "threadId": thread_id, "expectedTurnId": turn_id, "input": input })),
+        )
+        .await?;
+        Ok(id)
+    }
+
     pub(crate) async fn begin_turn_interrupt(
         &mut self,
         thread_id: &str,

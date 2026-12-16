@@ -100,9 +100,12 @@ impl Host for TestHost {
     }
 }
 async fn boot(server: &mut Wire, method: &str) {
+    boot_with_images(server, method, false).await;
+}
+async fn boot_with_images(server: &mut Wire, method: &str, images: bool) {
     let init = server.read().await.unwrap();
     assert_eq!(init["method"], "initialize");
-    server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+    server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":images}}}})).await.unwrap();
     let new = server.read().await.unwrap();
     assert_eq!(new["method"], method);
     // A load can replay both output and provider events before it responds.
@@ -198,7 +201,40 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
 }
 
 #[tokio::test]
-async fn dialog_drains_queued_steer_after_primary_finishes_and_tool_clears_progress() {
+async fn steer_during_final_usage_save_does_not_start_another_prompt() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let (receipts, mut pending) = mpsc::unbounded_channel();
+    host.usage_receipts = Some(receipts);
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let turn = Turn {
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        finish(&mut server, &primary, json!({"inputTokens": 7})).await;
+        let persist = pending.recv().await.unwrap();
+        steer.send("late".into()).unwrap();
+        persist.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().usage.tokens_read, 7);
+}
+
+#[tokio::test]
+async fn dialog_leaves_steer_pending_after_primary_finishes_and_tool_clears_progress() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let (mut client, mut server) = wires();
     let (mut host, mut dialogs) = test_host();
@@ -234,9 +270,6 @@ async fn dialog_drains_queued_steer_after_primary_finishes_and_tool_clears_progr
         assert_eq!(server.read().await.unwrap()["error"]["code"], -32601);
         answer.send(json!({})).unwrap();
         assert_eq!(server.read().await.unwrap()["id"], 100);
-        let follow_up = server.read().await.unwrap();
-        assert_eq!(follow_up["params"]["prompt"][0]["text"], "continue");
-        finish(&mut server, &follow_up, Value::Null).await;
     };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -248,7 +281,7 @@ async fn dialog_drains_queued_steer_after_primary_finishes_and_tool_clears_progr
     .unwrap();
     let outcome = outcome.unwrap();
     assert_eq!(outcome.text, "");
-    assert_eq!(outcome.request_usage.len(), 2);
+    assert_eq!(outcome.request_usage.len(), 1);
     assert!(host.events.iter().any(|event| event.body() == "progress"));
 }
 
@@ -280,7 +313,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         ..test_turn(&root, &env, &opts)
     };
     let script = async {
-        boot(&mut server, "session/load").await;
+        boot_with_images(&mut server, "session/load", true).await;
         let original = server.read().await.unwrap();
         assert_eq!(original["method"], "session/prompt");
         for (id, title) in [("1", "write"), ("2", "read")] {
@@ -296,7 +329,18 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         permission(&mut server, 102).await;
         let (id, first) = qrx.recv().await.unwrap();
         assert_eq!(id, 101);
-        steer.send("steer me".into()).unwrap();
+        let mut request = Steer::from("steer me");
+        let path = root.join("sample.png");
+        std::fs::write(&path, b"abc").unwrap();
+        request.images.push(HarnessImageAttachment {
+            name: "sample.png".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 3,
+            path,
+        });
+        steer.send(request).unwrap();
         update(&mut server,json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed","content":[{"type":"diff","path":"result","oldText":"old","newText":"new"}]})).await;
         first.send(json!({"choice":1})).unwrap();
         assert_eq!(server.read().await.unwrap()["id"], 101);
@@ -309,6 +353,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         update(&mut server, live.clone()).await;
         update(&mut server, live).await;
         assert_eq!(steering["params"]["prompt"][0]["text"], "steer me");
+        assert_eq!(steering["params"]["prompt"][1]["data"], "YWJj");
         server
             .send(json!({"id":original["id"],"result":{"stopReason":"end_turn"}}))
             .await
@@ -321,6 +366,15 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         .await;
         steer.send("last steer".into()).unwrap();
         let late = server.read().await.unwrap();
+        steer.send("refused".into()).unwrap();
+        let refused = server.read().await.unwrap();
+        server
+            .send(json!({"id":refused["id"],"result":{"stopReason":"refusal"}}))
+            .await
+            .unwrap();
+        steer.send("uncertain".into()).unwrap();
+        let uncertain = server.read().await.unwrap();
+        server.send(json!({"id":uncertain["id"],"error":{"code":-32603,"message":"could not determine whether prompt was rejected"}})).await.unwrap();
         server.send(json!({"id":steering["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":3}}})).await.unwrap();
         server
             .send(json!({"id":late["id"],"error":{"code":-1,"message":"declined"}}))
@@ -340,7 +394,12 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     assert_eq!(result.text, "done");
     assert_eq!(result.usage.tool_calls, 2);
     assert_eq!(result.usage.tokens_read, 8);
-    assert_eq!(result.request_usage.len(), 2);
+    // A refusal is a completed RPC, unlike the two JSON-RPC errors.
+    assert_eq!(result.request_usage.len(), 3);
+    assert_eq!(
+        result.request_usage[0].turn_id,
+        result.request_usage[2].turn_id
+    );
     assert_eq!(host.snapshots.last(), Some(&result.request_usage));
     assert_eq!(
         result.request_usage[1].model.as_deref(),
@@ -354,6 +413,12 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
         host.events
             .iter()
             .any(|e| e.body().contains("Steering input was declined"))
+    );
+    assert!(
+        !host
+            .events
+            .iter()
+            .any(|e| e.body().contains("could not determine"))
     );
     assert!(host.events.iter().any(|e| e.body().contains("+new")));
 }

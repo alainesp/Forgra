@@ -6,11 +6,15 @@ fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
 }
 
 struct ChatHost<'a> {
+    fallback: Option<Uuid>,
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
     pending_ask: Option<(String, Option<String>)>,
 }
 impl Host for ChatHost<'_> {
+    async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
+        self.context.delivery(id, status).await
+    }
     fn session(&mut self, session: &Session) -> Result<()> {
         self.context
             .app_tx
@@ -21,6 +25,23 @@ impl Host for ChatHost<'_> {
                 },
             ))
             .map_err(|_| anyhow!("Forgra session owner closed"))?;
+        Ok(())
+    }
+    async fn before_prompt(&mut self) -> Result<()> {
+        if let Some(id) = self.fallback {
+            self.context.delivery(id, Delivery::Dispatched).await?;
+        }
+        Ok(())
+    }
+    async fn primary_response(&mut self, status: Delivery) -> Result<()> {
+        if let Some(id) = self.fallback.take() {
+            let outcome = match status {
+                Delivery::Accepted => Delivery::Queued,
+                Delivery::Queued => Delivery::NotSent,
+                _ => Delivery::Unconfirmed,
+            };
+            self.context.delivery(id, outcome).await?;
+        }
         Ok(())
     }
     async fn prompt_sent(&mut self) -> Result<()> {
@@ -103,9 +124,7 @@ pub(super) async fn run_acp_chat(
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionTurnOutcome> {
     let mut writer = CodexSessionLogWriter::open(&launch.log_paths)?;
-    if let Some(marker) =
-        codex_session_prompt_marker_event(launch.identity.turn_generation, &launch.options.prompt)
-    {
+    if let Some(marker) = launch_prompt_marker(launch.identity.turn_generation, &launch.options) {
         writer.write_semantic_event(&marker)?;
         writer.flush()?;
     }
@@ -125,6 +144,7 @@ pub(super) async fn run_acp_chat(
         .map(|key| key.dir(&launch.state_dir).join("acp.json"))
         .unwrap_or_else(|| session_file(&launch.state_dir, launch.identity.session_id));
     let mut host = ChatHost {
+        fallback: launch.fallback,
         context,
         writer,
         pending_ask: None,
@@ -254,29 +274,6 @@ impl TuiApp {
         self.codex_session_tab_mut_by_id(self.active_pane_tab_id()?)
             .filter(|tab| tab.harness == InteractiveHarness::Antigravity)
     }
-    pub(in crate::tui) fn steer_focused_acp_turn(&mut self) -> bool {
-        let Some(sender) = self
-            .focused_acp_session()
-            .filter(|s| s.ask.is_none() && s.status.is_running())
-            .and_then(|s| s.steer.clone())
-        else {
-            return false;
-        };
-        let text = self.composer.prompt.trim().to_owned();
-        if !text.is_empty() {
-            if sender.send(text).is_err() {
-                self.error_message = Some("ACP turn has finished".to_owned());
-                return true;
-            }
-            self.record_composer_prompt_history();
-            self.composer.clear_prompt();
-            self.composer.slash_completion = None;
-            self.composer.file_completion = None;
-            self.composer.reset_caret_blink();
-            self.status_message = Some("sent Antigravity steering prompt".to_owned());
-        }
-        true
-    }
     pub(in crate::tui) fn reopen_acp_session(
         &mut self,
         record: &InteractiveSessionRecord,
@@ -322,7 +319,7 @@ impl TuiApp {
                 .context("ACP session has no log path")?,
             "jsonl",
         )?;
-        let events = if markdown.try_exists()? {
+        let mut events = if markdown.try_exists()? {
             use crate::tui::tasks::{
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT,
                 TranscriptAwareContent, read_transcript_aware_tail,
@@ -381,6 +378,7 @@ impl TuiApp {
             .filter_map(|t| t.turn_generation)
             .max()
             .unwrap_or_default();
+        record.replay_steering(&mut events);
         for event in events {
             append_codex_session_semantic_event(&mut tab, event);
         }

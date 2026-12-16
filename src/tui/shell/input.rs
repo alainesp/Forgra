@@ -88,6 +88,9 @@ impl TuiApp {
         if self.handle_harness_limits_overlay_key(key, app_tx) {
             return Ok(false);
         }
+        if self.handle_recovery_key(key) {
+            return Ok(false);
+        }
         let shortcut_context = if self.active_terminal_tab_is_running() {
             ShellShortcutContext::RunningTerminal
         } else {
@@ -596,6 +599,12 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(false);
         }
+        if self.recovery_picker.is_some() && self.select_visible_modal_dialog().is_none() {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.recovery_picker = None;
+            }
+            return Ok(false);
+        }
         if self
             .pending_user_question_dialog()
             .is_some_and(|question| self.user_question_submission_pending_for(&question.key))
@@ -732,6 +741,24 @@ impl TuiApp {
             PopoverMouseResult::Dismissed | PopoverMouseResult::None => {}
         }
 
+        if let Some(hit) = self
+            .codex_composer_control_hit_at(column, row)
+            .filter(|hit| hit.queue)
+        {
+            if self.active_pane_tab_id() == Some(hit.tab_id)
+                && self
+                    .focused_chat()
+                    .is_some_and(|tab| tab.status.is_running())
+            {
+                self.composer.focus = ComposerFocus::Prompt;
+                return self.handle_composer_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                    app_tx,
+                    log_tx,
+                );
+            }
+            return Ok(false);
+        }
         if self.handle_composer_control_mouse_down(column, row) {
             return Ok(false);
         }

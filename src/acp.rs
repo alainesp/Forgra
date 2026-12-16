@@ -291,7 +291,65 @@ impl Session {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Steer {
+    pub id: uuid::Uuid,
+    pub prompt: String,
+    pub images: Vec<HarnessImageAttachment>,
+}
+#[cfg(test)]
+impl From<&str> for Steer {
+    fn from(text: &str) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            prompt: text.into(),
+            images: vec![],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Delivery {
+    Pending,
+    Dispatched,
+    Accepted,
+    Queued,
+    Unconfirmed,
+    NotSent,
+}
+
+impl Delivery {
+    pub(crate) fn rejection(error: &Value) -> Self {
+        let message = error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(error["code"].as_i64(), Some(-32601 | -32602))
+            || [
+                "no active turn",
+                "no active turn to steer",
+                "turn has completed",
+                "turn is not active",
+                "turn mismatch",
+                "turn id mismatch",
+                "not supported",
+                "unsupported",
+                "declined",
+                "rejected",
+                "too late",
+            ]
+            .contains(&message.trim().trim_end_matches('.'))
+        {
+            Self::Queued
+        } else {
+            Self::Unconfirmed
+        }
+    }
+}
+
 pub(crate) trait Host {
+    async fn delivery(&mut self, _id: uuid::Uuid, _state: Delivery) -> Result<()> {
+        Ok(())
+    }
     fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
         None
     }
@@ -313,6 +371,12 @@ pub(crate) trait Host {
         Ok(dialog.automatic.clone())
     }
     fn question(&mut self, request: &AcpDialog) -> Result<PendingAnswer>;
+    async fn before_prompt(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn primary_response(&mut self, _status: Delivery) -> Result<()> {
+        Ok(())
+    }
     // Opening a session does not guarantee that a pending answer was sent.
     async fn prompt_sent(&mut self) -> Result<()> {
         Ok(())
@@ -341,7 +405,7 @@ pub(crate) struct Turn<'a> {
     pub resume: bool,
     pub session_file: Option<&'a Utf8Path>,
     pub cancellation: CancellationToken,
-    pub steer: Option<mpsc::UnboundedReceiver<String>>,
+    pub steer: Option<mpsc::UnboundedReceiver<Steer>>,
 }
 
 #[derive(Default)]
@@ -854,6 +918,17 @@ pub(crate) fn parse_json_output(text: &str) -> Option<Value> {
     serde_json::from_str(text.trim()).ok()
 }
 
+fn prompt_blocks(text: &str, images: &[HarnessImageAttachment]) -> Result<Vec<Value>> {
+    let mut prompt = vec![json!({"type":"text","text":text})];
+    for image in images {
+        let bytes = std::fs::read(&image.path)
+            .with_context(|| format!("reading image attachment {}", image.path))?;
+        prompt
+            .push(json!({"type":"image","mimeType":image.mime_type,"data":STANDARD.encode(bytes)}));
+    }
+    Ok(prompt)
+}
+
 async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
     client: &mut Connection<W, R>,
     mut turn: Turn<'_>,
@@ -876,15 +951,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         image_cap || turn.images.is_empty(),
         "ACP session does not accept images"
     );
-    let mut prompt = vec![json!({"type":"text","text":turn.prompt})];
-    for image in turn.images {
-        let bytes = std::fs::read(&image.path)
-            .with_context(|| format!("reading image attachment {}", image.path))?;
-        prompt
-            .push(json!({"type":"image","mimeType":image.mime_type,"data":STANDARD.encode(bytes)}));
-    }
+    let prompt = prompt_blocks(turn.prompt, turn.images)?;
     let mut usage = TurnUsage::new(&session, host.live_usage());
     invalidate_balance(&turn, host, &mut session)?;
+    host.before_prompt().await?;
     let id = client
         .start(
             "session/prompt",
@@ -905,17 +975,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut calls = BTreeMap::<String, Value>::new();
     let mut assistant_message = None::<String>;
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
+    let mut steers = BTreeMap::new();
     let mut idle_recoveries = 0;
     let idle_timeout = host.idle_timeout();
     let mut last_activity = tokio::time::Instant::now();
     loop {
-        let finished = outstanding_prompts.is_empty()
-            && pending.is_none()
-            && dialogs.is_empty()
-            && turn
-                .steer
-                .as_ref()
-                .is_none_or(mpsc::UnboundedReceiver::is_empty);
+        // Once the last RPC completes, late submissions belong to the TUI queue.
+        let finished = outstanding_prompts.is_empty() && pending.is_none() && dialogs.is_empty();
         if finished {
             flush_agent_text(host, pending_text)?;
             result.usage.tool_calls = calls.len() as u64;
@@ -939,36 +1005,49 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 PromptAction::Continue(input) => {
                     result.text.clear();
                     assistant_message = None;
-                    TurnEvent::Prompt(PromptKind::Primary, input)
+                    TurnEvent::Prompt(PromptKind::Primary, input,None)
                 }
             },
             answer=async{pending.as_mut().expect("pending dialog").1.as_mut().await},if pending.is_some()=>TurnEvent::Answer(answer?),
             input = async { turn.steer.as_mut().expect("steer channel").recv().await },
-                if !finished && turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => {
+                if !outstanding_prompts.is_empty() && turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => {
                     let Some(input) = input else {
                         turn.steer = None;
                         continue;
                     };
-                    host.event(TranscriptEvent::tool_output(
-                        Some("acp/steer".into()),
-                        Some("Steer".into()),
-                        crate::log_redaction::redact_secrets(&input),
-                    ))?;
-                    TurnEvent::Prompt(PromptKind::Steer, input)
+                    if !input.images.is_empty() && !image_cap {
+                        host.delivery(input.id, Delivery::NotSent).await?;
+                        continue;
+                    }
+                    let Ok(blocks) = prompt_blocks(&input.prompt, &input.images) else {
+                        host.delivery(input.id, Delivery::NotSent).await?;
+                        continue;
+                    };
+                    TurnEvent::Prompt(PromptKind::Steer, input.prompt, Some((input.id, blocks)))
                 },
             _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && idle_deadline.is_some() && pending.is_none() => {
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
-                TurnEvent::Prompt(PromptKind::Recovery, continuation)
+                TurnEvent::Prompt(PromptKind::Recovery, continuation,None)
             },
             msg=client.read(), if !finished => TurnEvent::Message(msg?),
         };
         last_activity = tokio::time::Instant::now();
         match event {
-            TurnEvent::Prompt(kind, input) => {
-                let params = json!({"sessionId":session.session_id, "prompt":[{"type":"text","text":input}]});
+            TurnEvent::Prompt(kind, input, steer) => {
+                let (submission, blocks) = match steer {
+                    Some((id, blocks)) => (Some(id), blocks),
+                    None => (None, prompt_blocks(&input, &[])?),
+                };
                 invalidate_balance(&turn, host, &mut session)?;
+                if let Some(id) = submission {
+                    host.delivery(id, Delivery::Dispatched).await?;
+                }
+                let params = json!({"sessionId":session.session_id,"prompt":blocks});
                 let id = client.start("session/prompt", params).await?;
+                if let Some(submission) = submission {
+                    steers.insert(id, submission);
+                }
                 usage.start_prompt(
                     id,
                     &session,
@@ -1020,11 +1099,26 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
+                        let state = if msg["error"].is_object() {
+                            Delivery::rejection(&msg["error"])
+                        } else if msg["result"]["stopReason"] == "end_turn" {
+                            Delivery::Accepted
+                        } else {
+                            Delivery::Unconfirmed
+                        };
+                        if let Some(id) = steers.remove(&reply_id) {
+                            host.delivery(id, state).await?;
+                        } else if kind == PromptKind::Primary {
+                            host.primary_response(state).await?;
+                        }
                         let done = match response(&msg, "session/prompt") {
                             Err(error) if kind == PromptKind::Steer => {
                                 usage
                                     .publish(&mut result, &turn, &mut session, host)
                                     .await?;
+                                if state != Delivery::Queued {
+                                    continue;
+                                }
                                 host.event(TranscriptEvent::tool_output(
                                     Some("acp/steer".into()),
                                     Some("Steer".into()),
@@ -1037,6 +1131,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         usage
                             .publish(&mut result, &turn, &mut session, host)
                             .await?;
+                        if kind == PromptKind::Steer {
+                            continue;
+                        }
                         ensure!(
                             done["stopReason"] == "end_turn",
                             "ACP prompt stopped: {}",
@@ -1150,7 +1247,7 @@ enum PromptKind {
 }
 
 enum TurnEvent {
-    Prompt(PromptKind, String),
+    Prompt(PromptKind, String, Option<(uuid::Uuid, Vec<Value>)>),
     Cancel,
     Answer(DialogAnswer),
     Message(Value),

@@ -30,7 +30,22 @@ pub(super) enum InteractiveSessionTurnStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct SteeringSubmission {
+    pub id: Uuid,
+    pub status: crate::acp::Delivery,
+    pub launch: InteractiveLaunchOptions,
+    pub original: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_turn: Option<u32>,
+    pub queued_before: usize,
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTurnRecord {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering: Vec<SteeringSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp_launch: Option<InteractiveLaunchOptions>,
     pub(super) index: u32,
@@ -168,6 +183,7 @@ impl InteractiveSessionTurnRecord {
         requested_service_tier: Option<String>,
     ) -> Self {
         Self {
+            steering: Vec::new(),
             acp_launch: None,
             index,
             status: InteractiveSessionTurnStatus::Pending,
@@ -203,6 +219,17 @@ impl InteractiveSessionTurnRecord {
             self.started_at = Some(now);
         }
         self.completed_at = None;
+    }
+
+    pub fn interrupt_steering(&mut self) {
+        use crate::acp::Delivery::*;
+        for s in &mut self.steering {
+            s.status = match s.status {
+                Pending | Queued => NotSent,
+                Dispatched => Unconfirmed,
+                other => other,
+            };
+        }
     }
 
     fn mark_terminal(&mut self, status: InteractiveSessionTurnStatus, now: OffsetDateTime) {
@@ -406,6 +433,16 @@ impl InteractiveSessionRecord {
     }
 
     fn discard_pending(&mut self) {
+        use crate::acp::Delivery::*;
+        for item in self.turns.iter_mut().flat_map(|t| &mut t.steering) {
+            if item.fallback_turn.is_some() {
+                item.status = match item.status {
+                    Queued => NotSent,
+                    Dispatched => Unconfirmed,
+                    other => other,
+                };
+            }
+        }
         self.turns.retain(|turn| {
             if turn.status.is_pending() {
                 if let Some(ask) = &mut self.ask {
@@ -426,6 +463,7 @@ impl InteractiveSessionRecord {
         let turn_status = InteractiveSessionTurnStatus::from_terminal_session_status(status);
         for turn in &mut self.turns {
             if turn.status.is_running() {
+                turn.interrupt_steering();
                 turn.mark_terminal(turn_status, now);
             }
         }
@@ -450,6 +488,9 @@ impl InteractiveSessionRecord {
         }) else {
             return false;
         };
+        if continuation.is_none() {
+            turn.interrupt_steering();
+        }
         turn.status = InteractiveSessionTurnStatus::Completed;
         turn.requested_model = terminal_result
             .requested_model
@@ -501,12 +542,17 @@ impl InteractiveSessionRecord {
     }
 
     fn saved_images(&self) -> impl Iterator<Item = &HarnessImageAttachment> {
-        self.attachments.iter().chain(
-            self.turns
-                .iter()
-                .filter_map(|turn| turn.acp_launch.as_ref())
-                .flat_map(|launch| &launch.image_attachments),
-        )
+        self.turns
+            .iter()
+            .flat_map(|t| &t.steering)
+            .flat_map(|s| &s.launch.image_attachments)
+            .chain(self.attachments.iter())
+            .chain(
+                self.turns
+                    .iter()
+                    .filter_map(|turn| turn.acp_launch.as_ref())
+                    .flat_map(|launch| &launch.image_attachments),
+            )
     }
 
     fn extend_attachments(&mut self, attachments: Vec<HarnessImageAttachment>) {
@@ -784,7 +830,11 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
             let images = refs.attachments.into_iter().chain(
                 refs.turns
                     .into_iter()
-                    .filter_map(|turn| turn.acp_launch)
+                    .flat_map(|turn| {
+                        turn.acp_launch
+                            .into_iter()
+                            .chain(turn.steering.into_iter().map(|s| s.launch))
+                    })
                     .flat_map(|launch| launch.image_attachments),
             );
             shared.extend(images.filter_map(|image| {
@@ -858,7 +908,9 @@ fn interactive_session_cleanup_artifact_roots(base: &Utf8Path) -> Result<Contain
     ContainmentRoots::from_existing_dirs(roots)
 }
 
-fn interactive_session_cleanup_attachment_roots(base: &Utf8Path) -> Option<ContainmentRoots> {
+pub(super) fn interactive_session_cleanup_attachment_roots(
+    base: &Utf8Path,
+) -> Option<ContainmentRoots> {
     let attachment_root = interactive_transcript_dir(base).join("attachments");
     if !attachment_root.exists() {
         return None;
@@ -900,6 +952,11 @@ impl TuiApp {
             .collect::<BTreeMap<_, _>>();
         for record in &mut records {
             record.live_tab_id = owners.get(&record.id).copied();
+        }
+        for tab in &mut self.tabs {
+            if let MainTabKind::File(file) = &mut tab.kind {
+                Self::restore_file_steering(&records, file);
+            }
         }
         self.interactive_sessions = records;
     }
@@ -1157,6 +1214,16 @@ impl TuiApp {
         match &persistence {
             Ok(()) => {
                 let ask = record.ask.is_some();
+                if record.status.is_terminal()
+                    && let Some(id) = record.live_tab_id
+                    && let Some(tab) = self.codex_session_tab_mut_by_id(id)
+                {
+                    for turn in &record.turns {
+                        if !turn.steering.is_empty() {
+                            super::codex_session::steering::refresh(tab, &turn.steering);
+                        }
+                    }
+                }
                 self.interactive_sessions[index] = record;
                 if ask {
                     self.refresh_ask_chart_cache();
@@ -1182,14 +1249,48 @@ impl TuiApp {
         })
     }
 
+    fn restore_file_steering(records: &[InteractiveSessionRecord], tab: &mut FileTab) {
+        if let Some(r) = records.iter().find(|r| {
+            r.transcript_path.as_ref() == Some(&tab.path)
+                && r.turns.iter().any(|t| !t.steering.is_empty())
+        }) && let FileContent::Text(lines) = &mut tab.content
+            && let Some(mut history) =
+                crate::artifacts::decode_transcript_events_lossy(&lines.join("\n"))
+        {
+            history.events.retain(|event| {
+                !matches!(event, crate::artifacts::TranscriptEvent::ToolOutput {
+                    method: Some(m), ..
+                } if m == "forgra/steer")
+            });
+            r.replay_steering(&mut history.events);
+            if let Ok(text) = history
+                .events
+                .iter()
+                .map(crate::artifacts::encode_transcript_event)
+                .collect::<Result<String>>()
+            {
+                tab.markdown_preview_cache = None;
+                *lines = text.lines().map(str::to_owned).collect();
+            }
+        }
+    }
+
     fn open_interactive_session_file(&mut self, path: Utf8PathBuf) {
         if let Some(tab_id) = self.find_tab_in_active_pane(
             |tab| matches!(&tab.kind, MainTabKind::File(file) if file.path == path),
         ) {
+            if let Some(MainTab {
+                kind: MainTabKind::File(file),
+                ..
+            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            {
+                Self::restore_file_steering(&self.interactive_sessions, file);
+            }
             self.activate_tab_by_id(tab_id);
             return;
         }
-        let tab = read_only_file_tab(&self.state_dir, path, 0, 0);
+        let mut tab = read_only_file_tab(&self.state_dir, path, 0, 0);
+        Self::restore_file_steering(&self.interactive_sessions, &mut tab);
         self.push_tab(MainTabKind::File(tab));
         self.focus_pane = FocusPane::Main;
     }

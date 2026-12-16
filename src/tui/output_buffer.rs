@@ -340,6 +340,7 @@ impl BatchedTranscriptWriter {
 pub(super) struct CodexSessionOutputBatch {
     pub(super) turn_generation: u64,
     pub(super) output: Vec<u8>,
+    pub(super) semantic_body_bytes: usize,
     pub(super) semantic_events: Vec<crate::artifacts::TranscriptEvent>,
 }
 
@@ -395,6 +396,8 @@ impl CodexSessionOutputBuffer {
     ) {
         let transcript_path = self.transcript_path.to_string();
         let batch_index = self.batch_index(turn_generation);
+        // Empty command and question events still occupy a replay position.
+        self.batches[batch_index].semantic_body_bytes += event.body().len().max(1);
         let mut semantic_events = std::mem::take(&mut self.batches[batch_index].semantic_events);
         append_bounded_semantic_event(
             &mut semantic_events,
@@ -459,6 +462,7 @@ impl CodexSessionOutputBuffer {
         self.batches.push(CodexSessionOutputBatch {
             turn_generation,
             output: Vec::new(),
+            semantic_body_bytes: 0,
             semantic_events: Vec::new(),
         });
         self.batches.len().saturating_sub(1)

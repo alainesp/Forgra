@@ -343,11 +343,11 @@ impl OnboardingWizard {
                 .iter()
                 .find(|capability| capability.name == choice.harness.harness_id())
             {
-                choice.available = capability.available;
-                choice.version = capability.version.clone().unwrap_or_else(|| "-".to_owned());
-                if !choice.available {
-                    choice.enabled = false;
+                if choice.available != capability.available {
+                    choice.available = capability.available;
+                    choice.enabled = capability.available;
                 }
+                choice.version = capability.version.clone().unwrap_or_else(|| "-".to_owned());
             } else {
                 choice.available = false;
                 choice.enabled = false;
@@ -355,24 +355,11 @@ impl OnboardingWizard {
             }
         }
 
-        if self.primary_harness.is_some_and(|primary| {
-            !self
+        if !self.enabled_primary_harness_exists() {
+            self.primary_harness = self
                 .harnesses
                 .iter()
-                .any(|choice| choice.harness == primary && choice.available)
-        }) {
-            self.primary_harness = None;
-        }
-        if self.primary_harness.is_none()
-            && let Some(choice) = self.harnesses.iter_mut().find(|choice| choice.available)
-        {
-            choice.enabled = true;
-            self.primary_harness = Some(choice.harness);
-        }
-        for choice in &mut self.harnesses {
-            if choice.available && self.primary_harness == Some(choice.harness) {
-                choice.enabled = true;
-            }
+                .find_map(|choice| (choice.available && choice.enabled).then_some(choice.harness));
         }
         previous_primary != self.primary_harness
     }
@@ -3634,7 +3621,7 @@ mod tests {
     fn harness_choices_toggle_and_primary_follow_availability() {
         let (_temp, root) = temp_utf8_dir();
         let mut wizard = OnboardingWizard::new(&root, None);
-        wizard.apply_doctor_report(&DoctorReport {
+        let mut report = DoctorReport {
             tools: Vec::new(),
             harnesses: vec![
                 HarnessCapability {
@@ -3656,8 +3643,9 @@ mod tests {
             ],
             config_trust_warnings: Vec::new(),
             recent_crashes: Vec::new(),
-        });
+        };
 
+        wizard.apply_doctor_report(&report);
         assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
         assert_eq!(wizard.enabled_harnesses(), vec![HarnessKind::Codex]);
 
@@ -3665,6 +3653,22 @@ mod tests {
         wizard.toggle_selected_harness();
 
         assert_eq!(wizard.enabled_harnesses(), vec![HarnessKind::Codex]);
+        report.harnesses[1].available = true;
+        wizard.apply_doctor_report(&report);
+        assert_eq!(wizard.enabled_harnesses(), HarnessKind::REAL_HARNESSES);
+        wizard.make_selected_primary();
+        wizard.apply_doctor_report(&report);
+        assert_eq!(wizard.primary_harness, Some(HarnessKind::Antigravity));
+
+        wizard.toggle_selected_harness();
+        wizard.apply_doctor_report(&report);
+        assert_eq!(wizard.enabled_harnesses(), vec![HarnessKind::Codex]);
+        wizard.selected_harness = 0;
+        wizard.toggle_selected_harness();
+        wizard.apply_doctor_report(&report);
+        assert!(wizard.enabled_harnesses().is_empty());
+        assert_eq!(wizard.primary_harness, None);
+        assert!(!wizard.apply_enabled());
     }
 
     #[test]

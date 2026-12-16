@@ -28545,6 +28545,65 @@ fn first_launch_onboarding_renders_modal() {
 }
 
 #[test]
+fn onboarding_renders_initial_harness_states_from_doctor() {
+    for (codex, antigravity, codex_state, antigravity_state) in [
+        (true, true, "primary", "enabled"),
+        (true, false, "primary", "missing"),
+        (false, true, "missing", "primary"),
+        (false, false, "missing", "missing"),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+            codex,
+            antigravity,
+        )));
+        let text = render_to_text(&mut app, 120, 30);
+        for (name, state) in [("Codex", codex_state), ("Antigravity", antigravity_state)] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(name) && line.contains(state)),
+                "expected {name} {state} in {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+        true, true,
+    )));
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Harnesses;
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    let wizard = app.onboarding.as_mut().unwrap();
+    assert_eq!(wizard.primary_harness, Some(HarnessKind::Antigravity));
+    wizard.test_commands.clear();
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none());
+    let path = crate::harness_config::config_path(&root);
+    let saved = fs::read(&path).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(config["harnesses"]["enabled"], json!(["antigravity"]));
+
+    app.start_onboarding_from_settings();
+    let wizard = app.onboarding.as_ref().unwrap();
+    assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
+    assert!(wizard.harnesses.iter().all(|choice| choice.enabled));
+    app.skip_onboarding();
+    assert!(app.onboarding.is_none());
+    assert_eq!(fs::read(path).unwrap(), saved);
+}
+
+#[test]
 fn onboarding_setup_page_renders_versions_and_states() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
@@ -29485,9 +29544,8 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let check = passing_onboarding_test_command(&root, "onboarding-pass");
-    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
-        HarnessKind::Codex,
-        true,
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+        true, true,
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
@@ -29504,7 +29562,10 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )
     .unwrap();
-    assert_eq!(forgra_config["harnesses"]["enabled"][0], "codex");
+    assert_eq!(
+        forgra_config["harnesses"]["enabled"],
+        json!(["codex", "antigravity"])
+    );
     assert_eq!(forgra_config["roles"]["git"], "git");
     assert_eq!(
         forgra_config["roles"]["git_conflict_resolution"],
@@ -29515,10 +29576,6 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
     assert_eq!(forgra_config["roles"]["plan"], "plan");
     assert_eq!(forgra_config["roles"]["implement"], "implement");
     assert_eq!(forgra_config["roles"]["review"], "review");
-    assert_eq!(
-        forgra_config["harness_profiles"]["review"]["harness"],
-        "codex"
-    );
     for profile_name in [
         "git",
         "git_conflict_resolution",
@@ -29527,6 +29584,10 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
         "implement",
         "review",
     ] {
+        assert_eq!(
+            forgra_config["harness_profiles"][profile_name]["harness"],
+            "codex"
+        );
         assert_eq!(
             forgra_config["harness_profiles"][profile_name]["approval_policy"],
             "ask_user"
@@ -59635,6 +59696,14 @@ fn doctor_report(tool_available: bool, harness_available: bool) -> DoctorReport 
         config_trust_warnings: Vec::new(),
         recent_crashes: Vec::new(),
     }
+}
+
+fn onboarding_harness_report(codex: bool, antigravity: bool) -> DoctorReport {
+    let mut report = onboarding_doctor_report(HarnessKind::Codex, codex);
+    report
+        .harnesses
+        .extend(onboarding_doctor_report(HarnessKind::Antigravity, antigravity).harnesses);
+    report
 }
 
 fn onboarding_doctor_report(harness: HarnessKind, available: bool) -> DoctorReport {

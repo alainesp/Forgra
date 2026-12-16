@@ -362,7 +362,13 @@ The task-cost histogram uses positive known-cost filtered tasks only, reports ex
 
 ## Onboarding and validation
 
-The owner can apply or skip onboarding. Skip saves a completion marker. Apply writes the selected harness profiles for every role, including Ask, and updates workflow overrides and the current-branch push preference.
+On first launch and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. Codex starts as primary when available. Otherwise, Antigravity starts as primary if available. Missing harnesses stay disabled.
+
+In the harness list, press **Space** to toggle a harness or **P** to make it primary. Disabling the primary promotes the next enabled harness. You need an enabled primary to continue.
+
+The owner can apply or skip onboarding. Skip saves a completion marker and leaves the existing harness configuration unchanged. Apply saves the enabled harnesses, assigns the primary harness to the workflow roles and Ask, and updates workflow overrides and the current-branch push preference.
+
+Apply leaves the [Fast role](#implement-estimates) unchanged. When both harnesses are enabled, Fast defaults to Codex for Implement forecasts even if you choose Antigravity as primary.
 
 | Preset | Tool approvals | Step automation | Push after current-branch delivery |
 | --- | --- | --- | --- |

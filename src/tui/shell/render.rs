@@ -1270,11 +1270,29 @@ impl TuiApp {
                 push_doctor_status(
                     &mut lines,
                     &harness.name,
-                    harness.available,
+                    harness.executable_available(),
                     harness.version.as_deref(),
                     harness.path.as_deref(),
                     self.palette,
                 );
+            }
+            for h in HarnessKind::REAL_HARNESSES {
+                if let Some(cap) = report
+                    .harnesses
+                    .iter()
+                    .find(|cap| cap.name == h.harness_id())
+                {
+                    lines.push(Line::from(format!(
+                        "{}: {} / {} models",
+                        cap.name,
+                        if !cap.available && cap.executable_available() {
+                            format!("ACP unverified / {}", cap.auth)
+                        } else {
+                            cap.auth.clone()
+                        },
+                        self.model_source(*h)
+                    )));
+                }
             }
             if !report.config_trust_warnings.is_empty() {
                 lines.push(Line::from(""));
@@ -1951,7 +1969,7 @@ impl TuiApp {
         let missing_harnesses = report
             .harnesses
             .iter()
-            .filter(|harness| !harness.available)
+            .filter(|harness| !harness.executable_available())
             .count();
         if !report.config_trust_warnings.is_empty() {
             let suffix = if report.config_trust_warnings.len() == 1 {

@@ -1096,6 +1096,9 @@ async fn run_loop(
     app.start_projection_hydration(&app_tx);
     app.start_project_refresh_worker_if_needed(&app_tx, Instant::now());
     if app.owns_workspace() {
+        if app.onboarding.is_some() {
+            app.refresh_provider_account(&app_tx, &probe_shutdown);
+        }
         app.start_model_catalog_refresh(&app_tx);
         app.sync_limit_relevance();
         app.start_harness_limits_refresh(&app_tx);

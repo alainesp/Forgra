@@ -255,6 +255,7 @@ pub(super) struct OnboardingWizard {
     pub(super) automation: OnboardingAutomationChoice,
     pub(super) harnesses: Vec<OnboardingHarnessChoice>,
     pub(super) selected_harness: usize,
+    manual_primary: bool,
     pub(super) primary_harness: Option<HarnessKind>,
     pub(super) detection_pending: bool,
     pub(super) detection_started: bool,
@@ -310,6 +311,7 @@ impl OnboardingWizard {
                 })
                 .collect(),
             selected_harness: 0,
+            manual_primary: false,
             primary_harness: None,
             detection_pending: false,
             detection_started: false,
@@ -343,9 +345,10 @@ impl OnboardingWizard {
                 .iter()
                 .find(|capability| capability.name == choice.harness.harness_id())
             {
-                if choice.available != capability.available {
-                    choice.available = capability.available;
-                    choice.enabled = capability.available;
+                let available = capability.executable_available();
+                if choice.available != available {
+                    choice.available = available;
+                    choice.enabled = available;
                 }
                 choice.version = capability.version.clone().unwrap_or_else(|| "-".to_owned());
             } else {
@@ -355,11 +358,20 @@ impl OnboardingWizard {
             }
         }
 
-        if !self.enabled_primary_harness_exists() {
+        if !self.manual_primary || !self.enabled_primary_harness_exists() {
+            self.manual_primary = false;
             self.primary_harness = self
                 .harnesses
                 .iter()
-                .find_map(|choice| (choice.available && choice.enabled).then_some(choice.harness));
+                .filter(|choice| choice.available && choice.enabled)
+                .min_by_key(|choice| {
+                    report
+                        .harnesses
+                        .iter()
+                        .find(|h| h.name == choice.harness.harness_id())
+                        .map(|h| h.readiness())
+                })
+                .map(|choice| choice.harness);
         }
         previous_primary != self.primary_harness
     }
@@ -540,6 +552,7 @@ impl OnboardingWizard {
         if !choice.available {
             return false;
         }
+        self.manual_primary = true;
         choice.enabled = !choice.enabled;
         if choice.enabled {
             if self.primary_harness.is_none() {
@@ -560,6 +573,7 @@ impl OnboardingWizard {
             return false;
         };
         if choice.available {
+            self.manual_primary = true;
             choice.enabled = true;
             self.primary_harness = Some(choice.harness);
         }
@@ -818,7 +832,7 @@ impl TuiApp {
         let (Some(report), Some(onboarding)) = (&self.doctor_report, &mut self.onboarding) else {
             return;
         };
-        if onboarding.apply_doctor_report(report) {
+        if onboarding.step == OnboardingStep::Setup && onboarding.apply_doctor_report(report) {
             self.reset_onboarding_detection();
         }
     }
@@ -833,6 +847,11 @@ impl TuiApp {
             &self.base_dir,
             self.doctor_report.as_ref(),
         ));
+        if let Some(tx) = self.runtime_tx.clone()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.refresh_provider_account(&tx, &CancellationToken::new());
+        }
         self.status_message = Some("onboarding opened".to_owned());
     }
 
@@ -1531,6 +1550,7 @@ impl TuiApp {
                 pad_display_width("Version", version_width),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
+            Span::styled("  Readiness", Style::default().add_modifier(Modifier::BOLD)),
         ]));
         for (index, choice) in onboarding.harnesses.iter().enumerate() {
             let selected = index == onboarding.selected_harness;
@@ -1544,10 +1564,22 @@ impl TuiApp {
             };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  {}  {}  {}",
+                    "  {}  {}  {}  {}",
                     pad_display_width(choice.harness.display_name(), harness_width),
                     pad_display_width(marker, state_width),
                     pad_display_width(&choice.version, version_width),
+                    self.doctor_report
+                        .as_ref()
+                        .and_then(|report| report
+                            .harnesses
+                            .iter()
+                            .find(|h| h.name == choice.harness.harness_id()))
+                        .map_or("", |h| match h.readiness() {
+                            crate::doctor::Readiness::Ready => "ready",
+                            crate::doctor::Readiness::Unknown => "unknown",
+                            crate::doctor::Readiness::Attention => "check Doctor",
+                            crate::doctor::Readiness::Unavailable => "",
+                        }),
                 ),
                 style,
             )));
@@ -3650,9 +3682,42 @@ mod tests {
         wizard.toggle_selected_harness();
 
         assert_eq!(wizard.enabled_harnesses(), vec![HarnessKind::Codex]);
+        report.harnesses[1].path = Some("agy".into());
+        report.harnesses[1].auth = "signed in".into();
+        assert_eq!(
+            report.harnesses[1].readiness(),
+            crate::doctor::Readiness::Unknown
+        );
+        report.harnesses[0].auth = "codex login".into();
+        assert_eq!(
+            OnboardingWizard::new(&root, Some(&report)).primary_harness,
+            Some(HarnessKind::Antigravity)
+        );
         report.harnesses[1].available = true;
+        for (codex, agy, primary) in [
+            ("unknown", "signed in", HarnessKind::Antigravity),
+            (
+                "sign in with codex login",
+                "unknown",
+                HarnessKind::Antigravity,
+            ),
+            ("signed in", "signed in", HarnessKind::Codex),
+            ("unknown", "unknown", HarnessKind::Codex),
+        ] {
+            report.harnesses[0].auth = codex.into();
+            report.harnesses[1].auth = agy.into();
+            assert_eq!(
+                OnboardingWizard::new(&root, Some(&report)).primary_harness,
+                Some(primary)
+            );
+        }
         wizard.apply_doctor_report(&report);
         assert_eq!(wizard.enabled_harnesses(), HarnessKind::REAL_HARNESSES);
+        let mut automatic = OnboardingWizard::new(&root, Some(&report));
+        report.harnesses[1].auth = "signed in".into();
+        automatic.apply_doctor_report(&report);
+        assert_eq!(automatic.primary_harness, Some(HarnessKind::Antigravity));
+        report.harnesses[1].auth = "unknown".into();
         wizard.make_selected_primary();
         wizard.apply_doctor_report(&report);
         assert_eq!(wizard.primary_harness, Some(HarnessKind::Antigravity));

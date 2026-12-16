@@ -6,6 +6,7 @@ fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
 }
 
 struct ChatHost<'a> {
+    compact: bool,
     fallback: Option<Uuid>,
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
@@ -27,7 +28,18 @@ impl Host for ChatHost<'_> {
             .map_err(|_| anyhow!("Forgra session owner closed"))?;
         Ok(())
     }
-    async fn before_prompt(&mut self) -> Result<()> {
+    fn is_compaction(&self) -> bool {
+        self.compact
+    }
+    async fn before_prompt(&mut self, session: &Session) -> Result<()> {
+        anyhow::ensure!(
+            !self.compact
+                || session
+                    .available_commands()
+                    .iter()
+                    .any(|(name, _)| name == "compact"),
+            "The resumed Antigravity session does not advertise /compact"
+        );
         if let Some(id) = self.fallback {
             self.context.delivery(id, Delivery::Dispatched).await?;
         }
@@ -151,6 +163,7 @@ pub(super) async fn run_acp_chat(
         .map(|key| key.dir(&launch.state_dir).join("acp.json"))
         .unwrap_or_else(|| session_file(&launch.state_dir, launch.identity.session_id));
     let mut host = ChatHost {
+        compact: launch.options.compact,
         fallback: launch.fallback,
         context,
         writer,
@@ -207,11 +220,15 @@ pub(super) async fn run_acp_chat(
     } else {
         launch.thread_id.is_some() || path.try_exists()?
     };
-    let prompt = crate::skills::apply_skill_prompt(
-        HarnessKind::Antigravity,
-        options.skill.as_deref(),
-        &options.prompt,
-    );
+    let prompt = if options.compact {
+        "/compact".to_owned()
+    } else {
+        crate::skills::apply_skill_prompt(
+            HarnessKind::Antigravity,
+            options.skill.as_deref(),
+            &options.prompt,
+        )
+    };
     let turn = acp::Turn {
         prompt: &prompt,
         images: &options.image_attachments,
@@ -331,6 +348,12 @@ impl TuiApp {
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT,
                 TranscriptAwareContent, read_transcript_aware_tail,
             };
+            if record.harness == InteractiveHarness::Codex {
+                crate::artifacts::validate_transcript_format(
+                    &fs::read_to_string(&markdown)?,
+                    &markdown,
+                )?;
+            }
             let tail = read_transcript_aware_tail(
                 &markdown,
                 SAVED_TASK_REPLAY_SIZE_LIMIT,
@@ -378,23 +401,34 @@ impl TuiApp {
         } else {
             Vec::new()
         };
-        let state = read_json::<Session>(session_file(&self.state_dir, record.id));
-        let acp_settings = state.as_ref().ok().cloned();
-        let (thread_id, reopen_error) = match state {
-            Ok(s) => (Some(s.session_id), None),
-            Err(e) => (
-                Some(String::new()),
-                Some(format!(
-                    "Cannot reopen saved session: {e:#}. Use /fresh for a linked chat."
-                )),
-            ),
+        let codex = record.harness == InteractiveHarness::Codex;
+        let (thread_id, reopen_error, acp_settings) = if codex {
+            let thread = record
+                .turns
+                .iter()
+                .rev()
+                .find_map(|t| t.acp_launch.as_ref()?.native_thread.clone());
+            (thread, None, None)
+        } else {
+            let state = read_json::<Session>(session_file(&self.state_dir, record.id));
+            let acp_settings = state.as_ref().ok().cloned();
+            let (thread_id, reopen_error) = match state {
+                Ok(s) => (Some(s.session_id), None),
+                Err(e) => (
+                    Some(String::new()),
+                    Some(format!(
+                        "Cannot reopen saved session: {e:#}. Use /fresh for a linked chat."
+                    )),
+                ),
+            };
+            (thread_id, reopen_error, acp_settings)
         };
         let environment = self.project_environment_for_new_session(&record.cwd);
         // The next submitted turn binds its buffer to the event loop that owns it.
         let output_buffer =
             shared_codex_session_output_buffer(id, markdown.clone(), mpsc::unbounded_channel().0);
         let mut tab = CodexSessionTab::new(
-            InteractiveHarness::Antigravity,
+            record.harness,
             record.id,
             record.harness.label().to_owned(),
             record.cwd.clone(),
@@ -421,6 +455,19 @@ impl TuiApp {
             append_codex_session_failure(&mut tab, &error);
             tab.status = CodexSessionStatus::Failed(error);
         }
+        let settings = record.composer_settings.clone().or_else(|| {
+            record
+                .turns
+                .iter()
+                .rev()
+                .filter_map(|t| t.acp_launch.as_ref())
+                .find_map(|l| Some((l.preset, l.selections.clone()?)))
+        });
+        if !codex && let Some((_, targets)) = &settings {
+            tab.resolve_acp_defaults = true;
+            tab.acp_edits.model.clone_from(&targets.model);
+            tab.acp_edits.effort.clone_from(&targets.effort);
+        }
         let mut record = record.clone();
         record.attach_live_tab(id);
         save_interactive_session(&self.state_dir, &record)?;
@@ -432,6 +479,18 @@ impl TuiApp {
             *r = record;
         }
         self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        if let Some((preset, settings)) = settings {
+            self.composer.interactive_preset = preset;
+            let target = self.composer.active_target_config_mut();
+            target.model = settings.model;
+            target.effort = settings.effort;
+            target.codex_service_tier = settings.codex_service_tier;
+        } else if !codex {
+            // Legacy ACP sessions inherit their native choices until explicitly edited.
+            let target = self.composer.active_target_config_mut();
+            target.model = None;
+            target.effort = None;
+        }
         Ok(())
     }
 }

@@ -76,6 +76,8 @@ pub(super) struct InteractiveSessionTurnRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) composer_settings: Option<(InteractivePreset, HarnessOptions)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) ask: Option<AskSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp: Option<bool>,
@@ -306,6 +308,7 @@ impl InteractiveSessionRecord {
         Self {
             ask: None,
             acp: (harness == InteractiveHarness::Antigravity).then_some(true),
+            composer_settings: None,
             linked_session: None,
             id: Uuid::new_v4(),
             harness,
@@ -492,6 +495,11 @@ impl InteractiveSessionRecord {
             turn.interrupt_steering();
         }
         turn.status = InteractiveSessionTurnStatus::Completed;
+        if let Some(launch) = &mut turn.acp_launch
+            && launch.submitted == Some(false)
+        {
+            launch.submitted = Some(true);
+        }
         turn.requested_model = terminal_result
             .requested_model
             .clone()
@@ -543,6 +551,39 @@ impl InteractiveSessionRecord {
 
     pub(super) fn has_steering(&self) -> bool {
         self.turns.iter().any(|turn| !turn.steering.is_empty())
+    }
+
+    pub(super) fn last_replay(&self) -> Option<&InteractiveLaunchOptions> {
+        self.turns
+            .iter()
+            .rev()
+            .find(|turn| {
+                let Some(replay) = &turn.acp_launch else {
+                    // A missing launch on a started legacy turn prevents exact replay.
+                    return turn.turn_generation.is_some();
+                };
+                if replay.compact {
+                    return false;
+                }
+                match replay.submitted {
+                    // Fallback corrections have no standalone composer selections.
+                    Some(sent) => sent && replay.selections.is_some(),
+                    // Legacy generations predate dispatch and completed corrections
+                    // lose their fallback link. Stop at ambiguous history.
+                    None => {
+                        turn.turn_generation.is_some()
+                            && !self.turns.iter().any(|parent| {
+                                parent
+                                    .steering
+                                    .iter()
+                                    .any(|item| item.fallback_turn == Some(turn.index))
+                            })
+                    }
+                }
+            })?
+            .acp_launch
+            .as_ref()
+            .filter(|launch| launch.submitted == Some(true))
     }
 
     fn saved_images(&self) -> impl Iterator<Item = &HarnessImageAttachment> {
@@ -926,6 +967,24 @@ pub(super) fn interactive_session_cleanup_attachment_roots(
     .ok()
 }
 
+pub(super) fn checked_chat_attachment(
+    base: &Utf8Path,
+    image: &HarnessImageAttachment,
+) -> Result<Utf8PathBuf> {
+    let roots =
+        interactive_session_cleanup_attachment_roots(base).context("Attachment unavailable")?;
+    let path = roots
+        .resolve_existing_file(base, &image.path, "recovery attachment")
+        .context("Attachment unavailable")?;
+    anyhow::ensure!(
+        image.mime_type == "image/png"
+            && image.size_bytes <= COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES as u64
+            && fs::metadata(&path)?.len() == image.size_bytes,
+        "Attachment unavailable or changed"
+    );
+    Ok(path)
+}
+
 fn contained_existing_artifact_path(
     roots: &ContainmentRoots,
     base: &Utf8Path,
@@ -1043,6 +1102,11 @@ impl TuiApp {
         self.update_interactive_session(session_id, |record| {
             let index = record.push_pending_turn(requested_model, requested_service_tier);
             let turn = record.turns.last_mut().expect("newly appended turn");
+            if let Some(launch) = &acp_launch
+                && let Some(settings) = &launch.selections
+            {
+                record.composer_settings = Some((launch.preset, settings.clone()));
+            }
             turn.acp_launch = acp_launch;
             turn.requested_effort = requested_effort;
             index
@@ -1204,7 +1268,22 @@ impl TuiApp {
             self.activate_tab_by_id(tab_id);
             return;
         }
-        if record.acp == Some(true) && self.owns_workspace() {
+        let native = record.harness == InteractiveHarness::Codex
+            && record.turns.iter().any(|t| {
+                t.acp_launch
+                    .as_ref()
+                    .and_then(|l| l.native_thread.as_deref())
+                    .is_some_and(|id| !id.trim().is_empty())
+            });
+        if (record.acp == Some(true) || native)
+            && self.owns_workspace()
+            && record.status != InteractiveSessionStatus::Running
+            && read_terminal_result(
+                &interactive_session_terminal_result_path(&self.state_dir, record.id),
+                record.id,
+            )
+            .is_ok()
+        {
             if let Err(error) = self.reopen_acp_session(&record) {
                 self.error_message = Some(format!("{error:#}"));
             }
@@ -1362,6 +1441,10 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                compact: false,
+                selections: None,
+                native_thread: None,
+                submitted: None,
                 prompt: "inspect queue safety".to_owned(),
                 skill: None,
                 preset: InteractivePreset::Plan,
@@ -1415,6 +1498,10 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             prompt: "test".into(),
             preset: InteractivePreset::Default,
             skill: None,
@@ -1865,6 +1952,17 @@ mod tests {
             11,
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
+        matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            compact: false,
+            selections: Some(Default::default()),
+            native_thread: Some("thread-1".into()),
+            submitted: Some(false),
+            prompt: "latest".into(),
+            skill: None,
+            preset: Default::default(),
+            harness_options: Default::default(),
+            image_attachments: vec![],
+        });
         matching.mark_turn_running(Some(matching_turn), 7);
         save_interactive_session(&root, &matching).unwrap();
         let mut checkpoint = InteractiveSessionTerminalResult::successful(
@@ -1958,6 +2056,7 @@ mod tests {
             recovered_matching.turns[0].status,
             InteractiveSessionTurnStatus::Completed
         );
+        assert_eq!(recovered_matching.last_replay().unwrap().prompt, "latest");
         assert_eq!(recovered_matching.turns[0].usage, usage);
         assert_eq!(
             recovered_matching.turns[0].requested_effort.as_deref(),
@@ -1985,7 +2084,7 @@ mod tests {
     #[test]
     fn unsupported_interactive_records_block_recovery_and_cleanup_in_place() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let record = InteractiveSessionRecord::new(
+        let mut record = InteractiveSessionRecord::new(
             InteractiveHarness::Antigravity,
             "Chat".into(),
             root.clone(),
@@ -1994,6 +2093,7 @@ mod tests {
             vec![],
             1,
         );
+        record.acp = Some(true);
         let path = interactive_session_metadata_path(&root, record.id);
         let mut value = serde_json::to_value(&record).unwrap();
         value.as_object_mut().unwrap().remove("acp");
@@ -2030,6 +2130,9 @@ mod tests {
         );
         assert!(cleanup_interactive_session(&root, record.id).is_err());
         assert!(save_interactive_session_terminal_result(&root, &result).is_err());
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.open_interactive_session_card(record.id);
+        assert!(app.focused_chat().is_none());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read(&terminal).unwrap(), original);
     }
@@ -2098,7 +2201,19 @@ mod tests {
             11,
         );
         record.acp = Some(true);
+        record.composer_settings = Some((
+            InteractivePreset::Default,
+            HarnessOptions {
+                model: Some("selected".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        ));
         let launch = InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             prompt: "old prompt".into(),
             skill: None,
             preset: Default::default(),
@@ -2117,6 +2232,8 @@ mod tests {
         let MainTabKind::CodexSession(tab) = &mut app.tabs[index].kind else {
             panic!("ACP chat did not reopen");
         };
+        assert_eq!(tab.acp_edits.model.as_deref(), Some("selected"));
+        assert_eq!(tab.acp_edits.effort.as_deref(), Some("high"));
         assert_eq!(tab.title, "Antigravity");
         assert!(
             tab.semantic_transcript
@@ -2143,6 +2260,10 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
+                    compact: false,
+                    selections: None,
+                    native_thread: None,
+                    submitted: None,
                     prompt: prompt.into(),
                     ..launch.clone()
                 }),
@@ -2160,6 +2281,10 @@ mod tests {
             read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
         let failed = saved.turns.last().unwrap();
         assert_eq!(failed.status, InteractiveSessionTurnStatus::Failed);
+        assert!(saved.last_replay().is_none());
+        let mut ambiguous = saved.clone();
+        ambiguous.turns.last_mut().unwrap().status = InteractiveSessionTurnStatus::Completed;
+        assert!(ambiguous.last_replay().is_none());
         assert_eq!(
             failed.acp_launch.as_ref().unwrap().prompt,
             "failed follow-up"

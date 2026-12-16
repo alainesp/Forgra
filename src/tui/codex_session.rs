@@ -38,6 +38,8 @@ pub(super) struct CodexSessionTab {
     pub(super) harness: InteractiveHarness,
     pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
     pub(super) acp_settings: Option<crate::acp::Session>,
+    pub(super) acp_settings_live: bool,
+    pub(super) resolve_acp_defaults: bool,
     pub(super) acp_edits: HarnessOptions,
     pub(super) steer: Option<mpsc::UnboundedSender<Steer>>,
     pub(super) active_options: Option<InteractiveLaunchOptions>,
@@ -100,6 +102,8 @@ impl CodexSessionTab {
             harness,
             project_environment,
             acp_settings: None,
+            acp_settings_live: false,
+            resolve_acp_defaults: false,
             acp_edits: HarnessOptions::default(),
             steer: None,
             active_options: None,
@@ -259,6 +263,7 @@ pub(super) enum CodexSessionEvent {
         session: crate::acp::Session,
     },
     Started {
+        persisted: tokio::sync::oneshot::Sender<Result<()>>,
         thread_id: String,
         requested_service_tier: String,
         effective_service_tier: Option<String>,
@@ -324,7 +329,21 @@ impl TuiApp {
         preset: InteractivePreset,
         strip: usize,
     ) {
-        let cwd = match codex_session_launch_dir(&self.target_input, &self.base_dir) {
+        self.create_chat_draft(harness, preset, strip, None);
+    }
+
+    pub(super) fn create_chat_draft(
+        &mut self,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        strip: usize,
+        origin: Option<Utf8PathBuf>,
+    ) {
+        let separate = origin.is_some();
+        let cwd = match origin
+            .map(Ok)
+            .unwrap_or_else(|| codex_session_launch_dir(&self.target_input, &self.base_dir))
+        {
             Ok(path) => path,
             Err(error) => {
                 self.error_message = Some(format!("{error:#}"));
@@ -336,7 +355,8 @@ impl TuiApp {
                 return None;
             };
             let state = self.chat_drafts.get(&tab.session_id)?;
-            (tab.is_draft
+            (!separate
+                && tab.is_draft
                 && tab.cwd == cwd
                 && tab.harness == harness
                 && state.interactive_preset == preset
@@ -439,7 +459,10 @@ impl TuiApp {
         };
         let output_buffer =
             shared_codex_session_output_buffer(tab_id, log_paths.markdown.clone(), app_tx.clone());
-        let acp_launch = (harness == InteractiveHarness::Antigravity).then(|| options.clone());
+        let mut replay = options.clone();
+        replay.submitted = Some(false);
+        replay.selections = Some(self.composer.active_target_config().harness_options());
+        let acp_launch = Some(replay);
         let session_title = interactive_session_title(harness, &options);
         let session_attachments = options.image_attachments.clone();
         let (options, prompt_snapshot) = match catalog_interactive_launch_options(&cwd, options) {
@@ -538,7 +561,10 @@ impl TuiApp {
         if tab.is_draft {
             return false;
         }
-        if tab.pending_first_send.is_some() {
+        if tab.pending_first_send.is_some()
+            && !options.compact
+            && !tab.active_options.as_ref().is_some_and(|o| o.compact)
+        {
             self.error_message = Some("Waiting for the first message to be sent".into());
             return true;
         }
@@ -555,22 +581,27 @@ impl TuiApp {
         let session_id = tab.session_id;
         let cwd = tab.cwd.clone();
         let is_running = tab.status.is_running();
-        if harness == InteractiveHarness::Antigravity
-            && tab.cancellation_token.is_cancelled()
-            && tab.active_turn_generation.is_some()
-        {
+        if tab.cancellation_token.is_cancelled() && tab.active_turn_generation.is_some() {
             self.error_message = Some(
-                "Antigravity is finishing the cancellation. Your prompt is still in the composer."
+                "The provider is finishing the cancellation. Your prompt is still in the composer."
                     .into(),
             );
             return true;
         }
         if harness == InteractiveHarness::Antigravity && (tab.thread_id.is_some() || is_running) {
-            options.harness_options.model = tab.acp_edits.model.clone();
-            options.harness_options.effort = tab.acp_edits.effort.clone();
+            if !tab.resolve_acp_defaults || tab.acp_edits.model.is_some() {
+                options.harness_options.model = tab.acp_edits.model.clone();
+            }
+            if !tab.resolve_acp_defaults || tab.acp_edits.effort.is_some() {
+                options.harness_options.effort = tab.acp_edits.effort.clone();
+            }
         }
-        let acp_launch = (harness == InteractiveHarness::Antigravity).then(|| options.clone());
-        let session_title = interactive_session_title(harness, &options);
+        let mut replay = options.clone();
+        replay.submitted = Some(false);
+        replay.selections = Some(self.composer.active_target_config().harness_options());
+        let acp_launch = Some(replay);
+        let session_title =
+            (!options.compact).then(|| interactive_session_title(harness, &options));
         let Some(record) = self
             .interactive_sessions
             .iter()
@@ -609,8 +640,8 @@ impl TuiApp {
             });
             return true;
         }
-        tab.acp_edits = HarnessOptions::default();
         if is_running {
+            tab.acp_edits = HarnessOptions::default();
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index);
             tab.follow_tail = true;
@@ -627,11 +658,20 @@ impl TuiApp {
             tab.markdown_log_path.clone(),
             app_tx.clone(),
         );
+        if !options.compact && tab.thread_id.is_some() {
+            tab.pending_first_send = Some(Box::new(PendingFirstSend {
+                draft: tab.as_ref().clone(),
+                prompt: self.composer.prompt.clone(),
+                images: self.composer.image_attachments.clone(),
+            }));
+        }
+        tab.resolve_acp_defaults = false;
+        tab.acp_edits = HarnessOptions::default();
         let launch = begin_codex_session_turn(tab_id, tab, options, turn_index);
         self.mark_interactive_session_running(
             session_id,
             tab_id,
-            Some(session_title),
+            session_title,
             session_attachments,
         );
         spawn_codex_session_turn(launch, app_tx.clone());
@@ -760,9 +800,7 @@ impl TuiApp {
         if tab.active_turn_generation != Some(turn_generation) {
             return;
         }
-        let event = if (tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some())
-            && tab.cancellation_token.is_cancelled()
-        {
+        let event = if tab.cancellation_token.is_cancelled() {
             match event {
                 CodexSessionEvent::Finished { .. } | CodexSessionEvent::Failed { .. } => {
                     CodexSessionEvent::Stopped
@@ -822,7 +860,32 @@ impl TuiApp {
             }
             CodexSessionEvent::PromptSent => {
                 let id = tab.session_id;
-                if let Some(pending) = tab.pending_first_send.take() {
+                let index = tab.active_turn_index;
+                let pending = tab.pending_first_send.take();
+                let cancel = tab.cancellation_token.clone();
+                let mark_submitted = |record: &mut InteractiveSessionRecord| {
+                    if let Some(launch) = record
+                        .turns
+                        .iter_mut()
+                        .find(|turn| Some(turn.index) == index)
+                        .and_then(|turn| turn.acp_launch.as_mut())
+                    {
+                        launch.submitted = Some(true);
+                    }
+                };
+                if tab.ask.is_none()
+                    && let Some(update) = self.update_interactive_session(id, mark_submitted)
+                    && let Err(error) = update.persistence
+                {
+                    cancel.cancel();
+                    // Keep the observed send for the terminal persistence attempt.
+                    if let Some(record) = self.interactive_sessions.iter_mut().find(|r| r.id == id)
+                    {
+                        mark_submitted(record);
+                    }
+                    self.error_message = Some(format!("Cannot save submission: {error:#}"));
+                }
+                if let Some(pending) = pending {
                     self.finish_first_send(id, *pending);
                 }
             }
@@ -836,8 +899,10 @@ impl TuiApp {
                     tab.thread_id = Some(session.session_id.clone());
                 }
                 tab.acp_settings = Some(session);
+                tab.acp_settings_live = true;
             }
             CodexSessionEvent::Started {
+                persisted,
                 thread_id,
                 requested_service_tier,
                 effective_service_tier,
@@ -845,16 +910,29 @@ impl TuiApp {
                 let session_id = tab.session_id;
                 let turn_index = tab.active_turn_index;
                 if tab.ask.is_none() {
-                    tab.thread_id = Some(thread_id);
+                    tab.thread_id = Some(thread_id.clone());
                 }
                 tab.status = CodexSessionStatus::Running;
-                self.mark_interactive_session_turn_running(session_id, turn_index, turn_generation);
-                self.mark_interactive_session_turn_service_tiers(
-                    session_id,
-                    turn_index,
-                    Some(requested_service_tier),
-                    effective_service_tier,
-                );
+                let result = self
+                    .update_interactive_session(session_id, |record| {
+                        record.mark_turn_running(turn_index, turn_generation);
+                        record.update_turn_service_tiers(
+                            turn_index,
+                            Some(requested_service_tier),
+                            effective_service_tier,
+                        );
+                        if let Some(launch) = record
+                            .turns
+                            .iter_mut()
+                            .find(|t| Some(t.index) == turn_index)
+                            .and_then(|t| t.acp_launch.as_mut())
+                        {
+                            launch.native_thread = Some(thread_id);
+                        }
+                    })
+                    .context("Missing interactive session")
+                    .and_then(|update| update.persistence);
+                let _ = persisted.send(result);
             }
             CodexSessionEvent::ServiceTierUpdated {
                 effective_service_tier,
@@ -936,7 +1014,11 @@ impl TuiApp {
                 let tab = self.codex_session_tab_mut_by_id(tab_id).unwrap();
                 let continuation = app_tx.filter(|_| !tab.queued_turns.is_empty()).map(|_| {
                     let next_options = &tab.queued_turns[0];
-                    let session_title = interactive_session_title(tab.harness, next_options);
+                    let session_title = if next_options.compact {
+                        String::new()
+                    } else {
+                        interactive_session_title(tab.harness, next_options)
+                    };
                     let session_attachments = next_options.image_attachments.clone();
                     (tab_id, session_title, session_attachments)
                 });
@@ -1020,7 +1102,9 @@ impl TuiApp {
         let Some(pending) = tab.pending_first_send.take() else {
             return;
         };
+        let generation = tab.turn_generation;
         *tab = pending.draft;
+        tab.turn_generation = generation;
         let draft_id = tab.session_id;
         if let Some((active, _)) = &mut self.chat_composer
             && *active == id
@@ -1029,7 +1113,9 @@ impl TuiApp {
         } else if let Some(state) = self.chat_drafts.remove(&id) {
             self.chat_drafts.insert(draft_id, state);
         }
-        self.detach_interactive_session_live_tab(id);
+        if draft_id != id {
+            self.detach_interactive_session_live_tab(id);
+        }
     }
 
     fn finish_first_send(&mut self, id: Uuid, pending: PendingFirstSend) {
@@ -2010,7 +2096,7 @@ fn begin_codex_session_turn(
         append_codex_session_semantic_event(tab, event);
     }
     tab.active_options = Some(options.clone());
-    let steer = Some({
+    let steer = (!options.compact).then(|| {
         let (tx, rx) = mpsc::unbounded_channel();
         tab.steer = Some(tx);
         rx
@@ -2240,15 +2326,19 @@ async fn run_codex_session_turn(
         state_dir,
         thread_id,
         mut options,
+        project_environment,
         cancellation_token,
         codex_process_owner,
         output_buffer,
         log_paths,
         ..
     } = launch;
+    let reopening = ask.is_none() && thread_id.is_some() && codex_process_owner.is_none();
     let codex_process_owner = match codex_process_owner {
         Some(owner) => owner,
-        None => CodexProcessPool::global().acquire_owner(&cwd)?,
+        None => {
+            CodexProcessPool::global().acquire_owner_with_environment(&cwd, project_environment)?
+        }
     };
     let pool = codex_process_owner.pool()?;
     let mut client = pool.checkout_owned(codex_process_owner.clone()).await?;
@@ -2272,9 +2362,6 @@ async fn run_codex_session_turn(
         .unwrap_or_default()
     };
     let mut usage_tracker = CodexUsageTracker::seeded_from(&prior_request_usage);
-    if let Some(event) = launch_prompt_marker(identity.turn_generation, &options) {
-        log_writer.write_semantic_event(&event)?;
-    }
     push_codex_session_output(
         &output_buffer,
         identity.turn_generation,
@@ -2286,6 +2373,8 @@ async fn run_codex_session_turn(
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
     let resumed = if let Some(thread_id) = thread_id {
+        const RESUME_FAILURE: &str =
+            "Cannot resume the saved Codex thread in this directory. Use /fresh or /clear.";
         let service_tier = options.harness_options.codex_speed().wire_value();
         let mut params =
             json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier});
@@ -2302,8 +2391,10 @@ async fn run_codex_session_turn(
             .await
         {
             Ok(response)
-                if ask.is_none()
-                    || (response.pointer("/thread/id").and_then(Value::as_str)
+                if (!reopening
+                    || response.get("cwd").is_some()
+                    || response.pointer("/thread/cwd").is_some())
+                    && (response.pointer("/thread/id").and_then(Value::as_str)
                         == Some(&thread_id)
                         && [response.get("cwd"), response.pointer("/thread/cwd")]
                             .into_iter()
@@ -2316,11 +2407,14 @@ async fn run_codex_session_turn(
             {
                 Some((thread_id, response))
             }
+            Ok(_) if ask.is_none() => bail!(RESUME_FAILURE),
+            Err(error) if ask.is_none() => {
+                return Err(codex_thread_failure(error, &options).context(RESUME_FAILURE));
+            }
             Err(error)
-                if ask.is_none()
-                    || error
-                        .downcast_ref::<crate::codex_app_server::CodexAppServerMethodRejected>()
-                        .is_some_and(|rejection| !rejection.thread_unavailable) =>
+                if error
+                    .downcast_ref::<crate::codex_app_server::CodexAppServerMethodRejected>()
+                    .is_some_and(|rejection| !rejection.thread_unavailable) =>
             {
                 return Err(codex_thread_failure(error, &options));
             }
@@ -2363,17 +2457,28 @@ async fn run_codex_session_turn(
     };
     let effective_service_tier = effective_service_tier_from_value(&thread_response);
     set_codex_session_usage_context(&mut usage_tracker, &thread_response, &options);
-    let _ = app_tx.send(codex_session_event_message(
-        identity,
-        CodexSessionEvent::Started {
-            thread_id: thread_id.clone(),
-            requested_service_tier: requested_service_tier.clone(),
-            effective_service_tier: effective_service_tier.clone(),
-        },
-    ));
+    let (persisted, receipt) = tokio::sync::oneshot::channel();
+    app_tx
+        .send(codex_session_event_message(
+            identity,
+            CodexSessionEvent::Started {
+                persisted,
+                thread_id: thread_id.clone(),
+                requested_service_tier: requested_service_tier.clone(),
+                effective_service_tier: effective_service_tier.clone(),
+            },
+        ))
+        .context("session owner closed")?;
+    receipt
+        .await
+        .context("native thread persistence interrupted")?
+        .context("Cannot save native thread")?;
     if cancellation_token.is_cancelled() {
         let _ = log_writer.flush();
         return Ok(CodexSessionTurnOutcome::Stopped);
+    }
+    if let Some(event) = launch_prompt_marker(identity.turn_generation, &options) {
+        log_writer.write_semantic_event(&event)?;
     }
     // Once turn/start is sent the provider may already be processing it.
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
@@ -2397,10 +2502,16 @@ async fn run_codex_session_turn(
     if let Some(id) = fallback {
         steering::save_delivery(&app_tx, identity, id, Delivery::Dispatched).await?;
     }
-    let turn = client
-        .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
-        .await
-        .map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
+    let turn = if options.compact {
+        client
+            .compact_start(thread_id.clone(), CODEX_SESSION_METHOD_TIMEOUT)
+            .await
+    } else {
+        client
+            .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
+            .await
+    }
+    .map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
     if let Some(id) = fallback
         && let Err(error) = steering::save_delivery(&app_tx, identity, id, Delivery::Queued).await
     {
@@ -2550,6 +2661,15 @@ fn persist_codex_session_terminal_success(
     usage: StepUsageMetrics,
     request_usage: Vec<RequestUsageRecord>,
 ) -> Result<CodexSessionEvent> {
+    if context.options.compact && usage.context_window_compactions == 0 {
+        let event = crate::artifacts::TranscriptEvent::agent("\n\nCompaction unconfirmed\n\n");
+        log_writer.write_semantic_event(&event)?;
+        push_codex_session_semantic_event(
+            context.output_buffer,
+            context.identity.turn_generation,
+            event,
+        );
+    }
     log_writer
         .flush()
         .context("flushing retained Codex session output before terminal checkpoint")?;
@@ -2762,6 +2882,11 @@ async fn wait_for_codex_session_turn(
         }
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
+                if params.get("threadId").is_some_and(|id| id != thread_id)
+                    || params.get("turnId").is_some_and(|id| id != turn_id)
+                {
+                    continue;
+                }
                 if let Some(evidence) = &mut context.evidence {
                     evidence.observe(&method, &params, thread_id, turn_id);
                 }
@@ -2809,9 +2934,10 @@ async fn wait_for_codex_session_turn(
                 if let Some(key) =
                     compaction_notice_tracker.observe_notification(method.as_str(), &params)
                 {
-                    if key.matches(thread_id, turn_id) {
-                        progress(crate::agent_progress::Update::Context(None));
+                    if !key.matches(thread_id, turn_id) {
+                        continue;
                     }
+                    progress(crate::agent_progress::Update::Context(None));
                     let event = key.into_transcript_notice();
                     log_writer.write_semantic_event(&event)?;
                     push_codex_session_semantic_event(
@@ -3241,6 +3367,9 @@ pub(super) fn launch_prompt_marker(
     generation: u64,
     options: &InteractiveLaunchOptions,
 ) -> Option<crate::artifacts::TranscriptEvent> {
+    if options.compact {
+        return None;
+    }
     codex_session_prompt_marker_event(generation, &options.prompt).or_else(|| {
         let skill = options.skill.as_deref()?;
         codex_session_prompt_marker_event(generation, &format!("${skill}"))
@@ -3775,6 +3904,10 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             prompt: prompt.to_owned(),
             skill: None,
             preset: InteractivePreset::Default,

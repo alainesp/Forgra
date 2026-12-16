@@ -182,6 +182,11 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
+    CompactStart {
+        thread_id: String,
+        timeout: Duration,
+        reply: CodexWorkerReply<Value>,
+    },
     TurnStart {
         params: Value,
         timeout: Duration,
@@ -245,6 +250,7 @@ impl CodexProcessPool {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_owner(
         self: &Arc<Self>,
         cwd: &Utf8Path,
@@ -568,6 +574,19 @@ impl CodexPooledClient {
     ) -> Result<Value> {
         self.call(|reply| CodexWorkerCommand::ThreadUnsubscribe {
             thread_id: thread_id.to_owned(),
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn compact_start(
+        &mut self,
+        thread_id: String,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call(|reply| CodexWorkerCommand::CompactStart {
+            thread_id,
             timeout,
             reply,
         })
@@ -915,6 +934,20 @@ impl CodexWorker {
                     self.client_mut()
                         .await?
                         .thread_unsubscribe(&thread_id, timeout)
+                        .await
+                }
+                .await;
+                send_worker_reply(reply, result);
+            }
+            CodexWorkerCommand::CompactStart {
+                thread_id,
+                timeout,
+                reply,
+            } => {
+                let result = async {
+                    self.client_mut()
+                        .await?
+                        .compact_start(thread_id, timeout)
                         .await
                 }
                 .await;
@@ -1274,8 +1307,23 @@ fn main() {
                     stdout.flush().unwrap();
                     continue;
                 }
+                "session/resume" | "session/new" if std::path::Path::new("plan-mode").exists()=>"{\"sessionId\":\"saved\",\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"}]}}",
                 "session/resume" | "session/new"=>"{\"sessionId\":\"saved\"}",
                 "thread/resume" if line.contains("ultrafast")=>"{\"thread\":{\"id\":\"saved\"},\"serviceTier\":\"priority\"}",
+                "thread/compact/start"=>{
+                    stdout.write_all(b"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"compact\"}}}\n").unwrap();
+                    if !std::path::Path::new("unconfirmed").exists(){
+                        stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"compact\",\"item\":{\"id\":\"ctx\",\"type\":\"contextCompaction\"}}}\n").unwrap();
+                    }
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"compact\",\"status\":\"completed\"}}}\n").unwrap();
+                    "{}"
+                }
+                "thread/resume" if std::path::Path::new("report-cwd").exists()=>{
+                    let cwd=json_string(env::current_dir().unwrap().to_str().unwrap());
+                    write_response(&mut stdout,&id,&format!("{{\"thread\":{{\"id\":\"saved\",\"cwd\":{cwd}}}}}"));
+                    stdout.flush().unwrap();
+                    continue;
+                }
                 "thread/resume" | "thread/start"=>"{\"thread\":{\"id\":\"saved\"}}",
                 "session/prompt" | "turn/start" if line.contains("disconnect")=>return,
                 "session/prompt" if line.contains("clarification") => {
@@ -1308,6 +1356,9 @@ fn main() {
                     "{}"
                 }
                 "session/prompt"=>{
+                    if let Ok(status) = std::fs::read_to_string("compact-status") {
+                        writeln!(stdout,"{{\"method\":\"session/update\",\"params\":{{\"sessionId\":\"saved\",\"update\":{{\"sessionUpdate\":\"compaction_update\",\"status\":{},\"compactionId\":\"maintenance\"}}}}}}",json_string(&status)).unwrap();
+                    }
                     stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ACP reply\"}}}}\n").unwrap();
                     "{\"stopReason\":\"end_turn\"}"
                 }
@@ -1337,6 +1388,9 @@ fn main() {
             };
             if !reply.is_empty(){
                 write_response(&mut stdout,&id,reply);
+                if method == "session/resume" && std::path::Path::new("advertise-compact").exists() {
+                    stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"compact\"}]}}}\n").unwrap();
+                }
                 stdout.flush().unwrap();
                 continue;
             }

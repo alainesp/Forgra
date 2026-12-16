@@ -352,6 +352,34 @@ impl AntigravityLimits {
 }
 
 impl TuiApp {
+    pub(in crate::tui) fn sync_provider_readiness(&mut self) {
+        if let Some(h) = self
+            .doctor_report
+            .as_mut()
+            .and_then(|r| r.harnesses.iter_mut().find(|h| h.name == "antigravity"))
+        {
+            h.auth = match self.agy_limits.error.as_deref() {
+                Some(e) if e.contains("sign-in") || e.contains("trust") => e.to_owned(),
+                None if self.agy_limits.sample.is_some() => "signed in (agy usage)".into(),
+                _ => "account unknown".into(),
+            };
+        }
+        if !self.agy_limits.pending {
+            self.sync_onboarding_harnesses_from_doctor();
+        }
+    }
+
+    pub(in crate::tui) fn refresh_provider_account(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        shutdown: &CancellationToken,
+    ) {
+        if self.owns_workspace() && !self.agy_limits.pending {
+            self.agy_limits.next_refresh = None;
+            self.request_agy_limits(tx, Instant::now(), shutdown, true);
+        }
+    }
+
     pub(in crate::tui) fn service_antigravity_limits(
         &mut self,
         tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -370,6 +398,15 @@ impl TuiApp {
             }
             return false;
         }
+        self.request_agy_limits(tx, now, shutdown, direct)
+    }
+    fn request_agy_limits(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+        shutdown: &CancellationToken,
+        direct: bool,
+    ) -> bool {
         if !self.agy_limits.begin_refresh(direct, now) {
             return false;
         }

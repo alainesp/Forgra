@@ -270,7 +270,7 @@ impl TuiApp {
             TuiMessage::DoctorFinished(report) => {
                 self.doctor_report = Some(report);
                 self.doctor_pending = false;
-                self.sync_onboarding_harnesses_from_doctor();
+                self.sync_provider_readiness();
             }
             TuiMessage::Task(message) => self.handle_task_message(message, app_tx),
             TuiMessage::QueueFinished { result } => {
@@ -693,6 +693,7 @@ impl TuiApp {
     fn handle_refresh_message(&mut self, message: TuiRefreshMessage) {
         match message {
             TuiRefreshMessage::ModelCatalog(refresh) => {
+                self.fresh_catalogs = refresh.fresh;
                 self.model_catalog = refresh.catalog;
                 self.model_catalog_pending = false;
                 self.model_catalog_warning = if refresh.warnings.is_empty() {
@@ -704,9 +705,11 @@ impl TuiApp {
                     self.status_message = Some("model catalog refreshed".to_owned());
                 }
             }
-            TuiRefreshMessage::AntigravityLimits(result) => self
-                .agy_limits
-                .finish(result, OffsetDateTime::now_utc().unix_timestamp()),
+            TuiRefreshMessage::AntigravityLimits(result) => {
+                self.agy_limits
+                    .finish(result, OffsetDateTime::now_utc().unix_timestamp());
+                self.sync_provider_readiness();
+            }
             TuiRefreshMessage::BankedResetOutcome(message) => {
                 self.banked_reset_message = Some(message)
             }

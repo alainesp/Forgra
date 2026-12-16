@@ -6706,6 +6706,7 @@ fn speed_pickers_inherit_clear_and_downgrade_only_on_model_edits() {
     ];
     app.handle_tui_message_with_sender(
         TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(CatalogRefresh {
+            fresh: vec![HarnessKind::Codex],
             catalog,
             warnings: Vec::new(),
         })),
@@ -29482,6 +29483,22 @@ fn onboarding_setup_keys_focus_harnesses_disable_primary_and_advance() {
 }
 
 #[test]
+fn onboarding_harness_refresh_preserves_edited_tests() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let mut report = onboarding_harness_report(true, true);
+    app.handle_tui_message(TuiMessage::DoctorFinished(report.clone()));
+    let wizard = app.onboarding.as_mut().unwrap();
+    wizard.step = OnboardingStep::Tests;
+    wizard.test_commands = vec![vec!["custom".into()]];
+    report.harnesses[1].auth = "signed in".into();
+    app.handle_tui_message(TuiMessage::DoctorFinished(report));
+    let wizard = app.onboarding.unwrap();
+    assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
+    assert_eq!(wizard.test_commands, vec![vec!["custom"]]);
+}
+
+#[test]
 fn onboarding_project_tests_render_explicit_harness_status() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
@@ -36608,6 +36625,65 @@ fn settings_editor_popovers_are_unlabeled_and_highlight_matching_values() {
 }
 
 #[test]
+fn model_picker_provider_warnings_reach_workflow_and_role_entries() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let mut report = onboarding_harness_report(true, true);
+    for h in &mut report.harnesses {
+        h.auth = "sign in with codex login".into();
+    }
+    app.doctor_report = Some(report);
+    app.fresh_catalogs.push(HarnessKind::Codex);
+    let custom = picker_entries_for_models(HarnessKind::Codex, vec![], ["custom".into()]);
+    let entries = app.with_model_status(&app.model_catalog, HarnessKind::Codex, None, custom);
+    assert!(
+        entries
+            .last()
+            .unwrap()
+            .label
+            .starts_with("(saved, codex login)")
+    );
+    let workflow = &app.composer.workflow_id;
+    let graph = app.workflow_graph_for_id(workflow).unwrap();
+    let git = graph.step("git").unwrap();
+    let _guard = super::guarded_fs::forbid_io();
+    let other = app.state_dir.join("other");
+    app.workflow_target_git_root = Some(other.clone());
+    let fallback = app.workflow_model_entries_for_step(workflow, git);
+    assert!(
+        fallback
+            .iter()
+            .any(|e| !e.value.is_empty() && e.label.starts_with("(built-in,"))
+    );
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: other,
+        config: Default::default(),
+        catalog: HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Codex,
+                crate::harness_catalog::parse_codex_debug_models(r#"[{"id":"external"}]"#).unwrap(),
+            )]),
+        },
+    });
+    let external = app.workflow_model_entries_for_step(workflow, git);
+    assert!(
+        external
+            .iter()
+            .any(|e| e.value == "external" && e.label.starts_with("(cached,"))
+    );
+    for entries in [
+        app.workflow_model_entries_for_step(workflow, graph.step("git").unwrap()),
+        app.settings_model_entries(HarnessRole::Git),
+    ] {
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(entry.label.contains("codex login"));
+            assert!(!entry.value.contains("codex login"));
+        }
+    }
+}
+
+#[test]
 fn model_picker_labels_preserve_values_and_check_presets_for_collisions() {
     let model = HarnessModel {
         value: "gpt-5.5".to_owned(),
@@ -36799,6 +36875,7 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Archived Tasks",
             "Charts",
             "Queue",
+            "Refresh providers",
             "Doctor",
             "Settings",
             "Harness Limits",
@@ -44781,6 +44858,115 @@ fn chat_draft_git_prefill_is_delivered_to_dashboard() {
 }
 
 #[test]
+fn chat_draft_clear_preserves_busy_codex_and_fresh_replays() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("original".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.composer.set_prompt("/clear".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert_ne!(app.active_pane_tab_id(), Some(id));
+    assert!(app.focused_chat().unwrap().is_draft);
+    assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+    app.activate_tab_by_id(id);
+    assert!(app.focused_chat().unwrap().status.is_running());
+    app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("/fresh".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert_eq!(app.captured_chat_launches.unwrap()[1].prompt, "original");
+}
+
+#[test]
+fn chat_draft_fresh_and_compact_preserve_input_on_preflight_failure() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("original".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+    let launch = app.interactive_sessions[0].turns[0]
+        .acp_launch
+        .as_mut()
+        .unwrap();
+    launch.skill = Some("missing-forgra-test-skill".into());
+    app.composer.set_prompt("/fresh".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("skill unavailable")
+    );
+    assert_eq!(app.composer.prompt, "/fresh");
+    fs::write(forgra_root(&root).join("config.json"), "{").unwrap();
+    app.composer.set_prompt("/compact".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("config.json")
+    );
+    assert_eq!(app.composer.prompt, "/compact");
+    assert_eq!(app.interactive_sessions[0].turns.len(), 1);
+    assert_eq!(app.captured_chat_launches.unwrap().len(), 1);
+}
+
+#[test]
+fn chat_draft_fresh_rechecks_image_support() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+        .unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+    app.model_catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(
+            HarnessKind::Codex,
+            crate::harness_catalog::parse_codex_debug_models(
+                r#"[{"id":"text-only","inputModalities":["text"]}]"#,
+            )
+            .unwrap(),
+        )]),
+    };
+    app.composer.active_target_config_mut().model = Some("text-only".into());
+    app.composer.set_prompt("/fresh".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(app.error_message.as_deref().unwrap().contains("text-only"));
+    app.composer.active_target_config_mut().model = None;
+    app.model_catalog = HarnessCatalog::with_static_fallbacks();
+    let image = &app.interactive_sessions[0]
+        .last_replay()
+        .unwrap()
+        .image_attachments[0];
+    fs::write(&image.path, []).unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("attachment unavailable")
+    );
+    assert_eq!(app.composer.prompt, "/fresh");
+    assert_eq!(app.captured_chat_launches.unwrap().len(), 1);
+}
+
+#[test]
 fn chat_draft_fresh_inherits_originating_preset() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
@@ -49931,6 +50117,10 @@ fn composer_model_popover_accepts_modifier_bearing_printable_chars() {
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
         prompt: String::new(),
         skill: None,
         preset: InteractivePreset::Default,
@@ -49968,6 +50158,10 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             prompt: String::new(),
             skill: None,
             preset: InteractivePreset::Default,
@@ -49989,6 +50183,10 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
         prompt: String::new(),
         skill: None,
         preset: InteractivePreset::Plan,
@@ -49996,6 +50194,10 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         image_attachments: Vec::new(),
     };
     let review = InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
         preset: InteractivePreset::Review,
         harness_options: HarnessOptions {
             effort: Some("medium".to_owned()),
@@ -50029,6 +50231,10 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
         prompt: "inspect".to_owned(),
         skill: None,
         preset: InteractivePreset::Default,
@@ -50185,6 +50391,10 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             prompt: "inspect changes".to_owned(),
             skill: None,
             preset: InteractivePreset::Plan,
@@ -50202,6 +50412,10 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             prompt: String::new(),
             skill: None,
             preset: InteractivePreset::Review,
@@ -50320,6 +50534,10 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(app.error_message.take().unwrap().contains(setting));
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
+            compact: false,
+            selections: None,
+            native_thread: None,
+            submitted: None,
             preset: InteractivePreset::Default,
             prompt: "hello".to_owned(),
             skill: None,
@@ -55118,6 +55336,94 @@ fn steering_interruption_reopens_image_only_as_a_new_codex_draft() {
     );
 }
 
+#[tokio::test]
+async fn failed_native_identity_save_blocks_turn_start() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.open_native_chat(
+        InteractiveHarness::Codex,
+        codex_launch_options("first"),
+        &tx,
+        None,
+    );
+    let metadata = interactive_session_metadata_path(&root, app.focused_chat().unwrap().session_id);
+    let fault = set_before_persist_fault_hook(move |path| {
+        if path == metadata.as_std_path() {
+            anyhow::bail!("identity write failed");
+        }
+        Ok(())
+    });
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    drop(fault);
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    assert!(log.contains("thread/start"));
+    assert!(!log.contains("turn/start"));
+}
+
+#[test]
+fn failed_prompt_save_stops_late_completion_and_queue() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("initial".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::Started {
+            persisted: tokio::sync::oneshot::channel().0,
+            thread_id: "saved".into(),
+            requested_service_tier: "standard".into(),
+            effective_service_tier: None,
+        },
+    );
+    app.composer.set_prompt("/compact".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let tab = app.focused_chat().unwrap();
+    assert_eq!(tab.queued_turns.len(), 1);
+    let generation = tab.turn_generation;
+    let turn_index = tab.active_turn_index.unwrap();
+    let metadata = interactive_session_metadata_path(&root, tab.session_id);
+    let fault = set_before_persist_fault_hook(move |path| {
+        if path == metadata.as_std_path() {
+            anyhow::bail!("submission write failed");
+        }
+        Ok(())
+    });
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    drop(fault);
+    assert!(
+        app.focused_chat()
+            .unwrap()
+            .cancellation_token
+            .is_cancelled()
+    );
+    app.handle_codex_session_event_with_sender(
+        id,
+        generation,
+        CodexSessionEvent::Finished {
+            effective_effort: None,
+            turn_index,
+            requested_model: None,
+            usage: StepUsageMetrics::default(),
+            request_usage: Vec::new(),
+            completed_at: OffsetDateTime::now_utc(),
+        },
+        Some(&tx),
+    );
+    assert!(!app.focused_chat().unwrap().status.is_running());
+    let records = load_interactive_sessions(&root).unwrap();
+    assert_eq!(records[0].status, InteractiveSessionStatus::Killed);
+    assert_eq!(records[0].last_replay().unwrap().prompt, "initial");
+}
+
 #[test]
 fn steering_resolution_failure_persists_recoverable_input() {
     let (_temp, root) = temp_root();
@@ -55238,6 +55544,9 @@ fn steering_survives_stop_and_picker_protects_draft() {
             record.turns[0].steering[0].status = status;
             record.turns[0].steering[0].fallback_turn = Some(record.turns[1].index);
             record.turns[1].status = InteractiveSessionTurnStatus::Running;
+            record.turns[1].turn_generation = Some(2);
+            record.turns[1].acp_launch = Some(record.turns[0].steering[0].launch.clone());
+            assert_eq!(record.last_replay().unwrap().prompt, "initial");
             record.mark_terminal(InteractiveSessionStatus::Failed);
             assert_eq!(record.turns[0].steering[0].status, expected);
         }
@@ -55256,6 +55565,342 @@ fn steering_survives_stop_and_picker_protects_draft() {
         app.handle_key(enter, &tx, &logs).unwrap();
         assert_eq!(app.composer.prompt, "recover me");
     }
+}
+
+#[tokio::test]
+async fn acp_compact_requires_advertisement_and_skips_plan_wrapping() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut first = codex_launch_options("first");
+    first.preset = InteractivePreset::Plan;
+    fs::write(root.join("plan-mode"), "").unwrap();
+    app.open_native_chat(InteractiveHarness::Antigravity, first, &tx, None);
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    app.composer.interactive_preset = InteractivePreset::Plan;
+    app.composer.set_prompt("/compact".into());
+    app.submit_slash_command(&tx, &logs).unwrap();
+    assert!(app.error_message.is_some());
+    assert_eq!(app.composer.prompt, "/compact");
+    app.focused_acp_session_mut()
+        .unwrap()
+        .acp_settings
+        .as_mut()
+        .unwrap()
+        .commands = json!([{"name":"compact"}]);
+    fs::write(root.join("advertise-compact"), "").unwrap();
+    app.submit_slash_command(&tx, &logs).unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    let prompts = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["method"] == "session/prompt")
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1]["params"]["prompt"][0]["text"], "/compact");
+
+    let session_id = app.focused_chat().unwrap().session_id;
+    let path = interactive_session_metadata_path(&root, session_id).with_file_name("acp.json");
+    let mut saved: crate::acp::Session = crate::artifacts::read_json(&path).unwrap();
+    saved.last_session_usd = Some(1.25);
+    write_json(&path, &saved).unwrap();
+    fs::remove_file(root.join("advertise-compact")).unwrap();
+    app.composer.set_prompt("/compact".into());
+    app.submit_slash_command(&tx, &logs).unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("does not advertise")
+    );
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    assert_eq!(log.matches("session/prompt").count(), 2);
+    let mut saved: crate::acp::Session = crate::artifacts::read_json(&path).unwrap();
+    assert_eq!(saved.last_session_usd, Some(1.25));
+    saved.session_id = "expired".into();
+    write_json(&path, &saved).unwrap();
+    app.error_message = None;
+    app.focus_pane = FocusPane::Composer;
+    let edits = &mut app.focused_acp_session_mut().unwrap().acp_edits;
+    edits.model = Some("selected".into());
+    edits.effort = Some("high".into());
+    app.composer.set_prompt("retain on resume failure".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert_eq!(app.composer.prompt, "retain on resume failure");
+    let edits = &app.focused_acp_session().unwrap().acp_edits;
+    assert_eq!(edits.model.as_deref(), Some("selected"));
+    assert_eq!(edits.effort.as_deref(), Some("high"));
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|e| e.contains("/fresh")),
+        "{:?}",
+        app.error_message
+    );
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    assert_eq!(log.matches("session/prompt").count(), 2);
+
+    drop(app);
+    write_forgra_config(
+        &root,
+        r#"{"harness_profiles":{"chat":{"harness":"agy","model":"Gemini 3.5 Flash","effort":"Medium"}},"roles":{"implement":"chat"}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+    app.interactive_sessions[0].composer_settings =
+        Some((InteractivePreset::Default, HarnessOptions::default()));
+    app.open_interactive_session_card(session_id);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("try new defaults".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let launch = &app
+        .focused_chat()
+        .unwrap()
+        .active_options
+        .as_ref()
+        .unwrap()
+        .harness_options;
+    assert_eq!(launch.model.as_deref(), Some("Gemini 3.5 Flash"));
+    assert_eq!(launch.effort.as_deref(), Some("Medium"));
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+}
+
+#[tokio::test]
+async fn acp_compact_failure_stops_follow_up() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for status in ["failed", "cancelled"] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        let mut first = codex_launch_options("first");
+        first.preset = InteractivePreset::Plan;
+        fs::write(root.join("plan-mode"), "").unwrap();
+        app.open_native_chat(InteractiveHarness::Antigravity, first, &tx, None);
+        while app.focused_chat().unwrap().status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        app.composer.interactive_preset = InteractivePreset::Plan;
+        app.focused_acp_session_mut()
+            .unwrap()
+            .acp_settings
+            .as_mut()
+            .unwrap()
+            .commands = json!([{"name":"compact"}]);
+        fs::write(root.join("advertise-compact"), "").unwrap();
+        fs::write(root.join("compact-status"), status).unwrap();
+        app.focus_pane = FocusPane::Composer;
+        for prompt in ["/compact", "must stay unsent"] {
+            app.composer.set_prompt(prompt.into());
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+        assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+        while app.focused_chat().unwrap().status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        assert!(
+            app.error_message
+                .as_deref()
+                .is_some_and(|e| e.contains(status)),
+            "{:?}",
+            app.error_message
+        );
+        let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        assert_eq!(requests.matches("session/prompt").count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn codex_reopen_compact_and_queue() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_native_chat(
+        InteractiveHarness::Codex,
+        codex_launch_options("first"),
+        &tx,
+        None,
+    );
+    let session = app.focused_chat().unwrap().session_id;
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("/compact".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.interactive_sessions[0].turns.len(), 2);
+    assert_eq!(
+        app.interactive_sessions[0].turns[1]
+            .usage
+            .context_window_compactions,
+        1
+    );
+    let live = app.focused_chat().unwrap();
+    assert!(live.codex_process_owner.is_some());
+    let id = app.active_pane_tab_id().unwrap();
+    app.codex_session_tab_mut_by_id(id).unwrap().thread_id = Some("expired".into());
+    app.composer.set_prompt("live editable".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert_eq!(app.composer.prompt, "live editable");
+    assert!(app.error_message.as_deref().unwrap().contains("/fresh"));
+    app.composer.interactive_preset = InteractivePreset::Review;
+    app.composer.active_target_config_mut().model = Some("changed".into());
+    app.persist_composer_config();
+    drop(app);
+    let log = root.join("requests.jsonl");
+    let before = fs::read(&log).unwrap();
+    let mut app = test_app(root.clone());
+    app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+    app.open_interactive_session_card(session);
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+    assert_eq!(
+        app.composer.active_target_config().model.as_deref(),
+        Some("changed")
+    );
+    app.composer.interactive_preset = InteractivePreset::Default;
+    app.composer.active_target_config_mut().model = None;
+    assert_eq!(fs::read(&log).unwrap(), before);
+    assert_eq!(
+        app.focused_chat().unwrap().thread_id.as_deref(),
+        Some("saved")
+    );
+    fs::write(root.join("report-cwd"), "").unwrap();
+    fs::write(root.join("unconfirmed"), "").unwrap();
+    app.focus_pane = FocusPane::Composer;
+    for prompt in ["/compact", "follow up"] {
+        app.composer.set_prompt(prompt.into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(app.composer.prompt.is_empty());
+    }
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert!(
+        app.focused_chat()
+            .unwrap()
+            .semantic_transcript
+            .iter()
+            .any(|event| event.body().contains("Compaction unconfirmed"))
+    );
+    drop(app);
+    let mut app = test_app(root.clone());
+    app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+    app.open_interactive_session_card(session);
+    app.focus_pane = FocusPane::Composer;
+    assert!(
+        app.focused_chat()
+            .unwrap()
+            .semantic_transcript
+            .iter()
+            .any(|event| {
+                matches!(event, crate::artifacts::TranscriptEvent::Agent { .. })
+                    && event.body().contains("Compaction unconfirmed")
+            })
+    );
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 140, 42);
+            assert!(text.contains("Compaction unconfirmed"), "{text}");
+        }
+    }
+    let requests = fs::read_to_string(&log).unwrap();
+    assert_eq!(requests.matches("thread/compact/start").count(), 2);
+    assert_eq!(requests.matches("turn/start").count(), 2);
+    assert_eq!(requests.matches("thread/start").count(), 1);
+    app.codex_session_tab_mut_by_id(app.active_pane_tab_id().unwrap())
+        .unwrap()
+        .thread_id = Some("expired".into());
+    app.composer.set_prompt("keep editable".into());
+    let id = app.active_pane_tab_id().unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let cancelled = app.focused_chat().unwrap().turn_generation;
+    app.stop_codex_session_turn(id);
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(app.focused_chat().unwrap().turn_generation > cancelled);
+    app.handle_codex_session_event_with_sender(
+        id,
+        cancelled,
+        CodexSessionEvent::Stopped,
+        Some(&tx),
+    );
+    assert!(app.focused_chat().unwrap().status.is_running());
+    while app.focused_chat().unwrap().status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert_eq!(app.composer.prompt, "keep editable");
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("/fresh"))
+    );
+    let log = fs::read_to_string(&log).unwrap();
+    assert_eq!(log.matches("turn/start").count(), 2);
+    assert_eq!(log.matches("thread/start").count(), 1);
+    let transcript = app.interactive_sessions[0].transcript_path.clone().unwrap();
+    fs::write(&transcript, "<!-- forgra:transcript-v2 {} -->").unwrap();
+    drop(app);
+    let mut app = test_app(root.clone());
+    app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+    app.open_interactive_session_card(session);
+    assert!(app.focused_chat().is_none());
+    assert!(
+        app.error_message
+            .unwrap()
+            .contains("unsupported transcript")
+    );
 }
 
 #[tokio::test]
@@ -59174,6 +59819,8 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         steer: None,
         active_options: None,
         acp_settings: None,
+        acp_settings_live: false,
+        resolve_acp_defaults: false,
         acp_edits: HarnessOptions::default(),
         session_id: uuid::Uuid::new_v4(),
         title: title.to_owned(),
@@ -59207,6 +59854,10 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
         prompt: prompt.to_owned(),
         skill: None,
         preset: InteractivePreset::Default,
@@ -63644,6 +64295,10 @@ fn live_antigravity_native_chat_lifecycle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
+        compact: false,
+        selections: None,
+        native_thread: None,
+        submitted: None,
         prompt: prompt.to_owned(),
         preset: InteractivePreset::Default,
         skill: None,

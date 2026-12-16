@@ -141,14 +141,6 @@ struct FallbackHarnessModelInfo {
 }
 
 impl FallbackHarnessCatalogEntryInfo {
-    fn catalog(self) -> HarnessCatalogEntry {
-        HarnessCatalogEntry {
-            models: self.models(),
-            fallback_efforts: self.efforts(),
-            ..Default::default()
-        }
-    }
-
     fn models(self) -> Vec<HarnessModel> {
         self.models
             .iter()
@@ -485,6 +477,7 @@ impl HarnessModel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRefresh {
+    pub fresh: Vec<HarnessKind>,
     pub catalog: HarnessCatalog,
     pub warnings: Vec<String>,
 }
@@ -540,28 +533,49 @@ pub async fn refresh_tui_model_catalog(
 ) -> CatalogRefresh {
     if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
         return CatalogRefresh {
+            fresh: vec![],
             catalog: cached,
             warnings: vec![error.to_string()],
         };
     }
     let mut results = Vec::new();
-    for harness in HarnessKind::REAL_HARNESSES.iter().copied() {
-        results.push((harness, discover_harness_catalog(&base, harness).await));
+    let (codex, agy) = tokio::join!(
+        discover_harness_catalog(&base, HarnessKind::Codex),
+        discover_harness_catalog(&base, HarnessKind::Antigravity),
+    );
+    for (harness, result) in [(HarnessKind::Codex, codex), (HarnessKind::Antigravity, agy)] {
+        let result = result.and_then(|entry| {
+            anyhow::ensure!(!entry.models.is_empty(), "empty model list");
+            Ok(entry)
+        });
+        results.push((harness, result));
     }
-    let discovered = results.iter().any(|(_, result)| result.is_ok());
+    let mut fresh: Vec<_> = results
+        .iter()
+        .filter_map(|(kind, result)| result.is_ok().then_some(*kind))
+        .collect();
     let (catalog, mut warnings) = merge_catalog_results(cached, results);
-    if !discovered {
-        return CatalogRefresh { catalog, warnings };
+    if fresh.is_empty() {
+        return CatalogRefresh {
+            fresh,
+            catalog,
+            warnings,
+        };
     }
     let catalog = match save_tui_model_catalog(&base, &catalog) {
         Ok(()) => catalog,
         Err(error) => {
+            fresh.clear();
             warnings.push(format!("TUI model catalog cache save failed: {error:#}"));
             // Keep the persisted catalog authoritative so preview, launch, resume, and queue agree.
             load_tui_model_catalog(&base).0
         }
     };
-    CatalogRefresh { catalog, warnings }
+    CatalogRefresh {
+        fresh,
+        catalog,
+        warnings,
+    }
 }
 
 pub fn merge_catalog_results(
@@ -587,8 +601,9 @@ pub fn merge_catalog_results(
             }
             Err(error) => {
                 warnings.push(format!(
-                    "{} model discovery failed; using cached values: {error:#}",
-                    harness.display_name()
+                    "{} model discovery failed. Retaining previous choices. {}",
+                    harness.display_name(),
+                    crate::log_redaction::redact_secrets(&format!("{error:#}"))
                 ));
             }
         }
@@ -688,21 +703,10 @@ async fn discover_harness_catalog(
     let harness = harness.real_kind();
     match harness {
         HarnessKind::Codex => discover_codex_catalog(base).await,
-        HarnessKind::Antigravity => match discover_command_catalog(
-            harness,
-            ANTIGRAVITY_CATALOG_ARGS,
-            parse_antigravity_models,
-        )
-        .await
-        {
-            Ok(catalog) => Ok(catalog),
-            Err(error) => {
-                tracing::debug!(
-                    "Antigravity model discovery failed; leaving catalog empty: {error:#}"
-                );
-                Ok(fallback_harness_catalog(harness))
-            }
-        },
+        HarnessKind::Antigravity => {
+            discover_command_catalog(harness, ANTIGRAVITY_CATALOG_ARGS, parse_antigravity_models)
+                .await
+        }
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
@@ -724,7 +728,8 @@ fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'static str] {
 }
 
 async fn discover_codex_catalog(base: &Utf8Path) -> Result<HarnessCatalogEntry> {
-    let mut client = CodexProcessPool::global().borrow(base).await?;
+    let mut client =
+        tokio::time::timeout(DISCOVERY_TIMEOUT, CodexProcessPool::global().borrow(base)).await??;
     client.initialize().await?;
     let mut cursor = None;
     let mut seen_cursors = BTreeSet::new();
@@ -825,8 +830,14 @@ fn catalog_command_label(harness: HarnessKind, args: &[&str]) -> String {
     format!("{} {}", harness.command_name(), args.join(" "))
 }
 
+#[cfg(test)]
 fn fallback_harness_catalog(harness: HarnessKind) -> HarnessCatalogEntry {
-    fallback_harness_catalog_info(harness).catalog()
+    let fallback = fallback_harness_catalog_info(harness);
+    HarnessCatalogEntry {
+        models: fallback.models(),
+        fallback_efforts: fallback.efforts(),
+        ..Default::default()
+    }
 }
 
 fn fallback_harness_catalog_info(harness: HarnessKind) -> FallbackHarnessCatalogEntryInfo {
@@ -1257,10 +1268,11 @@ mod tests {
         write_catalog_shim(&shim_dir, "agy", false);
         let _env = PathEnvGuard::prepend(&shim_dir);
 
-        let antigravity = discover_harness_catalog(&root, HarnessKind::Antigravity)
-            .await
-            .unwrap();
-        assert_eq!(antigravity.models[0].value, "Gemini 4 Neon");
+        assert!(
+            discover_harness_catalog(&root, HarnessKind::Antigravity)
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(windows)]
@@ -2235,9 +2247,18 @@ mod tests {
                 },
             )]),
         };
+        let mut cached = cached;
+        let mut agy = cached.harness(HarnessKind::Codex);
+        agy.models[0].value = "prior-agy".into();
+        cached.harnesses.insert(HarnessKind::Antigravity, agy);
         let refresh = refresh_tui_model_catalog(root, cached).await;
 
-        assert_eq!(refresh.warnings.len(), 1);
+        assert!(refresh.fresh.is_empty());
+        assert_eq!(
+            refresh.catalog.models_for_harness(HarnessKind::Antigravity)[0].value,
+            "prior-agy"
+        );
+        assert_eq!(refresh.warnings.len(), 2);
         assert_eq!(
             refresh.catalog.models_for_harness(HarnessKind::Codex)[0].value,
             "cached"

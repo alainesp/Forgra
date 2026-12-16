@@ -18,6 +18,7 @@ pub(in crate::tui) struct PaletteEntry {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum PaletteEntryKind {
+    RefreshProviders,
     Core(MainView),
     HarnessLimits(LimitsView),
     File(Utf8PathBuf),
@@ -147,6 +148,7 @@ impl TuiApp {
             ),
             PaletteEntry::new("Charts", PaletteEntryKind::Core(MainView::Charts)),
             PaletteEntry::new("Queue", PaletteEntryKind::Core(MainView::Queue)),
+            PaletteEntry::new("Refresh providers", PaletteEntryKind::RefreshProviders),
             PaletteEntry::new("Doctor", PaletteEntryKind::Core(MainView::Doctor)),
             PaletteEntry::new("Settings", PaletteEntryKind::Core(MainView::Settings)),
             PaletteEntry::new(
@@ -279,6 +281,23 @@ impl TuiApp {
         _app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         match entry.kind {
+            PaletteEntryKind::RefreshProviders => {
+                if self.ensure_workspace_owner("refresh providers")
+                    && tokio::runtime::Handle::try_current().is_ok()
+                {
+                    self.start_model_catalog_refresh(_app_tx);
+                    self.refresh_provider_account(_app_tx, &CancellationToken::new());
+                    if !self.doctor_pending {
+                        self.doctor_pending = true;
+                        let tx = _app_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(report) = tokio::task::spawn_blocking(run_doctor).await {
+                                let _ = tx.send(TuiMessage::DoctorFinished(report));
+                            }
+                        });
+                    }
+                }
+            }
             PaletteEntryKind::HarnessLimits(view) => {
                 let anchor = self
                     .layout

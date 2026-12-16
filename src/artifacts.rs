@@ -64,7 +64,7 @@ pub(crate) use self::transcript::{
     TranscriptStreamKind, decode_transcript_event_blocks, decode_transcript_events_lossy,
     first_semantic_marker, for_each_visible_transcript_segment, transcript_probe_body_range,
     transcript_source_has_semantic_markers, transcript_stderr_for_harness_response,
-    transcript_stdout_for_harness_response,
+    transcript_stdout_for_harness_response, validate_transcript_format,
 };
 pub use self::transcript::{
     TranscriptEvent, TranscriptEventKind, TranscriptEventMetadata, decode_transcript_events,

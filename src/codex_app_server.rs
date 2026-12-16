@@ -786,6 +786,48 @@ impl CodexAppServerClient {
         .await
     }
 
+    pub(crate) async fn compact_start(
+        &mut self,
+        thread_id: String,
+        timeout: Duration,
+    ) -> Result<Value> {
+        const METHOD: &str = "thread/compact/start";
+        let deadline = tokio::time::Instant::now() + timeout;
+        let response = self
+            .request_with_interleaved(
+                METHOD,
+                Some(serde_json::json!({"threadId":thread_id})),
+                timeout,
+                |_| false,
+            )
+            .await?;
+        // The acknowledgement carries no turn ID. Replay even notifications
+        // received before the acknowledgement through the ordinary turn reader.
+        self.pending_messages
+            .extend(response.interleaved.into_replay_messages());
+        let mut buffered = VecDeque::new();
+        loop {
+            let message = self.read_message_before_deadline(METHOD, deadline).await?;
+            let turn = match &message {
+                CodexAppServerMessage::Notification { method, params, .. }
+                    if matches!(method.as_str(), "turn/started" | "turn/completed")
+                        && params["threadId"] == thread_id
+                        && params["turn"]["id"].is_string() =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            };
+            buffered.push_back(message);
+            if let Some(turn) = turn {
+                buffered.append(&mut self.pending_messages);
+                self.pending_messages = buffered;
+                return Ok(turn);
+            }
+            anyhow::ensure!(buffered.len() < 256, "Missing compaction turn ID");
+        }
+    }
+
     pub(crate) async fn turn_start(&mut self, params: Value, timeout: Duration) -> Result<Value> {
         // A server can emit requests and even completion before acknowledging
         // turn/start. Replay them on the next read, after the caller has the ID.

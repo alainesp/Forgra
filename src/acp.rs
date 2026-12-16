@@ -376,7 +376,10 @@ pub(crate) trait Host {
         Ok(dialog.automatic.clone())
     }
     fn question(&mut self, request: &AcpDialog) -> Result<PendingAnswer>;
-    async fn before_prompt(&mut self) -> Result<()> {
+    fn is_compaction(&self) -> bool {
+        false
+    }
+    async fn before_prompt(&mut self, _session: &Session) -> Result<()> {
         Ok(())
     }
     async fn primary_response(&mut self, _status: Delivery) -> Result<()> {
@@ -802,6 +805,25 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 .unwrap_or_default()
                 .apply(&mut session, &updated);
         }
+        // ACP may advertise commands immediately after the resume response.
+        if host.is_compaction() && session.commands.is_null() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while session.commands.is_null() {
+                let Ok(message) = tokio::time::timeout_at(deadline, self.read()).await else {
+                    break;
+                };
+                let message = message?;
+                if message.get("method").is_some() && message.get("id").is_some() {
+                    self.unsupported(&message["id"]).await?;
+                } else if message["method"] == "session/update"
+                    && message["params"]["sessionId"] == session.session_id
+                {
+                    let mut updates = SetupUpdates::default();
+                    updates.observe("session/resume", &message["params"]["update"]);
+                    config_changed |= updates.apply(&mut session, &Value::Null);
+                }
+            }
+        }
         if config_changed || !new_session {
             save_session(turn, host, &session)?;
         }
@@ -984,15 +1006,24 @@ async fn handle_compaction(
     {
         return Ok(());
     }
-    let Some(id) = completed_compaction_id(&params["update"]) else {
+    let update = &params["update"];
+    if !current_prompt_update(update, outstanding) {
+        return Ok(());
+    }
+    if host.is_compaction() && update["sessionUpdate"] == "compaction_update" {
+        match update["status"].as_str() {
+            Some("failed") => bail!("Antigravity compaction failed"),
+            Some("cancelled" | "canceled") => bail!("Antigravity compaction cancelled"),
+            _ => {}
+        }
+    }
+    let Some(id) = completed_compaction_id(update) else {
         return Ok(());
     };
     if session.completed_compaction_ids.contains(id) {
         return Ok(());
     }
-    if current_prompt_update(&params["update"], outstanding) {
-        host.progress(crate::agent_progress::Update::Context(None));
-    }
+    host.progress(crate::agent_progress::Update::Context(None));
 
     // Leave partial lines buffered so redaction still spans message chunks.
     let item_id = format!("acp:{}", json!([session.session_id, id]));
@@ -1027,8 +1058,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     );
     let prompt = prompt_blocks(turn.prompt, turn.images)?;
     let mut usage = TurnUsage::new(&session, host.live_usage());
+    host.before_prompt(&session).await?;
     invalidate_balance(&turn, host, &mut session)?;
-    host.before_prompt().await?;
     let id = client
         .start(
             "session/prompt",
@@ -1047,6 +1078,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
     let mut calls = BTreeMap::<String, Value>::new();
+    let mut launches = BTreeSet::new();
     let mut assistant_message = None::<String>;
     host.progress(crate::agent_progress::Update::Reset);
     let mut progress_model = session
@@ -1114,6 +1146,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
                 if kind == PromptKind::Primary {
+                    launches.clear();
                     host.progress(crate::agent_progress::Update::Reset);
                 }
                 let (submission, blocks) = match steer {
@@ -1330,6 +1363,18 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             if let Some(id) = u["toolCallId"].as_str() {
                                 let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));
                                 merge_tool_update(state, u);
+                                if current
+                                    && let Some(update) = crate::agent_progress::acp_tool(
+                                        id,
+                                        state,
+                                        launches.contains(id),
+                                    )
+                                {
+                                    if launches.len() < 128 {
+                                        launches.insert(id.to_owned());
+                                    }
+                                    host.progress(update);
+                                }
                                 usage.observe_tool(u, &outstanding_prompts, id, state);
                                 host.event(tool_event(id, state))?;
                             }

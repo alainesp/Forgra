@@ -737,6 +737,31 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    app.fresh_catalogs.push(HarnessKind::Antigravity);
+    let mut report = onboarding_harness_report(true, true);
+    let capability = report
+        .harnesses
+        .iter_mut()
+        .find(|h| h.name == "antigravity")
+        .unwrap();
+    capability.available = false;
+    app.doctor_report = Some(report);
+    app.agy_limits
+        .finish(Err(format!("trust required {}", "detail".repeat(20))), 0);
+    app.sync_provider_readiness();
+    let cached = app.composer_model_entries();
+    assert!(
+        cached
+            .iter()
+            .any(|e| e.label.contains("cached, trust") && e.label.ends_with("Neon"))
+    );
+    app.fresh_catalogs.clear();
+    app.focused_acp_session_mut().unwrap().acp_settings_live = true;
+    assert!(
+        app.composer_model_entries()
+            .iter()
+            .any(|e| e.label.contains("fresh, trust") && e.label.ends_with("Argon"))
+    );
     assert!(render_to_text(&mut app, 160, 30).contains("Neon / XHigh"));
     check_effort_picker(
         &mut app,

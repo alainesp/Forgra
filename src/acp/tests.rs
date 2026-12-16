@@ -2687,6 +2687,9 @@ async fn compactions_preserve_partial_text_and_usage() {
                 "content":{"type":"text","text":text}})
         };
         update(&mut server, chunk("Authorization: Bearer abc")).await;
+        let mut late = completion("late");
+        late["promptId"] = json!(9999);
+        update(&mut server, late).await;
         update(&mut server, completion("a")).await;
         update(&mut server, completion("a")).await;
         update(&mut server, completion("b")).await;

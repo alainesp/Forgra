@@ -36,6 +36,37 @@ pub struct HarnessCapability {
     pub adapter: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Readiness {
+    Ready,
+    Unknown,
+    Attention,
+    Unavailable,
+}
+
+impl HarnessCapability {
+    pub(crate) fn executable_available(&self) -> bool {
+        self.available || (self.name == "antigravity" && self.path.is_some())
+    }
+
+    pub(crate) fn readiness(&self) -> Readiness {
+        if !self.executable_available() {
+            Readiness::Unavailable
+        } else if self.auth.contains("sign-in")
+            || self.auth.contains("codex login")
+            || self.auth.contains("trust")
+        {
+            Readiness::Attention
+        } else if !self.available {
+            Readiness::Unknown
+        } else if self.auth.contains("signed in") || self.auth.contains("not required") {
+            Readiness::Ready
+        } else {
+            Readiness::Unknown
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub tools: Vec<ToolCheck>,
@@ -227,7 +258,14 @@ fn codex_harness_capability_from_probe(
 ) -> HarnessCapability {
     let (available, auth) = match probe {
         Some(Ok(auth)) => (true, format!("app-server account/read: {auth}")),
-        Some(Err(error)) => (false, format!("codex app-server unavailable: {error}")),
+        Some(Err(error)) => (
+            status.path.is_some(),
+            if error.to_lowercase().contains("trust") {
+                "Check repository trust in Codex before retrying".into()
+            } else {
+                "codex app-server unavailable, account unknown".into()
+            },
+        ),
         None => (false, "codex command not found on PATH".to_owned()),
     };
     HarnessCapability {
@@ -315,7 +353,11 @@ fn run_codex_app_server_probe(options: DoctorOptions) -> Result<String, anyhow::
 
 async fn run_codex_app_server_probe_async(options: DoctorOptions) -> Result<String, anyhow::Error> {
     let cwd = crate::artifacts::current_utf8_dir()?;
-    let mut client = CodexProcessPool::global().borrow(&cwd).await?;
+    let mut client = tokio::time::timeout(
+        DOCTOR_PROBE_TIMEOUT,
+        CodexProcessPool::global().borrow(&cwd),
+    )
+    .await??;
     client.initialize().await?;
     let account = client
         .read_account(false, std::time::Duration::from_secs(10))
@@ -324,11 +366,16 @@ async fn run_codex_app_server_probe_async(options: DoctorOptions) -> Result<Stri
 }
 
 fn codex_account_auth_summary(value: &serde_json::Value, options: DoctorOptions) -> String {
-    let Some(account) = value.get("account") else {
-        return "no account".to_owned();
-    };
-    if account.is_null() {
-        return "no account".to_owned();
+    let account = &value["account"];
+    if !account.is_object() {
+        return match value["requiresOpenaiAuth"].as_bool() {
+            Some(false) => "OpenAI account not required",
+            Some(true) if value.get("account").is_some_and(serde_json::Value::is_null) => {
+                "sign in with codex login"
+            }
+            _ => "account unknown",
+        }
+        .to_owned();
     }
     match account.get("type").and_then(serde_json::Value::as_str) {
         Some("chatgpt") => {
@@ -352,6 +399,7 @@ fn codex_account_auth_summary(value: &serde_json::Value, options: DoctorOptions)
                 "signed in (API key)".to_owned()
             }
         }
+        Some("gcp") => "signed in (GCP)".to_owned(),
         Some("amazonBedrock") => {
             if options.verbose_identity {
                 "Amazon Bedrock".to_owned()
@@ -359,14 +407,7 @@ fn codex_account_auth_summary(value: &serde_json::Value, options: DoctorOptions)
                 "signed in (Amazon Bedrock)".to_owned()
             }
         }
-        Some(other) => {
-            if options.verbose_identity {
-                other.to_owned()
-            } else {
-                "signed in (unknown account type)".to_owned()
-            }
-        }
-        None => "signed in (unknown account type)".to_owned(),
+        _ => "account unknown".to_owned(),
     }
 }
 
@@ -427,6 +468,27 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn account_requirements_are_independent_of_executable_availability() {
+        assert_eq!(
+            codex_account_auth_summary(
+                &serde_json::json!({"account":{"type":"gcp"}}),
+                DoctorOptions::default()
+            ),
+            "signed in (GCP)"
+        );
+        for (required, expected) in [
+            (serde_json::json!(false), "not required"),
+            (serde_json::json!(true), "codex login"),
+            (serde_json::Value::Null, "unknown"),
+        ] {
+            let account = serde_json::json!({"account":null,"requiresOpenaiAuth":required});
+            assert!(
+                codex_account_auth_summary(&account, DoctorOptions::default()).contains(expected)
+            );
+        }
     }
 
     #[test]
@@ -501,7 +563,16 @@ mod tests {
 
         let summary = codex_account_auth_summary(&account, DoctorOptions::default());
 
-        assert_eq!(summary, "signed in (unknown account type)");
+        assert_eq!(summary, "account unknown");
+        for malformed in [serde_json::json!({}), serde_json::json!({"type": 4})] {
+            assert_eq!(
+                codex_account_auth_summary(
+                    &serde_json::json!({"account": malformed}),
+                    DoctorOptions::default()
+                ),
+                "account unknown"
+            );
+        }
         assert!(!summary.contains("internal-secret-account-type"));
         assert!(!summary.contains("user@example.com"));
         assert!(!summary.contains("secret-plan"));

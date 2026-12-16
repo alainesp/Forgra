@@ -476,7 +476,7 @@ impl TranscriptRecordMarker {
 
 // Skip complete v3 bodies, which may quote markers verbatim. Damaged v3
 // records remain readable through the lossy decoder.
-pub(super) fn validate_transcript_format(source: &str, path: &camino::Utf8Path) -> Result<()> {
+pub(crate) fn validate_transcript_format(source: &str, path: &camino::Utf8Path) -> Result<()> {
     let mut position = 0;
     while let Some(marker) = next_semantic_transcript_marker(source, position) {
         let header = &source[marker.start..];

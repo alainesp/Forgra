@@ -128,10 +128,12 @@ impl TuiApp {
         &mut self,
         mut launch: InteractiveLaunchOptions,
     ) -> Result<bool> {
-        let Some(tab) = self
-            .focused_chat()
-            .filter(|t| t.status.is_running() && !t.is_draft && t.pending_first_send.is_none())
-        else {
+        let Some(tab) = self.focused_chat().filter(|t| {
+            t.status.is_running()
+                && !t.active_options.as_ref().is_some_and(|o| o.compact)
+                && !t.is_draft
+                && t.pending_first_send.is_none()
+        }) else {
             return Ok(false);
         };
         if launch.skill.is_some()
@@ -387,12 +389,14 @@ impl TuiApp {
                     } else {
                         fallbacks.next().map(|s| {
                             s.fallback_turn = Some(index);
-                            s.launch.clone()
+                            let mut launch = s.launch.clone();
+                            launch.submitted = Some(false);
+                            launch
                         })
                     };
                     if let Some(ask) = &mut r.ask {
                         ask.launches.insert(index, opt.clone());
-                    } else if r.harness == InteractiveHarness::Antigravity {
+                    } else {
                         turn.acp_launch = raw;
                     }
                     entry.turn_index = Some(index);
@@ -597,18 +601,7 @@ impl TuiApp {
                 key.saved_image(&self.state_dir, image)
                     .context("Attachment unavailable")?
             } else {
-                let roots = interactive_session_cleanup_attachment_roots(&self.state_dir)
-                    .context("Attachment unavailable")?;
-                let path = roots
-                    .resolve_existing_file(&self.state_dir, &image.path, "recovery attachment")
-                    .context("Attachment unavailable")?;
-                anyhow::ensure!(
-                    image.mime_type == "image/png"
-                        && image.size_bytes <= COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES as u64
-                        && fs::metadata(&path)?.len() == image.size_bytes,
-                    "Attachment unavailable or changed"
-                );
-                path
+                checked_chat_attachment(&self.state_dir, image)?
             };
             images.push(ComposerImageAttachment {
                 name: image.name.clone(),

@@ -939,6 +939,7 @@ mod tests {
         InteractiveSessionRecord {
             ask: None,
             acp: None,
+            composer_settings: None,
             linked_session: None,
             id: Uuid::new_v4(),
             harness,

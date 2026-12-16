@@ -538,7 +538,12 @@ impl TuiApp {
         let saved = profile
             .model
             .filter(|_| profile.harness.real_kind() == HarnessKind::Antigravity);
-        model_picker_entries(&profiles.catalog, profile.harness, step.harness_role, saved)
+        self.with_model_status(
+            &profiles.catalog,
+            profile.harness,
+            step.harness_role,
+            model_picker_entries(&profiles.catalog, profile.harness, step.harness_role, saved),
+        )
     }
 
     pub(super) fn workflow_effort_entries_for_step(

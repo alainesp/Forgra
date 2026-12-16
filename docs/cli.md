@@ -56,6 +56,8 @@ Task, queue item and Backlog IDs are UUIDs. Step IDs such as `plan` come from th
 
 For Antigravity, doctor checks that `agy acp --help` succeeds. This capability check does not verify authentication. See [First run](#first-run).
 
+Codex availability and sign-in are separate. When `account/read` returns no account and `requiresOpenaiAuth` is false, the configuration can run without an OpenAI account. Inconclusive checks show unknown readiness. The owning TUI also uses the bounded `agy usage --json` quota check during onboarding and **Refresh providers**. See [Provider readiness](tui.md#provider-readiness).
+
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
 | `forgra workflow list` | Lists public workflows and, with `--json`, their input schemas. **Inspect.** | Hidden support workflows are omitted. |

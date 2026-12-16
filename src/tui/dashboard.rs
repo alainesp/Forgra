@@ -127,6 +127,7 @@ impl DashboardTaskFeed {
 #[derive(Debug, Clone)]
 struct DashboardAggregateMetadata {
     context: Option<crate::agent_progress::Context>,
+    agents: usize,
     checklist: Option<String>,
     compactions: u64,
     parts: Vec<DashboardAggregateMetadataPart>,
@@ -308,6 +309,7 @@ impl DashboardAggregateMetadata {
         Self {
             parts,
             context: None,
+            agents: 0,
             checklist: None,
             compactions: 0,
         }
@@ -317,6 +319,7 @@ impl DashboardAggregateMetadata {
         if let Some(progress) = progress {
             self.context = progress.context;
             self.checklist = progress.count_label();
+            self.agents = progress.agents.len();
         }
         self
     }
@@ -3794,8 +3797,13 @@ fn dashboard_progress_label(
         .checklist
         .as_ref()
         .and_then(|count| fit(Span::styled(format!("List {count}"), muted)));
+    let agents = if metadata.agents > 0 {
+        fit(Span::styled(format!("Agents {}", metadata.agents), muted))
+    } else {
+        None
+    };
 
-    let mut readings = [list, context].into_iter().flatten();
+    let mut readings = [agents, list, context].into_iter().flatten();
     let mut spans = vec![Span::styled(" ", muted), readings.next()?];
     for reading in readings {
         spans.push(Span::styled(separator, muted));

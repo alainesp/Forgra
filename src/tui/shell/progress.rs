@@ -30,7 +30,7 @@ impl Progress {
         (total > 0).then(|| format!("{done}/{total}"))
     }
 
-    fn summary(&self, palette: ThemePalette, show_context: bool) -> Line<'static> {
+    fn summary(&self, palette: ThemePalette, show_context: bool, width: usize) -> Line<'static> {
         let base = Style::default().fg(palette.accent);
         let mut spans = Vec::new();
         if show_context && let Some(ctx) = self.context {
@@ -50,7 +50,15 @@ impl Progress {
                 }
             }
         }
-        Line::from(spans)
+        let mut line = Line::from(spans);
+        if !self.agents.is_empty() {
+            let separator = if line.spans.is_empty() { "" } else { "  " };
+            let label = format!("{separator}Agents {}", self.agents.len());
+            if line.width() + label.len() <= width {
+                line.push_span(Span::styled(label, base));
+            }
+        }
+        line
     }
 
     fn details(&self, icons: IconMode, palette: ThemePalette) -> Vec<Line<'static>> {
@@ -90,6 +98,21 @@ impl Progress {
                     format!("  {icon} {}", entry.text),
                     Style::default().fg(color),
                 ));
+            }
+        }
+        if !self.agents.is_empty() {
+            lines.push(Line::styled(
+                "Subagents",
+                Style::default().fg(palette.accent),
+            ));
+            for (index, a) in self.agents.iter().enumerate() {
+                lines.push(Line::from(format!(
+                    "  #{} {} {}  {}",
+                    index + 1,
+                    a.name,
+                    a.role,
+                    a.status
+                )));
             }
         }
         if lines.is_empty() {
@@ -132,11 +155,21 @@ impl TuiApp {
         )
     }
 
+    fn compacting(&self, id: u64) -> bool {
+        matches!(
+            self.tab_by_id(id).map(|tab| &tab.kind),
+            Some(MainTabKind::CodexSession(tab))
+                if tab.active_options.as_ref().is_some_and(|options| options.compact)
+        )
+    }
+
     pub(in crate::tui) fn progress_content_area(&self, mut area: Rect, id: u64) -> Rect {
         if area.height >= 2
             && area.width > 0
             && let Some(progress) = self.tab_progress(id)
-            && (!progress.entries.is_empty()
+            && (self.compacting(id)
+                || !progress.entries.is_empty()
+                || !progress.agents.is_empty()
                 || (progress.context.is_some() && self.show_progress_context(id)))
         {
             area.y += 1;
@@ -157,7 +190,15 @@ impl TuiApp {
         {
             let row = Rect { height: 1, ..area };
             frame.render_widget(
-                progress.summary(self.palette, self.show_progress_context(id)),
+                if self.compacting(id) {
+                    Line::from("Compacting\u{2026}")
+                } else {
+                    progress.summary(
+                        self.palette,
+                        self.show_progress_context(id),
+                        row.width.into(),
+                    )
+                },
                 row,
             );
             self.layout.progress_hits.push((row, id));
@@ -209,6 +250,34 @@ impl TuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_progress_drops_agent_count_before_context() {
+        let palette = ThemePalette::default();
+        let mut progress = Progress {
+            context: Some(Context {
+                used: 1,
+                capacity: None,
+            }),
+            ..Default::default()
+        };
+        let tool = serde_json::json!({"title":"launch_subagent"});
+        progress.apply(crate::agent_progress::acp_tool("call", &tool, false).unwrap());
+        assert_eq!(progress.summary(palette, true, 6).to_string(), "Ctx 1");
+        assert_eq!(progress.summary(palette, false, 8).to_string(), "Agents 1");
+        assert!(
+            progress
+                .summary(palette, true, 60)
+                .to_string()
+                .contains("Agents 1")
+        );
+        assert!(
+            progress
+                .details(IconMode::Ascii, palette)
+                .iter()
+                .any(|line| line.to_string() == "Subagents")
+        );
+    }
 
     #[test]
     fn agent_progress_context_thresholds() {

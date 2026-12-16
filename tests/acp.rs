@@ -441,7 +441,13 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
         fs::read_to_string(ws.root.join(name)).unwrap(),
         "target version\n"
     );
-    // Older Git resolver pauses have the original patch and apply log but no phase file.
+    // This scenario needs the manual conflict checkpoint. CLI runs default to automatic Git.
+    let mut task = metadata();
+    task["runtime_options"]["step_automation_overrides"]["git"] = json!("manual");
+    let saved = tempfile::NamedTempFile::new_in(dir).unwrap();
+    serde_json::to_writer(saved.as_file(), &task).unwrap();
+    saved.as_file().sync_all().unwrap();
+    saved.persist(dir.join("task.json")).unwrap();
     fs::write(ws.root.join(name), "new target version\n").unwrap();
     assert!(
         Command::new("git")
@@ -466,7 +472,7 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
         .unwrap();
     let execution = dir.join(execution["execution_dir"].as_str().unwrap());
     let original = fs::read(execution.join("original.patch")).unwrap();
-    fs::remove_file(execution.join("pending-conflict.json")).unwrap();
+    assert!(execution.join("pending-conflict.json").is_file());
     ws.run(
         &[
             "task",
@@ -497,7 +503,8 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
             .as_str()
             .unwrap()
             .contains("Conflict resolution completed"),
-        "{question}"
+        "{question} {}",
+        step["error"]
     );
     assert_eq!(
         fs::read(execution.join("original.patch")).unwrap(),

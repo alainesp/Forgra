@@ -377,35 +377,51 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn sync_ask_composer(&mut self) {
+    pub(super) fn sync_chat_composer(&mut self) {
         let next = self.active_pane_tab().and_then(|t| match &t.kind {
-            MainTabKind::CodexSession(tab) if tab.ask.is_some() => Some(tab.session_id),
+            MainTabKind::CodexSession(tab) => Some((tab.session_id, tab.harness, tab.ask)),
             _ => None,
         });
-        if next == self.ask_composer.as_ref().map(|(id, _)| *id) {
+        if next.map(|t| t.0) == self.chat_composer.as_ref().map(|(id, _)| *id) {
             return;
         }
-        if let Some((id, global)) = self.ask_composer.take() {
-            self.ask_drafts
-                .insert(id, std::mem::replace(&mut self.composer, global));
+        if let Some((id, global)) = self.chat_composer.take() {
+            let draft = std::mem::replace(&mut self.composer, global);
+            if self
+                .tabs
+                .iter()
+                .any(|t| matches!(&t.kind, MainTabKind::CodexSession(s) if s.session_id == id))
+            {
+                self.chat_drafts.insert(id, draft);
+            }
         }
-        let Some(id) = next else { return };
-        let Some(record) = self.interactive_sessions.iter().find(|r| r.id == id) else {
+        let Some((id, harness, ask)) = next else {
             return;
         };
-        let Some(ask) = &record.ask else { return };
-        let draft = self.ask_drafts.remove(&id).unwrap_or_else(|| {
+        let mut draft = self.chat_drafts.remove(&id).unwrap_or_else(|| {
             let mut config = self.composer.config();
             config.mode = ComposerMode::Interactive;
-            config.interactive_harness = record.harness;
-            config.interactive_preset = InteractivePreset::Default;
-            let target = config.targets.entry(record.harness).or_default();
-            target.model.clone_from(&ask.settings.model);
-            target.effort.clone_from(&ask.settings.effort);
-            target.codex_service_tier = ask.settings.codex_service_tier;
+            config.interactive_harness = harness;
+            if let Some(ask) = self
+                .interactive_sessions
+                .iter()
+                .find(|r| r.id == id)
+                .and_then(|r| r.ask.as_ref())
+            {
+                config.interactive_preset = InteractivePreset::Default;
+                let target = config.targets.entry(harness).or_default();
+                target.model.clone_from(&ask.settings.model);
+                target.effort.clone_from(&ask.settings.effort);
+                target.codex_service_tier = ask.settings.codex_service_tier;
+            }
             ComposerState::from_config_with_history(config, Vec::new())
         });
-        self.ask_composer = Some((id, std::mem::replace(&mut self.composer, draft)));
+        if ask.is_none() {
+            draft
+                .prompt_history
+                .clone_from(&self.composer.prompt_history);
+        }
+        self.chat_composer = Some((id, std::mem::replace(&mut self.composer, draft)));
     }
 
     pub(super) fn continue_ask(&mut self, id: Uuid) {

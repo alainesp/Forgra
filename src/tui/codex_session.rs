@@ -20,7 +20,16 @@ const CODEX_SESSION_STOP_BUTTON_ROWS: u16 = 3;
 pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 
 #[derive(Debug, Clone)]
+pub(super) struct PendingFirstSend {
+    draft: CodexSessionTab,
+    prompt: String,
+    images: Vec<ComposerImageAttachment>,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct CodexSessionTab {
+    pub(super) is_draft: bool,
+    pub(super) pending_first_send: Option<Box<PendingFirstSend>>,
     pub(super) ask: Option<AskKey>,
     pub(super) ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     pub(super) harness: InteractiveHarness,
@@ -79,6 +88,8 @@ impl CodexSessionTab {
         codex_process_owner: Option<Arc<CodexProcessOwner>>,
     ) -> Self {
         Self {
+            is_draft: false,
+            pending_first_send: None,
             ask: None,
             ask_lock: None,
             harness,
@@ -225,6 +236,7 @@ pub(super) enum CodexSessionEvent {
         notice: Option<String>,
         persisted: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    PromptSent,
     AcpLaunchStarted,
     AcpOpened {
         session: crate::acp::Session,
@@ -281,6 +293,79 @@ impl TuiApp {
     ) {
         self.open_native_chat(self.composer.interactive_harness, options, app_tx, None);
     }
+    pub(super) fn focused_chat(&self) -> Option<&CodexSessionTab> {
+        match &self.active_pane_tab()?.kind {
+            MainTabKind::CodexSession(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_chat_draft(
+        &mut self,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        strip: usize,
+    ) {
+        let cwd = match codex_session_launch_dir(&self.target_input, &self.base_dir) {
+            Ok(path) => path,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let reuse = self.tabs.iter().find_map(|t| {
+            let MainTabKind::CodexSession(tab) = &t.kind else {
+                return None;
+            };
+            let state = self.chat_drafts.get(&tab.session_id)?;
+            (tab.is_draft
+                && tab.cwd == cwd
+                && tab.harness == harness
+                && state.interactive_preset == preset
+                && !state.has_chat_input())
+            .then_some(t.id)
+        });
+        self.composer.strip_selector(strip);
+        let prompt = std::mem::take(&mut self.composer.prompt);
+        let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
+        let images = std::mem::take(&mut self.composer.image_attachments);
+        self.composer.clear_prompt();
+        self.composer.slash_completion = None;
+        self.composer.popover = None;
+        if let Some(id) = reuse {
+            self.activate_tab_by_id(id);
+        } else {
+            let id = self.next_tab_id;
+            let buffer = shared_codex_session_output_buffer(
+                id,
+                Utf8PathBuf::new(),
+                mpsc::unbounded_channel().0,
+            );
+            let mut tab = CodexSessionTab::new(
+                harness,
+                Uuid::new_v4(),
+                format!("{} draft", harness.label()),
+                cwd,
+                self.state_dir.clone(),
+                Default::default(),
+                buffer,
+                Utf8PathBuf::new(),
+                Utf8PathBuf::new(),
+                None,
+            );
+            tab.is_draft = true;
+            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        }
+        self.composer.popover = None;
+        self.composer.set_prompt(prompt);
+        self.composer.collapsed_pastes = pastes;
+        self.composer.image_attachments = images;
+        self.composer.interactive_preset = preset;
+        self.composer.focus = ComposerFocus::Prompt;
+        self.focus_pane = FocusPane::Composer;
+        self.persist_composer_config();
+    }
+
     pub(in crate::tui) fn open_native_chat(
         &mut self,
         harness: InteractiveHarness,
@@ -292,9 +377,18 @@ impl TuiApp {
             self.error_message = Some(error.to_string());
             return;
         }
+        let draft = self
+            .focused_chat()
+            .filter(|tab| tab.is_draft && linked.is_none())
+            .map(|tab| (self.active_pane_tab_id().unwrap(), tab.cwd.clone()));
         let cwd = match linked
             .as_ref()
             .map(|(_, cwd)| Ok(cwd.clone()))
+            .or_else(|| {
+                draft
+                    .as_ref()
+                    .map(|(_, cwd)| normalize_codex_process_cwd(cwd))
+            })
             .unwrap_or_else(|| codex_session_launch_dir(&self.target_input, &self.base_dir))
         {
             Ok(cwd) => cwd,
@@ -317,7 +411,7 @@ impl TuiApp {
                 return;
             }
         };
-        let tab_id = self.next_tab_id;
+        let tab_id = draft.as_ref().map_or(self.next_tab_id, |d| d.0);
         let log_paths = match codex_session_log_paths(&self.state_dir) {
             Ok(paths) => paths,
             Err(error) => {
@@ -373,7 +467,13 @@ impl TuiApp {
             tab_id,
             prompt_snapshot,
         );
+        let linked_settings = linked
+            .as_ref()
+            .map(|_| (options.preset, self.composer.targets.clone()));
         record.linked_session = linked.map(|(id, _)| id);
+        if draft.is_some() {
+            tab.turn_generation = self.focused_chat().unwrap().turn_generation;
+        }
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
             (harness == InteractiveHarness::Codex)
@@ -386,10 +486,29 @@ impl TuiApp {
             self.error_message = Some(format!("{error:#}"));
             return;
         }
-        self.composer.mode = ComposerMode::Interactive;
-        self.composer.interactive_harness = harness;
-        self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+        if draft.is_some() {
+            self.chat_composer.as_mut().unwrap().0 = tab.session_id;
+            let mut original = self.codex_session_tab_mut_by_id(tab_id).unwrap().clone();
+            original.turn_generation = tab.turn_generation;
+            tab.pending_first_send = Some(Box::new(PendingFirstSend {
+                draft: original,
+                prompt: self.composer.prompt.clone(),
+                images: self.composer.image_attachments.clone(),
+            }));
+            *self.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
+        } else {
+            self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+            if let Some((preset, targets)) = linked_settings {
+                self.composer.interactive_preset = preset;
+                self.composer.targets = targets;
+            }
+        }
         self.status_message = Some(format!("{} session started", harness.label()));
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        if let Some(launches) = &mut self.captured_chat_launches {
+            launches.push(launch.options);
+            return;
+        }
         spawn_codex_session_turn(launch, app_tx.clone());
     }
 
@@ -407,6 +526,13 @@ impl TuiApp {
         let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
             return false;
         };
+        if tab.is_draft {
+            return false;
+        }
+        if tab.pending_first_send.is_some() {
+            self.error_message = Some("Waiting for the first message to be sent".into());
+            return true;
+        }
         if let Some(key) = tab.ask {
             if let Err(error) = self.submit_ask_turn(key, tab_id, options, app_tx) {
                 self.error_message = Some(format!("Cannot send Ask follow-up: {error:#}"));
@@ -670,6 +796,12 @@ impl TuiApp {
                 }
                 let _ = persisted.send(result);
             }
+            CodexSessionEvent::PromptSent => {
+                let id = tab.session_id;
+                if let Some(pending) = tab.pending_first_send.take() {
+                    self.finish_first_send(id, *pending);
+                }
+            }
             CodexSessionEvent::AcpLaunchStarted => {
                 let id = tab.session_id;
                 let index = tab.active_turn_index;
@@ -820,6 +952,7 @@ impl TuiApp {
                 }
                 stop_active_codex_session_turn(tab);
                 self.mark_interactive_session_killed(session_id);
+                self.restore_failed_first_send(tab_id, session_id);
                 self.clear_codex_session_question_dialog_state(&key);
                 self.status_message = Some(format!("{harness} turn stopped"));
             }
@@ -828,6 +961,7 @@ impl TuiApp {
                 let session_id = tab.session_id;
                 fail_active_codex_session_turn(tab, &error);
                 self.mark_interactive_session_failed(session_id);
+                self.restore_failed_first_send(tab_id, session_id);
                 self.clear_codex_session_question_dialog_state(&key);
                 self.error_message = Some(error);
             }
@@ -835,6 +969,61 @@ impl TuiApp {
         if clear_transcript_selection {
             self.clear_codex_session_transcript_selection_for_tab(tab_id);
         }
+    }
+
+    fn restore_failed_first_send(&mut self, tab_id: u64, id: Uuid) {
+        let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
+            return;
+        };
+        let Some(pending) = tab.pending_first_send.take() else {
+            return;
+        };
+        *tab = pending.draft;
+        let draft_id = tab.session_id;
+        if let Some((active, _)) = &mut self.chat_composer
+            && *active == id
+        {
+            *active = draft_id;
+        } else if let Some(state) = self.chat_drafts.remove(&id) {
+            self.chat_drafts.insert(draft_id, state);
+        }
+        self.detach_interactive_session_live_tab(id);
+    }
+
+    fn finish_first_send(&mut self, id: Uuid, pending: PendingFirstSend) {
+        let active = self
+            .chat_composer
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id);
+        let state = if active {
+            Some(&mut self.composer)
+        } else {
+            self.chat_drafts.get_mut(&id)
+        };
+        if let Some(state) = state
+            && state.prompt == pending.prompt
+            && state.image_attachments == pending.images
+        {
+            state.clear_submitted_prompt_and_attachments();
+            state.slash_completion = None;
+            state.file_completion = None;
+            state.reset_caret_blink();
+            if active {
+                self.reset_file_mention_candidate_refresh_session();
+            }
+        }
+        let ask = self.focused_ask().is_some();
+        if let Some((_, dashboard)) = &mut self.chat_composer {
+            dashboard.record_prompt_history(pending.prompt);
+            if !ask {
+                self.composer
+                    .prompt_history
+                    .clone_from(&dashboard.prompt_history);
+            }
+        } else {
+            self.composer.record_prompt_history(pending.prompt);
+        }
+        self.persist_tui_state();
     }
 
     pub(super) fn drain_codex_session_output_buffer(&mut self, tab_id: u64) {
@@ -1656,6 +1845,7 @@ impl TuiApp {
         let stopping = tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some();
         if !stopping {
             self.mark_interactive_session_killed(session_id);
+            self.restore_failed_first_send(tab_id, session_id);
         }
         if let Some(key) = key {
             self.clear_codex_session_question_dialog_state(&key);
@@ -2072,6 +2262,10 @@ async fn run_codex_session_turn(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Codex app-server turn/start response missing turn.id"))?
         .to_owned();
+    let _ = app_tx.send(codex_session_event_message(
+        identity,
+        CodexSessionEvent::PromptSent,
+    ));
     // A fresh thread owns the conversation only once it has the saved context.
     if ask.is_some() {
         persist_ask_opened(&app_tx, identity, thread_id.clone(), notice).await?;
@@ -3211,6 +3405,13 @@ fn codex_session_transcript_text(
     icon_mode: IconMode,
     animation_frame: usize,
 ) -> CodexSessionTranscriptText {
+    if tab.is_draft {
+        return CodexSessionTranscriptText {
+            text: Text::from(format!("Target: {}", tab.cwd)),
+            header_lines: Vec::new(),
+            has_running_commands: false,
+        };
+    }
     if tab.semantic_transcript.is_empty() {
         return CodexSessionTranscriptText {
             text: Text::from(

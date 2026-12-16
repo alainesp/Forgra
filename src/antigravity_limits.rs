@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::Utf8Path;
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::bounded_process::{ProcessOptions, ProcessTermination, run_async_command};
@@ -159,7 +160,7 @@ async fn collect_until(
     let mut command = background_harness_command(HarnessKind::Antigravity, &agy);
     command.args(["usage", "--json"]).current_dir(launch_dir);
     let options = ProcessOptions {
-        deadline: deadline.into(),
+        deadline,
         timeout: PROBE_TIMEOUT,
         termination: ProcessTermination::ProcessTree,
     };
@@ -334,22 +335,24 @@ pub(crate) mod tests {
         for cancel in [false, true] {
             fs::write(&record, []).unwrap();
             let ready = record.with_extension("ready");
-            let result = if cancel {
-                let cancel_when_running = async {
+            let interrupt_when_running = async {
+                tokio::time::timeout(Duration::from_secs(10), async {
                     while !ready.exists() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    shutdown.cancel();
-                };
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    tokio::join!(collect(&root, &shutdown), cancel_when_running).0
                 })
                 .await
-                .unwrap()
-            } else {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                collect_until(&root, &shutdown, deadline).await
+                .expect("quota child did not acquire its lock");
+                if cancel {
+                    shutdown.cancel();
+                } else {
+                    // Expire the probe only once the descendant is running.
+                    tokio::time::pause();
+                    tokio::time::advance(PROBE_TIMEOUT).await;
+                    tokio::time::resume();
+                }
             };
+            let (result, ()) = tokio::join!(collect(&root, &shutdown), interrupt_when_running);
             let error = result.unwrap_err().to_string();
             let expected = if cancel { "cancelled" } else { "Timed out" };
             assert!(error.contains(expected), "{error}");

@@ -188,6 +188,27 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn request_quit(&mut self) -> bool {
+        if self.tabs.iter().any(|tab| self.has_unsent_chat(tab)) {
+            let (message, action) = if !self.active_tasks.is_empty() {
+                (
+                    self.active_task_quit_confirmation_message(),
+                    ConfirmAction::QuitAfterAbortAllTasks,
+                )
+            } else {
+                let live = self.live_quit_session_description();
+                let message = if live.is_empty() {
+                    "Quit?".into()
+                } else {
+                    format!("Kill all live {live} and quit?")
+                };
+                (message, ConfirmAction::QuitWithLiveTerminals)
+            };
+            self.confirmation = Some((
+                format!("Unsent chat drafts will be discarded. {message}"),
+                action,
+            ));
+            return false;
+        }
         if !self.active_tasks.is_empty() {
             self.composer.caret_epoch = Instant::now();
             self.confirmation = Some((

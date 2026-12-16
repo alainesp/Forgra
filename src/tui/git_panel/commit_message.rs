@@ -38,12 +38,17 @@ impl TuiApp {
         &mut self,
         prefill: GeneratedGitCommitPrefill,
     ) {
-        self.composer.set_prompt(prefill.command);
-        self.composer.slash_completion = None;
-        self.composer.file_completion = None;
-        self.composer.reset_caret_blink();
-        self.focus_pane = FocusPane::Composer;
-        self.composer.focus = ComposerFocus::Prompt;
+        let composer = if let Some((_, dashboard)) = &mut self.chat_composer {
+            dashboard
+        } else {
+            self.focus_pane = FocusPane::Composer;
+            &mut self.composer
+        };
+        composer.set_prompt(prefill.command);
+        composer.slash_completion = None;
+        composer.file_completion = None;
+        composer.reset_caret_blink();
+        composer.focus = ComposerFocus::Prompt;
         self.status_message = Some(
             match prefill.scope {
                 GeneratedCommitScope::Staged => "generated commit message for staged changes",

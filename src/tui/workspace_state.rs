@@ -177,7 +177,7 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
         tabs,
         pane_tree: workspace_pane_node(&app.pane_tree, &durable_tab_ids),
         prompt_history: app
-            .ask_composer
+            .chat_composer
             .as_ref()
             .map_or(&app.composer, |(_, global)| global)
             .prompt_history

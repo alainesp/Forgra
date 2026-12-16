@@ -2884,6 +2884,8 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             &session,
             &format!("{label} native composer ready"),
             &[
+                format!("{label} draft"),
+                "Target: ".to_owned(),
                 format!("Interactive: {label}"),
                 format!("> probe {harness} interactive session"),
             ],
@@ -2902,6 +2904,16 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             launch_timeout,
         )?;
         session.send(b"\x17")?;
+        wait_for_capture_step(
+            ctx,
+            state,
+            &mut scenario,
+            &session,
+            &format!("{label} returns to workflow composer"),
+            &["Dashboard", "Workflow:"],
+            true,
+            launch_timeout,
+        )?;
     }
 
     let records = fake_records_since(ctx, records_start);

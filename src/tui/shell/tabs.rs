@@ -33,6 +33,7 @@ impl TuiApp {
             active.detached = true;
         }
         if let Some(session_id) = removed_session_id {
+            self.chat_drafts.remove(&session_id);
             self.detach_interactive_session_live_tab(session_id);
         }
         self.clear_task_output_caches_for_tab(tab_id);

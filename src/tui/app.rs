@@ -11,8 +11,10 @@ pub struct TuiApp {
     pub(super) live_step_costs: BTreeMap<Uuid, BTreeMap<String, UsageCostResult>>,
     pub(super) dashboard_task_projections: BTreeMap<Uuid, DashboardTaskProjection>,
     pub(super) task_dashboard_projection: ProjectionStore<TaskDashboardSnapshot>,
-    pub(super) ask_composer: Option<(Uuid, ComposerState)>,
-    pub(super) ask_drafts: BTreeMap<Uuid, ComposerState>,
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) captured_chat_launches: Option<Vec<InteractiveLaunchOptions>>,
+    pub(super) chat_composer: Option<(Uuid, ComposerState)>,
+    pub(super) chat_drafts: BTreeMap<Uuid, ComposerState>,
     pub(super) interactive_sessions: Vec<InteractiveSessionRecord>,
     pub(super) base_dir: Utf8PathBuf,
     pub(super) state_dir: Utf8PathBuf,
@@ -268,10 +270,11 @@ impl TuiApp {
         let config_warning = config_warning.or(forgra_warning);
         let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
         let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
-        let composer = ComposerState::from_config_with_history(
+        let mut composer = ComposerState::from_config_with_history(
             config.composer.clone(),
             ui_state.prompt_history.clone(),
         );
+        composer.mode = ComposerMode::Workflow;
         let cached_skill_names = Vec::new();
         let mut explorer = ExplorerState::new(base_dir.clone());
         apply_explorer_workspace_state(&mut explorer, &ui_state, &state_dir);
@@ -340,8 +343,10 @@ impl TuiApp {
             live_acp_usage: Default::default(),
             live_step_costs: BTreeMap::new(),
             task_dashboard_projection,
-            ask_composer: None,
-            ask_drafts: BTreeMap::new(),
+            #[cfg(all(test, feature = "tui-harness-tests"))]
+            captured_chat_launches: None,
+            chat_composer: None,
+            chat_drafts: BTreeMap::new(),
             interactive_sessions,
             base_dir,
             state_dir,

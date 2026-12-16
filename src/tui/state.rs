@@ -240,6 +240,9 @@ pub(super) enum ConfirmAction {
         tab_id: u64,
         generation: u64,
     },
+    DiscardChat {
+        tab_id: u64,
+    },
     KillCodexSession {
         tab_id: u64,
     },
@@ -289,6 +292,7 @@ impl ConfirmAction {
             Self::ApplyFinal { task_id } | Self::CleanupSelected { task_id } => Some(*task_id),
             Self::AbortInteractiveSession { .. } | Self::CleanupInteractiveSession { .. } => None,
             Self::StopAcpTurn { .. }
+            | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -317,6 +321,7 @@ impl ConfirmAction {
             | Self::AbortInteractiveSession { .. }
             | Self::CleanupInteractiveSession { .. }
             | Self::StopAcpTurn { .. }
+            | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -340,6 +345,7 @@ impl ConfirmAction {
             Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
             | Self::StopAcpTurn { .. }
+            | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
@@ -386,6 +392,7 @@ impl ConfirmAction {
             Self::ContinueLimitRisk { .. } => Some("continue queued tasks"),
             Self::QuitAfterAbortAllTasks => Some("abort tasks before quit"),
             Self::StopAcpTurn { .. }
+            | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }

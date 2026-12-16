@@ -226,7 +226,11 @@ In the owning TUI, when the OpenAI weekly allowance has 5% or less remaining, **
 
 ## Composer workflows
 
-Workflow mode launches registered workflow graphs; interactive mode opens native Codex app-server or Antigravity ACP chat sessions. Workflow selectors and skill commands are generated from the registry and discovered skill roots.
+The Dashboard always starts in Workflow mode and keeps its selected workflow and overrides. Click **Interactive** in the mode picker or select it with the arrow keys and Enter to open a focused chat tab. You can also use `/codex`, `/agy` or `/antigravity`, optionally followed by `-plan` or `-review`. Tab completes the command. Enter on `/agy-plan inspect routing` opens a Plan draft containing `inspect routing`. Press Enter again to send it.
+
+The tab takes the current text, collapsed pastes and attachments. Its target directory stays fixed when you change the Explorer target. An empty unsent tab with the same provider, preset and directory is reused with its own settings. Each chat keeps its input and settings across tab switches. The latest interactive choices become defaults for new chats. Prompt history is shared, with separate entries for the selector and the successfully submitted message.
+
+Drafts live only in memory. The first send starts the provider and creates the Dashboard card in the same tab. If startup fails, the tab returns to an editable draft with its attachments and the message stays out of history. You can change providers before the first successful send. During the conversation you can adjust the preset, model, effort and supported Speed options. Chats accept prompts, discovered skills, compatible interactive selectors, provider commands and quit. Stop appears during a turn. Closing a tab or pane or quitting asks once before discarding unsent chat input.
 
 Press `Ctrl+V` or right-click anywhere in the editable prompt to attach a clipboard image or paste text if there’s no image. A plain right-click focuses the prompt and pastes text at the existing caret, replacing any selection without submitting. This works in workflow prompts, new chats, and Codex and Antigravity follow-ups when the terminal forwards the click to Forgra. Dialogs, pickers, overlays, and suggestion lists block right-click paste.
 

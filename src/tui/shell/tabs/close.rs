@@ -1,6 +1,23 @@
 use super::*;
 
 impl TuiApp {
+    pub(in crate::tui) fn has_unsent_chat(&self, tab: &MainTab) -> bool {
+        let MainTabKind::CodexSession(chat) = &tab.kind else {
+            return false;
+        };
+        if self
+            .chat_composer
+            .as_ref()
+            .is_some_and(|(id, _)| *id == chat.session_id)
+        {
+            self.composer.has_chat_input()
+        } else {
+            self.chat_drafts
+                .get(&chat.session_id)
+                .is_some_and(ComposerState::has_chat_input)
+        }
+    }
+
     pub(in crate::tui) fn close_active_tab(&mut self) {
         let Some(tab_id) = self.active_tab_id() else {
             return;
@@ -24,8 +41,20 @@ impl TuiApp {
             self.sync_context_from_active_tab();
             return;
         }
-        if let Some(confirmation) = close_tab_confirmation(tab_id, &self.tabs[index]) {
+        let unsent = self.has_unsent_chat(&self.tabs[index]);
+        if let Some(mut confirmation) = close_tab_confirmation(tab_id, &self.tabs[index]) {
+            if unsent {
+                confirmation.0 =
+                    "Discard the unsent chat draft and kill this Codex session?".into();
+            }
             self.confirmation = Some(confirmation);
+            return;
+        }
+        if unsent {
+            self.confirmation = Some((
+                "Discard the unsent chat draft?".into(),
+                ConfirmAction::DiscardChat { tab_id },
+            ));
             return;
         }
         self.remove_tab_by_index(index);
@@ -60,10 +89,18 @@ impl TuiApp {
                 TabCloseGuard::Process => live_processes += 1,
             }
         }
-        if live_codex_sessions == 0 && live_processes == 0 {
+        let drafts = tab_ids
+            .iter()
+            .filter_map(|id| self.tab_by_id(*id))
+            .filter(|tab| !is_detachable_running_acp_tab(tab) && self.has_unsent_chat(tab))
+            .count();
+        if live_codex_sessions == 0 && live_processes == 0 && drafts == 0 {
             return None;
         }
         let mut parts = Vec::new();
+        if drafts > 0 {
+            parts.push(format!("{drafts} unsent chat draft(s)"));
+        }
         if live_codex_sessions > 0 {
             parts.push(format!("{live_codex_sessions} live Codex session(s)"));
         }

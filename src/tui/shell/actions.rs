@@ -85,7 +85,7 @@ impl TuiApp {
                             {
                                 self.remove_tab_by_index(index);
                             }
-                            self.ask_drafts.remove(&id);
+                            self.chat_drafts.remove(&id);
                             self.interactive_sessions.retain(|r| r.id != id);
                         }
                         self.remove_active_tasks_for_persisted_run(task_id);
@@ -109,6 +109,16 @@ impl TuiApp {
                     .is_some_and(|tab| tab.active_turn_generation == Some(generation))
                 {
                     self.stop_codex_session_turn(tab_id);
+                }
+            }
+            ConfirmAction::DiscardChat { tab_id } => {
+                if let Some(index) = self.tab_index_by_id(tab_id) {
+                    if matches!(&self.tabs[index].kind, MainTabKind::CodexSession(tab) if tab.status.is_running())
+                    {
+                        self.close_tab_by_id(tab_id);
+                    } else {
+                        self.remove_tab_by_index(index);
+                    }
                 }
             }
             ConfirmAction::KillCodexSession { tab_id } => {
@@ -398,8 +408,16 @@ impl TuiApp {
             effective_dashboard_max_age_hours(config.tasks.dashboard_max_age_hours);
         self.label_definitions = config.labels;
         self.github_settings = config.github;
-        let prompt_history = self.composer.prompt_history.clone();
-        self.composer = ComposerState::from_config_with_history(config.composer, prompt_history);
+        let dashboard = self
+            .chat_composer
+            .as_mut()
+            .map_or(&mut self.composer, |(_, global)| global);
+        dashboard.mode = ComposerMode::Workflow;
+        dashboard.workflow_id = config.composer.workflow_id;
+        dashboard.targets = config.composer.targets;
+        dashboard.role_overrides = config.composer.role_overrides;
+        dashboard.interactive_harness = config.composer.interactive_harness;
+        dashboard.interactive_preset = config.composer.interactive_preset;
         self.workflow_overrides = config.workflow_overrides;
         match automation_status(&self.state_dir) {
             Ok(status) => {

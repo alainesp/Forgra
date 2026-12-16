@@ -37049,6 +37049,12 @@ fn mouse_single_click_commits_composer_and_settings_popovers() {
     assert_eq!(app.composer.mode, ComposerMode::Interactive);
     assert!(app.composer.popover.is_none());
 
+    assert!(app.focused_chat().unwrap().is_draft);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    app.close_active_tab();
+    assert_eq!(app.composer.mode, ComposerMode::Workflow);
+    app.focus_pane = FocusPane::Composer;
     app.composer.prompt = "/ter".to_owned();
     app.composer.slash_completion = Some(SlashCommandCompletion { selected: 0 });
     render_to_text(&mut app, 120, 28);
@@ -37084,6 +37090,7 @@ fn mouse_single_click_commits_composer_and_settings_popovers() {
         &log_tx,
     )
     .unwrap();
+    assert_eq!(app.composer.prompt_history.last().unwrap(), "/agy-plan");
     assert_eq!(app.composer.mode, ComposerMode::Interactive);
     assert_eq!(
         app.composer.interactive_harness,
@@ -43555,7 +43562,10 @@ fn composer_slash_selector_tab_completes_but_enter_applies() {
     assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
     assert_eq!(app.composer.prompt, "");
     assert!(app.composer.slash_completion.is_none());
-    assert_eq!(app.composer.prompt_history, vec!["previous prompt"]);
+    assert_eq!(
+        app.composer.prompt_history,
+        vec!["previous prompt", "/codex-review"]
+    );
 }
 
 #[test]
@@ -43704,6 +43714,301 @@ async fn retired_slash_commands_preserve_prompt_without_launching() {
         );
         assert!(app.confirmation.is_none(), "{prompt}");
         assert!(app.active_tasks.is_empty(), "{prompt}");
+    }
+}
+
+#[test]
+fn chat_draft_legacy_startup_and_pane_switches() {
+    let (_temp, root) = temp_root();
+    let path = tui_config_path(&root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, r#"{"composer":{"mode":"interactive","workflow":"ask","interactive_harness":"antigravity","interactive_preset":"review"}}"#).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    assert_eq!(app.composer.mode, ComposerMode::Workflow);
+    assert_eq!(app.composer.workflow_id, "ask");
+    let dashboard = app.active_pane_id;
+    app.composer.focus = ComposerFocus::Mode;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for key in [
+        enter,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        enter,
+    ] {
+        app.handle_key(key, &tx, &logs).unwrap();
+    }
+    assert_eq!(
+        app.focused_chat().unwrap().harness,
+        InteractiveHarness::Antigravity
+    );
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+    app.composer.set_prompt("chat text".into());
+    render_to_text(&mut app, 180, 40);
+    app.split_active_pane_right();
+    let chat = app.active_pane_id;
+    assert_ne!(chat, dashboard);
+    app.focus_pane(dashboard);
+    assert_eq!(app.composer.mode, ComposerMode::Workflow);
+    assert_eq!(app.composer.workflow_id, "ask");
+    app.composer.set_prompt("workflow text".into());
+    app.focus_pane(chat);
+    assert_eq!(app.composer.prompt, "chat text");
+    app.focus_pane(dashboard);
+    assert_eq!(app.composer.prompt, "workflow text");
+}
+
+#[test]
+fn chat_draft_transfer_isolated_reuse_and_discard() {
+    for selector in ["/codex-review", "/antigravity-plan", "/agy"] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let dashboard = app.active_pane_tab_id().unwrap();
+        let workflow = app.composer.workflow_id.clone();
+        app.composer.set_prompt(format!("{selector} "));
+        app.handle_composer_paste_text("one\ntwo\nthree");
+        app.add_composer_png_attachment(composer_png_attachment("sample.png", 2, 1, 8))
+            .unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let id = app.active_pane_tab_id().unwrap();
+        assert_ne!(id, dashboard);
+        let chat = app.focused_chat().unwrap();
+        assert!(chat.is_draft && chat.codex_process_owner.is_none());
+        assert!(app.interactive_sessions.is_empty());
+        assert_eq!(app.composer.prompt_history, [selector]);
+        assert_eq!(app.composer.prompt, "one\ntwo\nthree");
+        assert_eq!(app.composer.collapsed_pastes.len(), 1);
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert!(render_to_text(&mut app, 130, 30).contains("Target:"));
+        assert!(app.layout.codex_composer_control_hits.is_empty());
+        app.reload_tui_config();
+        app.activate_tab_by_id(dashboard);
+        assert_eq!(app.composer.mode, ComposerMode::Workflow);
+        assert_eq!(app.composer.workflow_id, workflow);
+        assert!(!app.composer.has_chat_input());
+        let harness = app.composer.interactive_harness;
+        let preset = app.composer.interactive_preset;
+        app.open_chat_draft(harness, preset, 0);
+        let empty = app.active_pane_tab_id().unwrap();
+        assert_ne!(empty, id);
+        app.composer.targets.entry(harness).or_default().model = Some("custom".into());
+        app.composer.popover = Some(ComposerPopover::Preset { selected: 1 });
+        app.activate_tab_by_id(dashboard);
+        app.open_chat_draft(harness, preset, 0);
+        assert_eq!(app.active_pane_tab_id(), Some(empty));
+        assert!(app.composer.popover.is_none());
+        assert_eq!(
+            app.composer.active_target_config().model.as_deref(),
+            Some("custom")
+        );
+        app.close_active_tab();
+        assert!(app.confirmation.is_none());
+        app.activate_tab_by_id(id);
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert_ne!(
+            app.composer.active_target_config().model.as_deref(),
+            Some("custom")
+        );
+        app.close_active_tab();
+        assert_eq!(
+            app.current_visible_modal_dialog(),
+            Some(VisibleModalDialog::Confirmation)
+        );
+        assert!(matches!(
+            app.confirmation.take(),
+            Some((_, ConfirmAction::DiscardChat { .. }))
+        ));
+        app.close_active_pane();
+        assert!(matches!(
+            app.confirmation.take(),
+            Some((_, ConfirmAction::ClosePane { .. }))
+        ));
+        assert!(!app.request_quit());
+        assert!(app.confirmation.unwrap().0.contains("draft"));
+    }
+}
+
+#[test]
+fn chat_draft_first_send_and_queued_followup() {
+    for harness in InteractiveHarness::all() {
+        for image_only in [false, true] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            app.captured_chat_launches = Some(Vec::new());
+            app.cached_skill_names = vec!["grill-me".into()];
+            app.open_chat_draft(harness, InteractivePreset::Default, 0);
+            let id = app.active_pane_tab_id().unwrap();
+            let cwd = app.focused_chat().unwrap().cwd.clone();
+            app.target_input = root.join("missing").to_string();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(app.interactive_sessions.is_empty());
+            app.composer.set_prompt("/terminal".into());
+            assert!(app.composer_slash_command_matches().is_empty());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(app.error_message.take().unwrap().contains("unavailable"));
+            app.composer.clear_prompt();
+            if image_only {
+                app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+                    .unwrap();
+            } else {
+                app.composer.set_prompt("/grill-me explain".into());
+            }
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert_eq!(app.interactive_sessions.len(), 1, "{:?}", app.error_message);
+            assert_eq!(app.active_pane_tab_id(), Some(id));
+            assert_eq!(app.focus_pane, FocusPane::Composer);
+            assert_eq!(app.focused_chat().unwrap().cwd, cwd);
+            assert!(!app.focused_chat().unwrap().is_draft);
+            let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
+            assert_eq!(launch.image_attachments.len(), usize::from(image_only));
+            assert!(app.composer.prompt_history.is_empty());
+            assert!(app.composer.has_chat_input());
+            app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+            assert!(!app.composer.has_chat_input());
+            if !image_only {
+                assert_eq!(app.composer.prompt_history, ["/grill-me explain"]);
+            }
+            app.composer.set_prompt("next".into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn chat_draft_async_start_failure_restores_inactive_draft() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(Vec::new());
+        let dashboard = app.active_pane_tab_id().unwrap();
+        app.open_chat_draft(harness, InteractivePreset::Review, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        app.composer.set_prompt("try again".into());
+        app.add_composer_png_attachment(composer_png_attachment("sample.png", 2, 1, 8))
+            .unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+        app.activate_tab_by_id(dashboard);
+        app.handle_codex_session_event(
+            id,
+            CodexSessionEvent::Failed {
+                error: "initialization failed".into(),
+            },
+        );
+        assert!(app.composer.prompt_history.is_empty());
+        assert!(app.interactive_sessions[0].live_tab_id.is_none());
+        app.activate_tab_by_id(id);
+        assert!(app.focused_chat().unwrap().is_draft);
+        assert_eq!(app.composer.prompt, "try again");
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert!(app.composer.prompt_history.is_empty());
+        app.focus_pane = FocusPane::Composer;
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 2);
+        app.activate_tab_by_id(dashboard);
+        app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+        assert_eq!(app.composer.prompt_history, ["try again"]);
+        app.activate_tab_by_id(id);
+        assert!(!app.composer.has_chat_input());
+    }
+}
+
+#[test]
+fn chat_draft_git_prefill_is_delivered_to_dashboard() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let dashboard = app.active_pane_tab_id().unwrap();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    app.composer.set_prompt("keep this".into());
+    app.apply_generated_commit_prefill(GeneratedGitCommitPrefill {
+        scope: GeneratedCommitScope::Staged,
+        message: crate::queue::QueueCommitMessage {
+            subject: "example".into(),
+            body: None,
+        },
+        command: "/git commit -m example".into(),
+    });
+    assert_eq!(app.composer.prompt, "keep this");
+    app.activate_tab_by_id(dashboard);
+    assert_eq!(app.composer.prompt, "/git commit -m example");
+}
+
+#[test]
+fn chat_draft_fresh_inherits_originating_preset() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(Vec::new());
+    let dashboard = app.active_pane_tab_id().unwrap();
+    let agy = InteractiveHarness::Antigravity;
+    app.open_chat_draft(agy, InteractivePreset::Plan, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("first".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+    app.activate_tab_by_id(dashboard);
+    app.open_chat_draft(agy, InteractivePreset::Review, 0);
+    app.activate_tab_by_id(id);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("/fresh second".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert_ne!(app.active_pane_tab_id(), Some(id));
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+    assert_eq!(
+        app.captured_chat_launches.unwrap()[1].preset,
+        InteractivePreset::Plan
+    );
+}
+
+#[test]
+fn chat_draft_provider_defaults_are_independent() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let dashboard = app.active_pane_tab_id().unwrap();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let older = app.active_pane_tab_id().unwrap();
+    app.activate_tab_by_id(dashboard);
+    let agy = InteractiveHarness::Antigravity;
+    app.open_chat_draft(agy, InteractivePreset::Default, 0);
+    app.composer.targets.entry(agy).or_default().model = Some("latest".into());
+    app.persist_composer_config();
+    app.activate_tab_by_id(older);
+    app.composer.interactive_preset = InteractivePreset::Review;
+    app.persist_composer_config();
+    app.activate_tab_by_id(dashboard);
+    app.open_chat_draft(agy, InteractivePreset::Plan, 0);
+    assert_eq!(
+        app.composer.active_target_config().model.as_deref(),
+        Some("latest")
+    );
+}
+
+#[test]
+fn chat_draft_failed_initialization_keeps_input() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        app.codex_session_tab_mut_by_id(id)
+            .unwrap()
+            .cwd
+            .push("missing");
+        app.composer.set_prompt("try again".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(app.error_message.is_some());
+        assert!(app.focused_chat().unwrap().is_draft);
+        assert!(app.interactive_sessions.is_empty());
+        assert_eq!(app.composer.prompt, "try again");
+        assert!(app.composer.prompt_history.is_empty());
     }
 }
 
@@ -57671,6 +57976,8 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         .join("stub-codex-session.jsonl");
     let (tx, _rx) = mpsc::unbounded_channel();
     CodexSessionTab {
+        is_draft: false,
+        pending_first_send: None,
         ask: None,
         ask_lock: None,
         harness: InteractiveHarness::Codex,

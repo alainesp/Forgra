@@ -216,7 +216,7 @@ impl Default for ComposerConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct ComposerImageAttachment {
     pub(super) name: String,
     pub(super) width: u32,
@@ -398,6 +398,23 @@ impl ComposerState {
         self.prompt.insert_str(index, text);
     }
 
+    pub(super) fn has_chat_input(&self) -> bool {
+        !self.prompt.is_empty() || !self.image_attachments.is_empty()
+    }
+
+    pub(super) fn strip_selector(&mut self, end: usize) {
+        // The selector and prompt may have arrived in the same multiline paste.
+        for block in &mut self.collapsed_pastes {
+            if block.start < end && end < block.end {
+                block.start = end;
+                block.line_count = normalized_physical_line_count(&self.prompt[end..block.end]);
+            }
+        }
+        self.replace_text_range(0, end, "");
+        self.cursor = self.prompt.len();
+        self.clear_selection();
+    }
+
     fn replace_text_range(&mut self, start: usize, end: usize, replacement: &str) {
         let start = clamp_to_char_boundary(&self.prompt, start);
         let end = clamp_to_char_boundary(&self.prompt, end).max(start);
@@ -554,11 +571,10 @@ impl ComposerState {
         self.history_index = Some(index);
     }
 
-    fn record_prompt_history(&mut self) -> bool {
-        if self.prompt.trim().is_empty() {
+    pub(super) fn record_prompt_history(&mut self, prompt: String) -> bool {
+        if prompt.trim().is_empty() {
             return false;
         }
-        let prompt = self.prompt.clone();
         let before = self.prompt_history.clone();
         self.prompt_history.retain(|entry| entry != &prompt);
         self.prompt_history.push(prompt);
@@ -1255,13 +1271,17 @@ impl TuiApp {
         let mut spans = Vec::new();
         let mut x = area.x;
         push_raw(&mut spans, &mut x, " ");
-        self.push_composer_control(
-            &mut spans,
-            &mut x,
-            y,
-            ComposerChip::Mode,
-            self.composer.mode.label().to_owned(),
-        );
+        if self.focused_chat().is_some() {
+            push_raw(&mut spans, &mut x, "Interactive");
+        } else {
+            self.push_composer_control(
+                &mut spans,
+                &mut x,
+                y,
+                ComposerChip::Mode,
+                self.composer.mode.label().to_owned(),
+            );
+        }
         push_raw(&mut spans, &mut x, ": ");
         match self.composer.mode {
             ComposerMode::Workflow => {
@@ -2796,8 +2816,9 @@ impl TuiApp {
                 self.composer.clear_selection();
                 self.composer.focus =
                     next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
-                if self.composer.focus == ComposerFocus::Speed
-                    && self.composer.interactive_harness != InteractiveHarness::Codex
+                while self.chat_focus_locked()
+                    || (self.composer.focus == ComposerFocus::Speed
+                        && self.composer.interactive_harness != InteractiveHarness::Codex)
                 {
                     self.composer.focus =
                         next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
@@ -2810,8 +2831,9 @@ impl TuiApp {
                 self.composer.clear_selection();
                 self.composer.focus =
                     previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
-                if self.composer.focus == ComposerFocus::Speed
-                    && self.composer.interactive_harness != InteractiveHarness::Codex
+                while self.chat_focus_locked()
+                    || (self.composer.focus == ComposerFocus::Speed
+                        && self.composer.interactive_harness != InteractiveHarness::Codex)
                 {
                     self.composer.focus =
                         previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
@@ -2826,7 +2848,7 @@ impl TuiApp {
                         self.refresh_file_completion_with_async_refresh(false, app_tx);
                         self.composer.reset_caret_blink();
                     } else {
-                        self.record_composer_prompt_history();
+                        self.record_before_submit();
                         should_quit = self.submit_composer(app_tx, log_tx)?;
                     }
                 } else {
@@ -3029,13 +3051,9 @@ impl TuiApp {
                 {
                     let command_token_is_complete = self.composer_slash_command_token_is_complete();
                     if command_token_is_complete
-                        && matches!(
-                            command.kind,
-                            SlashCommandKind::WorkflowSelector { .. }
-                                | SlashCommandKind::InteractiveSelector { .. }
-                        )
+                        && matches!(command.kind, SlashCommandKind::WorkflowSelector { .. })
                     {
-                        self.record_composer_prompt_history();
+                        self.record_before_submit();
                     }
                     if self.apply_slash_selector_command(command) {
                         return Ok(Some(false));
@@ -3045,7 +3063,7 @@ impl TuiApp {
                         return Ok(Some(false));
                     }
                 }
-                self.record_composer_prompt_history();
+                self.record_before_submit();
                 return Ok(Some(self.submit_slash_command(app_tx, log_tx)?));
             }
             _ => {}
@@ -3133,7 +3151,7 @@ impl TuiApp {
     }
 
     pub(super) fn apply_slash_selector_command(&mut self, command: &SlashCommandMetadata) -> bool {
-        if self.focused_ask().is_some() {
+        if !self.chat_command_allowed(command) {
             return false;
         }
         match &command.kind {
@@ -3148,9 +3166,24 @@ impl TuiApp {
                 if !self.ensure_workspace_owner("update composer selection") {
                     return true;
                 }
-                self.composer.mode = ComposerMode::Interactive;
-                self.composer.interactive_harness = *harness;
-                self.composer.interactive_preset = *preset;
+                self.record_history_entry(command.name.clone());
+                let end = self.composer.prompt.len()
+                    - slash_command_line(&self.composer.prompt).map_or(0, |line| {
+                        split_slash_command_line(line).1.trim_start().len()
+                    });
+                self.reset_file_mention_candidate_refresh_session();
+                if self.focused_chat().is_none() {
+                    self.open_chat_draft(*harness, *preset, end);
+                } else {
+                    self.composer.strip_selector(end);
+                    self.composer.interactive_harness = *harness;
+                    self.composer.interactive_preset = *preset;
+                    self.composer.slash_completion = None;
+                    self.composer.focus = ComposerFocus::Prompt;
+                    self.focus_pane = FocusPane::Composer;
+                    self.persist_composer_config();
+                }
+                return true;
             }
             SlashCommandKind::AuditCodebase
             | SlashCommandKind::Acp
@@ -3245,7 +3278,7 @@ impl TuiApp {
         self.invalidate_repository_index_projection(Some(app_tx));
     }
 
-    fn reset_file_mention_candidate_refresh_session(&mut self) {
+    pub(super) fn reset_file_mention_candidate_refresh_session(&mut self) {
         self.file_mention_candidate_refresh_session = None;
     }
 
@@ -3298,7 +3331,24 @@ impl TuiApp {
                 }
             }
         }
+        matches.retain(|command| self.chat_command_allowed(command));
         matches
+    }
+
+    fn chat_command_allowed(&self, command: &SlashCommandMetadata) -> bool {
+        let Some(chat) = self.focused_chat() else {
+            return true;
+        };
+        chat.ask.is_none()
+            && match command.kind {
+                SlashCommandKind::InteractiveSelector { harness, .. } => {
+                    chat.is_draft || chat.harness == harness
+                }
+                SlashCommandKind::Skill { .. } | SlashCommandKind::Exit | SlashCommandKind::Acp => {
+                    true
+                }
+                _ => false,
+            }
     }
 
     fn composer_slash_command_token_is_complete(&self) -> bool {
@@ -3320,14 +3370,22 @@ impl TuiApp {
         &self.cached_skill_names
     }
 
+    fn chat_focus_locked(&self) -> bool {
+        self.focused_chat()
+            .is_some_and(|chat| match self.composer.focus {
+                ComposerFocus::Mode => true,
+                ComposerFocus::Target => !chat.is_draft,
+                ComposerFocus::Preset => chat.ask.is_some(),
+                _ => false,
+            })
+    }
+
     fn open_composer_popover_for_focus(&mut self) {
-        if self.focused_ask().is_some()
-            && matches!(
-                self.composer.focus,
-                ComposerFocus::Mode | ComposerFocus::Target | ComposerFocus::Preset
-            )
-        {
-            self.status_message = Some("Ask keeps its provider and read-only permissions".into());
+        if self.chat_focus_locked() {
+            if self.focused_ask().is_some() {
+                self.status_message =
+                    Some("Ask keeps its provider and read-only permissions".into());
+            }
             return;
         }
         self.composer.popover = match self.composer.focus {
@@ -3860,8 +3918,16 @@ impl TuiApp {
                         return;
                     }
                     if let Some(mode) = ComposerMode::all().nth(selected) {
-                        self.composer.mode = mode;
-                        self.persist_composer_config();
+                        if mode == ComposerMode::Interactive {
+                            self.open_chat_draft(
+                                self.composer.interactive_harness,
+                                self.composer.interactive_preset,
+                                0,
+                            );
+                        } else {
+                            self.composer.mode = mode;
+                            self.persist_composer_config();
+                        }
                     }
                 }
                 _ => self.composer.popover = Some(ComposerPopover::Mode { selected }),
@@ -5059,6 +5125,7 @@ impl TuiApp {
                         return Ok(false);
                     }
                     self.error_message = None;
+                    let previous_id = linked.0;
                     self.open_native_chat(
                         InteractiveHarness::Antigravity,
                         options,
@@ -5066,7 +5133,11 @@ impl TuiApp {
                         Some(linked),
                     );
                     if self.error_message.is_none() {
-                        self.clear_submitted_composer_prompt();
+                        if let Some(previous) = self.chat_drafts.get_mut(&previous_id) {
+                            previous.clear_submitted_prompt_and_attachments();
+                            previous.slash_completion = None;
+                        }
+                        self.record_history_entry(line);
                     }
                     return Ok(false);
                 }
@@ -5089,6 +5160,18 @@ impl TuiApp {
                     self.submit_interactive_composer(app_tx)?;
                     return Ok(false);
                 }
+            }
+            if self.focused_chat().is_some()
+                && !matches!(token, "/quit" | "/exit")
+                && !slash_command_by_name_with_skills(
+                    token,
+                    &self.workflows,
+                    self.discovered_skill_names(),
+                )
+                .is_some_and(|command| self.chat_command_allowed(&command))
+            {
+                self.error_message = Some(format!("{token} is unavailable in this chat"));
+                return Ok(false);
             }
             if !self.composer.image_attachments.is_empty()
                 && slash_command_rejects_image_attachments(token)
@@ -5114,6 +5197,9 @@ impl TuiApp {
                 return Ok(false);
             }
             if matches!(token, "/exit" | "/quit") {
+                if self.focused_chat().is_some() {
+                    self.record_composer_prompt_history();
+                }
                 self.composer.clear_prompt();
                 self.reset_file_mention_candidate_refresh_session();
                 self.composer.slash_completion = None;
@@ -6328,6 +6414,10 @@ impl TuiApp {
         let prompt = self
             .composer_submission_prompt(raw_prompt)?
             .unwrap_or_default();
+        if prompt.trim().is_empty() && skill.is_none() && self.composer.image_attachments.is_empty()
+        {
+            return Ok(());
+        }
         let harness_options = self.interactive_harness_options(selected_harness, preset);
         let image_model = if selected_harness == InteractiveHarness::Antigravity {
             self.effective_composer_target_config(selected_harness, preset)
@@ -6355,6 +6445,13 @@ impl TuiApp {
         if self.error_message.is_some() {
             return Ok(());
         }
+        if self
+            .focused_chat()
+            .is_some_and(|tab| tab.pending_first_send.is_some())
+        {
+            return Ok(());
+        }
+        self.record_composer_prompt_history();
         self.composer.clear_submitted_prompt_and_attachments();
         self.reset_file_mention_candidate_refresh_session();
         self.composer.slash_completion = None;
@@ -6743,7 +6840,9 @@ impl TuiApp {
         if !self.ensure_workspace_owner("update composer settings") {
             return;
         }
-        if let Some((id, _)) = &self.ask_composer {
+        if let Some((id, _)) = &self.chat_composer
+            && self.focused_ask().is_some()
+        {
             let mut settings = self.composer.active_target_config().harness_options();
             restrict_ask(&mut settings);
             self.update_interactive_session(*id, |r| {
@@ -6753,14 +6852,67 @@ impl TuiApp {
             });
             return;
         }
-        match save_tui_composer_config(&self.state_dir, &self.composer.config()) {
+        let config = if let Some((_, dashboard)) = &mut self.chat_composer {
+            dashboard.interactive_harness = self.composer.interactive_harness;
+            dashboard.interactive_preset = self.composer.interactive_preset;
+            let harness = self.composer.interactive_harness;
+            if let Some(target) = self.composer.targets.get(&harness) {
+                dashboard.targets.insert(harness, target.clone());
+            } else {
+                dashboard.targets.remove(&harness);
+            }
+            let config = dashboard.config();
+            if let Some(id) = self.active_pane_tab_id()
+                && let Some(tab) = self.codex_session_tab_mut_by_id(id)
+                && tab.is_draft
+            {
+                tab.harness = harness;
+                tab.title = format!("{} draft", harness.label());
+            }
+            config
+        } else {
+            self.composer.config()
+        };
+        match save_tui_composer_config(&self.state_dir, &config) {
             Ok(()) => self.config_warning = None,
             Err(error) => self.config_warning = Some(format!("TUI config save failed: {error:#}")),
         }
     }
 
+    fn record_before_submit(&mut self) {
+        if let Some(line) = slash_command_line(&self.composer.prompt) {
+            let (token, _) = split_slash_command_line(line);
+            if slash_command_by_name_with_skills(
+                token,
+                &self.workflows,
+                self.discovered_skill_names(),
+            )
+            .is_some_and(|command| {
+                matches!(command.kind, SlashCommandKind::InteractiveSelector { .. })
+                    && self.chat_command_allowed(&command)
+            }) {
+                // Selection records the actual completion, which can differ from the token.
+                return;
+            }
+        }
+        if self.focused_chat().is_none() {
+            self.record_composer_prompt_history();
+        }
+    }
+
     pub(super) fn record_composer_prompt_history(&mut self) {
-        if self.composer.record_prompt_history() {
+        self.record_history_entry(self.composer.prompt.clone());
+    }
+
+    fn record_history_entry(&mut self, entry: String) {
+        if self.composer.record_prompt_history(entry) {
+            if self.focused_ask().is_none()
+                && let Some((_, dashboard)) = &mut self.chat_composer
+            {
+                dashboard
+                    .prompt_history
+                    .clone_from(&self.composer.prompt_history);
+            }
             self.persist_tui_state();
         }
     }

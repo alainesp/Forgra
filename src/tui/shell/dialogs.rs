@@ -7350,7 +7350,25 @@ impl TuiApp {
         })
     }
 
+    fn immediate_chat_confirmation(&self) -> bool {
+        match &self.confirmation {
+            Some((_, ConfirmAction::DiscardChat { .. })) => true,
+            Some((
+                _,
+                ConfirmAction::KillCodexSession { .. }
+                | ConfirmAction::ClosePane { .. }
+                | ConfirmAction::QuitWithLiveTerminals
+                | ConfirmAction::QuitAfterAbortAllTasks
+                | ConfirmAction::QuitWithLiveInteractive,
+            )) => self.tabs.iter().any(|tab| self.has_unsent_chat(tab)),
+            _ => false,
+        }
+    }
+
     pub(in crate::tui) fn modal_dialogs_visible(&self) -> bool {
+        if self.immediate_chat_confirmation() {
+            return true;
+        }
         if self.visible_step_preview().is_some() && self.protected_user_question_dialog().is_none()
         {
             return true;
@@ -7386,7 +7404,7 @@ impl TuiApp {
         let Some((_, action)) = &self.confirmation else {
             return false;
         };
-        if dashboard_visible {
+        if dashboard_visible || self.immediate_chat_confirmation() {
             return true;
         }
         matches!(action, ConfirmAction::StopAcpTurn { tab_id, .. } if self

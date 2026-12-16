@@ -140,7 +140,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn sync_context_from_active_tab(&mut self) {
-        self.sync_ask_composer();
+        self.sync_chat_composer();
         self.sync_active_tab_index_from_pane();
         if let Some(tab_id) = self.active_pane_tab_id() {
             self.restore_dismissed_codex_session_question_for_tab(tab_id);

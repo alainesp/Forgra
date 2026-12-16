@@ -24,6 +24,13 @@ impl Host for ChatHost<'_> {
         Ok(())
     }
     async fn prompt_sent(&mut self) -> Result<()> {
+        self.context
+            .app_tx
+            .send(codex_session_event_message(
+                self.context.identity,
+                CodexSessionEvent::PromptSent,
+            ))
+            .map_err(|_| anyhow!("Forgra session owner closed"))?;
         if let Some((id, notice)) = self.pending_ask.take() {
             persist_ask_opened(&self.context.app_tx, self.context.identity, id, notice).await?;
         }
@@ -230,7 +237,11 @@ impl TuiApp {
     pub(in crate::tui) fn focused_acp_session(&self) -> Option<&CodexSessionTab> {
         let tab = self.tab_by_id(self.active_pane_tab_id()?)?;
         match &tab.kind {
-            MainTabKind::CodexSession(s) if s.harness == InteractiveHarness::Antigravity => Some(s),
+            MainTabKind::CodexSession(s)
+                if !s.is_draft && s.harness == InteractiveHarness::Antigravity =>
+            {
+                Some(s)
+            }
             _ => None,
         }
     }
@@ -386,8 +397,6 @@ impl TuiApp {
         {
             *r = record;
         }
-        self.composer.interactive_harness = InteractiveHarness::Antigravity;
-        self.composer.mode = ComposerMode::Interactive;
         self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
         Ok(())
     }

@@ -12,53 +12,188 @@ const CODEX_SESSION_PROMPT_NAME: &str = "codex_prompt";
 pub(super) const CODEX_SESSION_ANSWER_METHOD: &str = "forgra/codex-session-answer";
 const CODEX_SESSION_ANSWER_NAME: &str = "codex_answer";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum FoldId {
+    Group(usize),
+    Call(usize),
+}
+
+impl FoldId {
+    fn offset(self) -> usize {
+        match self {
+            Self::Group(i) | Self::Call(i) => i,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct TranscriptFoldState {
-    expanded: BTreeSet<usize>,
+    expanded: BTreeSet<FoldId>,
+    pub(super) selected: Option<FoldId>,
+    pub(super) turn_ended: bool,
+    paused_version: Option<u64>,
+    below_signature: Option<u64>,
+    below_rows: usize,
+    unseen: bool,
+    pub(super) paused_top: Option<usize>,
 }
 
 impl TranscriptFoldState {
-    pub(super) fn toggle(&mut self, event_index: usize) {
+    pub(super) fn toggle(&mut self, event_index: FoldId) {
+        self.below_signature = None;
+        self.selected = Some(event_index);
         if !self.expanded.remove(&event_index) {
             self.expanded.insert(event_index);
         }
     }
 
-    pub(super) fn is_expanded(&self, event_index: usize) -> bool {
+    pub(super) fn is_expanded(&self, event_index: FoldId) -> bool {
         self.expanded.contains(&event_index)
+    }
+
+    pub(super) fn retain_from(&mut self, start: usize, previous: &[(usize, FoldId)]) {
+        // If the old group header left the buffer, its first surviving
+        // child now owns the group. The call itself keeps its identity.
+        if start == 0 {
+            return;
+        }
+        if let Some((_, FoldId::Call(offset))) =
+            previous.iter().find(|(_, id)| id.offset() >= start)
+        {
+            self.expanded.insert(FoldId::Group(*offset));
+        }
+        self.expanded.retain(|id| id.offset() >= start);
+        self.selected = self.selected.filter(|id| id.offset() >= start);
+    }
+
+    pub(super) fn navigate(
+        &mut self,
+        rows: &[(usize, FoldId)],
+        top: usize,
+        height: usize,
+        direction: i8,
+    ) -> Option<(usize, FoldId)> {
+        let end = top + height.max(1);
+        let selected = rows
+            .iter()
+            .position(|&(row, id)| Some(id) == self.selected && (top..end).contains(&row));
+        let target = if let Some(index) = selected {
+            match direction {
+                1 => rows
+                    .iter()
+                    .skip(index + 1)
+                    .find(|(_, id)| Some(*id) != self.selected),
+                -1 => rows[..index]
+                    .iter()
+                    .rev()
+                    .find(|(_, id)| Some(*id) != self.selected),
+                _ => rows.get(index),
+            }
+        } else if direction < 0 {
+            rows.iter().rev().find(|(row, _)| *row < end)
+        } else {
+            rows.iter()
+                .find(|(row, _)| *row >= top && (direction != 0 || *row < end))
+        }?;
+        self.selected = Some(target.1);
+        Some((
+            top.min(target.0)
+                .max((target.0 + 1).saturating_sub(height.max(1))),
+            target.1,
+        ))
+    }
+
+    pub(super) fn new_output<'a>(
+        &mut self,
+        version: u64,
+        paused: bool,
+        below: impl ExactSizeIterator<Item = &'a [Span<'static>]>,
+    ) -> bool {
+        if !paused {
+            self.paused_version = None;
+            self.paused_top = None;
+            self.below_signature = None;
+            self.unseen = false;
+            return false;
+        }
+        if self.paused_version == Some(version)
+            && self.below_signature.is_some()
+            && self.below_rows == below.len()
+        {
+            return self.unseen;
+        }
+        self.below_rows = below.len();
+        let mut hash = DefaultHasher::new();
+        for row in below {
+            row.len().hash(&mut hash);
+            for span in row {
+                let text = span.content.as_ref();
+                // Animated spinner frames alone are not new content.
+                text.split_once(" Running ")
+                    .map_or(text, |(_, tail)| tail)
+                    .hash(&mut hash);
+            }
+        }
+        let signature = hash.finish();
+        if self.below_rows == 0 {
+            self.unseen = false;
+        } else if self.paused_version.is_some_and(|v| v != version)
+            && self
+                .below_signature
+                .is_some_and(|previous| previous != signature)
+        {
+            self.unseen = true;
+        }
+        self.paused_version = Some(version);
+        self.below_signature = Some(signature);
+        self.unseen
     }
 
     pub(super) fn signature(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
+        self.turn_ended.hash(&mut hasher);
+        self.selected.hash(&mut hasher);
         self.expanded.hash(&mut hasher);
         hasher.finish()
     }
 }
 
+pub(super) fn render_new_output(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mode: IconMode,
+    palette: ThemePalette,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let text = if mode == IconMode::Ascii {
+        "v New output"
+    } else {
+        "↓ New output"
+    };
+    let width = area.width.min(display_width(text) as u16);
+    frame.render_widget(
+        Paragraph::new(text).style(
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::REVERSED),
+        ),
+        Rect::new(area.right() - width, area.bottom() - 1, width, 1),
+    );
+}
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
     pub(super) text: Text<'static>,
-    pub(super) header_lines: Vec<(usize, usize)>,
+    pub(super) header_lines: Vec<(usize, FoldId)>,
     pub(super) has_running_commands: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct SemanticTranscriptRenderOptions {
     pub(super) agent_markdown: Option<MarkdownPreviewOptions>,
-    pub(super) group_commands: bool,
     pub(super) icon_mode: IconMode,
     pub(super) animation_frame: usize,
-}
-
-impl Default for SemanticTranscriptRenderOptions {
-    fn default() -> Self {
-        Self {
-            agent_markdown: None,
-            group_commands: true,
-            icon_mode: IconMode::default(),
-            animation_frame: 0,
-        }
-    }
 }
 
 pub(super) fn native_prompt_text(event: &TranscriptEvent) -> Option<&str> {
@@ -131,17 +266,12 @@ pub(super) fn render_semantic_transcript(
 }
 
 pub(super) fn fully_expanded_semantic_transcript_text(events: &[TranscriptEvent]) -> String {
-    let fold_state = TranscriptFoldState {
-        expanded: (0..events.len()).collect(),
-    };
-    let rendered = render_semantic_transcript_with_options(
+    let rendered = render_blocks(
         events,
-        &fold_state,
+        &TranscriptFoldState::default(),
         ThemePalette::default(),
-        SemanticTranscriptRenderOptions {
-            group_commands: false,
-            ..SemanticTranscriptRenderOptions::default()
-        },
+        SemanticTranscriptRenderOptions::default(),
+        None,
     );
     rendered
         .text
@@ -163,54 +293,123 @@ pub(super) fn render_semantic_transcript_with_options(
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
 ) -> SemanticTranscriptRender {
+    render_semantic_at(events, fold_state, palette, options, |i| i)
+}
+
+pub(super) fn render_semantic_at(
+    events: &[TranscriptEvent],
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    options: SemanticTranscriptRenderOptions,
+    offset: impl Fn(usize) -> usize,
+) -> SemanticTranscriptRender {
+    render_blocks(events, fold_state, palette, options, Some(&offset))
+}
+
+fn render_blocks(
+    events: &[TranscriptEvent],
+    fold_state: &TranscriptFoldState,
+    palette: ThemePalette,
+    options: SemanticTranscriptRenderOptions,
+    offset: Option<&dyn Fn(usize) -> usize>,
+) -> SemanticTranscriptRender {
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
-    let mut consumed_command_events = BTreeSet::new();
     let mut has_running_commands = false;
-    let mut event_index = 0;
-    while event_index < events.len() {
-        if consumed_command_events.contains(&event_index) {
-            event_index += 1;
-            continue;
-        }
-        if options.group_commands
-            && let Some(group) =
-                collect_command_group(events, event_index, &consumed_command_events)
-        {
-            if !lines.is_empty() {
-                lines.push(Line::raw(""));
+    // Export retains every raw event, including intermediate lifecycle records.
+    let blocks = match offset {
+        Some(offset) => conversation_blocks(events, offset),
+        None => (0..events.len()).map(ConversationBlock::Message).collect(),
+    };
+    for block in blocks {
+        let event_index = match block {
+            ConversationBlock::Activity(mut calls) => {
+                if fold_state.turn_ended {
+                    interrupt_unfinished(&mut calls);
+                }
+                has_running_commands |= render_activity(
+                    &mut lines,
+                    &mut header_lines,
+                    &calls,
+                    fold_state,
+                    palette,
+                    options,
+                );
+                continue;
             }
-            let header_line = lines.len();
-            header_lines.push((header_line, group.event_index));
-            header_lines.push((header_line.saturating_add(1), group.event_index));
-            consumed_command_events.extend(group.consumed_event_indices.iter().copied());
-            has_running_commands |= group.lifecycle() == CommandLifecycle::Running;
-            push_command_group(&mut lines, &group, fold_state, palette, options);
-            event_index = group.next_index;
-            continue;
-        }
+            ConversationBlock::Message(i) => i,
+        };
         let event = &events[event_index];
         if !lines.is_empty() {
             lines.push(Line::raw(""));
         }
         if let Some(body) = codex_session_user_marker_body(event) {
             push_codex_session_user_marker_lines(&mut lines, body, palette);
-            event_index += 1;
             continue;
         }
         if let Some(body) = harness_answer_quote_body(event) {
             push_harness_answer_quote_lines(&mut lines, body, Style::default().fg(palette.text));
-            event_index += 1;
             continue;
         }
         if let Some(body) = semantic_overflow_marker_body(event) {
             push_semantic_overflow_marker_lines(&mut lines, body, palette);
-            event_index += 1;
             continue;
         }
         if let Some(body) = context_compaction_notice_body(event) {
             push_context_compaction_notice_lines(&mut lines, body, palette);
-            event_index += 1;
+            continue;
+        }
+        if let Some(body) = structured_stdout_body(event) {
+            push_agent_body_lines_with_options(
+                &mut lines,
+                &body,
+                Style::default().fg(palette.text),
+                palette,
+                options,
+            );
+            continue;
+        }
+        if offset.is_some() && !matches!(event, TranscriptEvent::Agent { .. }) {
+            let (method, name) = labels(event);
+            let label = if name.is_empty() { method } else { name };
+            let style = Style::default().fg(if name == "error" {
+                palette.error
+            } else {
+                palette.warning
+            });
+            if let TranscriptEvent::ToolCall { params, .. } = event {
+                lines.push(Line::styled(format!("{label} {params}"), style));
+            }
+            if event.body().is_empty() && matches!(event, TranscriptEvent::ToolOutput { .. }) {
+                lines.push(Line::styled(label.to_owned(), style));
+            }
+            if !event.body().is_empty() {
+                if method == "error" && event.body().contains("willRetry") {
+                    let records = serde_json::Deserializer::from_str(event.body())
+                        .into_iter::<serde_json::Value>()
+                        .collect::<Result<Vec<_>, _>>();
+                    if let Ok(records) = records {
+                        for record in records {
+                            let params = record.get("params").unwrap_or(&record);
+                            if params["willRetry"] == true {
+                                let message = params["error"]["message"]
+                                    .as_str()
+                                    .or_else(|| params["message"].as_str())
+                                    .and_then(|s| s.lines().next())
+                                    .unwrap_or("temporary provider error");
+                                lines.push(Line::styled(
+                                    format!("Retrying: {message}"),
+                                    Style::default().fg(palette.warning),
+                                ));
+                            } else {
+                                push_body_lines(&mut lines, &record.to_string(), style);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                push_body_lines(&mut lines, event.body(), style);
+            }
             continue;
         }
         match event {
@@ -224,27 +423,15 @@ pub(super) fn render_semantic_transcript_with_options(
                 );
             }
             TranscriptEvent::ToolCall { params, body, .. } => {
-                header_lines.push((lines.len(), event_index));
-                push_tool_header(&mut lines, event, event_index, fold_state, palette);
-                if fold_state.is_expanded(event_index) {
-                    push_json_params(&mut lines, params, palette);
-                    push_body_lines(&mut lines, body, Style::default().fg(palette.text));
-                }
+                push_tool_header(&mut lines, event, palette);
+                push_json_params(&mut lines, params, palette);
+                push_body_lines(&mut lines, body, Style::default().fg(palette.text));
             }
             TranscriptEvent::ToolOutput { body, .. } => {
-                if let Some(body) = structured_stdout_body(event) {
-                    push_agent_body_lines(&mut lines, &body, Style::default().fg(palette.text));
-                    event_index += 1;
-                    continue;
-                }
-                header_lines.push((lines.len(), event_index));
-                push_tool_header(&mut lines, event, event_index, fold_state, palette);
-                if fold_state.is_expanded(event_index) {
-                    push_body_lines(&mut lines, body, Style::default().fg(palette.text));
-                }
+                push_tool_header(&mut lines, event, palette);
+                push_body_lines(&mut lines, body, Style::default().fg(palette.text));
             }
         }
-        event_index += 1;
     }
     if lines.is_empty() {
         lines.push(Line::raw(""));
@@ -338,27 +525,12 @@ fn push_context_compaction_notice_lines(
     );
 }
 
-#[derive(Debug)]
-struct CommandTranscriptGroup {
-    event_index: usize,
-    next_index: usize,
-    command: String,
-    output: String,
-    status: Option<String>,
-    consumed_event_indices: Vec<usize>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandLifecycle {
+    Unknown,
     Running,
     Successful,
     Failed,
-}
-
-impl CommandTranscriptGroup {
-    fn lifecycle(&self) -> CommandLifecycle {
-        command_lifecycle(self.status.as_deref())
-    }
 }
 
 fn command_lifecycle(status: Option<&str>) -> CommandLifecycle {
@@ -369,7 +541,7 @@ fn command_lifecycle(status: Option<&str>) -> CommandLifecycle {
     let normalized = status.to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "started" | "running" | "pending" | "in_progress"
+        "started" | "running" | "pending" | "in_progress" | "inprogress"
     ) {
         return CommandLifecycle::Running;
     }
@@ -378,7 +550,26 @@ fn command_lifecycle(status: Option<&str>) -> CommandLifecycle {
     {
         return CommandLifecycle::Successful;
     }
-    CommandLifecycle::Failed
+    if parse_command_exit_code(&normalized).is_some()
+        || matches!(
+            normalized.as_str(),
+            "failure"
+                | "failed"
+                | "error"
+                | "cancelled"
+                | "canceled"
+                | "interrupted"
+                | "rejected"
+                | "denied"
+                | "timed_out"
+                | "timeout"
+                | "declined"
+        )
+    {
+        CommandLifecycle::Failed
+    } else {
+        CommandLifecycle::Unknown
+    }
 }
 
 fn parse_command_exit_code(status: &str) -> Option<i64> {
@@ -387,162 +578,8 @@ fn parse_command_exit_code(status: &str) -> Option<i64> {
         .and_then(|code| code.trim().parse().ok())
 }
 
-fn collect_command_group(
-    events: &[TranscriptEvent],
-    start: usize,
-    consumed_command_events: &BTreeSet<usize>,
-) -> Option<CommandTranscriptGroup> {
-    if consumed_command_events.contains(&start) {
-        return None;
-    }
-    let first = events.get(start)?;
-    if !is_command_transcript_event(first) {
-        return None;
-    }
-    if let Some(stable_key) = stable_command_group_key(first) {
-        let mut group = new_command_group(first, start);
-        for (index, event) in events.iter().enumerate().skip(start) {
-            if index != start && consumed_command_events.contains(&index) {
-                continue;
-            }
-            if !is_command_transcript_event(event) {
-                continue;
-            }
-            if stable_command_group_key(event).as_deref() != Some(stable_key.as_str()) {
-                continue;
-            }
-            merge_command_group_event(&mut group, event);
-            if index != start {
-                group.consumed_event_indices.push(index);
-            }
-        }
-        group.next_index = start.saturating_add(1);
-        return Some(group);
-    }
-
-    let key = contiguous_command_group_key(first);
-    let mut group = new_command_group(first, start);
-    let mut index = start;
-    while let Some(event) = events.get(index) {
-        if consumed_command_events.contains(&index)
-            || !command_event_matches_contiguous_group(event, key.as_deref(), index == start)
-        {
-            break;
-        }
-        merge_command_group_event(&mut group, event);
-        index += 1;
-    }
-    group.next_index = index;
-    Some(group)
-}
-
-fn new_command_group(first: &TranscriptEvent, event_index: usize) -> CommandTranscriptGroup {
-    CommandTranscriptGroup {
-        event_index,
-        next_index: event_index,
-        command: command_text(first).unwrap_or_else(|| "command".to_owned()),
-        output: String::new(),
-        status: first.status().map(str::to_owned),
-        consumed_event_indices: Vec::new(),
-    }
-}
-
-fn command_event_matches_contiguous_group(
-    event: &TranscriptEvent,
-    key: Option<&str>,
-    first: bool,
-) -> bool {
-    if first {
-        return true;
-    }
-    if !is_command_transcript_event(event) {
-        return false;
-    }
-    if stable_command_group_key(event).is_some() {
-        return false;
-    }
-    match (key, contiguous_command_group_key(event)) {
-        (Some(left), Some(right)) => left == right,
-        (Some(_), None) | (None, Some(_)) | (None, None) => true,
-    }
-}
-
-fn merge_command_group_event(group: &mut CommandTranscriptGroup, event: &TranscriptEvent) {
-    if let Some(command) = command_text(event)
-        && group.command == "command"
-    {
-        group.command = command;
-    }
-    if let Some(status) = event.status() {
-        group.status = Some(status.to_owned());
-    }
-    match event {
-        TranscriptEvent::ToolOutput { body, .. } => {
-            if !body.is_empty() {
-                group.output.push_str(body);
-            }
-        }
-        TranscriptEvent::ToolCall { .. } => {}
-        TranscriptEvent::Agent { .. } => {}
-    }
-}
-
-fn push_command_group(
-    lines: &mut Vec<Line<'static>>,
-    group: &CommandTranscriptGroup,
-    fold_state: &TranscriptFoldState,
-    palette: ThemePalette,
-    options: SemanticTranscriptRenderOptions,
-) {
-    let expanded = fold_state.is_expanded(group.event_index);
-    let lifecycle = group.lifecycle();
-    let (status_icon, status_color) = match lifecycle {
-        CommandLifecycle::Running => (
-            tui_running_status_icon(options.icon_mode, options.animation_frame),
-            palette.accent,
-        ),
-        CommandLifecycle::Successful => {
-            (tui_success_status_icon(options.icon_mode), palette.success)
-        }
-        CommandLifecycle::Failed => (command_failure_icon(options.icon_mode), palette.error),
-    };
-    let marker_style = Style::default()
-        .fg(status_color)
-        .add_modifier(Modifier::BOLD);
-    let mut spans = vec![Span::styled(format!("{status_icon} "), marker_style)];
-    spans.extend(command_header_spans(&group.command, palette));
-    lines.push(Line::from(spans));
-
-    let (connector, fold_marker) = match (options.icon_mode, expanded) {
-        (IconMode::Ascii, false) => ("\\- ", ">"),
-        (IconMode::Ascii, true) => ("\\- ", "v"),
-        (IconMode::Unicode | IconMode::Nerd, false) => ("└─ ", "▸"),
-        (IconMode::Unicode | IconMode::Nerd, true) => ("└─ ", "▾"),
-    };
-    let output_lines = logical_line_count(&group.output);
-    let noun = if output_lines == 1 { "line" } else { "lines" };
-    let mut summary = format!("{fold_marker} {output_lines} output {noun}");
-    if lifecycle == CommandLifecycle::Failed
-        && let Some(status) = group
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        summary.push_str(" · ");
-        summary.push_str(status);
-    }
-    lines.push(Line::from(vec![
-        Span::styled(connector, Style::default().fg(palette.muted)),
-        Span::styled(summary, Style::default().fg(palette.muted)),
-    ]));
-    if !expanded {
-        return;
-    }
-    if !group.output.is_empty() {
-        push_indented_body_lines(lines, &group.output, Style::default().fg(palette.text));
-    }
-}
+mod activity;
+use activity::*;
 
 fn command_failure_icon(mode: IconMode) -> &'static str {
     match mode {
@@ -550,10 +587,6 @@ fn command_failure_icon(mode: IconMode) -> &'static str {
         IconMode::Unicode => "✗",
         IconMode::Nerd => tui_failure_status_icon(mode),
     }
-}
-
-fn logical_line_count(body: &str) -> usize {
-    body.lines().count()
 }
 
 fn push_indented_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Style) {
@@ -567,16 +600,6 @@ fn push_indented_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: S
     if body.ends_with('\n') {
         lines.push(Line::from(Span::styled("   ", style)));
     }
-}
-
-fn stable_command_group_key(event: &TranscriptEvent) -> Option<String> {
-    is_command_transcript_event(event)
-        .then(|| event.item_id().map(|item_id| format!("id:{item_id}")))
-        .flatten()
-}
-
-fn contiguous_command_group_key(event: &TranscriptEvent) -> Option<String> {
-    command_text(event).map(|command| format!("cmd:{command}"))
 }
 
 fn command_text(event: &TranscriptEvent) -> Option<String> {
@@ -597,9 +620,7 @@ fn command_text(event: &TranscriptEvent) -> Option<String> {
 }
 
 fn is_command_transcript_event(event: &TranscriptEvent) -> bool {
-    event.command().is_some()
-        || event.item_id().is_some() && is_command_method_or_name(event)
-        || is_command_method_or_name(event)
+    event.command().is_some() || is_command_method_or_name(event)
 }
 
 fn is_command_method_or_name(event: &TranscriptEvent) -> bool {
@@ -611,7 +632,7 @@ fn is_command_method_or_name(event: &TranscriptEvent) -> bool {
         }
         TranscriptEvent::ToolOutput { method, name, .. } => {
             method.as_deref().is_some_and(|method| {
-                method.contains("commandExecution") || method.contains("exec")
+                method.contains("commandExecution") || method.contains("command/exec")
             }) || matches!(name.as_deref(), Some("command" | "command_approval"))
         }
         TranscriptEvent::Agent { .. } => false,
@@ -621,12 +642,9 @@ fn is_command_method_or_name(event: &TranscriptEvent) -> bool {
 fn push_tool_header(
     lines: &mut Vec<Line<'static>>,
     event: &TranscriptEvent,
-    event_index: usize,
-    fold_state: &TranscriptFoldState,
     palette: ThemePalette,
 ) {
-    let expanded = fold_state.is_expanded(event_index);
-    let marker = if expanded { "- " } else { "+ " };
+    let marker = "- ";
     let style = match event.kind() {
         TranscriptEventKind::ToolCall => Style::default()
             .fg(palette.accent)
@@ -648,6 +666,9 @@ fn push_tool_header(
         ));
     }
     lines.push(Line::from(spans));
+    if let Some(command) = event.command() {
+        push_body_lines(lines, command, Style::default().fg(palette.text));
+    }
 }
 
 fn tool_summary(event: &TranscriptEvent) -> String {
@@ -1252,26 +1273,17 @@ mod tests {
         let folded = render_semantic_transcript(&events, &TranscriptFoldState::default(), palette);
         let folded_lines = line_strings(&folded.text);
 
-        assert_eq!(folded_lines.len(), 2);
-        assert!(folded_lines[0].starts_with("✓ "));
-        assert!(folded_lines[0].contains("$ cargo test"));
-        assert_eq!(folded_lines[1], "└─ ▸ 1 output line");
-        assert!(!folded_lines.join("\n").contains("exit 0"));
-        assert!(!folded_lines.join("\n").contains("bytes"));
-        assert_eq!(folded.header_lines, vec![(0, 0), (1, 0)]);
-        assert_eq!(
-            span_style(&folded.text.lines[0], "✓ ").unwrap().fg,
-            Some(palette.success)
-        );
-
-        let mut fold_state = TranscriptFoldState::default();
-        fold_state.toggle(0);
-        let expanded = render_semantic_transcript(&events, &fold_state, palette);
-        let expanded_lines = line_strings(&expanded.text).join("\n");
-
-        assert!(expanded_lines.contains("└─ ▾ 1 output line\n   ok"));
-        assert!(!expanded_lines.contains("details:"));
-        assert!(!expanded_lines.contains("command_approval"));
+        assert!(folded_lines.join(" ").contains("command_approval"));
+        assert_eq!(folded_lines.last().unwrap(), "  ▸ 1 command");
+        assert_eq!(folded.header_lines[0].1, FoldId::Group(1));
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(1));
+        folds.toggle(FoldId::Call(1));
+        let expanded = render_semantic_transcript(&events, &folds, palette);
+        let text = line_strings(&expanded.text).join("\n");
+        assert!(text.contains("✓ $ cargo test"));
+        assert!(text.contains("params:"));
+        assert!(text.contains("ok"));
     }
 
     #[test]
@@ -1296,7 +1308,8 @@ mod tests {
             TranscriptEvent::agent(format!("{wrapper}\nmentions {wrapper}\n")),
         ];
         let mut fold_state = TranscriptFoldState::default();
-        fold_state.toggle(0);
+        fold_state.toggle(FoldId::Group(0));
+        fold_state.toggle(FoldId::Call(0));
 
         let render = render_semantic_transcript(&events, &fold_state, ThemePalette::default());
         let text = line_strings(&render.text).join("\n");
@@ -1321,13 +1334,9 @@ mod tests {
     #[test]
     fn adjacent_command_events_group_without_item_id() {
         let events = vec![
-            TranscriptEvent::tool_call(
-                "item/commandExecution/requestApproval",
-                Some("command_approval".to_owned()),
-                json!({ "command": "cargo test" }),
-                "",
-            )
-            .with_command(Some("cargo test".to_owned())),
+            TranscriptEvent::tool_output(Some("item/started".into()), Some("command".into()), "")
+                .with_command(Some("cargo test".into()))
+                .with_status(Some("started".into())),
             TranscriptEvent::tool_output(
                 Some("item/commandExecution/outputDelta".to_owned()),
                 Some("command".to_owned()),
@@ -1341,7 +1350,8 @@ mod tests {
             ThemePalette::default(),
         );
 
-        assert_eq!(line_strings(&folded.text).len(), 2);
+        assert_eq!(folded.header_lines.len(), 1);
+        assert!(line_strings(&folded.text).join(" ").contains("1 command"));
     }
 
     #[test]
@@ -1377,11 +1387,9 @@ mod tests {
             .with_status(Some("exit 0".to_owned())),
         ];
 
-        let render = render_semantic_transcript(
-            &events,
-            &TranscriptFoldState::default(),
-            ThemePalette::default(),
-        );
+        let mut state = TranscriptFoldState::default();
+        state.toggle(FoldId::Group(0));
+        let render = render_semantic_transcript(&events, &state, ThemePalette::default());
         let lines = line_strings(&render.text);
         let command_lines = lines
             .iter()
@@ -1392,11 +1400,15 @@ mod tests {
         assert_eq!(command_lines.len(), 2);
         assert!(command_lines[0].contains("$ cargo test"));
         assert!(command_lines[1].contains("$ cargo clippy"));
-        assert_eq!(lines[1], "└─ ▸ 1 output line");
-        assert_eq!(lines[4], "└─ ▸ 1 output line");
-        assert!(!lines.join("\n").contains("exit 0"));
-        assert!(!lines.iter().any(|line| line.contains("$ command")));
-        assert_eq!(render.header_lines, vec![(0, 0), (1, 0), (3, 1), (4, 1)]);
+        assert_eq!(lines[0], "  ▾ 2 commands");
+        assert_eq!(
+            render.header_lines,
+            vec![
+                (0, FoldId::Group(0)),
+                (1, FoldId::Call(0)),
+                (2, FoldId::Call(1))
+            ]
+        );
     }
 
     #[test]
@@ -1531,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_command_summary_shows_zero_lines_and_suppresses_status() {
+    fn successful_command_summary_omits_exit_status() {
         let events = vec![
             TranscriptEvent::tool_call(
                 "item/commandExecution/requestApproval",
@@ -1558,19 +1570,8 @@ mod tests {
         );
         let lines = line_strings(&render.text);
 
-        assert_eq!(lines[1], "└─ ▸ 0 output lines");
-        assert!(!lines.join("\n").contains("exit 0"));
-        assert!(!lines.join("\n").contains("bytes"));
-
-        let mut fold_state = TranscriptFoldState::default();
-        fold_state.toggle(0);
-        let expanded = render_semantic_transcript(&events, &fold_state, ThemePalette::default());
-        let expanded_lines = line_strings(&expanded.text);
-
-        assert_eq!(expanded_lines.len(), 2);
-        assert!(expanded_lines[0].contains("✓ $ cargo test"));
-        assert_eq!(expanded_lines[1], "└─ ▾ 0 output lines");
-        assert!(!expanded_lines.join("\n").contains("command_approval"));
+        assert_eq!(lines.last().unwrap(), "  ▸ 1 command");
+        assert!(!lines.join(" ").contains("exit 0"));
     }
 
     #[test]
@@ -1596,11 +1597,192 @@ mod tests {
         );
         let lines = line_strings(&render.text);
 
-        assert!(lines[0].contains("call read_file"));
-        assert!(!lines[0].contains("0 lines"));
-        assert!(!lines[0].contains("bytes"));
-        assert!(lines[2].contains("2 lines"));
-        assert!(!lines[2].contains("bytes"));
+        assert_eq!(lines, vec!["  ▸ 1 read"]);
+    }
+
+    #[test]
+    fn activity_preserves_turn_boundaries_snapshots_and_notices() {
+        let tool = |method: &str, id: &str, status: &str, body: &str| {
+            TranscriptEvent::tool_output(Some(method.into()), None, body)
+                .with_item_id(Some(id.into()))
+                .with_status(Some(status.into()))
+        };
+        let events = vec![
+            TranscriptEvent::agent("Investigating"),
+            TranscriptEvent::tool_output(Some("initialize".into()), None, "routine initialization"),
+            tool("acp/tool", "a", "pending", "partial"),
+            tool("item/fileChange/outputDelta", "b", "completed", "edit"),
+            TranscriptEvent::agent("Checking"),
+            tool("acp/tool", "a", "completed", "complete"),
+            tool("acp/tool", "a", "completed", "complete"),
+            tool("acp/tool", "c", "failed", "bad"),
+            tool("acp/tool", "d", "completed", "retry ok"),
+            TranscriptEvent::tool_output(Some("acp/recovery".into()), None, "Recovering"),
+            TranscriptEvent::tool_output(Some("acp/steer".into()), None, "Please continue"),
+            codex_session_prompt_marker_event(2, "Next turn").unwrap(),
+            tool("acp/tool", "a", "completed", "different turn"),
+        ];
+        let mut state = TranscriptFoldState::default();
+        let render = render_semantic_transcript(&events, &state, ThemePalette::default());
+        let text = line_strings(&render.text).join("\n");
+        assert!(
+            text.contains(
+                "Investigating\n  ▸ 1 edit · 1 other tool\n\nChecking\n  ▸ 2 other tools · 1 failed"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Recovering")
+                && text.contains("Please continue")
+                && text.contains("Next turn")
+        );
+        assert!(!text.contains("initialization") && !render.has_running_commands);
+        assert_eq!(render.header_lines.len(), 3);
+        state.toggle(FoldId::Group(2));
+        state.toggle(FoldId::Call(2));
+        let expanded = render_semantic_transcript(&events, &state, ThemePalette::default());
+        let text = line_strings(&expanded.text).join("\n");
+        assert_eq!(text.matches("complete").count(), 1);
+        assert!(!text.contains("partial") && !text.contains("different turn"));
+        assert!(fully_expanded_semantic_transcript_text(&events).contains("different turn"));
+    }
+
+    #[test]
+    fn transcript_preserves_notices_commands_and_interrupted_activity() {
+        let events = [
+            TranscriptEvent::tool_output(Some("item/started".into()), Some("command".into()), "")
+                .with_command(Some("cargo check".into()))
+                .with_status(Some("running".into())),
+            TranscriptEvent::tool_output(
+                Some("warning".into()),
+                None,
+                "first warning\nsecond warning",
+            ),
+            TranscriptEvent::tool_output(
+                Some("error".into()),
+                Some("error".into()),
+                r#"{"willRetry":true,"error":{"message":"Rate limit"}}"#,
+            ),
+            codex_session_prompt_marker_event(2, "continue").unwrap(),
+        ];
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+        let folds = folds.into_saved(&events, 0, &events, &[100, 200, 300, 400]);
+        assert!(folds.is_expanded(FoldId::Group(100)));
+        assert!(folds.is_expanded(FoldId::Call(100)));
+        let render = render_semantic_at(
+            &events,
+            &folds,
+            ThemePalette::default(),
+            Default::default(),
+            |i| 100 * (i + 1),
+        );
+        let text = line_strings(&render.text).join("\n");
+        assert!(
+            text.contains("1 failed") && !render.has_running_commands,
+            "{text}"
+        );
+        assert!(text.contains("first warning") && text.contains("second warning"));
+        assert!(text.contains("Retrying: Rate limit") && !text.contains("willRetry"));
+        assert!(fully_expanded_semantic_transcript_text(&events).contains("cargo check"));
+        let body = SelectableTextBody::from_exact_text(render.text, 80);
+        assert!(
+            body.rows[1]
+                .spans
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+        );
+    }
+
+    #[test]
+    fn transcript_reflow_keeps_selected_text_and_ignores_updates_above_reader() {
+        let old = SelectableTextBody::from_exact_text(
+            Text::from("command\noutput\nreading this sentence"),
+            30,
+        );
+        let new = SelectableTextBody::from_exact_text(
+            Text::from("command\noutput\nmore output\nreading this sentence"),
+            10,
+        );
+        let position = |column| {
+            new.remap_position(&old, SelectableTextPosition { row: 2, column })
+                .unwrap()
+        };
+        assert_eq!(
+            new.selected_text(SelectableTextRange {
+                anchor: position(8),
+                focus: position(12)
+            })
+            .as_deref(),
+            Some("this"),
+        );
+        let mut state = TranscriptFoldState::default();
+        let rows = [Line::raw("below"), Line::raw("more")];
+        let below = |len: usize| rows[..len].iter().map(|line| line.spans.as_slice());
+        assert!(!state.new_output(1, true, below(1)));
+        assert!(!state.new_output(2, true, below(1)));
+        assert!(state.new_output(3, true, below(2)));
+        assert!(!state.new_output(3, false, below(0)));
+    }
+
+    #[test]
+    fn narrow_activity_keeps_running_and_failure_markers() {
+        let events = ["exit 1", "running"].map(|status| {
+            TranscriptEvent::tool_output(
+                Some("item/commandExecution/outputDelta".into()),
+                Some("command".into()),
+                "",
+            )
+            .with_command(Some("test".into()))
+            .with_status(Some(status.into()))
+        });
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            for width in [8, 16, 28, 60] {
+                let render = render_semantic_transcript_with_options(
+                    &events,
+                    &TranscriptFoldState::default(),
+                    ThemePalette::default(),
+                    SemanticTranscriptRenderOptions {
+                        agent_markdown: Some(MarkdownPreviewOptions {
+                            max_width: Some(width),
+                            ascii: mode == IconMode::Ascii,
+                            color: true,
+                        }),
+                        icon_mode: mode,
+                        animation_frame: 0,
+                    },
+                );
+                let lines = line_strings(&render.text);
+                assert_eq!(lines.len(), 1);
+                assert!(display_width(&lines[0]) <= width);
+                assert!(lines[0].contains(tui_running_status_icon(mode, 0)));
+                assert!(
+                    lines[0].contains("1 failed") || lines[0].contains("!1"),
+                    "{lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_and_eviction_preserve_only_surviving_folds() {
+        let mut state = TranscriptFoldState::default();
+        let rows = [
+            (1, FoldId::Group(4)),
+            (2, FoldId::Call(4)),
+            (3, FoldId::Call(8)),
+            (10, FoldId::Group(12)),
+        ];
+        state.toggle(FoldId::Group(4));
+        state.toggle(FoldId::Call(4));
+        assert_eq!(state.navigate(&rows, 1, 4, 1), Some((1, FoldId::Call(8))));
+        assert_eq!(state.navigate(&rows, 1, 4, 1), Some((7, FoldId::Group(12))));
+        assert_eq!(state.navigate(&rows, 7, 4, -1), Some((3, FoldId::Call(8))));
+        state.retain_from(7, &rows);
+        assert!(!state.is_expanded(FoldId::Call(4)));
+        assert!(state.is_expanded(FoldId::Group(8)));
+        assert_eq!(state.selected, Some(FoldId::Call(8)));
     }
 
     #[test]
@@ -1663,16 +1845,14 @@ mod tests {
             line_strings(&unicode_0.text)[0],
             line_strings(&unicode_1.text)[0]
         );
-        assert_eq!(line_strings(&unicode_0.text)[1], "└─ ▸ 2 output lines");
-        assert!(line_strings(&render(IconMode::Ascii, 1).text)[0].starts_with("\\ $"));
-        assert_eq!(
-            line_strings(&render(IconMode::Ascii, 1).text)[1],
-            "\\- > 2 output lines"
-        );
-        assert_eq!(
-            line_strings(&render(IconMode::Nerd, 0).text)[1],
-            "└─ ▸ 2 output lines"
-        );
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            let text = line_strings(&render(mode, 1).text);
+            assert_eq!(text.len(), 1);
+            assert!(text[0].contains("Running a command"));
+            if mode == IconMode::Ascii {
+                assert!(text[0].is_ascii());
+            }
+        }
     }
 
     #[test]
@@ -1688,10 +1868,9 @@ mod tests {
         let render = render_semantic_transcript(&[event], &TranscriptFoldState::default(), palette);
         let lines = line_strings(&render.text);
 
-        assert!(lines[0].starts_with("✗ $"));
-        assert_eq!(lines[1], "└─ ▸ 1 output line · exit 101");
+        assert_eq!(lines[0], "  ▸ 1 command · 1 failed");
         assert_eq!(
-            span_style(&render.text.lines[0], "✗ ").unwrap().fg,
+            span_style(&render.text.lines[0], " · 1 failed").unwrap().fg,
             Some(palette.error)
         );
         assert!(!render.has_running_commands);

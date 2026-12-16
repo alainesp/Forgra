@@ -170,7 +170,7 @@ pub(in crate::tui) enum MainContentHitKind {
     DoctorCrashDelete(usize),
     TaskOutputArtifact(usize),
     TaskOutputContent,
-    TranscriptFold(usize),
+    TranscriptFold(FoldId),
     SettingsCell {
         role_index: usize,
         column: SettingsColumn,
@@ -861,7 +861,7 @@ pub(in crate::tui) struct MouseState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct CodexSessionFoldClick {
     pub(in crate::tui) tab_id: u64,
-    pub(in crate::tui) event_index: usize,
+    pub(in crate::tui) event_index: FoldId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

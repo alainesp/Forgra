@@ -360,6 +360,37 @@ fn interactive_session_card_opens_live_tab_or_persisted_transcript() {
         active_tab_kind(&app),
         Some(MainTabKind::File(file)) if file.path == transcript
     ));
+
+    let path = interactive_transcript_dir(&root).join("saved.md");
+    let snapshot = |body: &str| {
+        encode_transcript_event(
+            &TranscriptEvent::tool_output(Some("acp/tool".into()), Some("read_file".into()), body)
+                .with_item_id(Some("read".into()))
+                .with_status(Some("completed".into())),
+        )
+        .unwrap()
+    };
+    fs::write(&path, snapshot("partial") + &snapshot("complete snapshot")).unwrap();
+    app.interactive_sessions
+        .iter_mut()
+        .find(|r| r.id == completed_record.id)
+        .unwrap()
+        .transcript_path = Some(path);
+    app.open_interactive_session_card(completed_record.id);
+    let compact = render_to_text(&mut app, 120, 32);
+    assert!(
+        compact.contains("1 read") && !compact.contains("complete snapshot"),
+        "{compact}"
+    );
+    app.handle_file_tab_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    render_to_text(&mut app, 120, 32);
+    app.handle_file_tab_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_file_tab_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let expanded = render_to_text(&mut app, 120, 32);
+    assert!(
+        expanded.contains("complete snapshot") && !expanded.contains("partial"),
+        "{expanded}"
+    );
 }
 
 #[test]
@@ -17986,25 +18017,34 @@ fn task_output_v3_transcript_collapses_tools_and_toggles_with_keyboard_and_mouse
     app.recent_tasks = vec![run];
     app.open_task_tab(task_id);
     let text = render_to_text(&mut app, 120, 22);
-    assert!(text.contains("$ cargo test"));
-    assert!(text.contains("2 output lines"));
+    assert!(!text.contains("$ cargo test"));
+    assert!(text.contains("1 command"));
+    assert!(text.contains("command_approval"));
+    assert!(text.contains("\"risk\""));
     assert!(!text.contains("line one"));
 
     app.handle_tabbed_task_details_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx);
-    let buffer = render_to_buffer(&mut app, 120, 30);
-    let text = buffer_to_text(&buffer);
+    let text = render_to_text(&mut app, 120, 30);
     assert!(text.contains("$ cargo test"));
-    assert!(text.contains("▾ 2 output lines"));
-    assert!(text.contains("   line one"));
-    assert!(!text.contains("params:"));
-    assert!(!text.contains("\"command\""));
-    assert!(!text.contains("\"risk\""));
+    assert!(!text.contains("line one"));
+    app.handle_tabbed_task_details_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &app_tx);
+    app.handle_tabbed_task_details_key(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &app_tx,
+    );
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("line one"), "{text}");
 
     let call = app
         .layout
         .main_content_hits
         .iter()
-        .filter(|hit| matches!(hit.kind, MainContentHitKind::TranscriptFold(0)))
+        .filter(|hit| {
+            matches!(
+                hit.kind,
+                MainContentHitKind::TranscriptFold(FoldId::Group(0))
+            )
+        })
         .max_by_key(|hit| hit.area.y)
         .cloned()
         .expect("command summary fold hit");
@@ -18015,10 +18055,9 @@ fn task_output_v3_transcript_collapses_tools_and_toggles_with_keyboard_and_mouse
     ));
     let buffer = render_to_buffer(&mut app, 120, 22);
     let text = buffer_to_text(&buffer);
-    assert!(text.contains("$ cargo test"));
-    assert!(text.contains("▸ 2 output lines"));
-    assert!(!text.contains("\"command\""));
-    assert!(!text.contains("\"risk\""));
+    assert!(!text.contains("$ cargo test"));
+    assert!(text.contains("1 command"));
+    assert!(!text.contains("line one"));
 }
 
 #[test]
@@ -18115,10 +18154,10 @@ fn active_task_v3_transcript_renders_agent_events_on_fresh_lines() {
 
     assert!(text.contains("first"));
     assert!(text.contains("second"));
-    assert!(text.contains("+ process output"));
+    assert!(text.contains("1 other tool"));
     assert!(!text.contains("hidden tool output"));
-    assert!(text.find("first").unwrap() < text.find("+ process output").unwrap());
-    assert!(text.find("+ process output").unwrap() < text.find("second").unwrap());
+    assert!(text.find("first").unwrap() < text.find("1 other tool").unwrap());
+    assert!(text.find("1 other tool").unwrap() < text.find("second").unwrap());
 }
 
 #[test]
@@ -18314,7 +18353,7 @@ fn active_task_semantic_transcript_cache_reuses_and_invalidates() {
     assert_ne!(appended.0.version, coalesced.0.version);
     assert_eq!(appended.1, coalesced.1 + 1);
 
-    app.toggle_transcript_fold(tab_id, 1);
+    app.toggle_transcript_fold(tab_id, FoldId::Group(1));
     render_to_text(&mut app, 120, 20);
     let folded = active_task_semantic_cache_snapshot(&app, task_key);
     assert_ne!(folded.0.fold_signature, appended.0.fold_signature);
@@ -18421,6 +18460,8 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
         );
     }
 
+    render_to_buffer(&mut app, 140, 36);
+    assert!(app.toggle_first_visible_transcript_fold(tab_id));
     let live = render_to_buffer(&mut app, 140, 36);
     let live_text = buffer_to_text(&live);
     assert!(live_text.contains("# Semantic heading"), "{live_text}");
@@ -18444,11 +18485,8 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     assert_eq!(live_styles[4].0, app.palette.accent);
     assert_eq!(live_styles[5].0, app.palette.success);
     assert_eq!(live_styles[6].0, app.palette.error);
-    assert_eq!(live_styles[7].0, app.palette.accent);
-    assert!(live_styles[7].1.contains(Modifier::BOLD));
-    assert_eq!(live_styles[8].0, app.palette.warning);
-    assert!(live_styles[8].1.contains(Modifier::BOLD));
-
+    assert_eq!(live_styles[7].0, app.palette.muted);
+    assert_eq!(live_styles[8].0, app.palette.error);
     let task_id = app.recent_tasks[0].metadata.id;
     app.recent_tasks[0].metadata.status = TaskStatus::Completed;
     app.recent_tasks[0].metadata.steps[0].status = StepStatus::Completed;
@@ -18456,6 +18494,8 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     app.active_tasks.remove(&task_key);
     app.clear_task_output_caches_for_tab(tab_id);
 
+    render_to_buffer(&mut app, 140, 36);
+    assert!(app.toggle_first_visible_transcript_fold(tab_id));
     let completed = render_to_buffer(&mut app, 140, 36);
     let completed_text = buffer_to_text(&completed);
     assert!(
@@ -18559,6 +18599,9 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
         styles.push((marker.fg, marker.modifier));
         styles
     };
+    render_to_buffer(&mut app, 160, 36);
+    assert!(app.toggle_first_visible_transcript_fold(tab_id));
+    app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     let live = render_to_buffer(&mut app, 160, 36);
     let live_styles = styles(&live);
     assert_eq!(live_styles[0].0, app.palette.accent);
@@ -18612,7 +18655,11 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
     write_json(store.metadata_path(), &metadata).unwrap();
     app.refresh_tasks();
     let completed = render_to_buffer(&mut app, 160, 36);
-    assert_eq!(styles(&completed), live_styles);
+    let mut selected_styles = live_styles;
+    for (_, style) in &mut selected_styles[3..] {
+        style.insert(Modifier::REVERSED);
+    }
+    assert_eq!(styles(&completed), selected_styles);
     assert!(buffer_to_text(&completed).contains("folded command output"));
 }
 
@@ -18687,6 +18734,9 @@ fn dashboard_expanded_command_survives_transcript_preview_limit() {
     let mut app = test_app(root);
     app.recent_tasks = vec![run];
     app.open_dashboard_task_step_output_tab(task_id, "plan");
+    render_to_buffer(&mut app, 140, 30);
+    let tab_id = app.active_pane_tab_id().unwrap();
+    assert!(app.toggle_first_visible_transcript_fold(tab_id));
     let buffer = render_to_buffer(&mut app, 140, 30);
     let (x, _) = buffer_fragment_position(&buffer, "$ repeat", "repeat");
     let y = (0..buffer.area.height)
@@ -18747,7 +18797,7 @@ fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
     );
 
     let text = render_to_text(&mut app, 120, 20);
-    assert!(text.contains("2 output lines"), "{text}");
+    assert!(text.contains("1 command"), "{text}");
     assert!(!text.contains("first"), "{text}");
     let running = active_task_semantic_cache_snapshot(&app, task_key);
     assert!(running.0.animation_frame.is_some());
@@ -18829,17 +18879,74 @@ fn codex_session_uses_semantic_transcript_renderer_and_fold_state() {
     assert!(text.find("> submitted **prompt**").unwrap() < text.find("# Answer").unwrap());
     assert!(text.contains("Context compacted"));
     assert!(!text.contains("+ context_compaction output"));
-    assert!(text.contains("+ process output"));
+    assert!(text.contains("1 other tool"));
     assert!(!text.contains("process body"));
 
     assert!(app.toggle_first_visible_codex_session_fold(tab_id));
     assert!(
         app.transcript_fold_states
             .get(&tab_id)
-            .is_some_and(|state| state.is_expanded(3))
+            .is_some_and(|state| state.is_expanded(FoldId::Group(3)))
     );
     let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("- process output"));
+    assert!(text.contains("process"));
+}
+
+#[test]
+fn chat_transcript_pauses_on_expand_and_follows_after_end() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    let mut session = codex_session_stub("Chat activity");
+    session.follow_tail = true;
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent("Inspecting the files"),
+        TranscriptEvent::tool_output(
+            Some("acp/tool".into()),
+            Some("read_file".into()),
+            "content\n".repeat(50),
+        )
+        .with_item_id(Some("read".into()))
+        .with_status(Some("completed".into())),
+    ];
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    app.activate_tab_by_id(tab_id);
+    app.focus_pane = FocusPane::Main;
+    let press = |app: &mut TuiApp, code| {
+        app.handle_codex_session_tab_key(KeyEvent::new(code, KeyModifiers::NONE))
+    };
+    let compact = render_to_text(&mut app, 100, 24);
+    assert!(compact.contains("1 read"));
+    let hit = app.layout.codex_session_transcript_body_hits[0];
+    assert!(app.handle_codex_session_transcript_mouse_down(hit.area.x, hit.area.y));
+    app.finish_codex_session_transcript_selection_drag();
+    assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+    press(&mut app, KeyCode::Enter);
+    render_to_text(&mut app, 100, 24);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Char(' '));
+    let expanded = render_to_text(&mut app, 80, 20);
+    assert!(
+        expanded.contains("Inspecting the files") && expanded.contains("content"),
+        "{expanded}"
+    );
+    assert!(!expanded.contains("New output"));
+    let session = app.codex_session_tab_mut_by_id(tab_id).unwrap();
+    session
+        .semantic_transcript
+        .push(TranscriptEvent::agent("Final message"));
+    session.semantic_transcript_version += 1;
+    let paused = render_to_text(&mut app, 80, 20);
+    assert!(
+        paused.contains("New output") && !paused.contains("Final message"),
+        "{paused}"
+    );
+    press(&mut app, KeyCode::End);
+    let tail = render_to_text(&mut app, 80, 20);
+    assert!(
+        tail.contains("Final message") && !tail.contains("New output"),
+        "{tail}"
+    );
 }
 
 #[test]
@@ -18863,16 +18970,21 @@ fn visible_codex_running_command_drives_animation_until_terminal() {
     app.activate_tab_by_id(tab_id);
 
     let text = render_to_text(&mut app, 80, 18);
-    assert!(text.contains("1 output line"), "{text}");
+    assert!(text.contains("1 command"), "{text}");
     assert!(!text.contains("live output"), "{text}");
     assert!(app.has_visible_running_command_animation());
     let fold_hits = app
         .layout
         .main_content_hits
         .iter()
-        .filter(|hit| matches!(hit.kind, MainContentHitKind::TranscriptFold(0)))
+        .filter(|hit| {
+            matches!(
+                hit.kind,
+                MainContentHitKind::TranscriptFold(FoldId::Group(0))
+            )
+        })
         .count();
-    assert!(fold_hits >= 2, "both command rows should be fold targets");
+    assert_eq!(fold_hits, 1);
 
     let session = app.codex_session_tab_mut_by_id(tab_id).unwrap();
     session.semantic_transcript.push(
@@ -18927,7 +19039,7 @@ fn codex_session_semantic_render_cache_reuses_and_invalidates() {
     assert_ne!(semantic.0.semantic_version, first.0.semantic_version);
     assert_eq!(semantic.1, first.1 + 1);
 
-    app.toggle_transcript_fold(tab_id, 1);
+    app.toggle_transcript_fold(tab_id, FoldId::Group(1));
     render_to_text(&mut app, 120, 20);
     let folded = codex_session_cache_snapshot(&app, tab_id);
     assert_ne!(folded.0.fold_signature, semantic.0.fold_signature);
@@ -19882,8 +19994,8 @@ fn saved_semantic_command_preview_and_replay_collapse_but_copy_expands() {
     let copied = read_copyable_artifact_text(&path).unwrap();
 
     for collapsed in [&preview, &replay] {
-        assert!(collapsed.contains("$ cargo test --all"), "{collapsed}");
-        assert!(collapsed.contains("2 output lines"), "{collapsed}");
+        assert!(!collapsed.contains("$ cargo test --all"), "{collapsed}");
+        assert!(collapsed.contains("1 command"), "{collapsed}");
         assert!(!collapsed.contains("first saved line"), "{collapsed}");
         assert!(!collapsed.contains("exit 0"), "{collapsed}");
     }
@@ -20895,6 +21007,67 @@ fn active_task_output_scroll_pins_transcript_file_when_run_advances() {
                 && tab.output.selected_key.is_some()
                 && tab.output.expanded_folders.contains("exec:1")
     ));
+}
+
+#[test]
+fn pinned_transcript_keeps_nested_details_across_step_change() {
+    let (_temp, root) = temp_root();
+    let (run, store) = active_transcript_recent_task(
+        &root,
+        &[
+            ("plan", StepStatus::Running),
+            ("implement", StepStatus::Pending),
+        ],
+    );
+    let events = vec![
+        TranscriptEvent::agent("Plan activity"),
+        TranscriptEvent::tool_output(
+            Some("item/completed".into()),
+            Some("command".into()),
+            "pinned detail\n".repeat(50),
+        )
+        .with_command(Some("cargo check".into()))
+        .with_status(Some("exit 0".into())),
+    ];
+    let saved = events
+        .iter()
+        .map(|event| encode_transcript_event(event).unwrap())
+        .collect::<String>();
+    write_test_execution_transcript(&store, "plan", &saved);
+    write_test_execution_transcript(&store, "implement", "next step");
+    let mut app = test_app(root);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let task_id = run.metadata.id;
+    attach_active_task_tab_to_recent_task(&mut app, key, run.clone());
+    let started = |step: &str, transcript_events| TaskEvent::StepStarted {
+        task_id,
+        step_id: step.into(),
+        worktree: None,
+        transcript_path: Some(store.transcript_artifact_path(step)),
+        transcript_events,
+        transcript_had_omissions: false,
+    };
+    app.handle_task_event(key, started("plan", events));
+    // Publish the matching dashboard snapshot after each step-start refresh.
+    app.recent_tasks = vec![run.clone()];
+    render_to_text(&mut app, 120, 30);
+    app.toggle_transcript_fold(tab, FoldId::Group(1));
+    render_to_text(&mut app, 120, 30);
+    app.toggle_transcript_fold(tab, FoldId::Call(1));
+    let live = render_to_text(&mut app, 120, 30);
+    assert!(
+        live.contains("Plan activity") && live.contains("pinned detail"),
+        "{live}"
+    );
+    app.handle_task_event(key, started("implement", vec![]));
+    app.recent_tasks = vec![run];
+    app.recent_tasks[0].metadata.steps[0].status = StepStatus::Completed;
+    app.recent_tasks[0].metadata.steps[1].status = StepStatus::Running;
+    let pinned = render_to_text(&mut app, 120, 30);
+    assert!(
+        pinned.contains("Plan activity") && pinned.contains("pinned detail"),
+        "{pinned}"
+    );
 }
 
 #[test]
@@ -53557,16 +53730,16 @@ fn codex_session_ctrl_a_copy_omits_folded_bodies_and_composer() {
     app.focus_pane = FocusPane::Main;
     app.push_tab(MainTabKind::CodexSession(Box::new(session)));
     let text = render_to_text(&mut app, 100, 24);
-    assert!(text.contains("$ cargo test"), "{text}");
-    assert!(text.contains("1 output line"), "{text}");
+    assert!(!text.contains("$ cargo test"), "{text}");
+    assert!(text.contains("1 command"), "{text}");
     assert!(!text.contains("hidden stdout line"), "{text}");
 
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
 
     let copied = take_test_clipboard_text().expect("copied transcript");
-    assert!(copied.contains("$ cargo test"), "{copied}");
-    assert!(copied.contains("1 output line"), "{copied}");
+    assert!(!copied.contains("$ cargo test"), "{copied}");
+    assert!(copied.contains("1 command"), "{copied}");
     assert!(copied.contains("visible agent line"), "{copied}");
     assert!(!copied.contains("hidden stdout line"), "{copied}");
     assert!(!copied.contains("Ask Forgra"), "{copied}");
@@ -53672,7 +53845,7 @@ fn codex_session_fold_header_click_toggles_but_drag_selects() {
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
     render_to_buffer(&mut app, 100, 24);
     let fold = main_hit(&app, |kind| {
-        matches!(kind, MainContentHitKind::TranscriptFold(0))
+        matches!(kind, MainContentHitKind::TranscriptFold(FoldId::Group(0)))
     });
 
     app.handle_mouse_event_with_channels(
@@ -53696,12 +53869,17 @@ fn codex_session_fold_header_click_toggles_but_drag_selects() {
     )
     .unwrap();
     let text = render_to_text(&mut app, 100, 24);
+    assert!(text.contains("$ cargo test"));
+    assert!(!text.contains("hidden stdout line"));
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("hidden stdout line"), "{text}");
 
-    app.toggle_transcript_fold(tab_id, 0);
+    app.toggle_transcript_fold(tab_id, FoldId::Group(0));
     let buffer = render_to_buffer(&mut app, 100, 24);
     let fold = main_hit(&app, |kind| {
-        matches!(kind, MainContentHitKind::TranscriptFold(0))
+        matches!(kind, MainContentHitKind::TranscriptFold(FoldId::Group(0)))
     });
     let visible = text_position(&buffer, "visible after tool").expect("visible line");
     let visible_end = visible
@@ -53743,8 +53921,8 @@ fn codex_session_fold_header_click_toggles_but_drag_selects() {
 
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     let copied = take_test_clipboard_text().expect("copied drag selection");
-    assert!(copied.contains("$ cargo test"), "{copied}");
-    assert!(copied.contains("1 output line"), "{copied}");
+    assert!(!copied.contains("$ cargo test"), "{copied}");
+    assert!(copied.contains("1 command"), "{copied}");
     assert!(copied.contains("visible after tool"), "{copied}");
     assert!(!copied.contains("hidden stdout line"), "{copied}");
 }
@@ -61906,8 +62084,8 @@ fn semantic_transcript_fixture_styles(buffer: &Buffer) -> Vec<(Color, Modifier)>
         marker("$ styleprobe --warning normal-argument"),
         marker("$ successprobe success-argument"),
         marker("$ failureprobe failure-argument"),
-        style("+ call style_tool", "+"),
-        style("+ style_tool output", "+"),
+        style("3 commands", "3 commands"),
+        style("1 failed", "1 failed"),
     ]
 }
 

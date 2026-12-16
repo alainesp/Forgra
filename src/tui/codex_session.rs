@@ -168,7 +168,7 @@ pub(super) struct CodexSessionRenderCacheKey {
 pub(super) struct CodexSessionRenderCache {
     pub(super) key: CodexSessionRenderCacheKey,
     pub(super) body: SelectableTextBody,
-    pub(super) header_lines: Vec<(usize, usize)>,
+    pub(super) header_lines: Vec<(usize, FoldId)>,
     pub(super) rebuild_count: u64,
     pub(super) has_running_commands: bool,
 }
@@ -1152,6 +1152,29 @@ impl TuiApp {
         } else {
             (area, None)
         };
+        if let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind)
+            && tab.semantic_overflow.dropped_events > 0
+        {
+            let start = tab.semantic_overflow.dropped_events;
+            let previous = tab
+                .render_cache
+                .as_ref()
+                .map(|cache| cache.header_lines.clone())
+                .unwrap_or_default();
+            if let Some(state) = self.transcript_fold_states.get_mut(&tab_id) {
+                state.retain_from(start, &previous);
+            }
+        }
+        if let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|tab| &tab.kind) {
+            let ended = matches!(tab.status, CodexSessionStatus::Failed(_))
+                || (tab.turn_generation > 0
+                    && tab.active_turn_generation.is_none()
+                    && !tab.status.is_running());
+            self.transcript_fold_states
+                .entry(tab_id)
+                .or_default()
+                .turn_ended = ended;
+        }
         let fold_state = self
             .transcript_fold_states
             .get(&tab_id)
@@ -1160,8 +1183,22 @@ impl TuiApp {
         let inner = inner_panel_rect(session_area);
         let markdown_options =
             Self::markdown_preview_options_for_area(session_area, self.icon_mode);
-        let Some((title, body, header_lines, scroll, row_count)) =
+        let mut selection = self
+            .codex_session_transcript_selection
+            .as_ref()
+            .filter(|selection| selection.tab_id == tab_id)
+            .map(|selection| selection.range());
+        let Some((title, body, header_lines, scroll, row_count, version, paused)) =
             self.codex_session_tab_mut_by_id(tab_id).map(|tab| {
+                let previous = tab
+                    .render_cache
+                    .as_ref()
+                    .filter(|cache| {
+                        !tab.follow_tail
+                            && (cache.key.viewport_width != inner.width
+                                || cache.key.semantic_version != tab.semantic_transcript_version)
+                    })
+                    .map(|cache| cache.body.clone());
                 let transcript_body = codex_session_transcript_body(
                     tab,
                     &fold_state,
@@ -1171,10 +1208,23 @@ impl TuiApp {
                     icon_mode,
                     animation_frame,
                 );
+                if let Some(old) = previous {
+                    let remap = |position| transcript_body.body.remap_position(&old, position);
+                    if let Some(top) = remap(SelectableTextPosition {
+                        row: tab.scroll,
+                        column: 0,
+                    }) {
+                        tab.scroll = top.row;
+                    }
+                    if let Some(range) = &mut selection {
+                        range.anchor = remap(range.anchor).unwrap_or(range.anchor);
+                        range.focus = remap(range.focus).unwrap_or(range.focus);
+                    }
+                }
                 let max_scroll = transcript_body.body.max_scroll(inner.height);
                 if tab.follow_tail {
                     tab.scroll = max_scroll;
-                } else if tab.scroll >= max_scroll {
+                } else if tab.scroll > max_scroll {
                     tab.scroll = max_scroll;
                     tab.follow_tail = true;
                 } else {
@@ -1188,11 +1238,19 @@ impl TuiApp {
                     transcript_body.header_lines,
                     scroll,
                     row_count,
+                    tab.semantic_transcript_version,
+                    !tab.follow_tail,
                 )
             })
         else {
             return;
         };
+        if let (Some(range), Some(selection)) =
+            (selection, &mut self.codex_session_transcript_selection)
+        {
+            selection.anchor = range.anchor;
+            selection.focus = range.focus;
+        }
         self.sync_codex_session_transcript_selection_geometry(tab_id, inner, scroll, row_count);
         let selection_range = self
             .codex_session_transcript_selection
@@ -1209,6 +1267,21 @@ impl TuiApp {
             session_area,
         );
         render_selectable_text_body(frame, inner, &body, scroll, selection_range, palette);
+        if self
+            .transcript_fold_states
+            .entry(tab_id)
+            .or_default()
+            .new_output(
+                version,
+                paused,
+                body.rows
+                    .iter()
+                    .skip(scroll + usize::from(inner.height))
+                    .map(|row| row.spans.as_slice()),
+            )
+        {
+            render_new_output(frame, inner, icon_mode, palette);
+        }
         self.push_codex_session_transcript_body_hit(inner, tab_id, scroll, row_count);
         self.push_transcript_fold_hits(inner, tab_id, scroll, &header_lines);
         if let Some(composer_area) = composer_area {
@@ -1337,6 +1410,16 @@ impl TuiApp {
         };
         if delta > 0 {
             tab.scroll = tab.scroll.saturating_add(delta as usize);
+            let scroll = tab.scroll;
+            if self
+                .layout
+                .codex_session_transcript_body_hits
+                .iter()
+                .any(|h| h.tab_id == tab_id && scroll + usize::from(h.area.height) >= h.row_count)
+                && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+            {
+                tab.follow_tail = true;
+            }
         } else {
             tab.follow_tail = false;
             tab.scroll = tab.scroll.saturating_sub(delta.unsigned_abs());
@@ -1344,56 +1427,43 @@ impl TuiApp {
     }
 
     pub(super) fn toggle_first_visible_codex_session_fold(&mut self, tab_id: u64) -> bool {
-        let fold_state = self
-            .transcript_fold_states
-            .get(&tab_id)
-            .cloned()
-            .unwrap_or_default();
-        let palette = self.palette;
-        let pane_area = self
+        self.navigate_chat_fold(tab_id, 0)
+    }
+
+    fn navigate_chat_fold(&mut self, tab_id: u64, direction: i8) -> bool {
+        let Some(hit) = self
             .layout
-            .pane_hits
+            .codex_session_transcript_body_hits
             .iter()
-            .find(|pane| pane.tab_id == Some(tab_id))
-            .map(|pane| pane.content)
-            .unwrap_or(Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            });
-        let width = inner_panel_rect(pane_area).width;
-        let markdown_options = Self::markdown_preview_options_for_area(pane_area, self.icon_mode);
-        let icon_mode = self.icon_mode;
-        let animation_frame = tui_running_status_frame();
+            .find(|h| h.tab_id == tab_id)
+            .copied()
+        else {
+            return false;
+        };
         let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
             return false;
         };
-        if tab.semantic_transcript.is_empty() {
+        let Some(cache) = &tab.render_cache else {
             return false;
+        };
+        let rows = cache.header_lines.clone();
+        let Some((top, id)) = self
+            .transcript_fold_states
+            .entry(tab_id)
+            .or_default()
+            .navigate(&rows, hit.scroll, usize::from(hit.area.height), direction)
+        else {
+            return false;
+        };
+        if direction == 0 {
+            self.toggle_transcript_fold(tab_id, id);
+        } else if top != hit.scroll
+            && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+        {
+            tab.scroll = top;
+            tab.follow_tail = false;
         }
-        let scroll = tab.scroll;
-        let header_lines = codex_session_transcript_body(
-            tab,
-            &fold_state,
-            palette,
-            markdown_options,
-            width,
-            icon_mode,
-            animation_frame,
-        )
-        .header_lines;
-        let event_index = header_lines
-            .iter()
-            .find(|(line, _)| *line >= scroll)
-            .or_else(|| header_lines.last())
-            .map(|(_, event_index)| *event_index);
-        if let Some(event_index) = event_index {
-            self.toggle_transcript_fold(tab_id, event_index);
-            true
-        } else {
-            false
-        }
+        true
     }
 
     pub(super) fn handle_codex_session_tab_key(&mut self, key: KeyEvent) {
@@ -1414,6 +1484,14 @@ impl TuiApp {
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 self.toggle_first_visible_codex_session_fold(tab_id);
+            }
+            KeyCode::Left | KeyCode::Right => {
+                self.navigate_chat_fold(tab_id, if key.code == KeyCode::Left { -1 } else { 1 });
+            }
+            KeyCode::End => {
+                if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                    tab.follow_tail = true;
+                }
             }
             KeyCode::Down => self.scroll_codex_session_by_id(tab_id, 1),
             KeyCode::Up => self.scroll_codex_session_by_id(tab_id, -1),
@@ -1623,7 +1701,11 @@ impl TuiApp {
         if let Some(selection) = self.codex_session_transcript_selection.as_mut() {
             selection.dragging = false;
             if !selection.has_selection() {
-                collapsed_selection_tab = Some(selection.tab_id);
+                collapsed_selection_tab = Some((
+                    selection.tab_id,
+                    selection.scroll + usize::from(selection.body_area.height)
+                        >= selection.row_count,
+                ));
             }
         }
         if let Some(click) = pending_fold_click {
@@ -1639,8 +1721,11 @@ impl TuiApp {
                 return;
             }
         }
-        if let Some(tab_id) = collapsed_selection_tab {
+        if let Some((tab_id, at_bottom)) = collapsed_selection_tab {
             self.clear_codex_session_transcript_selection_for_tab(tab_id);
+            if at_bottom && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                tab.follow_tail = true;
+            }
         }
     }
 
@@ -3407,13 +3492,13 @@ fn append_codex_session_failure(tab: &mut CodexSessionTab, error: &str) {
 
 struct CodexSessionTranscriptText {
     text: Text<'static>,
-    header_lines: Vec<(usize, usize)>,
+    header_lines: Vec<(usize, FoldId)>,
     has_running_commands: bool,
 }
 
 struct CodexSessionTranscriptBody {
     body: SelectableTextBody,
-    header_lines: Vec<(usize, usize)>,
+    header_lines: Vec<(usize, FoldId)>,
     has_running_commands: bool,
 }
 
@@ -3637,7 +3722,8 @@ fn codex_session_transcript_text(
             has_running_commands: false,
         };
     }
-    let render = render_semantic_transcript_with_options(
+    let overflow = tab.semantic_overflow;
+    let render = render_semantic_at(
         &tab.semantic_transcript,
         fold_state,
         palette,
@@ -3645,7 +3731,12 @@ fn codex_session_transcript_text(
             agent_markdown: Some(markdown_options),
             icon_mode,
             animation_frame,
-            ..SemanticTranscriptRenderOptions::default()
+        },
+        |i| {
+            overflow.dropped_events
+                + i.saturating_sub(usize::from(
+                    overflow.dropped_events > 0 || overflow.dropped_bytes > 0,
+                ))
         },
     );
     CodexSessionTranscriptText {

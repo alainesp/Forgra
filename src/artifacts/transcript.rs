@@ -618,6 +618,9 @@ impl LossyDecodedTranscript {
     fn append(&mut self, event: TranscriptEvent, start: usize, coalesce: bool) {
         if coalesce
             && let Some(previous) = self.events.last_mut()
+            // ACP tool records are snapshots, never stream fragments. Keep
+            // their offsets so replay and full export can use each record.
+            && !matches!(&event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == "acp/tool")
             && previous.coalesces_with(&event)
         {
             previous.push_body(event.body());

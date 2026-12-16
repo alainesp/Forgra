@@ -541,6 +541,10 @@ impl InteractiveSessionRecord {
         self.live_tab_id = None;
     }
 
+    pub(super) fn has_steering(&self) -> bool {
+        self.turns.iter().any(|turn| !turn.steering.is_empty())
+    }
+
     fn saved_images(&self) -> impl Iterator<Item = &HarnessImageAttachment> {
         self.turns
             .iter()
@@ -943,6 +947,12 @@ pub(super) fn interactive_session_archived(
     now > record.updated_at && now - record.updated_at > max_age
 }
 
+pub(super) fn is_steering_event(event: &crate::artifacts::TranscriptEvent) -> bool {
+    matches!(event, crate::artifacts::TranscriptEvent::ToolOutput {
+        method: Some(m), ..
+    } if m == "forgra/steer")
+}
+
 impl TuiApp {
     pub(super) fn publish_session_snapshot(&mut self, mut records: Vec<InteractiveSessionRecord>) {
         let owners = self
@@ -954,8 +964,22 @@ impl TuiApp {
             record.live_tab_id = owners.get(&record.id).copied();
         }
         for tab in &mut self.tabs {
-            if let MainTabKind::File(file) = &mut tab.kind {
-                Self::restore_file_steering(&records, file);
+            if let MainTabKind::File(file) = &mut tab.kind
+                && let Some(record) = records
+                    .iter()
+                    .find(|r| r.transcript_path.as_ref() == Some(&file.path))
+            {
+                if let Some(view) = self
+                    .task_artifact_views
+                    .get_mut(&tab.id)
+                    .and_then(|views| views.get_mut(&file.path))
+                {
+                    view.folds.turn_ended = record.status.is_terminal();
+                }
+                if record.has_steering() {
+                    Self::restore_file_steering(record, file);
+                    self.task_artifact_preview_cache.remove(&tab.id);
+                }
             }
         }
         self.interactive_sessions = records;
@@ -1192,7 +1216,7 @@ impl TuiApp {
             .filter(|path| path.exists())
             .or_else(|| record.log_paths.iter().find(|path| path.exists()))
         {
-            self.open_interactive_session_file(path.clone());
+            self.open_interactive_session_file(path.clone(), &record);
         } else {
             self.error_message = Some("session transcript is not available".to_owned());
         }
@@ -1249,20 +1273,13 @@ impl TuiApp {
         })
     }
 
-    fn restore_file_steering(records: &[InteractiveSessionRecord], tab: &mut FileTab) {
-        if let Some(r) = records.iter().find(|r| {
-            r.transcript_path.as_ref() == Some(&tab.path)
-                && r.turns.iter().any(|t| !t.steering.is_empty())
-        }) && let FileContent::Text(lines) = &mut tab.content
+    fn restore_file_steering(record: &InteractiveSessionRecord, tab: &mut FileTab) {
+        if let FileContent::Text(lines) = &mut tab.content
             && let Some(mut history) =
                 crate::artifacts::decode_transcript_events_lossy(&lines.join("\n"))
         {
-            history.events.retain(|event| {
-                !matches!(event, crate::artifacts::TranscriptEvent::ToolOutput {
-                    method: Some(m), ..
-                } if m == "forgra/steer")
-            });
-            r.replay_steering(&mut history.events);
+            history.events.retain(|event| !is_steering_event(event));
+            record.replay_steering(&mut history.events);
             if let Ok(text) = history
                 .events
                 .iter()
@@ -1275,24 +1292,55 @@ impl TuiApp {
         }
     }
 
-    fn open_interactive_session_file(&mut self, path: Utf8PathBuf) {
-        if let Some(tab_id) = self.find_tab_in_active_pane(
+    fn open_interactive_session_file(
+        &mut self,
+        path: Utf8PathBuf,
+        record: &InteractiveSessionRecord,
+    ) {
+        let id = if let Some(tab_id) = self.find_tab_in_active_pane(
             |tab| matches!(&tab.kind, MainTabKind::File(file) if file.path == path),
         ) {
-            if let Some(MainTab {
-                kind: MainTabKind::File(file),
-                ..
-            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            {
-                Self::restore_file_steering(&self.interactive_sessions, file);
-            }
             self.activate_tab_by_id(tab_id);
+            tab_id
+        } else {
+            let tab = read_only_file_tab(&self.state_dir, path.clone(), 0, 0);
+            let id = self.push_tab(MainTabKind::File(tab));
+            self.focus_pane = FocusPane::Main;
+            id
+        };
+        let Some(MainTab {
+            kind: MainTabKind::File(tab),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == id)
+        else {
             return;
+        };
+        if record.transcript_path.as_ref() == Some(&path) && record.has_steering() {
+            Self::restore_file_steering(record, tab);
         }
-        let mut tab = read_only_file_tab(&self.state_dir, path, 0, 0);
-        Self::restore_file_steering(&self.interactive_sessions, &mut tab);
-        self.push_tab(MainTabKind::File(tab));
-        self.focus_pane = FocusPane::Main;
+        self.task_artifact_preview_cache.remove(&id);
+        if matches!(
+            tasks::read_transcript_aware_tail(
+                &tab.path,
+                FILE_SIZE_LIMIT,
+                tasks::SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
+            ),
+            Ok(tasks::TranscriptAwareRead {
+                content: tasks::TranscriptAwareContent::Semantic(_),
+                ..
+            })
+        ) {
+            tab.transcript_max_scroll.get_or_insert(0);
+            self.task_artifact_views
+                .entry(id)
+                .or_default()
+                .entry(path)
+                .or_default()
+                .folds
+                .turn_ended = record.status.is_terminal();
+        } else {
+            tab.transcript_max_scroll = None;
+        }
     }
 }
 
@@ -2078,6 +2126,12 @@ mod tests {
             !tab.semantic_transcript
                 .iter()
                 .any(|e| e.body().contains("omitted early turn"))
+        );
+        let notice = tab.semantic_transcript[0].body();
+        assert!(notice.contains("truncated"), "{notice}");
+        assert!(
+            notice.contains(tasks::TRANSCRIPT_RECORD_OMISSION_WARNING),
+            "{notice}"
         );
         tab.active_turn_generation = Some(2);
         tab.active_turn_index = Some(first + 1);

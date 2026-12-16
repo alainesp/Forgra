@@ -4,7 +4,7 @@ use super::*;
 pub(in crate::tui) struct TaskArtifactView {
     // None follows the tail. A paused view remembers its top wrapped row.
     pub(in crate::tui::tasks) scroll: Option<usize>,
-    pub(in crate::tui::tasks) folds: TranscriptFoldState,
+    pub(in crate::tui) folds: TranscriptFoldState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,14 +24,14 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
     pub(in crate::tui) key: TaskArtifactPreviewCacheKey,
     pub(in crate::tui) text: Text<'static>,
     pub(in crate::tui) line_count: usize,
-    pub(in crate::tui) semantic_header_lines: Vec<(usize, usize)>,
+    pub(in crate::tui) semantic_header_lines: Vec<(usize, FoldId)>,
     pub(in crate::tui) has_running_commands: bool,
     pub(in crate::tui::tasks) terminal_stream: bool,
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
     pub(in crate::tui::tasks) text: Text<'static>,
-    pub(in crate::tui::tasks) semantic_header_lines: Vec<(usize, usize)>,
+    pub(in crate::tui::tasks) semantic_header_lines: Vec<(usize, FoldId)>,
     pub(in crate::tui::tasks) has_running_commands: bool,
     pub(in crate::tui::tasks) terminal_stream: bool,
 }
@@ -49,8 +49,9 @@ pub(in crate::tui::tasks) fn render_semantic_transcript_preview(
     markdown_options: MarkdownPreviewOptions,
     icon_mode: IconMode,
     animation_frame: usize,
+    offset: impl Fn(usize) -> usize,
 ) -> SemanticTranscriptRender {
-    render_semantic_transcript_with_options(
+    render_semantic_at(
         events,
         fold_state,
         palette,
@@ -58,8 +59,8 @@ pub(in crate::tui::tasks) fn render_semantic_transcript_preview(
             agent_markdown: Some(markdown_options),
             icon_mode,
             animation_frame,
-            ..SemanticTranscriptRenderOptions::default()
         },
+        offset,
     )
 }
 
@@ -76,12 +77,11 @@ impl ArtifactPreviewSource {
 }
 
 pub(in crate::tui::tasks) fn renderable_artifact_text(
-    path: &Utf8Path,
-    palette: ThemePalette,
-    markdown_options: MarkdownPreviewOptions,
-    fold_state: &TranscriptFoldState,
-    icon_mode: IconMode,
+    key: &TaskArtifactPreviewCacheKey,
+    session: Option<&InteractiveSessionRecord>,
+    fold_state: &mut TranscriptFoldState,
     animation_frame: usize,
+    previous: &[(usize, FoldId)],
 ) -> ArtifactPreviewRender {
     fn plain(text: Text<'static>) -> ArtifactPreviewRender {
         ArtifactPreviewRender {
@@ -91,6 +91,9 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
             terminal_stream: false,
         }
     }
+    let path = key.path.as_path();
+    let palette = key.palette;
+    let markdown_options = key.markdown_options;
     let source = match read_artifact_preview_source(path, FILE_SIZE_LIMIT) {
         Ok(source) => source,
         Err(error) => return plain(Text::from(error)),
@@ -98,29 +101,26 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     let tail_banner = source.tail_banner();
     let mut warning = None;
     let mut render = match source.content {
-        TranscriptAwareContent::Semantic(semantic) => {
-            warning = semantic.warning;
-            let mut visible_folds = TranscriptFoldState::default();
-            for (index, &offset) in semantic.event_offsets.iter().enumerate() {
-                if fold_state.is_expanded(offset) {
-                    visible_folds.toggle(index);
-                }
+        TranscriptAwareContent::Semantic(mut semantic) => {
+            if let Some(&start) = semantic.event_offsets.first() {
+                fold_state.retain_from(start, previous);
             }
+            if let Some(record) = session.filter(|record| record.has_steering()) {
+                restore_preview_steering(&mut semantic, record);
+            }
+            warning = semantic.warning;
             let rendered = render_semantic_transcript_preview(
                 &semantic.events,
-                &visible_folds,
+                fold_state,
                 palette,
                 markdown_options,
-                icon_mode,
+                key.icon_mode,
                 animation_frame,
+                |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {
                 text: rendered.text,
-                semantic_header_lines: rendered
-                    .header_lines
-                    .into_iter()
-                    .map(|(row, index)| (row, semantic.event_offsets[index]))
-                    .collect(),
+                semantic_header_lines: rendered.header_lines,
                 has_running_commands: rendered.has_running_commands,
                 terminal_stream: semantic.terminal_bytes.is_some()
                     && artifact_name_is_transcript(path.as_str()),
@@ -167,6 +167,40 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     render
 }
 
+fn restore_preview_steering(
+    source: &mut SemanticTranscriptSource,
+    record: &InteractiveSessionRecord,
+) {
+    // Steering is stored in session metadata. Replay can split a coalesced
+    // event, so keep each original record's byte offset for its fold keys.
+    let mut records = source
+        .events
+        .iter()
+        .zip(&source.event_offsets)
+        .filter(|(event, _)| !is_steering_event(event))
+        .map(|(event, &offset)| (offset, event.body().len().max(1)))
+        .collect::<Vec<_>>()
+        .into_iter();
+    source.events.retain(|event| !is_steering_event(event));
+    record.replay_steering(&mut source.events);
+    source.event_offsets.clear();
+    let (mut offset, mut remaining) = (0, 0);
+    for event in &mut source.events {
+        if is_steering_event(event) {
+            *event.body_mut() = sanitize_plain_text(event.body());
+            source.event_offsets.push(offset);
+            continue;
+        }
+        if remaining == 0 {
+            (offset, remaining) = records.next().expect("replayed event has a source record");
+        }
+        source.event_offsets.push(offset);
+        let len = event.body().len().max(1);
+        offset += len;
+        remaining -= len;
+    }
+}
+
 pub(in crate::tui::tasks) fn read_artifact_preview_source(
     path: &Utf8Path,
     size_limit: u64,
@@ -198,9 +232,9 @@ fn prepend_artifact_preview_banner(
 
 pub(in crate::tui) fn wrap_artifact_preview(
     text: &Text<'static>,
-    headers: &[(usize, usize)],
+    headers: &[(usize, FoldId)],
     width: u16,
-) -> (Text<'static>, Vec<(usize, usize)>) {
+) -> (Text<'static>, Vec<(usize, FoldId)>) {
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
     let mut headers = headers.iter().peekable();

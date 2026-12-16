@@ -253,28 +253,6 @@ fn plain_text_terminal_bytes(text: &str) -> Vec<u8> {
     terminal_text.into_bytes()
 }
 
-fn semantic_transcript_display_text(
-    semantic: SemanticTranscriptSource,
-    tail_sizes: Option<(u64, u64)>,
-) -> String {
-    let mut parts = Vec::new();
-    if let Some((tail_size, total_size)) = tail_sizes {
-        parts.push(format!(
-            "Showing last {} of {} saved transcript. Earlier output omitted.",
-            format_byte_size(tail_size),
-            format_byte_size(total_size)
-        ));
-    }
-    if let Some(warning) = semantic.warning {
-        parts.push(warning);
-    }
-    let rendered = fully_expanded_semantic_transcript_text(&semantic.events);
-    if !rendered.is_empty() {
-        parts.push(rendered);
-    }
-    parts.join("\n\n")
-}
-
 pub(in crate::tui) fn task_transcript_text_for(run: &RecentTask) -> String {
     latest_execution_transcript_path(run)
         .as_deref()
@@ -315,12 +293,17 @@ fn read_transcript_file(path: &Utf8Path) -> String {
         return String::new();
     };
     match source.content {
-        TranscriptAwareContent::Semantic(semantic) => semantic_transcript_display_text(
-            semantic,
-            source
-                .truncated
-                .then_some((source.read_size, source.total_size)),
-        ),
+        TranscriptAwareContent::Semantic(semantic) => {
+            semantic_transcript_replay_text(
+                semantic,
+                source
+                    .truncated
+                    .then_some((source.read_size, source.total_size)),
+                IconMode::default(),
+                0,
+            )
+            .0
+        }
         TranscriptAwareContent::Plain(bytes) => {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let text = normalize_codex_jsonl_display_text(&text).unwrap_or(text);

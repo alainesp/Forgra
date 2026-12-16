@@ -53,7 +53,7 @@ pub(super) struct LiveSemanticTranscriptRenderCache {
     pub(super) key: LiveSemanticTranscriptRenderCacheKey,
     pub(super) text: Text<'static>,
     pub(super) line_count: usize,
-    pub(super) header_lines: Vec<(usize, usize)>,
+    pub(super) header_lines: Vec<(usize, FoldId)>,
     pub(super) rebuild_count: u64,
     pub(super) has_running_commands: bool,
 }
@@ -230,6 +230,10 @@ impl ActiveTaskSemanticTranscriptState {
         }
     }
 
+    pub(super) fn transcript_path(&self) -> Option<&Utf8Path> {
+        self.transcript_path.as_deref()
+    }
+
     pub(super) fn transcript_path_label(&self) -> String {
         self.transcript_path.as_ref().map_or_else(
             || "task transcript artifacts".to_owned(),
@@ -258,7 +262,6 @@ impl ActiveTaskSemanticTranscriptState {
         self.version
     }
 
-    #[cfg(test)]
     pub(super) fn overflow(&self) -> SemanticOverflowStats {
         self.overflow
     }

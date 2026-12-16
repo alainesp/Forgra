@@ -946,6 +946,7 @@ impl TuiApp {
         else {
             return;
         };
+        self.save_live_transcript_view(task_key);
         if let Some(tab) = self.tab_mut_by_id(tab_id) {
             let replacement = match &tab.kind {
                 MainTabKind::ActiveTask(active) => {

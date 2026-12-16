@@ -103,6 +103,12 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     app.composer.clear_prompt();
     assert_eq!(text.matches("Unique answer").count(), 1, "{text}");
     assert!(text.contains("Question"), "{text}");
+    assert!(
+        text.contains("1 command") && !text.contains("cargo test"),
+        "{text}"
+    );
+    assert!(app.toggle_first_visible_codex_session_fold(tab_id));
+    assert!(render_to_text(&mut app, 100, 30).contains("cargo test"));
     assert!(app.ask_for_task(id).unwrap().turns.is_empty());
     assert_eq!(app.dashboard_cards().len(), 1);
     assert!(load_interactive_sessions(&root).unwrap().is_empty());
@@ -131,6 +137,11 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     assert_eq!(
         codex_session_tab_ref(&app, app.active_tab_id().unwrap()).session_id,
         session_id
+    );
+    let reopened = render_to_text(&mut app, 100, 30);
+    assert!(
+        reopened.contains("1 command") && !reopened.contains("cargo test"),
+        "{reopened}"
     );
     assert_eq!(fs::read(store.metadata_path()).unwrap(), source);
     assert_eq!(

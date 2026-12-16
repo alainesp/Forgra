@@ -1066,6 +1066,33 @@ impl TuiApp {
         if matches!(&self.tabs[index].kind, MainTabKind::File(_)) {
             let palette = self.palette;
             let options = Self::markdown_preview_options_for_area(area, self.icon_mode);
+            if let MainTabKind::File(file) = &self.tabs[index].kind
+                && file.transcript_max_scroll.is_some()
+            {
+                let path = file.path.clone();
+                let scroll = file.scroll;
+                let inner = inner_panel_rect(area);
+                let preview = self.task_artifact_preview(tab_id, &path, inner);
+                let max = preview.line_count.saturating_sub(usize::from(inner.height));
+                let scroll = scroll.min(max);
+                let text =
+                    tasks::artifact_preview_viewport_text(&preview.text, scroll, inner.height);
+                let headers = preview.semantic_header_lines.clone();
+                if let MainTabKind::File(file) = &mut self.tabs[index].kind {
+                    file.transcript_max_scroll = Some(max);
+                    file.scroll = scroll;
+                }
+                frame.render_widget(
+                    Paragraph::new(text).block(focused_panel_block(
+                        "read-only",
+                        pane_focused,
+                        palette,
+                    )),
+                    area,
+                );
+                self.push_transcript_fold_hits(inner, tab_id, scroll, &headers);
+                return;
+            }
             if let MainTabKind::File(file) = &mut self.tabs[index].kind {
                 Self::render_file_tab(frame, area, file, pane_focused, palette, options);
             }

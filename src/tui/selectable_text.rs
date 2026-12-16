@@ -312,6 +312,57 @@ impl SelectableTextBody {
         Some(copied.join("\n"))
     }
 
+    // Re-anchor in logical text before converting back to wrapped screen
+    // coordinates. Streaming can insert lines above an unchanged suffix.
+    pub(in crate::tui) fn remap_position(
+        &self,
+        previous: &Self,
+        position: SelectableTextPosition,
+    ) -> Option<SelectableTextPosition> {
+        let SelectableTextCopySource::Exact(old) = &previous.copy_source else {
+            return None;
+        };
+        let SelectableTextCopySource::Exact(new) = &self.copy_source else {
+            return None;
+        };
+        let anchor = previous.exact_position_for(position)?;
+        let text = old.get(anchor.line)?;
+        let line =
+            if new.get(anchor.line) == Some(text) && old[..=anchor.line] == new[..=anchor.line] {
+                anchor.line
+            } else {
+                let expected = new.len().saturating_sub(old.len() - anchor.line);
+                new.iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| *candidate == text)
+                    .min_by_key(|(i, _)| i.abs_diff(expected))
+                    .map_or(anchor.line, |(i, _)| i)
+            };
+        let mut result = None;
+        for (index, row) in self.rows.iter().enumerate() {
+            let SelectableTextRowSource::Exact {
+                line: source,
+                start_column,
+                end_column,
+            } = row.source
+            else {
+                continue;
+            };
+            if source > line || (source == line && start_column > anchor.column) {
+                break;
+            }
+            if source == line {
+                let count = anchor.column.min(end_column) - start_column;
+                let prefix = substring_until_char(source_text_for_display_row(row), count);
+                result = Some(SelectableTextPosition {
+                    row: index,
+                    column: row.source_text_display_start + display_width(&prefix),
+                });
+            }
+        }
+        result
+    }
+
     fn exact_position_for(&self, position: SelectableTextPosition) -> Option<ExactTextPosition> {
         let row = self.rows.get(position.row)?;
         let SelectableTextRowSource::Exact {

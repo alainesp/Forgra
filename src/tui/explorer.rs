@@ -350,6 +350,41 @@ impl TuiApp {
             .find(|pane| pane.tab_id == Some(active_tab))
             .map(|pane| pane.content.width.saturating_sub(2) as usize)
             .unwrap_or_default();
+        if file.transcript_max_scroll.is_some() {
+            let direction = match key.code {
+                KeyCode::Left => Some(-1),
+                KeyCode::Right => Some(1),
+                KeyCode::Enter | KeyCode::Char(' ') => Some(0),
+                KeyCode::Char('v' | 'V') => return,
+                _ => None,
+            };
+            if let Some(direction) = direction {
+                let Some(cache) = self.task_artifact_preview_cache.get(&active_tab) else {
+                    return;
+                };
+                let height = cache
+                    .line_count
+                    .saturating_sub(file.transcript_max_scroll.unwrap_or(0));
+                let view = self
+                    .task_artifact_views
+                    .entry(active_tab)
+                    .or_default()
+                    .entry(file.path.clone())
+                    .or_default();
+                if let Some((top, id)) = view.folds.navigate(
+                    &cache.semantic_header_lines,
+                    file.scroll,
+                    height,
+                    direction,
+                ) {
+                    file.scroll = top;
+                    if direction == 0 {
+                        view.folds.toggle(id);
+                    }
+                }
+                return;
+            }
+        }
         let max_scroll = file_tab_max_scroll(file, self.palette, options, visible_width);
         match key.code {
             KeyCode::Down => scroll_file_tab(file, 1, 1, self.palette, options, visible_width),
@@ -394,6 +429,7 @@ pub(super) fn read_only_file_tab(
     FileTab {
         title: relative_path_label(base, &path),
         content: load_file_content(&path),
+        transcript_max_scroll: None,
         view_mode: initial_file_view_mode(&path),
         path,
         scroll,
@@ -704,6 +740,9 @@ pub(super) fn file_tab_max_scroll(
     options: MarkdownPreviewOptions,
     visible_width: usize,
 ) -> usize {
+    if let Some(max) = file.transcript_max_scroll {
+        return max;
+    }
     let render_text = file_tab_render_text(file, palette, options);
     wrap_file_tab_text(
         &render_text,

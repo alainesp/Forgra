@@ -330,16 +330,44 @@ impl TuiApp {
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
             )
             .map_err(anyhow::Error::msg)?;
-            match tail.content {
-                TranscriptAwareContent::Semantic(history) => history.events,
+            let mut notices = Vec::new();
+            if tail.truncated {
+                notices.push("Earlier transcript history was truncated.".to_owned());
+            }
+            let mut events = match tail.content {
+                TranscriptAwareContent::Semantic(history) => {
+                    notices.extend(history.warning);
+                    history.events
+                }
                 TranscriptAwareContent::Plain(bytes) => {
                     crate::artifacts::decode_transcript_events_lossy(&String::from_utf8_lossy(
                         &bytes,
                     ))
-                    .map(|history| history.events)
+                    .map(|history| {
+                        if history.had_omissions {
+                            notices.push(
+                                crate::tui::tasks::TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned(),
+                            );
+                        }
+                        history.events
+                    })
                     .unwrap_or_default()
                 }
+            };
+            if !notices.is_empty() {
+                events.insert(
+                    0,
+                    crate::artifacts::TranscriptEvent::tool_output(
+                        Some("warning".into()),
+                        None,
+                        notices.join(
+                            "
+",
+                        ),
+                    ),
+                );
             }
+            events
         } else {
             Vec::new()
         };

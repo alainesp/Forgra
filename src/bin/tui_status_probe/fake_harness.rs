@@ -336,6 +336,28 @@ fn write_fake_codex_turn(
     let prompt = codex_app_turn_prompt(params);
     let has_output_schema = params.get("outputSchema").is_some();
     let native_plan = codex_app_turn_is_plan(params) && !has_output_schema;
+    if native_plan && let Some(dir) = env::var_os("FORGRA_PROBE_STREAM_DIR") {
+        let dir = Path::new(&dir);
+        let marker = dir.join(std::process::id().to_string());
+        let start = std::time::Instant::now();
+        let mut sequence = 0;
+        while !dir.join("stop").exists() && start.elapsed().as_secs() < 120 {
+            write_codex_app_json_line(
+                stdout,
+                json!({
+                    "method": "item/reasoning/textDelta",
+                    "params": {"threadId":"probe-thread","turnId":turn_id,
+                        "delta":format!("Processing workflow event {sequence}\n")}
+                }),
+            )?;
+            if sequence == 0 {
+                fs::write(&marker, "streaming")?;
+            }
+            sequence += 1;
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        fs::remove_file(marker)?;
+    }
     if native_plan && let Some(gate) = env::var_os(super::FAKE_CODEX_RETRY_GATE_ENV) {
         let mut retry: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/codex-rate-limit.json"

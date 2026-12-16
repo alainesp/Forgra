@@ -1950,9 +1950,6 @@ impl TuiApp {
         if let Some(projection) = self.dashboard_task_projection(run) {
             return projection.blocked_recovery.is_some();
         }
-        #[cfg(test)]
-        return actionable_blocked_task_recovery_for_run(run).is_some();
-        #[cfg(not(test))]
         false
     }
 
@@ -1963,9 +1960,6 @@ impl TuiApp {
         if let Some(projection) = self.dashboard_task_projection(run) {
             return projection.blocked_recovery.clone();
         }
-        #[cfg(test)]
-        return actionable_blocked_task_recovery_for_run(run);
-        #[cfg(not(test))]
         None
     }
 
@@ -4544,7 +4538,7 @@ pub(in crate::tui) fn dashboard_blocked_task_resume_action_available(run: &Recen
     actionable_blocked_task_recovery_for_run(run).is_some()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn actionable_blocked_task_recovery_for_run(
     run: &RecentTask,
 ) -> Option<ActionableBlockedTaskRecovery> {

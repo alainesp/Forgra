@@ -3625,6 +3625,7 @@ fn live_user_question_dialog_for_key(
 }
 
 fn persisted_waiting_question_value(run: &RecentTask, step_id: &str) -> Option<serde_json::Value> {
+    crate::tui::projections::record_projection_load();
     let question_path = run
         .metadata
         .step(step_id)?
@@ -3669,15 +3670,6 @@ fn actionable_blocked_checkpoint_presentation(
         | ActionableBlockedTaskRecovery::LiveAnswerChannelClosed { .. }
         | ActionableBlockedTaskRecovery::PatchCaptureCleanup { .. } => None,
     }
-}
-
-fn actionable_blocked_checkpoint_presentation_for_step(
-    app: &TuiApp,
-    run: &RecentTask,
-    step_id: &str,
-) -> Option<UserQuestionPresentation> {
-    let (blocked_step, presentation) = actionable_blocked_checkpoint_presentation(app, run)?;
-    (blocked_step == step_id).then_some(presentation)
 }
 
 fn blocked_checkpoint_question(
@@ -3729,6 +3721,7 @@ fn checkpoint_artifact_path(run: &RecentTask, step_id: &str) -> Utf8PathBuf {
 }
 
 fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
+    crate::tui::projections::record_projection_load();
     let is_json = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
@@ -3741,6 +3734,7 @@ fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
 }
 
 fn failure_checkpoint_body_text(run: &RecentTask, step_id: &str, question: &str) -> String {
+    crate::tui::projections::record_projection_load();
     let mut body = format!("Step: {}\n", step_display_name(step_id));
     if let Some(error) = run
         .metadata
@@ -3766,7 +3760,7 @@ fn failure_checkpoint_body_text(run: &RecentTask, step_id: &str, question: &str)
         else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
         let text = text.trim();
@@ -5925,11 +5919,22 @@ impl TuiApp {
         visible.then_some(dialog)
     }
 
+    pub(in crate::tui) fn prepare_completion(run: &RecentTask) -> Option<CompletionResultDialog> {
+        completion_result_dialog_for_run(run)
+    }
+
     pub(in crate::tui) fn enqueue_completion_result_dialog_for_task(&mut self, task_id: Uuid) {
-        let Some(dialog) = self
-            .recent_task(task_id)
-            .and_then(completion_result_dialog_for_run)
-        else {
+        let dialog = if self.runtime_tx.is_some() {
+            self.task_dashboard_projection
+                .snapshot()
+                .completions
+                .get(&task_id)
+                .cloned()
+        } else {
+            self.recent_task(task_id)
+                .and_then(completion_result_dialog_for_run)
+        };
+        let Some(dialog) = dialog else {
             return;
         };
         if !self
@@ -7740,6 +7745,22 @@ impl TuiApp {
         run: &RecentTask,
         step_id: &str,
     ) -> Option<UserQuestionDialog> {
+        let dialog = self
+            .dashboard_task_projections
+            .get(&run.metadata.id)?
+            .questions
+            .get(step_id)?;
+        let step = run.metadata.step(step_id)?;
+        (step.pending_question == dialog.question_path
+            && dialog.key == UserQuestionKey::new(run.metadata.id, step, &dialog.presentation))
+        .then(|| dialog.as_ref().clone())
+    }
+
+    pub(in crate::tui) fn prepare_question_dialog(
+        run: &RecentTask,
+        step_id: &str,
+        recovery: Option<&ActionableBlockedTaskRecovery>,
+    ) -> Option<UserQuestionDialog> {
         let persisted = match run.metadata.status {
             TaskStatus::WaitingForUser => {
                 let value = persisted_waiting_question_value(run, step_id)?;
@@ -7771,8 +7792,17 @@ impl TuiApp {
                 Some((question, presentation, question_kind, options, Some(value)))
             }
             TaskStatus::Blocked => {
-                let presentation =
-                    actionable_blocked_checkpoint_presentation_for_step(self, run, step_id)?;
+                let ActionableBlockedTaskRecovery::Checkpoint {
+                    step_id: blocked,
+                    presentation,
+                } = recovery?
+                else {
+                    return None;
+                };
+                if blocked != step_id {
+                    return None;
+                }
+                let presentation = presentation.clone();
                 let question = blocked_checkpoint_question(run, step_id, &presentation);
                 Some((question, presentation, None, Vec::new(), None))
             }
@@ -7797,7 +7827,7 @@ impl TuiApp {
             }
             UserQuestionPresentation::PlanApproval { plan_step } => {
                 let artifact_path = checkpoint_artifact_path(run, plan_step);
-                std::fs::read_to_string(artifact_path)
+                fs::read_to_string(artifact_path)
                     .ok()
                     .map(CheckpointBody::Text)
             }
@@ -7971,12 +8001,19 @@ impl TuiApp {
         run: &RecentTask,
         step: &crate::artifacts::StepTaskMetadata,
     ) -> Option<UserQuestionKey> {
-        let value = persisted_waiting_question_value(run, &step.id)?;
-        let presentation = question_presentation_from_value(&value);
+        let dialog = self
+            .dashboard_task_projections
+            .get(&run.metadata.id)?
+            .questions
+            .get(&step.id)?;
+        if dialog.question_path != step.pending_question {
+            return None;
+        }
+        let presentation = &dialog.presentation;
         let task_id = run.metadata.id;
         // Live requests have a durable copy for recovery. Only the live channel
         // owns the prompt, including while the runner records a sent answer.
-        if presentation == UserQuestionPresentation::Question
+        if *presentation == UserQuestionPresentation::Question
             && self.active_tasks.values().any(|active| {
                 active.task_id == Some(task_id)
                     && (active.submitted_live_question_path == step.pending_question
@@ -7989,7 +8026,7 @@ impl TuiApp {
         {
             return None;
         }
-        Some(UserQuestionKey::new(task_id, step, &presentation))
+        Some(UserQuestionKey::new(task_id, step, presentation))
     }
 
     pub(in crate::tui) fn pending_workflow_prompt(&self, task_id: Uuid) -> Option<UserQuestionKey> {
@@ -8138,6 +8175,16 @@ impl TuiApp {
                     }
                     self.error_message = None;
                 } else {
+                    let original = self
+                        .plan_approval_feedback
+                        .as_ref()
+                        .unwrap()
+                        .original
+                        .clone();
+                    if !self.saved_question_is_current(&original)? {
+                        self.plan_approval_feedback = None;
+                        return Ok(());
+                    }
                     reject_checkpoint(
                         &self.state_dir,
                         question.task_id,
@@ -8681,6 +8728,9 @@ impl TuiApp {
         {
             return Ok(());
         }
+        if button != ApprovalButton::ViewDiffs && !self.saved_question_is_current(question)? {
+            return Ok(());
+        }
         let key_id = user_question_key(question);
         match button {
             ApprovalButton::Continue => {
@@ -8770,6 +8820,7 @@ impl TuiApp {
                 }
                 let edit = self.ensure_user_question_state(question).notes.clone();
                 self.plan_approval_feedback = Some(PlanApprovalFeedback {
+                    original: question.clone(),
                     key: question.key.clone(),
                     edit,
                 });
@@ -8798,6 +8849,34 @@ impl TuiApp {
             }
         }
         Ok(())
+    }
+
+    fn saved_question_is_current(&mut self, displayed: &UserQuestionDialog) -> Result<bool> {
+        let store = ArtifactStore::find_from(&self.state_dir, displayed.task_id)?;
+        let run = RecentTask {
+            task_dir: store.root().to_owned(),
+            metadata: store.read_metadata()?,
+        };
+        let recovery = if run.metadata.status == TaskStatus::Blocked {
+            actionable_blocked_task_recovery(&store, &run.metadata)
+        } else {
+            None
+        };
+        let current = Self::prepare_question_dialog(&run, &displayed.step_id, recovery.as_ref());
+        if current.is_some_and(|current| {
+            current.key == displayed.key
+                && current.question_path == displayed.question_path
+                && current.question == displayed.question
+                && current.question_kind == displayed.question_kind
+                && current.options == displayed.options
+                && current.presentation == displayed.presentation
+                && current.checkpoint_body == displayed.checkpoint_body
+        }) {
+            return Ok(true);
+        }
+        self.request_workflow_refresh(false);
+        self.status_message = Some("The question changed. Review it before answering.".into());
+        Ok(false)
     }
 
     fn question_matches_display(&mut self, question: &UserQuestionDialog) -> bool {
@@ -8872,10 +8951,14 @@ impl TuiApp {
             return Ok(());
         }
         if let Some(task_key) = question.live_task_key {
-            let submitted_path = self
-                .recent_task(question.task_id)
-                .and_then(|run| run.metadata.step(&question.step_id))
-                .and_then(|step| step.pending_question.clone());
+            let submitted_path = if task_root(&self.state_dir, question.task_id).try_exists()? {
+                ArtifactStore::find_from(&self.state_dir, question.task_id)?
+                    .read_metadata()?
+                    .step(&question.step_id)
+                    .and_then(|step| step.pending_question.clone())
+            } else {
+                None
+            };
             if let Some(active) = self.active_tasks.get_mut(&task_key) {
                 let answer = HarnessLiveAnswer {
                     selected_index: index,
@@ -8898,7 +8981,7 @@ impl TuiApp {
                 Some(HarnessQuestionKind::CodexUpdate) => "sent Codex update choice".to_owned(),
                 _ => "sent live answer".to_owned(),
             });
-            self.refresh_tasks();
+            self.request_workflow_refresh(false);
             self.sync_modal_dialog_reveal_override();
             return Ok(());
         }
@@ -8907,6 +8990,9 @@ impl TuiApp {
             .is_some_and(HarnessQuestionKind::is_acp)
         {
             answer_payload = crate::acp::encode_dialog_selection(answer_payload);
+        }
+        if !self.saved_question_is_current(question)? {
+            return Ok(());
         }
         let Some(outcome) = answer_user_step_if_current(
             &self.state_dir,

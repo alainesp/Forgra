@@ -196,11 +196,9 @@ impl TuiApp {
         );
         entries.extend(self.active_task_palette_entries());
         entries.extend(self.recent_task_palette_entries());
-        entries.extend(
-            self.recent_tasks
-                .iter()
-                .flat_map(|run| waiting_plan_approval_entries(run, !self.active_tasks.is_empty())),
-        );
+        entries.extend(self.recent_tasks.iter().flat_map(|run| {
+            waiting_plan_approval_entries(self, run, !self.active_tasks.is_empty())
+        }));
         entries.extend(self.pending_codex_session_question_palette_entries());
         entries
     }
@@ -398,27 +396,25 @@ impl TuiApp {
     }
 }
 
-fn waiting_plan_approval_entries(run: &RecentTask, has_active_tasks: bool) -> Vec<PaletteEntry> {
+fn waiting_plan_approval_entries(
+    app: &TuiApp,
+    run: &RecentTask,
+    has_active_tasks: bool,
+) -> Vec<PaletteEntry> {
     run.metadata
         .steps
         .iter()
         .filter(|step| step.status == crate::artifacts::StepStatus::WaitingForUser)
         .filter_map(|step| {
-            let question_path = step
-                .pending_question
-                .as_deref()
-                .map(|path| run.task_dir.join(path))?;
-            let Ok(value) = read_json::<serde_json::Value>(question_path) else {
+            let dialog = app
+                .dashboard_task_projections
+                .get(&run.metadata.id)?
+                .questions
+                .get(&step.id)?;
+            if dialog.question_path != step.pending_question {
                 return None;
-            };
-            let presentation = value
-                .get("presentation")
-                .cloned()
-                .map(serde_json::from_value::<UserQuestionPresentation>)
-                .transpose()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            }
+            let presentation = dialog.presentation.clone();
             let label = match &presentation {
                 UserQuestionPresentation::Checkpoint { .. } => "Checkpoint",
                 UserQuestionPresentation::PlanApproval { .. } if has_active_tasks => "Plan",

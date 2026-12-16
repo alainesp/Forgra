@@ -1,3 +1,4 @@
+use super::app::PendingFinish;
 use super::*;
 
 pub(super) enum TuiMessage {
@@ -28,6 +29,10 @@ pub(super) enum TuiMessage {
 }
 
 pub(super) enum TuiProjectionMessage {
+    Charts {
+        generation: u64,
+        result: Result<Box<ChartsState>, String>,
+    },
     TaskDashboard {
         generation: u64,
         result: std::result::Result<Box<TaskDashboardSnapshot>, String>,
@@ -165,9 +170,9 @@ impl TuiMessage {
                 TuiMessageEffects::redraw()
             }
             Self::Session(message) => message.effects(),
-            Self::Projection(TuiProjectionMessage::Queue { .. }) => {
-                TuiMessageEffects::redraw_and_check_work_queues()
-            }
+            Self::Projection(
+                TuiProjectionMessage::Queue { .. } | TuiProjectionMessage::TaskDashboard { .. },
+            ) => TuiMessageEffects::redraw_and_check_work_queues(),
             Self::DoctorFinished(_)
             | Self::Refresh(_)
             | Self::Projection(_)
@@ -301,8 +306,7 @@ impl TuiApp {
                         }
                     }
                 }
-                self.refresh_tasks();
-                self.refresh_project_state();
+                self.request_workflow_refresh(true);
                 self.refresh_workflows();
             }
             TuiMessage::Session(message) => self.handle_session_message(message, app_tx),
@@ -339,6 +343,7 @@ impl TuiApp {
         message: TuiTaskMessage,
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
+        let finished = matches!(message, TuiTaskMessage::Finished { .. });
         self.dashboard_frame_cache.clear();
         match message {
             TuiTaskMessage::Event { task_key, event } => {
@@ -365,8 +370,7 @@ impl TuiApp {
                     }
                     self.status_message =
                         Some(format!("task {} waiting for user", outcome.task_id));
-                    self.refresh_tasks();
-                    self.refresh_project_state();
+                    self.request_workflow_refresh(true);
                     self.selected_task_card = Some(TaskCardSelection::Active(task_key));
                     return;
                 }
@@ -378,66 +382,18 @@ impl TuiApp {
                 self.active_tasks.remove(&task_key);
                 self.status_message =
                     Some(format!("task {} {:?}", outcome.task_id, outcome.status));
-                self.refresh_tasks();
-                let handled_feature_suggestions = match self
-                    .handle_feature_suggestions_terminal_run(outcome.task_id, outcome.status)
-                {
-                    Ok(handled) => handled,
-                    Err(error) => {
-                        self.error_message = Some(format!("{error:#}"));
-                        true
-                    }
-                };
-                let handled_audit_codebase = match self.handle_audit_codebase_modules_terminal_run(
-                    outcome.task_id,
-                    outcome.status,
-                    app_tx,
-                ) {
-                    Ok(handled) => handled,
-                    Err(error) => {
-                        self.error_message = Some(format!("{error:#}"));
-                        true
-                    }
-                };
-                let handled_audit_codebase_summary = match self
-                    .handle_audit_codebase_summary_terminal_run(
-                        outcome.task_id,
-                        outcome.status,
-                        app_tx,
-                    ) {
-                    Ok(handled) => handled,
-                    Err(error) => {
-                        self.error_message = Some(format!("{error:#}"));
-                        true
-                    }
-                };
-                let quiet_audit_codebase_child = self
-                    .recent_task(outcome.task_id)
-                    .is_some_and(|run| quiet_audit_codebase_group_child(&run.metadata));
-                if outcome.status == TaskStatus::Completed
-                    && !handled_feature_suggestions
-                    && !handled_audit_codebase
-                    && !handled_audit_codebase_summary
-                    && !quiet_audit_codebase_child
-                {
-                    self.enqueue_completion_result_dialog_for_task(outcome.task_id);
+                if self.runtime_tx.is_none() {
+                    self.refresh_tasks();
                 }
-                if outcome.status == TaskStatus::Failed
-                    && !suppress_step_failure_dialog
-                    && !handled_feature_suggestions
-                    && !handled_audit_codebase
-                    && !handled_audit_codebase_summary
-                    && !quiet_audit_codebase_child
-                {
-                    self.enqueue_step_failure_dialog_for_task(outcome.task_id);
+                self.pending_finishes.push(PendingFinish {
+                    task_id: outcome.task_id,
+                    status: Some(outcome.status),
+                    suppress_step_failure_dialog,
+                });
+                if self.runtime_tx.is_none() {
+                    self.refresh_project_state();
                 }
-                self.refresh_project_state();
                 self.harness_limits_refresh_due = true;
-                if let Err(error) =
-                    self.handle_for_each_terminal_run(outcome.task_id, outcome.status)
-                {
-                    self.error_message = Some(format!("{error:#}"));
-                }
                 if outcome.status != TaskStatus::Blocked
                     || self.selected_task_card == Some(TaskCardSelection::Active(task_key))
                 {
@@ -468,26 +424,106 @@ impl TuiApp {
                 }
                 self.active_tasks.remove(&task_key);
                 self.error_message = Some(error);
-                self.refresh_tasks();
-                if let Some(task_id) = failed_task_id {
-                    let handled_feature_suggestions =
-                        self.pending_feature_suggestions.remove(&task_id);
-                    let handled_audit_codebase =
-                        self.pending_audit_codebase_extractors.remove(&task_id);
-                    let quiet_audit_codebase_child = self
-                        .recent_task(task_id)
-                        .is_some_and(|run| quiet_audit_codebase_group_child(&run.metadata));
-                    if !suppress_step_failure_dialog
-                        && !handled_feature_suggestions
-                        && handled_audit_codebase.is_none()
-                        && !quiet_audit_codebase_child
-                    {
-                        self.enqueue_step_failure_dialog_for_task(task_id);
-                    }
-                    self.pending_for_each_extractors.remove(&task_id);
+                if self.runtime_tx.is_none() {
+                    self.refresh_tasks();
                 }
-                self.refresh_project_state();
+                if let Some(task_id) = failed_task_id {
+                    self.pending_finishes.push(PendingFinish {
+                        task_id,
+                        status: None,
+                        suppress_step_failure_dialog,
+                    });
+                }
+                if self.runtime_tx.is_none() {
+                    self.refresh_project_state();
+                }
                 self.harness_limits_refresh_due = true;
+            }
+        }
+        if finished {
+            if self.runtime_tx.is_some() {
+                self.request_workflow_refresh(true);
+            } else {
+                self.apply_pending_finishes(app_tx);
+            }
+        }
+    }
+
+    pub(super) fn apply_pending_finishes(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        for PendingFinish {
+            task_id,
+            status,
+            suppress_step_failure_dialog,
+        } in std::mem::take(&mut self.pending_finishes)
+        {
+            if let Some(status) = status {
+                let handled_feature_suggestions =
+                    match self.handle_feature_suggestions_terminal_run(task_id, status) {
+                        Ok(handled) => handled,
+                        Err(error) => {
+                            self.error_message = Some(format!("{error:#}"));
+                            true
+                        }
+                    };
+                let handled_audit_codebase = match self
+                    .handle_audit_codebase_modules_terminal_run(task_id, status, app_tx)
+                {
+                    Ok(handled) => handled,
+                    Err(error) => {
+                        self.error_message = Some(format!("{error:#}"));
+                        true
+                    }
+                };
+                let handled_audit_codebase_summary = match self
+                    .handle_audit_codebase_summary_terminal_run(task_id, status, app_tx)
+                {
+                    Ok(handled) => handled,
+                    Err(error) => {
+                        self.error_message = Some(format!("{error:#}"));
+                        true
+                    }
+                };
+                let quiet_audit_codebase_child = self
+                    .recent_task(task_id)
+                    .is_some_and(|run| quiet_audit_codebase_group_child(&run.metadata));
+                if status == TaskStatus::Completed
+                    && !handled_feature_suggestions
+                    && !handled_audit_codebase
+                    && !handled_audit_codebase_summary
+                    && !quiet_audit_codebase_child
+                {
+                    self.enqueue_completion_result_dialog_for_task(task_id);
+                }
+                if status == TaskStatus::Failed
+                    && !suppress_step_failure_dialog
+                    && !handled_feature_suggestions
+                    && !handled_audit_codebase
+                    && !handled_audit_codebase_summary
+                    && !quiet_audit_codebase_child
+                {
+                    self.enqueue_step_failure_dialog_for_task(task_id);
+                }
+                if let Err(error) = self.handle_for_each_terminal_run(task_id, status) {
+                    self.error_message = Some(format!("{error:#}"));
+                }
+            } else {
+                let handled_feature_suggestions = self.pending_feature_suggestions.remove(&task_id);
+                let handled_audit_codebase =
+                    self.pending_audit_codebase_extractors.remove(&task_id);
+                let quiet_audit_codebase_child = self
+                    .recent_task(task_id)
+                    .is_some_and(|run| quiet_audit_codebase_group_child(&run.metadata));
+                if !suppress_step_failure_dialog
+                    && !handled_feature_suggestions
+                    && handled_audit_codebase.is_none()
+                    && !quiet_audit_codebase_child
+                {
+                    self.enqueue_step_failure_dialog_for_task(task_id);
+                }
+                self.pending_for_each_extractors.remove(&task_id);
             }
         }
     }
@@ -697,7 +733,11 @@ impl TuiApp {
                 {
                     self.pending_limit_observation =
                         Some((OffsetDateTime::now_utc(), self.harness_limits.clone()));
-                    self.apply_pending_limit_observation();
+                    if self.runtime_tx.is_some() && !self.active_tasks.is_empty() {
+                        self.request_workflow_refresh(false);
+                    } else {
+                        self.apply_pending_limit_observation();
+                    }
                 }
             }
             TuiRefreshMessage::Project { request_id, result } => {
@@ -723,8 +763,7 @@ impl TuiApp {
                             "tracker sync: {} imported, {} updated, {} auto-started, {} failed",
                             totals.imported, totals.updated, totals.auto_started, totals.failed
                         ));
-                        self.refresh_backlog();
-                        self.refresh_tasks();
+                        self.request_workflow_refresh(true);
                     }
                     Err(error) => {
                         self.github_sync_warning = Some(error.clone());

@@ -235,6 +235,8 @@ fn run_git_command_with_stdin(
 }
 
 pub(crate) fn git_command(cwd: &Utf8Path) -> Command {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    crate::tui::guarded_fs::check();
     git_command_for_platform(cwd, cfg!(windows))
 }
 

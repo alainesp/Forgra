@@ -67,6 +67,12 @@ struct QueuedTaskHydrationOverrides {
 }
 
 impl TuiApp {
+    fn projected_manifest_present(&self, task: &RecentTask) -> bool {
+        self.dashboard_task_projections
+            .get(&task.metadata.id)
+            .is_some_and(|projection| projection.manifest.is_some())
+    }
+
     pub(super) fn try_start_queued_tasks(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
         if !self.ensure_workspace_owner("start queued tasks") {
             return;
@@ -86,8 +92,7 @@ impl TuiApp {
         for (key, id) in blocked {
             self.detach_blocked_task(key, id);
         }
-        if let Err(error) = self.refresh_dependency_waiting_tasks() {
-            self.error_message = Some(format!("{error:#}"));
+        if !self.dependency_snapshot_ready() {
             return;
         }
         if let Err(error) = self.hydrate_queued_task_window() {
@@ -100,9 +105,6 @@ impl TuiApp {
     fn try_start_hydrated_queued_tasks(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
         if self.display_unavailable() {
             return;
-        }
-        if let Err(error) = self.refresh_dependency_waiting_tasks() {
-            self.error_message = Some(format!("{error:#}"));
         }
         loop {
             let used_slots = self.active_task_slot_count();
@@ -119,11 +121,22 @@ impl TuiApp {
             if queued_is_serial && used_slots > 0 {
                 break;
             }
-            if queued_is_serial && !self.serial_predecessor_gate_satisfied(task_key, app_tx) {
+            if queued_is_serial
+                && self.runtime_tx.is_some()
+                && self
+                    .active_tasks
+                    .get(&task_key)
+                    .and_then(|active| active.task_id)
+                    .and_then(|id| self.dashboard_task_projections.get(&id))
+                    .is_none_or(|projection| !projection.serial_ready)
+            {
                 break;
             }
             if self.active_task_has_pending_limit_confirmation(task_key) {
                 self.show_pending_limit_confirmation(task_key);
+                break;
+            }
+            if queued_is_serial && !self.serial_predecessor_gate_satisfied(task_key, app_tx) {
                 break;
             }
             match self.start_queued_run(task_key, app_tx) {
@@ -144,8 +157,7 @@ impl TuiApp {
         if !self.ensure_workspace_owner("restore queued tasks") {
             return;
         }
-        if let Err(error) = self.refresh_dependency_waiting_tasks() {
-            self.error_message = Some(format!("{error:#}"));
+        if !self.dependency_snapshot_ready() {
             return;
         }
         let restored = match self.hydrate_queued_task_window_for_startup_restore() {
@@ -256,9 +268,22 @@ impl TuiApp {
             if self.active_task_key_for_task_id(task.metadata.id).is_some() {
                 continue;
             }
-            let mut manifest = match read_tui_launch_manifest(&task.task_dir) {
-                Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => continue,
-                result => result?,
+            let Some(manifest) = self
+                .dashboard_task_projections
+                .get(&task.metadata.id)
+                .and_then(|projection| projection.manifest.as_ref())
+            else {
+                continue;
+            };
+            let mut manifest = if task.metadata.serial {
+                // Hydrating a serial task may extend its durable predecessor list.
+                read_tui_launch_manifest(&task.task_dir)?
+            } else {
+                manifest
+                    .as_ref()
+                    .map_err(|error| anyhow!("{error}"))?
+                    .as_ref()
+                    .clone()
             };
             if self.block_on_unsupported_serial_predecessor(&task, &manifest)? {
                 continue;
@@ -364,7 +389,9 @@ impl TuiApp {
                     TaskStatus::Queued | TaskStatus::WaitingForDependencies
                 ) && (mode == QueuedTaskHydrationMode::Live
                     || task.metadata.automation_source.is_none())
-                    && tui_launch_manifest_path(&task.task_dir).exists()
+                    && self.projected_manifest_present(task)
+                    // A worker can exit before its last queued snapshot is replaced.
+                    && !self.pending_finishes.iter().any(|finish| finish.task_id == task.metadata.id)
                     && self.active_task_key_for_task_id(task.metadata.id).is_none()
             })
             .cloned()
@@ -388,7 +415,7 @@ impl TuiApp {
             let Some(task_id) = active.task_id else {
                 continue;
             };
-            let Some(metadata) = active_task_metadata(active)? else {
+            let Some(metadata) = self.active_task_recent_metadata(*task_key) else {
                 continue;
             };
             if metadata.status == TaskStatus::WaitingForDependencies {
@@ -925,36 +952,48 @@ impl TuiApp {
         self.clear_pending_launch_requests(task_id);
     }
 
-    fn refresh_dependency_waiting_tasks(&mut self) -> Result<()> {
+    fn dependency_snapshot_ready(&mut self) -> bool {
+        if self.awaiting_dependency_refresh {
+            return false;
+        }
+        match self.refresh_dependency_waiting_tasks() {
+            Ok(false) => true,
+            Ok(true) => {
+                // A newly runnable task can precede every other candidate. Wait for
+                // its new status before choosing the next task in FIFO order.
+                self.awaiting_dependency_refresh = self.runtime_tx.is_some();
+                self.request_workflow_refresh(false);
+                !self.awaiting_dependency_refresh
+            }
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                false
+            }
+        }
+    }
+
+    fn refresh_dependency_waiting_tasks(&mut self) -> Result<bool> {
         let mut runs = Vec::new();
-        let mut seen_task_ids = Vec::new();
-        let queued_keys = self.active_tasks.keys().copied().collect::<Vec<_>>();
         let mut changed = false;
-        for task_key in queued_keys {
-            let Some(run) = self
-                .active_tasks
-                .get(&task_key)
-                .map(|active| self.queued_run_snapshot_for_scan(task_key, active))
-                .transpose()?
-                .flatten()
-            else {
-                continue;
-            };
-            if run.metadata.status != TaskStatus::WaitingForDependencies {
+        for task in &self.recent_tasks {
+            if task.metadata.status != TaskStatus::WaitingForDependencies {
                 continue;
             }
-            seen_task_ids.push(run.task_id);
-            runs.push((Some(task_key), run.task_id, run.base));
-        }
-        for task in &self.recent_tasks {
-            if task.metadata.status != TaskStatus::WaitingForDependencies
-                || seen_task_ids.contains(&task.metadata.id)
-                || !tui_launch_manifest_path(&task.task_dir).exists()
+            let task_id = task.metadata.id;
+            if self.runtime_tx.is_some()
+                && !self
+                    .dashboard_task_projections
+                    .get(&task_id)
+                    .is_some_and(|projection| projection.dependency_transition)
             {
                 continue;
             }
-            let base = task_base_from_task_dir(&task.task_dir, task.metadata.id)?;
-            runs.push((None, task.metadata.id, base));
+            let key = self.active_task_key_for_task_id(task_id);
+            if key.is_none() && !self.projected_manifest_present(task) {
+                continue;
+            }
+            let base = task_base_from_task_dir(&task.task_dir, task_id)?;
+            runs.push((key, task_id, base));
         }
         for (task_key, task_id, base) in runs {
             let store = ArtifactStore::open(&base, task_id)?;
@@ -978,10 +1017,7 @@ impl TuiApp {
                 changed = true;
             }
         }
-        if changed {
-            self.refresh_tasks();
-        }
-        Ok(())
+        Ok(changed)
     }
 }
 

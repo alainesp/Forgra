@@ -6830,6 +6830,7 @@ fn send_step_started(
             task_id: metadata.id,
             step_id: step.id.clone(),
             worktree: Some(cwd.to_path_buf()),
+            transcript_path: Some(store.attempt_transcript_artifact_path(&step.id, attempt)),
             transcript_events,
             transcript_had_omissions,
         });
@@ -9037,7 +9038,7 @@ pub(crate) fn answer_user_step_if_current(
     Ok(Some(TaskOutcome::from_store(&store, &metadata)))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayedConflictReview {
     pub review: crate::artifacts::ConflictReview,
     pub verified: bool,

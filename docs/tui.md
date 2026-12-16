@@ -31,7 +31,13 @@ Creating a fifth or subsequent pane hides even a manually opened panel. Returnin
 
 ### In-memory projections
 
-Rendering and ordinary input reducers consume memory only. They do not scan task directories, reopen harness audits, list queue files, reload connector config, inspect task metadata, or rebuild repository indexes. Explicit actions may start background I/O, and a durable mutation is completed before its domain is invalidated.
+The Dashboard and composer use prepared task data. A task refresh reads persisted questions, checkpoint bodies, failure logs and conflict reviews on a worker. Live questions retain priority. Submission checks the saved request again, so replacing a question while a dialog is open can require another review. The workflow skill menu uses the project snapshot for both display and navigation.
+
+Step-start events carry the attempt transcript path. Live events continue to update the view while a refresh is pending. A finished worker releases its scheduler slot immediately. The next successful, current task snapshot supplies completion results and extractor artifacts. A failed or superseded refresh leaves those follow-ups pending. The scheduler uses projected manifest and dependency information for discovery and rechecks eligibility at launch.
+
+Workspace capture uses the selected output key or the projected entries for that tab. The owner sends layout changes to one ordered writer. A newer pending layout replaces an older pending one. Save errors appear in the TUI and shutdown drains pending writes before the owner lock is released. An abrupt crash can lose a pending layout change. Workflow records, answers and execution histories keep their separate persistence rules.
+
+Dashboard painting and ordinary composer input use the in-memory snapshots. The redraw regression guards common file, metadata, directory, persistence and Git operations on the UI thread. See [profiling](profiling.md#four-workflow-composer-probe) for the scope of verification. Explicit actions may start background I/O, and a durable mutation is completed before its domain is invalidated.
 
 Task/dashboard, queue, connector-config, and repository-index domains publish immutable snapshots with runtime-only monotonic generations. Only a result for the current generation can publish. An invalidation that arrives during a load is coalesced into one follow-up refresh; overlapping workers are not started. A failed refresh keeps the last good snapshot and exposes a non-blocking warning. A later successful publication clears that warning. Before a domain's first publication, its surface shows a loading or empty-state presentation rather than falling back to synchronous disk reads.
 
@@ -341,6 +347,8 @@ Changed files open with the first change selected and three surrounding context 
 Durable worktree and history tabs save `layout_mode`, `collapse_unchanged`, and cursor/viewport anchors based on old/new line numbers and unified-side identity in `.forgra/tui-state.json`. Restoration remaps stale anchors to the nearest surviving row and then falls back to the first change. An incompatible workspace-state file is ignored wholesale with a warning. Agent-worktree diff tabs remain transient.
 
 ## Charts contract
+
+Opening Charts in any pane requests a background refresh. A cold view shows a loading message. Hiding all Charts panes keeps the cache and cancels the scan between files. An in-flight file operation or Git command can finish. A visible scan can publish its cache even if the Dashboard advanced during the scan. The next pass checks the newer snapshot. The next visible refresh compares task metadata, patch and artifact signatures once per task and reuses unchanged LOC entries. Filter changes and Ask replies can arrive during a scan and are reconciled against the latest in-memory state.
 
 Charts includes only workflow tasks. The default rolling window is seven days by `TaskMetadata.created_at`; available windows are 24h, 7d, 30d, 90d, and all. Workflow and status filters include/exclude entire tasks. Harness and model filters select step contributions inside those tasks, so a task row may remain with zero matching cost/time/tokens. Empty multi-select sets mean All. All filters persist in `.forgra/tui-state.json`.
 

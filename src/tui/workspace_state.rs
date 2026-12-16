@@ -353,3 +353,127 @@ fn next_available_tab_id(tabs: &[MainTab], preferred: Option<u64>) -> u64 {
     }
     next
 }
+
+// One pending value per file. A wakeup already queued covers any newer value.
+#[derive(Default)]
+struct PendingWrites {
+    layout: Option<TuiState>,
+    limits: Option<UsageLimitEstimateSnapshot>,
+}
+
+enum WriteAck {
+    Layout(Result<Box<TuiState>, String>),
+    Limits(Result<(), String>),
+}
+
+pub(super) struct WorkspaceWriter {
+    pending: std::sync::Arc<std::sync::Mutex<PendingWrites>>,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+    replies: std::sync::mpsc::Receiver<WriteAck>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    submitted: Option<TuiState>,
+}
+
+impl WorkspaceWriter {
+    pub(super) fn start(base: Utf8PathBuf) -> Self {
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingWrites::default()));
+        let queue = pending.clone();
+        let (wake, requests) = std::sync::mpsc::sync_channel(1);
+        let (tx, replies) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            while requests.recv().is_ok() {
+                let batch = std::mem::take(&mut *queue.lock().unwrap());
+                if let Some(layout) = batch.layout {
+                    let result = save_tui_state(&base, layout.clone())
+                        .map(|()| Box::new(layout))
+                        .map_err(|error| format!("TUI state save failed: {error:#}"));
+                    let _ = tx.send(WriteAck::Layout(result));
+                }
+                if let Some(limits) = batch.limits {
+                    let result =
+                        save_usage_limit_estimate_snapshot(&base, &limits).map_err(|error| {
+                            format!("Usage-limit estimate cache save failed: {error:#}")
+                        });
+                    let _ = tx.send(WriteAck::Limits(result));
+                }
+            }
+        });
+        Self {
+            pending,
+            wake: Some(wake),
+            replies,
+            worker: Some(worker),
+            submitted: None,
+        }
+    }
+
+    pub(super) fn submit(&mut self, layout: TuiState) {
+        self.submitted = Some(layout.clone());
+        self.pending.lock().unwrap().layout = Some(layout);
+        let _ = self.wake.as_ref().unwrap().try_send(());
+    }
+
+    pub(super) fn limits(&self, limits: UsageLimitEstimateSnapshot) {
+        self.pending.lock().unwrap().limits = Some(limits);
+        let _ = self.wake.as_ref().unwrap().try_send(());
+    }
+
+    fn join(&mut self) -> Result<()> {
+        self.wake.take();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| anyhow!("Workspace writer stopped unexpectedly"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WorkspaceWriter {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+impl TuiApp {
+    pub(super) fn latest_layout(&self) -> Option<&TuiState> {
+        self.writer
+            .as_ref()
+            .and_then(|writer| writer.submitted.as_ref())
+            .or(self.last_tui_state_snapshot.as_ref())
+    }
+
+    pub(super) fn poll_workspace_writer(&mut self) {
+        let Some(writer) = &mut self.writer else {
+            return;
+        };
+        for reply in writer.replies.try_iter() {
+            match reply {
+                WriteAck::Layout(Ok(layout)) => {
+                    self.last_tui_state_snapshot = Some(*layout);
+                    self.ui_state_warning = None;
+                }
+                WriteAck::Layout(Err(error)) => {
+                    writer.submitted = None;
+                    self.ui_state_warning = Some(error);
+                }
+                WriteAck::Limits(Err(error)) => self.harness_limits_warning = Some(error),
+                WriteAck::Limits(Ok(())) => {}
+            }
+        }
+    }
+
+    pub(super) fn flush_workspace_writer(&mut self) -> Result<()> {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.join()?;
+            self.poll_workspace_writer();
+            self.writer = None;
+            if let Some(error) = &self.ui_state_warning
+                && error.starts_with("TUI state save failed")
+            {
+                bail!("{error}");
+            }
+        }
+        Ok(())
+    }
+}

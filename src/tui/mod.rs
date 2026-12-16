@@ -1,5 +1,8 @@
 mod deps {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) use super::guarded_fs as fs;
     pub(super) use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    #[cfg(not(all(test, feature = "tui-harness-tests")))]
     pub(super) use std::fs;
     pub(super) use std::io::{self, Cursor, Read, Write};
     pub(super) use std::path::{Path, PathBuf};
@@ -233,3 +236,6 @@ fn step_display_name(id: &str) -> &str {
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
 mod tests;
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) mod guarded_fs;

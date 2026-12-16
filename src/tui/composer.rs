@@ -5670,18 +5670,20 @@ impl TuiApp {
         if status != TaskStatus::Completed {
             return Ok(false);
         }
-        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
-        let metadata = store.read_metadata()?;
-        if !is_audit_codebase_summary_metadata(&metadata) {
+        let Some(run) = self.recent_task(task_id) else {
+            return Ok(false);
+        };
+        if !is_audit_codebase_summary_metadata(&run.metadata) {
             return Ok(false);
         }
-        let output = store
-            .read_artifact(AUDIT_CODEBASE_SUMMARY_STEP_ID)
+        let metadata = &run.metadata;
+        let output = self
+            .terminal_output(task_id, AUDIT_CODEBASE_SUMMARY_STEP_ID)
             .with_context(|| {
                 format!("reading /audit-codebase summary artifact for task {task_id}")
             })?;
-        let findings_action = audit_findings_action_from_summary_metadata(&metadata)?;
-        let dialog = audit_findings_dialog_from_summary(task_id, &metadata, output)?;
+        let findings_action = audit_findings_action_from_summary_metadata(metadata)?;
+        let dialog = audit_findings_dialog_from_summary(task_id, metadata, output)?;
         let finding_count = dialog.findings.len();
         self.audit_findings_dialogs.push_back(dialog);
         self.modal_dialog_reveal_override = true;
@@ -5766,12 +5768,25 @@ impl TuiApp {
         Ok((success_count, failure_count))
     }
 
+    fn terminal_output(&self, task_id: Uuid, step: &str) -> Result<serde_json::Value> {
+        if self.runtime_tx.is_none() {
+            return ArtifactStore::find_from(&self.state_dir, task_id)?.read_artifact(step);
+        }
+        self.task_dashboard_projection
+            .snapshot()
+            .terminal_outputs
+            .get(&task_id)
+            .context("Missing terminal artifact")?
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+
     fn resolve_feature_suggestions(&mut self, task_id: Uuid) -> Result<()> {
-        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
-        let output: FeatureSuggestionsResult = serde_json::from_value(
-            store.read_artifact(SUGGEST_FEATURES_STEP_ID)?,
-        )
-        .with_context(|| format!("reading /suggest-features artifact for task {task_id}"))?;
+        let output: FeatureSuggestionsResult =
+            serde_json::from_value(self.terminal_output(task_id, SUGGEST_FEATURES_STEP_ID)?)
+                .with_context(|| {
+                    format!("reading /suggest-features artifact for task {task_id}")
+                })?;
         let dialog = feature_suggestions_dialog(task_id, output)?;
         if dialog.features.is_empty() {
             self.status_message = Some("no feature suggestions were produced".to_owned());
@@ -5789,9 +5804,8 @@ impl TuiApp {
         task_id: Uuid,
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) -> Result<()> {
-        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
         let output: AuditCodebaseModulesResult =
-            serde_json::from_value(store.read_artifact(AUDIT_CODEBASE_MODULES_STEP_ID)?)
+            serde_json::from_value(self.terminal_output(task_id, AUDIT_CODEBASE_MODULES_STEP_ID)?)
                 .with_context(|| format!("reading /audit-codebase artifact for task {task_id}"))?;
         let modules = normalize_audit_codebase_modules(output.modules, request.max_modules)?;
         let categories = audit_codebase_categories(request.deep);
@@ -6131,11 +6145,11 @@ impl TuiApp {
         request: ForEachExtractorRequest,
         task_id: Uuid,
     ) -> Result<()> {
-        let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
-        let output: ForEachItemsResult = serde_json::from_value(
-            store.read_artifact(FOR_EACH_EXTRACTOR_STEP_ID)?,
-        )
-        .with_context(|| format!("reading /for-each extractor artifact for task {task_id}"))?;
+        let output: ForEachItemsResult =
+            serde_json::from_value(self.terminal_output(task_id, FOR_EACH_EXTRACTOR_STEP_ID)?)
+                .with_context(|| {
+                    format!("reading /for-each extractor artifact for task {task_id}")
+                })?;
         let items = normalize_for_each_items(output.items)?;
         let batch = ForEachResolvedBatch {
             batch_id: request.batch_id,
@@ -7601,6 +7615,7 @@ fn feature_suggestions_dialog(
 }
 
 pub(super) fn try_load_discovered_skill_names(base: &Utf8Path) -> Result<Vec<String>> {
+    crate::tui::projections::record_projection_load();
     SkillRegistry::discover(base).map(|registry| registry.names().map(str::to_owned).collect())
 }
 

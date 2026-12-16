@@ -327,6 +327,8 @@ pub(crate) fn resume_tui_launch_manifest(
 }
 
 pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest> {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    crate::tui::guarded_fs::check();
     let path = tui_launch_manifest_path(task_dir);
     let bytes = fs::read(&path).with_context(|| format!("reading {path}"))?;
     let value: serde_json::Value =

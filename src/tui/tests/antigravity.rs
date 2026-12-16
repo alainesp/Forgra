@@ -80,6 +80,7 @@ async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_re
             );
             assert_eq!(app.live_step_costs[&id]["ask"].text().unwrap(), text);
             app.handle_tui_message(message);
+            app.refresh_chart_cache();
             let active = app.active_tasks.get_mut(&key).unwrap();
             let question = active.pending_live_question.take().unwrap();
             let sender = active.live_answer_sender.clone().unwrap();

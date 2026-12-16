@@ -15,6 +15,8 @@ use super::persistence::{
 use super::{TaskDependencyMetadata, TaskMetadata};
 
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    crate::tui::guarded_fs::check();
     let path = path.as_ref();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|error| {

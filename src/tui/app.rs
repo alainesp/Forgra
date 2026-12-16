@@ -102,6 +102,12 @@ pub struct TuiApp {
     pub(super) onboarding_request_id: u64,
     pub(super) settings: SettingsState,
     pub(super) charts: ChartsState,
+    pub(super) chart_generation: Option<u64>,
+    pub(super) chart_loading: bool,
+    pub(super) runtime_tx: Option<mpsc::UnboundedSender<TuiMessage>>,
+    pub(super) awaiting_dependency_refresh: bool,
+    pub(super) pending_finishes: Vec<PendingFinish>,
+    pub(super) writer: Option<WorkspaceWriter>,
     pub(super) workflow_overrides: WorkflowOverrides,
     pub(super) workflow_git_delivery: WorkflowGitDelivery,
     pub(super) model_catalog: HarnessCatalog,
@@ -430,6 +436,12 @@ impl TuiApp {
             onboarding,
             onboarding_request_id: 0,
             settings: SettingsState::default(),
+            chart_generation: None,
+            chart_loading: false,
+            runtime_tx: None,
+            awaiting_dependency_refresh: false,
+            pending_finishes: Vec::new(),
+            writer: None,
             charts: ChartsState::from_filters(ui_state.charts.clone()),
             workflow_overrides: config.workflow_overrides,
             workflow_git_delivery: config.workflow_git_delivery,
@@ -509,7 +521,6 @@ impl TuiApp {
             run_action_errors: BTreeMap::new(),
         };
         app.update_side_panel_visibility();
-        app.refresh_chart_cache();
         app.refresh_git_diff_tab_titles();
         app.last_tui_state_snapshot = Some(capture_tui_state(&app));
         Ok(app)
@@ -629,4 +640,11 @@ fn short_crash_context_title(value: &str) -> String {
         title.push_str("...");
     }
     title
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingFinish {
+    pub(super) task_id: Uuid,
+    pub(super) status: Option<TaskStatus>,
+    pub(super) suppress_step_failure_dialog: bool,
 }

@@ -71,6 +71,8 @@ fn stage_atomic_bytes<T>(
     bytes: &[u8],
     persist: impl FnOnce(NamedTempFile, &Path) -> io::Result<T>,
 ) -> Result<T> {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    crate::tui::guarded_fs::check();
     let parent = CreatedParentGuard::prepare(path)?;
     let mut file = temp_file_for(path, ".forgra-write-")
         .with_context(|| format!("creating temporary file for {}", path.display()))?;

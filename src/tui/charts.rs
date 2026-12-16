@@ -382,6 +382,7 @@ pub(super) struct ChartsPickerState {
 
 #[derive(Debug, Clone)]
 pub(super) struct ChartsState {
+    cancel: CancellationToken,
     pub(super) filters: ChartsFilterState,
     pub(super) focus: ChartsFocusRegion,
     pub(super) picker: Option<ChartsPickerState>,
@@ -405,6 +406,7 @@ impl ChartsState {
             focus: ChartsFocusRegion::Time,
             picker: None,
             task_scroll: 0,
+            cancel: CancellationToken::new(),
             source_loc: None,
             task_loc_cache: BTreeMap::new(),
             filter_options: ChartFilterOptions::default(),
@@ -419,8 +421,7 @@ impl ChartsState {
     }
 
     pub(super) fn refresh_task_data(&mut self, chart_tasks: &[RecentTask], now: OffsetDateTime) {
-        self.refresh_loc_cache(chart_tasks);
-        let task_signature = chart_task_revision_signature(chart_tasks);
+        let task_signature = self.refresh_loc_cache(chart_tasks);
         if self.task_signature != task_signature {
             self.task_revision = self.task_revision.saturating_add(1);
             self.task_signature = task_signature;
@@ -459,40 +460,42 @@ impl ChartsState {
     }
 
     fn source_loc_status(&self) -> SourceLocStatus {
-        debug_assert!(
-            self.source_loc.is_some(),
-            "source LOC cache should be warm before render"
-        );
         self.source_loc.unwrap_or(SourceLocStatus::Unavailable)
     }
 
     fn cached_source_loc(&mut self, base_dir: &Utf8Path) -> SourceLocStatus {
         *self
             .source_loc
-            .get_or_insert_with(|| match count_source_loc(base_dir) {
+            .get_or_insert_with(|| match count_source_loc(base_dir, &self.cancel) {
                 Some(loc) => SourceLocStatus::Available(loc),
                 None => SourceLocStatus::Unavailable,
             })
     }
 
-    fn refresh_loc_cache(&mut self, chart_tasks: &[RecentTask]) {
+    fn refresh_loc_cache(&mut self, chart_tasks: &[RecentTask]) -> Vec<ChartTaskRevisionKey> {
+        let mut revisions = Vec::with_capacity(chart_tasks.len());
         let mut active_task_ids = BTreeSet::new();
         for chart_task in chart_tasks {
             let task_id = chart_task.metadata.id;
             active_task_ids.insert(task_id);
-            let key = chart_task_loc_cache_key(chart_task);
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let key = chart_task_loc_cache_key(chart_task, &self.cancel);
+            revisions.push(chart_task_revision_key(chart_task, key.clone()));
             let should_reload = self
                 .task_loc_cache
                 .get(&task_id)
                 .is_none_or(|entry| entry.key != key);
             if should_reload {
-                let stats = load_task_loc_stats(chart_task);
+                let stats = load_task_loc_stats(chart_task, &self.cancel);
                 self.task_loc_cache
                     .insert(task_id, ChartTaskLocCacheEntry { key, stats });
             }
         }
         self.task_loc_cache
             .retain(|task_id, _| active_task_ids.contains(task_id));
+        revisions
     }
 
     fn refresh_aggregation(&mut self, chart_tasks: &[RecentTask], now: OffsetDateTime) {
@@ -968,12 +971,10 @@ fn chart_filter_options(
     }
 }
 
-fn chart_task_revision_signature(chart_tasks: &[RecentTask]) -> Vec<ChartTaskRevisionKey> {
-    chart_tasks.iter().map(chart_task_revision_key).collect()
-}
-
-fn chart_task_revision_key(run: &RecentTask) -> ChartTaskRevisionKey {
-    let loc_key = chart_task_loc_cache_key(run);
+fn chart_task_revision_key(
+    run: &RecentTask,
+    loc_key: ChartTaskLocCacheKey,
+) -> ChartTaskRevisionKey {
     ChartTaskRevisionKey {
         task_id: loc_key.task_id,
         task_dir: loc_key.task_dir,
@@ -984,17 +985,20 @@ fn chart_task_revision_key(run: &RecentTask) -> ChartTaskRevisionKey {
     }
 }
 
-fn chart_task_loc_cache_key(run: &RecentTask) -> ChartTaskLocCacheKey {
+fn chart_task_loc_cache_key(run: &RecentTask, cancel: &CancellationToken) -> ChartTaskLocCacheKey {
     ChartTaskLocCacheKey {
         task_id: run.metadata.id,
         task_dir: run.task_dir.clone(),
-        metadata_signature: chart_file_signature(&task_metadata_path(&run.task_dir)),
-        patch_signature: chart_file_signature(&run.task_dir.join("final.patch")),
-        artifact_signatures: chart_artifact_signatures(run),
+        metadata_signature: chart_file_signature(cancel, &task_metadata_path(&run.task_dir)),
+        patch_signature: chart_file_signature(cancel, &run.task_dir.join("final.patch")),
+        artifact_signatures: chart_artifact_signatures(run, cancel),
     }
 }
 
-fn chart_artifact_signatures(run: &RecentTask) -> Vec<ChartArtifactSignature> {
+fn chart_artifact_signatures(
+    run: &RecentTask,
+    cancel: &CancellationToken,
+) -> Vec<ChartArtifactSignature> {
     run.metadata
         .steps
         .iter()
@@ -1002,13 +1006,17 @@ fn chart_artifact_signatures(run: &RecentTask) -> Vec<ChartArtifactSignature> {
             let artifact = step.artifact.as_ref()?;
             Some(ChartArtifactSignature {
                 path: artifact.clone(),
-                signature: chart_file_signature(&run.task_dir.join(artifact)),
+                signature: chart_file_signature(cancel, &run.task_dir.join(artifact)),
             })
         })
         .collect()
 }
 
-fn chart_file_signature(path: &Utf8Path) -> Option<ChartFileSignature> {
+fn chart_file_signature(cancel: &CancellationToken, path: &Utf8Path) -> Option<ChartFileSignature> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    crate::tui::projections::record_projection_load();
     let metadata = fs::metadata(path).ok()?;
     Some(ChartFileSignature {
         len: metadata.len(),
@@ -1157,21 +1165,24 @@ pub(super) fn task_status_id(status: TaskStatus) -> &'static str {
     }
 }
 
-pub(super) fn task_loc_stats(run: &RecentTask) -> Option<ChartLocStats> {
+pub(super) fn task_loc_stats(
+    run: &RecentTask,
+    cancel: &CancellationToken,
+) -> Option<ChartLocStats> {
     let patch_path = run.task_dir.join("final.patch");
-    if patch_path.exists()
+    if !cancel.is_cancelled()
         && let Ok(patch) = fs::read_to_string(&patch_path)
         && let Some(stats) = parse_unified_diff_loc(&patch)
     {
         return Some(stats);
     }
-    fallback_implementation_loc_stats(run)
+    fallback_implementation_loc_stats(run, cancel)
 }
 
-fn load_task_loc_stats(run: &RecentTask) -> Option<ChartLocStats> {
+fn load_task_loc_stats(run: &RecentTask, cancel: &CancellationToken) -> Option<ChartLocStats> {
     #[cfg(test)]
     CHART_LOC_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
-    task_loc_stats(run)
+    task_loc_stats(run, cancel)
 }
 
 #[cfg(test)]
@@ -1248,13 +1259,19 @@ fn flush_change_group(total: &mut ChartLocStats, added: &mut u64, deleted: &mut 
     *deleted = 0;
 }
 
-fn fallback_implementation_loc_stats(run: &RecentTask) -> Option<ChartLocStats> {
+fn fallback_implementation_loc_stats(
+    run: &RecentTask,
+    cancel: &CancellationToken,
+) -> Option<ChartLocStats> {
     let mut stats = ChartLocStats::default();
     let mut found = false;
     for step in &run.metadata.steps {
         let Some(artifact) = &step.artifact else {
             continue;
         };
+        if cancel.is_cancelled() {
+            return None;
+        }
         let Ok(result) = read_json::<ImplementationResult>(run.task_dir.join(artifact)) else {
             continue;
         };
@@ -1271,7 +1288,10 @@ fn fallback_implementation_loc_stats(run: &RecentTask) -> Option<ChartLocStats> 
     found.then_some(stats)
 }
 
-fn count_source_loc(base_dir: &Utf8Path) -> Option<u64> {
+fn count_source_loc(base_dir: &Utf8Path, cancel: &CancellationToken) -> Option<u64> {
+    if cancel.is_cancelled() {
+        return None;
+    }
     let output = crate::git::git_command(base_dir)
         .args([
             "ls-files",
@@ -1288,6 +1308,9 @@ fn count_source_loc(base_dir: &Utf8Path) -> Option<u64> {
 
     let mut total = 0u64;
     for raw_path in output.stdout.split(|byte| *byte == 0) {
+        if cancel.is_cancelled() {
+            return None;
+        }
         if raw_path.is_empty() {
             continue;
         }
@@ -1373,10 +1396,10 @@ impl TuiApp {
         {
             self.refresh_ask_chart_cache();
         }
-        debug_assert!(
-            self.charts.aggregate_cache_is_current(),
-            "chart aggregate cache should be warm before render"
-        );
+        if self.charts.cached_aggregation().is_none() {
+            frame.render_widget(Paragraph::new("Loading charts?"), area);
+            return;
+        }
         let aggregation = self
             .charts
             .cached_aggregation()
@@ -2039,6 +2062,79 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn service_charts(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if !self.core_view_visible_in_any_pane(MainView::Charts) {
+            if self.chart_loading {
+                self.charts.cancel.cancel();
+            }
+            self.chart_generation = None;
+            return;
+        }
+        let generation = self.task_dashboard_projection.published_generation();
+        if self.chart_loading || self.chart_generation == Some(generation) {
+            return;
+        }
+        self.chart_loading = true;
+        self.charts.cancel = CancellationToken::new();
+        self.update_ask_contributions(OffsetDateTime::now_utc());
+        let mut charts = self.charts.clone();
+        let snapshot = self.task_dashboard_projection.snapshot();
+        let base = self.base_dir.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                charts.warm_source_loc(&base);
+                charts.refresh_task_data(&snapshot.tasks, OffsetDateTime::now_utc());
+                Box::new(charts)
+            })
+            .await
+            .map_err(|error| error.to_string());
+            let _ = tx.send(TuiMessage::Projection(TuiProjectionMessage::Charts {
+                generation,
+                result,
+            }));
+        });
+    }
+
+    pub(super) fn publish_charts(
+        &mut self,
+        generation: u64,
+        result: Result<Box<ChartsState>, String>,
+    ) {
+        self.chart_loading = false;
+        if self.charts.cancel.is_cancelled()
+            || !self.core_view_visible_in_any_pane(MainView::Charts)
+        {
+            return;
+        }
+        // Only one worker runs at a time. Publish its cache even if a newer
+        // dashboard is ready, then catch up incrementally on the next pass.
+        self.chart_generation = Some(generation);
+        let loaded = match result {
+            Ok(charts) => charts,
+            Err(error) => {
+                self.error_message = Some(format!("Charts refresh failed: {error}"));
+                return;
+            }
+        };
+        // Filters and interactive replies may change independently of the task generation.
+        if self.charts.filters == loaded.filters && self.charts.ask_replies == loaded.ask_replies {
+            self.charts.aggregate_cache = loaded.aggregate_cache;
+            self.charts.task_revision = loaded.task_revision;
+        } else {
+            self.charts.aggregate_cache = None;
+        }
+        self.charts.source_loc = loaded.source_loc;
+        self.charts.task_loc_cache = loaded.task_loc_cache;
+        self.charts.task_signature = loaded.task_signature;
+        let now = OffsetDateTime::now_utc();
+        self.update_ask_contributions(now);
+        self.charts.filter_options =
+            chart_filter_options(&self.recent_tasks, &self.charts.ask_replies);
+        self.charts.refresh_filters(&self.recent_tasks, now);
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn refresh_chart_cache(&mut self) {
         let now = OffsetDateTime::now_utc();
         self.update_ask_contributions(now);
@@ -2632,7 +2728,7 @@ mod tests {
             "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n",
         );
 
-        assert_eq!(count_source_loc(&root), Some(5));
+        assert_eq!(count_source_loc(&root, &CancellationToken::new()), Some(5));
     }
 
     #[test]
@@ -2655,7 +2751,7 @@ mod tests {
         write_test_file(&root, "bun.lock", "skip\n");
         write_test_file(&root, "notes.txt", "plain text should not count\n");
 
-        assert_eq!(count_source_loc(&root), Some(1));
+        assert_eq!(count_source_loc(&root, &CancellationToken::new()), Some(1));
     }
 
     #[test]
@@ -2667,7 +2763,7 @@ mod tests {
         commit_all(&root, "tracked source");
         write_test_file(&root, "src/generated.rs", b"fn skipped() {}\0\n");
 
-        assert_eq!(count_source_loc(&root), Some(1));
+        assert_eq!(count_source_loc(&root, &CancellationToken::new()), Some(1));
     }
 
     #[test]
@@ -2675,7 +2771,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
 
-        assert_eq!(count_source_loc(&root), None);
+        assert_eq!(count_source_loc(&root, &CancellationToken::new()), None);
     }
 
     #[test]
@@ -3062,7 +3158,7 @@ diff --git a/a.txt b/a.txt
         .unwrap();
 
         assert_eq!(
-            task_loc_stats(&run),
+            task_loc_stats(&run, &CancellationToken::new()),
             Some(ChartLocStats {
                 added: 5,
                 modified: 3,

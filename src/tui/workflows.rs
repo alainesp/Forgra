@@ -309,15 +309,14 @@ impl TuiApp {
                 choice: WorkflowSkillChoice::None,
             },
         ];
-        match SkillRegistry::discover(&self.base_dir) {
-            Ok(registry) => {
-                entries.extend(registry.names().map(|name| WorkflowSkillEntry {
-                    label: name.to_owned(),
-                    choice: WorkflowSkillChoice::Skill(name.to_owned()),
-                }));
-            }
-            Err(_error) => {}
-        }
+        entries.extend(
+            self.cached_skill_names
+                .iter()
+                .map(|name| WorkflowSkillEntry {
+                    label: name.clone(),
+                    choice: WorkflowSkillChoice::Skill(name.clone()),
+                }),
+        );
         entries
     }
 

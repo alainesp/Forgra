@@ -88,6 +88,7 @@ pub enum TaskEvent {
         task_id: Uuid,
         step_id: String,
         worktree: Option<Utf8PathBuf>,
+        transcript_path: Option<Utf8PathBuf>,
         transcript_events: Vec<TranscriptEvent>,
         transcript_had_omissions: bool,
     },

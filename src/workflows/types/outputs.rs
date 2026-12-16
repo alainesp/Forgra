@@ -62,7 +62,7 @@ impl std::fmt::Display for FindingLocation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImplementationResult {
     #[schemars(length(min = 1))]

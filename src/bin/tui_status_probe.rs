@@ -666,6 +666,9 @@ fn run_probe(args: ProbeArgs) -> Result<i32> {
     install_fake_harness_shims(&mut ctx)?;
     write_compact_fixture_summary(&ctx)?;
 
+    if env::var_os("FORGRA_PROBE_LATENCY").is_some() {
+        return run_latency_probe(&ctx).map(|()| 0);
+    }
     run_default_commands(&ctx, &mut report)?;
     if args.all {
         run_all_commands(&ctx, &mut report)?;
@@ -702,6 +705,82 @@ fn run_probe(args: ProbeArgs) -> Result<i32> {
     } else {
         0
     })
+}
+
+fn run_latency_probe(ctx: &ProbeContext) -> Result<()> {
+    prepare_fixture_for_workflow(ctx)?;
+    write_workflow_probe_tui_config(ctx, WorkflowCheckpointMode::Automatic)?;
+    let config = tui_config_path(&utf8_path_buf(ctx.fixture_dir.clone(), "fixture")?);
+    let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    document["tasks"] = json!({"max_active":4});
+    fs::write(config, serde_json::to_vec_pretty(&document)?)?;
+    let dir = ctx.out_dir.join("streams");
+    fs::create_dir(&dir)?;
+    let mut env = ctx.env.clone();
+    set_env_value(&mut env, "FORGRA_PROBE_STREAM_DIR", dir.clone().into());
+    let size = TerminalSize {
+        cols: 180,
+        rows: 48,
+    };
+    let session = PtySession::spawn(&ctx.forgra_bin, &ctx.fixture_dir, &env, size)?;
+    let mut parser = vt100::Parser::new(size.rows, size.cols, 0);
+    let mut wait_visible = |needle: &str| -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let bytes = std::mem::take(&mut *session.chunks.lock().unwrap());
+            if !bytes.is_empty() {
+                parser.process(&bytes);
+                if parser.screen().contents().contains(needle) {
+                    return Ok(());
+                }
+            }
+            if start.elapsed() > Duration::from_secs(15) {
+                bail!(
+                    "Timed out waiting for {needle}: {}",
+                    parser.screen().contents()
+                );
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_visible("Dashboard")?;
+    for index in 1..=4 {
+        send_slowly(
+            &session,
+            format!("probe streaming workflow {index}\r").as_bytes(),
+        )?;
+        let start = Instant::now();
+        while fs::read_dir(&dir)?.count() < index {
+            if start.elapsed() > Duration::from_secs(20) {
+                bail!("Failed to start stream {index}: {}", screen_text(&session));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let mut samples = Vec::new();
+    let mut expected = String::new();
+    for byte in (b'a'..=b'z').cycle().take(100) {
+        expected.push(char::from(byte));
+        let start = Instant::now();
+        session.send(&[byte])?;
+        wait_visible(&expected)?;
+        samples.push(start.elapsed().as_micros());
+    }
+    if fs::read_dir(&dir)?.count() != 4 || !parser.screen().contents().contains("Dashboard") {
+        bail!("Dashboard or workload changed during measurement");
+    }
+    fs::write(dir.join("stop"), "")?;
+    fs::write(
+        ctx.out_dir.join("latency-us.json"),
+        serde_json::to_vec(&samples)?,
+    )?;
+    samples.sort_unstable();
+    println!(
+        "100 keystrokes (microseconds) p50={} p95={} max={}",
+        samples[49], samples[94], samples[99]
+    );
+    send_escape_then_quit(&session)?;
+    Ok(())
 }
 
 fn run_default_commands(ctx: &ProbeContext, report: &mut Report) -> Result<()> {

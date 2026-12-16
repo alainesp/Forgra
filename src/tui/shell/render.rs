@@ -619,7 +619,7 @@ impl TuiApp {
         self.core_view_visible_in_any_pane(MainView::ArchivedTasks)
     }
 
-    fn core_view_visible_in_any_pane(&self, view: MainView) -> bool {
+    pub(in crate::tui) fn core_view_visible_in_any_pane(&self, view: MainView) -> bool {
         self.pane_tree
             .active_tab_ids()
             .into_iter()

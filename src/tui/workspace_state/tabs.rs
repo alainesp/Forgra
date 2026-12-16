@@ -37,12 +37,31 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
             }
         }
         MainTabKind::Task(run) => {
-            let selected_output_key = app.recent_task(run.task_id).and_then(|recent| {
-                let entries = task_output_entries(recent, &run.output.expanded_folders);
-                entries
-                    .get(run.output.selected)
-                    .map(workspace_task_output_selection_key)
-            });
+            let selected_output_key = run
+                .output
+                .selected_key
+                .as_ref()
+                .map(|key| match key {
+                    TaskOutputSelectionKey::Folder { key } => {
+                        WorkspaceTaskOutputSelectionKey::Folder { key: key.clone() }
+                    }
+                    TaskOutputSelectionKey::File { path } => {
+                        WorkspaceTaskOutputSelectionKey::File { path: path.clone() }
+                    }
+                    TaskOutputSelectionKey::LiveTranscript { step_id } => {
+                        WorkspaceTaskOutputSelectionKey::LiveTranscript {
+                            step_id: step_id.clone(),
+                        }
+                    }
+                })
+                .or_else(|| {
+                    app.task_dashboard_projection
+                        .snapshot()
+                        .tab_output_entries
+                        .get(&tab.id)?
+                        .get(run.output.selected)
+                        .map(workspace_task_output_selection_key)
+                });
             WorkspaceTabKindState::Task {
                 task_id: run.task_id,
                 scroll: run.output.transcript_scroll,

@@ -9,8 +9,6 @@ use std::hash::{Hash, Hasher};
 #[cfg(not(test))]
 use std::process::Command;
 
-#[cfg(test)]
-use crate::task_delivery::final_patch_path_is_real;
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_parts,
     delivery_queue_item_matches, delivery_queue_status_is_outstanding, task_delivery_status_ready,
@@ -1500,11 +1498,14 @@ impl TuiApp {
         let selected_key = entry.selection_key();
         if let Some(tab) = self.tab_mut_by_id(tab_id) {
             match &mut tab.kind {
-                MainTabKind::Task(run) => toggle_folder_expansion(
-                    &mut run.output.expanded_folders,
-                    &folder_key,
-                    &mut run.output.selected,
-                ),
+                MainTabKind::Task(run) => {
+                    toggle_folder_expansion(
+                        &mut run.output.expanded_folders,
+                        &folder_key,
+                        &mut run.output.selected,
+                    );
+                    run.output.selected_key = Some(selected_key);
+                }
                 MainTabKind::ActiveTask(run) => {
                     run.output.expanded_folders = state.expanded_steps;
                     toggle_folder_expansion(
@@ -1542,6 +1543,7 @@ impl TuiApp {
                         run.output.content_scroll = 0;
                     }
                     run.output.selected = selected;
+                    run.output.selected_key = selected_key;
                     run.output.focus = TaskOutputFocus::List;
                 }
                 MainTabKind::ActiveTask(run) => {
@@ -2132,6 +2134,21 @@ impl TuiApp {
         Ok(())
     }
 
+    pub(super) fn request_workflow_refresh(&mut self, project: bool) {
+        if let Some(tx) = self.runtime_tx.clone() {
+            self.invalidate_task_dashboard_projection(Some(&tx));
+            if project {
+                self.invalidate_pending_project_refresh();
+                self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+            }
+        } else {
+            self.refresh_tasks();
+            if project {
+                self.refresh_project_state();
+            }
+        }
+    }
+
     pub(super) fn handle_task_event(&mut self, task_key: TaskKey, event: TaskEvent) {
         let line = match event {
             TaskEvent::Started { task_id, task_dir } => {
@@ -2152,13 +2169,14 @@ impl TuiApp {
                     tab.task_id = Some(task_id);
                 }
                 self.selected_task_card = Some(TaskCardSelection::Active(task_key));
-                self.refresh_tasks();
+                self.request_workflow_refresh(false);
                 return;
             }
             TaskEvent::StepStarted {
                 task_id,
                 step_id,
                 worktree,
+                transcript_path,
                 mut transcript_events,
                 transcript_had_omissions,
             } => {
@@ -2167,7 +2185,6 @@ impl TuiApp {
                     .get(&task_key)
                     .and_then(|active| active.task_dir.clone())
                     .unwrap_or_else(|| task_root(&self.state_dir, task_id));
-                let transcript_path = active_step_transcript_path(&task_dir, &step_id);
                 for event in &mut transcript_events {
                     *event.body_mut() = sanitize_plain_text(event.body());
                 }
@@ -2200,10 +2217,7 @@ impl TuiApp {
                 {
                     tab.task_id = Some(task_id);
                 }
-                self.refresh_tasks();
-                if worktree.is_some() {
-                    self.refresh_project_state();
-                }
+                self.request_workflow_refresh(worktree.is_some());
                 return;
             }
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Eta {
@@ -2305,7 +2319,7 @@ impl TuiApp {
                     }
                 }
                 self.selected_task_card = Some(TaskCardSelection::Active(task_key));
-                self.refresh_tasks();
+                self.request_workflow_refresh(false);
                 return;
             }
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage { .. }) => {
@@ -2345,7 +2359,6 @@ impl TuiApp {
                 self.task_dashboard_projection.publish_now(snapshot);
                 self.apply_pending_limit_observation();
                 self.dashboard_frame_cache.clear();
-                self.refresh_chart_cache();
             }
             Err(error) => self.error_message = Some(format!("{error:#}")),
         }
@@ -2393,7 +2406,6 @@ impl TuiApp {
         }
         self.recent_tasks
             .sort_by_key(|run| std::cmp::Reverse(run.metadata.updated_at));
-        self.refresh_chart_cache();
     }
 
     pub(super) fn recent_task(&self, task_id: Uuid) -> Option<&RecentTask> {
@@ -2524,10 +2536,6 @@ impl TuiApp {
             .dashboard_task_projections
             .get(&run.metadata.id)
             .map(|projection| projection.final_patch_ready);
-        #[cfg(test)]
-        if projected.is_none() {
-            return final_patch_path_is_real(run.task_dir.join("final.patch"));
-        }
         projected.unwrap_or(false)
     }
 
@@ -2752,12 +2760,14 @@ impl TuiApp {
         {
             expanded_steps.insert(step_id);
         }
-        let index = default_task_output_selection(recent, &expanded_steps);
+        let entries = task_output_entries(recent, &expanded_steps);
+        let index = default_task_output_selection_from_entries(recent, &entries);
         if let Some(tab) = self.tab_mut_by_id(tab_id)
             && let MainTabKind::Task(run) = &mut tab.kind
         {
             run.output.expanded_folders = expanded_steps;
             run.output.selected = index;
+            run.output.selected_key = entries.get(index).map(TaskOutputEntry::selection_key);
             run.output.focus = TaskOutputFocus::Content;
         }
     }
@@ -2796,25 +2806,10 @@ impl TuiApp {
                 run.output.content_scroll = 0;
             }
             run.output.selected = index;
+            run.output.selected_key = entries.get(index).map(TaskOutputEntry::selection_key);
             run.output.focus = TaskOutputFocus::Content;
         }
     }
-}
-
-fn active_step_transcript_path(task_dir: &Utf8Path, step_id: &str) -> Option<Utf8PathBuf> {
-    let metadata = read_json::<TaskMetadata>(task_metadata_path(task_dir)).ok();
-    metadata.as_ref().and_then(|metadata| {
-        metadata
-            .step_executions
-            .iter()
-            .rev()
-            .find(|execution| execution.step_id == step_id)
-            .map(|execution| {
-                task_dir
-                    .join(&execution.execution_dir)
-                    .join("transcript.md")
-            })
-    })
 }
 
 async fn forward_batched_task_events(

@@ -237,6 +237,7 @@ fn ask_recovery_and_charts_account_for_turns_without_idle_time() {
         TaskStatus::Completed
     );
     assert_eq!(app.dashboard_cards().len(), 1);
+    app.refresh_chart_cache();
     let chart = app.charts.cached_aggregation().unwrap();
     assert_eq!(chart.tasks.len(), 1);
     assert_eq!(chart.step_cost_time.len(), 1);
@@ -245,6 +246,7 @@ fn ask_recovery_and_charts_account_for_turns_without_idle_time() {
     assert!(chart.totals.elapsed_ms < 10000);
     app.charts.filters.models.insert("gpt-5.3-codex".into());
     app.refresh_chart_filter_cache();
+    app.refresh_chart_cache();
     let chart = app.charts.cached_aggregation().unwrap();
     assert_eq!(chart.totals.elapsed_ms, 2000);
     assert_eq!(chart.totals.usage.tokens_read, 10000);
@@ -588,6 +590,7 @@ fn retry_keeps_earlier_output_chat_and_combines_both_histories() {
     let mut app = test_app(root.clone());
     assert_eq!(app.dashboard_cards().len(), 1);
     assert_eq!(app.asks_for_task(id).count(), 2);
+    app.refresh_chart_cache();
     let chart = app.charts.cached_aggregation().unwrap();
     assert_eq!(chart.totals.usage.tokens_read, 30000);
     assert_eq!(chart.step_cost_time.len(), 1);

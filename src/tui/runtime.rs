@@ -963,6 +963,7 @@ pub async fn run() -> Result<()> {
     )
     .await;
     let restore_result = terminal_guard.restore();
+    app.flush_workspace_writer()?;
     match result {
         #[cfg(unix)]
         Ok(RunLoopExit::Hangup | RunLoopExit::Signal) => {
@@ -1088,6 +1089,10 @@ async fn run_loop(
             }
         });
     }
+    app.runtime_tx = Some(app_tx.clone());
+    if app.owns_workspace() {
+        app.writer = Some(WorkspaceWriter::start(app.state_dir.clone()));
+    }
     app.start_projection_hydration(&app_tx);
     app.start_project_refresh_worker_if_needed(&app_tx, Instant::now());
     if app.owns_workspace() {
@@ -1106,6 +1111,8 @@ async fn run_loop(
     #[cfg(unix)]
     let mut terminal_hung_up = false;
     loop {
+        app.service_charts(&app_tx);
+        app.poll_workspace_writer();
         #[cfg(unix)]
         if let Some(signal) = shutdown_signals.take_signal() {
             probe_shutdown.cancel();

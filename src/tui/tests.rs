@@ -179,9 +179,38 @@ fn startup_opens_welcome_with_focused_composer() {
 #[test]
 fn ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders() {
     let (_temp, root) = temp_root();
-    let mut app = test_app(root);
+    let mut app = test_app(root.clone());
     let (app_tx, log_tx) = test_channels();
+    let tasks = (0..4)
+        .map(|_| seed_detached_active_task(&mut app, &root, "test"))
+        .collect::<Vec<_>>();
+    app.refresh_tasks();
+    app.open_task_tab(tasks[0].1);
+    app.open_core_tab(MainView::Dashboard);
+    app.focus_pane = FocusPane::Composer;
+    app.runtime_tx = Some(app_tx.clone());
+    app.cached_skill_names = vec!["cached-skill".into()];
     reset_projection_load_counts();
+    let guard = super::guarded_fs::forbid_io();
+    for (key, id) in tasks {
+        app.try_start_queued_tasks(&app_tx);
+        send_step_started(&mut app, key, id);
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(
+                crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                    step_id: "step".into(),
+                    event: TranscriptEvent::agent("streaming".to_owned()),
+                },
+            ),
+        );
+        let _ = app.next_animation_redraw_at(Instant::now());
+        let _ = capture_tui_state(&app);
+    }
+    assert_eq!(
+        app.workflow_skill_entries().last().unwrap().label,
+        "cached-skill"
+    );
 
     app.handle_key(
         KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
@@ -192,7 +221,74 @@ fn ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
     let _ = render_to_buffer(&mut app, 100, 24);
 
     assert_eq!(projection_load_count(), 0);
+    drop(guard);
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "test",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    app.refresh_tasks();
+    reset_projection_load_counts();
+    let _guard = super::guarded_fs::forbid_io();
+    assert!(app.pending_workflow_prompt(run.metadata.id).is_some());
+    let _ = render_to_buffer(&mut app, 140, 48);
+    let _ = capture_tui_state(&app);
+    assert_eq!(projection_load_count(), 0);
     assert_eq!(dashboard_audit_load_count(), 0);
+}
+
+#[tokio::test]
+async fn charts_worker_only_refreshes_visible_generations() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.service_charts(&tx);
+    assert!(!app.chart_loading);
+    app.open_core_tab(MainView::Charts);
+    app.service_charts(&tx);
+    assert!(app.chart_loading);
+    app.refresh_tasks();
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert!(app.chart_generation.is_some());
+    assert!(app.charts.cached_aggregation().is_some());
+    app.service_charts(&tx);
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert!(app.charts.cached_aggregation().is_some());
+    app.refresh_tasks();
+    app.service_charts(&tx);
+    assert!(app.chart_loading);
+    app.open_core_tab(MainView::Dashboard);
+    app.service_charts(&tx);
+    app.open_core_tab(MainView::Charts);
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert_eq!(app.chart_generation, None);
+    assert!(!app.chart_loading);
+    assert!(app.charts.cached_aggregation().is_some());
+}
+
+#[test]
+fn workspace_writer_flushes_latest_layout_and_recovers_after_failure() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let invalid = root.join("invalid");
+    fs::write(&invalid, "file").unwrap();
+    app.writer = Some(WorkspaceWriter::start(invalid));
+    app.persist_tui_state();
+    assert!(app.flush_workspace_writer().is_err());
+    app.writer = Some(WorkspaceWriter::start(root.clone()));
+    for width in 30..55 {
+        app.side_panel_width = width;
+        app.persist_tui_state_if_changed();
+    }
+    app.flush_workspace_writer().unwrap();
+    assert!(app.ui_state_warning.is_none());
+    assert_eq!(load_tui_state(&root).0, capture_tui_state(&app));
 }
 
 #[test]
@@ -1739,6 +1835,7 @@ fn archived_tasks_require_completed_delivery_complete_tasks() {
         failed,
         stopped,
     ];
+    project_fixture_tasks(&mut app);
 
     let dashboard_ids = dashboard_card_recent_ids(&app.dashboard_cards());
     let archived_ids = dashboard_card_recent_ids(&app.archived_task_cards());
@@ -2135,6 +2232,7 @@ fn archived_tasks_omit_dashboard_section_grouping() {
     mark_recent_task_committed(&mut committed);
     committed.metadata.updated_at = old + time::Duration::minutes(2);
     app.recent_tasks = vec![apply_ready, patchless, committed];
+    project_fixture_tasks(&mut app);
     app.open_core_tab(MainView::ArchivedTasks);
 
     let text = render_to_text(&mut app, 180, 34);
@@ -2397,6 +2495,7 @@ fn dashboard_task_delivery_queue_item_keeps_old_apply_ready_run_visible() {
     write_task_delivery_queue_item(&root, task_id, QueueItemStatus::Interrupted);
     app.refresh_queue();
     app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
 
     let text = render_to_text(&mut app, 160, 30);
     assert!(dashboard_card_recent_ids(&app.dashboard_cards()).contains(&task_id));
@@ -2996,6 +3095,7 @@ fn dashboard_card_renders_name_actions_and_step_strip() {
         metadata: store.read_metadata().unwrap(),
         task_dir: store.root().to_path_buf(),
     }];
+    project_fixture_tasks(&mut app);
 
     let buffer = render_to_buffer(&mut app, 130, 28);
     let text = buffer_to_text(&buffer);
@@ -3243,6 +3343,7 @@ fn task_output_and_cost_views_price_saved_gpt_63_astra_usage() {
     app.refresh_tasks();
     let projected = &app.dashboard_task_projections[&metadata.id].cost;
     assert_eq!(projected.known_usd, 0.80);
+    app.refresh_chart_cache();
     let totals = &app.charts.cached_aggregation().unwrap().totals;
     assert_eq!(totals.known_cost_usd, 0.80);
     let run = app.recent_task(metadata.id).unwrap();
@@ -3293,6 +3394,7 @@ fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
 
     let mut app = test_app(root);
     app.refresh_tasks();
+    app.refresh_chart_cache();
     let totals = &app.charts.cached_aggregation().unwrap().totals;
     assert_eq!(totals.known_cost_usd, 0.12);
     let projected = &app.dashboard_task_projections[&metadata.id].cost;
@@ -4392,6 +4494,7 @@ fn dashboard_done_heading_is_shown_for_done_only_cards_and_omitted_without_done_
         dashboard_recent_task(&root, "beta failed", TaskStatus::Failed),
         apply_ready_completed,
     ];
+    project_fixture_tasks(&mut unfinished_only);
 
     let unfinished_only_text = render_to_text(&mut unfinished_only, 180, 28);
     assert!(!unfinished_only_text.contains("Done"));
@@ -4474,6 +4577,7 @@ fn dashboard_up_down_navigation_skips_done_heading_row() {
     );
     let applied_id = applied.metadata.id;
     app.recent_tasks = vec![running, failed, completed, patchless_completed, applied];
+    project_fixture_tasks(&mut app);
     app.selected_task_card = Some(TaskCardSelection::Recent(completed_id));
 
     let buffer = render_to_buffer(&mut app, 90, 80);
@@ -6882,6 +6986,7 @@ fn step_started_event_refreshes_tasks_and_footer_without_log_text() {
             task_id,
             step_id: "implement".to_owned(),
             worktree: Some(worktree),
+            transcript_path: None,
             transcript_events: Vec::new(),
             transcript_had_omissions: false,
         },
@@ -7026,6 +7131,7 @@ fn lifecycle_run_events_seed_active_task_activity() {
             task_id,
             step_id: "implement".to_owned(),
             worktree: None,
+            transcript_path: None,
             transcript_events: Vec::new(),
             transcript_had_omissions: false,
         },
@@ -7181,6 +7287,58 @@ fn step_start_keeps_existing_tab_visible_from_background() {
     assert_eq!(app.active_pane_tab_id(), Some(dashboard_id));
     assert_eq!(active_task_tab_count(&app, task_key), 1);
     assert!(app.tab_by_id(tab_id).is_some());
+}
+
+#[tokio::test]
+async fn simultaneous_finishes_wait_for_a_fresh_projection() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    for workflow in ["first", "second"] {
+        let (task_key, task_id) = seed_detached_active_task(&mut app, &root, workflow);
+        write_task_with_id(&root, task_id, workflow, TaskStatus::Completed);
+        app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
+            task_key,
+            result: Ok(crate::task_runner::TaskOutcome {
+                task_id,
+                status: TaskStatus::Completed,
+                task_dir: task_root(&root, task_id),
+            }),
+        }));
+    }
+    assert_eq!(app.pending_finishes.len(), 2);
+    assert!(app.active_tasks.is_empty());
+    let mut snapshots = 0;
+    while snapshots < 3 {
+        let mut message = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut retry = false;
+        if let TuiMessage::Projection(TuiProjectionMessage::TaskDashboard { result, .. }) =
+            &mut message
+        {
+            snapshots += 1;
+            if snapshots == 2 {
+                *result = Err("temporary read failure".into());
+                retry = true;
+            }
+        }
+        let sender = app.runtime_tx.clone().unwrap();
+        let _guard = super::guarded_fs::forbid_io();
+        app.handle_tui_message_with_sender(message, &sender);
+        if snapshots < 3 {
+            assert_eq!(app.pending_finishes.len(), 2);
+            assert_eq!(app.active_task_slot_count(), 0);
+            if retry {
+                assert!(app.task_dashboard_projection.warning().is_some());
+                app.request_workflow_refresh(false);
+            }
+        }
+    }
+    assert!(app.pending_finishes.is_empty());
+    assert!(app.active_tasks.is_empty());
 }
 
 #[test]
@@ -7421,6 +7579,8 @@ fn task_refresh_and_active_upsert_update_chart_loc_cache_from_patch_signature() 
     write_final_patch(4);
     reset_chart_loc_load_count();
     app.refresh_tasks();
+    assert_eq!(chart_loc_load_count(), 0);
+    app.refresh_chart_cache();
     assert_eq!(chart_loc_load_count(), 1);
     assert_eq!(
         app.charts.cached_aggregation().unwrap().totals.loc.total(),
@@ -7429,6 +7589,8 @@ fn task_refresh_and_active_upsert_update_chart_loc_cache_from_patch_signature() 
 
     write_final_patch(9);
     app.refresh_tasks();
+    assert_eq!(chart_loc_load_count(), 1);
+    app.refresh_chart_cache();
     assert_eq!(chart_loc_load_count(), 2);
     assert_eq!(
         app.charts.cached_aggregation().unwrap().totals.loc.total(),
@@ -7443,6 +7605,8 @@ fn task_refresh_and_active_upsert_update_chart_loc_cache_from_patch_signature() 
     }
     write_final_patch(12);
     app.refresh_active_tasks();
+    assert_eq!(chart_loc_load_count(), 2);
+    app.refresh_chart_cache();
     assert_eq!(chart_loc_load_count(), 3);
     assert_eq!(
         app.charts.cached_aggregation().unwrap().totals.loc.total(),
@@ -8842,6 +9006,7 @@ fn apply_shortcut_allows_cancelled_and_reworked_apply_items() {
         write_task_delivery_queue_item(&root, task_id, status);
         app.refresh_queue();
         app.recent_tasks = vec![run];
+        project_fixture_tasks(&mut app);
         app.selected_task_card = Some(TaskCardSelection::Recent(task_id));
 
         drive_core_tab_key(
@@ -10504,6 +10669,10 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
         assert!(text.contains(label), "{text}");
     }
     fs::write(path, "damaged").unwrap();
+    // Painting keeps the last verified snapshot until a new projection arrives.
+    let _ = render_to_text(&mut app, 110, 32);
+    assert!(app.layout.displayed_conflict_review.unwrap().verified);
+    app.refresh_tasks();
     let text = render_to_text(&mut app, 110, 32);
     assert!(!app.layout.displayed_conflict_review.unwrap().verified);
     assert!(
@@ -11404,7 +11573,7 @@ fn review_checklist_rejects_and_discards_draft_from_earlier_blocked_execution() 
     assert!(text.contains("earlier note"));
     assert!(store.latest_review_rework("implement").unwrap().is_none());
     app.stash_current_user_question_state();
-    app.recent_tasks = vec![run];
+    app.refresh_tasks();
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("1 of 1 selected"), "{text}");
     assert!(!text.contains("earlier note"));
@@ -12042,6 +12211,51 @@ fn approval_feedback_two_rows_use_top_rows_with_aligned_continuation() {
     assert_eq!(first.0, second.0);
     assert!(lines[first.1 as usize].contains("> alpha beta"));
     assert!(!lines[second.1 as usize].contains("> gamma delta"));
+}
+
+#[test]
+fn approval_feedback_does_not_reset_replaced_checkpoint() {
+    let (_temp, root) = temp_root();
+    let metadata = seed_plan_approval_run(&root, "## Plan\n- multiline feedback");
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(metadata.id));
+
+    render_to_buffer(&mut app, 100, 30);
+    let retry = approval_button_hit(&app, ApprovalButton::Retry);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            retry.area.x,
+            retry.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let store = ArtifactStore::find_from(&root, metadata.id).unwrap();
+    store
+        .write_markdown_artifact("plan", "## Replacement plan")
+        .unwrap();
+    app.refresh_tasks();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+    assert!(app.active_tasks.is_empty());
+    assert!(app.plan_approval_feedback.is_none());
 }
 
 #[test]
@@ -14995,7 +15209,22 @@ async fn completed_ask_run_enqueues_and_renders_markdown_result_dialog() {
     let (task_id, task_dir) = (outcome.task_id, outcome.task_dir);
     let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
 
-    finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
+        assert!(app.completion_result_dialogs.is_empty());
+    }
+    while !app.pending_finishes.is_empty() {
+        let message = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _guard = super::guarded_fs::forbid_io();
+        app.handle_tui_message_with_sender(message, &tx);
+    }
+    assert_eq!(app.completion_result_dialogs.len(), 1);
     let mut owner = app
         .recent_task(task_id)
         .cloned()
@@ -17684,6 +17913,17 @@ fn task_output_transcript_artifact_manual_scroll_survives_rerender_and_reselect(
     app.open_task_tab(task_id);
     render_to_text(&mut app, 120, 18);
     let tab_id = app.active_pane_tab_id().unwrap();
+    app.move_task_output_selection(tab_id, -1);
+    app.move_task_output_selection(tab_id, 1);
+    let state = app.task_output_state_for_tab(tab_id).unwrap();
+    let MainTabKind::Task(tab) = &app.tab_by_id(tab_id).unwrap().kind else {
+        panic!("ordinary task tab")
+    };
+    assert_eq!(
+        tab.output.selected_key,
+        Some(state.entries[state.selected_output].selection_key())
+    );
+    render_to_text(&mut app, 120, 18);
     let initial_scroll = active_task_output_scroll(&app).unwrap();
     assert!(initial_scroll > 0);
 
@@ -17924,6 +18164,7 @@ fn resumed_v3_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
             task_id: replay_run.metadata.id,
             step_id: "plan".to_owned(),
             worktree: None,
+            transcript_path: None,
             transcript_events: vec![TranscriptEvent::agent(persisted)],
             transcript_had_omissions: false,
         },
@@ -18276,6 +18517,7 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
             task_id: metadata.id,
             step_id: step_id.clone(),
             worktree: None,
+            transcript_path: None,
             transcript_events: Vec::new(),
             transcript_had_omissions: false,
         },
@@ -26501,7 +26743,16 @@ fn scheduler_limit_risk_pending_confirmation_blocks_later_queued_tasks() {
         insert_scheduler_task(&mut app, &later, super::scheduler::ActiveTaskPhase::Queued);
 
     app.try_start_queued_tasks(&app_tx);
-    app.try_start_queued_tasks(&app_tx);
+    app.recent_tasks
+        .iter_mut()
+        .find(|run| run.metadata.id == candidate.metadata.id)
+        .unwrap()
+        .metadata
+        .serial = true;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.try_start_queued_tasks(&app_tx);
+    }
 
     assert_eq!(app.active_task_slot_count(), 0);
     assert_eq!(app.next_queued_task_key(), Some(candidate_key));
@@ -26722,6 +26973,7 @@ fn scheduler_restores_dependency_waiting_tasks() {
     write_resume_manifest(&waiting);
     app.recent_tasks = vec![waiting.clone(), dependency];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert!(app.active_tasks.values().any(|active| {
@@ -26749,6 +27001,7 @@ async fn scheduler_startup_restore_hydrates_only_bounded_window() {
     }
     app.recent_tasks = runs.iter().rev().cloned().collect();
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 3);
@@ -26794,6 +27047,7 @@ async fn scheduler_startup_restore_skips_dependency_waiting_records_when_runnabl
     write_resume_manifest(&normal);
     app.recent_tasks = vec![normal.clone(), waiting.clone(), dependency];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 1);
@@ -26830,6 +27084,7 @@ async fn scheduler_startup_restore_keeps_newly_unblocked_waiting_task_ahead_of_l
     write_resume_manifest(&normal);
     app.recent_tasks = vec![normal.clone(), waiting.clone(), dependency];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 1);
@@ -26863,6 +27118,7 @@ async fn scheduler_live_hydration_replaces_dependency_waiting_record_with_runnab
     write_resume_manifest(&waiting);
     app.recent_tasks = vec![waiting.clone(), dependency];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 1);
@@ -26908,6 +27164,7 @@ async fn scheduler_live_hydration_keeps_newly_unblocked_waiting_task_ahead_of_la
     write_resume_manifest(&waiting);
     app.recent_tasks = vec![waiting.clone(), dependency.clone()];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 1);
@@ -26927,6 +27184,15 @@ async fn scheduler_live_hydration_keeps_newly_unblocked_waiting_task_ahead_of_la
     );
     write_resume_manifest(&normal);
     app.refresh_tasks();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.try_start_queued_tasks(&tx);
+    assert!(app.awaiting_dependency_refresh);
+    app.try_start_queued_tasks(&tx);
+    assert_eq!(app.active_task_slot_count(), 0);
+    app.handle_tui_message_with_sender(rx.recv().await.unwrap(), &tx);
+    assert!(!app.awaiting_dependency_refresh);
+    app.try_start_queued_tasks(&tx);
     app.try_start_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 1);
@@ -26948,6 +27214,7 @@ fn scheduler_restore_ignores_stopped_run_with_stale_launch_manifest() {
     write_resume_manifest(&run);
     app.recent_tasks = vec![run.clone()];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert!(app.active_tasks.is_empty());
@@ -26970,6 +27237,7 @@ fn scheduler_restore_ignores_automation_run_with_launch_manifest() {
     write_resume_manifest(&run);
     app.recent_tasks = vec![run.clone()];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert!(app.active_tasks.is_empty());
@@ -27020,6 +27288,7 @@ fn scheduler_restore_keeps_only_automatic_audit_queue_now_tasks_detached() {
     write_resume_manifest(&manual);
     app.recent_tasks = vec![manual.clone(), automatic.clone()];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     let automatic_active = app
@@ -27529,6 +27798,7 @@ fn scheduler_restores_serial_predecessors_from_launch_manifest() {
     write_resume_manifest_with_serial_predecessors(&serial, [predecessor.metadata.id]);
     app.recent_tasks = vec![serial.clone(), predecessor.clone()];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     let active = app
@@ -27555,6 +27825,7 @@ fn scheduler_blocks_serial_task_with_an_unfinished_removed_harness_predecessor()
     write_resume_manifest_with_serial_predecessors(&serial, [prior.metadata.id]);
     app.recent_tasks = vec![serial.clone()];
 
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
     let metadata = ArtifactStore::open(&root, serial.metadata.id)
         .unwrap()
@@ -40937,6 +41208,7 @@ fn restored_audit_codebase_extractor_preserves_request_and_stays_quiet() {
 
     let (mut app, app_tx, _) = test_app_with_channels(root);
     app.max_active_tasks = 0;
+    project_fixture_tasks(&mut app);
     app.restore_queued_tasks(&app_tx);
 
     assert_eq!(app.active_tasks.len(), 1);
@@ -60243,6 +60515,7 @@ fn send_step_started(app: &mut TuiApp, task_key: TaskKey, task_id: uuid::Uuid) {
             task_id,
             step_id: "step".to_owned(),
             worktree: None,
+            transcript_path: None,
             transcript_events: Vec::new(),
             transcript_had_omissions: false,
         },

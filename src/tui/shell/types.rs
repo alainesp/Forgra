@@ -680,7 +680,7 @@ impl UserQuestionDialog {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
     Text(String),

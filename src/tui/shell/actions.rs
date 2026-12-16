@@ -636,6 +636,9 @@ impl TuiApp {
         let invalidated = pending.invalidated;
         self.project_refresh_pending = None;
         if invalidated {
+            if let Some(tx) = self.runtime_tx.clone() {
+                self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+            }
             return;
         }
         match result {
@@ -758,7 +761,7 @@ impl TuiApp {
 
     pub(in crate::tui) fn persist_tui_state_if_changed(&mut self) {
         let state = capture_tui_state(self);
-        if self.last_tui_state_snapshot.as_ref() == Some(&state) {
+        if self.latest_layout() == Some(&state) {
             return;
         }
         self.persist_tui_state_snapshot(state);
@@ -766,6 +769,10 @@ impl TuiApp {
 
     fn persist_tui_state_snapshot(&mut self, state: TuiState) {
         if !self.owns_workspace() {
+            return;
+        }
+        if let Some(writer) = &mut self.writer {
+            writer.submit(state);
             return;
         }
         match save_tui_state(&self.state_dir, state.clone()) {
@@ -822,6 +829,7 @@ fn load_project_refresh_snapshot(
     explorer_expanded: &BTreeSet<Utf8PathBuf>,
     workflow_target_git_root: Option<&Utf8Path>,
 ) -> ProjectRefreshSnapshot {
+    crate::tui::projections::record_projection_load();
     let (config, _) = load_forgra_config(state_dir);
     let trust = evaluate_codex_trust(state_dir, &config).ok();
     ProjectRefreshSnapshot {

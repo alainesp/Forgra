@@ -26,7 +26,7 @@ pub(in crate::tui) fn dashboard_audit_load_count() -> usize {
     DASHBOARD_AUDIT_LOAD_COUNT.with(Cell::get)
 }
 
-fn record_projection_load() {
+pub(in crate::tui) fn record_projection_load() {
     #[cfg(all(test, feature = "tui-harness-tests"))]
     PROJECTION_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
 }
@@ -239,6 +239,10 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) context_window_compactions: u64,
     pub(in crate::tui) steps: BTreeMap<String, DashboardStepProjection>,
     pub(in crate::tui) final_patch_ready: bool,
+    pub(in crate::tui) manifest: Option<Result<Arc<TuiLaunchManifest>, String>>,
+    pub(in crate::tui) dependency_transition: bool,
+    pub(in crate::tui) serial_ready: bool,
+    pub(in crate::tui) questions: BTreeMap<String, Arc<UserQuestionDialog>>,
     pub(in crate::tui) blocked_recovery: Option<crate::task_runner::ActionableBlockedTaskRecovery>,
 }
 
@@ -263,6 +267,8 @@ pub(in crate::tui) struct DashboardAuditCache {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct TaskDashboardSnapshot {
+    pub(super) completions: BTreeMap<Uuid, CompletionResultDialog>,
+    pub(super) terminal_outputs: BTreeMap<Uuid, Result<serde_json::Value, String>>,
     pub(in crate::tui) tasks: Vec<RecentTask>,
     pub(in crate::tui) interactive_sessions: Vec<InteractiveSessionRecord>,
     pub(in crate::tui) recent_cache: RecentTaskCache,
@@ -330,7 +336,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     for task in &mut tasks {
         seen.insert(task.metadata.id);
         let signature = dashboard_audit_signature(task);
-        let projection = match audit_cache.entries.get(&task.metadata.id) {
+        let mut projection = match audit_cache.entries.get(&task.metadata.id) {
             Some(entry) if entry.signature == signature => entry.projection.clone(),
             _ => {
                 let projection = load_dashboard_task_projection(task, &signature, period);
@@ -344,6 +350,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                 projection
             }
         };
+        project_task_actions(base, task, &mut projection);
         for step in &mut task.metadata.steps {
             if let Some(projected) = projection.steps.get(&step.id)
                 && !projected.historical_acp_aggregates.is_empty()
@@ -375,6 +382,8 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
         })
         .collect();
     Ok(TaskDashboardSnapshot {
+        completions: BTreeMap::new(),
+        terminal_outputs: BTreeMap::new(),
         tasks,
         interactive_sessions,
         recent_cache,
@@ -384,7 +393,76 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     })
 }
 
+// Action inputs have a different lifetime from the invocation audit cache.
+fn project_task_actions(
+    base: &Utf8Path,
+    task: &RecentTask,
+    projection: &mut DashboardTaskProjection,
+) {
+    if matches!(
+        task.metadata.status,
+        TaskStatus::Queued | TaskStatus::WaitingForDependencies
+    ) {
+        if tui_launch_manifest_path(&task.task_dir).is_file() {
+            projection.manifest = match read_tui_launch_manifest(&task.task_dir) {
+                Ok(manifest) => Some(Ok(Arc::new(manifest))),
+                Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => None,
+                Err(error) => Some(Err(format!("{error:#}"))),
+            };
+        }
+        if task.metadata.status == TaskStatus::WaitingForDependencies {
+            let evaluation = evaluate_task_dependencies(base, &task.metadata);
+            projection.dependency_transition =
+                evaluation.is_satisfied() || evaluation.problem_message().is_some();
+        }
+        if task.metadata.serial
+            && let Some(Ok(manifest)) = &projection.manifest
+        {
+            let mut metadata = task.metadata.clone();
+            metadata.depends_on = manifest.serial_predecessors().to_vec();
+            projection.serial_ready = evaluate_task_dependencies(base, &metadata).is_satisfied();
+        }
+    }
+    if task.metadata.status == TaskStatus::Blocked
+        && let Ok(base) = task_base_from_task_dir(&task.task_dir, task.metadata.id)
+        && let Ok(store) = ArtifactStore::open(&base, task.metadata.id)
+    {
+        projection.blocked_recovery = actionable_blocked_task_recovery(&store, &task.metadata);
+    }
+    if matches!(
+        task.metadata.status,
+        TaskStatus::WaitingForUser | TaskStatus::Blocked
+    ) {
+        for step in &task.metadata.steps {
+            if let Some(dialog) = TuiApp::prepare_question_dialog(
+                task,
+                &step.id,
+                projection.blocked_recovery.as_ref(),
+            ) {
+                projection
+                    .questions
+                    .insert(step.id.clone(), Arc::new(dialog));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
+    for task in &app.recent_tasks {
+        let mut projection = load_dashboard_task_projection(
+            task,
+            &dashboard_audit_signature(task),
+            PricingPeriod::current(),
+        );
+        project_task_actions(&app.state_dir, task, &mut projection);
+        app.dashboard_task_projections
+            .insert(task.metadata.id, projection);
+    }
+}
+
 fn dashboard_audit_signature(task: &RecentTask) -> Vec<AuditFileSignature> {
+    crate::tui::projections::record_projection_load();
     let metadata_path = task_metadata_path(&task.task_dir);
     let metadata = fs::metadata(&metadata_path).ok();
     let mut signature = vec![AuditFileSignature {
@@ -423,12 +501,6 @@ fn load_dashboard_task_projection(
         final_patch_ready: final_patch_path_is_real(task.task_dir.join("final.patch")),
         ..DashboardTaskProjection::default()
     };
-    if task.metadata.status == TaskStatus::Blocked
-        && let Ok(base) = task_base_from_task_dir(&task.task_dir, task.metadata.id)
-        && let Ok(store) = ArtifactStore::open(&base, task.metadata.id)
-    {
-        projection.blocked_recovery = actionable_blocked_task_recovery(&store, &task.metadata);
-    }
     let active = matches!(
         task.metadata.status,
         TaskStatus::Running | TaskStatus::WaitingForUser
@@ -716,6 +788,7 @@ impl TuiApp {
         let recent_cache = self.recent_task_cache.clone();
         let audit_cache = self.dashboard_audit_cache.clone();
         let output_requests = self.task_output_projection_requests();
+        let finishes = self.pending_finishes.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let snapshot_base = base.clone();
@@ -727,7 +800,34 @@ impl TuiApp {
                     output_requests,
                     PricingPeriod::current(),
                 )
-                .map(Box::new)
+                .map(|mut snapshot| {
+                    for finish in finishes {
+                        if finish.status != Some(TaskStatus::Completed) {
+                            continue;
+                        }
+                        let id = finish.task_id;
+                        let Some(run) = snapshot.tasks.iter().find(|run| run.metadata.id == id)
+                        else {
+                            continue;
+                        };
+                        if let Some(dialog) = TuiApp::prepare_completion(run) {
+                            snapshot.completions.insert(id, dialog);
+                        }
+                        let step = match run.metadata.workflow_id.as_str() {
+                            AUDIT_CODEBASE_SUMMARY_WORKFLOW_ID => AUDIT_CODEBASE_SUMMARY_STEP_ID,
+                            AUDIT_CODEBASE_MODULES_WORKFLOW_ID => AUDIT_CODEBASE_MODULES_STEP_ID,
+                            SUGGEST_FEATURES_WORKFLOW_ID => SUGGEST_FEATURES_STEP_ID,
+                            FOR_EACH_EXTRACTOR_WORKFLOW_ID => FOR_EACH_EXTRACTOR_STEP_ID,
+                            _ => continue,
+                        };
+                        let output = ArtifactStore::find_from(&snapshot_base, id)
+                            .and_then(|store| store.read_artifact(step));
+                        snapshot
+                            .terminal_outputs
+                            .insert(id, output.map_err(|error| format!("{error:#}")));
+                    }
+                    Box::new(snapshot)
+                })
                 .map_err(|error| format!("{error:#}"))
             })
             .await
@@ -855,12 +955,16 @@ impl TuiApp {
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         match message {
+            TuiProjectionMessage::Charts { generation, result } => {
+                self.publish_charts(generation, result)
+            }
             TuiProjectionMessage::TaskDashboard { generation, result } => {
                 let outcome = self
                     .task_dashboard_projection
                     .finish_refresh(generation, result.map(|snapshot| *snapshot));
                 if outcome.published {
                     let snapshot = self.task_dashboard_projection.snapshot();
+                    self.awaiting_dependency_refresh = false;
                     self.recent_tasks = snapshot.tasks.clone();
                     let session_records = snapshot.interactive_sessions.clone();
                     self.recent_task_cache = snapshot.recent_cache.clone();
@@ -882,8 +986,8 @@ impl TuiApp {
                     }
                     self.publish_session_snapshot(session_records);
                     self.apply_pending_limit_observation();
-                    self.refresh_chart_cache();
                     self.dashboard_frame_cache.clear();
+                    self.apply_pending_finishes(app_tx);
                 }
                 if let Some(error) = self.task_dashboard_projection.warning() {
                     self.projection_warning =

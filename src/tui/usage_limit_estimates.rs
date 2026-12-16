@@ -201,6 +201,7 @@ pub(super) fn save_usage_limit_estimate_snapshot(
     state_dir: &Utf8Path,
     snapshot: &UsageLimitEstimateSnapshot,
 ) -> Result<()> {
+    crate::tui::projections::record_projection_load();
     write_json(usage_limit_estimates_path(state_dir), snapshot)
 }
 
@@ -221,20 +222,7 @@ impl TuiApp {
         let Some((now, limits)) = self.pending_limit_observation.take() else {
             return;
         };
-        let active = self
-            .active_tasks
-            .values()
-            .filter(|active| active.phase == ActiveTaskPhase::Running)
-            .filter_map(|active| {
-                let metadata = active_task_metadata(active).ok().flatten()?;
-                let calls = ForecastCalls::load(&metadata, active.task_dir.as_deref()?);
-                Some((metadata, calls))
-            })
-            .collect::<Vec<_>>();
-        let updates = active
-            .iter()
-            .map(|(metadata, calls)| LimitTask::new(metadata, Some(calls)));
-        let tasks = self.limit_tasks(updates);
+        let tasks = self.limit_tasks([]);
         let estimates = estimate_limit_dollars(&tasks, &self.interactive_sessions, &limits, now);
         // Even a zero reading supersedes the previous observation. Keep the
         // new in-memory snapshot if the cache cannot be written.
@@ -242,6 +230,15 @@ impl TuiApp {
     }
 
     fn store_limit_snapshot(&mut self, snapshot: UsageLimitEstimateSnapshot) {
+        if let Some(writer) = &self.writer {
+            writer.limits(snapshot.clone());
+            self.usage_limit_estimate_snapshot = Some(snapshot);
+            return;
+        }
+        if self.runtime_tx.is_some() {
+            self.usage_limit_estimate_snapshot = Some(snapshot);
+            return;
+        }
         let result = save_usage_limit_estimate_snapshot(&self.state_dir, &snapshot);
         self.usage_limit_estimate_snapshot = Some(snapshot);
         if let Err(error) = result {

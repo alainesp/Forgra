@@ -191,6 +191,7 @@ pub(in crate::tui) fn task_output_entries(
     run: &RecentTask,
     expanded_steps: &BTreeSet<String>,
 ) -> Vec<TaskOutputEntry> {
+    crate::tui::projections::record_projection_load();
     let mut entries = Vec::new();
     for execution in &run.metadata.step_executions {
         let files = execution_visible_files(run, execution);
@@ -251,6 +252,8 @@ fn execution_visible_files(
     let mut seen = BTreeSet::new();
     for file_name in CANONICAL_VISIBLE_FILES {
         let path = dir.join(file_name);
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        crate::tui::guarded_fs::check();
         if path.is_file() {
             let relative = format!("{}/{}", execution.execution_dir, file_name);
             seen.insert(relative.clone());
@@ -355,14 +358,6 @@ pub(in crate::tui::tasks) fn default_active_task_output_step_id(
         .find(|execution| execution_is_running_or_waiting(run, execution))
         .map(|execution| execution_folder_key(execution.sequence))
         .or_else(|| default_task_output_step_id(run))
-}
-
-pub(in crate::tui::tasks) fn default_task_output_selection(
-    run: &RecentTask,
-    expanded_steps: &BTreeSet<String>,
-) -> usize {
-    let entries = task_output_entries(run, expanded_steps);
-    default_task_output_selection_from_entries(run, &entries)
 }
 
 pub(in crate::tui::tasks) fn default_task_output_selection_from_entries(

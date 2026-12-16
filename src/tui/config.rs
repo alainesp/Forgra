@@ -1028,6 +1028,7 @@ fn read_optional_tui_file(
 }
 
 pub(super) fn save_tui_state(base: &Utf8Path, state: TuiState) -> Result<()> {
+    crate::tui::projections::record_projection_load();
     let path = ensure_tui_file_path(tui_state_path(base))?;
     write_json(path, &state)
 }

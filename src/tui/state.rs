@@ -398,6 +398,7 @@ impl ConfirmAction {
 
 #[derive(Debug, Clone)]
 pub(super) struct PlanApprovalFeedback {
+    pub(super) original: UserQuestionDialog,
     pub(super) key: UserQuestionKey,
     pub(super) edit: DialogTextEditState,
 }

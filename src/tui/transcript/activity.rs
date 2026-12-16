@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) enum ConversationBlock<'a> {
     Message(usize),
+    JoinedAgent(String),
     Activity(Vec<Call<'a>>),
 }
 
@@ -196,11 +197,27 @@ pub(super) fn conversation_blocks<'a>(
     events: &'a [TranscriptEvent],
     offset: &dyn Fn(usize) -> usize,
 ) -> Vec<ConversationBlock<'a>> {
+    group_events(events, offset, |_| {})
+}
+
+pub(in crate::tui) fn folded_tool_updates(events: &[TranscriptEvent]) -> Vec<bool> {
+    let mut folded = vec![false; events.len()];
+    group_events(events, &|i| i, |i| folded[i] = true);
+    folded
+}
+
+fn group_events<'a>(
+    events: &'a [TranscriptEvent],
+    offset: &dyn Fn(usize) -> usize,
+    mut on_folded_update: impl FnMut(usize),
+) -> Vec<ConversationBlock<'a>> {
     let mut blocks: Vec<ConversationBlock> = Vec::new();
     let mut by_id: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut approvals = BTreeMap::new();
     let mut turn_start = 0;
+    let mut folded_update = false;
     for (i, event) in events.iter().enumerate() {
+        let follows_update = std::mem::take(&mut folded_update);
         let (method, _) = labels(event);
         if matches!(method, "initialize" | "initialized" | "acp/initialize")
             || event.body().starts_with("Codex app-server initialized:")
@@ -210,6 +227,22 @@ pub(super) fn conversation_blocks<'a>(
             continue;
         }
         if is_message(event) {
+            // Only folded tool records are transparent. Adjacent messages can
+            // represent deliberate boundaries, even when both are agent text.
+            if follows_update
+                && let TranscriptEvent::Agent { body } = event
+                && let Some(last) = blocks.last_mut()
+            {
+                if let ConversationBlock::Message(previous) = last
+                    && let TranscriptEvent::Agent { body } = &events[*previous]
+                {
+                    *last = ConversationBlock::JoinedAgent(body.clone());
+                }
+                if let ConversationBlock::JoinedAgent(joined) = last {
+                    joined.push_str(body);
+                    continue;
+                }
+            }
             if native_prompt_text(event).is_some()
                 || matches!(
                     method,
@@ -253,6 +286,10 @@ pub(super) fn conversation_blocks<'a>(
             && let ConversationBlock::Activity(calls) = &mut blocks[block]
         {
             calls[index].merge(event);
+            folded_update = matches!(event, TranscriptEvent::ToolOutput { .. });
+            if folded_update {
+                on_folded_update(i);
+            }
             continue;
         }
         if !matches!(blocks.last(), Some(ConversationBlock::Activity(_))) {

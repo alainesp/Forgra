@@ -3621,14 +3621,8 @@ fn append_codex_session_failure(tab: &mut CodexSessionTab, error: &str) {
     if tab.semantic_transcript.is_empty() {
         return;
     }
-    let body = if matches!(
-        tab.semantic_transcript.last(),
-        Some(crate::artifacts::TranscriptEvent::Agent { .. })
-    ) {
-        format!("\n\n{error}")
-    } else {
-        error.to_owned()
-    };
+    // A trailing tool update can fold away, leaving agent text before this notice.
+    let body = format!("\n\n{error}");
     append_codex_session_semantic_event(tab, crate::artifacts::TranscriptEvent::agent(body));
 }
 

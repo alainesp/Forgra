@@ -54270,6 +54270,79 @@ fn codex_session_drag_selection_highlights_and_copies_exact_text() {
 }
 
 #[test]
+fn codex_session_notices_after_folded_output_start_a_paragraph() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    let command = |method: &str| {
+        TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), "")
+            .with_item_id(Some("run".into()))
+    };
+    let failed = CodexSessionEvent::Failed {
+        error: "Reply failed.".into(),
+    };
+    for (event, notice) in [
+        (failed, "Reply failed."),
+        (CodexSessionEvent::Stopped, "Reply stopped."),
+    ] {
+        let mut session = codex_session_stub("Codex session");
+        session.ask = Some(super::ask_chat::AskKey {
+            task: session.session_id,
+            sequence: 1,
+        });
+        session.semantic_transcript = vec![
+            command("item/started"),
+            TranscriptEvent::agent("Checking"),
+            command("item/completed"),
+        ];
+        let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+        app.handle_codex_session_event_with_sender(tab_id, 1, event, None);
+        let events = &codex_session_tab_ref(&app, tab_id).semantic_transcript;
+        let rendered = render_semantic_transcript(events, &Default::default(), Default::default());
+        let text = rendered.text.to_string();
+        assert!(text.contains(&format!("Checking\n\n{notice}")), "{text}");
+    }
+}
+
+#[test]
+fn codex_session_folded_output_keeps_agent_text_on_resize_and_copy() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_startup_tab(&mut app);
+    let mut session = codex_session_stub("Codex session");
+    let command = |method: &str| {
+        TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), "")
+            .with_item_id(Some("run".into()))
+    };
+    session.semantic_transcript = vec![
+        command("item/started"),
+        TranscriptEvent::agent("The first 119 cases passed. The run has reached the Ker"),
+        command("item/completed").with_status(Some("exit 0".into())),
+        TranscriptEvent::agent("beros sample cases."),
+    ];
+    app.focus_pane = FocusPane::Main;
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    for width in [140, 60, 140] {
+        {
+            let _guard = super::guarded_fs::forbid_io();
+            let first = render_to_text(&mut app, width, 24);
+            let cold = codex_session_cache_snapshot(&app, id);
+            assert_eq!(render_to_text(&mut app, width, 24), first);
+            assert_eq!(codex_session_cache_snapshot(&app, id), cold);
+        }
+        app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+        app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
+        let copied = take_test_clipboard_text().unwrap();
+        assert!(
+            copied.ends_with(
+                "The first 119 cases passed. The run has reached the Kerberos sample cases."
+            ),
+            "{copied}"
+        );
+    }
+}
+
+#[test]
 fn codex_session_ctrl_a_copy_uses_logical_lines_without_wrap_newlines() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);

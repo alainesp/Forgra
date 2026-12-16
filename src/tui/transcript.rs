@@ -324,7 +324,8 @@ fn render_blocks(
     let mut follows_comment = false;
     for block in blocks {
         let connected = std::mem::take(&mut follows_comment);
-        let event_index = match block {
+        let joined;
+        let event = match block {
             ConversationBlock::Activity(mut calls) => {
                 if fold_state.turn_ended {
                     interrupt_unfinished(&mut calls);
@@ -340,9 +341,12 @@ fn render_blocks(
                 );
                 continue;
             }
-            ConversationBlock::Message(i) => i,
+            ConversationBlock::Message(i) => &events[i],
+            ConversationBlock::JoinedAgent(body) => {
+                joined = TranscriptEvent::agent(body);
+                &joined
+            }
         };
-        let event = &events[event_index];
         if !lines.is_empty() {
             lines.push(Line::raw(""));
         }
@@ -586,6 +590,7 @@ fn parse_command_exit_code(status: &str) -> Option<i64> {
 }
 
 mod activity;
+pub(super) use activity::folded_tool_updates;
 use activity::*;
 
 fn command_failure_icon(mode: IconMode) -> &'static str {
@@ -1605,6 +1610,123 @@ mod tests {
         let lines = line_strings(&render.text);
 
         assert_eq!(lines, vec!["  ▸ 1 read"]);
+    }
+
+    #[test]
+    fn folded_command_updates_preserve_live_and_saved_agent_text() {
+        const SENTENCE: &str =
+            "The first 119 cases passed. The run has reached the Kerberos sample cases.";
+        let command = |method: &str, body: &str| {
+            TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), body)
+                .with_item_id(Some("run".into()))
+                .with_command(Some("cargo test".into()))
+        };
+        let events = [
+            command("item/started", ""),
+            TranscriptEvent::agent("The first 119 cases passed."),
+            command("item/commandExecution/outputDelta", "part"),
+            TranscriptEvent::agent(" The run has reached the Ker"),
+            command("item/commandExecution/outputDelta", "ial"),
+            command("item/commandExecution/outputDelta", " output"),
+            TranscriptEvent::agent("ber"),
+            command("item/completed", "\n").with_status(Some("exit 0".into())),
+            TranscriptEvent::agent("os sample cases."),
+        ];
+        let encoded: String = events
+            .iter()
+            .map(|event| crate::artifacts::encode_transcript_event(event).unwrap())
+            .collect();
+        let saved = crate::artifacts::decode_transcript_events(&encoded)
+            .unwrap()
+            .unwrap();
+        for source in [&events[..], &saved[..]] {
+            for width in [73, 74, 120] {
+                for markdown in [false, true] {
+                    let render = render_semantic_transcript_with_options(
+                        source,
+                        &Default::default(),
+                        Default::default(),
+                        SemanticTranscriptRenderOptions {
+                            agent_markdown: markdown.then_some(MarkdownPreviewOptions {
+                                max_width: Some(width),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(&line_strings(&render.text)[1..], &["", SENTENCE]);
+                    let body = SelectableTextBody::from_exact_text(render.text, width);
+                    assert_eq!(body.rows.len(), if width == 73 { 4 } else { 3 });
+                    let (anchor, focus) = body.select_all_positions().unwrap();
+                    let copied = body
+                        .selected_text(SelectableTextRange { anchor, focus })
+                        .unwrap();
+                    assert!(copied.ends_with(SENTENCE), "{copied}");
+                }
+            }
+        }
+        let mut state = TranscriptFoldState::default();
+        state.toggle(FoldId::Group(0));
+        state.toggle(FoldId::Call(0));
+        let expanded = render_semantic_transcript(&events, &state, Default::default());
+        let text = line_strings(&expanded.text).join("\n");
+        assert!(
+            text.contains("partial output") && text.ends_with(SENTENCE),
+            "{text}"
+        );
+        assert!(!fully_expanded_semantic_transcript_text(&events).contains(SENTENCE));
+    }
+
+    #[test]
+    fn folded_updates_preserve_markdown_and_message_boundaries() {
+        let tool = |method: &str| {
+            TranscriptEvent::tool_output(Some(method.into()), None, "")
+                .with_item_id(Some("a".into()))
+        };
+        let render = |events: &[TranscriptEvent]| {
+            render_semantic_transcript_with_options(
+                events,
+                &Default::default(),
+                Default::default(),
+                SemanticTranscriptRenderOptions {
+                    agent_markdown: Some(Default::default()),
+                    ..Default::default()
+                },
+            )
+            .text
+        };
+        let start = tool("item/started");
+        let update = tool("item/commandExecution/outputDelta");
+        assert_eq!(
+            render(&[
+                start.clone(),
+                TranscriptEvent::agent("**Ker"),
+                update.clone(),
+                TranscriptEvent::agent("beros**\n\nNext paragraph"),
+            ]),
+            render(&[
+                start.clone(),
+                update.clone(),
+                TranscriptEvent::agent("**Kerberos**\n\nNext paragraph"),
+            ])
+        );
+        for boundary in [
+            None,
+            Some(tool("warning")),
+            Some(tool("item/commandExecution/requestApproval")),
+            Some(tool("turn/completed")),
+            Some(codex_session_prompt_marker_event(2, "Next turn").unwrap()),
+            Some(tool("item/started").with_item_id(Some("b".into()))),
+        ] {
+            let mut events = vec![start.clone(), TranscriptEvent::agent("before")];
+            if let Some(message) = boundary {
+                events.extend([update.clone(), message, update.clone()]);
+            }
+            events.push(TranscriptEvent::agent("after"));
+            let lines = line_strings(&render(&events));
+            assert!(lines.iter().any(|line| line == "before"), "{lines:?}");
+            assert_eq!(lines.last().unwrap(), "after");
+        }
     }
 
     #[test]

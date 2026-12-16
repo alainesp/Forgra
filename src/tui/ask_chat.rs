@@ -229,10 +229,13 @@ fn replay_original(
         .iter()
         .rposition(|event| matches!(event, TranscriptEvent::Agent { .. }))
     {
+        let folded = folded_tool_updates(&activity[..index]);
         let first = activity[..index]
             .iter()
-            .rposition(|e| {
-                !matches!(e, TranscriptEvent::Agent { .. })
+            .enumerate()
+            .rposition(|(i, e)| {
+                !folded[i]
+                    && !matches!(e, TranscriptEvent::Agent { .. })
                     && context_compaction_notice_body(e).is_none()
             })
             .map_or(0, |i| i + 1);
@@ -243,10 +246,10 @@ fn replay_original(
             .map(TranscriptEvent::body)
             .collect::<String>();
         if let Some(commentary) = tail.trim_end().strip_suffix(answer.trim()) {
-            // Replacing the stream with a single answer would lose inline notices.
+            // Keep inline notices and folded tool records in their original positions.
             if message
                 .iter()
-                .any(|e| context_compaction_notice_body(e).is_some())
+                .any(|e| !matches!(e, TranscriptEvent::Agent { .. }))
             {
                 keep_streamed_answer = true;
             } else {

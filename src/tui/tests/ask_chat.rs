@@ -2,6 +2,44 @@ use super::*;
 use crate::tui::ask_chat::{ask_execution, ask_turn_paths};
 
 #[test]
+fn ask_replay_keeps_answer_split_by_folded_command_updates_once() {
+    let (_temp, root) = temp_root();
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "Unique answer");
+    let command = |method: &str, body: &str| {
+        TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), body)
+            .with_item_id(Some("run".into()))
+    };
+    let events = [
+        command("item/started", ""),
+        TranscriptEvent::agent("Commentary\n\nUni"),
+        command("item/commandExecution/outputDelta", "tool output"),
+        TranscriptEvent::agent("que ans"),
+        command("item/completed", "").with_status(Some("exit 0".into())),
+        TranscriptEvent::agent("wer"),
+    ];
+    fs::write(
+        dir.join("01-ask/transcript.md"),
+        events
+            .iter()
+            .map(|event| encode_transcript_event(event).unwrap())
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let mut app = test_app(root.clone());
+        app.continue_ask(id);
+        let tab = codex_session_tab_ref(&app, app.active_tab_id().unwrap());
+        let events = &tab.semantic_transcript;
+        assert!(events.iter().any(|e| e.body() == "tool output"));
+        let text = render_to_text(&mut app, 120, 30);
+        for part in ["Commentary", "Unique answer"] {
+            assert_eq!(text.matches(part).count(), 1, "{text}");
+        }
+    }
+}
+
+#[test]
 fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
     let (_temp, root) = temp_root();
     let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "First line\nLast line");

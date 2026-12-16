@@ -31,6 +31,138 @@ fn models_footer(app: &mut TuiApp, now: i64) -> Vec<String> {
 }
 
 #[test]
+fn harness_limits_preview_and_cancel_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.focus_pane = FocusPane::Composer;
+    app.footer_config.fields = vec![FooterField::HarnessLimits];
+    let sample = crate::antigravity_limits::parse_usage(include_bytes!(
+        "../../../tests/fixtures/agy_usage.json"
+    ))
+    .unwrap();
+    assert!(sample.model.is_none());
+    for key in [KeyCode::Esc, KeyCode::Enter] {
+        app.composer.popover = Some(ComposerPopover::WorkflowHarness {
+            step_id: "plan".into(),
+            selected: 1,
+        });
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            assert!(!render_to_text(&mut app, 240, 30).contains("Agy loading"));
+        }
+        app.handle_composer_popover_key(KeyEvent::new(key, KeyModifiers::NONE));
+        if key == KeyCode::Esc {
+            assert!(models_footer(&mut app, 100).is_empty());
+        }
+    }
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 240, 30).contains("Agy loading"));
+    app.agy_limits
+        .finish(Ok(sample), OffsetDateTime::now_utc().unix_timestamp());
+    for _ in 0..2 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(render_to_text(&mut app, 240, 30).contains("Agy 5h 82% wk 64%"));
+    }
+    select_chat(&mut app, None);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
+    app.model_catalog.harnesses.insert(
+        HarnessKind::Antigravity,
+        crate::harness_catalog::parse_antigravity_models("Other model (High)").unwrap(),
+    );
+    assert!(models_footer(&mut app, 100).is_empty());
+}
+
+#[test]
+fn harness_limits_draft_survives_tab_switch_until_acp_reports_model() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(
+        InteractiveHarness::Antigravity,
+        InteractivePreset::Default,
+        0,
+    );
+    let id = app.active_pane_tab_id().unwrap();
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    app.composer.set_prompt("hello".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    app.open_core_tab(MainView::Dashboard);
+    app.composer.mode = ComposerMode::Workflow;
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+    app.handle_codex_session_event(id, CodexSessionEvent::AcpOpened {
+        session: crate::acp::Session {
+            completed_compaction_ids: Default::default(), last_session_usd: None,
+            session_id: "s".into(), cwd: root,
+            config: json!([{"category":"model","currentValue":"other","options":[{"value":"other","name":"Claude Opus 5.5"}]}]),
+            commands: json!([]), images: None,
+        }
+    });
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
+    let turn = app
+        .interactive_sessions
+        .last_mut()
+        .unwrap()
+        .turns
+        .last_mut()
+        .unwrap();
+    turn.request_usage
+        .push(crate::artifacts::RequestUsageRecord {
+            model: Some("Gemini 4 Carbon".into()),
+            incomplete_reasons: vec!["requested_model_assumed".into()],
+            ..Default::default()
+        });
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
+    app.interactive_sessions
+        .last_mut()
+        .unwrap()
+        .turns
+        .last_mut()
+        .unwrap()
+        .request_usage[0]
+        .incomplete_reasons
+        .clear();
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    app.activate_tab_by_id(id);
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+}
+
+#[test]
+fn harness_limits_saved_argon_remains_selectable_without_discovery() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+        "harness_profiles":{"shared":{"harness":"agy","model":"Orchestrator (Argon)"}},
+        "roles":{"plan":"shared"}
+    }"#,
+    );
+    let mut app = test_app(root);
+    let model = "Orchestrator (Argon)";
+    select_chat(&mut app, Some(model));
+    for entries in [
+        app.composer_model_entries(),
+        app.settings_model_entries(HarnessRole::WorkflowPlan),
+    ] {
+        assert_eq!(
+            entries.iter().filter(|entry| entry.value == model).count(),
+            1
+        );
+    }
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+}
+
+#[test]
 fn antigravity_limits_use_reported_default_and_recognize_orchestrator_ids_and_labels() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -42,9 +174,11 @@ fn antigravity_limits_use_reported_default_and_recognize_orchestrator_ids_and_la
     .unwrap();
     app.agy_limits.finish(Ok(sample), 100);
     for (model, expected) in [
-        (None, "Agy Argon wk 93%"),
-        (Some("gemini-pro-orchestrator-g1-pro"), "Agy Argon wk 93%"),
-        (Some("Orchestrator (Argon)"), "Agy Argon wk 93%"),
+        (None, "Agy 5h 82% wk 64%"),
+        (Some("gemini-pro-orchestrator-g1-pro"), "Agy 5h 82% wk 64%"),
+        (Some("Orchestrator (Argon)"), "Agy 5h 82% wk 64%"),
+        (Some("Orchestrator (Carbon)"), "Agy 5h 82% wk 64%"),
+        (Some("Hydrogen"), "Agy 5h 82% wk 64%"),
         (Some("Orchestrator (Neon)"), "Agy 5h 82% wk 64%"),
         (Some("gemini-pro-orchestrator-neon"), "Agy 5h 82% wk 64%"),
     ] {
@@ -88,7 +222,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
     app.interactive_sessions.push(record);
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Codex;
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
     app.interactive_sessions[0].turns[1].status = InteractiveSessionTurnStatus::Completed;
     assert!(models_footer(&mut app, 100).is_empty());
 }
@@ -125,13 +259,13 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
     let shutdown = CancellationToken::new();
     for (path, scenario, expected) in [
         (&root, "success", "Agy 5h 82% wk 64%"),
-        (&subdir, "argon", "Agy Argon wk 93%"),
-        (&subdir, "unsupported", "Agy Argon wk 93% stale"),
-        (&subdir, "empty", "Agy Argon wk 93% stale"),
-        (&subdir, "no-buckets", "Agy Argon wk 93% stale"),
-        (&subdir, "malformed", "Agy Argon wk 93% stale"),
-        (&subdir, "positional-group", "Agy Argon wk 93% stale"),
-        (&subdir, "success", "Agy Argon unavailable"),
+        (&subdir, "success", "Agy 5h 82% wk 64%"),
+        (&subdir, "unsupported", "Agy 5h 82% wk 64% stale"),
+        (&subdir, "empty", "Agy 5h 82% wk 64% stale"),
+        (&subdir, "no-buckets", "Agy 5h 82% wk 64% stale"),
+        (&subdir, "malformed", "Agy 5h 82% wk 64% stale"),
+        (&subdir, "positional-group", "Agy 5h 82% wk 64% stale"),
+        (&subdir, "success", "Agy 5h 82% wk 64%"),
         (&root, "success", "Agy 5h 82% wk 64%"),
     ] {
         app.explorer.replace_rows(vec![ExplorerRow {
@@ -166,6 +300,87 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
             fs::canonicalize(&launch).unwrap()
         );
     }
+}
+
+#[test]
+fn harness_limits_workflow_actual_replaces_only_its_preview() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    select_chat(&mut app, Some("unknown"));
+    app.workflow_overrides
+        .entry("ask".into())
+        .or_default()
+        .insert(
+            "ask".into(),
+            WorkflowNodeOverride {
+                harness: Some(HarnessKind::Antigravity),
+                ..Default::default()
+            },
+        );
+    let (_, id) = seed_detached_active_task(&mut app, &root, "ask");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.set_test_graph(app.workflow_graph_for_id("ask").unwrap());
+    metadata.runtime_options = Some(app.workflow_options("ask"));
+    metadata.steps[0].id = "ask".into();
+    metadata.record_step_execution_start("ask", 1, OffsetDateTime::now_utc());
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut metadata)
+        .unwrap();
+    app.capture_run_quota_models(&metadata);
+    app.workflow_overrides.clear();
+    app.refresh_tasks();
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    let mut audit = dashboard_harness_invocation_audit(
+        "ask",
+        1,
+        HarnessInvocationStatus::Running,
+        "Claude",
+        StepUsageMetrics::default(),
+    );
+    audit.harness = HarnessKind::Antigravity;
+    audit.requested_model = None;
+    let actual = audit.actual.take();
+    store
+        .write_harness_invocations("ask", std::slice::from_ref(&audit))
+        .unwrap();
+    app.refresh_tasks();
+    let key = crate::acp::live_usage::InvocationKey {
+        task: id,
+        step: "ask".into(),
+        execution: metadata.latest_step_execution("ask").unwrap().sequence,
+        invocation: 1,
+    };
+    let registration = app.live_acp_usage.register(key, None);
+    registration.handle.lock().prompts.insert(
+        1,
+        vec![crate::acp::live_usage::LiveSegment {
+            model: Some("Claude".into()),
+            assumed: true,
+            ..Default::default()
+        }],
+    );
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    registration.handle.lock().prompts.get_mut(&1).unwrap()[0].assumed = false;
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
+    drop(registration);
+    audit.actual = actual;
+    audit.status = HarnessInvocationStatus::Completed;
+    store.write_harness_invocations("ask", &[audit]).unwrap();
+    app.refresh_tasks();
+    assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
+    select_chat(&mut app, Some("Carbon"));
+    assert_eq!(
+        models_footer(&mut app, 100),
+        ["Agy loading", "Agy 3P loading"]
+    );
+    select_chat(&mut app, Some("unknown"));
+    metadata.record_step_execution_start("ask", 2, OffsetDateTime::now_utc());
+    store
+        .write_runtime_metadata_preserving_user_fields(&mut metadata)
+        .unwrap();
+    app.refresh_tasks();
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
 }
 
 #[test]
@@ -204,7 +419,7 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
         "implement_preflight_conflict_resolution",
         1,
         HarnessInvocationStatus::Running,
-        "Orchestrator (Argon)",
+        "Claude Opus",
         StepUsageMetrics::default(),
     );
     resolver.harness = HarnessKind::Antigravity;
@@ -216,7 +431,7 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
     app.refresh_tasks();
     assert_eq!(
         models_footer(&mut app, 100),
-        ["Agy 5h 82% wk 64%", "Agy Argon wk 93%"]
+        ["Agy 5h 82% wk 64%", "Agy 3P 5h 15% wk 39%"]
     );
     resolver.status = HarnessInvocationStatus::Completed;
     let mut estimate = dashboard_harness_invocation_audit(
@@ -234,7 +449,7 @@ fn antigravity_limits_include_resolver_audits_throughout_a_detached_run() {
     app.refresh_tasks();
     assert_eq!(
         models_footer(&mut app, 100),
-        ["Agy 5h 82% wk 64%", "Agy Argon wk 93%"]
+        ["Agy 5h 82% wk 64%", "Agy 3P 5h 15% wk 39%"]
     );
     assert!(app.limit_relevance.codex);
     metadata.status = TaskStatus::WaitingForUser;
@@ -307,11 +522,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     );
     assert_eq!(
         models_footer(&mut app, 100),
-        [
-            "Agy 5h 82% wk 64%",
-            "Agy Argon wk 93%",
-            "Agy 3P 5h 15% wk 39%"
-        ]
+        ["Agy 5h 82% wk 64%", "Agy 3P 5h 15% wk 39%"]
     );
     // Git is the only step still using Codex.
     assert!(app.limit_relevance.codex);
@@ -323,7 +534,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
             ..Default::default()
         },
     );
-    assert_eq!(models_footer(&mut app, 100).len(), 3);
+    assert_eq!(models_footer(&mut app, 100).len(), 2);
     assert!(!app.limit_relevance.codex);
     app.workflow_overrides.get_mut(&id).unwrap().remove("git");
     let saved_options = app.workflow_options(&id);
@@ -332,10 +543,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
         .get_mut(&id)
         .unwrap()
         .remove("review");
-    assert_eq!(
-        models_footer(&mut app, 100),
-        ["Agy 5h 82% wk 64%", "Agy Argon wk 93%"]
-    );
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
     let (key, task_id) = seed_detached_active_task(&mut app, &root, &id);
     let metadata_path = task_metadata_path(&task_root(&root, task_id));
     let mut metadata: TaskMetadata = read_json(&metadata_path).unwrap();
@@ -346,11 +554,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     select_chat(&mut app, None);
     assert_eq!(
         models_footer(&mut app, 100),
-        [
-            "Agy 5h 82% wk 64%",
-            "Agy Argon wk 93%",
-            "Agy 3P 5h 15% wk 39%"
-        ]
+        ["Agy 5h 82% wk 64%", "Agy 3P 5h 15% wk 39%"]
     );
 
     let mut chat = InteractiveSessionRecord::new(
@@ -364,7 +568,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
     );
     chat.push_running_turn(Some("GPT-OSS 120B".into()), None);
     app.interactive_sessions.push(chat);
-    assert_eq!(models_footer(&mut app, 100).len(), 3);
+    assert_eq!(models_footer(&mut app, 100).len(), 2);
     app.active_tasks.remove(&key);
     app.recent_tasks
         .iter_mut()
@@ -420,9 +624,9 @@ fn antigravity_limits_use_projected_settings_for_a_running_task_in_another_check
         profile.model = Some("Claude Opus".into());
     })
     .unwrap();
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
     app.refresh_tasks();
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon wk 93%"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
 }
 
 #[test]
@@ -611,7 +815,9 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     }
     // An unavailable selection still counts in the narrow footer and opens the dialog.
     let mut sample = snapshot();
-    sample.quota.remove("gemini-argon-wtu-weekly");
+    sample
+        .quota
+        .retain(|key, _| !matches!(key.as_str(), "gemini-5h" | "gemini-weekly"));
     app.agy_limits
         .finish(Ok(sample), OffsetDateTime::now_utc().unix_timestamp());
     let mut chat = InteractiveSessionRecord::new(
@@ -625,11 +831,11 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     );
     chat.push_running_turn(Some("Orchestrator (Argon)".into()), None);
     app.interactive_sessions.push(chat);
-    assert!(render_to_text(&mut app, 150, 14).contains("Agy Argon unavailable"));
+    assert!(render_to_text(&mut app, 150, 14).contains("Agy unavailable"));
     app.footer_config.fields = vec![FooterField::HarnessLimits];
     app.footer_config.right_fields = vec![FooterField::WorkspacePath];
     let text = render_to_text(&mut app, 24, 14);
-    assert!(text.lines().last().unwrap().starts_with("Agy +3"));
+    assert!(text.lines().last().unwrap().starts_with("Agy +2"));
     let hit = app
         .layout
         .footer_field_hits
@@ -646,7 +852,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         app.harness_limits_overlay.as_ref().unwrap().view,
         LimitsView::Antigravity
     );
-    assert!(render_to_text(&mut app, 120, 42).contains("did not report the Argon quota group"));
+    assert!(render_to_text(&mut app, 120, 42).contains("did not report the Gemini quota group"));
     key(&mut app, KeyCode::Esc);
     app.footer_config.fields.clear();
     app.footer_config.right_fields.clear();
@@ -694,6 +900,10 @@ fn harness_limits_empty_selection_hides_both_zones_and_only_provider_warnings() 
             warning: Some("configuration warning".into()),
         },
     )));
+    app.model_catalog.harnesses.insert(
+        HarnessKind::Antigravity,
+        crate::harness_catalog::parse_antigravity_models("Other model (High)").unwrap(),
+    );
     for model in [None, Some("Auto"), Some("unknown")] {
         select_chat(&mut app, model);
         let text = render_to_text(&mut app, 120, 14);
@@ -743,10 +953,10 @@ fn harness_limits_named_loading_failures_and_inherited_background_model() {
     select_chat(&mut app, Some("Argon"));
     assert_eq!(
         models_footer(&mut app, 100),
-        ["Agy Argon unavailable", "Agy 3P unavailable"]
+        ["Agy unavailable", "Agy 3P unavailable"]
     );
     app.interactive_sessions[0].turns[1].status = InteractiveSessionTurnStatus::Completed;
-    assert_eq!(models_footer(&mut app, 100), ["Agy Argon unavailable"]);
+    assert_eq!(models_footer(&mut app, 100), ["Agy unavailable"]);
 }
 
 #[test]

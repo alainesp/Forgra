@@ -36295,14 +36295,12 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
         [
             "",
             "Gemini 4 Neon",
-            "Gemini 3.5 Flash",
-            "Gemini 3.1 Pro",
-            "Claude Sonnet 4.6",
-            "Claude Opus 4.6",
-            "GPT-OSS 120B",
-            "Gemini 4 Argon",
+            "Gemini 4 Carbon",
+            "Gemini 4 Hydrogen",
             "Orchestrator (Neon)",
-            "Orchestrator (Argon)",
+            "Orchestrator (Carbon)",
+            "Claude Opus 5.5",
+            "Claude Sonnet 5.5",
         ]
     );
     assert!(
@@ -47917,6 +47915,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     assert!(override_config.model.is_none());
     assert!(override_config.effort.is_none());
 
+    assert!(render_to_text(&mut app, 260, 30).contains("Agy loading"));
     let buffer = render_to_buffer(&mut app, 260, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
     let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
@@ -47939,9 +47938,9 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     let model_entries = app.workflow_model_entries_for_step(&workflow_id, step);
     let model_index = model_entries
         .iter()
-        .position(|entry| entry.value == "Gemini 3.1 Pro")
+        .position(|entry| entry.value == "Gemini 4 Carbon")
         .unwrap();
-    assert_eq!(model_entries[model_index].label, "Pro 3.1");
+    assert_eq!(model_entries[model_index].label, "(built-in) Carbon");
 
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -47966,13 +47965,13 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
             .get(&workflow_id)
             .and_then(|steps| steps.get("plan"))
             .and_then(|override_config| override_config.model.as_deref()),
-        Some("Gemini 3.1 Pro")
+        Some("Gemini 4 Carbon")
     );
     let buffer = render_to_buffer(&mut app, 260, 30);
     let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
     assert_eq!(
         buffer_row_text(&buffer, model.area.y, model.area.x, model.area.width).trim_end(),
-        "Pro 3.1"
+        "Carbon"
     );
 
     let effort_entries = app.workflow_effort_entries_for_step(&workflow_id, step);
@@ -49837,7 +49836,14 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
     }
 
-    for key in "Sol 6.2"
+    let preset_label = app
+        .composer_model_entries()
+        .into_iter()
+        .find(|entry| entry.value == "gpt-6.2-sol")
+        .unwrap()
+        .label;
+    assert!(preset_label.ends_with("Sol 6.2"));
+    for key in preset_label
         .chars()
         .map(|ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
     {
@@ -49845,7 +49851,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
     }
     let typed = render_to_text(&mut app, 100, 20);
     assert!(typed.contains("Sol 6.2"));
-    assert!(typed.contains("gpt-6.2-sol"));
+    assert!(typed.contains("gpt-6.2-sol"), "{typed}");
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,
@@ -49857,7 +49863,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
             .targets
             .get(&InteractiveHarness::Codex)
             .and_then(|target| target.model.as_deref()),
-        Some("Sol 6.2")
+        Some(preset_label.as_str())
     );
 
     app.handle_key(
@@ -60041,6 +60047,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         active_options: None,
         acp_settings: None,
         acp_settings_live: false,
+        active_quota_model: None,
         resolve_acp_defaults: false,
         acp_edits: HarnessOptions::default(),
         session_id: uuid::Uuid::new_v4(),

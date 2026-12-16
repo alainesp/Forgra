@@ -684,8 +684,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             config: Value::Null,
         };
         opening.apply(&mut session, &config);
-        if new_session {
-            save_session(turn, host, &session)?;
+        // Retain the recovery file immediately, but publish only the configured session.
+        if new_session && let Some(path) = turn.session_file {
+            write_json(path, &session)?;
         }
         let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
         let saved_effort = prior
@@ -826,6 +827,8 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         if config_changed || !new_session {
             save_session(turn, host, &session)?;
+        } else {
+            host.session(&session)?;
         }
         Ok((session, images))
     }

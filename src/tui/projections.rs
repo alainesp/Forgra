@@ -234,7 +234,9 @@ struct DashboardInvocationCost {
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
-    pub(in crate::tui) quota_models: BTreeSet<QuotaModel>,
+    pub(in crate::tui) step_quota_models: BTreeMap<String, QuotaModel>,
+    pub(in crate::tui) live_quota_keys: BTreeMap<String, InvocationKey>,
+    pub(in crate::tui) auxiliary_quotas: BTreeMap<InvocationKey, QuotaModel>,
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
     pub(in crate::tui) steps: BTreeMap<String, DashboardStepProjection>,
@@ -516,6 +518,9 @@ fn load_dashboard_task_projection(
     {
         #[cfg(all(test, feature = "tui-harness-tests"))]
         DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        // A new execution supersedes the prior attempt even before its audit exists.
+        projection.step_quota_models.remove(&execution.step_id);
+        projection.live_quota_keys.remove(&execution.step_id);
         let Ok(invocations) =
             read_json::<Vec<crate::artifacts::HarnessInvocationAudit>>(&signature.path)
         else {
@@ -533,26 +538,48 @@ fn load_dashboard_task_projection(
             if let Some(record) = historical_acp_aggregate(invocation) {
                 step.historical_acp_aggregates.push(record);
             }
-            projection.quota_models.insert(QuotaModel::new(
-                invocation.harness,
-                invocation
-                    .actual
-                    .as_ref()
-                    .and_then(|actual| actual.model.clone())
-                    .or_else(|| invocation.requested_model.clone()),
-            ));
+            let key = InvocationKey {
+                task: task.metadata.id,
+                step: execution.step_id.clone(),
+                execution: execution.sequence,
+                invocation: invocation.invocation_index,
+            };
+            let running_acp = invocation.harness.real_kind() == HarnessKind::Antigravity
+                && invocation.status == crate::artifacts::HarnessInvocationStatus::Running;
+            let actual = invocation
+                .actual
+                .as_ref()
+                .and_then(|a| a.model.clone())
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+                .or_else(|| QuotaModel::confirmed_usage(&invocation.request_usage));
+            if invocation.step_id == execution.step_id {
+                projection.step_quota_models.remove(&execution.step_id);
+                projection.live_quota_keys.remove(&execution.step_id);
+                if running_acp {
+                    projection
+                        .live_quota_keys
+                        .insert(execution.step_id.clone(), key.clone());
+                }
+                if let Some(model) = actual {
+                    projection.step_quota_models.insert(
+                        execution.step_id.clone(),
+                        QuotaModel::new(invocation.harness, Some(model)),
+                    );
+                }
+            } else {
+                // Resolver and estimate invocations have their own quota sources.
+                projection.auxiliary_quotas.insert(
+                    key.clone(),
+                    QuotaModel::new(
+                        invocation.harness,
+                        actual.or_else(|| invocation.requested_model.clone()),
+                    ),
+                );
+            }
             let cost =
                 estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);
             step.cost.add_invocation(cost.as_ref());
             if active {
-                let key = InvocationKey {
-                    task: task.metadata.id,
-                    step: execution.step_id.clone(),
-                    execution: execution.sequence,
-                    invocation: invocation.invocation_index,
-                };
-                let running_acp = invocation.harness.real_kind() == HarnessKind::Antigravity
-                    && invocation.status == crate::artifacts::HarnessInvocationStatus::Running;
                 step.invocations
                     .insert(key, DashboardInvocationCost { running_acp, cost });
             }

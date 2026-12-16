@@ -101,7 +101,7 @@ struct UsageBucket {
     balance: Bucket,
 }
 
-fn parse_usage(input: &[u8]) -> Result<Snapshot> {
+pub(crate) fn parse_usage(input: &[u8]) -> Result<Snapshot> {
     ensure!(
         input.len() <= MAX_INPUT_BYTES,
         "Oversized agy usage response."

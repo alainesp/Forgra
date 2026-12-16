@@ -6942,9 +6942,15 @@ impl TuiApp {
         let target_config = self.composer.active_target_config();
         if harness == InteractiveHarness::Antigravity {
             let (catalog, source) = self.composer_antigravity_models();
+            let saved = self.composer_launch_target_config(
+                harness,
+                self.composer.interactive_preset,
+                &self.forgra_config,
+            );
             let presets = target_config
                 .model_presets
                 .iter()
+                .chain(saved.model.iter())
                 .filter(|_| self.focused_acp_settings().is_none())
                 .filter_map(|preset| catalog.antigravity_selection(Some(preset), None).0);
             let entries =
@@ -6965,7 +6971,7 @@ impl TuiApp {
         )
     }
 
-    fn effective_composer_target_config(
+    pub(super) fn effective_composer_target_config(
         &self,
         harness: InteractiveHarness,
         preset: InteractivePreset,

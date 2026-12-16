@@ -1,5 +1,5 @@
 use super::*;
-use crate::task_runner::resolved_step_harness_options;
+use crate::task_runner::resolved_step_harness_profile;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::tui) enum QuotaModel {
@@ -8,6 +8,25 @@ pub(in crate::tui) enum QuotaModel {
 }
 
 impl QuotaModel {
+    pub(in crate::tui) fn confirmed_usage(records: &[RequestUsageRecord]) -> Option<String> {
+        records.iter().rev().find_map(|record| {
+            if record.incomplete_reasons.iter().any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "requested_model_assumed" | "observed_model_missing"
+                )
+            }) {
+                return None;
+            }
+            record
+                .model
+                .as_ref()
+                .or(record.model_id.as_ref())
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+                .cloned()
+        })
+    }
+
     pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Self {
         if harness.real_kind() == HarnessKind::Codex {
             Self::Codex
@@ -22,7 +41,7 @@ pub(in crate::tui) struct LimitRelevance {
     pub(in crate::tui) codex: bool,
     pub(in crate::tui) codex_read_due: bool,
     composer_graph: Option<ComposerGraph>,
-    running: BTreeMap<Uuid, Vec<QuotaModel>>,
+    running: BTreeMap<Uuid, Vec<(String, QuotaModel)>>,
 }
 
 struct ComposerGraph {
@@ -37,19 +56,26 @@ fn workflow_models(
     options: &TaskOptions,
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
-) -> Vec<QuotaModel> {
+) -> Vec<(String, QuotaModel)> {
     graph
         .steps()
         .iter()
         .filter(|step| composer_workflow_step_has_profile(step))
         .map(|step| {
-            let (harness, options) = resolved_step_harness_options(step, options, config, catalog);
-            QuotaModel::new(harness, options.model)
+            let profile =
+                resolved_step_harness_profile(step, options, config, catalog).for_display(catalog);
+            (
+                step.id.clone(),
+                QuotaModel::new(profile.harness, profile.model),
+            )
         })
         .collect()
 }
 
-fn target_run_models(base: &Utf8Path, metadata: &TaskMetadata) -> Option<Vec<QuotaModel>> {
+fn target_run_models(
+    base: &Utf8Path,
+    metadata: &TaskMetadata,
+) -> Option<Vec<(String, QuotaModel)>> {
     let graph = metadata.graph.as_ref()?;
     let (config, catalog) =
         super::super::scheduler::load_limit_forecast_harness_settings(base, metadata).ok()?;
@@ -91,6 +117,13 @@ impl TuiApp {
             if self.composer.interactive_harness != InteractiveHarness::Antigravity {
                 return vec![QuotaModel::Codex];
             }
+            // The turn below owns the active model, including usage-only changes.
+            if let Some(tab) = self.focused_acp_session()
+                && tab.active_turn_generation.is_some()
+                && tab.acp_edits.model.is_none()
+            {
+                return Vec::new();
+            }
             if let Some(tab) = self.focused_acp_session()
                 && let Some(settings) = &tab.acp_settings
             {
@@ -100,10 +133,9 @@ impl TuiApp {
                         .map(str::to_owned),
                 )];
             }
-            let target = self.composer_launch_target_config(
+            let target = self.effective_composer_target_config(
                 InteractiveHarness::Antigravity,
                 self.composer.interactive_preset,
-                &self.forgra_config,
             );
             return vec![QuotaModel::Antigravity(target.harness_options().model)];
         }
@@ -136,7 +168,7 @@ impl TuiApp {
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
                     .map(|step| {
-                        let profile = profiles.launch_profile(step);
+                        let profile = profiles.display_profile(step);
                         QuotaModel::new(profile.harness, profile.model)
                     })
                     .collect()
@@ -158,7 +190,7 @@ impl TuiApp {
         &self,
         metadata: &TaskMetadata,
         graph: &WorkflowGraph,
-    ) -> Vec<QuotaModel> {
+    ) -> Vec<(String, QuotaModel)> {
         workflow_models(
             graph,
             metadata
@@ -209,35 +241,56 @@ impl TuiApp {
             .retain(|id, _| running.contains(id) || waiting.contains(id));
         for id in running {
             if let Some(assigned) = self.limit_relevance.running.get(&id) {
-                models.extend(assigned.iter().cloned());
+                for (step, preview) in assigned {
+                    let projection = self.dashboard_task_projections.get(&id);
+                    let live = projection
+                        .and_then(|p| p.live_quota_keys.get(step))
+                        .and_then(|key| self.live_acp_usage.confirmed_model(key))
+                        .map(|model| QuotaModel::Antigravity(Some(model)));
+                    let actual = projection.and_then(|p| p.step_quota_models.get(step));
+                    models.push(live.unwrap_or_else(|| actual.unwrap_or(preview).clone()));
+                }
             }
             if let Some(projection) = self.dashboard_task_projections.get(&id) {
-                models.extend(projection.quota_models.iter().cloned());
+                models.extend(projection.auxiliary_quotas.iter().map(|(key, model)| {
+                    self.live_acp_usage
+                        .confirmed_model(key)
+                        .map(|name| QuotaModel::Antigravity(Some(name)))
+                        .unwrap_or_else(|| model.clone())
+                }));
             }
         }
         for session in &self.interactive_sessions {
-            if session.status.is_running() {
-                let settings = session
-                    .live_tab_id
-                    .and_then(|id| self.tab_by_id(id))
-                    .and_then(|tab| match &tab.kind {
-                        MainTabKind::CodexSession(chat) if chat.session_id == session.id => {
-                            chat.acp_settings.as_ref()
-                        }
-                        _ => None,
-                    });
-                for (index, turn) in session
-                    .turns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.status.is_running())
-                {
+            let chat = session
+                .live_tab_id
+                .and_then(|id| self.tab_by_id(id))
+                .and_then(|tab| match &tab.kind {
+                    MainTabKind::CodexSession(chat) if chat.session_id == session.id => Some(chat),
+                    _ => None,
+                });
+            // A started turn may still be pending its first provider event.
+            let active = chat
+                .filter(|tab| tab.active_turn_generation.is_some())
+                .and_then(|tab| tab.active_turn_index);
+            if session.status.is_running() || active.is_some() {
+                for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
+                    t.status.is_running() || (t.status.is_pending() && Some(t.index) == active)
+                }) {
                     if session.harness == InteractiveHarness::Codex {
                         models.push(QuotaModel::Codex);
                         break;
                     }
+                    if let Some(model) = QuotaModel::confirmed_usage(&turn.request_usage) {
+                        models.push(QuotaModel::Antigravity(Some(model)));
+                        continue;
+                    }
+                    if let Some(tab) = chat.filter(|_| Some(turn.index) == active) {
+                        models.push(QuotaModel::Antigravity(tab.active_quota_model.clone()));
+                        continue;
+                    }
                     let requested = turn.requested_model.as_deref();
-                    let model = settings
+                    let model = chat
+                        .and_then(|tab| tab.acp_settings.as_ref())
                         .and_then(|s| s.model_label(requested))
                         .or(requested)
                         .or_else(|| {

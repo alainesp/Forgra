@@ -81,7 +81,14 @@ impl TuiApp {
             &self.model_catalog,
             profile.harness,
             Some(role),
-            model_picker_entries(&self.model_catalog, profile.harness, Some(role), []),
+            model_picker_entries(
+                &self.model_catalog,
+                profile.harness,
+                Some(role),
+                profile
+                    .model
+                    .filter(|_| profile.harness.real_kind() == HarnessKind::Antigravity),
+            ),
         )
     }
 

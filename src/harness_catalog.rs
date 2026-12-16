@@ -65,38 +65,14 @@ const ANTIGRAVITY_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
         default_effort: Some(ANTIGRAVITY_DEFAULT_EFFORT),
     },
     FallbackHarnessModelInfo {
-        value: "Gemini 3.5 Flash",
-        efforts: &["Medium", "High", "Low"],
-        is_default: false,
-        default_effort: Some("Medium"),
-    },
-    FallbackHarnessModelInfo {
-        value: "Gemini 3.1 Pro",
-        efforts: &["Low", "High"],
-        is_default: false,
-        default_effort: None,
-    },
-    FallbackHarnessModelInfo {
-        value: "Claude Sonnet 4.6",
-        efforts: &["Thinking"],
-        is_default: false,
-        default_effort: None,
-    },
-    FallbackHarnessModelInfo {
-        value: "Claude Opus 4.6",
-        efforts: &["Thinking"],
-        is_default: false,
-        default_effort: None,
-    },
-    FallbackHarnessModelInfo {
-        value: "GPT-OSS 120B",
-        efforts: &["Medium"],
-        is_default: false,
-        default_effort: None,
-    },
-    FallbackHarnessModelInfo {
-        value: "Gemini 4 Argon",
+        value: "Gemini 4 Carbon",
         efforts: &["Low", "Medium", "High"],
+        is_default: false,
+        default_effort: None,
+    },
+    FallbackHarnessModelInfo {
+        value: "Gemini 4 Hydrogen",
+        efforts: &["Low", "Medium", "High", "XHigh"],
         is_default: false,
         default_effort: None,
     },
@@ -107,8 +83,20 @@ const ANTIGRAVITY_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
         default_effort: None,
     },
     FallbackHarnessModelInfo {
-        value: "Orchestrator (Argon)",
+        value: "Orchestrator (Carbon)",
         efforts: &[],
+        is_default: false,
+        default_effort: None,
+    },
+    FallbackHarnessModelInfo {
+        value: "Claude Opus 5.5",
+        efforts: &["Low", "Medium", "High"],
+        is_default: false,
+        default_effort: None,
+    },
+    FallbackHarnessModelInfo {
+        value: "Claude Sonnet 5.5",
+        efforts: &["Low", "Medium", "High"],
         is_default: false,
         default_effort: None,
     },
@@ -1318,6 +1306,21 @@ mod tests {
     }
 
     #[test]
+    fn saved_argon_selection_keeps_legacy_qualifier_without_adding_a_choice() {
+        let catalog = HarnessCatalog::with_static_fallbacks().harness(HarnessKind::Antigravity);
+        assert_eq!(
+            catalog.antigravity_selection(Some("Orchestrator"), Some("Argon")),
+            (Some("Orchestrator (Argon)".into()), None)
+        );
+        assert!(
+            catalog
+                .models
+                .iter()
+                .all(|model| !model.value.contains("Argon"))
+        );
+    }
+
+    #[test]
     fn fallback_catalog_metadata_covers_real_harnesses() {
         assert_eq!(
             FALLBACK_HARNESS_CATALOGS
@@ -1352,18 +1355,31 @@ mod tests {
                     Some("High")
                 ),
                 (
-                    "Gemini 3.5 Flash",
-                    vec!["Medium", "High", "Low"],
+                    "Gemini 4 Carbon",
+                    vec!["Low", "Medium", "High"],
                     false,
-                    Some("Medium")
+                    None
                 ),
-                ("Gemini 3.1 Pro", vec!["Low", "High"], false, None),
-                ("Claude Sonnet 4.6", vec!["Thinking"], false, None),
-                ("Claude Opus 4.6", vec!["Thinking"], false, None),
-                ("GPT-OSS 120B", vec!["Medium"], false, None),
-                ("Gemini 4 Argon", vec!["Low", "Medium", "High"], false, None),
+                (
+                    "Gemini 4 Hydrogen",
+                    vec!["Low", "Medium", "High", "XHigh"],
+                    false,
+                    None
+                ),
                 ("Orchestrator (Neon)", vec![], false, None),
-                ("Orchestrator (Argon)", vec![], false, None),
+                ("Orchestrator (Carbon)", vec![], false, None),
+                (
+                    "Claude Opus 5.5",
+                    vec!["Low", "Medium", "High"],
+                    false,
+                    None
+                ),
+                (
+                    "Claude Sonnet 5.5",
+                    vec!["Low", "Medium", "High"],
+                    false,
+                    None
+                ),
             ]
         );
         let catalog = HarnessCatalog::with_static_fallbacks();

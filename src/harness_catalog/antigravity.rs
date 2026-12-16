@@ -108,6 +108,7 @@ impl HarnessCatalogEntry {
                 .iter()
                 .map(|m| m.value.as_str())
                 .chain(ANTIGRAVITY_FALLBACK_MODELS.iter().map(|m| m.value))
+                .chain(["Orchestrator (Argon)"])
                 .find(|actual| actual.eq_ignore_ascii_case(&qualified))
             {
                 return (Some(actual.to_owned()), None);
@@ -161,6 +162,19 @@ impl HarnessCatalogEntry {
                     .iter()
                     .find(|m| m.value == name)
                     .map(|m| m.efforts())
+            })
+            // Keep effort choices for saved models and partial ACP catalogs.
+            .or_else(|| {
+                let levels: &[&str] = match name {
+                    "Gemini 4 Argon" => &["Low", "Medium", "High"],
+                    "Gemini 3.5 Flash" => &["Medium", "High", "Low"],
+                    "Gemini 3.1 Pro" => &["Low", "High"],
+                    "Claude Sonnet 4.6" | "Claude Opus 4.6" => &["Thinking"],
+                    "GPT-OSS 120B" => &["Medium"],
+                    "Orchestrator (Argon)" => &[],
+                    _ => return None,
+                };
+                Some(levels.iter().map(|level| (*level).to_owned()).collect())
             })
     }
 }

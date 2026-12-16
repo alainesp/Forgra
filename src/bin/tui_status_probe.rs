@@ -2974,7 +2974,7 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
         true,
         launch_timeout,
     )?;
-    let step = "Codex session card opens persisted transcript";
+    let step = "Codex session card reopens native chat";
     if let Some((x, y)) = screen_text_position(&restarted, "Probe codex interactive", &[]) {
         restarted.send(sgr_mouse_click(x, y).as_bytes())?;
         restarted.send(b"\r")?;
@@ -2984,7 +2984,11 @@ fn run_interactive_harness_sessions_scenario(ctx: &ProbeContext, state: &mut Rep
             &mut scenario,
             &restarted,
             step,
-            &["read-only", "fake probe response"],
+            &[
+                "Codex / Codex 5.3",
+                "probe codex interactive session",
+                "fake probe response",
+            ],
             true,
             launch_timeout,
         )?;

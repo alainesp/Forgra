@@ -45,7 +45,7 @@ impl WorkflowPreviewProfiles<'_> {
             .unwrap_or_default()
     }
 
-    fn display_profile(&self, step: &Step) -> HarnessProfile {
+    pub(super) fn display_profile(&self, step: &Step) -> HarnessProfile {
         self.launch_profile(step).for_display(&self.catalog)
     }
 

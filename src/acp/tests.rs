@@ -26,6 +26,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         live: None,
         idle_timeout: None,
         opened: false,
+        first_model: None,
         continuation: None,
         progress: Default::default(),
         snapshots: vec![],
@@ -64,6 +65,7 @@ struct TestHost {
     live: Option<live_usage::LiveUsageHandle>,
     idle_timeout: Option<Duration>,
     opened: bool,
+    first_model: Option<String>,
     snapshots: Vec<Vec<RequestUsageRecord>>,
     counts: Vec<u64>,
     usage_receipts: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
@@ -93,7 +95,10 @@ impl Host for TestHost {
         ensure!(prior == 0, "test idle stall");
         Ok("continue".into())
     }
-    fn session(&mut self, _: &Session) -> Result<()> {
+    fn session(&mut self, session: &Session) -> Result<()> {
+        if !self.opened {
+            self.first_model = session.current_value("model").map(str::to_owned);
+        }
         self.opened = true;
         Ok(())
     }
@@ -1560,10 +1565,10 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
         {
             "id": "model",
             "category": "model",
-            "currentValue": "gemini-flash",
+            "currentValue": "claude-opus",
             "options": [
-                {"group": "gemini", "name": "Gemini", "options": [
-                    {"value": "gemini-flash", "name": "Gemini Flash"},
+                {"group": "models", "name": "Models", "options": [
+                    {"value": "claude-opus", "name": "Claude Opus"},
                     {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
                 ]}
             ]
@@ -1590,7 +1595,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
     assert_eq!(
         session.select_option_entries("model").unwrap(),
         vec![
-            ("Gemini Flash".into(), "gemini-flash".into()),
+            ("Claude Opus".into(), "claude-opus".into()),
             ("Gemini 4 Neon".into(), "gemini-4-neon".into()),
         ]
     );
@@ -1613,6 +1618,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
         assert_eq!(set_model["method"], "session/set_config_option");
         assert_eq!(set_model["params"]["value"], "gemini-4-neon");
         let mut updated = config_options.clone();
+        updated[0]["currentValue"] = json!("gemini-4-neon");
         updated.as_array_mut().unwrap().push(json!({
             "id": "thought_level", "category": "thought_level", "currentValue": "high",
             "options": [{"value": "high", "name": "High"}, {"value": "xhigh", "name": "Extra"}]
@@ -1656,6 +1662,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
     })
     .await
     .unwrap();
+    assert_eq!(host.first_model.as_deref(), Some("gemini-4-neon"));
     let outcome = result.unwrap();
     assert_eq!(outcome.text, "API_KEY=secretvalue");
     assert_eq!(
@@ -1669,7 +1676,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_custom_non_plan_
     assert_eq!(outcome.usage.tokens_written, 2);
     assert_eq!(
         outcome.request_usage[0].model.as_deref(),
-        Some("Gemini Flash")
+        Some("Gemini 4 Neon")
     );
     assert_eq!(host.snapshots.last(), Some(&outcome.request_usage));
 }

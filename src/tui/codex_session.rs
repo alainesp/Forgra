@@ -39,6 +39,7 @@ pub(super) struct CodexSessionTab {
     pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
     pub(super) acp_settings: Option<crate::acp::Session>,
     pub(super) acp_settings_live: bool,
+    pub(super) active_quota_model: Option<String>,
     pub(super) resolve_acp_defaults: bool,
     pub(super) acp_edits: HarnessOptions,
     pub(super) steer: Option<mpsc::UnboundedSender<Steer>>,
@@ -103,6 +104,7 @@ impl CodexSessionTab {
             project_environment,
             acp_settings: None,
             acp_settings_live: false,
+            active_quota_model: None,
             resolve_acp_defaults: false,
             acp_edits: HarnessOptions::default(),
             steer: None,
@@ -514,6 +516,10 @@ impl TuiApp {
         first.requested_effort = requested_effort(harness, &options);
         tab.session_id = record.id;
         let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
+        if harness == InteractiveHarness::Antigravity {
+            self.model_catalog
+                .preview_antigravity_selection(&mut tab.active_quota_model, &mut None);
+        }
         if let Err(error) = self.add_interactive_session(record) {
             self.error_message = Some(format!("{error:#}"));
             return;
@@ -897,6 +903,12 @@ impl TuiApp {
             CodexSessionEvent::AcpOpened { session } => {
                 if tab.ask.is_none() {
                     tab.thread_id = Some(session.session_id.clone());
+                }
+                if let Some(model) = session
+                    .model_label(None)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+                {
+                    tab.active_quota_model = Some(model.to_owned());
                 }
                 tab.acp_settings = Some(session);
                 tab.acp_settings_live = true;
@@ -2087,6 +2099,13 @@ fn begin_codex_session_turn(
     tab.turn_generation = tab.turn_generation.saturating_add(1);
     tab.active_turn_generation = Some(tab.turn_generation);
     tab.active_turn_index = turn_index;
+    let requested = options.harness_options.model.as_deref();
+    tab.active_quota_model = tab
+        .acp_settings
+        .as_ref()
+        .and_then(|settings| settings.model_label(requested))
+        .or(requested)
+        .map(str::to_owned);
     tab.turn_body_bytes = 0;
     tab.status = CodexSessionStatus::Running;
     tab.pending_question = None;

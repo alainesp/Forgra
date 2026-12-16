@@ -42,6 +42,18 @@ impl LiveUsageStore {
         }
     }
 
+    pub(crate) fn confirmed_model(&self, key: &InvocationKey) -> Option<String> {
+        let handle = self.0.lock().unwrap().get(key)?.clone();
+        let usage = handle.lock();
+        usage.prompts.values().flatten().rev().find_map(|segment| {
+            (!segment.assumed)
+                .then_some(segment.model.as_ref().or(segment.model_id.as_ref()))
+                .flatten()
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+                .cloned()
+        })
+    }
+
     pub fn snapshots(&self) -> BTreeMap<InvocationKey, LiveUsage> {
         self.0
             .lock()

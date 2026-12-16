@@ -110,9 +110,10 @@ impl QuotaSample {
     fn group_for(model: &str) -> Option<&'static str> {
         let name = model.to_ascii_lowercase();
         let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-        if words.contains(&"argon") || name == "gemini-pro-orchestrator-g1-pro" {
-            Some("gemini-argon-wtu")
-        } else if words.contains(&"gemini") || words.contains(&"neon") {
+        if words
+            .iter()
+            .any(|word| matches!(*word, "gemini" | "neon" | "carbon" | "hydrogen" | "argon"))
+        {
             Some("gemini")
         } else if words.contains(&"claude") || words.contains(&"gpt") {
             Some("3p")
@@ -431,12 +432,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn antigravity_limits_argon_pace_changes_only_on_success() {
+    fn antigravity_limits_gemini_pace_changes_only_on_success() {
         let mut limits = AntigravityLimits::default();
         limits.models.push(Some("Argon".into()));
         let sample = |remaining| {
             serde_json::from_value(json!({"quota": {
-                "gemini-argon-wtu-weekly": {
+                "gemini-weekly": {
                     "remaining_fraction": 0.70,
                     "reset_in_seconds": remaining
                 }
@@ -625,30 +626,21 @@ mod tests {
             &mut limits,
             &["Orchestrator (Argon)", "GPT", "Claude", "Gemini", "Argon"],
         );
-        assert_eq!(
-            limits.footer_entries(100),
-            ["Agy Argon unavailable", "Agy 3P wk 12", "Agy 5h <1%"]
-        );
+        assert_eq!(limits.footer_entries(100), ["Agy 5h <1%", "Agy 3P wk 12"]);
         set_models(&mut limits, &["Argon"]);
-        assert_eq!(limits.footer_entries(100), ["Agy Argon unavailable"]);
+        assert_eq!(limits.footer_entries(100), ["Agy 5h <1%"]);
         let text = details(&limits);
-        assert!(text.contains("did not report the Argon quota group"));
+        assert!(!text.contains("did not report the Argon quota group"));
         assert!(text.contains("\nGemini\n") && text.contains("\n3rdParty\n"));
         assert!(!text.contains("Unmatched"));
         set_models(&mut limits, &["Gemini", "future", "Argon", "future"]);
-        assert_eq!(
-            limits.footer_entries(100),
-            ["Agy 5h <1%", "Agy Argon unavailable"]
-        );
+        assert_eq!(limits.footer_entries(100), ["Agy 5h <1%"]);
         assert_eq!(
             details(&limits).matches("Unmatched model: future").count(),
             1
         );
         limits.finish(Err("Invalid agy usage response.".into()), 150);
-        assert_eq!(
-            limits.footer_entries(200),
-            ["Agy 5h <1% stale", "Agy Argon unavailable"]
-        );
+        assert_eq!(limits.footer_entries(200), ["Agy 5h <1% stale"]);
         assert!(details(&limits).contains("Stale balances"));
         let fewer = serde_json::from_value(json!({"quota": {
             "gemini-argon-wtu-weekly": {"disabled": true}
@@ -658,11 +650,7 @@ mod tests {
         set_models(&mut limits, &["Gemini", "Claude", "GPT", "Argon"]);
         assert_eq!(
             limits.footer_entries(200),
-            [
-                "Agy unavailable",
-                "Agy 3P unavailable",
-                "Agy Argon wk disabled"
-            ]
+            ["Agy unavailable", "Agy 3P unavailable"]
         );
         let text = details(&limits);
         assert!(text.contains("did not report the Gemini quota group"));

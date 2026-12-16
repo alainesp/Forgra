@@ -2924,6 +2924,16 @@ impl TuiApp {
             return;
         }
 
+        #[cfg(windows)]
+        {
+            // Windows can embed Win32 Enter press/release reports in bracketed paste.
+            const ENTER_PAIR: &str = "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_";
+            if text.contains(ENTER_PAIR) {
+                // CRLF keeps an adjacent bare CR or LF separate during normalization.
+                self.handle_composer_paste_text(&text.replace(ENTER_PAIR, "\r\n"));
+                return;
+            }
+        }
         self.handle_composer_paste_text(text);
     }
 

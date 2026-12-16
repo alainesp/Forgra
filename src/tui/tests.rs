@@ -37502,6 +37502,49 @@ fn windows_vt_bracketed_paste_collapses_large_paste() {
     assert!(app.active_tasks.is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_vt_bracketed_paste_decodes_enter_pairs_across_reads() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (app_tx, log_tx) = test_channels();
+    let mut converter = WindowsVtInputConverter::new();
+
+    let mut events = converter.parse_bytes(b"\x1b[200~first\x1b[13;28;13;", true);
+    events.extend(converter.parse_bytes(b"1;0;1_\x1b[13;28;13;0;0;1_\x1b[13;28;13;1;0;1_", true));
+    events.extend(converter.parse_bytes(b"\x1b[13;28;13;0;0;1_  third\x1b[201~", false));
+    assert!(matches!(events.as_slice(), [Event::Paste(_)]));
+    for event in events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+    }
+
+    assert_eq!(app.composer.prompt, "first\n\n  third");
+    assert_eq!(app.composer.cursor, app.composer.prompt.len());
+    assert_eq!(app.composer.collapsed_pastes.len(), 1);
+    assert!(render_to_text(&mut app, 100, 20).contains("[3 lines pasted]"));
+    assert!(app.active_tasks.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_composer_paste_only_decodes_complete_escaped_enter_pairs() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.handle_composer_paste(concat!(
+        "α\r\n\tβ\r\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_\n🦀",
+        "[13;28;13;1;0;1_[13;28;13;0;0;1_",
+        "\x1b[13;28;13;1;0;1_\x1b[31m",
+    ));
+
+    assert_eq!(
+        app.composer.prompt,
+        "α\n\tβ\n\n\n🦀[13;28;13;1;0;1_[13;28;13;0;0;1_[13;28;13;1;0;1_[31m"
+    );
+    assert_eq!(app.composer.cursor, app.composer.prompt.len());
+    assert!(render_to_text(&mut app, 100, 20).contains("[5 lines pasted]"));
+    assert!(app.active_tasks.is_empty());
+}
+
 #[test]
 fn windows_vt_bracketed_paste_split_across_reads_stays_one_paste() {
     let mut converter = WindowsVtInputConverter::new();

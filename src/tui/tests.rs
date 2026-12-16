@@ -49657,7 +49657,10 @@ fn codex_session_start_params_default_to_implement_effort() {
     let thread_params = codex_session_thread_start_params(&root, &options);
     let turn_params = codex_session_turn_start_params(&root, &options, "thread_fake").unwrap();
 
-    assert!(thread_params.get("config").is_none());
+    assert_eq!(
+        thread_params["config"]["model_reasoning_effort"],
+        turn_params["effort"]
+    );
     assert!(thread_params.get("reasoningEffort").is_none());
     assert!(turn_params.get("reasoningEffort").is_none());
     assert_eq!(turn_params["effort"], "high");
@@ -49722,14 +49725,12 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let review_thread = codex_session_thread_start_params(&root, &review);
 
     let review_turn = codex_session_turn_start_params(&root, &review, "thread_fake").unwrap();
-    for thread in [plan_thread, review_thread] {
-        assert!(thread.get("config").is_none());
-        assert!(thread.get("reasoningEffort").is_none());
-    }
-    for (turn, mode, effort) in [
-        (plan_turn, "plan", "xhigh"),
-        (review_turn, "default", "medium"),
+    for (thread, turn, mode, effort) in [
+        (plan_thread, plan_turn, "plan", "xhigh"),
+        (review_thread, review_turn, "default", "medium"),
     ] {
+        assert!(thread.get("reasoningEffort").is_none());
+        assert_eq!(thread["config"]["model_reasoning_effort"], effort);
         assert_eq!(turn["effort"], effort);
         assert_eq!(turn["collaborationMode"]["mode"], mode);
         assert_eq!(
@@ -55013,14 +55014,15 @@ async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start(
         let params = &request["params"];
         assert_eq!(params["model"], if index < 2 { "old" } else { "new" });
         assert!(params.get("reasoningEffort").is_none());
-        assert!(params.get("config").is_none());
-        if request["method"] == "turn/start" {
+        let effort = if index < 2 { "medium" } else { "xhigh" };
+        if index % 2 == 0 {
+            assert_eq!(params["config"]["model_reasoning_effort"], effort);
+        } else {
+            assert_eq!(request["method"], "turn/start");
+            assert!(params.get("config").is_none());
             let mode = &params["collaborationMode"];
             assert_eq!(mode["mode"], if index == 1 { "plan" } else { "default" });
-            assert_eq!(
-                params["effort"],
-                if index == 1 { "medium" } else { "xhigh" }
-            );
+            assert_eq!(params["effort"], effort);
             assert_eq!(mode["settings"]["reasoning_effort"], params["effort"]);
             assert_eq!(mode["settings"]["model"], params["model"]);
         }

@@ -442,7 +442,7 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
             assert_eq!(prompts[0]["params"]["model"], "gpt-5.3-codex");
             assert_eq!(prompts[1]["params"]["model"], "gpt-6.3-astra");
             assert!(requests.iter().all(|r| r["method"] != "config/read"));
-            let speeds = requests
+            let calls = requests
                 .iter()
                 .filter(|r| {
                     matches!(
@@ -450,6 +450,20 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
                         Some("thread/start" | "thread/resume" | "turn/start")
                     )
                 })
+                .collect::<Vec<_>>();
+            // The expired resume and its replacement both belong to the first turn.
+            assert_eq!(calls[0]["method"], "thread/resume");
+            assert_eq!(calls[1]["method"], "thread/start");
+            for (thread, turn) in [(0, 2), (1, 2), (3, 4), (5, 6)] {
+                let config = &calls[thread]["params"]["config"];
+                let params = &calls[turn]["params"];
+                let settings = &params["collaborationMode"]["settings"];
+                let effort = params["effort"].as_str().unwrap();
+                assert_eq!(config["model_reasoning_effort"], effort);
+                assert_eq!(settings["reasoning_effort"], effort);
+            }
+            let speeds = calls
+                .iter()
                 .map(|r| r["params"].get("serviceTier").unwrap().clone())
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -701,6 +715,42 @@ fn antigravity_observed_label_becomes_base_model_and_effort() {
     let options = app.composer.active_target_config();
     assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
     assert_eq!(options.effort.as_deref(), Some("High"));
+}
+
+#[tokio::test]
+async fn thread_effort_rejection_stops_chat_without_retry_or_replacement() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for method in ["thread/start", "thread/resume"] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut options = codex_launch_options("test");
+        options.harness_options.model = Some("reject-effort".into());
+        options.harness_options.effort = Some("medium".into());
+        if method == "thread/resume" {
+            let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
+            app.continue_ask(id);
+            let tab = app.active_tab_id().unwrap();
+            app.codex_session_tab_mut_by_id(tab).unwrap().thread_id = Some("saved".into());
+            app.submit_focused_codex_session_turn(options, &tx);
+        } else {
+            app.open_native_chat(InteractiveHarness::Codex, options, &tx, None);
+        }
+        let tab = app.active_tab_id().unwrap();
+        while codex_session_tab_ref(&app, tab).status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+        }
+        let error = app.error_message.unwrap();
+        assert!(error.contains("unsupported effort"), "{error}");
+        assert!(error.contains("reject-effort") && error.contains("medium"));
+        assert!(!error.contains("hidden"));
+        let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        assert_eq!(log.matches(method).count(), 1);
+        let starts = log.matches("thread/start").count();
+        assert_eq!(starts + log.matches("thread/resume").count(), 1);
+        assert!(!log.contains("turn/start"));
+    }
 }
 
 #[tokio::test]

@@ -89,7 +89,20 @@ Model discovery checks `serviceTiers` independently for Fast (`fast` or `priorit
 
 Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask, Plan, and Review default to `xhigh` effort, and Implement defaults to `high`.
 
-Every Codex `turn/start` sends `effort` and the same value in `collaborationMode.settings.reasoning_effort`. The settings include the selected model and null `developer_instructions` for built-in instructions. Workflow Plan uses native `plan` mode. All other roles explicitly select `default`. The same contract applies to question continuations, retries, rework, resumed tasks and pooled workers. Codex CLI 0.177.4 ignored thread `config.collaborationMode` and the turn parameter `reasoningEffort`. A legacy standalone Medium request ran at High. A legacy workflow xhigh request also carried the selection in its turn collaboration settings and ran at xhigh. In read-only Astra probes with a High thread default, the corrected Plan turn ran at Medium and a resumed Default turn ran at xhigh without configuration warnings.
+Forgra resolves reasoning effort for the upcoming turn and sends the same value in all four places. For example, a selection of `xhigh` produces these parameters.
+
+| RPC | Parameter | Value |
+| --- | --- | --- |
+| `thread/start` | `config.model_reasoning_effort` | `xhigh` |
+| `thread/resume` | `config.model_reasoning_effort` | `xhigh` |
+| `turn/start` | `effort` | `xhigh` |
+| `turn/start` | `collaborationMode.settings.reasoning_effort` | `xhigh` |
+
+Collaboration settings include the selected model and null `developer_instructions` for built-in instructions. Workflow Plan uses native `plan` mode. All other roles explicitly select `default`. The same contract applies to question continuations, queued follow-ups, retries, rework, resumed tasks and pooled workers.
+
+If Codex rejects the thread configuration, Forgra stops and reports the requested model, effort and redacted provider error. It never downgrades the effort, retries without the setting or replaces a thread to bypass a rejection. When a saved Ask thread is unavailable, its replacement receives the same resolved effort.
+
+In a read-only Astra probe with Codex CLI 0.177.4, Plan ran at `medium` and Default ran at `xhigh` on the same resumed thread without configuration warnings. The resume response still reported `medium`, even though the second turn recorded `xhigh`.
 
 Forgra checks explicit efforts against the target repository's model catalog, including when queue Git and conflict resolution run in isolated rehearsal directories. An unadvertised effort produces a warning and is sent unchanged. A confirmed mismatch also warns and preserves the result without retrying.
 

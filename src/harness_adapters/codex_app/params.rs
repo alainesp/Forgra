@@ -38,6 +38,7 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
         "ephemeral": !request.execution.workspace.retain_thread,
         "threadSource": "forgra",
     });
+    crate::codex_app_server::effort::configure_thread(&mut params, request.codex_effort());
     if let Some(model) = request.options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }

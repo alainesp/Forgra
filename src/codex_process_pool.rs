@@ -1252,6 +1252,11 @@ fn main() {
             let reply=match method.as_str() {
                 "initialize" if args[0]=="acp"=>"{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}",
                 "thread/resume" if line.contains("vanished") => return,
+                "thread/start" | "thread/resume" if line.contains("reject-effort") => {
+                    writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-32602,\"message\":\"unsupported effort token=hidden\"}}}}").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
                 "thread/resume" if line.contains("reject-speed") => {
                     writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-32602,\"message\":\"unsupported serviceTier\"}}}}").unwrap();
                     stdout.flush().unwrap();

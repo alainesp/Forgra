@@ -213,6 +213,13 @@ async fn start_codex_app_server_turn(
             CODEX_APP_SERVER_METHOD_TIMEOUT,
         )
         .await
+        .map_err(|error| {
+            effort::failure(
+                error,
+                request.options.model.as_deref(),
+                request.codex_effort(),
+            )
+        })
         .context("starting Codex app-server thread")?;
     let thread_id = thread_id_from_start_response(&thread)?;
     let mut actual_invocation = actual_invocation_from_thread_start(&thread);

@@ -5,6 +5,10 @@ use crate::harness_catalog::load_tui_model_catalog;
 use crate::log_redaction::redact_secrets;
 use crate::workflows::types::HarnessKind;
 
+pub(crate) fn configure_thread(params: &mut Value, effort: &str) {
+    params["config"]["model_reasoning_effort"] = json!(effort);
+}
+
 pub(crate) fn configure(params: &mut Value, model: Option<&str>, effort: &str, mode: &str) {
     params["effort"] = json!(effort);
     params["collaborationMode"] = json!({
@@ -158,6 +162,14 @@ pub(crate) fn mismatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_effort_preserves_other_config() {
+        let mut params = json!({"config":{"other":true,"model_reasoning_effort":"low"}});
+        configure_thread(&mut params, "high");
+        assert_eq!(params["config"]["other"], true);
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+    }
 
     #[test]
     fn effort_failure_retains_context_without_secrets() {

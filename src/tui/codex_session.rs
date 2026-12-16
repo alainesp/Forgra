@@ -2296,6 +2296,7 @@ async fn run_codex_session_turn(
             params["sandbox"] = json!("read-only");
             params["approvalPolicy"] = json!("never");
         }
+        effort::configure_thread(&mut params, codex_session_effort(&options));
         match client
             .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
             .await
@@ -2315,13 +2316,13 @@ async fn run_codex_session_turn(
             {
                 Some((thread_id, response))
             }
-            Err(error) if ask.is_none() => return Err(error),
             Err(error)
-                if error
-                    .downcast_ref::<crate::codex_app_server::CodexAppServerMethodRejected>()
-                    .is_some_and(|rejection| !rejection.thread_unavailable) =>
+                if ask.is_none()
+                    || error
+                        .downcast_ref::<crate::codex_app_server::CodexAppServerMethodRejected>()
+                        .is_some_and(|rejection| !rejection.thread_unavailable) =>
             {
-                return Err(error);
+                return Err(codex_thread_failure(error, &options));
             }
             _ => {
                 // Discard workers with a poisoned connection or a mismatched
@@ -2351,7 +2352,8 @@ async fn run_codex_session_turn(
         }
         let thread = client
             .thread_start(params, CODEX_SESSION_METHOD_TIMEOUT)
-            .await?;
+            .await
+            .map_err(|error| codex_thread_failure(error, &options))?;
         let id = thread
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -3126,6 +3128,14 @@ async fn ask_codex_session_question(
     }
 }
 
+fn codex_thread_failure(error: anyhow::Error, options: &InteractiveLaunchOptions) -> anyhow::Error {
+    effort::failure(
+        error,
+        options.harness_options.model.as_deref(),
+        codex_session_effort(options),
+    )
+}
+
 pub(super) fn codex_session_thread_start_params(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,
@@ -3141,6 +3151,7 @@ pub(super) fn codex_session_thread_start_params(
     if let Some(model) = options.harness_options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }
+    effort::configure_thread(&mut params, codex_session_effort(options));
     params["serviceTier"] = options.harness_options.codex_speed().wire_value();
     params
 }

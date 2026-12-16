@@ -114,6 +114,7 @@ mod tests {
         CodexAppHeartbeatReadError,
         CodexAppHeartbeatSystemErrorRestart,
         CodexAppContextCompaction,
+        CodexAppThreadEffortError,
         CodexAppEffortError,
         CodexAppEffortMissing,
         CodexAppEffortMismatch,
@@ -165,6 +166,7 @@ mod tests {
                     "codex-app-heartbeat-system-error-restart"
                 }
                 Self::CodexAppContextCompaction => "codex-app-context-compaction",
+                Self::CodexAppThreadEffortError => "codex-app-thread-effort-error",
                 Self::CodexAppEffortError => "codex-app-effort-error",
                 Self::CodexAppEffortMissing => "codex-app-effort-missing",
                 Self::CodexAppEffortMismatch => "codex-app-effort-mismatch",
@@ -736,7 +738,10 @@ mod tests {
         let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
         assert!(thread_params.get("reasoningEffort").is_none());
-        assert!(thread_params.get("config").is_none());
+        assert_eq!(
+            thread_params["config"]["model_reasoning_effort"],
+            turn_params["effort"]
+        );
         assert!(turn_params.get("reasoningEffort").is_none());
         assert_eq!(turn_params["effort"], json!("high"));
         assert_eq!(
@@ -825,6 +830,7 @@ mod tests {
     #[tokio::test]
     async fn codex_effort_provider_results() {
         for mode in [
+            ShimMode::CodexAppThreadEffortError,
             ShimMode::CodexAppEffortError,
             ShimMode::CodexAppEffortMissing,
             ShimMode::CodexAppEffortMismatch,
@@ -846,7 +852,7 @@ mod tests {
             )
             .await;
             match mode {
-                ShimMode::CodexAppEffortError => {
+                ShimMode::CodexAppThreadEffortError | ShimMode::CodexAppEffortError => {
                     let error = format!("{:#}", result.unwrap_err());
                     assert!(error.contains("unsupported effort"), "{error}");
                     assert!(error.contains("codex-model") && error.contains("medium"));
@@ -953,7 +959,10 @@ mod tests {
 
             assert_eq!(thread_params["ephemeral"], true, "{role:?}");
             assert!(thread_params.get("reasoningEffort").is_none());
-            assert!(thread_params.get("config").is_none());
+            assert_eq!(
+                thread_params["config"]["model_reasoning_effort"],
+                turn_params["effort"]
+            );
             assert!(turn_params.get("reasoningEffort").is_none());
             assert_eq!(turn_params["effort"], json!("medium"));
             assert_eq!(
@@ -1006,7 +1015,10 @@ mod tests {
             let turn_params = codex_turn_start_params(&request, "thread_fake", input);
 
             assert!(thread_params.get("reasoningEffort").is_none());
-            assert!(thread_params.get("config").is_none());
+            assert_eq!(
+                thread_params["config"]["model_reasoning_effort"],
+                turn_params["effort"]
+            );
             assert!(turn_params.get("reasoningEffort").is_none());
             assert_eq!(turn_params["effort"], json!(expected_effort));
             assert_eq!(
@@ -1527,6 +1539,7 @@ mod tests {
             PermissionPosture::ReadOnly,
             StepArtifactFormat::Json,
         );
+        second.options.effort = Some("medium".into());
         second.execution.workspace.codex_process_owner = Some(owner.clone());
         let second = codex.execute(second).await.unwrap();
 

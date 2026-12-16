@@ -272,6 +272,7 @@ fn run_fake_codex_app_server(mode: &str) {
     let mut pending_user_input = false;
     let mut pending_permissions_approval = false;
     let mut pending_mcp_elicitation = false;
+    let mut thread_effort = None;
     let mut turn_start_count = 0_u32;
     let mut limit_reads = 0;
     let mut interrupted = false;
@@ -349,6 +350,12 @@ fn run_fake_codex_app_server(mode: &str) {
                 continue;
             }
             assert!(!line.contains("collaborationMode"));
+            thread_effort = json_string_field(&line, "model_reasoning_effort");
+            if mode == "codex-app-thread-effort-error" {
+                writeln!(stdout, "{{\"id\":{},\"error\":{{\"code\":-32602,\"message\":\"unsupported effort at thread start\"}}}}", id).unwrap();
+                stdout.flush().unwrap();
+                continue;
+            }
             let requested_effort_json = json_string("high");
             let requested_service_tier_json = requested_service_tier_json(&line);
             writeln!(
@@ -499,6 +506,7 @@ fn run_fake_codex_app_server(mode: &str) {
                 write_async_plan_turn(mode, turn_start_count, &line, interrupted);
             }
             let requested_effort = json_string_field(&line, "effort").expect("turn effort");
+            assert_eq!(thread_effort.as_ref(), Some(&requested_effort));
             assert!(!line.contains("\"reasoningEffort\""));
             assert_eq!(
                 json_string_field(&line, "reasoning_effort"),

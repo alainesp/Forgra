@@ -1019,6 +1019,11 @@ pub fn real_github_api() -> Result<SharedGitHubApi> {
 }
 
 #[cfg(test)]
+pub(crate) fn empty_github_api() -> SharedGitHubApi {
+    Arc::new(tests::FakeGitHubApi::default())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::artifacts::read_json;
@@ -1032,7 +1037,7 @@ mod tests {
     use std::thread;
 
     #[derive(Default)]
-    struct FakeGitHubApi {
+    pub(super) struct FakeGitHubApi {
         issues: Vec<GitHubIssue>,
         created_issues: Mutex<Vec<CreateGitHubIssueRequest>>,
         pull_requests: Mutex<Vec<GitHubPullRequest>>,

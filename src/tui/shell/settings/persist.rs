@@ -103,36 +103,29 @@ impl TuiApp {
         Self::speed_entries(&self.model_catalog, profile.model.as_deref(), None)
     }
 
-    pub(in crate::tui) fn apply_github_settings_field(
-        &mut self,
+    pub(super) fn edited_github_settings(
+        &self,
         field: GitHubSettingsField,
         value: String,
-    ) -> Result<()> {
-        if !self.ensure_workspace_owner("update GitHub settings") {
-            return Ok(());
-        }
+    ) -> Result<GitHubSettings> {
+        let mut settings = self.github_settings.clone();
         match field {
             GitHubSettingsField::Repo => {
-                self.github_settings.repo = normalized_optional_value(Some(&value))
+                settings.repo = normalized_optional_value(Some(&value))
                     .map(|repo| GitHubRepo::parse(&repo))
                     .transpose()?;
             }
             GitHubSettingsField::AutoStartLabel => {
-                self.github_settings.auto_start_label = normalized_optional_value(Some(&value));
-            }
-            GitHubSettingsField::DefaultWorkflow => {
-                self.github_settings.default_workflow_id = normalized_optional_value(Some(&value))
-                    .unwrap_or_else(|| GitHubSettings::default().default_workflow_id);
+                settings.auto_start_label = normalized_optional_value(Some(&value));
             }
             GitHubSettingsField::CreateLabels => {
-                self.github_settings.default_issue_create_labels =
-                    parse_github_create_label_text(&value);
+                settings.default_issue_create_labels = parse_github_create_label_text(&value);
             }
             GitHubSettingsField::PrBase => {
-                self.github_settings.pr_base_branch = normalized_optional_value(Some(&value));
+                settings.pr_base_branch = normalized_optional_value(Some(&value));
             }
         }
-        Ok(())
+        Ok(settings)
     }
 
     pub(in crate::tui) fn toggle_remote_push_after_task_delivery(&mut self) {
@@ -242,35 +235,44 @@ impl TuiApp {
         if !self.ensure_workspace_owner("update GitHub settings") {
             return;
         }
-        self.github_settings.enabled = !self.github_settings.enabled;
-        self.persist_github_settings("GitHub sync");
+        let mut settings = self.github_settings.clone();
+        settings.enabled = !settings.enabled;
+        self.persist_github_settings("GitHub integration", &settings);
     }
 
-    pub(in crate::tui) fn toggle_github_pr_mode(&mut self) {
+    pub(super) fn persist_github_settings(
+        &mut self,
+        label: &str,
+        settings: &GitHubSettings,
+    ) -> bool {
         if !self.ensure_workspace_owner("update GitHub settings") {
-            return;
+            return false;
         }
-        self.github_settings.pr_mode = match self.github_settings.pr_mode {
-            GitHubPrMode::DirectApply => GitHubPrMode::PullRequest,
-            GitHubPrMode::PullRequest => GitHubPrMode::DirectApply,
-        };
-        self.persist_github_settings("GitHub PR mode");
-    }
-
-    pub(in crate::tui) fn persist_github_settings(&mut self, label: &str) {
-        if !self.ensure_workspace_owner("update GitHub settings") {
-            return;
-        }
-        match save_github_settings(&self.state_dir, &self.github_settings) {
+        match save_github_settings(&self.state_dir, settings) {
             Ok(()) => {
-                if let Ok(settings) = load_github_settings(&self.state_dir) {
-                    self.github_settings = settings;
+                match load_connector_config_projection(&self.state_dir).and_then(|projection| {
+                    let settings = crate::github::github_settings_from_connector_config(
+                        projection.config.clone(),
+                    )?;
+                    Ok((projection, settings))
+                }) {
+                    Ok((projection, settings)) => {
+                        self.connector_config_projection.publish_now(projection);
+                        self.github_settings = settings;
+                    }
+                    Err(error) => {
+                        self.error_message =
+                            Some(format!("GitHub settings reload failed: {error:#}"));
+                        return false;
+                    }
                 }
                 self.config_warning = None;
                 self.status_message = Some(format!("{label} updated"));
+                true
             }
             Err(error) => {
                 self.error_message = Some(format!("TUI config save failed: {error:#}"));
+                false
             }
         }
     }

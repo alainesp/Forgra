@@ -1,6 +1,7 @@
 use super::*;
 
 mod catalog;
+mod github_page;
 mod input;
 mod persist;
 mod popover;

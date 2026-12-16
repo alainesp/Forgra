@@ -33,12 +33,6 @@ const SETTINGS_APPROVAL_ENTRIES: [ApprovalPolicy; 3] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum SettingsActionSection {
-    Preferences,
-    Git,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum SettingsActionSlot {
     Full,
     Left,
@@ -48,88 +42,29 @@ pub(in crate::tui) enum SettingsActionSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsActionDescriptor {
     pub(in crate::tui) action: SettingsAction,
-    pub(in crate::tui) section: SettingsActionSection,
     pub(in crate::tui) visual_row: u16,
     pub(in crate::tui) slot: SettingsActionSlot,
 }
 
-const SETTINGS_ACTION_DESCRIPTORS: [SettingsActionDescriptor; 13] = [
+const SETTINGS_ACTION_DESCRIPTORS: [SettingsActionDescriptor; 4] = [
     SettingsActionDescriptor {
         action: SettingsAction::MaxActiveTasks,
-        section: SettingsActionSection::Preferences,
         visual_row: 0,
         slot: SettingsActionSlot::Full,
     },
     SettingsActionDescriptor {
         action: SettingsAction::DashboardTaskAge,
-        section: SettingsActionSection::Preferences,
         visual_row: 1,
         slot: SettingsActionSlot::Full,
     },
     SettingsActionDescriptor {
         action: SettingsAction::RerunOnboarding,
-        section: SettingsActionSection::Preferences,
         visual_row: 2,
         slot: SettingsActionSlot::Left,
     },
     SettingsActionDescriptor {
         action: SettingsAction::LabelDefinitions,
-        section: SettingsActionSection::Preferences,
         visual_row: 2,
-        slot: SettingsActionSlot::Right,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitRemotePushAfterTaskDelivery,
-        section: SettingsActionSection::Git,
-        visual_row: 0,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubEnabled,
-        section: SettingsActionSection::Git,
-        visual_row: 1,
-        slot: SettingsActionSlot::Left,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubSyncNow,
-        section: SettingsActionSection::Git,
-        visual_row: 1,
-        slot: SettingsActionSlot::Right,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubRepo,
-        section: SettingsActionSection::Git,
-        visual_row: 2,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubAutoStartLabel,
-        section: SettingsActionSection::Git,
-        visual_row: 3,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubDefaultWorkflow,
-        section: SettingsActionSection::Git,
-        visual_row: 4,
-        slot: SettingsActionSlot::Left,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubCreateLabels,
-        section: SettingsActionSection::Git,
-        visual_row: 4,
-        slot: SettingsActionSlot::Right,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubPrMode,
-        section: SettingsActionSection::Git,
-        visual_row: 5,
-        slot: SettingsActionSlot::Left,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::GitHubPrBase,
-        section: SettingsActionSection::Git,
-        visual_row: 5,
         slot: SettingsActionSlot::Right,
     },
 ];
@@ -185,19 +120,12 @@ pub(in crate::tui) fn settings_action_index(action: SettingsAction) -> Option<us
         .position(|descriptor| descriptor.action == action)
 }
 
-pub(in crate::tui) fn settings_panel_display_rows(section: SettingsActionSection) -> u16 {
+pub(in crate::tui) fn settings_action_panel_height() -> u16 {
     SETTINGS_ACTION_DESCRIPTORS
         .iter()
-        .filter(|descriptor| descriptor.section == section)
-        .map(|descriptor| descriptor.visual_row.saturating_add(1))
+        .map(|d| d.visual_row + 3)
         .max()
         .unwrap_or(0)
-}
-
-pub(in crate::tui) fn settings_action_panel_height() -> u16 {
-    settings_panel_display_rows(SettingsActionSection::Preferences)
-        .max(settings_panel_display_rows(SettingsActionSection::Git))
-        .saturating_add(2)
 }
 
 pub(in crate::tui) fn settings_cell(
@@ -396,12 +324,12 @@ pub(in crate::tui) fn github_repo_label(settings: &GitHubSettings) -> String {
         .repo
         .as_ref()
         .map(GitHubRepo::slug)
-        .unwrap_or_else(|| "origin".to_owned())
+        .unwrap_or_else(|| "From origin".to_owned())
 }
 
 pub(in crate::tui) fn github_create_labels_label(settings: &GitHubSettings) -> String {
     if settings.default_issue_create_labels.is_empty() {
-        "none".to_owned()
+        "None".to_owned()
     } else {
         settings.default_issue_create_labels.join(", ")
     }
@@ -425,18 +353,17 @@ pub(in crate::tui) fn parse_github_create_label_text(text: &str) -> Vec<String> 
 
 pub(in crate::tui) fn github_pr_mode_label(mode: GitHubPrMode) -> &'static str {
     match mode {
-        GitHubPrMode::DirectApply => "direct apply",
-        GitHubPrMode::PullRequest => "PR branch",
+        GitHubPrMode::DirectApply => "Current branch",
+        GitHubPrMode::PullRequest => "Pull request",
     }
 }
 
 pub(in crate::tui) fn github_settings_field_title(field: GitHubSettingsField) -> &'static str {
     match field {
-        GitHubSettingsField::Repo => "GitHub repo",
-        GitHubSettingsField::AutoStartLabel => "GitHub auto-start label",
-        GitHubSettingsField::DefaultWorkflow => "GitHub default workflow",
-        GitHubSettingsField::CreateLabels => "GitHub create labels",
-        GitHubSettingsField::PrBase => "GitHub PR base",
+        GitHubSettingsField::Repo => "Repository",
+        GitHubSettingsField::AutoStartLabel => "Auto-start label",
+        GitHubSettingsField::CreateLabels => "Labels for new issues",
+        GitHubSettingsField::PrBase => "PR base branch",
     }
 }
 
@@ -446,7 +373,6 @@ pub(in crate::tui) fn github_settings_field_placeholder(
     match field {
         GitHubSettingsField::Repo => Some("owner/repo, blank uses origin"),
         GitHubSettingsField::AutoStartLabel => Some("GitHub label, blank disables auto-start"),
-        GitHubSettingsField::DefaultWorkflow => Some("plan_implement_review"),
         GitHubSettingsField::CreateLabels => Some("triage, forgra"),
         GitHubSettingsField::PrBase => Some("blank uses repo default"),
     }

@@ -85,6 +85,9 @@ impl SettingsColumn {
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) page: SettingsPage,
+    pub(in crate::tui) github_index: usize,
+    pub(in crate::tui) github_scroll: usize,
+    pub(in crate::tui) github_help_scroll: usize,
     pub(in crate::tui) selection: SettingsSelection,
     pub(in crate::tui) selected_column: SettingsColumn,
     pub(in crate::tui) popover: Option<SettingsPopover>,
@@ -95,6 +98,9 @@ impl Default for SettingsState {
     fn default() -> Self {
         Self {
             page: SettingsPage::General,
+            github_index: 0,
+            github_scroll: 0,
+            github_help_scroll: 0,
             selection: SettingsSelection::Role(0),
             selected_column: SettingsColumn::Harness,
             popover: None,
@@ -106,6 +112,7 @@ impl Default for SettingsState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum SettingsPage {
     General,
+    GitHub,
     Prompts,
 }
 
@@ -181,7 +188,7 @@ pub(in crate::tui) enum PromptSettingsConfirmation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum PromptSettingsContinuation {
-    GeneralPage,
+    Page(SettingsPage),
     ActivateTab(u64),
     OpenCore(MainView),
     CloseTab(u64),
@@ -277,6 +284,10 @@ pub(in crate::tui) enum SettingsPopover {
     LabelDefinitions {
         edit: DialogTextEditState,
     },
+    GitHubPicker {
+        action: SettingsAction,
+        selected: usize,
+    },
     GitHubText {
         field: GitHubSettingsField,
         edit: DialogTextEditState,
@@ -287,7 +298,6 @@ pub(in crate::tui) enum SettingsPopover {
 pub(in crate::tui) enum GitHubSettingsField {
     Repo,
     AutoStartLabel,
-    DefaultWorkflow,
     CreateLabels,
     PrBase,
 }

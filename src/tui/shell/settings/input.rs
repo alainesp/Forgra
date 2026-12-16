@@ -7,7 +7,7 @@ pub(in crate::tui) enum SettingsActionTrigger {
 }
 
 impl TuiApp {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(in crate::tui) fn handle_settings_key(&mut self, key: KeyEvent) {
         let (app_tx, _) = mpsc::unbounded_channel();
         self.handle_settings_key_with_tx(key, &app_tx);
@@ -28,6 +28,9 @@ impl TuiApp {
         }
         match key.code {
             KeyCode::Char('p') => self.open_prompt_settings(),
+            KeyCode::Char('h') => self.settings.page = SettingsPage::GitHub,
+            KeyCode::Char('g') => self.settings.page = SettingsPage::General,
+            _ if self.settings.page == SettingsPage::GitHub => self.github_key(key.code, app_tx),
             KeyCode::Down => {
                 self.settings.selection = next_settings_selection(self.settings.selection);
             }
@@ -80,7 +83,11 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         trigger: SettingsActionTrigger,
     ) {
-        self.settings.selection = SettingsSelection::Action(action);
+        if self.settings.page == SettingsPage::GitHub {
+            self.select_github_action(action);
+        } else {
+            self.settings.selection = SettingsSelection::Action(action);
+        }
         if let Some(owner_action) = settings_owner_action(action, trigger)
             && !self.ensure_workspace_owner(owner_action)
         {
@@ -113,12 +120,12 @@ impl TuiApp {
                 self.open_github_settings_popover(GitHubSettingsField::AutoStartLabel);
             }
             SettingsAction::GitHubDefaultWorkflow => {
-                self.open_github_settings_popover(GitHubSettingsField::DefaultWorkflow);
+                self.open_github_picker(action);
             }
             SettingsAction::GitHubCreateLabels => {
                 self.open_github_settings_popover(GitHubSettingsField::CreateLabels);
             }
-            SettingsAction::GitHubPrMode => self.toggle_github_pr_mode(),
+            SettingsAction::GitHubPrMode => self.open_github_picker(action),
             SettingsAction::GitHubPrBase => {
                 self.open_github_settings_popover(GitHubSettingsField::PrBase);
             }
@@ -189,6 +196,9 @@ impl TuiApp {
             return;
         };
         match popover {
+            SettingsPopover::GitHubPicker { action, selected } => {
+                self.github_picker_key(action, selected, key.code)
+            }
             SettingsPopover::Harness { mut selected } => {
                 let role = self.selected_settings_role();
                 let profile = self.effective_role_profile(role);
@@ -461,9 +471,15 @@ impl TuiApp {
                                 Some(SettingsPopover::GitHubText { field, edit });
                             return;
                         }
-                        match self.apply_github_settings_field(field, edit.trimmed_text()) {
-                            Ok(()) => {
-                                self.persist_github_settings(github_settings_field_title(field))
+                        match self.edited_github_settings(field, edit.trimmed_text()) {
+                            Ok(settings) => {
+                                if !self.persist_github_settings(
+                                    github_settings_field_title(field),
+                                    &settings,
+                                ) {
+                                    self.settings.popover =
+                                        Some(SettingsPopover::GitHubText { field, edit });
+                                }
                             }
                             Err(error) => {
                                 self.error_message =
@@ -496,7 +512,7 @@ fn settings_owner_action(
         SettingsAction::GitHubEnabled | SettingsAction::GitHubPrMode => {
             Some("update GitHub settings")
         }
-        SettingsAction::GitHubSyncNow => Some("sync GitHub issues"),
+        SettingsAction::GitHubSyncNow => Some("sync trackers"),
         _ => None,
     }
 }

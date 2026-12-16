@@ -95,6 +95,21 @@ impl TuiApp {
         if self.handle_recovery_key(key) {
             return Ok(false);
         }
+        if self.focus_pane == FocusPane::Main
+            && self.active_core_view() == Some(MainView::Settings)
+            && matches!(key.code, KeyCode::Char(_))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && (self.settings.popover.is_some()
+                || self.settings.page == SettingsPage::Prompts
+                    && (self.settings.prompts.search_editing
+                        || self.settings.prompts.region == PromptSettingsRegion::Editor
+                        || self.settings.prompts.confirmation.is_some()))
+        {
+            self.handle_settings_key_with_tx(key, app_tx);
+            return Ok(false);
+        }
         let shortcut_context = if self.active_terminal_tab_is_running() {
             ShellShortcutContext::RunningTerminal
         } else {
@@ -1627,6 +1642,17 @@ impl TuiApp {
                     }
                 }
             }
+            PopoverHitKind::GitHubOption(index) => {
+                if let Some(SettingsPopover::GitHubPicker { selected, .. }) =
+                    &mut self.settings.popover
+                {
+                    *selected = index;
+                    self.handle_settings_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
             PopoverHitKind::SettingsHarnessEntry(index) => {
                 self.settings.popover = Some(SettingsPopover::Harness { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1832,6 +1858,7 @@ impl TuiApp {
                 self.settings.selected_column = column;
                 self.open_settings_popover_for_column();
             }
+            MainContentHitKind::GitHubLabel(index) => self.select_github_index(index),
             MainContentHitKind::SettingsAction(action) => {
                 self.dispatch_settings_action(action, app_tx, SettingsActionTrigger::Mouse);
             }
@@ -1931,6 +1958,12 @@ impl TuiApp {
                 }
                 MainView::Queue => {
                     self.move_queue_selection(delta);
+                }
+                MainView::Settings
+                    if self.settings.page == SettingsPage::GitHub
+                        && self.settings.popover.is_none() =>
+                {
+                    self.move_github_selection(delta)
                 }
                 MainView::Doctor | MainView::Settings => {}
             },

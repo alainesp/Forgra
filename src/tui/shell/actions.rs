@@ -501,6 +501,15 @@ impl TuiApp {
         self.start_tracker_sync_worker(app_tx, Some(connector_ids))
     }
 
+    pub(in crate::tui) fn has_enabled_trackers(&self) -> bool {
+        self.connector_config_projection
+            .snapshot()
+            .config
+            .trackers
+            .values()
+            .any(|tracker| tracker.enabled)
+    }
+
     fn start_tracker_sync_worker(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -511,13 +520,7 @@ impl TuiApp {
         }
         let should_sync = match &connector_ids {
             Some(connector_ids) => !connector_ids.is_empty(),
-            None => self
-                .connector_config_projection
-                .snapshot()
-                .config
-                .trackers
-                .values()
-                .any(|tracker| tracker.enabled),
+            None => self.has_enabled_trackers(),
         };
         if self.github_sync_pending
             || !should_sync
@@ -534,8 +537,15 @@ impl TuiApp {
                     crate::connectors::sync_selected_trackers(&base, &connector_ids)
                         .map_err(|error| format!("{error:#}"))
                 } else {
-                    crate::connectors::sync_all_trackers(&base)
-                        .map_err(|error| format!("{error:#}"))
+                    #[cfg(test)]
+                    let result = crate::connectors::sync_all_trackers_with_apis(
+                        &base,
+                        Some(crate::github::empty_github_api()),
+                        None,
+                    );
+                    #[cfg(not(test))]
+                    let result = crate::connectors::sync_all_trackers(&base);
+                    result.map_err(|error| format!("{error:#}"))
                 }
             })
             .await

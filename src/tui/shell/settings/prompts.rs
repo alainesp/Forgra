@@ -203,8 +203,14 @@ impl TuiApp {
                     self.settings.prompts.region = PromptSettingsRegion::List;
                 }
             }
-            KeyCode::Char('g') if self.settings.prompts.region == PromptSettingsRegion::List => {
-                self.request_leave_prompt_settings();
+            KeyCode::Char('g' | 'h')
+                if self.settings.prompts.region == PromptSettingsRegion::List =>
+            {
+                self.request_leave_prompt_settings(if key.code == KeyCode::Char('h') {
+                    SettingsPage::GitHub
+                } else {
+                    SettingsPage::General
+                });
             }
             KeyCode::Tab => {
                 self.settings.prompts.region = self.settings.prompts.region.next();
@@ -246,10 +252,18 @@ impl TuiApp {
             );
             return;
         }
-        let status_height = 2;
+        let status = soft_wrap_line(&self.prompt_settings_status_line(), area.width);
+        let (min_content, status_height) = if self.settings.prompts.confirmation.is_some() {
+            (0, status.len() as u16)
+        } else {
+            (4, 2)
+        };
         let vertical = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(status_height)])
+            .constraints([
+                Constraint::Min(min_content),
+                Constraint::Length(status_height),
+            ])
             .split(area);
         let content = vertical[0];
         let wide = content.width >= 112 && content.height >= 14;
@@ -278,11 +292,7 @@ impl TuiApp {
                 }
             }
         }
-        frame.render_widget(
-            Paragraph::new(self.prompt_settings_status_line())
-                .block(panel_block("Prompt status", self.palette)),
-            vertical[1],
-        );
+        frame.render_widget(Paragraph::new(status), vertical[1]);
     }
 
     fn handle_prompt_list_key(&mut self, key: KeyEvent) {
@@ -399,14 +409,21 @@ impl TuiApp {
     ) {
         let mut tabs = vec![
             PromptTabSpec {
-                full: "General",
+                full: "General [g]",
                 compact: "Gen",
                 single: "G",
                 active: self.settings.page == SettingsPage::General,
                 kind: PromptHitKind::Page(SettingsPage::General),
             },
             PromptTabSpec {
-                full: "Prompts",
+                full: "Git & GitHub [h]",
+                compact: "Git",
+                single: "H",
+                active: self.settings.page == SettingsPage::GitHub,
+                kind: PromptHitKind::Page(SettingsPage::GitHub),
+            },
+            PromptTabSpec {
+                full: "Prompts [p]",
                 compact: "Prm",
                 single: "P",
                 active: self.settings.page == SettingsPage::Prompts,
@@ -457,10 +474,8 @@ impl TuiApp {
             kind: hit.kind,
         });
         match hit.kind {
-            PromptHitKind::Page(SettingsPage::General) => {
-                if self.settings.page == SettingsPage::Prompts {
-                    self.request_leave_prompt_settings();
-                }
+            PromptHitKind::Page(page @ (SettingsPage::General | SettingsPage::GitHub)) => {
+                self.request_leave_prompt_settings(page)
             }
             PromptHitKind::Page(SettingsPage::Prompts) => self.open_prompt_settings(),
             PromptHitKind::Region(region) => self.settings.prompts.region = region,
@@ -575,10 +590,9 @@ impl TuiApp {
                     PromptSettingsConfirmation::ResetCurrent => self.reset_current_prompt(),
                     PromptSettingsConfirmation::ResetCategory => self.reset_prompt_category(),
                     PromptSettingsConfirmation::ResetAll => self.reset_all_prompts(),
-                    PromptSettingsConfirmation::AbandonAndContinue(continuation) => {
-                        self.execute_prompt_settings_continuation(continuation);
-                        Ok(())
-                    }
+                    PromptSettingsConfirmation::AbandonAndContinue(continuation) => self
+                        .load_selected_prompt_draft(self.settings.prompts.selected)
+                        .map(|()| self.execute_prompt_settings_continuation(continuation)),
                     PromptSettingsConfirmation::SelectEntry(index) => {
                         self.load_selected_prompt_draft(index)
                     }
@@ -595,9 +609,9 @@ impl TuiApp {
         true
     }
 
-    fn request_leave_prompt_settings(&mut self) {
-        if !self.request_prompt_settings_continuation(PromptSettingsContinuation::GeneralPage) {
-            self.settings.page = SettingsPage::General;
+    fn request_leave_prompt_settings(&mut self, page: SettingsPage) {
+        if !self.request_prompt_settings_continuation(PromptSettingsContinuation::Page(page)) {
+            self.settings.page = page;
         }
     }
 
@@ -608,7 +622,7 @@ impl TuiApp {
         let active_settings = self
             .active_pane_tab()
             .is_some_and(|tab| matches!(tab.kind, MainTabKind::Core(MainView::Settings)));
-        if (active_settings || continuation == PromptSettingsContinuation::GeneralPage)
+        if (active_settings || matches!(continuation, PromptSettingsContinuation::Page(_)))
             && self.settings.page == SettingsPage::Prompts
             && self.settings.prompts.pending_family_draft()
         {
@@ -623,7 +637,7 @@ impl TuiApp {
     fn execute_prompt_settings_continuation(&mut self, continuation: PromptSettingsContinuation) {
         self.settings.page = SettingsPage::General;
         match continuation {
-            PromptSettingsContinuation::GeneralPage => {}
+            PromptSettingsContinuation::Page(page) => self.settings.page = page,
             PromptSettingsContinuation::ActivateTab(tab_id) => self.activate_tab_by_id(tab_id),
             PromptSettingsContinuation::OpenCore(view) => self.open_core_tab(view),
             PromptSettingsContinuation::CloseTab(tab_id) => self.close_tab_by_id(tab_id),
@@ -713,6 +727,7 @@ impl TuiApp {
     fn load_selected_prompt_draft(&mut self, index: usize) -> Result<()> {
         let entries = self.filtered_prompt_entries();
         let Some((_, entry)) = entries.get(index) else {
+            self.settings.prompts.last_edit = None;
             self.settings.prompts.selected = 0;
             self.settings.prompts.draft.clear();
             self.settings.prompts.source_template_hash.clear();
@@ -1015,7 +1030,8 @@ impl TuiApp {
         let Some(last_edit) = self.settings.prompts.last_edit else {
             return;
         };
-        if self.settings.prompts.external_conflict
+        if self.settings.prompts.confirmation.is_some()
+            || self.settings.prompts.external_conflict
             || self.settings.prompts.source_mixed
             || !self.settings.prompts.dirty()
             || last_edit.elapsed() < PROMPT_AUTOSAVE_DEBOUNCE
@@ -1833,16 +1849,16 @@ impl TuiApp {
 
     fn prompt_settings_status_line(&self) -> Line<'static> {
         let mut spans = vec![Span::styled(
-            "General | Prompts  g general  Tab region  Ctrl+S save  Ctrl+R reset  Alt+R category  R all",
+            "g General  h Git & GitHub  Tab region  Ctrl+S save  Ctrl+R reset  Alt+R category  R all",
             self.palette.muted_style(),
         )];
         if let Some(confirmation) = &self.settings.prompts.confirmation {
-            spans.push(Span::styled(
-                format!("  Confirm {}? y/n", prompt_confirmation_label(confirmation)),
+            return Line::styled(
+                format!("Confirm {}? y/n", prompt_confirmation_label(confirmation)),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         } else if self.settings.prompts.external_conflict {
             spans.push(Span::styled(
                 "  External change: l reload / o overwrite",
@@ -2877,7 +2893,11 @@ mod tests {
         app.settings.prompts.catalog = None;
         render_settings_for_test(&mut app, 9, 12, 17, 23);
         let hits = &app.layout.prompt_hits;
-        assert_eq!(hits.len(), 5);
+        assert_eq!(hits.len(), 6);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == PromptHitKind::Page(SettingsPage::GitHub))
+        );
         assert!(hits.iter().all(|hit| hit.pane_id == 17 && hit.tab_id == 23));
         assert!(
             hits.iter()
@@ -2987,6 +3007,30 @@ mod tests {
     }
 
     #[test]
+    fn prompt_abandon_to_github_prevents_debounced_save() {
+        let (_temp, root) = temp_git_repo();
+        let mut app = TuiApp::new(root).unwrap();
+        app.open_prompt_settings();
+        let original = app.settings.prompts.draft.clone();
+        app.insert_prompt_text(" local edit");
+        assert!(app.settings.prompts.validation_error.is_none());
+        app.request_leave_prompt_settings(SettingsPage::GitHub);
+        app.settings.prompts.last_edit = Some(Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
+        let text = render_prompt_settings_text(&mut app, 48, 16, 1, 1);
+        assert!(
+            text.contains("Confirm abandon pending family draft? y/n"),
+            "{text}"
+        );
+        assert!(app.settings.prompts.dirty());
+        app.handle_settings_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(app.settings.page, SettingsPage::GitHub);
+        app.open_prompt_settings();
+        assert!(app.settings.prompts.last_edit.is_none());
+        assert_eq!(app.settings.prompts.draft, original);
+        assert!(!app.settings.prompts.pending_family_draft());
+    }
+
+    #[test]
     fn prompt_row_clicks_use_guard_double_click_and_scrolled_mapping() {
         let (_temp, root) = temp_git_repo();
         let mut app = TuiApp::new(root.clone()).unwrap();
@@ -3021,9 +3065,20 @@ mod tests {
         assert_eq!(
             guarded.settings.prompts.confirmation,
             Some(PromptSettingsConfirmation::AbandonAndContinue(
-                PromptSettingsContinuation::GeneralPage
+                PromptSettingsContinuation::Page(SettingsPage::General)
             ))
         );
+        guarded.settings.prompts.confirmation = None;
+        guarded.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(guarded.settings.page, SettingsPage::Prompts);
+        assert_eq!(
+            guarded.settings.prompts.confirmation,
+            Some(PromptSettingsConfirmation::AbandonAndContinue(
+                PromptSettingsContinuation::Page(SettingsPage::GitHub)
+            ))
+        );
+        guarded.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(guarded.settings.page, SettingsPage::GitHub);
     }
 
     #[test]

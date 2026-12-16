@@ -6916,15 +6916,6 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::DashboardTaskAge,
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
-        SettingsAction::GitRemotePushAfterTaskDelivery,
-        SettingsAction::GitHubEnabled,
-        SettingsAction::GitHubSyncNow,
-        SettingsAction::GitHubRepo,
-        SettingsAction::GitHubAutoStartLabel,
-        SettingsAction::GitHubDefaultWorkflow,
-        SettingsAction::GitHubCreateLabels,
-        SettingsAction::GitHubPrMode,
-        SettingsAction::GitHubPrBase,
     ];
     let actual = settings_action_descriptors()
         .iter()
@@ -6945,7 +6936,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(
         app.settings.selection,
-        SettingsSelection::Action(SettingsAction::GitHubPrBase)
+        SettingsSelection::Action(SettingsAction::LabelDefinitions)
     );
 
     app.settings.selection = SettingsSelection::Action(SettingsAction::MaxActiveTasks);
@@ -31957,15 +31948,8 @@ fn settings_displays_effective_max_auto_open() {
     assert!(!text.contains("task output disabled"));
     assert!(!text.contains("auto-triage"));
     assert!(!text.contains("auto-learn"));
-    assert!(text.contains("Remote Push  enabled"));
-    assert!(text.contains("Sync  disabled"));
-    assert!(text.contains("Manual  sync now"));
-    assert!(text.contains("Repo  origin"));
-    assert!(text.contains("Auto-start  off"));
-    assert!(text.contains("Wf plan_implement_review"));
-    assert!(text.contains("Labels none"));
-    assert!(text.contains("PR  direct apply"));
-    assert!(text.contains("Base  repo default"));
+    assert!(!text.contains("Push current branch"));
+    assert!(!text.contains("GitHub integration"));
     assert!(!text.contains("GitHub repo"));
     assert!(!text.contains("GitHub default workflow"));
     assert!(text.contains("footer left: workspace, git_branch"));
@@ -32092,7 +32076,8 @@ fn settings_github_text_rows_edit_and_persist() {
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
 
-    app.settings.selection = SettingsSelection::Action(SettingsAction::GitHubRepo);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.settings.github_index = 3;
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(
         app.settings.popover,
@@ -32101,25 +32086,37 @@ fn settings_github_text_rows_edit_and_persist() {
             ..
         })
     ));
-    set_github_edit(&mut app, "owner/repo");
-    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let (app_tx, _app_rx) = mpsc::unbounded_channel();
+    let (log_tx, _log_rx) = mpsc::unbounded_channel();
+    for code in "owner/repoq"
+        .chars()
+        .map(KeyCode::Char)
+        .chain([KeyCode::Backspace, KeyCode::Enter])
+    {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(!app.handle_key(key, &app_tx, &log_tx).unwrap());
+        assert!(app.pending_quit.is_none());
+    }
 
-    app.settings.selection = SettingsSelection::Action(SettingsAction::GitHubAutoStartLabel);
+    app.settings.github_index = 6;
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     set_github_edit(&mut app, "ready to start");
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    app.settings.selection = SettingsSelection::Action(SettingsAction::GitHubDefaultWorkflow);
+    app.settings.github_index = 7;
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    set_github_edit(&mut app, "ask");
+    app.handle_settings_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    for _ in 0..app.workflows.iter().position(|w| w.id == "ask").unwrap() {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    app.settings.selection = SettingsSelection::Action(SettingsAction::GitHubCreateLabels);
+    app.settings.github_index = 8;
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     set_github_edit(&mut app, "triage, help wanted, triage");
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    app.settings.selection = SettingsSelection::Action(SettingsAction::GitHubPrBase);
+    app.settings.github_index = 2;
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     set_github_edit(&mut app, "release");
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -32177,10 +32174,206 @@ fn settings_github_text_rows_edit_and_persist() {
 }
 
 #[test]
+fn settings_github_navigation_and_picker_persistence() {
+    let (_temp, root) = temp_root();
+    write_tui_config(
+        &root,
+        r#"{"connectors":{"trackers":{"github":{"enabled":false,"provider":"github","default_workflow_id":"private_id"}}}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_settings_key(key(KeyCode::Down));
+    let general = app.settings.selection;
+    let override_delivery = app.effective_workflow_git_delivery("ask");
+    assert!(app.update_workflow_git_delivery("ask", |_| {}));
+    render_to_text(&mut app, 160, 42);
+    let tab = app
+        .layout
+        .prompt_hits
+        .iter()
+        .find(|hit| hit.kind == PromptHitKind::Page(SettingsPage::GitHub))
+        .unwrap()
+        .area;
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), tab.x, tab.y));
+    let text = render_to_text(&mut app, 160, 42);
+    let mut rest = text.as_str();
+    for label in [
+        "Delivery defaults",
+        "Destination",
+        "Push current branch",
+        "PR base branch",
+        "GitHub issues",
+        "Repository",
+        "GitHub integration",
+        "Sync all trackers now",
+        "Issue automation",
+        "Auto-start label",
+        "Default workflow",
+        "Labels for new issues",
+    ] {
+        rest = rest
+            .split_once(label)
+            .unwrap_or_else(|| panic!("{label} missing in {text}"))
+            .1;
+    }
+    assert!(text.contains("[private_id ▾]"));
+    app.handle_settings_key(key(KeyCode::Enter));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::GitHubPicker { selected: 0, .. })
+    ));
+    app.handle_settings_key(key(KeyCode::Down));
+    app.handle_settings_key(key(KeyCode::Esc));
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::DirectApply);
+    app.handle_settings_key(key(KeyCode::Char(' ')));
+    render_to_text(&mut app, 160, 42);
+    let hit = popover_hit(&app, |kind| matches!(kind, PopoverHitKind::GitHubOption(1)));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(app.github_settings.pr_mode, GitHubPrMode::PullRequest);
+    app.handle_settings_key(key(KeyCode::End));
+    app.handle_settings_key(key(KeyCode::Up));
+    app.handle_settings_key(key(KeyCode::Enter));
+    app.handle_settings_key(key(KeyCode::Char('g')));
+    app.handle_settings_key(key(KeyCode::Esc));
+    assert_eq!(app.settings.page, SettingsPage::GitHub);
+    app.handle_settings_key(key(KeyCode::Char('g')));
+    assert_eq!(app.settings.selection, general);
+    app.handle_settings_key(key(KeyCode::Char('h')));
+    assert_eq!(app.settings.github_index, 7);
+    drop(app);
+    let restarted = test_app(root);
+    assert_eq!(
+        restarted.effective_workflow_git_delivery("ask"),
+        override_delivery
+    );
+    assert_eq!(restarted.github_settings.default_workflow_id, "private_id");
+    assert_eq!(restarted.github_settings.pr_mode, GitHubPrMode::PullRequest);
+    let mut app = restarted;
+    app.open_core_tab(MainView::Settings);
+    app.handle_settings_key(key(KeyCode::Char('h')));
+    app.handle_settings_key(key(KeyCode::Enter));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::GitHubPicker { selected: 1, .. })
+    ));
+    app.handle_settings_key(key(KeyCode::Esc));
+    app.handle_settings_key(key(KeyCode::End));
+    app.handle_settings_key(key(KeyCode::Up));
+    app.handle_settings_key(key(KeyCode::Enter));
+    let text = render_to_text(&mut app, 160, 42);
+    assert!(text.contains("Plan, Implement, Review"));
+    let ask = app
+        .workflows
+        .iter()
+        .position(|workflow| workflow.id == "ask")
+        .unwrap();
+    assert!(text.contains(&app.workflows[ask].description));
+    let hit = popover_hit(
+        &app,
+        |kind| matches!(kind,PopoverHitKind::GitHubOption(index) if *index==ask),
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(app.github_settings.default_workflow_id, "ask");
+}
+
+#[test]
+fn settings_github_short_help_wraps_and_scrolls() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.settings.page = SettingsPage::GitHub;
+    app.settings.github_index = 2;
+    app.github_settings.pr_base_branch = Some(format!("{}-release", "??".repeat(10)));
+    let mut terminal = Terminal::new(TestBackend::new(32, 11)).unwrap();
+    let mut render = |app: &mut TuiApp| {
+        app.layout = UiLayout::default();
+        terminal
+            .draw(|frame| {
+                app.render_settings(frame, frame.area(), 1, 1, true);
+            })
+            .unwrap();
+        buffer_to_text(terminal.backend().buffer())
+    };
+    let guard = super::guarded_fs::forbid_io();
+    let text = render(&mut app);
+    assert!(
+        text.contains("-release") && text.contains("repository default."),
+        "{text}"
+    );
+    app.github_settings.pr_base_branch = Some("branch".repeat(80));
+    assert!(render(&mut app).contains("PgUp/PgDn"));
+    for _ in 0..20 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    }
+    let text = render(&mut app);
+    assert!(text.contains("repository default."), "{text}");
+    assert_eq!(app.settings.github_index, 2);
+    app.handle_settings_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert!(!render(&mut app).contains("repository default."));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.settings.github_help_scroll, 0);
+    drop(guard);
+}
+
+#[test]
+fn settings_github_split_scroll_and_editor() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    render_to_text(&mut app, 160, 42);
+    app.split_active_pane_right();
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let guard = super::guarded_fs::forbid_io();
+    app.handle_settings_key(key(KeyCode::Char('h')));
+    app.handle_settings_key(key(KeyCode::End));
+    render_to_text(&mut app, 124, 24);
+    assert!(app.settings.github_scroll > 0);
+    let hit = main_hit(&app, |k| matches!(k, MainContentHitKind::GitHubLabel(8)));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, hit.area.x, hit.area.y));
+    assert_eq!(app.settings.github_index, 7);
+    app.handle_settings_key(key(KeyCode::Home));
+    app.handle_settings_key(key(KeyCode::Down));
+    app.handle_settings_key(key(KeyCode::Down));
+    app.handle_settings_key(key(KeyCode::Enter));
+    for c in "ghp".chars() {
+        app.handle_settings_key(key(KeyCode::Char(c)));
+    }
+    app.handle_settings_paste("開発開発開発開発開発開発開発");
+    render_to_text(&mut app, 124, 24);
+    drop(guard);
+    app.handle_settings_key(key(KeyCode::Enter));
+    let text = render_to_text(&mut app, 124, 42);
+    assert!(
+        text.contains("…]")
+            && text
+                .replace(' ', "")
+                .contains("ghp開発開発開発開発開発開発開発"),
+        "{text}"
+    );
+    write_tui_config(&root, "{");
+    let before = app.github_settings.clone();
+    app.settings.github_index = 4;
+    app.handle_settings_key(key(KeyCode::Enter));
+    assert!(app.error_message.is_some());
+    assert_eq!(app.github_settings, before);
+    assert_eq!(fs::read_to_string(tui_config_path(&root)).unwrap(), "{");
+}
+
+#[test]
 fn settings_mouse_opens_github_text_rows() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
     render_to_text(&mut app, 180, 36);
     let remote_hit = main_hit(&app, |kind| {
         matches!(
@@ -32195,7 +32388,13 @@ fn settings_mouse_opens_github_text_rows() {
         )
     });
     assert_eq!(hit.area.x, remote_hit.area.x);
-    assert_eq!(hit.area.width, remote_hit.area.width);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x - 3,
+        hit.area.y,
+    ));
+    assert_eq!(app.settings.github_index, 3);
+    assert!(app.settings.popover.is_none());
     assert!(hit.area.y > remote_hit.area.y);
 
     app.handle_mouse_event(mouse(
@@ -32204,10 +32403,7 @@ fn settings_mouse_opens_github_text_rows() {
         hit.area.y,
     ));
 
-    assert_eq!(
-        app.settings.selection,
-        SettingsSelection::Action(SettingsAction::GitHubRepo)
-    );
+    assert_eq!(app.settings.github_index, 3);
     assert!(matches!(
         app.settings.popover,
         Some(SettingsPopover::GitHubText {
@@ -32237,15 +32433,15 @@ async fn settings_keyboard_github_sync_uses_async_dispatch() {
     let (mut app, app_tx, _log_tx) = test_app_with_channels(root);
     let (sync_tx, mut sync_rx) = mpsc::unbounded_channel();
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Action(SettingsAction::GitHubSyncNow);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.settings.github_index = 5;
 
     app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &sync_tx);
 
     assert!(app.github_sync_pending);
-    assert_eq!(
-        app.settings.selection,
-        SettingsSelection::Action(SettingsAction::GitHubSyncNow)
-    );
+    assert!(render_to_text(&mut app, 160, 40).contains("Syncing…"));
+    assert!(!app.start_github_sync(&sync_tx));
+    assert_eq!(app.settings.github_index, 5);
     let message = receive_tui_message(&mut sync_rx).await;
     assert!(matches!(
         message,
@@ -32260,6 +32456,49 @@ async fn settings_keyboard_github_sync_uses_async_dispatch() {
             .is_some_and(|message| message.contains("tracker sync:"))
     );
     drop(app_tx);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_sync_tracks_enabled_connectors_and_failure() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(render_to_text(&mut app, 160, 40).contains("No trackers enabled"));
+    assert!(!app.start_github_sync(&tx));
+    app.settings.github_index = 4;
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(render_to_text(&mut app, 160, 40).contains("[Sync now]"));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.has_enabled_trackers());
+    drop(app);
+    let tracker =
+        json!({"enabled":true,"provider":"github","repo":{"owner":"owner","name":"repo"}});
+    write_tui_config(
+        &root,
+        &json!({"connectors":{"trackers":{"first":tracker,"second":tracker}}}).to_string(),
+    );
+    let mut app = test_app(root.clone());
+    assert!(app.start_github_sync(&tx));
+    let message = receive_tui_message(&mut rx).await;
+    let TuiMessage::Backlog(TuiBacklogMessage::GitHubSync { result: Ok(report) }) = &message else {
+        panic!("expected sync report")
+    };
+    assert_eq!(report.reports.len(), 2);
+    assert_eq!(report.totals().failed, 0);
+    app.handle_tui_message(message);
+    write_tui_config(&root, "{");
+    assert!(app.start_github_sync(&tx));
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    assert!(!app.github_sync_pending);
+    assert!(app.github_sync_warning.is_some());
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("tracker sync failed")
+    );
 }
 
 #[test]
@@ -32444,13 +32683,10 @@ fn settings_keyboard_toggles_remote_push_after_task_delivery() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
 
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(
-        app.settings.selection,
-        SettingsSelection::Action(SettingsAction::GitRemotePushAfterTaskDelivery)
-    );
+    assert_eq!(app.settings.github_index, 1);
 
     app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let text = render_to_text(&mut app, 140, 36);
@@ -32460,13 +32696,10 @@ fn settings_keyboard_toggles_remote_push_after_task_delivery() {
     assert!(!app.remote_push_after_task_delivery);
     assert_eq!(value["git"]["remote_push_after_task_delivery"], false);
     assert!(text.contains("Git"));
-    assert!(text.contains("Remote Push  disabled"));
+    assert!(text.contains("Push current branch") && text.contains("[Off]"));
 
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(
-        app.settings.selection,
-        SettingsSelection::Action(SettingsAction::GitHubEnabled)
-    );
+    assert_eq!(app.settings.github_index, 2);
 }
 
 #[test]
@@ -32474,6 +32707,7 @@ fn settings_mouse_toggles_remote_push_after_task_delivery() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
     render_to_text(&mut app, 140, 36);
     let hit = main_hit(&app, |kind| {
         matches!(
@@ -32490,10 +32724,7 @@ fn settings_mouse_toggles_remote_push_after_task_delivery() {
     let value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
 
-    assert_eq!(
-        app.settings.selection,
-        SettingsSelection::Action(SettingsAction::GitRemotePushAfterTaskDelivery)
-    );
+    assert_eq!(app.settings.github_index, 1);
     assert!(!app.remote_push_after_task_delivery);
     assert_eq!(value["git"]["remote_push_after_task_delivery"], false);
 }

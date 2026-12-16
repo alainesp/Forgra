@@ -6,6 +6,23 @@ impl TuiApp {
             return;
         };
         match &popover {
+            SettingsPopover::GitHubPicker { action, selected } => {
+                let entries = self.github_picker_labels(*action);
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: if *action == SettingsAction::GitHubPrMode {
+                            "Destination"
+                        } else {
+                            "Default workflow"
+                        },
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::GitHubOption,
+                    },
+                );
+            }
             SettingsPopover::Harness { selected } => {
                 let profile = self.effective_role_profile(self.selected_settings_role());
                 let entries = self.harness_picker_entries(profile.harness);
@@ -145,7 +162,7 @@ impl TuiApp {
             .max()
             .unwrap_or(12)
             .saturating_add(8)
-            .clamp(24, 52);
+            .clamp(24, 110);
         let popup = self.settings_popover_rect(width, height, area);
         frame.render_widget(Clear, popup);
         let items = render
@@ -156,7 +173,6 @@ impl TuiApp {
         let mut state = ListState::default();
         if !render.entries.is_empty() {
             state.select(Some(render.selected.min(render.entries.len() - 1)));
-            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
         }
         frame.render_stateful_widget(
             List::new(items)
@@ -165,6 +181,12 @@ impl TuiApp {
                 .highlight_symbol("> "),
             popup,
             &mut state,
+        );
+        self.push_popover_row_hits_from(
+            popup,
+            state.offset()..render.entries.len(),
+            0,
+            render.hit_kind,
         );
     }
 
@@ -301,9 +323,6 @@ impl TuiApp {
                 .auto_start_label
                 .clone()
                 .unwrap_or_default(),
-            GitHubSettingsField::DefaultWorkflow => {
-                self.github_settings.default_workflow_id.clone()
-            }
             GitHubSettingsField::CreateLabels => {
                 self.github_settings.default_issue_create_labels.join(", ")
             }

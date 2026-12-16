@@ -36,6 +36,11 @@ impl TuiApp {
             self.render_prompt_settings(frame, settings_chunks[1], pane_id, tab_id, pane_focused);
             return;
         }
+        if self.settings.page == SettingsPage::GitHub {
+            self.render_settings_navigation(frame, settings_chunks[0], pane_id, tab_id);
+            self.render_github_settings(frame, settings_chunks[1], pane_id, tab_id, pane_focused);
+            return;
+        }
         let config_path = tui_config_path(&self.state_dir);
         let config_status = if let Some(warning) = &self.config_warning {
             format!("ignored: {warning}")
@@ -52,21 +57,12 @@ impl TuiApp {
             .saturating_add(3)
             .min(usize::from(u16::MAX)) as u16;
         let action_height = settings_action_panel_height();
-        let status_height = if content.height
-            >= table_height
-                .saturating_add(action_height)
-                .saturating_add(12)
-        {
-            12
-        } else {
-            4
-        };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(table_height),
                 Constraint::Length(action_height),
-                Constraint::Length(status_height),
+                Constraint::Length(content.height.saturating_sub(table_height + action_height)),
             ])
             .split(content);
         let rows = settings_roles()
@@ -136,36 +132,11 @@ impl TuiApp {
         self.push_settings_cell_hits(chunks[0], pane_id, tab_id);
         frame.render_widget(table, chunks[0]);
 
-        let preference_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(40), Constraint::Length(40)])
-            .split(chunks[1]);
-        let preference_area = preference_chunks[0];
-        let git_area = preference_chunks[1];
-
+        let preference_area = chunks[1];
         let preference_block = panel_block("Preferences", self.palette);
         let preference_inner = preference_block.inner(preference_area);
         frame.render_widget(preference_block, preference_area);
-        self.render_settings_action_panel(
-            frame,
-            preference_inner,
-            pane_id,
-            tab_id,
-            SettingsActionSection::Preferences,
-            pane_focused,
-        );
-
-        let git_block = panel_block("Git", self.palette);
-        let git_inner = git_block.inner(git_area);
-        frame.render_widget(git_block, git_area);
-        self.render_settings_action_panel(
-            frame,
-            git_inner,
-            pane_id,
-            tab_id,
-            SettingsActionSection::Git,
-            pane_focused,
-        );
+        self.render_settings_action_panel(frame, preference_inner, pane_id, tab_id, pane_focused);
 
         let catalog_path = tui_model_catalog_path(&self.state_dir);
         let catalog_status = if self.model_catalog_pending {
@@ -381,17 +352,12 @@ impl TuiApp {
         inner: Rect,
         pane_id: u64,
         tab_id: u64,
-        section: SettingsActionSection,
         pane_focused: bool,
     ) {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let descriptors = settings_action_descriptors()
-            .iter()
-            .filter(|descriptor| descriptor.section == section)
-            .collect::<Vec<_>>();
-        for descriptor in &descriptors {
+        for descriptor in settings_action_descriptors() {
             let Some(rect) = settings_action_rect(inner, descriptor) else {
                 continue;
             };
@@ -402,57 +368,14 @@ impl TuiApp {
                 area: rect,
                 kind: MainContentHitKind::SettingsAction(descriptor.action),
             });
-            if section == SettingsActionSection::Preferences {
-                let selected = pane_focused
-                    && self.settings.selection == SettingsSelection::Action(descriptor.action);
-                frame.render_widget(
-                    Paragraph::new(self.settings_action_line(descriptor.action, selected)),
-                    rect,
-                );
-            }
-        }
-        if section == SettingsActionSection::Preferences {
-            return;
-        }
-        for visual_row in 0..settings_panel_display_rows(section) {
-            if inner.height <= visual_row {
-                break;
-            }
-            let row_descriptors = descriptors
-                .iter()
-                .copied()
-                .filter(|descriptor| descriptor.visual_row == visual_row)
-                .collect::<Vec<_>>();
-            if row_descriptors.is_empty() {
-                continue;
-            }
-            frame.render_widget(
-                Paragraph::new(self.settings_action_row_line(&row_descriptors, pane_focused)),
-                Rect {
-                    x: inner.x,
-                    y: inner.y.saturating_add(visual_row),
-                    width: inner.width,
-                    height: 1,
-                },
-            );
-        }
-    }
 
-    fn settings_action_row_line(
-        &self,
-        descriptors: &[&SettingsActionDescriptor],
-        pane_focused: bool,
-    ) -> Line<'static> {
-        let mut spans = Vec::new();
-        for (index, descriptor) in descriptors.iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::raw("  "));
-            }
             let selected = pane_focused
                 && self.settings.selection == SettingsSelection::Action(descriptor.action);
-            spans.extend(self.settings_action_line(descriptor.action, selected).spans);
+            frame.render_widget(
+                Paragraph::new(self.settings_action_line(descriptor.action, selected)),
+                rect,
+            );
         }
-        Line::from(spans)
     }
 
     fn settings_action_line(&self, action: SettingsAction, selected: bool) -> Line<'static> {
@@ -478,82 +401,7 @@ impl TuiApp {
                 Span::styled("  ", style),
                 Span::styled(label_definitions_summary(&self.label_definitions), style),
             ]),
-            SettingsAction::GitRemotePushAfterTaskDelivery => Line::from(vec![
-                Span::styled("Remote Push", style),
-                Span::styled("  ", style),
-                Span::styled(
-                    remote_push_after_task_delivery_label(self.remote_push_after_task_delivery),
-                    style,
-                ),
-            ]),
-            SettingsAction::GitHubEnabled => Line::from(vec![
-                Span::styled("Sync", style),
-                Span::styled("  ", style),
-                Span::styled(
-                    if self.github_settings.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    style,
-                ),
-            ]),
-            SettingsAction::GitHubSyncNow => Line::from(vec![
-                Span::styled("Manual", style),
-                Span::styled("  ", style),
-                Span::styled(
-                    if self.github_sync_pending {
-                        "syncing"
-                    } else {
-                        "sync now"
-                    },
-                    style,
-                ),
-            ]),
-            SettingsAction::GitHubRepo => Line::from(vec![
-                Span::styled("Repo", style),
-                Span::styled("  ", style),
-                Span::styled(github_repo_label(&self.github_settings), style),
-            ]),
-            SettingsAction::GitHubAutoStartLabel => Line::from(vec![
-                Span::styled("Auto-start", style),
-                Span::styled("  ", style),
-                Span::styled(
-                    self.github_settings
-                        .auto_start_label
-                        .as_deref()
-                        .unwrap_or("off")
-                        .to_owned(),
-                    style,
-                ),
-            ]),
-            SettingsAction::GitHubDefaultWorkflow => Line::from(vec![
-                Span::styled("Wf", style),
-                Span::styled(" ", style),
-                Span::styled(self.github_settings.default_workflow_id.clone(), style),
-            ]),
-            SettingsAction::GitHubCreateLabels => Line::from(vec![
-                Span::styled("Labels", style),
-                Span::styled(" ", style),
-                Span::styled(github_create_labels_label(&self.github_settings), style),
-            ]),
-            SettingsAction::GitHubPrMode => Line::from(vec![
-                Span::styled("PR", style),
-                Span::styled("  ", style),
-                Span::styled(github_pr_mode_label(self.github_settings.pr_mode), style),
-            ]),
-            SettingsAction::GitHubPrBase => Line::from(vec![
-                Span::styled("Base", style),
-                Span::styled("  ", style),
-                Span::styled(
-                    self.github_settings
-                        .pr_base_branch
-                        .as_deref()
-                        .unwrap_or("repo default")
-                        .to_owned(),
-                    style,
-                ),
-            ]),
+            _ => unreachable!("GitHub actions have a separate page"),
         }
     }
 }

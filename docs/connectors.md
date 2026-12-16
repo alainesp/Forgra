@@ -52,7 +52,13 @@ When Jira `sync_jql` is absent, the default is `project = <KEY> AND statusCatego
 
 Jira `site_url` must be HTTPS with no userinfo, query, or fragment; HTTPS base paths are allowed. Atlassian Cloud tenant origins are trusted automatically. A custom origin must be acknowledged per repository with `forgra trust jira-host <site-url>`, which writes `.git/info/forgra-jira-host-trust.json`. Trust evaluation happens before credentials are read.
 
-The TUI Settings Git panel edits the GitHub tracker/code-host projection. Linear and Jira are configured directly in `.forgra/tui.json`.
+Open [Settings → Git & GitHub](tui.md#git--github-settings) with `h` from General or the Prompts list. Use `g` for General and `p` for Prompts. Click a label for help or activate its value with a click, Enter or Space. Enter or clicking a picker option saves the choice. Esc cancels an edit.
+
+- **Delivery defaults** sets Destination, Push current branch and PR base branch. Pull requests always push a separate branch. A blank base uses the repository default. Saved workflow delivery choices override the destination.
+- **GitHub issues** sets Repository (`owner/repo`, blank to infer from origin) and GitHub integration. The switch controls the GitHub issue tracker and code host together. **Sync all trackers now** runs asynchronously across all enabled trackers, even when only Linear or Jira is enabled. While a sync is pending or no trackers are enabled, the action shows its status instead of a button.
+- **Issue automation** sets Auto-start label, Default workflow and Labels for new issues. Choose a label only trusted people can apply, or leave it blank to disable automatic launches. The workflow picker uses the composer’s public list. Opening it preserves unlisted IDs. Enter comma-separated issue labels. Forgra trims them, skips empty entries and removes case-insensitive duplicates.
+
+GitHub fields remain editable with integration off. Configure Linear and Jira directly in `.forgra/tui.json`.
 
 ### Provider API notes
 

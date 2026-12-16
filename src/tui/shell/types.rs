@@ -176,6 +176,7 @@ pub(in crate::tui) enum MainContentHitKind {
         column: SettingsColumn,
     },
     SettingsAction(SettingsAction),
+    GitHubLabel(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +264,7 @@ pub(in crate::tui) enum PopoverHitKind {
     SettingsEffortEntry(usize),
     SettingsSpeedEntry(usize),
     SettingsApprovalEntry(usize),
+    GitHubOption(usize),
     ChartsPickerEntry(usize),
     ComposerModeEntry(usize),
     ComposerTargetEntry(usize),

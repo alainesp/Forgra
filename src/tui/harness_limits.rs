@@ -13,12 +13,12 @@ pub(super) use antigravity::AntigravityLimits;
 pub(super) use relevance::{LimitRelevance, QuotaModel};
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-const CODEX_STATIC_WARNING_PERCENT: u32 = 70;
-const CODEX_STATIC_ERROR_PERCENT: u32 = 90;
-const CODEX_PACE_WARNING_FLOOR_PERCENT: u32 = 10;
-const CODEX_PACE_ERROR_FLOOR_PERCENT: u32 = 20;
-const CODEX_PACE_WARNING_RATIO: f64 = 1.25;
-const CODEX_PACE_ERROR_RATIO: f64 = 1.5;
+const LIMIT_STATIC_WARNING_PERCENT: f64 = 70.0;
+const LIMIT_STATIC_ERROR_PERCENT: f64 = 90.0;
+const LIMIT_PACE_WARNING_FLOOR_PERCENT: f64 = 10.0;
+const LIMIT_PACE_ERROR_FLOOR_PERCENT: f64 = 20.0;
+const LIMIT_PACE_WARNING_RATIO: f64 = 1.25;
+const LIMIT_PACE_ERROR_RATIO: f64 = 1.5;
 const SECONDS_PER_MINUTE: i128 = 60;
 const RESET_CREDIT_EXPIRY_DATE_FORMAT: &[time::format_description::FormatItem<'static>] =
     time::macros::format_description!("[month repr:short] [day padding:none], [year]");
@@ -509,8 +509,8 @@ fn push_codex_footer_segments(
         });
         segments.push(HarnessLimitFooterSegment {
             text: format!("{}%", remaining_percent(window.used_percent)),
-            tone: codex_limit_percent_tone(
-                rounded_percent(window.used_percent),
+            tone: limit_percent_tone(
+                f64::from(rounded_percent(window.used_percent)),
                 window.duration_mins,
                 window.resets_at_epoch_secs,
                 limits.is_reached(),
@@ -672,8 +672,8 @@ pub(super) fn harness_limit_error_summary(entries: &[HarnessLimitEntry]) -> Opti
     (!errors.is_empty()).then(|| format!("harness limits unavailable: {}", errors.join("; ")))
 }
 
-pub(super) fn codex_limit_percent_tone(
-    used_percent: u32,
+pub(super) fn limit_percent_tone(
+    used_percent: f64,
     window_duration_mins: u64,
     resets_at_epoch_secs: Option<i64>,
     rate_limit_reached: bool,
@@ -683,9 +683,9 @@ pub(super) fn codex_limit_percent_tone(
         return FooterTone::Error;
     }
     let Some(resets_at_epoch_secs) = resets_at_epoch_secs else {
-        return codex_static_limit_percent_tone(used_percent);
+        return static_limit_percent_tone(used_percent);
     };
-    codex_pace_aware_limit_percent_tone(
+    pace_aware_limit_percent_tone(
         used_percent,
         window_duration_mins,
         resets_at_epoch_secs,
@@ -693,25 +693,25 @@ pub(super) fn codex_limit_percent_tone(
     )
 }
 
-fn codex_static_limit_percent_tone(used_percent: u32) -> FooterTone {
-    if used_percent >= CODEX_STATIC_ERROR_PERCENT {
+fn static_limit_percent_tone(used_percent: f64) -> FooterTone {
+    if used_percent >= LIMIT_STATIC_ERROR_PERCENT {
         FooterTone::Error
-    } else if used_percent >= CODEX_STATIC_WARNING_PERCENT {
+    } else if used_percent >= LIMIT_STATIC_WARNING_PERCENT {
         FooterTone::Warning
     } else {
         FooterTone::Muted
     }
 }
 
-fn codex_pace_aware_limit_percent_tone(
-    used_percent: u32,
+fn pace_aware_limit_percent_tone(
+    used_percent: f64,
     window_duration_mins: u64,
     resets_at_epoch_secs: i64,
     now_epoch_secs: i64,
 ) -> FooterTone {
     let duration_secs = i128::from(window_duration_mins).saturating_mul(SECONDS_PER_MINUTE);
     if duration_secs == 0 {
-        return codex_static_limit_percent_tone(used_percent);
+        return static_limit_percent_tone(used_percent);
     }
     let remaining_secs = i128::from(resets_at_epoch_secs) - i128::from(now_epoch_secs);
     let elapsed_secs = (duration_secs - remaining_secs).clamp(0, duration_secs);
@@ -719,12 +719,12 @@ fn codex_pace_aware_limit_percent_tone(
         f64::INFINITY
     } else {
         let expected_percent = (elapsed_secs as f64 / duration_secs as f64) * 100.0;
-        used_percent as f64 / expected_percent
+        used_percent / expected_percent
     };
-    if used_percent >= CODEX_PACE_ERROR_FLOOR_PERCENT && pace_ratio >= CODEX_PACE_ERROR_RATIO {
+    if used_percent >= LIMIT_PACE_ERROR_FLOOR_PERCENT && pace_ratio >= LIMIT_PACE_ERROR_RATIO {
         FooterTone::Error
-    } else if used_percent >= CODEX_PACE_WARNING_FLOOR_PERCENT
-        && pace_ratio >= CODEX_PACE_WARNING_RATIO
+    } else if used_percent >= LIMIT_PACE_WARNING_FLOOR_PERCENT
+        && pace_ratio >= LIMIT_PACE_WARNING_RATIO
     {
         FooterTone::Warning
     } else {

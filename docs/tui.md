@@ -248,6 +248,8 @@ Configured Codex roles keep refreshing every five minutes for Charts even while 
 
 For example, `Agy 5h 82% wk 64%` shows the remaining allowance in each reported window. Argon can have just a weekly window. Claude and GPT share a footer entry such as `Agy 3P 5h 30% wk 68%` and appear under `3rdParty` in both limits dialogs. Click any `Agy` entry, including `Agy +N`, to see every reported group and its reset times. The **Antigravity Harness Limits** palette command opens the same dialog even when the footer is hidden. Use the arrow keys, Page Up, Page Down, Home, or End to scroll and Esc to dismiss.
 
+Each Agy percentage uses the same pace colors as Codex. For each five-hour or weekly window, Forgra compares the percentage used with the percentage of time elapsed. The color stays muted until usage reaches 10% at 1.25 times normal pace (warning) or 20% at 1.5 times normal pace (error). Without a usable reset time or known duration, warning starts at 70% used and error at 90%. An exhausted `0%` always shows an error for that window alone. A positive `<1%` follows the pace rules. Colors stay fixed through failed reads until a successful refresh or the window switches to muted `reset`. Labels, raw amounts, status text including `stale`, and `Agy +N` stay muted.
+
 Only the TUI that owns the workspace reads Antigravity quotas. It runs [`agy usage --json`](https://antigravity.google/docs/cli/reference/) in the directory where you launched Forgra on every refresh. Changing the workflow target changes which repository supplies the model settings. Both quota commands keep using the launch directory, even when it is a subdirectory of a Git repository.
 
 Antigravity quota discovery requires `agy usage --json`. Failed discovery leaves the cache intact.

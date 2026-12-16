@@ -24774,19 +24774,19 @@ fn codex_limit_percent_tone_uses_elapsed_window_pace() {
     let now = 1_700_000_000;
 
     assert_eq!(
-        codex_limit_percent_tone(40, 100, Some(now + 50 * 60), false, now),
+        limit_percent_tone(40.0, 100, Some(now + 50 * 60), false, now),
         FooterTone::Muted
     );
     assert_eq!(
-        codex_limit_percent_tone(26, 100, Some(now + 80 * 60), false, now),
+        limit_percent_tone(26.0, 100, Some(now + 80 * 60), false, now),
         FooterTone::Warning
     );
     assert_eq!(
-        codex_limit_percent_tone(31, 100, Some(now + 80 * 60), false, now),
+        limit_percent_tone(31.0, 100, Some(now + 80 * 60), false, now),
         FooterTone::Error
     );
     assert_eq!(
-        codex_limit_percent_tone(9, 100, Some(now + 95 * 60), false, now),
+        limit_percent_tone(9.0, 100, Some(now + 95 * 60), false, now),
         FooterTone::Muted
     );
 }
@@ -24796,19 +24796,19 @@ fn codex_limit_percent_tone_uses_static_fallback_without_resets_at() {
     let now = 1_700_000_000;
 
     assert_eq!(
-        codex_limit_percent_tone(69, 300, None, false, now),
+        limit_percent_tone(69.0, 300, None, false, now),
         FooterTone::Muted
     );
     assert_eq!(
-        codex_limit_percent_tone(70, 300, None, false, now),
+        limit_percent_tone(70.0, 300, None, false, now),
         FooterTone::Warning
     );
     assert_eq!(
-        codex_limit_percent_tone(89, 300, None, false, now),
+        limit_percent_tone(89.0, 300, None, false, now),
         FooterTone::Warning
     );
     assert_eq!(
-        codex_limit_percent_tone(90, 300, None, false, now),
+        limit_percent_tone(90.0, 300, None, false, now),
         FooterTone::Error
     );
 }
@@ -24818,7 +24818,7 @@ fn codex_limit_percent_tone_forces_red_when_rate_limit_reached() {
     let now = 1_700_000_000;
 
     assert_eq!(
-        codex_limit_percent_tone(0, 300, Some(now + 300 * 60), true, now),
+        limit_percent_tone(0.0, 300, Some(now + 300 * 60), true, now),
         FooterTone::Error
     );
 }

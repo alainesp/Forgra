@@ -550,13 +550,41 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
             .unwrap()
     };
     for width in [33, 75, 150] {
-        let text = render_to_text(&mut app, width, 14);
+        let buffer = render_to_buffer(&mut app, width, 14);
+        let text = buffer_to_text(&buffer);
         let footer = text.lines().last().unwrap();
+        let check_group = |group: &str, colored: &[(&str, FooterTone)]| {
+            let (x, y) = buffer_fragment_position(&buffer, group, group);
+            assert_eq!(y, 13);
+            let hit = app
+                .layout
+                .footer_field_hits
+                .iter()
+                .find(|hit| hit.view == LimitsView::Antigravity && hit.area.x == x)
+                .unwrap();
+            assert_eq!(hit.area.width as usize, group.len());
+            for i in 0..group.len() {
+                let tone = colored
+                    .iter()
+                    .find_map(|&(part, tone)| {
+                        let start = group.find(part).unwrap();
+                        (start..start + part.len()).contains(&i).then_some(tone)
+                    })
+                    .unwrap_or(FooterTone::Muted);
+                assert_eq!(
+                    Some(buffer[(x + i as u16, y)].fg),
+                    app.palette.footer_style(tone).fg,
+                    "{group} column {i}"
+                );
+            }
+        };
         if width == 33 {
             assert!(footer.contains("Agy +2"), "{footer}");
+            check_group("Agy +2", &[]);
         }
         if width == 150 {
-            assert!(footer.contains("Agy 5h 82% wk 64%"));
+            check_group("Agy 5h 82% wk 64%", &[("64%", FooterTone::Error)]);
+            check_group("Agy 3P 5h 15% wk 39%", &[("15%", FooterTone::Warning)]);
         }
         let hits = app.layout.footer_field_hits.clone();
         for hit in hits {

@@ -31,12 +31,16 @@ struct FooterRenderedField {
     spans: Vec<Span<'static>>,
 }
 
-fn fit_agy_entries(entries: &[String], available: u16, separator: u16) -> Vec<String> {
-    use unicode_width::UnicodeWidthStr;
+fn fit_agy_entries(
+    entries: &[Line<'static>],
+    available: u16,
+    separator: u16,
+    muted: Style,
+) -> Vec<Line<'static>> {
     let mut remaining = usize::from(available);
     let gap = usize::from(separator);
     let total: usize =
-        entries.iter().map(|s| s.width()).sum::<usize>() + gap * entries.len().saturating_sub(1);
+        entries.iter().map(Line::width).sum::<usize>() + gap * entries.len().saturating_sub(1);
     if total <= remaining {
         return entries.to_vec();
     }
@@ -50,7 +54,7 @@ fn fit_agy_entries(entries: &[String], available: u16, separator: u16) -> Vec<St
             hidden -= 1;
         }
     }
-    visible.push(format!("Agy +{hidden}"));
+    visible.push(Line::from(Span::styled(format!("Agy +{hidden}"), muted)));
     visible
 }
 
@@ -1460,7 +1464,7 @@ impl TuiApp {
 
         let agy = self
             .agy_limits
-            .footer_entries(OffsetDateTime::now_utc().unix_timestamp());
+            .footer_lines(OffsetDateTime::now_utc().unix_timestamp(), self.palette);
         let minimum = self.agy_limits.minimum_footer_width(&agy);
         let mut right_budget = area.width;
         if self
@@ -1569,7 +1573,7 @@ impl TuiApp {
         &self,
         fields: &[FooterField],
         width: u16,
-        agy: &[String],
+        agy: &[Line<'static>],
         minimum: u16,
     ) -> Vec<FooterRenderedField> {
         let mut rendered = Vec::new();
@@ -1615,12 +1619,12 @@ impl TuiApp {
             }
             let style = self.palette.footer_style(FooterTone::Muted);
             rendered.extend(
-                fit_agy_entries(agy, available, separator)
+                fit_agy_entries(agy, available, separator, style)
                     .into_iter()
                     .map(|entry| FooterRenderedField {
                         field,
                         view: LimitsView::Antigravity,
-                        spans: vec![Span::styled(entry, style)],
+                        spans: entry.spans,
                     }),
             );
         }

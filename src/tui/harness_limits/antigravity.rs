@@ -22,45 +22,62 @@ struct QuotaWindow {
 }
 
 enum QuotaBalance {
-    Numeric(String),
+    Numeric(String, FooterTone),
     Status(&'static str),
 }
 
 impl QuotaBalance {
     fn text(&self) -> &str {
         match self {
-            Self::Numeric(value) => value,
+            Self::Numeric(value, _) => value,
             Self::Status(status) => status,
         }
     }
 
     fn padded(&self, width: usize) -> String {
         match self {
-            Self::Numeric(value) => format!("{value:>width$}"),
+            Self::Numeric(value, _) => format!("{value:>width$}"),
             Self::Status(status) => pad_display_width(status, width),
         }
     }
 }
 
 impl QuotaWindow {
-    fn new(bucket: Bucket, sampled_at: i64) -> Self {
+    fn new(window: &str, bucket: Bucket, sampled_at: i64) -> Self {
+        let resets_at = bucket.resets_at(sampled_at);
         let remaining = if bucket.disabled {
             QuotaBalance::Status("disabled")
         } else if let Some(fraction) = bucket.remaining_fraction {
             let percent = (fraction * 100.0).clamp(0.0, 100.0).round_ties_even() as u8;
-            QuotaBalance::Numeric(if percent == 0 && fraction > 0.0 {
+            let text = if percent == 0 && fraction > 0.0 {
                 "<1%".into()
             } else {
                 format!("{percent}%")
-            })
+            };
+            let duration_mins = match window {
+                "5h" => CODEX_FIVE_HOUR_WINDOW_MINS,
+                "weekly" => CODEX_WEEKLY_WINDOW_MINS,
+                _ => 0,
+            };
+            // Allow for floating-point roundoff at inclusive thresholds. For example,
+            // 55% remaining can otherwise yield just under 45% used.
+            let used_percent = 100.0 - fraction.clamp(0.0, 1.0) * 100.0;
+            let tone = limit_percent_tone(
+                used_percent + 100.0 * f64::EPSILON,
+                duration_mins,
+                resets_at,
+                fraction <= 0.0,
+                sampled_at,
+            );
+            QuotaBalance::Numeric(text, tone)
         } else if let Some(amount) = bucket.remaining_amount {
-            QuotaBalance::Numeric(amount.to_string())
+            QuotaBalance::Numeric(amount.to_string(), FooterTone::Muted)
         } else {
             QuotaBalance::Status("unavailable")
         };
         Self {
             remaining,
-            resets_at: bucket.resets_at(sampled_at),
+            resets_at,
         }
     }
 
@@ -78,10 +95,10 @@ impl QuotaSample {
         let mut groups = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (bucket, value) in snapshot.quota {
             let (group, window) = bucket.rsplit_once('-').unwrap_or((&bucket, "allowance"));
-            groups
-                .entry(group.to_owned())
-                .or_default()
-                .insert(window.to_owned(), QuotaWindow::new(value, sampled_at));
+            groups.entry(group.to_owned()).or_default().insert(
+                window.to_owned(),
+                QuotaWindow::new(window, value, sampled_at),
+            );
         }
         Self {
             groups,
@@ -163,7 +180,7 @@ fn group_heading(group: &str) -> &str {
 }
 
 impl AntigravityLimits {
-    pub(in crate::tui) fn minimum_footer_width(&self, entries: &[String]) -> u16 {
+    pub(in crate::tui) fn minimum_footer_width(&self, entries: &[Line<'_>]) -> u16 {
         match entries.first() {
             None => 0,
             Some(_) => format!("Agy +{}", entries.len()).len() as u16,
@@ -230,35 +247,53 @@ impl AntigravityLimits {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn footer_entries(&self, now: i64) -> Vec<String> {
+        self.footer_lines(now, ThemePalette::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub(in crate::tui) fn footer_lines(
+        &self,
+        now: i64,
+        palette: ThemePalette,
+    ) -> Vec<Line<'static>> {
+        let muted = palette.footer_style(FooterTone::Muted);
         let provider = self.sample.as_ref().and_then(|s| s.model.as_ref());
         let (groups, _) = QuotaSample::selected_groups(provider, &self.models);
         groups
             .into_iter()
             .map(|group| {
-                let mut text = match group {
+                let text = match group {
                     "gemini" => "Agy".to_owned(),
                     "3p" => "Agy 3P".to_owned(),
                     _ => format!("Agy {}", group_heading(group)),
                 };
-                let Some(sample) = &self.sample else {
-                    return if self.error.is_some() {
-                        format!("{text} unavailable")
+                let Some(windows) = self.sample.as_ref().and_then(|s| s.groups.get(group)) else {
+                    let status = if self.sample.is_none() && self.error.is_none() {
+                        "loading"
                     } else {
-                        format!("{text} loading")
+                        "unavailable"
                     };
+                    return Line::from(Span::styled(format!("{text} {status}"), muted));
                 };
-                let Some(windows) = sample.groups.get(group) else {
-                    return format!("{text} unavailable");
-                };
+                let mut spans = vec![Span::styled(text, muted)];
                 for (window, bucket) in windows {
                     let label = if window == "weekly" { "wk" } else { window };
-                    text.push_str(&format!(" {label} {}", bucket.balance(now).text()));
+                    spans.push(Span::styled(format!(" {label} "), muted));
+                    let balance = bucket.balance(now);
+                    let style = match balance {
+                        QuotaBalance::Numeric(_, tone) => palette.footer_style(*tone),
+                        QuotaBalance::Status(_) => muted,
+                    };
+                    spans.push(Span::styled(balance.text().to_owned(), style));
                 }
                 if self.error.is_some() {
-                    text.push_str(" stale");
+                    spans.push(Span::styled(" stale", muted));
                 }
-                text
+                Line::from(spans)
             })
             .collect()
     }
@@ -359,6 +394,119 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn antigravity_limits_argon_pace_changes_only_on_success() {
+        let mut limits = AntigravityLimits::default();
+        limits.models.push(Some("Argon".into()));
+        let sample = |remaining| {
+            serde_json::from_value(json!({"quota": {
+                "gemini-argon-wtu-weekly": {
+                    "remaining_fraction": 0.70,
+                    "reset_in_seconds": remaining
+                }
+            }}))
+            .unwrap()
+        };
+        let palette = ThemePalette::default();
+        let color =
+            |limits: &AntigravityLimits| limits.footer_lines(300_000, palette)[0].spans[2].style;
+        limits.finish(Ok(sample(500_000)), 0);
+        assert_eq!(color(&limits), palette.footer_style(FooterTone::Error));
+        limits.finish(Err("offline".into()), 300_000);
+        assert_eq!(color(&limits), palette.footer_style(FooterTone::Error));
+        limits.finish(Ok(sample(200_000)), 300_000);
+        assert_eq!(color(&limits), palette.footer_style(FooterTone::Muted));
+    }
+
+    #[test]
+    fn antigravity_limits_use_unrounded_consumption_and_each_window_duration() {
+        use FooterTone::{Error, Muted, Warning};
+
+        for (window, seconds) in [("5h", 18_000), ("weekly", 604_800)] {
+            for (fraction, elapsed, expected) in [
+                (0.901, Some(1), Muted),
+                (0.90, Some(8), Warning),
+                (0.90, Some(9), Muted),
+                (0.801, Some(1), Warning),
+                (0.80, Some(1), Error),
+                (0.70, Some(20), Error),
+                (0.70, Some(21), Warning),
+                (0.55, Some(30), Error),
+                (0.550001, Some(30), Warning),
+                (0.55, Some(36), Warning),
+                (0.550001, Some(36), Muted),
+                (0.301, None, Muted),
+                (0.30, None, Warning),
+                (0.101, None, Warning),
+                (0.10, None, Error),
+            ] {
+                let bucket = serde_json::from_value(json!({
+                    "remaining_fraction": fraction,
+                    "reset_in_seconds": elapsed.map(|pct: i64| seconds * (100 - pct) / 100)
+                }))
+                .unwrap();
+                let quota = QuotaWindow::new(window, bucket, 100);
+                let QuotaBalance::Numeric(_, tone) = quota.remaining else {
+                    panic!("expected a percentage");
+                };
+                assert_eq!(tone, expected, "{window} {fraction} {elapsed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_limits_keep_sample_colors_until_refresh_or_reset() {
+        use FooterTone::{Error, Muted, Warning};
+
+        let mut limits = AntigravityLimits::default();
+        limits.models.push(Some("Neon".into()));
+        let sample = |fraction| {
+            serde_json::from_value(json!({"quota": {
+                "gemini-5h": {"remaining_fraction": fraction, "reset_in_seconds": 100},
+                "gemini-weekly": {"remaining_fraction": 0.001, "reset_in_seconds": 200},
+                "gemini-other": {"remaining_fraction": 0.30, "reset_in_seconds": 10},
+                "gemini-raw": {"remaining_amount": 0}
+            }}))
+            .unwrap()
+        };
+        let palette = ThemePalette::default();
+        let check = |limits: &AntigravityLimits, now, expected: &[(&str, FooterTone)]| {
+            let lines = limits.footer_lines(now, palette);
+            for &(text, tone) in expected {
+                let span = lines[0].spans.iter().find(|s| s.content == text).unwrap();
+                assert_eq!(span.style, palette.footer_style(tone), "{text}");
+            }
+        };
+        limits.finish(Ok(sample(0.0)), 100);
+        check(
+            &limits,
+            100,
+            &[
+                ("0%", Error),
+                ("<1%", Muted),
+                ("30%", Warning),
+                ("0", Muted),
+            ],
+        );
+        limits.finish(Err("offline".into()), 101);
+        check(
+            &limits,
+            110,
+            &[("0%", Error), ("reset", Muted), (" stale", Muted)],
+        );
+        check(&limits, 200, &[("reset", Muted), ("<1%", Muted)]);
+        assert_eq!(
+            limits.footer_entries(200),
+            ["Agy 5h reset other reset raw 0 wk <1% stale"]
+        );
+        limits.finish(Ok(sample(0.9)), 201);
+        check(&limits, 201, &[("90%", Muted)]);
+        assert_eq!(
+            limits.footer_entries(201),
+            ["Agy 5h 90% other 30% raw 0 wk <1%"]
+        );
+    }
+
+    #[test]
     fn antigravity_limits_distinguish_zero_and_small_balances_and_prefer_fractions() {
         for (fields, expected) in [
             (json!({}), "unavailable"),
@@ -377,7 +525,7 @@ mod tests {
                 "disabled",
             ),
         ] {
-            let window = QuotaWindow::new(serde_json::from_value(fields).unwrap(), 100);
+            let window = QuotaWindow::new("5h", serde_json::from_value(fields).unwrap(), 100);
             assert_eq!(window.balance(100).text(), expected);
         }
     }
@@ -399,7 +547,7 @@ mod tests {
                 "remaining_amount": 42
             }))
             .unwrap();
-            let window = QuotaWindow::new(bucket, 100);
+            let window = QuotaWindow::new("5h", bucket, 100);
             assert_eq!(window.resets_at, expected);
             if let Some(reset) = expected {
                 assert_eq!(window.balance(reset - 1).text(), "42");

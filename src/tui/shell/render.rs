@@ -740,6 +740,7 @@ impl TuiApp {
 
     pub(in crate::tui) fn render_shell(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.layout = UiLayout::default();
+        self.reconcile_side_panel(area.width);
         if area.width == 0 {
             return;
         }

@@ -152,7 +152,7 @@ fn startup_opens_welcome_with_focused_composer() {
         Some(MainTabKind::Core(MainView::Dashboard))
     ));
 
-    let buffer = render_to_buffer(&mut app, 100, 24);
+    let buffer = render_to_buffer(&mut app, 116, 24);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Dashboard"));
     assert!(!text.contains("Architecture"));
@@ -689,7 +689,7 @@ fn dashboard_and_archived_tasks_fold_subtask_children_into_parent_card() {
 fn dashboard_folded_stale_subtask_parent_with_running_child_uses_child_for_active_card() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let (mut parent, mut first, mut second) = dashboard_subtask_group_tasks(
         &root,
         TaskStatus::Completed,
@@ -745,7 +745,7 @@ fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
     use crate::harness_adapters::{EtaUpdate, HarnessStreamEvent};
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let (parent, first, second) = dashboard_subtask_group_tasks(
         &root,
         TaskStatus::Running,
@@ -797,7 +797,7 @@ fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
 fn dashboard_rate_limit_uses_only_the_displayed_child_and_its_own_clock() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let (parent, first, second) = dashboard_subtask_group_tasks(
         &root,
         TaskStatus::Running,
@@ -1039,7 +1039,7 @@ fn dashboard_interactive_session_without_turns_uses_zero_unavailable_metrics() {
 fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let base = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(3);
     let mut record = InteractiveSessionRecord::new(
         InteractiveHarness::Codex,
@@ -1212,7 +1212,7 @@ fn dashboard_cards_hide_backlog_status_items() {
 fn dashboard_cards_sort_within_groups_by_first_step_started_at() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.dashboard_max_age_hours = 0;
     app.dashboard_max_age_hours_config = Some(0);
     let now = OffsetDateTime::now_utc();
@@ -1269,7 +1269,7 @@ fn dashboard_cards_sort_within_groups_by_first_step_started_at() {
 fn dashboard_cards_fall_back_to_created_at_when_first_step_has_no_started_at() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.dashboard_max_age_hours = 0;
     app.dashboard_max_age_hours_config = Some(0);
     let now = OffsetDateTime::now_utc();
@@ -1305,7 +1305,7 @@ fn dashboard_cards_fall_back_to_created_at_when_first_step_has_no_started_at() {
 fn dashboard_queued_section_is_hidden_until_queued_cards_exist() {
     let (_temp, root) = temp_root();
     let mut unfinished = test_app(root.clone());
-    unfinished.side_panel_visible = false;
+    unfinished.set_side_panel_visible(false);
     unfinished.recent_tasks = vec![dashboard_recent_task(
         &root,
         "plain running",
@@ -1317,7 +1317,7 @@ fn dashboard_queued_section_is_hidden_until_queued_cards_exist() {
     assert!(text.contains("Active"));
 
     let mut persisted = test_app(root.clone());
-    persisted.side_panel_visible = false;
+    persisted.set_side_panel_visible(false);
     persisted.recent_tasks = vec![dashboard_recent_task(
         &root,
         "waiting dependency",
@@ -1329,7 +1329,7 @@ fn dashboard_queued_section_is_hidden_until_queued_cards_exist() {
     assert!(!text.contains("Active"));
 
     let mut fallback = test_app(root.clone());
-    fallback.side_panel_visible = false;
+    fallback.set_side_panel_visible(false);
     let task_key = fallback.allocate_task_key();
     fallback.active_tasks.insert(
         task_key,
@@ -1353,7 +1353,7 @@ fn dashboard_queued_section_is_hidden_until_queued_cards_exist() {
 fn dashboard_runner_queued_active_task_appears_under_queued() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let stale_running = dashboard_recent_task(&root, "runner slot wait", TaskStatus::Running);
     app.recent_tasks = vec![stale_running.clone()];
     let task_key = insert_scheduler_task(
@@ -1380,7 +1380,7 @@ fn dashboard_runner_queued_active_task_appears_under_queued() {
 fn dashboard_active_heading_sticks_after_scrolling_past_natural_heading() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let queued = dashboard_recent_task(&root, "queued sticky", TaskStatus::Queued);
     let active = dashboard_recent_task(&root, "active sticky", TaskStatus::Running);
     let active_id = active.metadata.id;
@@ -1414,7 +1414,7 @@ fn dashboard_active_heading_sticks_after_scrolling_past_natural_heading() {
 fn dashboard_serial_blocked_active_task_appears_under_queued() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let running = dashboard_recent_task(&root, "already running", TaskStatus::Running);
     let mut serial = dashboard_recent_task(&root, "serial wait", TaskStatus::Running);
     serial.metadata.serial = true;
@@ -1452,7 +1452,7 @@ fn dashboard_serial_blocked_active_task_appears_under_queued() {
 fn dashboard_dependency_waiting_task_appears_under_queued() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let waiting =
         dashboard_recent_task(&root, "dependency wait", TaskStatus::WaitingForDependencies);
     let waiting_id = waiting.metadata.id;
@@ -1476,7 +1476,7 @@ fn dashboard_dependency_waiting_task_appears_under_queued() {
 fn dashboard_queued_cards_render_fifo_above_active_and_done() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.dashboard_max_age_hours = 0;
     app.dashboard_max_age_hours_config = Some(0);
     let now = OffsetDateTime::now_utc();
@@ -3437,7 +3437,7 @@ fn dashboard_card_grows_for_timer_and_cost_without_hitbox_regression() {
     let task_id = metadata.id;
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![RecentTask {
         metadata,
@@ -3954,7 +3954,7 @@ fn dashboard_done_cards_render_below_unfinished_cards_with_heading() {
     );
     let failed_id = failed.metadata.id;
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.recent_tasks = vec![
         apply_ready_completed,
         running,
@@ -4053,7 +4053,7 @@ fn dashboard_committed_run_with_retained_patch_is_done_without_apply_action() {
     mark_recent_task_committed(&mut committed);
     write_dashboard_final_patch(&committed);
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.recent_tasks = vec![apply_ready, running, committed];
 
     let buffer = render_to_buffer(&mut app, 220, 34);
@@ -4105,7 +4105,7 @@ fn dashboard_pr_created_run_with_retained_patch_is_done_without_apply_action() {
     mark_recent_task_pr_created(&mut pr_created);
     write_dashboard_final_patch(&pr_created);
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.recent_tasks = vec![running, pr_created];
 
     let buffer = render_to_buffer(&mut app, 180, 32);
@@ -4137,7 +4137,7 @@ fn dashboard_delivered_metadata_overrides_stale_failed_delivery_item() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.icon_mode = IconMode::Ascii;
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
 
     let running = dashboard_recent_task(&root, "alpha running", TaskStatus::Running);
     let running_id = running.metadata.id;
@@ -4193,7 +4193,7 @@ fn dashboard_task_delivery_queue_items_replace_apply_presentation() {
         let (_temp, root) = temp_root();
         let (mut app, app_tx, _) = test_app_with_channels(root.clone());
         app.icon_mode = IconMode::Ascii;
-        app.side_panel_visible = false;
+        app.set_side_panel_visible(false);
         let queued = dashboard_recent_task(&root, workflow_id, TaskStatus::Completed);
         let queued_id = queued.metadata.id;
         write_dashboard_final_patch(&queued);
@@ -4253,7 +4253,7 @@ fn dashboard_task_delivery_card_updates_after_lightweight_queue_reload() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root.clone());
     app.icon_mode = IconMode::Ascii;
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.queue_worker_active = true;
     app.selected_queue_item = 99;
     let queued = dashboard_recent_task(&root, "lightweight queue", TaskStatus::Completed);
@@ -4299,7 +4299,7 @@ fn dashboard_git_queued_task_delivery_does_not_create_queued_section() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.icon_mode = IconMode::Ascii;
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
 
     let pending_delivery = dashboard_recent_task(&root, "pending delivery", TaskStatus::Completed);
     let pending_delivery_id = pending_delivery.metadata.id;
@@ -4363,7 +4363,7 @@ fn dashboard_git_queued_retry_run_preserves_warning_status_and_border() {
 fn dashboard_done_heading_is_shown_for_done_only_cards_and_omitted_without_done_cards() {
     let (_temp, root) = temp_root();
     let mut done_only = test_app(root.clone());
-    done_only.side_panel_visible = false;
+    done_only.set_side_panel_visible(false);
     done_only.recent_tasks = vec![
         dashboard_recent_task(&root, "alpha applied", TaskStatus::Completed),
         dashboard_recent_task(&root, "beta applied", TaskStatus::Completed),
@@ -4383,7 +4383,7 @@ fn dashboard_done_heading_is_shown_for_done_only_cards_and_omitted_without_done_
     assert!(done_heading.1 < first_done_card.area.y);
 
     let mut unfinished_only = test_app(root.clone());
-    unfinished_only.side_panel_visible = false;
+    unfinished_only.set_side_panel_visible(false);
     let apply_ready_completed =
         dashboard_recent_task(&root, "gamma finished", TaskStatus::Completed);
     write_dashboard_final_patch(&apply_ready_completed);
@@ -4401,7 +4401,7 @@ fn dashboard_done_heading_is_shown_for_done_only_cards_and_omitted_without_done_
 fn dashboard_done_heading_is_shown_for_completed_interactive_session() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let mut record = InteractiveSessionRecord::new(
         InteractiveHarness::Codex,
         "Completed Codex session".to_owned(),
@@ -4432,7 +4432,7 @@ fn dashboard_done_heading_is_shown_for_completed_interactive_session() {
 fn dashboard_up_down_navigation_skips_done_heading_row() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let now = OffsetDateTime::now_utc();
     let created_at = now - time::Duration::hours(1);
     let mut running = dashboard_recent_task(&root, "alpha running", TaskStatus::Running);
@@ -4546,7 +4546,7 @@ fn archived_tasks_do_not_use_dashboard_done_grouping() {
     committed.metadata.updated_at = old + time::Duration::minutes(2);
     let committed_id = committed.metadata.id;
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.recent_tasks = vec![committed, completed];
     app.open_core_tab(MainView::ArchivedTasks);
 
@@ -4816,7 +4816,7 @@ fn dashboard_status_row_right_aligns_status_and_truncates_metadata_first() {
 fn dashboard_action_hitboxes_stop_before_right_inner_padding() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![dashboard_recent_task(
         &root,
@@ -4885,7 +4885,7 @@ fn dashboard_step_output_hitboxes_stop_before_right_inner_padding() {
     }];
     let task_id = run.metadata.id;
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![run];
 
@@ -4990,7 +4990,7 @@ fn dashboard_arrow_keys_follow_row_major_grid() {
 fn dashboard_up_down_navigation_uses_nearest_card_center_in_visual_row() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let ids = (0..7).map(|_| uuid::Uuid::new_v4()).collect::<Vec<_>>();
     app.recent_tasks = ids
         .iter()
@@ -6002,7 +6002,7 @@ fn dashboard_truncation_step_tokens_are_not_clickable() {
         })
         .collect();
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.icon_mode = IconMode::Ascii;
     app.recent_tasks = vec![run];
 
@@ -17751,7 +17751,7 @@ fn resumed_v3_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
 fn active_task_semantic_transcript_bounds_long_streams_with_marker() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let (task_key, _tab_id) = seed_active_task_tab(&mut app, "test");
 
     for index in 0..(SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 5) {
@@ -17793,7 +17793,7 @@ fn active_task_semantic_transcript_bounds_long_streams_with_marker() {
 fn active_task_semantic_transcript_cache_reuses_and_invalidates() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let (task_key, tab_id) = seed_active_task_tab(&mut app, "test");
     app.handle_task_event(
         task_key,
@@ -17926,7 +17926,7 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     write_test_execution_transcript(&store, "plan", &transcript);
 
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.icon_mode = IconMode::Ascii;
     app.palette.text = Color::Rgb(201, 202, 203);
     app.palette.muted = Color::Rgb(71, 72, 73);
@@ -18004,7 +18004,7 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
 async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
     let (_temp, root) = temp_git_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.icon_mode = IconMode::Ascii;
     app.composer.prompt = "inspect transcript styling".to_owned();
     app.handle_key(
@@ -18258,7 +18258,7 @@ fn dashboard_expanded_command_survives_transcript_preview_limit() {
 fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let (task_key, _tab_id) = seed_active_task_tab(&mut app, "test");
     app.handle_task_event(
         task_key,
@@ -18426,7 +18426,7 @@ fn codex_session_semantic_render_cache_reuses_and_invalidates() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18489,7 +18489,7 @@ fn codex_session_raw_render_cache_invalidates_for_fallback_output() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18521,7 +18521,7 @@ fn codex_session_raw_fallback_normalizes_complete_powershell_wrapper_lines() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let wrapper = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-ChildItem src""#;
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
@@ -18624,7 +18624,7 @@ fn codex_session_running_tab_renders_transcript_tail_by_default() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18642,7 +18642,7 @@ fn codex_session_follow_tail_uses_wrapped_visual_rows() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18666,7 +18666,7 @@ fn codex_session_follow_tail_keeps_new_output_visible() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18687,7 +18687,7 @@ fn codex_session_manual_scroll_pauses_follow_tail_across_output() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18713,7 +18713,7 @@ fn codex_session_scrolling_back_to_end_resumes_follow_tail() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(codex_session_stub(
         "Codex session",
     ))));
@@ -18736,7 +18736,7 @@ fn codex_session_pending_question_stays_visible_while_transcript_follows_tail() 
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let mut tab = codex_session_stub("Codex session");
     tab.pending_question = Some(codex_session_pending_question_stub());
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
@@ -20135,6 +20135,7 @@ fn task_output_browser_compact_mode_switches_between_list_and_content() {
     let task_id = metadata.id;
     let (app_tx, _) = test_channels();
     let mut app = test_app(root);
+    app.set_side_panel_visible(true);
     app.recent_tasks = vec![RecentTask {
         metadata,
         task_dir: store.root().to_path_buf(),
@@ -33035,7 +33036,7 @@ fn git_diff_wheel_uses_the_rendered_width_at_the_auto_threshold() {
     for (width, last_row) in [(91, 3), (92, 1)] {
         let (_temp, root) = temp_root();
         let mut app = test_app(root);
-        app.side_panel_visible = false;
+        app.set_side_panel_visible(false);
         app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
             synthetic_diff_document(&["old-1", "old-2"], &["new-1", "new-2"]),
         )));
@@ -33930,7 +33931,7 @@ fn git_history_splitter_defaults_and_persists_drag_changes() {
 
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     let buffer = render_to_buffer(&mut app, 100, 24);
     let panel = app.layout.side_panel.unwrap();
     let x = panel.x + 2;
@@ -34444,6 +34445,7 @@ fn explorer_and_git_side_panels_render() {
         .position(|row| row.name == "README.md")
         .unwrap();
 
+    app.set_side_panel_visible(true);
     let explorer = render_to_text(&mut app, 100, 20);
     assert!(explorer.contains("Explorer"));
     assert!(explorer.contains("README.md"));
@@ -35344,7 +35346,7 @@ fn settings_popover_opens_on_single_click_and_anchors_to_cell() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.open_core_tab(MainView::Settings);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let root_area = Rect {
         x: 0,
         y: 0,
@@ -35388,7 +35390,7 @@ fn settings_anchored_popup_clamps_inside_small_terminal_bounds() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.open_core_tab(MainView::Settings);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let root_area = Rect {
         x: 0,
         y: 0,
@@ -45541,6 +45543,9 @@ fn workflow_composer_preview_scroll_reveals_later_steps() {
     let preview_content_width = minimal_width.saturating_sub(30).max(40);
     let render_width =
         terminal_width_for_composer_workflow_preview_content(&mut app, preview_content_width);
+    // Keep the same panel width used to calibrate the preview above.
+    app.reconcile_side_panel(render_width);
+    app.set_side_panel_visible(true);
 
     let initial = render_to_text(&mut app, render_width, 24);
     let preview = app.layout.composer_workflow_preview_area.unwrap();
@@ -47361,7 +47366,7 @@ async fn confirmed_composer_workflow_start_runs_detached_in_background() {
     token.cancel();
     let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("Ask Forgra to work on this repository"));
-    assert!(app.layout.side_panel.is_some());
+    assert!(app.layout.side_panel.is_none());
     assert!(app.layout.composer.is_some());
 }
 
@@ -49303,6 +49308,141 @@ fn ctrl_w_closes_focused_tab_and_removes_split_pane() {
 }
 
 #[test]
+fn side_panel_startup_and_resize_use_saved_width_and_ignore_saved_visibility() {
+    for (panel_width, cutoff) in [(32, 116), (42, 126)] {
+        let (_temp, root) = temp_root();
+        for wide in [true, false] {
+            save_tui_state(
+                &root,
+                TuiState {
+                    side_panel_width: Some(panel_width),
+                    side_panel_visible: Some(!wide),
+                    side_panel_auto_hidden: Some(false),
+                    active_side_panel: Some("git".to_owned()),
+                    focus_pane: Some("side".to_owned()),
+                    ..TuiState::default()
+                },
+            )
+            .unwrap();
+            let mut app = test_app(root.clone());
+            for (index, visible) in [wide, !wide, wide].into_iter().enumerate() {
+                let width = if visible { cutoff } else { cutoff - 1 };
+                let buffer = render_to_buffer(&mut app, width, 24);
+                assert_eq!(app.layout.activity_rail.unwrap().width, 3);
+                assert_eq!(app.layout.side_panel.is_some(), visible);
+                assert_eq!(app.active_side_panel, SidePanel::Git);
+                assert_eq!(
+                    activity_rail_item_has_selection_bg(&app, &buffer, ActivityRailItem::Git),
+                    visible
+                );
+                if visible {
+                    assert_eq!(app.layout.main_content.unwrap().width, 80);
+                }
+                if index == 0 && wide {
+                    assert_eq!(app.focus_pane, FocusPane::Side);
+                } else {
+                    assert_eq!(app.focus_pane, FocusPane::Main);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn side_panel_overrides_last_until_cutoff_crossing() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (app_tx, log_tx) = test_channels();
+    render_to_buffer(&mut app, 90, 24);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    app.handle_key(ctrl_key('e'), &app_tx, &log_tx).unwrap();
+    for (width, height) in [(90, 24), (90, 30), (115, 30), (116, 30)] {
+        render_to_buffer(&mut app, width, height);
+        assert!(app.layout.side_panel.is_some());
+        assert_eq!(app.focus_pane, FocusPane::Side);
+    }
+    render_to_buffer(&mut app, 115, 24);
+    assert!(app.layout.side_panel.is_none());
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    app.focus_pane = FocusPane::Composer;
+    render_to_buffer(&mut app, 116, 24);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    app.handle_key(ctrl_key('b'), &app_tx, &log_tx).unwrap();
+    for (width, height) in [(116, 24), (116, 32), (160, 32), (115, 32)] {
+        render_to_buffer(&mut app, width, height);
+        assert!(app.layout.side_panel.is_none());
+    }
+    render_to_buffer(&mut app, 116, 24);
+    assert!(app.layout.side_panel.is_some());
+}
+
+#[test]
+fn side_panel_resize_precedes_shortcut_in_same_input_batch() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    render_to_buffer(&mut app, 160, 24);
+
+    let events = vec![Event::Resize(90, 24), Event::Key(ctrl_key('e'))];
+    handle_terminal_event_batch_direct(&mut app, &app_tx, &log_tx, events, Instant::now()).unwrap();
+    render_to_buffer(&mut app, 90, 24);
+    assert!(app.layout.side_panel.is_some());
+    assert_eq!(app.active_side_panel, SidePanel::Explorer);
+    assert_eq!(app.focus_pane, FocusPane::Side);
+
+    let events = vec![Event::Resize(160, 24), Event::Key(ctrl_key('b'))];
+    handle_terminal_event_batch_direct(&mut app, &app_tx, &log_tx, events, Instant::now()).unwrap();
+    render_to_buffer(&mut app, 160, 24);
+    assert!(app.layout.side_panel.is_none());
+    assert_eq!(app.focus_pane, FocusPane::Main);
+}
+
+#[test]
+fn hidden_side_panel_rejects_input_before_redraw() {
+    let (_temp, root) = temp_root();
+    fs::write(root.join("README.md"), "hello").unwrap();
+    let mut app = test_app(root);
+    let (app_tx, log_tx) = test_channels();
+    app.reveal_side_panel(SidePanel::Explorer);
+    render_to_buffer(&mut app, 100, 24);
+    let x = app.layout.side_panel.unwrap().x;
+    let y = app.layout.explorer_row_hits[0].y;
+    let divider = app.layout.side_splitter_x.unwrap();
+    app.handle_key(ctrl_key('b'), &app_tx, &log_tx).unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert_ne!(app.focus_pane, FocusPane::Side);
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), divider, y));
+    assert!(!app.mouse.resizing_side_panel);
+}
+
+#[test]
+fn side_panel_pending_reveal_waits_for_physical_minimum() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (app_tx, log_tx) = test_channels();
+    render_to_buffer(&mut app, 38, 24);
+    app.handle_key(ctrl_key('g'), &app_tx, &log_tx).unwrap();
+    let buffer = render_to_buffer(&mut app, 38, 24);
+    assert!(app.layout.side_panel.is_none());
+    assert_ne!(app.focus_pane, FocusPane::Side);
+    assert!(!activity_rail_item_has_selection_bg(
+        &app,
+        &buffer,
+        ActivityRailItem::Git
+    ));
+    render_to_buffer(&mut app, 39, 24);
+    assert!(app.layout.side_panel.is_some());
+    assert_eq!(app.active_side_panel, SidePanel::Git);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+}
+
+#[test]
 fn auto_pane_creation_hides_and_restores_side_panel_by_threshold() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -49314,13 +49454,13 @@ fn auto_pane_creation_hides_and_restores_side_panel_by_threshold() {
 
     assert_eq!(app.pane_tree.leaf_count(), 5);
     assert!(!app.side_panel_visible);
-    assert!(app.side_panel_auto_hidden);
+    assert!(app.side_panel_auto_hidden());
 
     app.force_close_pane(app.active_pane_id);
 
     assert_eq!(app.pane_tree.leaf_count(), 4);
     assert!(app.side_panel_visible);
-    assert!(!app.side_panel_auto_hidden);
+    assert!(!app.side_panel_auto_hidden());
 }
 
 #[test]
@@ -49333,18 +49473,49 @@ fn manual_side_panel_reveal_clears_auto_hidden_state() {
         app.push_tab_auto_panel(MainTabKind::Core(MainView::Doctor));
     }
     assert!(!app.side_panel_visible);
-    assert!(app.side_panel_auto_hidden);
+    assert!(app.side_panel_auto_hidden());
 
     app.reveal_side_panel(SidePanel::Git);
     app.restore_auto_hidden_side_panel_if_room();
 
     assert!(app.side_panel_visible);
-    assert!(!app.side_panel_auto_hidden);
+    assert!(!app.side_panel_auto_hidden());
     assert_eq!(app.active_side_panel, SidePanel::Git);
 
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     app.restore_auto_hidden_side_panel_if_room();
     assert!(!app.side_panel_visible);
+}
+
+#[test]
+fn side_panel_crowding_respects_width_and_manual_hides() {
+    for manual_hide in [true, false] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        app.open_core_tab(MainView::Settings);
+        app.open_core_tab(MainView::Doctor);
+        for axis in [
+            PaneAxis::Horizontal,
+            PaneAxis::Vertical,
+            PaneAxis::Horizontal,
+        ] {
+            render_to_buffer(&mut app, 320, 80);
+            app.split_active_pane(axis);
+        }
+        render_to_buffer(&mut app, 320, 80);
+        app.set_side_panel_visible(!manual_hide);
+        app.split_active_pane_down();
+        assert_eq!(app.pane_tree.leaf_count(), 5);
+        assert!(!app.side_panel_visible);
+        if !manual_hide {
+            render_to_buffer(&mut app, 90, 40);
+        }
+        app.force_close_pane(app.active_pane_id);
+        assert_eq!(app.pane_tree.leaf_count(), 4);
+        assert!(!app.side_panel_visible);
+        render_to_buffer(&mut app, 160, 40);
+        assert_eq!(app.side_panel_visible, !manual_hide);
+    }
 }
 
 #[test]
@@ -49365,13 +49536,13 @@ fn manual_splits_trigger_side_panel_crowding_rules() {
 
     assert_eq!(app.pane_tree.leaf_count(), 5);
     assert!(!app.side_panel_visible);
-    assert!(app.side_panel_auto_hidden);
+    assert!(app.side_panel_auto_hidden());
 
     app.force_close_pane(app.active_pane_id);
 
     assert_eq!(app.pane_tree.leaf_count(), 4);
     assert!(app.side_panel_visible);
-    assert!(!app.side_panel_auto_hidden);
+    assert!(!app.side_panel_auto_hidden());
 }
 
 #[test]
@@ -51070,7 +51241,7 @@ fn mouse_double_click_on_git_file_opens_diff_tab() {
     let (_temp, root) = temp_git_root();
     fs::write(root.join("tracked.txt"), "changed\n").unwrap();
     let mut app = test_app(root);
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     render_to_text(&mut app, 100, 20);
     let row = app
         .layout
@@ -51156,7 +51327,7 @@ fn git_panel_delete_untracked_cancel_preserves_selected_file() {
     let (_temp, root) = temp_git_root();
     fs::write(root.join("remove_me.txt"), "temporary\n").unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.focus_pane = FocusPane::Side;
 
     app.git_selected_line = git_row_index(&app, |row| {
@@ -51194,7 +51365,7 @@ fn git_panel_delete_untracked_group_confirms_and_removes_all_paths() {
     fs::create_dir_all(root.join("scratch")).unwrap();
     fs::write(root.join("scratch").join("inside.txt"), "inside\n").unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.focus_pane = FocusPane::Side;
 
     app.git_selected_line = git_row_index(&app, |row| {
@@ -51465,7 +51636,7 @@ fn git_panel_mouse_action_hit_stages_file_without_opening_diff() {
     let (_temp, root) = temp_git_root();
     fs::write(root.join("tracked.txt"), "changed\n").unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Ascii;
     render_to_text(&mut app, 100, 20);
     let row_index = git_row_index(&app, |row| {
@@ -51515,7 +51686,7 @@ async fn git_panel_mouse_generate_commit_clears_stale_error_and_applies_prefill(
     adapters.insert(HarnessKind::Codex, fake.clone());
     let mut app = test_app(root);
     app.generated_commit_message_adapters = Some(adapters);
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Unicode;
     app.error_message = Some("stale failure".to_owned());
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
@@ -51572,7 +51743,7 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
     adapters.insert(HarnessKind::Codex, fake.clone());
     let mut app = test_app(root);
     app.generated_commit_message_adapters = Some(adapters);
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Unicode;
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (log_tx, _) = mpsc::unbounded_channel();
@@ -51616,7 +51787,7 @@ fn git_panel_long_rows_truncate_before_right_pinned_actions() {
     let long_name = "this-is-a-very-long-path-that-must-truncate-before-actions.txt";
     fs::write(root.join(long_name), "changed\n").unwrap();
     let mut app = test_app(root);
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Ascii;
     app.side_panel_width = 30;
 
@@ -51729,7 +51900,7 @@ fn git_panel_mouse_amend_action_queues_staged_command() {
     fs::write(root.join("tracked.txt"), "staged amend\n").unwrap();
     crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Ascii;
     render_to_text(&mut app, 100, 20);
     let branch_index = git_row_index(&app, |row| row.is_branch_toolbar());
@@ -51840,7 +52011,7 @@ fn git_panel_shows_stashes_when_worktree_is_clean() {
     crate::git::run_git_status_at(&root, ["stash", "push", "-m", "saved", "--", "tracked.txt"])
         .unwrap();
     let mut app = test_app(root);
-    app.active_side_panel = SidePanel::Git;
+    app.reveal_side_panel(SidePanel::Git);
 
     let text = render_to_text(&mut app, 100, 20);
 
@@ -53553,6 +53724,7 @@ fn focused_process_tab_keeps_composer_visible_and_routes_terminal_keys_to_pty() 
     tab.writer = Some(recording_writer(written.clone()));
     app.push_tab(MainTabKind::Process(Box::new(tab)));
 
+    app.set_side_panel_visible(true);
     let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("Ask Forgra to work on this repository"));
     assert!(app.layout.composer.is_some());
@@ -53616,7 +53788,7 @@ fn running_process_focus_shortcuts_do_not_write_to_pty() {
     assert_eq!(&*written.lock().unwrap(), b"");
     app.focus_pane = FocusPane::Main;
 
-    app.side_panel_visible = true;
+    app.set_side_panel_visible(true);
     app.handle_key(
         KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
         &app_tx,
@@ -53631,7 +53803,7 @@ fn running_process_focus_shortcuts_do_not_write_to_pty() {
     assert!(!app.side_panel_visible);
     assert_eq!(app.focus_pane, FocusPane::Main);
     assert_eq!(&*written.lock().unwrap(), b"");
-    app.side_panel_visible = true;
+    app.set_side_panel_visible(true);
 
     app.activate_tab_by_id(process_id);
     app.handle_key(
@@ -55087,7 +55259,7 @@ fn process_pty_scrolling_matches_interactive_direction() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     clear_startup_tab(&mut app);
-    app.side_panel_visible = false;
+    app.set_side_panel_visible(false);
     let tab_id = app.push_tab(MainTabKind::Process(Box::new(process_stub(
         &root, "terminal",
     ))));
@@ -55401,10 +55573,11 @@ fn workspace_restore_applies_side_explorer_git_and_focus_state() {
     )
     .unwrap();
 
-    let app = test_app(root.clone());
+    let mut app = test_app(root.clone());
+    app.reconcile_side_panel(90);
 
     assert!(!app.side_panel_visible);
-    assert!(app.side_panel_auto_hidden);
+    assert!(app.side_panel_auto_hidden());
     assert_eq!(app.active_side_panel, SidePanel::Git);
     assert_eq!(app.focus_pane, FocusPane::Main);
     assert_eq!(app.side_panel_width, 37);
@@ -56299,19 +56472,18 @@ fn activity_rail_same_visible_side_panel_click_toggles_visibility() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.reveal_side_panel(SidePanel::Explorer);
-    app.side_panel_auto_hidden = true;
 
     click_activity_rail_item(&mut app, ActivityRailItem::Explorer);
 
     assert!(!app.side_panel_visible);
-    assert!(!app.side_panel_auto_hidden);
+    assert!(!app.side_panel_auto_hidden());
     assert_eq!(app.active_side_panel, SidePanel::Explorer);
     assert_eq!(app.focus_pane, FocusPane::Main);
 
     click_activity_rail_item(&mut app, ActivityRailItem::Explorer);
 
     assert!(app.side_panel_visible);
-    assert!(!app.side_panel_auto_hidden);
+    assert!(!app.side_panel_auto_hidden());
     assert_eq!(app.active_side_panel, SidePanel::Explorer);
     assert_eq!(app.focus_pane, FocusPane::Side);
 }
@@ -56325,7 +56497,7 @@ fn activity_rail_different_visible_side_panel_click_switches_panels() {
     click_activity_rail_item(&mut app, ActivityRailItem::Git);
 
     assert!(app.side_panel_visible);
-    assert!(!app.side_panel_auto_hidden);
+    assert!(!app.side_panel_auto_hidden());
     assert_eq!(app.active_side_panel, SidePanel::Git);
     assert_eq!(app.focus_pane, FocusPane::Side);
 }
@@ -56372,7 +56544,7 @@ fn activity_rail_side_panel_clicks_from_settings_keep_main_tab() {
         (ActivityRailItem::Git, SidePanel::Git),
         (ActivityRailItem::Backlog, SidePanel::Backlog),
     ] {
-        app.side_panel_visible = false;
+        app.set_side_panel_visible(false);
         app.focus_pane = FocusPane::Main;
         render_to_text(&mut app, 100, 20);
         let hit = app
@@ -56465,6 +56637,7 @@ fn ascii_icon_mode_uses_ascii_fallbacks() {
     write_tui_config(&root, r#"{"icons":"ascii"}"#);
     fs::write(root.join("README.md"), "hello\n").unwrap();
     let mut app = test_app(root);
+    app.set_side_panel_visible(true);
 
     let text = render_to_text(&mut app, 100, 20);
 
@@ -56554,6 +56727,7 @@ fn mouse_double_click_on_explorer_file_opens_file_tab() {
     let file = root.join("README.md");
     fs::write(&file, "hello\n").unwrap();
     let mut app = test_app(root);
+    app.set_side_panel_visible(true);
     render_to_text(&mut app, 100, 20);
     let row = app
         .layout
@@ -56592,6 +56766,15 @@ fn mouse_drag_resizes_side_panel_and_persists_state() {
     assert!(warning.is_none());
     assert_eq!(app.side_panel_width, 42);
     assert_eq!(state.side_panel_width, Some(42));
+    for width in [120, 115, 125, 126] {
+        render_to_buffer(&mut app, width, 24);
+        assert_eq!(app.layout.side_panel.unwrap().width, 42);
+    }
+    render_to_buffer(&mut app, 125, 24);
+    assert!(app.layout.side_panel.is_none());
+    let mut restarted = test_app(root);
+    render_to_buffer(&mut restarted, 120, 24);
+    assert!(restarted.layout.side_panel.is_none());
 }
 
 #[test]

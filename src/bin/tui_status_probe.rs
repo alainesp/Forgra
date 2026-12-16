@@ -1876,7 +1876,7 @@ fn run_responsive_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()>
         &mut scenario,
         &session,
         "startup at requested size",
-        &["Dashboard"],
+        &["Dashboard", "absent: Explorer"],
         false,
         ctx.timeout.min(Duration::from_secs(10)),
     )?;
@@ -1884,15 +1884,15 @@ fn run_responsive_scenario(ctx: &ProbeContext, state: &mut Report) -> Result<()>
         cols: 160,
         rows: 48,
     })?;
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "resize remains rendered",
-        &["Dashboard"],
+        &["Dashboard", "Explorer", "README.md"],
         false,
-        Duration::from_millis(500),
+        ctx.timeout.min(Duration::from_secs(10)),
     )?;
     let _ = send_escape_then_quit(&session);
     wait_for_exit_step(

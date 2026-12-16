@@ -180,9 +180,7 @@ impl TuiApp {
                 markdown_preview_cache: None,
             }));
         }
-        self.side_panel_auto_hidden = false;
-        self.side_panel_visible = true;
-        self.active_side_panel = SidePanel::Backlog;
+        self.reveal_side_panel(SidePanel::Backlog);
         self.focus_pane = FocusPane::Main;
     }
 

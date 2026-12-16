@@ -145,7 +145,7 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
     let durable_tab_ids = tabs.iter().map(|tab| tab.id).collect::<BTreeSet<_>>();
     TuiState {
         side_panel_visible: Some(app.side_panel_visible),
-        side_panel_auto_hidden: Some(app.side_panel_auto_hidden),
+        side_panel_auto_hidden: Some(app.side_panel_auto_hidden()),
         active_side_panel: Some(side_panel_id(app.active_side_panel).to_owned()),
         side_panel_width: Some(app.side_panel_width),
         focus_pane: Some(focus_pane_id(app.focus_pane).to_owned()),
@@ -185,24 +185,20 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
     }
 }
 
-pub(super) fn restore_side_panel(ui_state: &TuiState) -> (bool, bool, SidePanel) {
-    (
-        ui_state.side_panel_visible.unwrap_or(true),
-        ui_state.side_panel_auto_hidden.unwrap_or(false),
-        ui_state
-            .active_side_panel
-            .as_deref()
-            .and_then(parse_side_panel_id)
-            .unwrap_or(SidePanel::Explorer),
-    )
+pub(super) fn restore_side_panel(ui_state: &TuiState) -> SidePanel {
+    ui_state
+        .active_side_panel
+        .as_deref()
+        .and_then(parse_side_panel_id)
+        .unwrap_or(SidePanel::Explorer)
 }
 
-pub(super) fn restore_focus_pane(ui_state: &TuiState, side_panel_visible: bool) -> FocusPane {
-    match ui_state.focus_pane.as_deref().and_then(parse_focus_pane_id) {
-        Some(FocusPane::Side) if !side_panel_visible => FocusPane::Main,
-        Some(focus) => focus,
-        None => FocusPane::Composer,
-    }
+pub(super) fn restore_focus_pane(ui_state: &TuiState) -> FocusPane {
+    ui_state
+        .focus_pane
+        .as_deref()
+        .and_then(parse_focus_pane_id)
+        .unwrap_or(FocusPane::Composer)
 }
 
 pub(super) fn restore_git_panel_focus(ui_state: &TuiState) -> GitPanelFocus {

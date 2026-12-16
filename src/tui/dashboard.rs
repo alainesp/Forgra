@@ -5917,7 +5917,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
-        app.side_panel_visible = false;
+        app.set_side_panel_visible(false);
         app.focus_pane = FocusPane::Main;
         app.modal_dialog_reveal_override = true;
         app.onboarding = None;
@@ -6359,7 +6359,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
-        app.side_panel_visible = false;
+        app.set_side_panel_visible(false);
         let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
         let key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
         app.recent_tasks.push(run);

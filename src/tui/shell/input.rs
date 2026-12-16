@@ -325,11 +325,8 @@ impl TuiApp {
             return true;
         }
         if is_ctrl_char(key, 'b') {
-            self.side_panel_auto_hidden = false;
-            self.side_panel_visible = !self.side_panel_visible;
-            if !self.side_panel_visible {
-                self.focus_pane = FocusPane::Main;
-            }
+            let requested = self.side_panel_override.unwrap_or(self.side_panel_visible);
+            self.set_side_panel_visible(!requested);
             return true;
         }
         if is_ctrl_char(key, 'e') {
@@ -394,10 +391,11 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn reveal_side_panel(&mut self, panel: SidePanel) {
-        self.side_panel_auto_hidden = false;
-        self.side_panel_visible = true;
         self.active_side_panel = panel;
-        self.focus_pane = FocusPane::Side;
+        self.set_side_panel_visible(true);
+        if self.side_panel_visible {
+            self.focus_pane = FocusPane::Side;
+        }
     }
 
     fn scroll_tab_strip(&mut self, pane_id: u64, delta: isize) {
@@ -1195,9 +1193,7 @@ impl TuiApp {
     fn activate_activity_rail_item(&mut self, item: ActivityRailItem) {
         if let Some(panel) = item.side_panel() {
             if self.side_panel_visible && self.active_side_panel == panel {
-                self.side_panel_auto_hidden = false;
-                self.side_panel_visible = false;
-                self.focus_pane = FocusPane::Main;
+                self.set_side_panel_visible(false);
             } else {
                 self.reveal_side_panel(panel);
             }
@@ -1227,6 +1223,7 @@ impl TuiApp {
                     column.saturating_sub(area.x)
                 });
             self.side_panel_width = sanitize_side_panel_width(Some(width));
+            self.set_side_panel_visible(true);
             return;
         }
         if self.mouse.resizing_git_history {

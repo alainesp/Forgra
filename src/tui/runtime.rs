@@ -342,6 +342,11 @@ pub(super) fn handle_terminal_event(
     }
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, app_tx, log_tx),
+        Event::Resize(width, _) => {
+            // Later shortcuts in this batch must see the new width before redraw.
+            app.reconcile_side_panel(width);
+            Ok(false)
+        }
         Event::Paste(text) => {
             app.handle_paste(&text)?;
             app.request_file_mention_candidate_refresh_if_needed(app_tx);

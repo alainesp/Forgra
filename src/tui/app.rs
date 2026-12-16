@@ -61,7 +61,8 @@ pub struct TuiApp {
     pub(super) automation_status: Option<AutomationStatusReport>,
     pub(super) automation_warning: Option<String>,
     pub(super) side_panel_visible: bool,
-    pub(super) side_panel_auto_hidden: bool,
+    pub(super) side_panel_override: Option<bool>,
+    pub(super) last_terminal_width: Option<u16>,
     pub(super) side_panel_width: u16,
     pub(super) active_side_panel: SidePanel,
     pub(super) focus_pane: FocusPane,
@@ -316,9 +317,8 @@ impl TuiApp {
             &recent_tasks,
             &backlog_items,
         );
-        let (side_panel_visible, side_panel_auto_hidden, active_side_panel) =
-            restore_side_panel(&ui_state);
-        let focus_pane = restore_focus_pane(&ui_state, side_panel_visible);
+        let active_side_panel = restore_side_panel(&ui_state);
+        let focus_pane = restore_focus_pane(&ui_state);
         let target_input = base_dir.to_string();
         let mut agy_limits = AntigravityLimits::default();
         agy_limits.set_composer_repo(&state_dir, git_dir.as_deref());
@@ -387,8 +387,9 @@ impl TuiApp {
             github_sync_warning: None,
             automation_status,
             automation_warning,
-            side_panel_visible,
-            side_panel_auto_hidden,
+            side_panel_visible: false,
+            side_panel_override: None,
+            last_terminal_width: None,
             side_panel_width: sanitize_side_panel_width(ui_state.side_panel_width),
             active_side_panel,
             focus_pane,
@@ -505,6 +506,7 @@ impl TuiApp {
             next_task_key: 1,
             run_action_errors: BTreeMap::new(),
         };
+        app.update_side_panel_visibility();
         app.refresh_chart_cache();
         app.refresh_git_diff_tab_titles();
         app.last_tui_state_snapshot = Some(capture_tui_state(&app));

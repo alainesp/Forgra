@@ -144,7 +144,7 @@ impl HarnessProfile {
         HarnessOptions {
             model: normalized_optional_value(self.model.as_deref()),
             effort: normalized_optional_value(self.effort.as_deref()),
-            codex_service_tier: self.codex_service_tier.map(Into::into),
+            codex_service_tier: self.codex_service_tier,
             codex_sandbox: self.codex_sandbox,
             approval_policy: self.approval_policy,
         }
@@ -1518,6 +1518,25 @@ mod tests {
     }
 
     #[test]
+    fn codex_speed_round_trips_and_legacy_override_is_explicit_standard() {
+        for speed in CodexServiceTier::ALL {
+            let value = serde_json::to_value(speed).unwrap();
+            assert_eq!(value, speed.requested_label());
+            assert_eq!(
+                serde_json::from_value::<CodexServiceTier>(value).unwrap(),
+                speed
+            );
+        }
+        let legacy: crate::task_options::StepHarnessOverride =
+            serde_json::from_str(r#"{"codex_service_tier":"codex-default"}"#).unwrap();
+        assert_eq!(legacy.codex_service_tier, Some(CodexServiceTier::Standard));
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap()["codex_service_tier"],
+            "standard"
+        );
+    }
+
+    #[test]
     fn codex_service_tier_parses_and_maps_to_harness_options() {
         let config = parse_forgra_config(
             r#"{
@@ -1797,6 +1816,7 @@ mod tests {
                         efforts: vec!["low".to_owned(), "medium".to_owned()],
                         default_effort: Some("low".to_owned()),
                         codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
+                        codex_ultrafast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
                     ..Default::default()
@@ -1910,6 +1930,7 @@ mod tests {
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: Some("low".to_owned()),
                             codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
+                            codex_ultrafast: crate::harness_catalog::CodexFastCapability::Unknown,
                         },
                         HarnessModel {
                             value: "basic-codex".to_owned(),
@@ -1920,6 +1941,7 @@ mod tests {
                             efforts: vec!["low".to_owned(), "medium".to_owned()],
                             default_effort: None,
                             codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
+                            codex_ultrafast: crate::harness_catalog::CodexFastCapability::Unknown,
                         },
                     ],
                     fallback_efforts: vec![
@@ -1968,6 +1990,7 @@ mod tests {
                         efforts: vec!["low".to_owned(), "medium".to_owned()],
                         default_effort: Some("low".to_owned()),
                         codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
+                        codex_ultrafast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: vec!["low".to_owned(), "medium".to_owned()],
                     ..Default::default()
@@ -2022,6 +2045,7 @@ mod tests {
                         efforts: vec!["High".to_owned(), "Low".to_owned()],
                         default_effort: None,
                         codex_fast: crate::harness_catalog::CodexFastCapability::Unknown,
+                        codex_ultrafast: crate::harness_catalog::CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                     ..Default::default()

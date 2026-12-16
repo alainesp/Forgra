@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -440,6 +440,24 @@ impl std::error::Error for CodexAppServerMethodTimeout {}
 pub(crate) struct CodexAppServerMethodRejected {
     method: String,
     message: String,
+    pub(crate) thread_unavailable: bool,
+}
+
+fn unavailable_thread_error(error: &Value) -> bool {
+    let Some(message) = error.get("message").and_then(Value::as_str) else {
+        return false;
+    };
+    let message = message.trim().to_ascii_lowercase();
+    message == "expired"
+        || [
+            "thread not found",
+            "thread expired",
+            "thread unavailable",
+            "unknown thread",
+            "no rollout found",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
 }
 
 #[derive(Debug)]
@@ -695,15 +713,6 @@ impl CodexAppServerClient {
         .await
     }
 
-    pub(crate) async fn read_config(&mut self, cwd: &Utf8Path, timeout: Duration) -> Result<Value> {
-        self.request(
-            "config/read",
-            Some(json!({ "cwd": cwd.as_str(), "includeLayers": false })),
-            timeout,
-        )
-        .await
-    }
-
     pub(crate) async fn list_models(
         &mut self,
         include_hidden: bool,
@@ -893,6 +902,8 @@ impl CodexAppServerClient {
                             return match mode {
                                 CodexAppServerRequestWaitMode::Plain => {
                                     Err(CodexAppServerMethodRejected {
+                                        thread_unavailable: method == "thread/resume"
+                                            && unavailable_thread_error(&error),
                                         method: method.to_owned(),
                                         message: codex_app_server_bounded_fatal_text(
                                             "Codex app-server JSON-RPC error",
@@ -1572,7 +1583,7 @@ mod tests {
         assert_eq!(info.user_agent, "forgra/0.1");
         assert_eq!(
             info.codex_home.as_deref(),
-            Some(Utf8Path::new("C:/Users/test/.codex"))
+            Some(camino::Utf8Path::new("C:/Users/test/.codex"))
         );
         assert_eq!(info.platform_family.as_deref(), Some("windows"));
         assert_eq!(info.platform_os.as_deref(), Some("windows"));

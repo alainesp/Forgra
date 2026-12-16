@@ -48,10 +48,10 @@ use crate::git::{
     mirrored_task_process_cwd,
 };
 use crate::harness_adapters::{
-    CodexJsonlDisplayFormatter, CodexServiceTierOverride, HarnessAdapterMap, HarnessExecution,
-    HarnessExecutionControl, HarnessExecutionOutput, HarnessExecutionWorkspace, HarnessLiveAnswer,
-    HarnessOptions, HarnessOutput, HarnessQuestionBatch, HarnessQuestionKind, HarnessRequest,
-    HarnessResponse, HarnessStreamEvent,
+    CodexJsonlDisplayFormatter, HarnessAdapterMap, HarnessExecution, HarnessExecutionControl,
+    HarnessExecutionOutput, HarnessExecutionWorkspace, HarnessLiveAnswer, HarnessOptions,
+    HarnessOutput, HarnessQuestionBatch, HarnessQuestionKind, HarnessRequest, HarnessResponse,
+    HarnessStreamEvent,
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
@@ -405,7 +405,7 @@ pub(crate) fn resolved_step_harness_profile(
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
         profile.apply_step_model_settings(explicit.harness, &explicit.model, &explicit.effort);
         if let Some(service_tier) = explicit.codex_service_tier {
-            profile.codex_service_tier = service_tier.profile_tier();
+            profile.codex_service_tier = Some(service_tier);
         }
         if explicit.codex_sandbox.is_some() {
             profile.codex_sandbox = explicit.codex_sandbox;
@@ -1684,14 +1684,8 @@ fn requested_effort_for_audit(request: &HarnessRequest) -> Option<String> {
 }
 
 fn requested_service_tier_for_audit(request: &HarnessRequest) -> Option<String> {
-    (request.harness.real_kind() == HarnessKind::Codex).then(|| {
-        request
-            .options
-            .codex_service_tier
-            .map(CodexServiceTierOverride::requested_label)
-            .unwrap_or("codex-default")
-            .to_owned()
-    })
+    (request.harness.real_kind() == HarnessKind::Codex)
+        .then(|| request.options.codex_speed().requested_label().to_owned())
 }
 
 fn requested_sandbox_for_audit(request: &HarnessRequest) -> Option<String> {
@@ -18151,7 +18145,7 @@ exit 1
         let runner = fake_runner(Box::new(TestWorkflow { mutating: false }), fake.clone());
 
         let completed = runner
-            .start(
+            .start_controlled_with_options(
                 "readonly",
                 WorkflowInput {
                     user_prompt: "test".into(),
@@ -18160,6 +18154,16 @@ exit 1
                     image_attachments: Vec::new(),
                 },
                 1,
+                TaskControl::default(),
+                TaskOptions::with_step_harness_overrides([(
+                    "plan".to_owned(),
+                    StepHarnessOverride {
+                        codex_service_tier: Some(
+                            crate::harness_adapters::CodexServiceTier::UltraFast,
+                        ),
+                        ..Default::default()
+                    },
+                )]),
             )
             .await
             .unwrap();
@@ -18177,6 +18181,14 @@ exit 1
             store.read_artifact("plan").unwrap()["summary"],
             "second result"
         );
+        let audit = store.read_harness_invocations("plan").unwrap();
+        assert_eq!(audit.len(), 2);
+        for invocation in audit {
+            assert_eq!(
+                invocation.requested_service_tier.as_deref(),
+                Some("ultrafast")
+            );
+        }
         assert_archived_attempt_contains(&store, "plan", 1, "output.json", "first result");
         assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "test");
         assert_archived_attempt_label(&store, "plan", 1, "output.json");

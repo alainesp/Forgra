@@ -310,15 +310,22 @@ fn initial_settings(
             .actual_effort
             .clone()
             .or_else(|| s.requested_effort.clone());
-        options.codex_service_tier = match s
-            .actual_service_tier
-            .as_deref()
-            .or(s.requested_service_tier.as_deref())
-        {
-            Some("fast" | "priority") => Some(CodexServiceTierOverride::Fast),
-            Some("standard" | "default") => Some(CodexServiceTierOverride::Standard),
-            _ => None,
-        };
+        if harness == InteractiveHarness::Codex {
+            options.codex_service_tier = [
+                s.actual_service_tier.as_deref(),
+                s.requested_service_tier.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|tier| match tier {
+                "fast" | "priority" => Some(CodexServiceTierOverride::Fast),
+                "ultrafast" => Some(CodexServiceTierOverride::UltraFast),
+                "standard" | "default" | "codex-default" => {
+                    Some(CodexServiceTierOverride::Standard)
+                }
+                _ => None,
+            });
+        }
     }
     if harness == InteractiveHarness::Antigravity
         && let Some((model, effort)) = options

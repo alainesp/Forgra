@@ -114,10 +114,10 @@ impl TuiApp {
                             profile
                                 .codex_service_tier
                                 .map(CodexServiceTier::display_label)
-                                .unwrap_or("Default")
+                                .unwrap_or("Standard")
                                 .to_owned()
                         } else {
-                            "n/a".to_owned()
+                            String::new()
                         },
                         selected && self.settings.selected_column == SettingsColumn::Speed,
                         self.palette,
@@ -353,6 +353,7 @@ impl TuiApp {
         }
         let columns = Layout::default()
             .direction(Direction::Horizontal)
+            .spacing(1)
             .constraints(settings_table_columns(inner.width))
             .split(inner);
         for role_index in 0..settings_roles().len() {

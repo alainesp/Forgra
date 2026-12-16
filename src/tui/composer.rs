@@ -1332,8 +1332,8 @@ impl TuiApp {
                         ComposerChip::Speed,
                         target_config
                             .codex_service_tier
-                            .map(CodexServiceTierOverride::display_label)
-                            .unwrap_or("Profile default")
+                            .unwrap_or_else(|| self.composer_role_speed())
+                            .display_label()
                             .to_owned(),
                     );
                 }
@@ -2142,7 +2142,7 @@ impl TuiApp {
     ) {
         let height = (render.entries.len() as u16).saturating_add(2).clamp(4, 12);
         let width =
-            self.composer_popover_width(chip, render.entries.iter().map(String::as_str), 18, 48);
+            self.composer_popover_width(chip, render.entries.iter().map(String::as_str), 18, 52);
         let popup = self.composer_dropdown_rect(chip, width, height, area);
         frame.render_widget(Clear, popup);
         let items = render
@@ -2588,8 +2588,9 @@ impl TuiApp {
         let override_config = self.workflow_node_override(workflow_id, &step.id);
         let mut entries = Vec::new();
 
-        if composer_workflow_step_has_profile(step) {
-            let profile = self.effective_workflow_step_profile(workflow_id, step);
+        let profile = composer_workflow_step_has_profile(step)
+            .then(|| self.effective_workflow_step_profile(workflow_id, step));
+        if let Some(profile) = &profile {
             if !self.composer_workflow_field_is_visible(
                 workflow_id,
                 &step.id,
@@ -2709,17 +2710,13 @@ impl TuiApp {
             });
         }
 
-        if composer_workflow_step_has_profile(step)
-            && self
-                .effective_workflow_step_profile(workflow_id, step)
-                .harness
-                .real_kind()
-                == HarnessKind::Codex
+        if let Some(profile) = profile
+            && profile.harness.real_kind() == HarnessKind::Codex
         {
-            let configured = override_config
-                .and_then(|override_config| override_config.codex_service_tier)
-                .map(CodexServiceTierOverride::display_label)
-                .unwrap_or("Profile default");
+            let configured = profile
+                .codex_service_tier
+                .unwrap_or_default()
+                .display_label();
             entries.push(ComposerWorkflowTitleMenuEntry {
                 label: format!("Speed: {configured}"),
                 action: ComposerWorkflowTitleMenuAction::EditSpeed,
@@ -3393,12 +3390,11 @@ impl TuiApp {
                 if self.composer.mode == ComposerMode::Interactive
                     && self.composer.interactive_harness == InteractiveHarness::Codex =>
             {
-                let tier = self.composer.active_target_config().codex_service_tier;
-                let entries = self.composer_speed_entries();
-                let selected = entries
-                    .iter()
-                    .position(|(_, candidate, _)| *candidate == tier)
-                    .unwrap_or(0);
+                let selected =
+                    self.composer
+                        .active_target_config()
+                        .codex_service_tier
+                        .unwrap_or_else(|| self.composer_role_speed()) as usize;
                 Some(ComposerPopover::Speed { selected })
             }
             ComposerFocus::Prompt
@@ -3463,14 +3459,10 @@ impl TuiApp {
                 true
             }
             ComposerWorkflowTitleMenuAction::EditSpeed => {
-                let entries = self.workflow_speed_entries(workflow_id, step);
-                let current = self
-                    .workflow_node_override(workflow_id, &step.id)
-                    .and_then(|override_config| override_config.codex_service_tier);
-                let selected = entries
-                    .iter()
-                    .position(|(_, tier, _)| *tier == current)
-                    .unwrap_or(0);
+                let selected = self
+                    .effective_workflow_step_profile(workflow_id, step)
+                    .codex_service_tier
+                    .unwrap_or_default() as usize;
                 self.composer.popover = Some(ComposerPopover::WorkflowSpeed {
                     step_id: step.id.clone(),
                     selected,
@@ -3580,19 +3572,22 @@ impl TuiApp {
         let profiles = self.workflow_preview_profiles(&workflow_id);
         let mut profile = profiles.picker_profile(&step);
         profile.select_model(&profiles.catalog, model);
-        let reset_fast = profiles
-            .catalog
-            .codex_fast_capability(profile.model.as_deref())
-            == CodexFastCapability::Unsupported;
+        let inherited = profiles.role_speed(&step);
+        let resolved_model = profile
+            .model
+            .clone()
+            .or_else(|| profiles.inherited_model(&step));
+        let downgrade = profiles.catalog.speed_downgrade(
+            resolved_model.as_deref(),
+            profile.codex_service_tier.unwrap_or_default(),
+        );
         self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
             override_config.model = profile.model;
             if profile.harness.real_kind() == HarnessKind::Antigravity {
                 override_config.effort = profile.effort;
             }
-            if reset_fast
-                && override_config.codex_service_tier == Some(CodexServiceTierOverride::Fast)
-            {
-                override_config.codex_service_tier = None;
+            if let Some(speed) = downgrade {
+                override_config.codex_service_tier = (speed != inherited).then_some(speed);
             }
         })
     }
@@ -4013,14 +4008,19 @@ impl TuiApp {
                         self.composer.active_target_config_mut().model =
                             normalized_optional_value(Some(&model));
                     }
-                    let active = self.composer.active_target_config();
-                    if active.codex_service_tier == Some(CodexServiceTierOverride::Fast)
-                        && self
-                            .model_catalog
-                            .codex_fast_capability(active.model.as_deref())
-                            == CodexFastCapability::Unsupported
-                    {
-                        self.composer.active_target_config_mut().codex_service_tier = None;
+                    if self.composer.active_harness() == InteractiveHarness::Codex {
+                        let inherited = self.composer_role_speed();
+                        let active = self.effective_composer_target_config(
+                            InteractiveHarness::Codex,
+                            self.composer.interactive_preset,
+                        );
+                        if let Some(speed) = self.model_catalog.speed_downgrade(
+                            active.model.as_deref(),
+                            active.codex_service_tier.unwrap_or(inherited),
+                        ) {
+                            self.composer.active_target_config_mut().codex_service_tier =
+                                (speed != inherited).then_some(speed);
+                        }
                     }
                     self.persist_composer_config();
                 }
@@ -6613,6 +6613,9 @@ impl TuiApp {
     ) -> HarnessOptions {
         if self.focused_ask().is_some() {
             let mut options = self.composer.active_target_config().harness_options();
+            if harness == InteractiveHarness::Codex && options.codex_service_tier.is_none() {
+                options.codex_service_tier = Some(self.composer_role_speed());
+            }
             restrict_ask(&mut options);
             return options;
         }
@@ -6627,7 +6630,7 @@ impl TuiApp {
         options.approval_policy = profile.approval_policy;
         options.codex_sandbox = profile.codex_sandbox;
         if harness == InteractiveHarness::Codex && options.codex_service_tier.is_none() {
-            options.codex_service_tier = profile.codex_service_tier.map(Into::into);
+            options.codex_service_tier = profile.codex_service_tier;
         }
         options
     }
@@ -6665,32 +6668,44 @@ impl TuiApp {
             InteractiveHarness::Codex,
             self.composer.interactive_preset,
         );
-        let fast_supported = self
-            .model_catalog
-            .codex_fast_capability(target.model.as_deref())
-            != CodexFastCapability::Unsupported;
-        vec![
-            ("Profile default".to_owned(), None, true),
-            (
-                "Codex default".to_owned(),
-                Some(CodexServiceTierOverride::CodexDefault),
-                true,
-            ),
-            (
-                "Standard".to_owned(),
-                Some(CodexServiceTierOverride::Standard),
-                true,
-            ),
-            (
-                if fast_supported {
-                    "Fast".to_owned()
-                } else {
-                    "Fast (unsupported by model)".to_owned()
-                },
-                Some(CodexServiceTierOverride::Fast),
-                fast_supported,
-            ),
-        ]
+        Self::speed_entries(
+            &self.model_catalog,
+            target.model.as_deref(),
+            Some(self.composer_role_speed()),
+        )
+    }
+
+    fn composer_role_speed(&self) -> CodexServiceTier {
+        let role = if self.focused_ask().is_some() {
+            HarnessRole::WorkflowAsk
+        } else {
+            interactive_preset_role(self.composer.interactive_preset)
+        };
+        profile_for_role_or_default(&self.forgra_config, role)
+            .codex_service_tier
+            .unwrap_or_default()
+    }
+
+    pub(super) fn speed_entries(
+        catalog: &HarnessCatalog,
+        model: Option<&str>,
+        inherited: Option<CodexServiceTier>,
+    ) -> Vec<(String, Option<CodexServiceTier>, bool)> {
+        CodexServiceTier::ALL
+            .into_iter()
+            .map(|speed| {
+                let enabled =
+                    catalog.speed_capability(model, speed) != CodexFastCapability::Unsupported;
+                let mut label = speed.display_label().to_owned();
+                if Some(speed) == inherited {
+                    label.push_str(" (role default)");
+                }
+                if !enabled {
+                    label.push_str(" (unsupported by model)");
+                }
+                (label, (Some(speed) != inherited).then_some(speed), enabled)
+            })
+            .collect()
     }
 
     fn workflow_speed_entries(
@@ -6703,32 +6718,11 @@ impl TuiApp {
         if profile.harness.real_kind() != HarnessKind::Codex {
             return Vec::new();
         }
-        let fast_supported = profiles
-            .catalog
-            .codex_fast_capability(profile.model.as_deref())
-            != CodexFastCapability::Unsupported;
-        vec![
-            ("Profile default".to_owned(), None, true),
-            (
-                "Codex default".to_owned(),
-                Some(CodexServiceTierOverride::CodexDefault),
-                true,
-            ),
-            (
-                "Standard".to_owned(),
-                Some(CodexServiceTierOverride::Standard),
-                true,
-            ),
-            (
-                if fast_supported {
-                    "Fast".to_owned()
-                } else {
-                    "Fast (unsupported by model)".to_owned()
-                },
-                Some(CodexServiceTierOverride::Fast),
-                fast_supported,
-            ),
-        ]
+        Self::speed_entries(
+            &profiles.catalog,
+            profile.model.as_deref(),
+            Some(profiles.role_speed(step)),
+        )
     }
 
     pub(super) fn persist_composer_config(&mut self) {
@@ -6736,10 +6730,8 @@ impl TuiApp {
             return;
         }
         if let Some((id, _)) = &self.ask_composer {
-            let settings = self.interactive_harness_options(
-                self.composer.interactive_harness,
-                InteractivePreset::Default,
-            );
+            let mut settings = self.composer.active_target_config().harness_options();
+            restrict_ask(&mut settings);
             self.update_interactive_session(*id, |r| {
                 if let Some(ask) = &mut r.ask {
                     ask.settings = settings;

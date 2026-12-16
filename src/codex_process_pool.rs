@@ -153,11 +153,6 @@ enum CodexWorkerCommand {
         timeout: Duration,
         reply: CodexWorkerReply<Value>,
     },
-    ReadConfig {
-        cwd: Utf8PathBuf,
-        timeout: Duration,
-        reply: CodexWorkerReply<Value>,
-    },
     ListModels {
         include_hidden: bool,
         limit: Option<u64>,
@@ -501,15 +496,6 @@ impl CodexPooledClient {
         .await
     }
 
-    pub(crate) async fn read_config(&mut self, cwd: &Utf8Path, timeout: Duration) -> Result<Value> {
-        self.call(|reply| CodexWorkerCommand::ReadConfig {
-            cwd: cwd.to_owned(),
-            timeout,
-            reply,
-        })
-        .await
-    }
-
     pub(crate) async fn list_models(
         &mut self,
         include_hidden: bool,
@@ -842,15 +828,6 @@ impl CodexWorker {
                         .await
                 }
                 .await;
-                send_worker_reply(reply, result);
-            }
-            CodexWorkerCommand::ReadConfig {
-                cwd,
-                timeout,
-                reply,
-            } => {
-                let result =
-                    async { self.client_mut().await?.read_config(&cwd, timeout).await }.await;
                 send_worker_reply(reply, result);
             }
             CodexWorkerCommand::ListModels {
@@ -1238,6 +1215,11 @@ fn main() {
             let reply=match method.as_str() {
                 "initialize" if args[0]=="acp"=>"{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}",
                 "thread/resume" if line.contains("vanished") => return,
+                "thread/resume" if line.contains("reject-speed") => {
+                    writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-32602,\"message\":\"unsupported serviceTier\"}}}}").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
                 "thread/resume" if line.contains("mismatch") => {
                     let cwd = json_string(&env::current_dir().unwrap().to_string_lossy());
                     let reply = format!("{{\"cwd\":{cwd},\"thread\":{{\"id\":\"mismatch\",\"cwd\":\".forgra/worktrees/pool/released\"}}}}");
@@ -1251,6 +1233,7 @@ fn main() {
                     continue;
                 }
                 "session/resume" | "session/new"=>"{\"sessionId\":\"saved\"}",
+                "thread/resume" if line.contains("ultrafast")=>"{\"thread\":{\"id\":\"saved\"},\"serviceTier\":\"priority\"}",
                 "thread/resume" | "thread/start"=>"{\"thread\":{\"id\":\"saved\"}}",
                 "session/prompt" | "turn/start" if line.contains("disconnect")=>return,
                 "session/prompt" if line.contains("clarification") => {
@@ -1913,8 +1896,9 @@ fn json_id(line: &str) -> Option<String> {
 
         let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
         client.initialize().await.unwrap();
+        // The shim sends 20,000 notifications before replying. Allow for busy debug builds.
         let models = client
-            .list_models(false, None, None, Duration::from_secs(2))
+            .list_models(false, None, None, Duration::from_secs(10))
             .await
             .unwrap();
         assert_eq!(models, json!({"models": []}));

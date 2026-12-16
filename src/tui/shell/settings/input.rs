@@ -302,13 +302,16 @@ impl TuiApp {
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
                         profile.select_model(&self.model_catalog, &model);
-                        if profile.codex_service_tier == Some(CodexServiceTier::Fast)
-                            && self
-                                .model_catalog
-                                .codex_fast_capability(profile.model.as_deref())
-                                == CodexFastCapability::Unsupported
-                        {
-                            profile.codex_service_tier = None;
+                        let resolved = crate::harness_config::effective_profile_from_base(
+                            &self.model_catalog,
+                            Some(role),
+                            profile.clone(),
+                        );
+                        if let Some(speed) = self.model_catalog.speed_downgrade(
+                            resolved.model.as_deref(),
+                            resolved.codex_service_tier.unwrap_or_default(),
+                        ) {
+                            profile.codex_service_tier = Some(speed);
                         }
                         self.set_role_profile(role, profile);
                     }

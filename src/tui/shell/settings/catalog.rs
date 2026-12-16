@@ -10,11 +10,11 @@ const SETTINGS_TABLE_COLUMNS_WIDE: [Constraint; 6] = [
 ];
 
 const SETTINGS_TABLE_COLUMNS_NARROW: [Constraint; 6] = [
-    Constraint::Length(24),
+    Constraint::Max(24),
     Constraint::Length(11),
     Constraint::Length(5),
     Constraint::Length(6),
-    Constraint::Length(5),
+    Constraint::Length(9),
     Constraint::Length(21),
 ];
 

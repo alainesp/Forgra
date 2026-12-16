@@ -262,6 +262,10 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
         let store = ArtifactStore::open(&root, id).unwrap();
         let mut metadata = store.read_metadata().unwrap();
         metadata.steps[0].harness = Some(provider);
+        write_forgra_config(
+            &root,
+            r#"{"roles":{"ask":"quick"},"harness_profiles":{"quick":{"harness":"codex","codex_service_tier":"ultrafast"}}}"#,
+        );
         let mut invocation = dashboard_harness_invocation_audit(
             "ask",
             1,
@@ -309,7 +313,11 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
         options.prompt = "second follow-up".into();
         if provider == HarnessKind::Codex {
             options.harness_options.model = Some("gpt-6.3-astra".into());
-            options.harness_options.codex_service_tier = Some(CodexServiceTierOverride::Fast);
+            app.composer.popover = Some(ComposerPopover::Speed { selected: 2 });
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            options.harness_options.codex_service_tier = app
+                .interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default)
+                .codex_service_tier;
         }
         app.submit_focused_codex_session_turn(options.clone(), &tx);
         assert_eq!(codex_session_tab_ref(&app, tab).queued_turns.len(), 1);
@@ -329,6 +337,9 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
                 .iter()
                 .all(|t| t.status == InteractiveSessionTurnStatus::Completed)
         );
+        if provider == HarnessKind::Codex {
+            assert_eq!(chat.ask.as_ref().unwrap().settings.codex_service_tier, None);
+        }
         assert_eq!(chat.ask.unwrap().notices.len(), 1);
         options.prompt = "disconnect".into();
         app.submit_focused_codex_session_turn(options, &tx);
@@ -365,7 +376,41 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
         if provider == HarnessKind::Codex {
             assert_eq!(prompts[0]["params"]["model"], "gpt-5.3-codex");
             assert_eq!(prompts[1]["params"]["model"], "gpt-6.3-astra");
-            assert_eq!(prompts[1]["params"]["serviceTier"], "fast");
+            assert!(requests.iter().all(|r| r["method"] != "config/read"));
+            let speeds = requests
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r["method"].as_str(),
+                        Some("thread/start" | "thread/resume" | "turn/start")
+                    )
+                })
+                .map(|r| r["params"].get("serviceTier").unwrap().clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                speeds,
+                [
+                    json!(null),
+                    json!(null),
+                    json!(null),
+                    json!("ultrafast"),
+                    json!("ultrafast"),
+                    json!("ultrafast"),
+                    json!("ultrafast"),
+                ]
+            );
+            assert_eq!(
+                chat.turns[0].requested_service_tier.as_deref(),
+                Some("standard")
+            );
+            assert_eq!(
+                chat.turns[1].requested_service_tier.as_deref(),
+                Some("ultrafast")
+            );
+            assert_eq!(
+                chat.turns[1].effective_service_tier.as_deref(),
+                Some("priority")
+            );
             for p in prompts {
                 assert_eq!(p["params"]["approvalPolicy"], "never");
                 assert_eq!(p["params"]["sandboxPolicy"]["type"], "readOnly");
@@ -430,7 +475,7 @@ fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
     let actual = invocation.actual.as_mut().unwrap();
     actual.thread_id = Some("retained".into());
     actual.effort = Some("xhigh".into());
-    actual.service_tier = Some("fast".into());
+    actual.service_tier = Some("ultrafast".into());
     invocation
         .request_usage
         .push(crate::artifacts::RequestUsageRecord {
@@ -470,8 +515,11 @@ fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
     assert_eq!(settings.effort.as_deref(), Some("xhigh"));
     assert_eq!(
         settings.codex_service_tier,
-        Some(CodexServiceTierOverride::Fast)
+        Some(CodexServiceTierOverride::UltraFast)
     );
+    app.composer.popover = Some(ComposerPopover::Speed { selected: 0 });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.composer.active_target_config().codex_service_tier, None);
     assert_eq!(settings.codex_sandbox, Some(CodexSandboxMode::ReadOnly));
     assert!(!settings.full_access_requested());
     let usage = key.prior_usage(&root).unwrap();
@@ -490,6 +538,7 @@ fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
     let mut app = test_app(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(id));
     app.open_selected_dashboard_task();
+    assert_eq!(app.composer.active_target_config().codex_service_tier, None);
     assert_eq!(
         app.composer.active_target_config().model.as_deref(),
         Some("gpt-6.3-astra")
@@ -585,6 +634,30 @@ fn antigravity_observed_label_becomes_base_model_and_effort() {
     let options = app.composer.active_target_config();
     assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
     assert_eq!(options.effort.as_deref(), Some("High"));
+}
+
+#[tokio::test]
+async fn ask_speed_rejection_on_resume_surfaces_without_starting_another_thread() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let tab = app.active_tab_id().unwrap();
+    app.codex_session_tab_mut_by_id(tab).unwrap().thread_id = Some("reject-speed".into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut options = codex_launch_options("follow-up");
+    options.harness_options.codex_service_tier = Some(CodexServiceTierOverride::UltraFast);
+    app.submit_focused_codex_session_turn(options, &tx);
+    while codex_session_tab_ref(&app, tab).status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    let error = app.error_message.unwrap();
+    assert!(error.contains("unsupported serviceTier"), "{error}");
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    assert_eq!(log.matches("thread/resume").count(), 1);
+    assert!(!log.contains("thread/start") && !log.contains("turn/start"));
 }
 
 #[tokio::test]

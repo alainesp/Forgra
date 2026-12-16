@@ -21,7 +21,7 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
     if let Some(model) = request.options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }
-    apply_codex_service_tier(&mut params, request.options.codex_service_tier);
+    params["serviceTier"] = request.options.codex_speed().wire_value();
     if request.output_format == StepArtifactFormat::Json {
         params["outputSchema"] = codex_strict_output_schema(&request.output_schema);
     }
@@ -44,18 +44,8 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
     if let Some(model) = request.options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }
-    apply_codex_service_tier(&mut params, request.options.codex_service_tier);
+    params["serviceTier"] = request.options.codex_speed().wire_value();
     params
-}
-
-fn apply_codex_service_tier(params: &mut Value, tier: Option<CodexServiceTierOverride>) {
-    match tier {
-        None | Some(CodexServiceTierOverride::CodexDefault) => {}
-        Some(CodexServiceTierOverride::Standard) => params["serviceTier"] = Value::Null,
-        Some(CodexServiceTierOverride::Fast) => {
-            params["serviceTier"] = Value::String("fast".to_owned());
-        }
-    }
 }
 
 fn codex_collaboration_mode(request: &HarnessRequest) -> Value {

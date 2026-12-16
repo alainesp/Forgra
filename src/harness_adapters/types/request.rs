@@ -64,61 +64,41 @@ impl ApprovalPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CodexServiceTier {
+    #[default]
+    #[serde(alias = "codex-default")]
     Standard,
     Fast,
+    UltraFast,
 }
+
+pub type CodexServiceTierOverride = CodexServiceTier;
 
 impl CodexServiceTier {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Fast, Self::UltraFast];
+
     pub fn display_label(self) -> &'static str {
         match self {
             Self::Standard => "Standard",
             Self::Fast => "Fast",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CodexServiceTierOverride {
-    CodexDefault,
-    Standard,
-    Fast,
-}
-
-impl CodexServiceTierOverride {
-    pub fn display_label(self) -> &'static str {
-        match self {
-            Self::CodexDefault => "Codex default",
-            Self::Standard => "Standard",
-            Self::Fast => "Fast",
+            Self::UltraFast => "UltraFast",
         }
     }
 
     pub fn requested_label(self) -> &'static str {
         match self {
-            Self::CodexDefault => "codex-default",
             Self::Standard => "standard",
             Self::Fast => "fast",
+            Self::UltraFast => "ultrafast",
         }
     }
 
-    pub fn profile_tier(self) -> Option<CodexServiceTier> {
+    pub fn wire_value(self) -> serde_json::Value {
         match self {
-            Self::CodexDefault => None,
-            Self::Standard => Some(CodexServiceTier::Standard),
-            Self::Fast => Some(CodexServiceTier::Fast),
-        }
-    }
-}
-
-impl From<CodexServiceTier> for CodexServiceTierOverride {
-    fn from(value: CodexServiceTier) -> Self {
-        match value {
-            CodexServiceTier::Standard => Self::Standard,
-            CodexServiceTier::Fast => Self::Fast,
+            Self::Standard => serde_json::Value::Null,
+            Self::Fast | Self::UltraFast => serde_json::Value::from(self.requested_label()),
         }
     }
 }
@@ -135,6 +115,10 @@ pub struct HarnessOptions {
 }
 
 impl HarnessOptions {
+    pub fn codex_speed(&self) -> CodexServiceTier {
+        self.codex_service_tier.unwrap_or_default()
+    }
+
     pub fn codex_effort(&self) -> &str {
         self.effort.as_deref().unwrap_or(DEFAULT_REASONING_EFFORT)
     }

@@ -65,10 +65,7 @@ pub(super) async fn run_codex_app_server_turn(
         actual_invocation.model.as_deref(),
         actual_invocation.service_tier.as_deref(),
         request.options.model.as_deref(),
-        request
-            .options
-            .codex_service_tier
-            .map(|tier| tier.requested_label()),
+        Some(request.options.codex_speed().requested_label()),
     );
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let wait_result = {
@@ -210,7 +207,7 @@ async fn start_codex_app_server_turn(
             actual_invocation.effort.clone_from(&turn_selection.effort);
         }
     }
-    actual_invocation.merge_missing(turn_selection);
+    merge_turn_selection(&mut actual_invocation, turn_selection);
 
     Ok(CodexStartedTurn {
         client,
@@ -218,6 +215,13 @@ async fn start_codex_app_server_turn(
         turn_id,
         actual_invocation,
     })
+}
+
+fn merge_turn_selection(actual: &mut HarnessInvocationActual, turn: HarnessInvocationActual) {
+    if turn.service_tier.is_some() {
+        actual.service_tier.clone_from(&turn.service_tier);
+    }
+    actual.merge_missing(turn);
 }
 
 struct PendingCodexTurnMessage {
@@ -544,11 +548,7 @@ async fn handle_codex_turn_message(
                     model.as_deref(),
                     service_tier.as_deref(),
                     runtime.request.options.model.as_deref(),
-                    runtime
-                        .request
-                        .options
-                        .codex_service_tier
-                        .map(|tier| tier.requested_label()),
+                    Some(runtime.request.options.codex_speed().requested_label()),
                 );
             }
             handle_codex_notification(
@@ -919,9 +919,16 @@ async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value
     runtime.last_activity = tokio::time::Instant::now();
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);
-    runtime
-        .actual_invocation
-        .merge_missing(actual_invocation_from_turn_start(&started));
+    merge_turn_selection(
+        runtime.actual_invocation,
+        actual_invocation_from_turn_start(&started),
+    );
+    runtime.usage_tracker.set_context(
+        runtime.actual_invocation.model.as_deref(),
+        runtime.actual_invocation.service_tier.as_deref(),
+        runtime.request.options.model.as_deref(),
+        Some(runtime.request.options.codex_speed().requested_label()),
+    );
     Ok(())
 }
 
@@ -1048,7 +1055,7 @@ mod tests {
 
     #[test]
     fn service_tier_telemetry_preserves_unknown_strings_and_maps_null() {
-        let fast = actual_invocation_from_thread_start(&serde_json::json!({
+        let mut fast = actual_invocation_from_thread_start(&serde_json::json!({
             "thread": {"id": "thread"},
             "serviceTier": "future-fast"
         }));
@@ -1059,6 +1066,10 @@ mod tests {
 
         assert_eq!(fast.service_tier.as_deref(), Some("future-fast"));
         assert_eq!(standard.service_tier.as_deref(), Some("standard"));
+        merge_turn_selection(&mut fast, standard);
+        assert_eq!(fast.service_tier.as_deref(), Some("standard"));
+        merge_turn_selection(&mut fast, HarnessInvocationActual::default());
+        assert_eq!(fast.service_tier.as_deref(), Some("standard"));
         assert_eq!(
             effective_service_tier_from_settings(&serde_json::json!({
                 "threadSettings": {"serviceTier": "flex"}

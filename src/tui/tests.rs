@@ -49,7 +49,7 @@ use crate::harness_adapters::{
     HarnessUserQuestion,
 };
 use crate::harness_catalog::{
-    CodexFastCapability, HarnessCatalog, HarnessCatalogEntry, HarnessModel,
+    CatalogRefresh, CodexFastCapability, HarnessCatalog, HarnessCatalogEntry, HarnessModel,
 };
 use crate::harness_config::{HarnessProfile, config_path as forgra_config_path};
 use crate::prompt_catalog::{PromptCatalog, PromptValues};
@@ -6382,6 +6382,220 @@ fn form_and_settings_focus_cycle_in_declared_order() {
 }
 
 #[test]
+fn speed_pickers_inherit_clear_and_downgrade_only_on_model_edits() {
+    use crate::harness_adapters::CodexServiceTier;
+
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles":{"quick":{"harness":"codex","codex_service_tier":"ultrafast"}},
+            "roles":{"implement":"quick","plan":"quick","git":"quick"}
+        }"#,
+    );
+    let (mut app, tx, _) = test_app_with_channels(root.clone());
+    let click = |app: &mut TuiApp, hit: PopoverHit| {
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    };
+    app.side_panel_visible = false;
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 80, 25);
+    assert!(text.contains("UltraFast"), "{text}");
+    let cell = settings_cell_hit(&app, 0, SettingsColumn::Speed);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        cell.area.x,
+        cell.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Speed { selected: 2 })
+    ));
+    render_to_text(&mut app, 80, 25);
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsSpeedEntry(2))
+    });
+    click(&mut app, hit);
+
+    app.open_core_tab(MainView::Dashboard);
+    let workflow = app.composer.workflow_id.clone();
+    let entries = app.composer_workflow_title_menu_entries_for_step_id("plan");
+    assert!(format!("{entries:?}").contains("Speed: UltraFast"));
+    app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+        step_id: "plan".into(),
+        selected: entries.len() - 1,
+    });
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_composer_popover_key(enter);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowSpeed { selected: 2, .. })
+    ));
+    let text = render_to_text(&mut app, 180, 25);
+    assert!(text.contains("UltraFast (role default)"), "{text}");
+    for index in [0, 2] {
+        let hit = popover_hit(
+            &app,
+            |kind| matches!(kind, PopoverHitKind::ComposerWorkflowSpeedEntry(i) if *i == index),
+        );
+        click(&mut app, hit);
+        assert_eq!(
+            app.workflow_node_override(&workflow, "plan")
+                .and_then(|node| node.codex_service_tier),
+            (index == 0).then_some(CodexServiceTier::Standard)
+        );
+        render_to_text(&mut app, 180, 25);
+    }
+    app.composer.popover = None;
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.composer.interactive_preset = InteractivePreset::Default;
+    let text = render_to_text(&mut app, 180, 25);
+    assert!(text.contains("UltraFast"), "{text}");
+    let chip = app
+        .layout
+        .composer_control_hits
+        .iter()
+        .find(|hit| hit.control == ComposerChip::Speed)
+        .unwrap()
+        .clone();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        chip.x_start,
+        chip.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Speed { selected: 2 })
+    ));
+    let text = render_to_text(&mut app, 180, 25);
+    assert!(text.contains("UltraFast (role default)"), "{text}");
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerSpeedEntry(1))
+    });
+    click(&mut app, hit);
+    assert_eq!(
+        app.composer.active_target_config().codex_service_tier,
+        Some(CodexServiceTier::Fast)
+    );
+    app.composer.popover = Some(ComposerPopover::Speed { selected: 2 });
+    app.handle_composer_popover_key(enter);
+    assert_eq!(app.composer.active_target_config().codex_service_tier, None);
+    let saved = fs::read(tui_config_path(&root)).unwrap();
+    let mut catalog = HarnessCatalog::default();
+    catalog
+        .harnesses
+        .entry(HarnessKind::Codex)
+        .or_default()
+        .models = vec![
+        serde_json::from_value(json!({
+            "value": "limited", "efforts": [], "is_default": true,
+            "codex_fast": "supported", "codex_ultrafast": "unsupported"
+        }))
+        .unwrap(),
+    ];
+    app.handle_tui_message_with_sender(
+        TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(CatalogRefresh {
+            catalog,
+            warnings: Vec::new(),
+        })),
+        &tx,
+    );
+    assert_eq!(saved, fs::read(tui_config_path(&root)).unwrap());
+    assert_eq!(
+        app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default)
+            .codex_service_tier,
+        Some(CodexServiceTier::UltraFast)
+    );
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: "limited".into(),
+        selected_preset: None,
+    });
+    app.handle_composer_popover_key(enter);
+    assert_eq!(
+        app.composer.active_target_config().codex_service_tier,
+        Some(CodexServiceTier::Fast)
+    );
+    app.composer.popover = Some(ComposerPopover::Speed { selected: 2 });
+    let text = render_to_text(&mut app, 180, 25);
+    assert!(
+        text.contains("UltraFast (role default) (unsupported by model)"),
+        "{text}"
+    );
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerSpeedEntry(2))
+    });
+    click(&mut app, hit);
+    assert_eq!(
+        app.composer.active_target_config().codex_service_tier,
+        Some(CodexServiceTier::Fast)
+    );
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.popover = Some(ComposerPopover::WorkflowModel {
+        step_id: "plan".into(),
+        value: "limited".into(),
+        selected_entry: None,
+    });
+    app.handle_composer_popover_key(enter);
+    assert_eq!(
+        app.workflow_node_override(&workflow, "plan")
+            .and_then(|node| node.codex_service_tier),
+        Some(CodexServiceTier::Fast)
+    );
+}
+
+#[test]
+fn clearing_model_checks_speed_against_inherited_and_catalog_models() {
+    use crate::harness_adapters::CodexServiceTier;
+
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles":{
+                "git":{"harness":"codex","model":"old","codex_service_tier":"fast"},
+                "plan":{"harness":"codex","model":"limited","codex_service_tier":"ultrafast"}
+            },
+            "roles":{"git":"git","plan":"plan"}
+        }"#,
+    );
+    let (mut app, tx, log_tx) = test_app_with_channels(root);
+    app.model_catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"basic","efforts":[],"is_default":true,"codex_fast":"unsupported"},
+        {"value":"limited","efforts":[],"codex_fast":"supported","codex_ultrafast":"unsupported"}
+    ]}}}))
+    .unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let workflow = app.composer.workflow_id.clone();
+    for model in ["old", ""] {
+        app.composer.popover = Some(ComposerPopover::WorkflowModel {
+            step_id: "plan".into(),
+            value: model.into(),
+            selected_entry: None,
+        });
+        app.handle_composer_popover_key(enter);
+    }
+    let step = app.workflow_node_override(&workflow, "plan").unwrap();
+    assert_eq!(step.model, None);
+    assert_eq!(step.codex_service_tier, Some(CodexServiceTier::Fast));
+
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(0);
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: String::new(),
+        selected_entry: None,
+    });
+    app.handle_key(enter, &tx, &log_tx).unwrap();
+    let git = app.effective_role_profile(HarnessRole::Git);
+    assert_eq!(git.model.as_deref(), Some("basic"));
+    assert_eq!(git.codex_service_tier, Some(CodexServiceTier::Standard));
+}
+
+#[test]
 fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex() {
     let (_temp, root) = temp_root();
     write_forgra_config(
@@ -6410,6 +6624,7 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
                     efforts: Vec::new(),
                     default_effort: None,
                     codex_fast: CodexFastCapability::Unsupported,
+                    codex_ultrafast: CodexFastCapability::Unsupported,
                 }],
                 fallback_efforts: Vec::new(),
                 ..Default::default()
@@ -6420,7 +6635,6 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
     assert_eq!(
         app.settings_speed_entries(HarnessRole::Git),
         vec![
-            ("Inherit (Codex default)".to_owned(), None, true),
             (
                 "Standard".to_owned(),
                 Some(crate::harness_adapters::CodexServiceTier::Standard),
@@ -6429,6 +6643,11 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
             (
                 "Fast (unsupported by model)".to_owned(),
                 Some(crate::harness_adapters::CodexServiceTier::Fast),
+                false,
+            ),
+            (
+                "UltraFast (unsupported by model)".to_owned(),
+                Some(crate::harness_adapters::CodexServiceTier::UltraFast),
                 false,
             ),
         ]
@@ -6448,7 +6667,7 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
         Some(SettingsPopover::Speed { selected: 2 })
     ));
 
-    app.settings.popover = Some(SettingsPopover::Speed { selected: 1 });
+    app.settings.popover = Some(SettingsPopover::Speed { selected: 0 });
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,
@@ -29955,6 +30174,7 @@ async fn assert_onboarding_ai_requests(
                         efforts: Vec::new(),
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
+                        codex_ultrafast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                     ..Default::default()
@@ -29976,6 +30196,7 @@ async fn assert_onboarding_ai_requests(
                         efforts: Vec::new(),
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
+                        codex_ultrafast: CodexFastCapability::Unknown,
                     }],
                     fallback_efforts: Vec::new(),
                     ..Default::default()
@@ -35689,6 +35910,7 @@ fn model_picker_labels_preserve_values_and_check_presets_for_collisions() {
         efforts: vec![],
         default_effort: None,
         codex_fast: CodexFastCapability::Unknown,
+        codex_ultrafast: CodexFastCapability::Unknown,
     };
     let entries = picker_entries_for_models(HarnessKind::Codex, vec![model.clone()], []);
     assert_eq!(
@@ -37868,6 +38090,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_antigravity_model_befor
                     efforts: Vec::new(),
                     default_effort: None,
                     codex_fast: CodexFastCapability::Unknown,
+                    codex_ultrafast: CodexFastCapability::Unknown,
                 }],
                 fallback_efforts: Vec::new(),
                 ..Default::default()
@@ -46313,7 +46536,7 @@ fn workflow_composer_speed_picker_persists_and_clears_on_non_codex_switch() {
     let workflow_id = app.composer.workflow_id.clone();
     let entries = app.composer_workflow_title_menu_entries_for_step_id("plan");
     assert!(
-        format!("{entries:?}").contains("Speed: Profile default"),
+        format!("{entries:?}").contains("Speed: Standard"),
         "{entries:?}"
     );
 
@@ -46332,7 +46555,7 @@ fn workflow_composer_speed_picker_persists_and_clears_on_non_codex_switch() {
 
     app.composer.popover = Some(ComposerPopover::WorkflowSpeed {
         step_id: "plan".to_owned(),
-        selected: 3,
+        selected: 1,
     });
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
@@ -46995,6 +47218,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                         efforts: vec![],
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
+                        codex_ultrafast: CodexFastCapability::Unknown,
                     },
                     HarnessModel {
                         value: "gpt-default".to_owned(),
@@ -47005,6 +47229,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
                         efforts: vec![],
                         default_effort: None,
                         codex_fast: CodexFastCapability::Unknown,
+                        codex_ultrafast: CodexFastCapability::Unknown,
                     },
                 ],
                 fallback_efforts: vec![],
@@ -48117,6 +48342,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
                     efforts: Vec::new(),
                     default_effort: None,
                     codex_fast: CodexFastCapability::Unsupported,
+                    codex_ultrafast: CodexFastCapability::Unsupported,
                 }],
                 fallback_efforts: Vec::new(),
                 ..Default::default()
@@ -48132,7 +48358,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
             .any(|hit| hit.control == ComposerChip::Speed),
         "{text}"
     );
-    app.composer.popover = Some(ComposerPopover::Speed { selected: 3 });
+    app.composer.popover = Some(ComposerPopover::Speed { selected: 1 });
     let text = render_to_text(&mut app, 120, 20);
     assert!(text.contains("Fast (unsupported by model)"), "{text}");
 
@@ -48346,11 +48572,14 @@ fn codex_session_start_params_default_to_implement_effort() {
 }
 
 #[test]
-fn codex_session_service_tier_params_use_omit_null_and_fast() {
+fn codex_session_service_tier_params_override_global_defaults() {
     let (_temp, root) = temp_root();
     for (tier, expected) in [
-        (None, None),
-        (Some(CodexServiceTierOverride::CodexDefault), None),
+        (None, Some(serde_json::Value::Null)),
+        (
+            Some(CodexServiceTierOverride::UltraFast),
+            Some(serde_json::json!("ultrafast")),
+        ),
         (Some(CodexServiceTierOverride::Standard), Some(json!(null))),
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
@@ -48370,29 +48599,6 @@ fn codex_session_service_tier_params_use_omit_null_and_fast() {
         assert_eq!(thread_params.get("serviceTier").cloned(), expected);
         assert_eq!(turn_params.get("serviceTier").cloned(), expected);
     }
-}
-
-#[test]
-fn resumed_codex_default_maps_runtime_config_to_wire_tier() {
-    for (configured, expected) in [
-        (json!({}), json!(null)),
-        (json!({"config": {"service_tier": null}}), json!(null)),
-        (json!({"config": {"service_tier": "default"}}), json!(null)),
-        (json!({"config": {"service_tier": "standard"}}), json!(null)),
-        (json!({"config": {"service_tier": "fast"}}), json!("fast")),
-        (json!({"config": {"service_tier": "flex"}}), json!("flex")),
-    ] {
-        assert_eq!(
-            runtime_effective_service_tier_from_config_read(&configured).unwrap(),
-            expected
-        );
-    }
-    assert!(
-        runtime_effective_service_tier_from_config_read(&json!({"config": {"service_tier": 42}}))
-            .unwrap_err()
-            .to_string()
-            .contains("malformed config.service_tier")
-    );
 }
 
 #[test]
@@ -53304,6 +53510,50 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
     assert_eq!(recovered.completed_at, Some(completed_at));
     assert_eq!(recovered.turns.len(), 1);
     assert_eq!(recovered.turns[0].usage, usage);
+}
+
+#[tokio::test]
+async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut first = codex_launch_options("first");
+    first.harness_options.model = Some("old".into());
+    app.open_native_chat(InteractiveHarness::Codex, first, &tx, None);
+    let tab = app.active_tab_id().unwrap();
+    let mut next = codex_launch_options("second");
+    next.harness_options.model = Some("new".into());
+    next.harness_options.codex_service_tier = Some(CodexServiceTierOverride::UltraFast);
+    assert!(app.submit_focused_codex_session_turn(next, &tx));
+    while codex_session_tab_ref(&app, tab).status.is_running() {
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    let requests: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|request| {
+            matches!(
+                request["method"].as_str(),
+                Some("thread/start" | "thread/resume" | "turn/start")
+            )
+        })
+        .collect();
+    assert_eq!(requests.len(), 4, "{log}");
+    assert_eq!(requests[2]["method"], "thread/resume");
+    for (index, request) in requests.iter().enumerate() {
+        let params = &request["params"];
+        assert_eq!(params["model"], if index < 2 { "old" } else { "new" });
+        let speed = if index < 2 {
+            json!(null)
+        } else {
+            json!("ultrafast")
+        };
+        assert_eq!(params.get("serviceTier"), Some(&speed));
+    }
 }
 
 #[test]

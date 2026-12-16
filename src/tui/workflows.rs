@@ -28,6 +28,23 @@ impl WorkflowPreviewProfiles<'_> {
         resolved_step_harness_profile(step, &self.options, &self.config, &self.catalog)
     }
 
+    pub(super) fn inherited_model(&self, step: &Step) -> Option<String> {
+        let mut local = self
+            .options
+            .harness_override_for_step(&step.id)
+            .cloned()
+            .unwrap_or_default();
+        local.model = None;
+        let options = TaskOptions::with_step_harness_overrides([(step.id.clone(), local)]);
+        resolved_step_harness_profile(step, &options, &self.config, &self.catalog).model
+    }
+
+    pub(super) fn role_speed(&self, step: &Step) -> CodexServiceTier {
+        step.harness_role
+            .and_then(|role| profile_for_role_or_default(&self.config, role).codex_service_tier)
+            .unwrap_or_default()
+    }
+
     fn display_profile(&self, step: &Step) -> HarnessProfile {
         self.launch_profile(step).for_display(&self.catalog)
     }

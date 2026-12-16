@@ -554,7 +554,9 @@ impl TuiApp {
                         .then(|| codex_requested_service_tier_label(&options).to_owned()),
                 );
                 let ask = r.ask.as_mut().expect("Ask record");
+                let speed = ask.settings.codex_service_tier;
                 ask.settings = options.harness_options.clone();
+                ask.settings.codex_service_tier = speed;
                 ask.launches.insert(index, options.clone());
                 if !running {
                     r.mark_running(None, options.image_attachments.clone());
@@ -1959,16 +1961,15 @@ async fn run_codex_session_turn(
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
     let resumed = if let Some(thread_id) = thread_id {
-        let service_tier =
-            resolve_resumed_codex_session_service_tier(&mut client, &cwd, &options).await?;
+        let service_tier = options.harness_options.codex_speed().wire_value();
         let mut params =
             json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier});
+        if let Some(model) = &options.harness_options.model {
+            params["model"] = json!(model);
+        }
         if ask.is_some() {
             params["sandbox"] = json!("read-only");
             params["approvalPolicy"] = json!("never");
-            if let Some(model) = &options.harness_options.model {
-                params["model"] = json!(model);
-            }
         }
         match client
             .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
@@ -1987,9 +1988,16 @@ async fn run_codex_session_turn(
                                 })
                             })) =>
             {
-                Some((thread_id, Some(service_tier), response))
+                Some((thread_id, response))
             }
             Err(error) if ask.is_none() => return Err(error),
+            Err(error)
+                if error
+                    .downcast_ref::<crate::codex_app_server::CodexAppServerMethodRejected>()
+                    .is_some_and(|rejection| !rejection.thread_unavailable) =>
+            {
+                return Err(error);
+            }
             _ => {
                 // Discard workers with a poisoned connection or a mismatched
                 // workspace. Drop the serialization guard before checkout.
@@ -2004,7 +2012,7 @@ async fn run_codex_session_turn(
         None
     };
     let mut notice = None;
-    let (thread_id, turn_service_tier, thread_response) = if let Some(resumed) = resumed {
+    let (thread_id, thread_response) = if let Some(resumed) = resumed {
         resumed
     } else {
         let mut params = codex_session_thread_start_params(&cwd, &options);
@@ -2024,7 +2032,7 @@ async fn run_codex_session_turn(
             .and_then(Value::as_str)
             .context("Codex app-server thread/start response missing thread.id")?
             .to_owned();
-        (id, configured_codex_session_service_tier(&options), thread)
+        (id, thread)
     };
     let effective_service_tier = effective_service_tier_from_value(&thread_response);
     set_codex_session_usage_context(&mut usage_tracker, &thread_response, &options);
@@ -2041,17 +2049,9 @@ async fn run_codex_session_turn(
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
     // Once turn/start is sent the provider may already be processing it.
-    let mut params = codex_session_turn_start_params_with_service_tier(
-        &cwd,
-        &options,
-        &thread_id,
-        turn_service_tier,
-    )?;
+    let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
     if ask.is_some() {
         params["approvalPolicy"] = json!("never");
-        if let Some(model) = &options.harness_options.model {
-            params["model"] = json!(model);
-        }
         params["effort"] = json!(codex_session_effort(&options));
     }
     let turn = client
@@ -2666,31 +2666,14 @@ pub(super) fn codex_session_thread_start_params(
     if let Some(model) = options.harness_options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }
-    if let Some(service_tier) = configured_codex_session_service_tier(options) {
-        params["serviceTier"] = service_tier;
-    }
+    params["serviceTier"] = options.harness_options.codex_speed().wire_value();
     params
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(super) fn codex_session_turn_start_params(
     base_dir: &Utf8Path,
     options: &InteractiveLaunchOptions,
     thread_id: &str,
-) -> Result<Value> {
-    codex_session_turn_start_params_with_service_tier(
-        base_dir,
-        options,
-        thread_id,
-        configured_codex_session_service_tier(options),
-    )
-}
-
-fn codex_session_turn_start_params_with_service_tier(
-    base_dir: &Utf8Path,
-    options: &InteractiveLaunchOptions,
-    thread_id: &str,
-    service_tier: Option<Value>,
 ) -> Result<Value> {
     let mut params = json!({
         "threadId": thread_id,
@@ -2701,57 +2684,15 @@ fn codex_session_turn_start_params_with_service_tier(
         "sandboxPolicy": codex_session_sandbox_policy(base_dir, options),
         "reasoningEffort": codex_session_effort(options),
     });
-    if let Some(service_tier) = service_tier {
-        params["serviceTier"] = service_tier;
+    if let Some(model) = &options.harness_options.model {
+        params["model"] = json!(model);
     }
+    params["serviceTier"] = options.harness_options.codex_speed().wire_value();
     Ok(params)
 }
 
-fn configured_codex_session_service_tier(options: &InteractiveLaunchOptions) -> Option<Value> {
-    match options.harness_options.codex_service_tier {
-        None | Some(CodexServiceTierOverride::CodexDefault) => None,
-        Some(CodexServiceTierOverride::Standard) => Some(Value::Null),
-        Some(CodexServiceTierOverride::Fast) => Some(Value::String("fast".to_owned())),
-    }
-}
-
 fn codex_requested_service_tier_label(options: &InteractiveLaunchOptions) -> &'static str {
-    options
-        .harness_options
-        .codex_service_tier
-        .map(CodexServiceTierOverride::requested_label)
-        .unwrap_or("codex-default")
-}
-
-async fn resolve_resumed_codex_session_service_tier(
-    client: &mut CodexPooledClient,
-    cwd: &Utf8Path,
-    options: &InteractiveLaunchOptions,
-) -> Result<Value> {
-    if let Some(service_tier) = configured_codex_session_service_tier(options) {
-        return Ok(service_tier);
-    }
-    let response = client
-        .read_config(cwd, CODEX_SESSION_METHOD_TIMEOUT)
-        .await
-        .context("resolving runtime-effective Codex service tier for resumed thread")?;
-    runtime_effective_service_tier_from_config_read(&response)
-}
-
-pub(super) fn runtime_effective_service_tier_from_config_read(response: &Value) -> Result<Value> {
-    let configured = response
-        .get("config")
-        .and_then(|config| config.get("service_tier"));
-    Ok(match configured {
-        Some(Value::String(value))
-            if !value.eq_ignore_ascii_case("default")
-                && !value.eq_ignore_ascii_case("standard") =>
-        {
-            Value::String(value.clone())
-        }
-        Some(Value::String(_)) | Some(Value::Null) | None => Value::Null,
-        Some(_) => bail!("Codex app-server config/read returned malformed config.service_tier"),
-    })
+    options.harness_options.codex_speed().requested_label()
 }
 
 fn set_codex_session_usage_context(

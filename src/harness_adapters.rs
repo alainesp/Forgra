@@ -778,11 +778,14 @@ mod tests {
     }
 
     #[test]
-    fn codex_app_server_service_tier_params_use_omit_null_and_fast() {
+    fn codex_app_server_service_tier_params_override_global_defaults() {
         let (_temp, cwd) = temp_utf8_dir();
         for (tier, expected) in [
-            (None, None),
-            (Some(CodexServiceTierOverride::CodexDefault), None),
+            (None, Some(serde_json::Value::Null)),
+            (
+                Some(CodexServiceTierOverride::UltraFast),
+                Some(serde_json::json!("ultrafast")),
+            ),
             (Some(CodexServiceTierOverride::Standard), Some(Value::Null)),
             (
                 Some(CodexServiceTierOverride::Fast),

@@ -6382,6 +6382,7 @@ fn compact_review_feedback(review: &ReviewResultV3, feedback: &str) -> String {
     let mut blockers = review_feedback_lines(review);
     let mut seen = std::collections::HashSet::new();
     blockers.retain(|blocker| !blocker.is_empty() && seen.insert(blocker.clone()));
+    let mut rendered = blockers.join("\n\n");
     // Automatic rework and an empty checkpoint answer both record the generated review feedback.
     if feedback.trim() != review_rework_feedback(review).trim() {
         let issues = review.blocker_texts();
@@ -6419,10 +6420,13 @@ fn compact_review_feedback(review: &ReviewResultV3, feedback: &str) -> String {
         }
         let note = note.join("\n");
         if !note.trim().is_empty() {
-            blockers.push(note.trim_end().to_owned());
+            if !rendered.is_empty() {
+                rendered.push('\n');
+            }
+            rendered.push_str(note.trim_end());
         }
     }
-    blockers.join("\n")
+    rendered
 }
 
 fn review_rework_implement_step(graph: &WorkflowGraph, review_step: &Step) -> Result<String> {
@@ -10265,16 +10269,6 @@ fn render_lifecycle_prompt(
     if let Some(rework) = latest_review
         && !tests_are_current
     {
-        // A checklist submission already contains the selected lines and the exact note.
-        let feedback = if rework.selected_indices.is_none() {
-            let review_step = graph
-                .step(&rework.review_step)
-                .context("review rework step missing from saved graph")?;
-            let artifact = parse_review_artifact(review_step, rework.review.clone())?;
-            compact_review_feedback(&artifact, &rework.feedback)
-        } else {
-            rework.feedback.clone()
-        };
         let mut review = rework.review.clone();
         let mut include_history = true;
         if let Some(indices) = &rework.selected_indices {
@@ -10292,6 +10286,20 @@ fn render_lifecycle_prompt(
                 })
                 .collect::<Result<_>>()?;
         }
+        let review_step = graph
+            .step(&rework.review_step)
+            .context("review rework step missing from saved graph")?;
+        let artifact = parse_review_artifact(review_step, review.clone())?;
+        let feedback = if rework.selected_indices.is_some() {
+            // Only reformat the stored checklist prefix. The note can itself quote findings.
+            let findings = review_feedback_lines(&artifact);
+            match rework.feedback.strip_prefix(&findings.join("\n")) {
+                Some(note) => findings.join("\n\n") + note,
+                None => rework.feedback.clone(),
+            }
+        } else {
+            compact_review_feedback(&artifact, &rework.feedback)
+        };
         let review = serde_json::to_string_pretty(&review)?;
         let mut history = String::new();
         let previous = if include_history {
@@ -28793,13 +28801,34 @@ exit 1
             ["implement", "review", "implement", "implement", "review"]
         );
         for request in &fake.requests()[2..4] {
-            assert!(request.prompt.contains(&record.feedback));
+            assert!(
+                request
+                    .prompt
+                    .contains("[HIGH] selected high\n\n[LOW] selected low\noperator note")
+            );
             assert!(!request.prompt.contains("unchecked issue"));
             assert!(!request.prompt.contains("old history"));
         }
         let current = store.read_metadata().unwrap();
         assert_ne!(current.step("review").unwrap().pending_question, question);
         assert_eq!(store.read_artifact("review").unwrap(), original);
+    }
+
+    #[test]
+    fn review_prompt_spaces_only_the_boundaries_between_findings() {
+        let review: ReviewResultV3 = serde_json::from_value(json!({"blockers": [
+            {"impact": "low", "issue": "Third."},
+            {"impact": "high", "issue": "First.\n  Details."},
+            {"impact": "medium", "issue": "Second."}
+        ]}))
+        .unwrap();
+        let expected = "[HIGH] First.\n  Details.\n\n[MEDIUM] Second.\n\n[LOW] Third.";
+        let automatic = review_rework_feedback(&review);
+        assert_eq!(compact_review_feedback(&review, &automatic), expected);
+        assert_eq!(
+            compact_review_feedback(&review, "> Second.\nOperator note\n\nMore."),
+            format!("{expected}\nOperator note\n\nMore.")
+        );
     }
 
     #[test]

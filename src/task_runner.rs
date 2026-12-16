@@ -114,7 +114,6 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 }
 
 pub(crate) mod blocked_worktree;
-mod eta;
 mod types;
 #[cfg(test)]
 use self::types::{PreparedSubtaskGroup, SubtaskGroupExecutionMode, SubtaskSpec};
@@ -569,7 +568,6 @@ pub struct TaskRunner {
 
 struct GraphExecutionOptions {
     catalog_root: Utf8PathBuf,
-    fast_profile: Option<HarnessProfile>,
     retry_step: Option<String>,
     recover_original_patch_step: Option<String>,
     run_options: TaskOptions,
@@ -583,7 +581,6 @@ struct GraphExecutionOptions {
 
 struct GraphExecutionSettings {
     catalog_root: Utf8PathBuf,
-    fast_profile: Option<HarnessProfile>,
     harness_config: ForgraConfig,
     codex_trust: CodexTrustEvaluation,
     model_catalog: HarnessCatalog,
@@ -600,16 +597,8 @@ fn load_graph_execution_settings(
     let (harness_config, codex_trust) = gate_repo_codex_config(config_base, harness_config)?;
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
-    let fast_profile = harness_config.implement_eta.enabled.then(|| {
-        crate::harness_config::effective_profile_for_role(
-            &harness_config,
-            &model_catalog,
-            HarnessRole::Fast,
-        )
-    });
     Ok(GraphExecutionSettings {
         catalog_root: config_base.to_owned(),
-        fast_profile,
         harness_config,
         codex_trust,
         model_catalog,
@@ -1545,16 +1534,6 @@ fn record_harness_invocation_event(
     stream_formatter: &mut CodexJsonlDisplayFormatter,
     event_batcher: &mut HarnessStreamBatcher,
 ) -> Result<()> {
-    if let HarnessStreamEvent::Eta { step_id, update } = &event {
-        if step_id != invocation_step_id || invocation_step_id != parent_step_id {
-            return Ok(());
-        }
-        if *update == crate::harness_adapters::EtaUpdate::ThresholdReached {
-            metadata.step_mut(step_id)?.eta_threshold_reached = true;
-            store.write_runtime_metadata_preserving_user_fields(metadata)?;
-            return Ok(());
-        }
-    }
     // Auxiliary invocations (e.g. conflict resolution) belong to the live workflow step.
     if let HarnessStreamEvent::RateLimit { step_id, .. }
     | HarnessStreamEvent::Progress { step_id, .. } = &mut event
@@ -1705,9 +1684,6 @@ fn requested_sandbox_for_audit(request: &HarnessRequest) -> Option<String> {
 }
 
 fn requested_approval_for_audit(request: &HarnessRequest) -> Option<String> {
-    if request.harness_role == Some(HarnessRole::Fast) {
-        return Some("never".into());
-    }
     if request.harness.real_kind() == HarnessKind::Codex {
         Some(request.codex_approval_policy().config_value().to_owned())
     } else {
@@ -1840,7 +1816,6 @@ impl TaskRunner {
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options: options,
-                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     catalog_root: settings.catalog_root,
@@ -2240,7 +2215,6 @@ impl TaskRunner {
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options,
-                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     catalog_root: settings.catalog_root,
@@ -2370,7 +2344,6 @@ impl TaskRunner {
                     retry_step: None,
                     recover_original_patch_step,
                     run_options,
-                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     catalog_root: settings.catalog_root,
@@ -2482,7 +2455,6 @@ impl TaskRunner {
                     retry_step: Some(effective_retry_step),
                     recover_original_patch_step,
                     run_options,
-                    fast_profile: settings.fast_profile,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
                     catalog_root: settings.catalog_root,
@@ -3244,20 +3216,6 @@ impl TaskRunner {
             request.execution.workspace.retain_thread =
                 control.tui_owned && metadata.is_user_ask() && step.id == "ask";
 
-            // Process retries can carry live answers. Skip only structured output repairs.
-            let fast_profile = options
-                .fast_profile
-                .as_ref()
-                .filter(|_| {
-                    control.tui_owned
-                        && implementation
-                        && (retry_input.repair_prompt.is_none()
-                            || metadata
-                                .step(&step.id)
-                                .is_some_and(|s| s.retry_state.structured_repair_retries_used == 0))
-                })
-                .cloned();
-
             if let Err(error) = self
                 .stop_if_provider_rate_limited(
                     ProviderRateLimitRequest {
@@ -3296,7 +3254,6 @@ impl TaskRunner {
             let response = self
                 .execute_harness_request_with_events(
                     request,
-                    fast_profile,
                     event_receiver,
                     live_answer_sender,
                     store,
@@ -4005,7 +3962,6 @@ impl TaskRunner {
     async fn execute_harness_request_with_events(
         &self,
         mut request: HarnessRequest,
-        fast_profile: Option<HarnessProfile>,
         mut event_receiver: mpsc::UnboundedReceiver<HarnessStreamEvent>,
         live_answer_sender: std::sync::mpsc::Sender<HarnessLiveAnswer>,
         store: &ArtifactStore,
@@ -4023,15 +3979,6 @@ impl TaskRunner {
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);
-        let mut eta = fast_profile.map(|profile| {
-            eta::Controller::new(
-                &request,
-                profile,
-                metadata
-                    .step(&step.id)
-                    .is_some_and(|s| s.eta_threshold_reached),
-            )
-        });
         let response = self.adapters.execute(request);
         tokio::pin!(response);
         let mut live_answer_sender = Some(live_answer_sender);
@@ -4081,21 +4028,8 @@ impl TaskRunner {
                 );
             }
 
-            if let Some(controller) = &mut eta {
-                controller.pause_for_question(pending_live_question.is_some());
-            }
             tokio::select! {
-                update = async { eta.as_mut().unwrap().wait().await }, if eta.is_some() => {
-                    let controller = eta.as_mut().unwrap();
-                    if controller.advance(update, &self.adapters, store, metadata).is_err() {
-                        controller.stop(store, metadata);
-                        eta = None;
-                    }
-                }
                 result = &mut response => {
-                    if let Some(controller) = &mut eta {
-                        controller.stop(store, metadata);
-                    }
                     let result = normalize_live_question_cancellation(result, cancelled_during_live_question);
                     while let Ok(event) = event_receiver.try_recv() {
                         record_harness_invocation_event(
@@ -4214,7 +4148,6 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if let Some(controller) = &mut eta { controller.observe(&event); }
                     if let HarnessStreamEvent::UserQuestion { step_id, batch } = &event
                         && *step_id == step.id
                     {
@@ -8600,7 +8533,6 @@ fn record_and_forward_batched_harness_events(
             }
             HarnessStreamEvent::Progress { .. }
             | HarnessStreamEvent::UserQuestion { .. }
-            | HarnessStreamEvent::Eta { .. }
             | HarnessStreamEvent::RateLimit { .. }
             | HarnessStreamEvent::Usage { .. } => {}
         }
@@ -8699,7 +8631,6 @@ fn record_and_forward_harness_event(
         }
         progress @ HarnessStreamEvent::Progress { .. } => forward_harness_event(control, progress),
         immediate @ (HarnessStreamEvent::UserQuestion { .. }
-        | HarnessStreamEvent::Eta { .. }
         | HarnessStreamEvent::RateLimit { .. }) => {
             flush_harness_event_formatter(
                 store,
@@ -12457,71 +12388,6 @@ mod tests {
                 chunk: "onetwo".to_owned(),
             }]
         );
-    }
-
-    #[test]
-    fn eta_threshold_is_durable_while_countdown_is_transient() {
-        use crate::harness_adapters::EtaUpdate;
-        let (_temp, root) = temp_utf8_dir();
-        let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
-        let step =
-            read_only_step::<GateResult>("implement", HarnessKind::FakeCodex, Vec::new()).unwrap();
-        metadata.steps.push(StepTaskMetadata::pending(&step));
-        metadata.record_step_execution_start(&step.id, 1, time::OffsetDateTime::now_utc());
-        let store = ArtifactStore::create(&root, &metadata).unwrap();
-        let transcript = store.transcript_path();
-        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        fs::write(&transcript, "existing progress").unwrap();
-        let (sender, mut events) = mpsc::unbounded_channel();
-        let control = TaskControl {
-            tui_owned: true,
-            event_sender: Some(sender),
-            ..Default::default()
-        };
-        let mut formatter = CodexJsonlDisplayFormatter::for_harness(HarnessKind::Codex);
-        let mut batcher = HarnessStreamBatcher::default();
-        let mut capture = TranscriptStreamCapture::default();
-        let end = std::time::Instant::now();
-        for update in [
-            EtaUpdate::ThresholdReached,
-            EtaUpdate::Countdown(end),
-            EtaUpdate::Clear,
-        ] {
-            let event = HarnessStreamEvent::Eta {
-                step_id: step.id.clone(),
-                update,
-            };
-            record_harness_invocation_event(
-                &store,
-                &mut metadata,
-                &step.id,
-                &step.id,
-                1,
-                &step.id,
-                1,
-                &control,
-                None,
-                event.clone(),
-                &mut capture,
-                &mut formatter,
-                &mut batcher,
-            )
-            .unwrap();
-            if update == EtaUpdate::ThresholdReached {
-                assert!(events.try_recv().is_err());
-            } else {
-                assert_eq!(events.try_recv().unwrap(), TaskEvent::Harness(event));
-            }
-            let mut saved = store.read_metadata().unwrap();
-            let state = saved.step_mut(&step.id).unwrap();
-            state.reset_for_resume();
-            state.reset_for_retry();
-            assert!(state.eta_threshold_reached);
-            assert_eq!(
-                fs::read_to_string(&transcript).unwrap(),
-                "existing progress"
-            );
-        }
     }
 
     #[test]
@@ -16330,7 +16196,7 @@ mod tests {
 
     fn scripted_runner(
         workflow: Box<dyn Workflow>,
-        adapter: Arc<ScriptedHarnessAdapter>,
+        adapter: Arc<dyn HarnessAdapter>,
     ) -> TaskRunner {
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, adapter.clone());
@@ -18296,6 +18162,98 @@ exit 1
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let prompt = fs::read_to_string(store.prompt_path("implement")).unwrap();
         assert!(!prompt.contains("## Rework feedback"));
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn long_implement_retry_and_resume_only_run_the_main_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct SlowImplement(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl HarnessAdapter for SlowImplement {
+            async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+                let call = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                assert_eq!(request.harness_role, Some(HarnessRole::WorkflowImplement));
+                tokio::time::pause();
+                tokio::time::sleep(Duration::from_secs(720)).await;
+                tokio::time::resume();
+                match call {
+                    1 => Err(anyhow!("temporary failure")),
+                    2 => Ok(scripted_user_question_response("Which revision?")),
+                    3 => {
+                        fs::write(request.cwd.join("README.md"), "updated")?;
+                        scripted_json_response(json!({
+                            "changed_files": [], "summary": "updated", "validation_summary": "checked"
+                        }))
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+        }
+
+        let (_temp, target) = temp_git_repo();
+        let mut step =
+            mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())
+                .unwrap()
+                .with_harness_role(HarnessRole::WorkflowImplement);
+        step.retries.process_retries = 1;
+        let adapter = Arc::new(SlowImplement::default());
+        let runner = scripted_runner(Box::new(SingleStepWorkflow { step }), adapter.clone());
+        let control = TaskControl {
+            tui_owned: true,
+            ..Default::default()
+        };
+        let waiting = runner
+            .start_controlled(
+                "single",
+                workflow_input(&target, "test"),
+                1,
+                control.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let id = waiting.task_id;
+        let store = ArtifactStore::open(&target, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        let state = metadata.step_mut("implement").unwrap();
+        assert!(!state.eta_threshold_reached);
+        state.eta_threshold_reached = true;
+        let mut history = store.read_harness_invocations("implement").unwrap();
+        assert_eq!(history.len(), 2);
+        let mut historical = history[1].clone();
+        historical.role = Some(HarnessRole::Fast);
+        historical.step_id = "implement_eta".into();
+        historical.invocation_index = 3;
+        historical.mode = StepMode::ReadOnly;
+        historical.harness = HarnessKind::Antigravity;
+        history.push(historical);
+        store
+            .write_harness_invocations("implement", &history)
+            .unwrap();
+        store.replace_metadata(&metadata).unwrap();
+        answer_user_step(&target, id, "implement", json!({"answer": "Use latest"})).unwrap();
+        let completed = runner
+            .resume_controlled(&target, id, control)
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(adapter.0.load(Ordering::Relaxed), 3);
+        let saved = store.read_harness_invocations("implement").unwrap();
+        assert_eq!(saved.len(), 4);
+        assert_eq!(saved[2].role, Some(HarnessRole::Fast));
+        assert_eq!(saved[2].harness, HarnessKind::Antigravity);
+        assert!(
+            store
+                .read_metadata()
+                .unwrap()
+                .step("implement")
+                .unwrap()
+                .eta_threshold_reached
+        );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

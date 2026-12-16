@@ -383,6 +383,9 @@ fn topological_order<'a>(
 }
 
 fn validate_step_kind(step: &Step) -> Result<()> {
+    if step.harness_role == Some(super::HarnessRole::Fast) {
+        anyhow::bail!("step '{}' uses the retired fast role", step.id);
+    }
     if step.output_contract_version != OUTPUT_CONTRACT_VERSION {
         bail!(
             "workflow step '{}' uses unsupported output_contract_version {}; expected {}",
@@ -938,6 +941,9 @@ mod tests {
 
     #[test]
     fn validates_step_kind_specific_errors() {
+        let retired = test_step("implement").with_harness_role(HarnessRole::Fast);
+        assert!(WorkflowGraph::new(vec![retired]).is_err());
+
         let mut empty_prompt = test_step("plan");
         empty_prompt.prompt_catalog_id.clear();
         assert!(WorkflowGraph::new(vec![empty_prompt]).is_err());

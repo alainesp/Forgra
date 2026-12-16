@@ -869,8 +869,8 @@ fn dashboard_folded_stale_subtask_parent_with_running_child_uses_child_for_activ
 }
 
 #[test]
-fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
-    use crate::harness_adapters::{EtaUpdate, HarnessStreamEvent};
+fn dashboard_progress_follows_displayed_child_without_countdown() {
+    use crate::harness_adapters::HarnessStreamEvent;
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.set_side_panel_visible(false);
@@ -883,19 +883,7 @@ fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
     let running = super::scheduler::ActiveTaskPhase::Running;
     let first_key = insert_scheduler_task(&mut app, &first, running);
     let second_key = insert_scheduler_task(&mut app, &second, running);
-    let id = second.metadata.id;
     app.recent_tasks = vec![parent, first, second];
-    let send = |app: &mut TuiApp, task_key, step: &str, end| {
-        let message = TuiMessage::Task(TuiTaskMessage::Event {
-            task_key,
-            event: TaskEvent::Harness(HarnessStreamEvent::Eta {
-                step_id: step.into(),
-                update: EtaUpdate::Countdown(end),
-            }),
-        });
-        assert!(message.effects().redraw);
-        app.handle_tui_message(message);
-    };
     app.open_or_focus_active_task_output(second_key);
     app.close_active_tab();
     assert!(app.active_tasks[&second_key].detached);
@@ -921,30 +909,16 @@ fn dashboard_eta_follows_displayed_child_and_survives_detaching() {
             }),
         );
     }
-    send(&mut app, second_key, "current", Instant::now());
-    assert!(!render_to_text(&mut app, 180, 40).contains("ETA "));
-    send(
-        &mut app,
-        first_key,
-        "done",
-        Instant::now() + Duration::from_secs(720),
-    );
     let text = render_to_text(&mut app, 180, 40);
-    assert_eq!(text.matches("ETA ").count(), 1, "{text}");
-    assert!(text.contains("ETA ~12m"), "{text}");
+    assert!(!text.contains("ETA "));
     assert!(text.contains("Ctx 42%"), "{text}");
     assert!(!text.contains("Ctx 63%"));
     app.active_tasks.remove(&first_key);
     app.recent_tasks[1].metadata.status = TaskStatus::Completed;
     let text = render_to_text(&mut app, 180, 40);
-    assert!(text.contains("ETA overdue"));
+    assert!(!text.contains("ETA "));
     assert!(text.contains("Ctx 63%"), "{text}");
-    send_step_started(&mut app, second_key, id);
-    send(&mut app, second_key, "current", Instant::now());
-    assert!(app.active_tasks[&second_key].eta_deadline.is_none());
-    send(&mut app, second_key, "step", Instant::now());
     app.abort_all_active_tasks();
-    assert!(app.active_tasks[&second_key].eta_deadline.is_none());
 }
 
 #[test]
@@ -30377,18 +30351,11 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
         .lines()
         .filter(|line| line.contains("Codex") && line.contains("Full Access"))
         .count();
-    assert_eq!(full_access_rows, settings_roles().len() - 1, "{text}");
+    assert_eq!(full_access_rows, settings_roles().len(), "{text}");
     assert!(!text.contains("(ignored)"), "{text}");
 
     app.settings.selected_column = SettingsColumn::Approval;
     for (row, info) in settings_roles().iter().enumerate() {
-        if info.role == HarnessRole::Fast {
-            assert!(trust["profiles"][info.id].is_null());
-            app.settings.selection = SettingsSelection::Role(row);
-            app.open_settings_popover_for_column();
-            assert!(app.settings.popover.is_none());
-            continue;
-        }
         assert!(
             trust["profiles"][info.id].is_string(),
             "missing profile trust for {}: {trust}",
@@ -35349,53 +35316,13 @@ fn refresh_key_reloads_tui_config() {
 }
 
 #[test]
-fn settings_fast_off_preserves_selection_and_read_only_approval() {
-    use crate::harness_adapters::CodexServiceTier;
-    let (_temp, root) = temp_root();
-    write_forgra_config(
-        &root,
-        r#"{"roles":{"fast":"quick"},"harness_profiles":{"quick":{"harness":"codex","model":"custom","effort":"high","codex_service_tier":"standard"}}}"#,
-    );
-    let mut app = test_app(root.clone());
-    app.open_core_tab(MainView::Settings);
-    let row = settings_roles()
-        .iter()
-        .position(|info| info.role == HarnessRole::Fast)
-        .unwrap();
-    app.settings.selection = SettingsSelection::Role(row);
-    app.settings.selected_column = SettingsColumn::Approval;
-    app.open_settings_popover_for_column();
-    assert!(app.settings.popover.is_none());
-    app.settings.selected_column = SettingsColumn::Harness;
-    for (key, enabled) in [(KeyCode::Down, false), (KeyCode::Up, true)] {
-        app.open_settings_popover_for_column();
-        for _ in 0..app.harness_picker_entries(HarnessKind::Codex).len() {
-            app.handle_settings_popover_key(KeyEvent::new(key, KeyModifiers::NONE));
-        }
-        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
-        assert_eq!(config.implement_eta.enabled, enabled);
-        assert_eq!(config.roles[&HarnessRole::Fast], "quick");
-        let profile = &config.harness_profiles["quick"];
-        assert_eq!(profile.model.as_deref(), Some("custom"));
-        assert_eq!(profile.effort.as_deref(), Some("high"));
-        assert_eq!(profile.codex_service_tier, Some(CodexServiceTier::Standard));
-        let text = render_to_text(&mut app, 140, 40);
-        let line = text
-            .lines()
-            .find(|line| line.contains("fast") && line.contains("Read-only"))
-            .unwrap();
-        assert_eq!(line.contains("Off"), !enabled);
-    }
-}
-
-#[test]
 fn settings_table_renders_roles_and_edits_durable_role_profile() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.open_core_tab(MainView::Settings);
 
     let text = render_to_text(&mut app, 120, 24);
+    assert_eq!(settings_roles().len(), 6);
     assert_eq!(settings_roles()[0].role, HarnessRole::Git);
     assert_eq!(settings_roles()[0].id, "git");
     let rendered_role_rows = text

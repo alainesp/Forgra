@@ -9,13 +9,10 @@ impl TuiApp {
             SettingsPopover::Harness { selected } => {
                 let profile = self.effective_role_profile(self.selected_settings_role());
                 let entries = self.harness_picker_entries(profile.harness);
-                let mut labels = entries
+                let labels = entries
                     .iter()
                     .map(|harness| harness.display_name().to_owned())
                     .collect::<Vec<_>>();
-                if self.selected_settings_role() == HarnessRole::Fast {
-                    labels.push("Off".into());
-                }
                 self.render_settings_list_popover(
                     frame,
                     area,
@@ -233,12 +230,6 @@ impl TuiApp {
                     .iter()
                     .position(|harness| *harness == profile.harness)
                     .unwrap_or(0);
-                let selected =
-                    if role == HarnessRole::Fast && !self.forgra_config.implement_eta.enabled {
-                        entries.len()
-                    } else {
-                        selected
-                    };
                 Some(SettingsPopover::Harness { selected })
             }
             SettingsColumn::Model => {
@@ -271,7 +262,6 @@ impl TuiApp {
                     Some(SettingsPopover::Speed { selected })
                 }
             }
-            SettingsColumn::Approval if role == HarnessRole::Fast => None,
             SettingsColumn::Approval => {
                 let selected = settings_approval_entries()
                     .iter()

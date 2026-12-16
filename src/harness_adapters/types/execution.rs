@@ -27,22 +27,11 @@ impl Default for HarnessTerminalSize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EtaUpdate {
-    ThresholdReached,
-    Countdown(Instant),
-    Clear,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessStreamEvent {
     Progress {
         step_id: String,
         update: crate::agent_progress::Update,
-    },
-    Eta {
-        step_id: String,
-        update: EtaUpdate,
     },
     /// A live retry wait. None clears the wait without recording transcript output.
     RateLimit {

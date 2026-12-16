@@ -75,6 +75,8 @@ struct DangerousCodexProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     codex_sandbox: Option<&'static str>,
     roles: Vec<HarnessRole>,
+    #[serde(skip)]
+    legacy_fast_mapping: bool,
 }
 
 impl DangerousCodexProfile {
@@ -100,10 +102,17 @@ impl DangerousCodexProfile {
             approval_policy,
             codex_sandbox,
             roles: Vec::new(),
+            legacy_fast_mapping: false,
         })
     }
 
     fn fingerprint(&self) -> Result<String> {
+        if self.legacy_fast_mapping {
+            // Fast sorted last in the original role map. Keep it out of active role reports.
+            let mut original = self.clone();
+            original.roles.push(HarnessRole::Fast);
+            return Ok(sha256_hex(&serde_json::to_vec(&original)?));
+        }
         Ok(sha256_hex(&serde_json::to_vec(self)?))
     }
 
@@ -400,7 +409,8 @@ fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodex
     let mut profiles = BTreeMap::<String, DangerousCodexProfile>::new();
 
     for (name, profile) in &config.harness_profiles {
-        if let Some(dangerous) = DangerousCodexProfile::new(name, profile) {
+        if let Some(mut dangerous) = DangerousCodexProfile::new(name, profile) {
+            dangerous.legacy_fast_mapping = config.legacy_fast_profile.as_ref() == Some(name);
             profiles.insert(name.clone(), dangerous);
         }
     }
@@ -963,6 +973,37 @@ mod tests {
         assert_eq!(
             gated.harness_profiles.get("other").unwrap().approval_policy,
             Some(ApprovalPolicy::AskUser)
+        );
+    }
+
+    #[test]
+    fn legacy_fast_mapping_preserves_shared_profile_trust() {
+        let (_temp, repo_root) = temp_git_repo();
+        let mut original = dangerous_config();
+        original
+            .roles
+            .insert(HarnessRole::Fast, "danger".to_owned());
+        trust_codex_profile(&repo_root, &original, "danger").unwrap();
+
+        let config = parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "danger": {
+                        "harness": "codex",
+                        "approval_policy": "full_access",
+                        "codex_sandbox": "danger_full_access"
+                    }
+                },
+                "roles": { "plan": "danger", "fast": "danger" }
+            }"#,
+        )
+        .unwrap();
+        assert!(!config.roles.contains_key(&HarnessRole::Fast));
+        let (gated, evaluation) = gate_repo_codex_config(&repo_root, config).unwrap();
+        assert!(!evaluation.has_untrusted_dangerous_config());
+        assert_eq!(
+            gated.harness_profiles["danger"].approval_policy,
+            Some(ApprovalPolicy::FullAccess)
         );
     }
 

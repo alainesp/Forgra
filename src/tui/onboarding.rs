@@ -3206,10 +3206,7 @@ fn apply_onboarding_workflow_overrides(
 
 fn trust_onboarding_codex_profiles(base: &Utf8Path, config: &ForgraConfig) -> Result<()> {
     let mut profile_names = BTreeSet::new();
-    for info in HARNESS_ROLE_INFOS
-        .into_iter()
-        .filter(|info| info.role != HarnessRole::Fast)
-    {
+    for info in HARNESS_ROLE_INFOS {
         profile_names.insert(profile_name_for_role_or_default(config, info.role));
     }
     for profile_name in profile_names {

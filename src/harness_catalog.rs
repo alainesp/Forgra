@@ -718,9 +718,7 @@ async fn discover_command_catalog(
 
 fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'static str] {
     match role {
-        Some(HarnessRole::Git | HarnessRole::Fast) => {
-            &[CODEX_GIT_FALLBACK_MODEL, CODEX_FALLBACK_MODEL]
-        }
+        Some(HarnessRole::Git) => &[CODEX_GIT_FALLBACK_MODEL, CODEX_FALLBACK_MODEL],
         _ => &[CODEX_FALLBACK_MODEL],
     }
 }

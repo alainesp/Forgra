@@ -700,9 +700,6 @@ impl Host for WorkflowHost<'_> {
     }
 
     fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
-        if self.request.harness_role == Some(HarnessRole::Fast) {
-            bail!("forecast interaction rejected");
-        }
         let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
         let mut pause = self.pause()?;
         if permission {
@@ -763,7 +760,6 @@ fn plan_continuation(answer: &Value) -> String {
 fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, bool)> {
     let markdown_plan = is_markdown_plan(request);
     let prompt = match (markdown_plan, request.permission) {
-        _ if request.harness_role == Some(HarnessRole::Fast) => prompt,
         (true, _) => format!(
             "Prepare the implementation plan for this request. This is a read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n{}",
             plan::INSTRUCTIONS
@@ -922,11 +918,6 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
             crate::artifacts::HarnessInvocationActual {
                 thread_id: Some(s.session_id.clone()),
                 model: s.model_label(None).map(str::to_owned),
-                effort: if request.harness_role == Some(HarnessRole::Fast) {
-                    s.current_model_selection().1
-                } else {
-                    None
-                },
                 ..Default::default()
             }
         }),

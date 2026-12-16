@@ -760,27 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_forecast_uses_ephemeral_read_only_codex_without_approvals() {
-        let (_temp, cwd) = temp_utf8_dir();
-        let request = harness_request_for_command_contract(
-            cwd,
-            Some(HarnessRole::Fast),
-            HarnessOptions::default(),
-            PermissionPosture::ReadOnly,
-            StepArtifactFormat::Json,
-        );
-        let thread = codex_thread_start_params(&request);
-        let turn = codex_turn_start_params(&request, "fresh", Vec::new());
-        assert_eq!(thread["ephemeral"], true);
-        assert_eq!(thread["sandbox"], "read-only");
-        assert_eq!(turn["sandboxPolicy"]["type"], "readOnly");
-        assert_eq!(turn["effort"], "low");
-        assert_eq!(thread["approvalPolicy"], "never");
-        assert_eq!(turn["approvalPolicy"], "never");
-        assert!(turn["outputSchema"].is_object());
-    }
-
-    #[test]
     fn codex_app_server_service_tier_params_override_global_defaults() {
         let (_temp, cwd) = temp_utf8_dir();
         for (tier, expected) in [
@@ -1002,7 +981,6 @@ mod tests {
             (HarnessRole::WorkflowImplement, "high"),
             (HarnessRole::WorkflowReview, "xhigh"),
             (HarnessRole::Git, "high"),
-            (HarnessRole::Fast, "low"),
             (HarnessRole::ConflictResolution, "xhigh"),
         ] {
             let request = harness_request_for_command_contract(

@@ -245,9 +245,6 @@ async fn start_codex_app_server_turn(
     let turn_id = turn_id_from_start_response(&started)?;
     actual_invocation.turn_id = Some(turn_id.clone());
     let turn_selection = actual_invocation_from_turn_start(&started);
-    if request.harness_role == Some(HarnessRole::Fast) && turn_selection.model.is_some() {
-        actual_invocation.model.clone_from(&turn_selection.model);
-    }
     merge_turn_selection(&mut actual_invocation, turn_selection);
 
     Ok(CodexStartedTurn {
@@ -623,11 +620,6 @@ async fn handle_codex_turn_message(
             runtime
                 .questions
                 .observe(runtime.request, &method, &params)?;
-            if runtime.request.harness_role == Some(HarnessRole::Fast)
-                && runtime.questions.pending()
-            {
-                bail!("forecast interaction rejected");
-            }
             if method == "turn/completed"
                 && let Some(turn) = params.get("turn")
             {
@@ -677,9 +669,6 @@ async fn handle_codex_turn_message(
                 return Ok(CodexTurnMessageOutcome::Continue);
             }
             runtime.last_activity = received_at;
-            if runtime.request.harness_role == Some(HarnessRole::Fast) {
-                bail!("forecast interaction rejected");
-            }
             if request_ends_rate_limit_wait(&method) {
                 runtime.set_rate_limit(None);
             }

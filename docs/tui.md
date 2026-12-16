@@ -104,7 +104,7 @@ Actions validate the entire settings document they depend on. Missing files use 
 
 In a fresh workspace, the workflow Git menu shows `Commit to: current branch`, `Push: on`, and `PR: off`. The queue pushes after successful delivery. Saved workflow choices override workspace defaults, and each workflow launch records its choices in the task.
 
-General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, `review`, and `fast` role profiles with harness, model, effort, Speed, and supported approval pickers. Codex profiles offer **Standard**, **Fast**, and **UltraFast** in that order. Standard is the default even when Codex has a different global setting. All three options stay visible. Unsupported speeds are disabled with an explanation. Speeds with unknown support remain selectable. The [Fast role](#implement-estimates) independently selects the forecast provider and model. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
+General Settings exposes `git`, `git_conflict_resolution`, `ask`, `plan`, `implement`, and `review` role profiles with harness, model, effort, Speed, and supported approval pickers. Codex profiles offer **Standard**, **Fast**, and **UltraFast** in that order. Standard is the default even when Codex has a different global setting. All three options stay visible. Unsupported speeds are disabled with an explanation. Speeds with unknown support remain selectable. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
 
 Codex prefers `gpt-6.3-astra` for general workflow steps and new interactive chats. Implement and the Default chat preset use `high` effort by default. Conflict resolution, Ask, Plan, and Review use `xhigh`, as do the Plan and Review chat presets.
 
@@ -175,22 +175,6 @@ In a workflow or chat tab, click the progress line or choose **Agent Progress** 
 Context uses the provider’s last reported window usage. The warning color starts at 80% and the critical color at 95%. Neither threshold triggers an action. Without a positive capacity, the line shows a token count such as `Ctx 42k`. Missing readings stay hidden. Some versions of Antigravity may never send a structured checklist.
 
 Readings belong to the running task or chat and survive detaching its view. A new step, attempt or turn clears both. A confirmed compaction or model change clears context until another reading arrives. An open tab keeps the final snapshot, including when a workflow switches to artifacts. Closing that tab discards the snapshot. Reopening saved output or restarting Forgra does not reconstruct it.
-
-### Implement estimates
-
-General Settings > `fast` selects the provider, model, effort and Codex Speed used for forecasts. Approval stays read-only. Fast defaults to `gpt-6.2-sol` with low effort when Codex is enabled, subject to catalog availability. Antigravity-only projects use Antigravity defaults. Choose **Off** in the Harness picker to set `implement_eta.enabled` to `false` without losing `roles.fast` or its entry in `harness_profiles`. Existing projects default to enabled. Settings take effect when starting or resuming a workflow.
-
-After 10 active minutes of Implement, Forgra starts an independent read-only Fast session. Fast can use a different provider from Implement. It receives a compact, redacted copy of the instructions, retry context and recent activity while implementation continues uninterrupted. The estimate includes focused validation and expected fixes and excludes the separate Tests, Review and Git steps. Each forecast uses its own provider tokens. Forgra records its usage under Implement and includes the cost once in the step and task totals. The forecast prompt and prediction stay out of saved transcripts. Requests continue if you close the task tab or leave the dashboard. Only workflows started or resumed by the TUI qualify. Chats, CLI runs, automation and output repair attempts skip these requests.
-
-The bottom-right border of a dashboard card shows the latest estimate, rounded up to whole minutes. Below 60 minutes, the label shows minutes only (`ETA ~59m`). At 60 minutes or more, it shows hours and two-digit minutes (`ETA ~1h00m`, `ETA ~1h05m`, or `ETA ~24h00m`). At zero it shows `ETA overdue` until a refresh or removal.
-
-A grouped card follows its displayed child. The label stays blank until an estimate arrives and disappears if the card is too narrow.
-
-Forgra [calibrates the remaining minutes](codex-workflow-harness.md#implement-eta-forecasts) before display and scheduling. Each valid reply starts both the countdown and the wait until the next request. For estimates under 10 minutes, Forgra waits one minute longer than the estimate, with a minimum of 5 minutes. Otherwise it waits one third of the estimate, rounded up to a whole minute and limited to 10–30 minutes. Two short waits cannot occur in a row. Repeated 2-minute estimates produce waits of 5, 10, 5 and 10 minutes.
-
-Each request has 60 active seconds to receive a valid reply. After one miss, Forgra retries immediately and keeps the countdown. After two consecutive misses, it clears the countdown and waits 10 minutes before trying once more. A third miss, provider rejection or exhausted quota stops estimates for this attempt. A successful retry resets the schedule and allows a short wait again.
-
-Questions, approvals and provider rate-limit waits freeze all estimate timers and hide the label. Leaving Implement clears the estimate. Once a step reaches the 10-minute threshold, each new attempt requests a fresh estimate immediately, including after a retry, rework or restart. If the flag is absent, the 10-minute wait starts on resume.
 
 ## Interaction safety
 
@@ -437,8 +421,6 @@ On first launch and each time you choose **Settings → Rerun Onboarding**, the 
 In the harness list, press **Space** to toggle a harness or **P** to make it primary. Disabling the primary promotes the next enabled harness. You need an enabled primary to continue.
 
 The owner can apply or skip onboarding. Skip saves a completion marker and leaves the existing harness configuration unchanged. Apply saves the enabled harnesses, assigns the primary harness to the workflow roles and Ask, and updates workflow overrides and the current-branch push preference.
-
-Apply leaves the [Fast role](#implement-estimates) unchanged. When both harnesses are enabled, Fast defaults to Codex for Implement forecasts even if you choose Antigravity as primary.
 
 | Preset | Tool approvals | Step automation | Push after current-branch delivery |
 | --- | --- | --- | --- |

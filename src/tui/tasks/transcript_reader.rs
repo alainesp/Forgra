@@ -10,6 +10,7 @@ use super::*;
 pub(in crate::tui) const TRANSCRIPT_RECORD_OMISSION_WARNING: &str =
     "Forgra omitted malformed or incomplete semantic transcript content.";
 
+#[derive(Debug)]
 pub(in crate::tui) struct SemanticTranscriptSource {
     pub(in crate::tui) events: Vec<TranscriptEvent>,
     pub(in crate::tui) warning: Option<String>,
@@ -17,6 +18,7 @@ pub(in crate::tui) struct SemanticTranscriptSource {
     pub(in crate::tui::tasks) terminal_bytes: Option<Vec<u8>>,
 }
 
+#[derive(Debug)]
 pub(in crate::tui) enum TranscriptAwareContent {
     Semantic(SemanticTranscriptSource),
     Plain(Vec<u8>),

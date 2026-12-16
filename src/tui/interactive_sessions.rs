@@ -1027,18 +1027,12 @@ impl TuiApp {
                 && let Some(record) = records
                     .iter()
                     .find(|r| r.transcript_path.as_ref() == Some(&file.path))
-            {
-                if let Some(view) = self
+                && let Some(view) = self
                     .task_artifact_views
                     .get_mut(&tab.id)
                     .and_then(|views| views.get_mut(&file.path))
-                {
-                    view.folds.turn_ended = record.status.is_terminal();
-                }
-                if record.has_steering() {
-                    Self::restore_file_steering(record, file);
-                    self.task_artifact_preview_cache.remove(&tab.id);
-                }
+            {
+                view.folds.turn_ended = record.status.is_terminal();
             }
         }
         self.interactive_sessions = records;
@@ -1397,18 +1391,9 @@ impl TuiApp {
         if record.transcript_path.as_ref() == Some(&path) && record.has_steering() {
             Self::restore_file_steering(record, tab);
         }
+        tab.session_preview = tasks::ArtifactPreviewSource::session(&path, record);
         self.task_artifact_preview_cache.remove(&id);
-        if matches!(
-            tasks::read_transcript_aware_tail(
-                &tab.path,
-                FILE_SIZE_LIMIT,
-                tasks::SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
-            ),
-            Ok(tasks::TranscriptAwareRead {
-                content: tasks::TranscriptAwareContent::Semantic(_),
-                ..
-            })
-        ) {
+        if tab.session_preview.is_some() {
             tab.transcript_max_scroll.get_or_insert(0);
             self.task_artifact_views
                 .entry(id)

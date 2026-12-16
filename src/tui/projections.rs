@@ -267,6 +267,7 @@ pub(in crate::tui) struct DashboardAuditCache {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct TaskDashboardSnapshot {
+    pub(super) session_previews: BTreeMap<u64, std::sync::Arc<tasks::ArtifactPreviewSource>>,
     pub(super) completions: BTreeMap<Uuid, CompletionResultDialog>,
     pub(super) terminal_outputs: BTreeMap<Uuid, Result<serde_json::Value, String>>,
     pub(in crate::tui) tasks: Vec<RecentTask>,
@@ -382,6 +383,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
         })
         .collect();
     Ok(TaskDashboardSnapshot {
+        session_previews: BTreeMap::new(),
         completions: BTreeMap::new(),
         terminal_outputs: BTreeMap::new(),
         tasks,
@@ -788,6 +790,14 @@ impl TuiApp {
         let recent_cache = self.recent_task_cache.clone();
         let audit_cache = self.dashboard_audit_cache.clone();
         let output_requests = self.task_output_projection_requests();
+        let previews = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::File(file) => Some((tab.id, file.path.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         let finishes = self.pending_finishes.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
@@ -801,6 +811,17 @@ impl TuiApp {
                     PricingPeriod::current(),
                 )
                 .map(|mut snapshot| {
+                    for (id, path) in previews {
+                        if let Some(record) = snapshot
+                            .interactive_sessions
+                            .iter()
+                            .find(|r| r.transcript_path.as_ref() == Some(&path))
+                            && let Some(source) =
+                                tasks::ArtifactPreviewSource::session(&path, record)
+                        {
+                            snapshot.session_previews.insert(id, source);
+                        }
+                    }
                     for finish in finishes {
                         if finish.status != Some(TaskStatus::Completed) {
                             continue;
@@ -967,6 +988,24 @@ impl TuiApp {
                     self.awaiting_dependency_refresh = false;
                     self.recent_tasks = snapshot.tasks.clone();
                     let session_records = snapshot.interactive_sessions.clone();
+                    for tab in &mut self.tabs {
+                        if let MainTabKind::File(file) = &mut tab.kind
+                            && let Some(source) = snapshot.session_previews.get(&tab.id)
+                            && let Some(record) = session_records
+                                .iter()
+                                .find(|r| r.transcript_path.as_ref() == Some(&file.path))
+                        {
+                            file.session_preview = Some(source.clone());
+                            file.transcript_max_scroll.get_or_insert(0);
+                            self.task_artifact_views
+                                .entry(tab.id)
+                                .or_default()
+                                .entry(file.path.clone())
+                                .or_default()
+                                .folds
+                                .turn_ended = record.status.is_terminal();
+                        }
+                    }
                     self.recent_task_cache = snapshot.recent_cache.clone();
                     self.dashboard_audit_cache = snapshot.audit_cache.clone();
                     self.dashboard_task_projections = snapshot.dashboard.clone();

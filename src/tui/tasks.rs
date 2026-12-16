@@ -329,9 +329,21 @@ impl TuiApp {
             .task_artifact_preview_cache
             .get(&tab_id)
             .is_some_and(|cache| cache.has_running_commands);
+        let session = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| match &tab.kind {
+                MainTabKind::File(file) if file.path == path => file.session_preview.as_deref(),
+                _ => None,
+            });
         let key = TaskArtifactPreviewCacheKey {
             path: path.to_path_buf(),
-            file: file_signature(path),
+            file: if session.is_some() {
+                FileSignature::Session(self.task_dashboard_projection.published_generation())
+            } else {
+                file_signature(path)
+            },
             palette: self.palette,
             icon_mode: self.icon_mode,
             markdown_options,
@@ -344,15 +356,6 @@ impl TuiApp {
             .get(&tab_id)
             .is_some_and(|cache| cache.key == key);
         if !cache_valid {
-            let session = self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == tab_id && matches!(tab.kind, MainTabKind::File(_)))
-                .and_then(|_| {
-                    self.interactive_sessions
-                        .iter()
-                        .find(|record| record.transcript_path.as_deref() == Some(path))
-                });
             let render = renderable_artifact_text(
                 &key,
                 session,

@@ -92,6 +92,7 @@ impl TaskOutputEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum FileSignature {
+    Session(u64),
     Metadata {
         len: u64,
         modified: Option<SystemTime>,

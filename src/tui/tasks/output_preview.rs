@@ -36,7 +36,8 @@ pub(in crate::tui::tasks) struct ArtifactPreviewRender {
     pub(in crate::tui::tasks) terminal_stream: bool,
 }
 
-pub(in crate::tui::tasks) struct ArtifactPreviewSource {
+#[derive(Debug)]
+pub(in crate::tui) struct ArtifactPreviewSource {
     pub(in crate::tui::tasks) content: TranscriptAwareContent,
     total_size: u64,
     tail_bytes: Option<u64>,
@@ -65,6 +66,21 @@ pub(in crate::tui::tasks) fn render_semantic_transcript_preview(
 }
 
 impl ArtifactPreviewSource {
+    pub(in crate::tui) fn session(
+        path: &Utf8Path,
+        record: &InteractiveSessionRecord,
+    ) -> Option<std::sync::Arc<Self>> {
+        let mut source = read_artifact_preview_source(path, FILE_SIZE_LIMIT).ok()?;
+        let TranscriptAwareContent::Semantic(history) = &mut source.content else {
+            return None;
+        };
+        if record.has_steering() {
+            restore_preview_steering(history, record);
+        }
+        crate::tui::codex_session::project_saved_commands(record, &mut history.events);
+        Some(std::sync::Arc::new(source))
+    }
+
     pub(in crate::tui::tasks) fn tail_banner(&self) -> Option<String> {
         self.tail_bytes.map(|tail_bytes| {
             format!(
@@ -78,7 +94,7 @@ impl ArtifactPreviewSource {
 
 pub(in crate::tui::tasks) fn renderable_artifact_text(
     key: &TaskArtifactPreviewCacheKey,
-    session: Option<&InteractiveSessionRecord>,
+    snapshot: Option<&ArtifactPreviewSource>,
     fold_state: &mut TranscriptFoldState,
     animation_frame: usize,
     previous: &[(usize, FoldId)],
@@ -94,21 +110,24 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     let path = key.path.as_path();
     let palette = key.palette;
     let markdown_options = key.markdown_options;
-    let source = match read_artifact_preview_source(path, FILE_SIZE_LIMIT) {
-        Ok(source) => source,
-        Err(error) => return plain(Text::from(error)),
+    let loaded;
+    let source = if let Some(snapshot) = snapshot {
+        snapshot
+    } else {
+        loaded = match read_artifact_preview_source(path, FILE_SIZE_LIMIT) {
+            Ok(source) => source,
+            Err(error) => return plain(Text::from(error)),
+        };
+        &loaded
     };
     let tail_banner = source.tail_banner();
     let mut warning = None;
-    let mut render = match source.content {
-        TranscriptAwareContent::Semantic(mut semantic) => {
+    let mut render = match &source.content {
+        TranscriptAwareContent::Semantic(semantic) => {
             if let Some(&start) = semantic.event_offsets.first() {
                 fold_state.retain_from(start, previous);
             }
-            if let Some(record) = session.filter(|record| record.has_steering()) {
-                restore_preview_steering(&mut semantic, record);
-            }
-            warning = semantic.warning;
+            warning = semantic.warning.clone();
             let rendered = render_semantic_transcript_preview(
                 &semantic.events,
                 fold_state,
@@ -127,7 +146,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
             }
         }
         TranscriptAwareContent::Plain(bytes) => {
-            let source = String::from_utf8_lossy(&bytes);
+            let source = String::from_utf8_lossy(bytes);
             let marked = transcript_source_has_markers(&source);
             let mut preview = if marked {
                 plain(transcript_artifact_preview_text(&source, palette))
@@ -154,7 +173,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 && ((!marked
                     && source.contains("\"type\"")
                     && normalize_codex_jsonl_display_text(&source).is_some())
-                    || contains_terminal_controls(&visible_transcript_bytes(bytes)));
+                    || contains_terminal_controls(&visible_transcript_bytes(bytes.clone())));
             preview
         }
     };

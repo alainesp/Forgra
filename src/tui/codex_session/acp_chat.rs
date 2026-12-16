@@ -401,6 +401,7 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        super::project_saved_commands(record, &mut events);
         let codex = record.harness == InteractiveHarness::Codex;
         let (thread_id, reopen_error, acp_settings) = if codex {
             let thread = record

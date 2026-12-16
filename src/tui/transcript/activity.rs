@@ -96,6 +96,13 @@ fn is_message(event: &TranscriptEvent) -> bool {
 
 impl<'a> Call<'a> {
     fn lifecycle(&self) -> CommandLifecycle {
+        if self
+            .records
+            .iter()
+            .all(|event| labels(event).0 == "item/commandExecution/approved")
+        {
+            return CommandLifecycle::Unknown;
+        }
         if self.status.is_none() && self.category != "command" {
             return CommandLifecycle::Unknown;
         }
@@ -182,6 +189,65 @@ impl<'a> Call<'a> {
         {
             self.status = Some(status);
         }
+    }
+}
+
+#[test]
+fn full_access_command_waits_for_execution_and_merges_by_item() {
+    use CommandLifecycle::*;
+    let command = |method: &str, status: Option<&str>| {
+        TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), String::new())
+            .with_item_id(Some("cleanup".into()))
+            .with_command(Some("Remove-Item scratch.tmp".into()))
+            .with_status(status.map(str::to_owned))
+    };
+    let approved = command("item/commandExecution/approved", None);
+    let started = command("item/started", Some("started"));
+    for (events, expected) in [
+        (vec![approved.clone()], Unknown),
+        (vec![approved.clone(), approved.clone()], Unknown),
+        (vec![approved.clone(), started.clone()], Running),
+        (
+            vec![
+                started.clone(),
+                approved.clone(),
+                command("item/completed", Some("failed")),
+            ],
+            Failed,
+        ),
+        (
+            vec![
+                approved.clone(),
+                started.clone(),
+                command("item/completed", Some("completed")),
+            ],
+            Successful,
+        ),
+        (
+            vec![
+                approved,
+                started,
+                command("item/completed", Some("interrupted")),
+            ],
+            Failed,
+        ),
+    ] {
+        let mut blocks = conversation_blocks(&events, &|i| 300 + i);
+        let [ConversationBlock::Activity(calls)] = blocks.as_mut_slice() else {
+            panic!()
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].offset, 300);
+        assert_eq!(calls[0].lifecycle(), expected);
+        interrupt_unfinished(calls);
+        assert_eq!(
+            calls[0].lifecycle(),
+            if expected == Running {
+                Failed
+            } else {
+                expected
+            }
+        );
     }
 }
 

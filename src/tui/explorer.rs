@@ -429,6 +429,7 @@ pub(super) fn read_only_file_tab(
     FileTab {
         title: relative_path_label(base, &path),
         content: load_file_content(&path),
+        session_preview: None,
         transcript_max_scroll: None,
         view_mode: initial_file_view_mode(&path),
         path,

@@ -2573,6 +2573,67 @@ async fn run_codex_session_turn(
     result
 }
 
+// Only the display copy loses the approval parameters. Execution updates share its item ID.
+fn project_approved_command(event: &mut crate::artifacts::TranscriptEvent) {
+    use crate::artifacts::TranscriptEvent;
+    if let TranscriptEvent::ToolCall {
+        method,
+        command,
+        item_id,
+        ..
+    } = event
+        && method == "item/commandExecution/requestApproval"
+        && (command.is_some() || item_id.as_deref().is_some_and(|id| !id.trim().is_empty()))
+    {
+        *event = TranscriptEvent::tool_output(
+            Some("item/commandExecution/approved".into()),
+            Some("command".into()),
+            String::new(),
+        )
+        .with_command(command.clone())
+        .with_item_id(item_id.clone());
+    }
+}
+
+pub(super) fn project_saved_commands(
+    record: &InteractiveSessionRecord,
+    events: &mut [crate::artifacts::TranscriptEvent],
+) {
+    if record.harness != InteractiveHarness::Codex || record.ask.is_some() {
+        return;
+    }
+    for event in events {
+        let crate::artifacts::TranscriptEvent::ToolCall { method, params, .. } = event else {
+            continue;
+        };
+        if method != "item/commandExecution/requestApproval" {
+            continue;
+        }
+        let Some(thread) = params["threadId"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let Some(turn) = params["turnId"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        // Tail reads can omit entire turns. Only exact, unique usage evidence is reliable.
+        let mut matches = record.turns.iter().filter(|t| {
+            t.request_usage.iter().any(|usage| {
+                usage.thread_id.as_deref() == Some(thread) && usage.turn_id.as_deref() == Some(turn)
+            })
+        });
+        if let Some(launch) = matches.next().and_then(|t| t.acp_launch.as_ref())
+            && matches.next().is_none()
+            && launch
+                .native_thread
+                .as_deref()
+                .is_none_or(|id| id == thread)
+            && launch.harness_options.full_access_requested()
+        {
+            project_approved_command(event);
+        }
+    }
+}
+
 struct CodexSessionTurnContext<'a> {
     evidence: Option<effort::Evidence>,
     ask: Option<AskKey>,
@@ -3015,8 +3076,12 @@ async fn wait_for_codex_session_turn(
                     client.respond_unsupported(&id, &method).await?;
                     continue;
                 }
-                let event = codex_request_transcript_event(&method, &params);
+                let mut event = codex_request_transcript_event(&method, &params);
                 log_writer.write_semantic_event(&event)?;
+                if context.ask.is_none() && context.options.harness_options.full_access_requested()
+                {
+                    project_approved_command(&mut event);
+                }
                 push_codex_session_semantic_event(
                     context.output_buffer,
                     context.identity.turn_generation,

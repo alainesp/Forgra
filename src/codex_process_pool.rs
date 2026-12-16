@@ -1252,6 +1252,15 @@ fn main() {
     let mut first_steer = None::<String>;
     for line in stdin.lock().lines() {
         let line = line.expect("read stdin");
+        if ask && line.contains("\"id\":\"cleanup\"") {
+            assert!(line.contains("\"decision\":\"accept\""));
+            stdout.write_all(b"{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cleanup\",\"delta\":\"cleanup-output\"}}\n").unwrap();
+            stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"item\":{\"type\":\"commandExecution\",\"id\":\"cleanup\",\"command\":\"Remove-Item scratch.tmp\",\"status\":\"completed\",\"exitCode\":0}}}\n").unwrap();
+            stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"tokenUsage\":{\"total\":{\"inputTokens\":140,\"outputTokens\":11,\"cachedInputTokens\":0}}}}\n").unwrap();
+            stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
+            stdout.flush().unwrap();
+            continue;
+        }
         if ask && line.contains("\"id\":\"clarify\"") {
             if let Some(prompt_id) = pending_ask.take() {
                 stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Final answer\"}}}}\n").unwrap();
@@ -1364,7 +1373,14 @@ fn main() {
                 }
                 "turn/start"=>{
                     write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"reply\"}}");
-                    if line.contains("clarification") {
+                    if line.contains("cleanup-test") {
+                        if line.contains("cleanup-test-id-only") {
+                            stdout.write_all(b"{\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cleanup\",\"reason\":\"cleanup-reason\"},\"id\":\"cleanup\"}\n").unwrap();
+                        } else {
+                            stdout.write_all(b"{\"method\":\"item/started\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"item\":{\"type\":\"commandExecution\",\"id\":\"cleanup\",\"command\":\"Remove-Item scratch.tmp\"}}}\n").unwrap();
+                            stdout.write_all(b"{\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cleanup\",\"command\":\"Remove-Item scratch.tmp\",\"reason\":\"cleanup-reason\"},\"id\":\"cleanup\"}\n").unwrap();
+                        }
+                    } else if line.contains("clarification") {
                         stdout.write_all(b"{\"id\":\"clarify\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"questions\":[{\"id\":\"q\",\"question\":\"Which?\",\"options\":[]}]}}\n").unwrap();
                     } else if line.contains("interrupt-me") {
                         stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":100,\"outputTokens\":2,\"cachedInputTokens\":0}}}}\n").unwrap();

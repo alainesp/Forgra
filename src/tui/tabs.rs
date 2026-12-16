@@ -25,6 +25,7 @@ pub(super) struct FileTab {
     pub(super) path: Utf8PathBuf,
     pub(super) title: String,
     pub(super) content: FileContent,
+    pub(super) session_preview: Option<std::sync::Arc<tasks::ArtifactPreviewSource>>,
     pub(super) transcript_max_scroll: Option<usize>,
     pub(super) view_mode: FileViewMode,
     pub(super) scroll: usize,

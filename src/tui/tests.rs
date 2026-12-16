@@ -55977,6 +55977,154 @@ async fn codex_reopen_compact_and_queue() {
 }
 
 #[tokio::test]
+async fn full_access_command_live_reopened_and_read_only() {
+    fn check(app: &mut TuiApp) {
+        let tab = app.active_pane_tab_id().unwrap();
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(app, 160, 48);
+            assert!(
+                text.contains("1 command") && !text.contains("command_approval"),
+                "{text}"
+            );
+            assert!(!text.contains("cleanup-output"));
+        }
+        let offset = app
+            .layout
+            .main_content_hits
+            .iter()
+            .find_map(|hit| match hit.kind {
+                MainContentHitKind::TranscriptFold(FoldId::Group(id)) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        app.toggle_transcript_fold(tab, FoldId::Group(offset));
+        let text = render_to_text(app, 160, 48);
+        assert_eq!(text.matches("Remove-Item").count(), 1, "{text}");
+        app.toggle_transcript_fold(tab, FoldId::Call(offset));
+        let text = render_to_text(app, 160, 48);
+        assert!(
+            text.contains("cleanup-output") && !text.contains("cleanup-reason"),
+            "{text}"
+        );
+    }
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    async fn refresh(app: &mut TuiApp) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.invalidate_task_dashboard_projection(Some(&tx));
+        loop {
+            let message = receive_tui_message(&mut rx).await;
+            let refreshed = matches!(
+                message,
+                TuiMessage::Projection(TuiProjectionMessage::TaskDashboard { .. })
+            );
+            app.handle_tui_message_with_sender(message, &tx);
+            if refreshed {
+                break;
+            }
+        }
+    }
+    for prompt in ["cleanup-test", "cleanup-test-id-only"] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut launch = codex_launch_options(prompt);
+        launch.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        app.open_native_chat(InteractiveHarness::Codex, launch, &tx, None);
+        while app.focused_chat().unwrap().status.is_running() {
+            let msg = receive_tui_message(&mut rx).await;
+            app.handle_tui_message_with_sender(msg, &tx);
+            assert!(app.pending_codex_session_user_question_keys().is_empty());
+        }
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        check(&mut app);
+        let record = &app.interactive_sessions[0];
+        let id = record.id;
+        let path = record.transcript_path.clone().unwrap();
+        let md = fs::read_to_string(&path).unwrap();
+        for log in [&md, &fs::read_to_string(&record.log_paths[0]).unwrap()] {
+            assert!(log.contains("cleanup-reason") && log.contains("requestApproval"));
+        }
+        let original = crate::artifacts::decode_transcript_events(&md)
+            .unwrap()
+            .unwrap();
+        let mut mixed = record.clone();
+        let mut other = mixed.turns[0].clone();
+        other
+            .acp_launch
+            .as_mut()
+            .unwrap()
+            .harness_options
+            .approval_policy = Some(ApprovalPolicy::Auto);
+        mixed.turns.push(other);
+        let visible = |record: &InteractiveSessionRecord| {
+            let mut events = original.clone();
+            super::codex_session::project_saved_commands(record, &mut events);
+            events.iter().any(|e| matches!(e, TranscriptEvent::ToolCall { method, .. } if method.ends_with("requestApproval")))
+        };
+        assert!(visible(&mixed));
+        mixed.turns[1].request_usage.clear();
+        assert!(!visible(&mixed));
+        for policy in [ApprovalPolicy::AskUser, ApprovalPolicy::Auto] {
+            mixed.turns[0]
+                .acp_launch
+                .as_mut()
+                .unwrap()
+                .harness_options
+                .approval_policy = Some(policy);
+            assert!(visible(&mixed));
+        }
+        mixed.turns[0].acp_launch = record.turns[0].acp_launch.clone();
+        mixed.turns[0].request_usage.clear();
+        assert!(visible(&mixed));
+        drop(app);
+        let prefix = crate::artifacts::encode_transcript_event(&TranscriptEvent::agent(
+            "earlier".repeat(FILE_SIZE_LIMIT as usize / 6),
+        ))
+        .unwrap();
+        fs::write(&path, prefix + &md).unwrap();
+        for passive in [false, true] {
+            let mut app = test_app(root.clone());
+            app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+            if passive {
+                if prompt == "cleanup-test-id-only" {
+                    fs::write(&path, "").unwrap();
+                }
+                app.interactive_sessions[0].status = InteractiveSessionStatus::Running;
+            }
+            app.open_interactive_session_card(id);
+            assert_eq!(app.focused_chat().is_none(), passive);
+            if passive && prompt == "cleanup-test-id-only" {
+                {
+                    let _guard = super::guarded_fs::forbid_io();
+                    let _ = render_to_text(&mut app, 160, 48);
+                }
+                fs::write(&path, &md).unwrap();
+                refresh(&mut app).await;
+            }
+            check(&mut app);
+            if passive {
+                let mut updated = fs::read_to_string(&path).unwrap();
+                updated.push_str(
+                    &crate::artifacts::encode_transcript_event(&TranscriptEvent::agent(
+                        "new reply",
+                    ))
+                    .unwrap(),
+                );
+                fs::write(&path, updated).unwrap();
+                refresh(&mut app).await;
+                let _guard = super::guarded_fs::forbid_io();
+                let text = render_to_text(&mut app, 155, 48);
+                assert!(
+                    text.contains("new reply") && text.contains("cleanup-output"),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
     let (_temp, root) = temp_root();

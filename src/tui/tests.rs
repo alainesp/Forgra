@@ -37677,6 +37677,51 @@ fn windows_vt_keypad_types_arithmetic_into_prompt() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn windows_vt_mixed_input_submits_exact_composer_prompt_once() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let mut converter = WindowsVtInputConverter::new();
+    let mut guard = ComposerPlainEnterPasteGuard::default();
+    let now = Instant::now();
+    let (edit, newline) = if cfg!(windows) {
+        (
+            "x\x1b[8;14;8;1;0;1_\x1b[8;14;8;0;0;1_",
+            "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_",
+        )
+    } else {
+        ("", "\n")
+    };
+    let input =
+        format!("a\x1b[57400;129u{edit}\x1b[13;194u\x1b[200~café{newline}🦀\x1b[201~\x1b[13;195uz");
+    for unit in input.encode_utf16() {
+        let events = converter.parse_utf16_unit(unit, KeyModifiers::NONE, true);
+        handle_guarded_terminal_events_at(&mut app, &app_tx, &log_tx, events, &mut guard, now);
+        assert!(app.confirmation.is_none());
+        assert!(app.active_tasks.is_empty());
+    }
+    assert!(converter.flush().is_empty());
+    let expected = "a1\ncafé\n🦀\nz";
+    assert_eq!(app.composer.prompt, expected);
+    assert_eq!(app.composer.cursor, expected.len());
+
+    let submit_at = now + COMPOSER_PASTE_ENTER_GUARD + Duration::from_millis(1);
+    let mut events = converter.parse_bytes(b"\x1b[13;", true);
+    events.extend(converter.parse_bytes(b"193u", false));
+    assert_eq!(events, [Event::Key(KeyCode::Enter.into())]);
+    assert!(converter.flush().is_empty());
+    handle_guarded_terminal_events_at(&mut app, &app_tx, &log_tx, events, &mut guard, submit_at);
+
+    assert!(app.confirmation.is_none());
+    assert_eq!(app.active_tasks.len(), 1);
+    let active = app.active_tasks.values().next().unwrap();
+    let metadata = read_active_task_metadata(active);
+    active.cancellation_token.cancel();
+    assert_eq!(metadata.input.as_ref().unwrap().user_prompt, expected);
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.composer.cursor, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn windows_vt_bracketed_paste_inserts_multiline_without_enter_submit() {
     let (_temp, root) = temp_git_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);

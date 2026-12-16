@@ -77,6 +77,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
 - Start a queued interactive Codex follow-up only after the preceding turn's completion is durably recorded.
 - Process keyboard actions only for key-press events. File and diff tabs remain read-only.
+- For terminal encoding fixes, replay the failing raw input through the decoder, cover relevant fragmentation, modifiers, lock states, releases and paste variants, and verify composer editing and submission. Preserve context-specific chat shortcuts. Run `cargo nextest run --features tui-harness-tests --lib windows_vt_ windows_composer_paste_` because the TUI probe lists harness tests without executing them.
 - Do not edit tracked ignore files for `.forgra/`, revert unrelated worktree changes, or weaken secret redaction in retained output.
 
 ## Validation

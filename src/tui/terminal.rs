@@ -2045,6 +2045,52 @@ mod terminal_mode_tests {
     }
 
     #[test]
+    fn windows_vt_mixed_reports_preserve_event_order_across_reads() {
+        let backspace = if cfg!(windows) {
+            "\x1b[8;14;8;1;0;1_\x1b[8;14;8;0;0;1_"
+        } else {
+            ""
+        };
+        let paste = "café\n🦀\x1b[13;130u\x1b[57414u\x1b[27u\x1b[I";
+        let input = format!(
+            "a\x1b[57400;129u\x1b[57401;193u{backspace}\x1b[13;194u\x1b[200~{paste}\x1b[201~\x1b[13;195uz\x1b[13;193u"
+        );
+        let expected = [
+            Event::Key(KeyCode::Char('a').into()),
+            Event::Key(KeyCode::Char('1').into()),
+            Event::Key(KeyCode::Char('2').into()),
+            #[cfg(windows)]
+            Event::Key(KeyCode::Backspace.into()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Event::Paste(paste.to_owned()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            Event::Key(KeyCode::Char('z').into()),
+            Event::Key(KeyCode::Enter.into()),
+        ];
+
+        let mut converter = WindowsVtInputConverter::new();
+        assert_eq!(converter.parse_bytes(input.as_bytes(), false), expected);
+        assert!(converter.flush().is_empty());
+
+        for split in 0..=input.len() {
+            let (first, second) = input.as_bytes().split_at(split);
+            let mut converter = WindowsVtInputConverter::new();
+            let mut events = converter.parse_bytes(first, true);
+            events.extend(converter.parse_bytes(second, false));
+            assert_eq!(events, expected, "split at {split}");
+            assert!(converter.flush().is_empty(), "split at {split}");
+        }
+
+        let mut converter = WindowsVtInputConverter::new();
+        let mut events = Vec::new();
+        for unit in input.encode_utf16() {
+            events.extend(converter.parse_utf16_unit(unit, KeyModifiers::NONE, true));
+        }
+        assert_eq!(events, expected);
+        assert!(converter.flush().is_empty());
+    }
+
+    #[test]
     fn windows_vt_enter_preserves_modifiers_across_reads_and_ignores_locks() {
         for locks in [0, 64, 128, 192] {
             for (value, modifiers) in [

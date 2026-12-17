@@ -230,14 +230,29 @@ impl TuiApp {
             self.progress_dialog = None;
             return;
         };
-        let area = centered_rect(76, 22, root);
+        let details = progress.details(self.icon_mode, self.palette);
+        let (area, (lines, starts)) = fit_reading(root, 76, 0, None, |w| {
+            let mut starts = Vec::new();
+            let model = details
+                .iter()
+                .enumerate()
+                .flat_map(|(i, line)| {
+                    ReadingRows::wrap(line, w.saturating_sub(2).max(1), i, &mut starts)
+                })
+                .collect::<Vec<_>>();
+            Reading {
+                rows: model.len(),
+                chrome: 2,
+                baseline: 22,
+                title: 14,
+                model: (model, starts),
+                progress: |(_, starts), n| starts[n],
+            }
+        });
         let block = panel_block("Agent Progress", self.palette);
         let inner = block.inner(area);
-        let lines = progress
-            .details(self.icon_mode, self.palette)
-            .iter()
-            .flat_map(|line| soft_wrap_line(line, inner.width.max(1)))
-            .collect::<Vec<_>>();
+        let mut offset = offset;
+        self.progress_rows.refit(starts, &mut offset);
         let offset = offset.min(lines.len().saturating_sub(inner.height as usize));
         self.progress_dialog = Some((id, offset));
         self.set_cursor_target(None);

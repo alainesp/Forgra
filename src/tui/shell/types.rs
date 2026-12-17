@@ -497,6 +497,7 @@ pub(in crate::tui) struct AuditFindingsDialogHits {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::tui) struct DialogAnchor {
+    pub(in crate::tui) task_card: bool,
     pub(in crate::tui) card_area: Rect,
     pub(in crate::tui) connector_style: Style,
     pub(in crate::tui) ownership_arrow: bool,
@@ -718,6 +719,7 @@ pub(in crate::tui) enum LimitsView {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct HarnessLimitsOverlay {
+    pub(in crate::tui) positions: ReadingRows,
     pub(in crate::tui) view: LimitsView,
     pub(in crate::tui) confirmation: Option<BankedResetConfirmation>,
     pub(in crate::tui) anchor: Rect,

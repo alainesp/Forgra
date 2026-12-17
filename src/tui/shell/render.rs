@@ -173,7 +173,13 @@ impl TuiApp {
             self.clear_transient_overlays();
             self.ensure_user_question_state(&question);
             let selection_target = approval_body_selection_target(&question);
-            let dialog_selection = self
+            let mut reading = self
+                .dialog_reading
+                .as_ref()
+                .filter(|(target, _)| target == &selection_target)
+                .map(|(_, reading)| *reading)
+                .unwrap_or_default();
+            let mut dialog_selection = self
                 .dialog_body_selection
                 .as_ref()
                 .filter(|selection| selection.target == selection_target)
@@ -204,7 +210,8 @@ impl TuiApp {
                         .map(|id| self.explanations.entry(id).or_default()),
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
-                    selection: dialog_selection.as_ref(),
+                    reading: &mut reading,
+                    selection: dialog_selection.as_mut(),
                     has_active_tasks,
                     palette,
                     icon_mode,
@@ -222,6 +229,9 @@ impl TuiApp {
                 .displayed_question_path
                 .clone_from(&question.question_path);
             if let Some(hit) = self.layout.approval_body_hit.as_ref() {
+                reading.rendered = hit.scroll;
+                self.dialog_reading = Some((selection_target.clone(), reading));
+                self.dialog_body_selection = dialog_selection;
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
                     hit.text_area,
@@ -273,7 +283,8 @@ impl TuiApp {
                     palette: self.palette,
                     icon_mode: self.icon_mode,
                     anchor: confirmation_anchor,
-                    message_scroll: None,
+                    positions: Some(&mut self.confirmation_rows),
+                    message_scroll: Some(&mut self.confirmation_scroll),
                 },
             );
             return;
@@ -284,7 +295,13 @@ impl TuiApp {
             self.protect_user_question_dialog(&question);
             self.ensure_user_question_state(&question);
             let selection_target = approval_body_selection_target(&question);
-            let dialog_selection = self
+            let mut reading = self
+                .dialog_reading
+                .as_ref()
+                .filter(|(target, _)| target == &selection_target)
+                .map(|(_, reading)| *reading)
+                .unwrap_or_default();
+            let mut dialog_selection = self
                 .dialog_body_selection
                 .as_ref()
                 .filter(|selection| selection.target == selection_target)
@@ -315,7 +332,8 @@ impl TuiApp {
                         .map(|id| self.explanations.entry(id).or_default()),
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
-                    selection: dialog_selection.as_ref(),
+                    reading: &mut reading,
+                    selection: dialog_selection.as_mut(),
                     has_active_tasks,
                     palette,
                     icon_mode,
@@ -333,6 +351,9 @@ impl TuiApp {
                 .displayed_question_path
                 .clone_from(&question.question_path);
             if let Some(hit) = self.layout.approval_body_hit.as_ref() {
+                reading.rendered = hit.scroll;
+                self.dialog_reading = Some((selection_target.clone(), reading));
+                self.dialog_body_selection = dialog_selection;
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
                     hit.text_area,
@@ -353,7 +374,13 @@ impl TuiApp {
                 .pending_step_failure_dialog()
                 .map(step_failure_body_selection_target)
                 .expect("failure dialog existed");
-            let dialog_selection = self
+            let mut reading = self
+                .dialog_reading
+                .as_ref()
+                .filter(|(target, _)| target == &selection_target)
+                .map(|(_, reading)| *reading)
+                .unwrap_or_default();
+            let mut dialog_selection = self
                 .dialog_body_selection
                 .as_ref()
                 .filter(|selection| selection.target == selection_target)
@@ -370,7 +397,8 @@ impl TuiApp {
                     dialog,
                     StepFailureDialogRenderOptions {
                         focused_button,
-                        selection: dialog_selection.as_ref(),
+                        reading: &mut reading,
+                        selection: dialog_selection.as_mut(),
                         palette,
                         icon_mode,
                         anchor: run_dialog_anchor,
@@ -397,6 +425,9 @@ impl TuiApp {
             self.layout.step_failure_button_hits = hits.buttons;
             self.layout.step_failure_body_hit = hits.body;
             if let Some(hit) = self.layout.step_failure_body_hit.as_ref() {
+                reading.rendered = hit.scroll;
+                self.dialog_reading = Some((selection_target.clone(), reading));
+                self.dialog_body_selection = dialog_selection;
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
                     hit.text_area,
@@ -416,12 +447,22 @@ impl TuiApp {
             self.clear_transient_overlays();
             let palette = self.palette;
             let icon_mode = self.icon_mode;
+            let mut reading = std::mem::take(&mut self.card_reading);
             let hits = {
                 let dialog = self
                     .pending_feature_suggestions_dialog_mut()
                     .expect("feature suggestions dialog existed");
-                render_feature_suggestions_dialog(frame, root, dialog, palette, icon_mode)
+                render_feature_suggestions_dialog(
+                    frame,
+                    root,
+                    dialog,
+                    &mut reading,
+                    run_dialog_anchor.as_ref(),
+                    palette,
+                    icon_mode,
+                )
             };
+            self.card_reading = reading;
             self.layout.feature_suggestion_row_hits = hits.rows;
             self.layout.feature_suggestion_add_hits = hits.adds;
             self.layout.feature_suggestions_body_hit = hits.body;
@@ -435,12 +476,22 @@ impl TuiApp {
             self.clear_transient_overlays();
             let palette = self.palette;
             let icon_mode = self.icon_mode;
+            let mut reading = std::mem::take(&mut self.card_reading);
             let hits = {
                 let dialog = self
                     .pending_audit_findings_dialog_mut()
                     .expect("audit findings dialog existed");
-                render_audit_findings_dialog(frame, root, dialog, palette, icon_mode)
+                render_audit_findings_dialog(
+                    frame,
+                    root,
+                    dialog,
+                    &mut reading,
+                    run_dialog_anchor.as_ref(),
+                    palette,
+                    icon_mode,
+                )
             };
+            self.card_reading = reading;
             self.layout.audit_finding_row_hits = hits.rows;
             self.layout.audit_finding_action_hits = hits.actions;
             self.layout.audit_findings_body_hit = hits.body;
@@ -457,7 +508,13 @@ impl TuiApp {
                 .pending_completion_result_dialog()
                 .map(completion_result_body_selection_target)
                 .expect("completion dialog existed");
-            let dialog_selection = self
+            let mut reading = self
+                .dialog_reading
+                .as_ref()
+                .filter(|(target, _)| target == &selection_target)
+                .map(|(_, reading)| *reading)
+                .unwrap_or_default();
+            let mut dialog_selection = self
                 .dialog_body_selection
                 .as_ref()
                 .filter(|selection| selection.target == selection_target)
@@ -474,7 +531,8 @@ impl TuiApp {
                     dialog,
                     CompletionResultDialogRenderOptions {
                         focused_button,
-                        selection: dialog_selection.as_ref(),
+                        reading: &mut reading,
+                        selection: dialog_selection.as_mut(),
                         palette,
                         icon_mode,
                         anchor: run_dialog_anchor,
@@ -484,6 +542,9 @@ impl TuiApp {
             self.layout.completion_result_button_hits = hits.buttons;
             self.layout.completion_result_body_hit = hits.body;
             if let Some(hit) = self.layout.completion_result_body_hit.as_ref() {
+                reading.rendered = hit.scroll;
+                self.dialog_reading = Some((selection_target.clone(), reading));
+                self.dialog_body_selection = dialog_selection;
                 self.sync_dialog_body_selection_geometry(
                     selection_target,
                     hit.text_area,
@@ -620,7 +681,12 @@ impl TuiApp {
             VisibleModalDialog::CompletionResult => self
                 .pending_completion_result_dialog()
                 .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
-            VisibleModalDialog::FeatureSuggestions | VisibleModalDialog::AuditFindings => None,
+            VisibleModalDialog::FeatureSuggestions => self
+                .pending_feature_suggestions_dialog()
+                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
+            VisibleModalDialog::AuditFindings => self
+                .pending_audit_findings_dialog()
+                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.summary_task_id)),
         }?;
         self.task_card_selection_present_in_frame_scope(TaskDetailHitScope::Dashboard, selection)
             .then_some(selection)
@@ -640,9 +706,13 @@ impl TuiApp {
                 .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
             VisibleModalDialog::ProtectedUserQuestion
             | VisibleModalDialog::UserQuestion
-            | VisibleModalDialog::CompletionResult
-            | VisibleModalDialog::FeatureSuggestions
-            | VisibleModalDialog::AuditFindings => None,
+            | VisibleModalDialog::CompletionResult => None,
+            VisibleModalDialog::FeatureSuggestions => self
+                .pending_feature_suggestions_dialog()
+                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
+            VisibleModalDialog::AuditFindings => self
+                .pending_audit_findings_dialog()
+                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.summary_task_id)),
         }?;
         self.task_card_selection_present_in_frame_scope(
             TaskDetailHitScope::ArchivedTasks,
@@ -719,6 +789,7 @@ impl TuiApp {
         }
         let card_cell = &frame.buffer_mut()[(card_area.x, card_area.y)];
         Some(DialogAnchor {
+            task_card: true,
             card_area,
             ownership_arrow: scope == TaskDetailHitScope::Dashboard,
             connector_style: Style::default()
@@ -747,6 +818,7 @@ impl TuiApp {
         }
         let card_cell = &frame.buffer_mut()[(card_area.x, card_area.y)];
         Some(DialogAnchor {
+            task_card: false,
             card_area,
             ownership_arrow: false,
             connector_style: Style::default()
@@ -770,6 +842,7 @@ impl TuiApp {
         }
         let card_cell = &frame.buffer_mut()[(card_area.x, card_area.y)];
         Some(DialogAnchor {
+            task_card: false,
             card_area,
             ownership_arrow: false,
             connector_style: Style::default()
@@ -1803,6 +1876,7 @@ impl TuiApp {
                 &confirmation.message,
                 ConfirmationRenderOptions {
                     focused_button: confirmation.focus,
+                    positions: None,
                     message_scroll: Some(&mut confirmation.message_scroll),
                     palette: self.palette,
                     icon_mode: self.icon_mode,
@@ -1866,30 +1940,45 @@ impl TuiApp {
             lines.insert(index + 1, Line::from(format!("  {message}")));
         }
         let width = harness_limits_overlay_width(&lines, area.width);
-        let content_width = width.saturating_sub(2).max(1);
-        let mut wrapped_lines = Vec::new();
-        let mut button_cells = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            for row in soft_wrap_line(line, content_width) {
-                if Some(index) == button_index {
-                    let mut x = 0;
-                    for span in &row.spans {
-                        let width = span.width() as u16;
-                        if span.style == button_style {
-                            button_cells.push((wrapped_lines.len(), x, width));
+        let (size, (wrapped_lines, button_cells, starts)) =
+            fit_reading(area, width, 0, None, |width| {
+                let content_width = width.saturating_sub(2).max(1);
+                let mut starts = Vec::new();
+                let mut wrapped_lines = Vec::new();
+                let mut button_cells = Vec::new();
+                for (index, line) in lines.iter().enumerate() {
+                    for row in ReadingRows::wrap(line, content_width, index, &mut starts) {
+                        if Some(index) == button_index {
+                            let mut x = 0;
+                            for span in &row.spans {
+                                let width = span.width() as u16;
+                                if span.style == button_style {
+                                    button_cells.push((wrapped_lines.len(), x, width));
+                                }
+                                x += width;
+                            }
                         }
-                        x += width;
+                        wrapped_lines.push(row);
                     }
                 }
-                wrapped_lines.push(row);
-            }
-        }
+                let visual_row_count = wrapped_lines.len().max(1);
+                let height = harness_limits_overlay_height(visual_row_count, area.height);
+                Reading {
+                    rows: visual_row_count,
+                    chrome: 2,
+                    baseline: height,
+                    title: 0,
+                    model: (wrapped_lines, button_cells, starts),
+                    progress: |(_, _, starts), n| starts[n],
+                }
+            });
         let visual_row_count = wrapped_lines.len().max(1);
-        let height = harness_limits_overlay_height(visual_row_count, area.height);
+        let (width, height) = (size.width, size.height);
         let popup = anchored_rect(overlay.anchor, width, height, area);
         overlay.area = Some(popup);
         overlay.viewport_rows = usize::from(popup.height.saturating_sub(2)).max(1);
         overlay.max_scroll = visual_row_count.saturating_sub(overlay.viewport_rows);
+        overlay.positions.refit(starts, &mut overlay.scroll);
         overlay.scroll = overlay.scroll.min(overlay.max_scroll);
         let mut title = Line::from(match overlay.view {
             LimitsView::Overview => "Harness Limits",

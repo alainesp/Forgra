@@ -24,8 +24,7 @@ const STEP_FAILURE_DISMISS_LABEL: &str = "[ Dismiss ]";
 const STEP_FAILURE_BUTTON_GAP: &str = "   ";
 const STEP_FAILURE_DIALOG_MIN_WIDTH: u16 = 52;
 const STEP_FAILURE_DIALOG_MAX_WIDTH: u16 = 110;
-const STEP_FAILURE_DIALOG_MAX_HEIGHT: u16 = 32;
-const STEP_FAILURE_BODY_MAX_HEIGHT: u16 = 14;
+
 const STEP_PREVIEW_OPEN_LABEL: &str = "[ View Artifacts ]";
 const ASK_RESULT_OPEN_LABEL: &str = "[ Open run ]";
 const COMPLETION_RESULT_CLOSE_LABEL: &str = "[ Close ]";
@@ -259,6 +258,117 @@ impl TaskStepDialogButtonHit {
         match self {
             Self::StepFailure(hit) => hit.button.action(),
             Self::CompletionResult(hit) => hit.button.action(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::tui) struct DialogReading {
+    width: Option<u16>,
+    desired: usize,
+    column: usize,
+    pub(super) rendered: usize,
+}
+
+fn reflow_reading(
+    reading: &mut DialogReading,
+    width: u16,
+    body: &SelectableDialogBody,
+    old: impl FnOnce(u16) -> SelectableDialogBody,
+    scroll: &mut usize,
+    selection: Option<&mut DialogBodySelectionState>,
+) {
+    // A viewport clamp is temporary. Only a user scroll replaces the saved row.
+    if *scroll == reading.rendered {
+        *scroll = reading.desired;
+    } else {
+        reading.column = 0;
+    }
+    reading.desired = *scroll;
+    let Some(previous_width) = reading.width.replace(width).filter(|&w| w != width) else {
+        return;
+    };
+    if *scroll == 0 && reading.column == 0 && selection.is_none() {
+        return;
+    }
+    let previous = old(previous_width);
+    let remap = |pos: SelectableTextPosition| {
+        if let Some(mapped) = body.remap_position(&previous, pos) {
+            return mapped;
+        }
+        // Markdown preview rows can share a source passage, including generated whitespace.
+        let span = previous
+            .rows
+            .iter()
+            .skip(pos.row)
+            .find_map(|r| match r.source {
+                SelectableTextRowSource::Markdown(span) => span,
+                _ => None,
+            });
+        if let Some(span) = span {
+            let overlaps = |row: &crate::tui::selectable_text::SelectableTextRow| {
+                matches!(row.source, SelectableTextRowSource::Markdown(Some(s))
+                    if s.end >= span.start && s.start <= span.end)
+            };
+            // Count displayed content within the passage, ignoring indentation
+            // and spaces dropped at wrap boundaries.
+            let mut remaining = 0;
+            let mut after_word = false;
+            for (index, row) in previous.rows.iter().enumerate().take(pos.row + 1) {
+                if overlaps(row) {
+                    let mut column = 0;
+                    for ch in row.text.chars() {
+                        if index == pos.row && column >= pos.column {
+                            break;
+                        }
+                        after_word = index == pos.row && !ch.is_whitespace();
+                        remaining += usize::from(!ch.is_whitespace());
+                        column += ch.width().unwrap_or(0);
+                    }
+                }
+            }
+            let mut last = None;
+            for (index, row) in body.rows.iter().enumerate() {
+                if !overlaps(row) {
+                    continue;
+                }
+                let mut column = 0;
+                for ch in row.text.chars() {
+                    if !ch.is_whitespace() {
+                        if remaining == 0 {
+                            return SelectableTextPosition { row: index, column };
+                        }
+                        remaining -= 1;
+                    }
+                    column += ch.width().unwrap_or(0);
+                    if remaining == 0 && after_word {
+                        return SelectableTextPosition { row: index, column };
+                    }
+                }
+                last = Some(SelectableTextPosition { row: index, column });
+            }
+            if let Some(end) = last {
+                return end;
+            }
+        }
+        pos
+    };
+    let position = remap(SelectableTextPosition {
+        row: *scroll,
+        column: reading.column,
+    });
+    *scroll = position.row;
+    reading.desired = position.row;
+    reading.column = position.column;
+    if let Some(sel) = selection {
+        if previous.select_all_positions() == Some((sel.anchor, sel.focus))
+            && let Some((a, b)) = body.select_all_positions()
+        {
+            sel.anchor = a;
+            sel.focus = b;
+        } else {
+            sel.anchor = remap(sel.anchor);
+            sel.focus = remap(sel.focus);
         }
     }
 }
@@ -541,9 +651,9 @@ pub(in crate::tui) fn render_confirmation(
         icon_mode,
         anchor,
         message_scroll,
+        positions,
     } = options;
-    let centered_popup = confirmation_popup_rect(area, message);
-    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    let (popup, (lines, starts)) = confirmation_layout(area, message, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     let inner = inner_panel_rect(popup);
@@ -558,10 +668,13 @@ pub(in crate::tui) fn render_confirmation(
         height: inner.height - u16::from(show_buttons),
         ..inner
     };
-    let lines = message_lines(message, body.width as usize);
+
     let max_scroll = lines.len().saturating_sub(usize::from(body.height));
     let mut block = panel_block("Confirm", palette);
     let scroll = if let Some(scroll) = message_scroll {
+        if let Some(previous) = positions {
+            previous.refit_confirmation(starts, scroll, max_scroll);
+        }
         *scroll = (*scroll).min(max_scroll);
         if max_scroll > 0 {
             block = block.title_bottom(" ↑↓ scroll ");
@@ -572,9 +685,14 @@ pub(in crate::tui) fn render_confirmation(
     };
     frame.render_widget(block, popup);
     frame.render_widget(
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .scroll((scroll as u16, 0)),
+        Paragraph::new(
+            lines
+                .into_iter()
+                .skip(scroll)
+                .take(body.height as usize)
+                .collect::<Vec<_>>(),
+        )
+        .alignment(Alignment::Center),
         body,
     );
     if !show_buttons {
@@ -600,6 +718,7 @@ pub(in crate::tui) fn render_confirmation(
 }
 
 pub(in crate::tui) struct ConfirmationRenderOptions<'a> {
+    pub(in crate::tui) positions: Option<&'a mut ReadingRows>,
     pub(in crate::tui) message_scroll: Option<&'a mut usize>,
     pub(in crate::tui) focused_button: ConfirmationButton,
     pub(in crate::tui) palette: ThemePalette,
@@ -609,7 +728,8 @@ pub(in crate::tui) struct ConfirmationRenderOptions<'a> {
 
 pub(in crate::tui) struct StepFailureDialogRenderOptions<'a> {
     pub(in crate::tui) focused_button: StepFailureDialogButton,
-    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) reading: &'a mut DialogReading,
+    pub(in crate::tui) selection: Option<&'a mut DialogBodySelectionState>,
     pub(in crate::tui) palette: ThemePalette,
     pub(in crate::tui) icon_mode: IconMode,
     pub(in crate::tui) anchor: Option<DialogAnchor>,
@@ -675,13 +795,32 @@ pub(in crate::tui) fn render_step_failure_dialog(
 ) -> StepFailureDialogHits {
     let StepFailureDialogRenderOptions {
         focused_button,
+        reading,
         selection,
         palette,
         icon_mode,
         anchor,
     } = options;
-    let centered_popup = step_failure_popup_rect(area, dialog);
-    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
+    let (popup, body) = fit_reading(
+        area,
+        step_failure_width(area, dialog),
+        STEP_FAILURE_DIALOG_MIN_WIDTH,
+        anchor.as_ref(),
+        |w| {
+            let model = SelectableDialogBody::from_exact_text(
+                Text::from(dialog.reason.clone()),
+                w.saturating_sub(6).max(1) as usize,
+            );
+            Reading {
+                rows: model.row_count(),
+                chrome: 7,
+                baseline: 8.min(area.height.saturating_sub(2)),
+                title: 11,
+                model,
+                progress: body_progress,
+            }
+        },
+    );
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     frame.render_widget(panel_block("Step failed", palette), popup);
@@ -715,7 +854,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
     let body_height = button_y
         .saturating_sub(body_y)
         .saturating_sub(u16::from(button_y.saturating_sub(body_y) > 1))
-        .clamp(1, STEP_FAILURE_BODY_MAX_HEIGHT)
+        .max(1)
         .min(available_body_height);
     let content_area = Rect {
         x: inner.x,
@@ -723,9 +862,14 @@ pub(in crate::tui) fn render_step_failure_dialog(
         width: inner.width,
         height: body_height,
     };
-    let body = SelectableDialogBody::from_exact_text(
-        Text::from(dialog.reason.clone()),
-        content_area.width as usize,
+    let mut selection = selection;
+    reflow_reading(
+        reading,
+        content_area.width,
+        &body,
+        |w| SelectableDialogBody::from_exact_text(Text::from(dialog.reason.clone()), w as usize),
+        &mut dialog.body_scroll,
+        selection.as_deref_mut(),
     );
     let max_scroll = body.max_scroll(content_area.height);
     dialog.body_scroll = dialog.body_scroll.min(max_scroll);
@@ -734,7 +878,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
         content_area,
         &body,
         dialog.body_scroll,
-        selection,
+        selection.as_deref(),
         palette,
     );
 
@@ -773,7 +917,8 @@ pub(in crate::tui) fn render_step_failure_dialog(
 
 pub(in crate::tui) struct CompletionResultDialogRenderOptions<'a> {
     pub(in crate::tui) focused_button: CompletionResultDialogButton,
-    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) reading: &'a mut DialogReading,
+    pub(in crate::tui) selection: Option<&'a mut DialogBodySelectionState>,
     pub(in crate::tui) palette: ThemePalette,
     pub(in crate::tui) icon_mode: IconMode,
     pub(in crate::tui) anchor: Option<DialogAnchor>,
@@ -787,6 +932,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
 ) -> CompletionResultDialogHits {
     let CompletionResultDialogRenderOptions {
         focused_button,
+        reading,
         selection,
         palette,
         icon_mode,
@@ -824,13 +970,31 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let row_width =
         labels.iter().map(|s| s.len() as u16).sum::<u16>() + gap * (labels.len() - 1) as u16;
     let padding = if width < row_width + 6 { 0 } else { 2 };
-    let body_width = width.saturating_sub(2 + 2 * padding).max(1);
-    let stacked = preview && body_width < row_width;
-    let body = dialog.result.body(body_width, palette, icon_mode);
+    let (popup, (body, stacked)) = fit_reading(
+        area,
+        width,
+        COMPLETION_RESULT_DIALOG_MIN_WIDTH,
+        anchor.as_ref(),
+        |w| {
+            let body_width = w.saturating_sub(2 + 2 * padding).max(1);
+            let stacked = preview && body_width < row_width;
+            let body = dialog.result.body(body_width, palette, icon_mode);
+            Reading {
+                rows: body.row_count(),
+                chrome: 6 + u16::from(stacked),
+                baseline: completion_result_popup_rect(
+                    area,
+                    w,
+                    body.row_count() + usize::from(stacked),
+                )
+                .height,
+                title: UnicodeWidthStr::width(dialog.title.as_str()),
+                model: (body, stacked),
+                progress: |(body, _), n| body_progress(body, n),
+            }
+        },
+    );
     let rendered_row_count = body.row_count();
-    let centered_popup =
-        completion_result_popup_rect(area, width, rendered_row_count + usize::from(stacked));
-    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
 
@@ -854,6 +1018,15 @@ pub(in crate::tui) fn render_completion_result_dialog(
         width: inner.width,
         height: body_height,
     };
+    let mut selection = selection;
+    reflow_reading(
+        reading,
+        content_area.width,
+        &body,
+        |w| dialog.result.body(w, palette, icon_mode),
+        &mut dialog.body_scroll,
+        selection.as_deref_mut(),
+    );
     let max_scroll = body.max_scroll(content_area.height);
     dialog.body_scroll = dialog.body_scroll.min(max_scroll);
     frame.render_widget(
@@ -874,7 +1047,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         content_area,
         &body,
         dialog.body_scroll,
-        selection,
+        selection.as_deref(),
         palette,
     );
 
@@ -924,22 +1097,99 @@ pub(in crate::tui) fn render_completion_result_dialog(
     }
 }
 
+// Only the selected card has wrapped detail rows. Exclude wrap indentation
+// and separators so the same word stays near the top after resizing.
+#[derive(Default)]
+pub(in crate::tui) struct CardReading {
+    key: Option<(Uuid, usize)>,
+    start: usize,
+    offsets: Vec<usize>,
+}
+
+impl CardReading {
+    fn refit(&mut self, key: (Uuid, usize), start: usize, lines: &[String], scroll: &mut usize) {
+        let offset = scroll
+            .checked_sub(self.start)
+            .and_then(|i| self.offsets.get(i))
+            .copied();
+        self.offsets.clear();
+        let mut count = 0;
+        for line in lines {
+            self.offsets.push(count);
+            count += line.chars().filter(|c| !c.is_whitespace()).count();
+        }
+        if self.key == Some(key)
+            && let Some(offset) = offset
+            && !lines.is_empty()
+        {
+            *scroll = start
+                + self
+                    .offsets
+                    .partition_point(|&n| n <= offset)
+                    .saturating_sub(1);
+        }
+        self.key = Some(key);
+        self.start = start;
+    }
+}
+
 pub(in crate::tui) fn render_feature_suggestions_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
     dialog: &mut FeatureSuggestionsDialog,
+    reading: &mut CardReading,
+    anchor: Option<&DialogAnchor>,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> FeatureSuggestionsDialogHits {
+    let visible_indices = feature_suggestion_visible_indices(dialog);
+    if !visible_indices.contains(&dialog.selected) {
+        dialog.selected = visible_indices.first().copied().unwrap_or(0);
+        dialog.scroll = 0;
+    }
     let width = area.width.saturating_sub(4).clamp(
         FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
         FEATURE_SUGGESTIONS_DIALOG_MAX_WIDTH,
     );
-    let estimated_row_width = width.saturating_sub(6).max(1);
-    let estimated_rendered_rows =
-        feature_suggestion_rendered_row_count(dialog, estimated_row_width);
-    let centered_popup = feature_suggestions_popup_rect(area, width, estimated_rendered_rows);
-    render_dialog_backdrop(frame, area, centered_popup, palette, icon_mode, None);
+    let (centered_popup, blocks) = fit_reading(
+        area,
+        width,
+        FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
+        anchor,
+        |w| {
+            let model = feature_suggestion_render_blocks(dialog, w.saturating_sub(6).max(1));
+            let rows = feature_suggestion_blocks_rendered_row_count(&model);
+            Reading {
+                rows,
+                chrome: 4,
+                baseline: feature_suggestions_popup_rect(area, w, rows).height,
+                title: model
+                    .iter()
+                    .map(|b| {
+                        display_width(&b.title)
+                            + 4
+                            + if dialog.features[b.index].added {
+                                FEATURE_SUGGESTIONS_ADDED_LABEL.len()
+                            } else {
+                                FEATURE_SUGGESTIONS_ADD_LABEL.len()
+                            }
+                    })
+                    .max()
+                    .unwrap_or(0),
+                model,
+                progress: |blocks, n| {
+                    let block = blocks.iter().find(|b| b.end() > n).unwrap();
+                    let count = n.saturating_sub(block.start + 1);
+                    let lines = block.reason_lines.iter().take(count).map(String::as_str);
+                    (
+                        block.index,
+                        usize::from(n > block.start) + text_progress(lines),
+                    )
+                },
+            }
+        },
+    );
+    render_dialog_backdrop(frame, area, centered_popup, palette, icon_mode, anchor);
     frame.render_widget(Clear, centered_popup);
 
     let inner = inset_rect(inner_panel_rect(centered_popup), 2, 1);
@@ -953,13 +1203,16 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
         width: inner.width,
         height: inner.height.max(1),
     };
-    let blocks = feature_suggestion_render_blocks(dialog, content_area.width);
+
     let rendered_row_count = feature_suggestion_blocks_rendered_row_count(&blocks);
     let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
-    let visible_indices = feature_suggestion_visible_indices(dialog);
-    if !visible_indices.contains(&dialog.selected) {
-        dialog.selected = visible_indices.first().copied().unwrap_or(0);
-        dialog.scroll = 0;
+    if let Some(block) = blocks.iter().find(|b| b.index == dialog.selected) {
+        reading.refit(
+            (dialog.task_id, dialog.selected),
+            block.start + 1,
+            &block.reason_lines,
+            &mut dialog.scroll,
+        );
     }
     if let Some((selected_start, selected_end)) =
         feature_suggestion_selected_rendered_range(&blocks, dialog.selected)
@@ -1064,17 +1317,61 @@ pub(in crate::tui) fn render_audit_findings_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
     dialog: &mut AuditFindingsDialog,
+    reading: &mut CardReading,
+    anchor: Option<&DialogAnchor>,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> AuditFindingsDialogHits {
+    let visible_card_count = audit_visible_card_count(dialog);
+    dialog.selected = dialog.selected.min(visible_card_count.saturating_sub(1));
     let width = area.width.saturating_sub(4).clamp(
         AUDIT_FINDINGS_DIALOG_MIN_WIDTH,
         AUDIT_FINDINGS_DIALOG_MAX_WIDTH,
     );
-    let estimated_row_width = width.saturating_sub(6).max(1);
-    let estimated_rendered_rows = audit_finding_rendered_row_count(dialog, estimated_row_width);
-    let popup = audit_findings_popup_rect(area, width, estimated_rendered_rows);
-    render_dialog_backdrop(frame, area, popup, palette, icon_mode, None);
+    let (popup, (blocks, empty_lines)) =
+        fit_reading(area, width, AUDIT_FINDINGS_DIALOG_MIN_WIDTH, anchor, |w| {
+            let model = audit_finding_render_blocks(dialog, w.saturating_sub(6).max(1));
+            let empty_lines = if model.is_empty() {
+                audit_empty_lines(dialog, w.saturating_sub(6))
+            } else {
+                Vec::new()
+            };
+            let rows = audit_finding_blocks_rendered_row_count(&model).max(empty_lines.len());
+            Reading {
+                rows,
+                chrome: 4,
+                baseline: audit_findings_popup_rect(area, w, rows).height,
+                title: model
+                    .iter()
+                    .map(|b| {
+                        display_width(&b.title)
+                            + 4
+                            + if b.is_gap {
+                                0
+                            } else {
+                                AUDIT_FINDING_BACKLOG_LABEL.len()
+                                    + AUDIT_FINDING_ENQUEUE_LABEL.len()
+                                    + AUDIT_FINDING_ACTION_BUTTON_GAP.len()
+                            }
+                    })
+                    .max()
+                    .unwrap_or(0),
+                model: (model, empty_lines),
+                progress: |(blocks, empty), n| {
+                    if let Some(block) = blocks.iter().find(|b| b.end() > n) {
+                        let count = n.saturating_sub(block.start + 1);
+                        let lines = block.detail_lines.iter().take(count).map(String::as_str);
+                        (
+                            block.index,
+                            usize::from(n > block.start) + text_progress(lines),
+                        )
+                    } else {
+                        (0, text_progress(empty.iter().take(n).map(String::as_str)))
+                    }
+                },
+            }
+        });
+    render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor);
     frame.render_widget(Clear, popup);
 
     let inner = inset_rect(inner_panel_rect(popup), 2, 1);
@@ -1088,25 +1385,15 @@ pub(in crate::tui) fn render_audit_findings_dialog(
         width: inner.width,
         height: inner.height.max(1),
     };
-    let blocks = audit_finding_render_blocks(dialog, content_area.width);
+
     let rendered_row_count = audit_finding_blocks_rendered_row_count(&blocks);
     let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
-    let visible_card_count = audit_visible_card_count(dialog);
+
     if visible_card_count == 0 {
-        let empty_message = dialog
-            .empty_message
-            .clone()
-            .unwrap_or_else(|| format!("{} No actionable findings.", dialog.summary));
-        let mut lines = dialog_wrap_plain_lines(&empty_message, content_area.width as usize)
+        let lines = empty_lines
             .into_iter()
             .map(|line| Line::from(Span::styled(line, palette.muted_style())))
             .collect::<Vec<_>>();
-        if lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No actionable findings.",
-                palette.muted_style(),
-            )));
-        }
         let rendered_row_count = lines.len();
         let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
         dialog.scroll = dialog.scroll.min(max_scroll);
@@ -1147,7 +1434,15 @@ pub(in crate::tui) fn render_audit_findings_dialog(
             }),
         };
     }
-    dialog.selected = dialog.selected.min(visible_card_count.saturating_sub(1));
+
+    if let Some(block) = blocks.iter().find(|b| b.index == dialog.selected) {
+        reading.refit(
+            (dialog.summary_task_id, dialog.selected),
+            block.start + 1,
+            &block.detail_lines,
+            &mut dialog.scroll,
+        );
+    }
     if let Some((selected_start, selected_end)) =
         audit_finding_selected_rendered_range(&blocks, dialog.selected)
     {
@@ -1252,7 +1547,69 @@ pub(in crate::tui) fn render_audit_findings_dialog(
     }
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn confirmation_popup_rect(area: Rect, message: &str) -> Rect {
+    confirmation_layout(area, message, None).0
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ReadingRows {
+    starts: Vec<(usize, usize)>,
+    saved: Option<((usize, usize), usize)>,
+}
+
+impl ReadingRows {
+    pub(super) fn wrap(
+        line: &Line<'static>,
+        width: u16,
+        index: usize,
+        starts: &mut Vec<(usize, usize)>,
+    ) -> Vec<Line<'static>> {
+        let before = starts.len();
+        let rows = soft_wrap_with_offsets(line, width, |offset| starts.push((index, offset)));
+        // The wrapper returns a row for empty lines without visiting a character.
+        if starts.len() == before {
+            starts.push((index, 0));
+        }
+        rows
+    }
+
+    fn refit_confirmation(
+        &mut self,
+        starts: Vec<(usize, usize)>,
+        offset: &mut usize,
+        max_scroll: usize,
+    ) {
+        let position = self
+            .saved
+            .filter(|(_, rendered)| *rendered == *offset)
+            .map(|(pos, _)| pos)
+            .or_else(|| self.starts.get(*offset).copied());
+        if let Some(pos) = position {
+            *offset = starts
+                .partition_point(|start| *start <= pos)
+                .saturating_sub(1);
+            self.saved = Some((pos, (*offset).min(max_scroll)));
+        }
+        self.starts = starts;
+    }
+
+    pub(super) fn refit(&mut self, starts: Vec<(usize, usize)>, offset: &mut usize) {
+        if let Some(pos) = self.starts.get(*offset) {
+            *offset = starts
+                .partition_point(|start| start <= pos)
+                .saturating_sub(1);
+        }
+        self.starts = starts;
+    }
+}
+
+type ConfirmationLines = (Vec<Line<'static>>, Vec<(usize, usize)>);
+fn confirmation_layout(
+    area: Rect,
+    message: &str,
+    card: Option<&DialogAnchor>,
+) -> (Rect, ConfirmationLines) {
     let available_width = area.width.saturating_sub(2).max(1);
     let max_width = available_width.min(CONFIRM_DIALOG_MAX_WIDTH);
     let min_width = CONFIRM_DIALOG_MIN_WIDTH.min(max_width);
@@ -1260,19 +1617,38 @@ pub(in crate::tui) fn confirmation_popup_rect(area: Rect, message: &str) -> Rect
         .lines()
         .map(UnicodeWidthStr::width)
         .max()
-        .unwrap_or(0) as u16;
+        .unwrap_or(0)
+        .min(u16::MAX as usize) as u16;
     let content_width = message_width.max(confirmation_button_row_width());
     let width = content_width.saturating_add(4).clamp(min_width, max_width);
-    let inner_width = width.saturating_sub(2).max(1);
-    let message_line_count = wrapped_message_line_count(message, inner_width as usize) as u16;
-    let desired_height = message_line_count.saturating_add(4);
-    let available_height = area.height.saturating_sub(2).max(1);
-    let min_height = 5_u16.min(available_height);
-    let height = desired_height.clamp(min_height, available_height);
-    centered_rect(width, height, area)
+    fit_reading(area, width, CONFIRM_DIALOG_MIN_WIDTH, card, |w| {
+        let mut lines = Vec::new();
+        let mut starts = Vec::new();
+        for (i, line) in message.lines().enumerate() {
+            dialog_wrap_line(
+                line,
+                &dialog_wrap_chars(line),
+                w.saturating_sub(2) as usize,
+                |start, row| {
+                    starts.push((i, start));
+                    lines.push(Line::from(row));
+                },
+            );
+        }
+        let rows = lines.len().max(1);
+        let baseline = (rows + 4).min(area.height.saturating_sub(2).max(1) as usize) as u16;
+        Reading {
+            rows,
+            chrome: 3,
+            baseline,
+            title: 7,
+            model: (lines, starts),
+            progress: |(_, starts), n| starts[n],
+        }
+    })
 }
 
-fn step_failure_popup_rect(area: Rect, dialog: &StepFailureDialog) -> Rect {
+fn step_failure_width(area: Rect, dialog: &StepFailureDialog) -> u16 {
     let available_width = area.width.saturating_sub(4).max(1);
     let max_width = available_width.min(STEP_FAILURE_DIALOG_MAX_WIDTH);
     let min_width = STEP_FAILURE_DIALOG_MIN_WIDTH.min(max_width);
@@ -1281,24 +1657,14 @@ fn step_failure_popup_rect(area: Rect, dialog: &StepFailureDialog) -> Rect {
         .lines()
         .map(UnicodeWidthStr::width)
         .max()
-        .unwrap_or(0) as u16;
+        .unwrap_or(0)
+        .min(u16::MAX as usize) as u16;
     let desired_content_width = reason_width
         .min(STEP_FAILURE_DIALOG_MAX_WIDTH.saturating_sub(6))
         .max(step_failure_button_row_width());
-    let width = desired_content_width
+    desired_content_width
         .saturating_add(6)
-        .clamp(min_width, max_width);
-    let body_width = width.saturating_sub(6).max(1);
-    let body_rows = wrapped_message_line_count(&dialog.reason, body_width as usize) as u16;
-    let visible_body_rows = body_rows.clamp(1, STEP_FAILURE_BODY_MAX_HEIGHT);
-    let desired_height = visible_body_rows.saturating_add(7);
-    let max_height = area
-        .height
-        .saturating_sub(2)
-        .clamp(1, STEP_FAILURE_DIALOG_MAX_HEIGHT);
-    let min_height = 7_u16.min(max_height);
-    let height = desired_height.clamp(min_height, max_height);
-    centered_rect(width, height, area)
+        .clamp(min_width, max_width)
 }
 
 fn completion_result_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
@@ -1314,7 +1680,9 @@ fn completion_result_popup_rect(area: Rect, width: u16, rendered_row_count: usiz
 
 fn feature_suggestions_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
     let available_height = area.height.saturating_sub(4).max(1);
-    let desired_height = (rendered_row_count as u16).saturating_add(4);
+    let desired_height = u16::try_from(rendered_row_count)
+        .unwrap_or(u16::MAX)
+        .saturating_add(4);
     let min_height = 8_u16.min(available_height);
     let height = desired_height.clamp(min_height, available_height);
     centered_rect(width, height, area)
@@ -1322,7 +1690,9 @@ fn feature_suggestions_popup_rect(area: Rect, width: u16, rendered_row_count: us
 
 fn audit_findings_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
     let available_height = area.height.saturating_sub(4).max(1);
-    let desired_height = (rendered_row_count as u16).saturating_add(4);
+    let desired_height = u16::try_from(rendered_row_count)
+        .unwrap_or(u16::MAX)
+        .saturating_add(4);
     let min_height = 9_u16.min(available_height);
     let height = desired_height.clamp(min_height, available_height);
     centered_rect(width, height, area)
@@ -1816,7 +2186,19 @@ fn audit_finding_render_blocks(
     blocks
 }
 
+fn audit_empty_lines(dialog: &AuditFindingsDialog, width: u16) -> Vec<String> {
+    let message = dialog
+        .empty_message
+        .clone()
+        .unwrap_or_else(|| format!("{} No actionable findings.", dialog.summary));
+    dialog_wrap_plain_lines(&message, width.into())
+}
+
 fn audit_finding_rendered_row_count(dialog: &AuditFindingsDialog, row_width: u16) -> usize {
+    if audit_visible_card_count(dialog) == 0 {
+        return audit_empty_lines(dialog, row_width).len();
+    }
+
     audit_finding_blocks_rendered_row_count(&audit_finding_render_blocks(dialog, row_width))
 }
 
@@ -2146,30 +2528,6 @@ fn confirmation_button_row_width() -> u16 {
     (CONFIRM_LABEL.len() + CONFIRM_BUTTON_GAP.len() + CANCEL_LABEL.len()) as u16
 }
 
-fn message_lines(message: &str, width: usize) -> Vec<Line<'static>> {
-    dialog_wrap_plain_lines(message, width)
-        .into_iter()
-        .map(|line| Line::from(line.to_owned()))
-        .collect()
-}
-
-fn wrapped_message_line_count(message: &str, width: usize) -> usize {
-    let width = width.max(1);
-    let lines = message.lines().collect::<Vec<_>>();
-    if lines.is_empty() {
-        return 1;
-    }
-    lines
-        .iter()
-        .map(|line| wrapped_line_count(line, width))
-        .sum::<usize>()
-        .max(1)
-}
-
-fn wrapped_line_count(line: &str, width: usize) -> usize {
-    dialog_wrap_plain_lines(line, width).len().max(1)
-}
-
 fn step_failure_dialog_for_run(run: &RecentTask) -> Option<StepFailureDialog> {
     let errors = run
         .metadata
@@ -2217,14 +2575,133 @@ fn completion_result_dialog_for_run(run: &RecentTask) -> Option<CompletionResult
     Some(dialog)
 }
 
-fn anchored_or_centered_popup_rect(
+// Measure once per distinct width and retain the winning rendered model.
+// Opposite sides share wrapping. The larger space dominates, and the
+// existing placement order resolves ties when both sides fit.
+pub(super) fn fit_reading<T>(
     area: Rect,
-    centered_popup: Rect,
+    width: u16,
+    minimum: u16,
     anchor: Option<&DialogAnchor>,
-) -> Rect {
-    anchor
-        .and_then(|anchor| anchored_popup_rect(area, anchor.card_area, centered_popup))
-        .unwrap_or(centered_popup)
+    mut measure: impl FnMut(u16) -> Reading<T>,
+) -> (Rect, T) {
+    let card = anchor.filter(|a| a.task_card).map(|a| a.card_area);
+    let limit = |n: u16| (u32::from(n) * 9 / 10) as u16;
+    let width = width.min(area.width);
+    let widest = width.max(limit(area.width));
+    let mut layouts = vec![(width, measure(width))];
+    let original = layouts[0].1.baseline.min(area.height);
+    let tallest = original.max(limit(area.height));
+    let mut best = None;
+    let mut spaces = Vec::new();
+    if let Some(c) = card {
+        let stacked =
+            c.y.saturating_sub(area.y)
+                .max(area.bottom().saturating_sub(c.bottom()))
+                .saturating_sub(ANCHORED_DIALOG_GAP);
+        let side =
+            c.x.saturating_sub(area.x)
+                .max(area.right().saturating_sub(c.right()))
+                .saturating_sub(ANCHORED_DIALOG_GAP);
+        spaces.extend([
+            (widest, stacked.min(tallest), true),
+            (side.min(widest), tallest, true),
+        ]);
+    }
+    spaces.push((widest, tallest, false));
+    for (w, h, adjacent) in spaces {
+        if adjacent && w < minimum {
+            continue;
+        }
+        if !adjacent && best.is_some() {
+            break;
+        }
+        let start = w.min(width);
+        let mut initial = None;
+        for candidate in [start, w] {
+            let index = layouts
+                .iter()
+                .position(|(size, _)| *size == candidate)
+                .unwrap_or_else(|| {
+                    layouts.push((candidate, measure(candidate)));
+                    layouts.len() - 1
+                });
+            let m = &layouts[index].1;
+            let height = (m.rows + m.chrome as usize)
+                .max(m.baseline as usize)
+                .min(h.min(m.baseline.max(limit(area.height))) as usize)
+                as u16;
+            let visible = height.saturating_sub(m.chrome) as usize;
+            let loss = (
+                std::cmp::Reverse(if visible >= m.rows {
+                    (usize::MAX, 0)
+                } else {
+                    (m.progress)(&m.model, visible)
+                }),
+                m.title.saturating_sub(candidate.saturating_sub(2) as usize),
+            );
+            if initial.is_some_and(|old| loss >= old) {
+                break;
+            }
+            initial = Some(loss);
+            let mut rect = centered_rect(candidate, height, area);
+            if adjacent {
+                if height < m.chrome || visible < m.rows.min(5) {
+                    initial = None;
+                    continue;
+                }
+                let Some(placed) = anchored_popup_rect(area, card.unwrap(), rect) else {
+                    break;
+                };
+                rect = placed;
+            }
+            let key = (
+                loss,
+                popup_vertical_center_distance(rect, area),
+                !adjacent || card.is_none_or(|c| rect.x >= c.right() || rect.right() <= c.x),
+                popup_horizontal_center_distance(rect, area),
+            );
+            if best.as_ref().is_none_or(|(old, _, _)| key < *old) {
+                best = Some((key, rect, index));
+            }
+            if start == w || (visible >= m.rows && loss.1 == 0) {
+                break;
+            }
+        }
+    }
+    let (_, rect, index) = best.expect("centered fallback");
+    let rect = anchor
+        .filter(|a| !a.task_card)
+        .and_then(|a| anchored_popup_rect(area, a.card_area, rect))
+        .unwrap_or(rect);
+    (rect, layouts.swap_remove(index).1.model)
+}
+
+fn text_progress<'a>(lines: impl Iterator<Item = &'a str>) -> usize {
+    lines
+        .map(|line| line.chars().filter(|c| !c.is_whitespace()).count().max(1))
+        .sum()
+}
+
+fn body_progress(body: &SelectableDialogBody, visible: usize) -> (usize, usize) {
+    if let Some(SelectableTextRowSource::Exact {
+        line, start_column, ..
+    }) = body.rows.get(visible).map(|row| row.source)
+    {
+        return (line, start_column);
+    }
+    let lines = body.rows.iter().take(visible).map(|r| r.text.as_str());
+    (0, text_progress(lines))
+}
+
+pub(super) struct Reading<T> {
+    // Position of the first hidden content, comparable across wrap widths.
+    pub(super) progress: fn(&T, usize) -> (usize, usize),
+    pub(super) rows: usize,
+    pub(super) chrome: u16,
+    pub(super) baseline: u16,
+    pub(super) title: usize,
+    pub(super) model: T,
 }
 
 fn anchored_popup_rect(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
@@ -2480,6 +2957,7 @@ mod tests {
 
     fn render_connector(popup: Rect, icon_mode: IconMode) -> Buffer {
         let anchor = DialogAnchor {
+            task_card: true,
             card_area: Rect::new(5, 5, 3, 3),
             connector_style: Style::default(),
             ownership_arrow: true,
@@ -2526,6 +3004,164 @@ mod tests {
             let actual = render_connector(Rect::new(x, y, 3, 3), IconMode::Unicode);
             assert_eq!(actual, Buffer::empty(actual.area));
         }
+    }
+
+    #[test]
+    fn adaptive_question_recalculates_height_and_accounts_for_label_clipping() {
+        let mut question = UserQuestionDialog {
+            explain: None,
+            key: UserQuestionKey::Workflow {
+                task_id: Uuid::nil(),
+                step_id: "ask".into(),
+                kind: crate::tui::state::WorkflowQuestionKind::Question,
+                question_path: None,
+            },
+            question_path: None,
+            task_id: Uuid::nil(),
+            step_id: "ask".into(),
+            question: format!("{}\n", "x".repeat(130)).repeat(30),
+            presentation: UserQuestionPresentation::Question,
+            options: vec![UserQuestionOption {
+                label: "Yes".into(),
+                description: "Proceed".into(),
+                ..Default::default()
+            }],
+            checkpoint_body: None,
+            live_task_key: None,
+            question_kind: None,
+        };
+        let size = |question: &UserQuestionDialog| {
+            let layout = ordinary_question_layout(
+                Rect::new(0, 0, 200, 60),
+                question,
+                QuestionControls {
+                    selected: 0,
+                    editing: false,
+                    compact: false,
+                    panel_rows: 0,
+                },
+                ThemePalette::default(),
+                IconMode::Ascii,
+                None,
+            );
+            (layout.popup.width, layout.popup.height)
+        };
+        assert_eq!(size(&question), (180, 37));
+        question.question = "Continue?".into();
+        assert_eq!(size(&question), (120, 8));
+        question.options[0].label = "x".repeat(120);
+        assert_eq!(size(&question), (180, 8));
+    }
+
+    #[test]
+    fn adaptive_markdown_selection_tracks_wrapped_endpoints() {
+        let source = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+        let body =
+            |w| completion_markdown_body(source, w, ThemePalette::default(), IconMode::Ascii);
+        let mut reading = DialogReading {
+            width: Some(16),
+            ..Default::default()
+        };
+        let mut selection = DialogBodySelectionState {
+            target: DialogBodySelectionTarget::Approval {
+                task_id: Uuid::nil(),
+                step_id: "plan".into(),
+            },
+            anchor: DialogBodySelectionPosition { row: 0, column: 2 },
+            focus: DialogBodySelectionPosition { row: 1, column: 2 },
+            dragging: false,
+            body_area: Rect::default(),
+            scroll: 0,
+            row_count: body(16).row_count(),
+        };
+        let wide = body(100);
+        reflow_reading(&mut reading, 100, &wide, body, &mut 0, Some(&mut selection));
+        assert_eq!(selection.anchor.column, 2);
+        assert_eq!(selection.focus.column, body(16).rows[0].display_width + 3);
+        assert_eq!(
+            wide.selected_text(selection.range()).as_deref(),
+            Some(source)
+        );
+    }
+
+    #[test]
+    fn adaptive_reading_limits_growth_and_only_widens_for_visible_gain() {
+        let area = Rect::new(0, 0, 200, 60);
+        for (rows, wide_rows, expected) in [
+            (4, 4, (100, 10)),
+            (40, 30, (100, 46)),
+            (100, 100, (100, 54)),
+            (100, 50, (180, 54)),
+            (100, 35, (180, 41)),
+        ] {
+            let mut calls = Vec::new();
+            let (rect, model) = fit_reading(area, 100, 50, None, |width| {
+                calls.push(width);
+                Reading {
+                    rows: if width == 100 { rows } else { wide_rows },
+                    chrome: 6,
+                    baseline: 10,
+                    title: 0,
+                    model: if width == 100 { rows } else { wide_rows },
+                    progress: |total, n| (n * 100 / total, 0),
+                }
+            });
+            assert_eq!((rect.width, rect.height), expected);
+            assert_eq!(model, if rect.width == 100 { rows } else { wide_rows });
+            assert_eq!(calls.len(), if rows <= 48 { 1 } else { 2 });
+        }
+        for (w, h) in [(199, 59), (1, 1), (0, 0)] {
+            let (rect, _) = fit_reading(Rect::new(0, 0, w, h), 190, 50, None, |_| Reading {
+                progress: |_, n| (n, 0),
+                rows: 200,
+                chrome: 6,
+                baseline: 58,
+                title: 0,
+                model: (),
+            });
+            assert_eq!((rect.width, rect.height), (190.min(w), 58.min(h)));
+        }
+    }
+
+    #[test]
+    fn adaptive_card_shrinks_on_each_side_and_requires_five_rows() {
+        let area = Rect::new(0, 0, 100, 32);
+        let fit = |card| {
+            fit_reading(
+                area,
+                90,
+                44,
+                Some(&DialogAnchor {
+                    task_card: true,
+                    card_area: card,
+                    ownership_arrow: true,
+                    connector_style: Style::default(),
+                }),
+                |width| Reading {
+                    // Only the paragraph below the short lines rewraps.
+                    progress: |_, n| (n, 0),
+                    rows: if width < 90 { 120 } else { 80 },
+                    chrome: 6,
+                    baseline: 25,
+                    title: 0,
+                    model: (),
+                },
+            )
+            .0
+        };
+        for card in [
+            Rect::new(0, 5, 45, 22),
+            Rect::new(55, 5, 45, 22),
+            Rect::new(15, 0, 70, 19),
+            Rect::new(15, 13, 70, 19),
+        ] {
+            let rect = fit(card);
+            assert!(rect.width == 53 || rect.height == 11);
+            assert!(!dialog_connector_rects(card, rect).is_empty());
+        }
+        // The side shows more short lines than the wider space below.
+        assert_eq!(fit(Rect::new(0, 0, 45, 10)).width, 53);
+        assert_eq!(fit(Rect::new(15, 0, 70, 20)), centered_rect(90, 28, area));
     }
 
     #[test]
@@ -2832,6 +3468,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         mut panel,
         feedback,
         mut state,
+        reading,
         selection,
         has_active_tasks,
         palette,
@@ -2856,6 +3493,7 @@ pub(in crate::tui) fn render_user_question_dialog(
                 feedback,
                 state: state.as_deref_mut(),
                 selection,
+                reading,
                 has_active_tasks,
                 palette,
                 icon_mode,
@@ -2883,29 +3521,20 @@ pub(in crate::tui) fn render_user_question_dialog(
     let compact = panel.as_ref().is_some_and(|p| p.open && p.compact);
     let extra = if open { (area.height / 3).min(12) } else { 0 };
     let button_rows = u16::from(panel.is_some() && !editing);
-    let reserved = extra + button_rows;
-    let mut layout = ordinary_question_layout(
-        Rect {
-            height: area.height.saturating_sub(reserved),
-            ..area
-        },
+    let layout = ordinary_question_layout(
+        area,
         question,
-        selected,
-        editing,
+        QuestionControls {
+            selected,
+            editing,
+            compact,
+            panel_rows: extra + button_rows,
+        },
         palette,
         icon_mode,
+        anchor.as_ref(),
     );
-    let height = if compact {
-        area.height
-    } else {
-        layout
-            .popup
-            .height
-            .saturating_add(reserved)
-            .min(area.height)
-    };
-    layout.popup = centered_rect(layout.popup.width, height, area);
-    let popup = anchored_or_centered_popup_rect(area, layout.popup, anchor.as_ref());
+    let popup = layout.popup;
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     let title = Line::from(Span::styled(
@@ -3212,12 +3841,20 @@ pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
     pub(in crate::tui) panel: Option<&'a mut explain::Panel>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
-    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) reading: &'a mut DialogReading,
+    pub(in crate::tui) selection: Option<&'a mut DialogBodySelectionState>,
     pub(in crate::tui) has_active_tasks: bool,
     pub(in crate::tui) palette: ThemePalette,
     pub(in crate::tui) icon_mode: IconMode,
     pub(in crate::tui) anchor: Option<DialogAnchor>,
     pub(in crate::tui) focused_approval_button: Option<ApprovalButton>,
+}
+
+struct QuestionControls {
+    selected: usize,
+    editing: bool,
+    compact: bool,
+    panel_rows: u16,
 }
 
 struct OrdinaryQuestionLayout<'a> {
@@ -3233,22 +3870,31 @@ struct OrdinaryQuestionLayout<'a> {
     editor_gap: u16,
 }
 
-fn ordinary_question_layout(
+fn ordinary_question_layout<'a>(
     area: Rect,
-    question: &UserQuestionDialog,
-    selected: usize,
-    editing: bool,
+    question: &'a UserQuestionDialog,
+    controls: QuestionControls,
     palette: ThemePalette,
     icon_mode: IconMode,
-) -> OrdinaryQuestionLayout<'_> {
+    card: Option<&DialogAnchor>,
+) -> OrdinaryQuestionLayout<'a> {
+    let QuestionControls {
+        selected,
+        editing,
+        compact,
+        panel_rows,
+    } = controls;
     let (title, body) = ordinary_question_title_and_body(question);
     let available_width = area
         .width
         .saturating_sub(4)
         .max(USER_QUESTION_DIALOG_MIN_WIDTH)
         .min(area.width);
-    let mut width = available_width.min(USER_QUESTION_DIALOG_MAX_WIDTH);
-    loop {
+    let width = available_width.min(USER_QUESTION_DIALOG_MAX_WIDTH);
+    let (
+        popup,
+        (title_overflows, lines, row_starts, options, option_rows, editor_rows, content_rows),
+    ) = fit_reading(area, width, USER_QUESTION_DIALOG_MIN_WIDTH, card, |width| {
         let content_width = width.saturating_sub(6);
         let title_overflows = UnicodeWidthStr::width(title) > usize::from(width.saturating_sub(2));
         let mut lines = Vec::new();
@@ -3283,42 +3929,64 @@ fn ordinary_question_layout(
         let option_rows = options.iter().map(Vec::len).sum::<usize>().max(1);
         let editor_rows = if editing { 1 + DIALOG_TEXT_BOX_ROWS } else { 0 };
         let content_rows = lines.len() + option_rows + usize::from(editor_rows);
-        // Keep the usual borders, spacing and outer margins when possible.
-        let desired = (content_rows + 6 + usize::from(editing)).max(8);
-        if width < available_width && (title_overflows || desired + 2 > usize::from(area.height)) {
-            width = available_width;
-            continue;
-        }
-
-        let height = desired.min(usize::from(area.height)) as u16;
-        let rows = height.saturating_sub(2);
-        let spare = usize::from(rows).saturating_sub(content_rows);
-        let question_gap = u16::from(spare > 0);
-        let editor_gap = u16::from(editing && spare > 1);
-        let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
-
-        // Keep a question row and the selected option even in a reduced editor.
-        let option_rows = u16::try_from(option_rows).unwrap_or(u16::MAX);
-        let editor_height = editor_rows
-            .min(rows.saturating_sub(1).saturating_sub(option_rows).max(2))
-            .min(rows.saturating_sub(2));
-        let question_height = rows
-            .saturating_sub(option_rows)
-            .saturating_sub(editor_height)
-            .max(1)
-            .min(u16::try_from(lines.len()).unwrap_or(u16::MAX));
-        return OrdinaryQuestionLayout {
-            popup: centered_rect(width, height, area),
-            title: if title_overflows { "Question" } else { title },
-            lines,
-            row_starts,
-            options,
-            padding,
-            question_height,
-            question_gap,
-            editor_height,
-            editor_gap,
+        let (rows, chrome, baseline) = if compact {
+            // The explanation replaces the question and uses the full height.
+            (0, area.height, area.height)
+        } else {
+            let panel_rows = usize::from(panel_rows);
+            let desired = (content_rows + 6 + usize::from(editing)).max(8) + panel_rows;
+            let fixed = 2 + option_rows + usize::from(editor_rows) + panel_rows;
+            (
+                lines.len(),
+                u16::try_from(fixed).unwrap_or(u16::MAX),
+                desired.min(area.height as usize) as u16,
+            )
         };
+        Reading {
+            rows,
+            chrome,
+            baseline,
+            title: UnicodeWidthStr::width(title)
+                .max(usize::from(width.saturating_sub(2)) + option_layout.clipped_label),
+            model: (
+                title_overflows,
+                lines,
+                row_starts,
+                options,
+                option_rows,
+                editor_rows,
+                content_rows,
+            ),
+            progress: |(_, _, starts, ..), n| starts[n],
+        }
+    });
+    let rows = popup.height.saturating_sub(2 + panel_rows);
+    let spare = usize::from(rows).saturating_sub(content_rows);
+    let question_gap = u16::from(spare > 0);
+    let editor_gap = u16::from(editing && spare > 1);
+    let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
+
+    // Keep a question row and the selected option even in a reduced editor.
+    let option_rows = u16::try_from(option_rows).unwrap_or(u16::MAX);
+    let editor_height = editor_rows
+        .min(rows.saturating_sub(1).saturating_sub(option_rows).max(2))
+        .min(rows.saturating_sub(2));
+    let question_height = rows
+        .saturating_sub(option_rows)
+        .saturating_sub(editor_height)
+        .max(1)
+        .min(u16::try_from(lines.len()).unwrap_or(u16::MAX));
+    OrdinaryQuestionLayout {
+        popup,
+        title: if title_overflows { "Question" } else { title },
+        lines,
+        row_starts,
+        options,
+        padding,
+        question_height,
+        question_gap,
+        editor_height,
+        editor_gap,
     }
 }
 
@@ -3444,6 +4112,7 @@ fn question_option_marker(index: usize) -> String {
 #[derive(Debug, Clone, Copy)]
 struct QuestionOptionLayout {
     width: usize,
+    clipped_label: usize,
     description_column: usize,
     description_width: usize,
     recommended_marker: Option<&'static str>,
@@ -3484,6 +4153,7 @@ fn question_option_layout(
     let description_column = widest_prefix.min(width.saturating_sub(minimum_description_width));
     QuestionOptionLayout {
         width,
+        clipped_label: widest_prefix - description_column,
         description_column,
         description_width: width.saturating_sub(description_column),
         recommended_marker,
@@ -4078,7 +4748,8 @@ pub(in crate::tui) struct ApprovalDialogRenderResult {
 pub(in crate::tui) struct ApprovalDialogRenderOptions<'a> {
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
-    pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
+    pub(in crate::tui) reading: &'a mut DialogReading,
+    pub(in crate::tui) selection: Option<&'a mut DialogBodySelectionState>,
     pub(in crate::tui) has_active_tasks: bool,
     pub(in crate::tui) palette: ThemePalette,
     pub(in crate::tui) icon_mode: IconMode,
@@ -4126,6 +4797,7 @@ pub(in crate::tui) fn render_approval_dialog(
     let ApprovalDialogRenderOptions {
         feedback,
         mut state,
+        reading,
         selection,
         has_active_tasks,
         palette,
@@ -4138,33 +4810,51 @@ pub(in crate::tui) fn render_approval_dialog(
         .saturating_sub(4)
         .clamp(APPROVAL_DIALOG_MIN_WIDTH, APPROVAL_DIALOG_MAX_WIDTH)
         .min(area.width);
-    let inner_width = width.saturating_sub(2).max(1);
-    let content_width = inner_width
-        .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
-        .max(1);
-    let (body, review_checkbox_rows) =
-        approval_dialog_body(question, content_width, palette, state.as_deref());
     let show_question = approval_dialog_shows_footer_question(question);
     let checklist = review_checklist(question);
-    let button_rows = if checklist.is_some() && feedback.is_none() {
-        wrapped_approval_buttons(question, content_width)
-    } else {
-        Vec::new()
-    };
-    let extra = button_rows.len().saturating_sub(1) as u16;
-    let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
+    let (popup, (body, review_checkbox_rows, button_rows, footer_height)) = fit_reading(
+        area,
+        width,
+        APPROVAL_DIALOG_MIN_WIDTH,
+        anchor.as_ref(),
+        |width| {
+            let inner_width = width.saturating_sub(2).max(1);
+            let content_width = inner_width
+                .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
+                .max(1);
+            let (body, review_checkbox_rows) =
+                approval_dialog_body(question, content_width, palette, state.as_deref());
+
+            let button_rows = if checklist.is_some() && feedback.is_none() {
+                wrapped_approval_buttons(question, content_width)
+            } else {
+                Vec::new()
+            };
+            let extra = button_rows.len().saturating_sub(1) as u16;
+            let footer_height =
+                approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
+            let wrapped_body_row_count = body.row_count();
+            let desired_height = u16::try_from(wrapped_body_row_count)
+                .unwrap_or(u16::MAX)
+                .saturating_add(footer_height)
+                .saturating_add(2)
+                .saturating_add(APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN.saturating_mul(2));
+            let available_height = area
+                .height
+                .saturating_sub(4)
+                .clamp(1, APPROVAL_DIALOG_MAX_HEIGHT);
+            let height = desired_height.min(available_height);
+            Reading {
+                rows: wrapped_body_row_count,
+                chrome: footer_height + 4,
+                baseline: height,
+                title: 0,
+                model: (body, review_checkbox_rows, button_rows, footer_height),
+                progress: |(body, ..), n| body_progress(body, n),
+            }
+        },
+    );
     let wrapped_body_row_count = body.row_count();
-    let desired_height = (wrapped_body_row_count as u16)
-        .saturating_add(footer_height)
-        .saturating_add(2)
-        .saturating_add(APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN.saturating_mul(2));
-    let available_height = area
-        .height
-        .saturating_sub(4)
-        .clamp(1, APPROVAL_DIALOG_MAX_HEIGHT);
-    let height = desired_height.min(available_height);
-    let centered_popup = centered_rect(width, height, area);
-    let popup = anchored_or_centered_popup_rect(area, centered_popup, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     let inner = inner_panel_rect(popup);
@@ -4178,7 +4868,18 @@ pub(in crate::tui) fn render_approval_dialog(
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
+    let mut selection = selection;
     let scroll = if let Some(state) = state.as_deref_mut() {
+        let mut offset = state.approval_body_scroll;
+        reflow_reading(
+            reading,
+            chunks[0].width,
+            &body,
+            |w| approval_dialog_body(question, w, palette, Some(state)).0,
+            &mut offset,
+            selection.as_deref_mut(),
+        );
+        state.approval_body_scroll = offset;
         if let Some(draft) = state.review.as_mut()
             && std::mem::take(&mut draft.reveal_cursor)
             && let Some(&row) = review_checkbox_rows.get(draft.cursor)
@@ -4187,6 +4888,10 @@ pub(in crate::tui) fn render_approval_dialog(
             state.approval_body_scroll = state
                 .approval_body_scroll
                 .clamp((row + 1).saturating_sub(height), row);
+            if state.approval_body_scroll != offset {
+                reading.desired = state.approval_body_scroll;
+                reading.column = 0;
+            }
         }
         state.approval_body_scroll = state.approval_body_scroll.min(body_layout.max_scroll);
         state.approval_body_scroll
@@ -4209,7 +4914,14 @@ pub(in crate::tui) fn render_approval_dialog(
         border = border.title_bottom(bottom);
     }
     frame.render_widget(border.title(title), popup);
-    render_selectable_body(frame, chunks[0], &body, scroll, selection, palette);
+    render_selectable_body(
+        frame,
+        chunks[0],
+        &body,
+        scroll,
+        selection.as_deref(),
+        palette,
+    );
     let approval_body_hit_area = Rect {
         x: inner.x,
         y: body_layout.body_area.y,
@@ -4261,7 +4973,8 @@ pub(in crate::tui) fn render_approval_dialog(
             x: chunks[1].x,
             y: label_y.saturating_add(1),
             width: chunks[1].width,
-            height: DIALOG_TEXT_BOX_ROWS,
+            height: DIALOG_TEXT_BOX_ROWS
+                .min(chunks[1].bottom().saturating_sub(label_y.saturating_add(1))),
         };
         let cursor_target = render_dialog_text_box(frame, input_area, feedback, None, palette);
         return ApprovalDialogRenderResult {
@@ -6416,17 +7129,18 @@ impl TuiApp {
             FeatureSuggestionFilter::Sourced => FeatureSuggestionFilter::All,
         };
         let visible = feature_suggestion_visible_indices(dialog);
-        dialog.selected = selected_key
-            .and_then(|key| {
-                visible.iter().copied().find(|index| {
-                    dialog.features.get(*index).is_some_and(|item| {
-                        feature_suggestion_title_key(&item.suggestion.title) == key
-                    })
-                })
+        let retained = selected_key.and_then(|key| {
+            visible.iter().copied().find(|index| {
+                dialog
+                    .features
+                    .get(*index)
+                    .is_some_and(|item| feature_suggestion_title_key(&item.suggestion.title) == key)
             })
-            .or_else(|| visible.first().copied())
-            .unwrap_or(0);
-        dialog.scroll = 0;
+        });
+        dialog.selected = retained.or_else(|| visible.first().copied()).unwrap_or(0);
+        if retained.is_none() {
+            dialog.scroll = 0;
+        }
     }
 
     fn scroll_feature_suggestions_rendered_rows(
@@ -6764,11 +7478,13 @@ impl TuiApp {
             AuditCardFilter::All => AuditCardFilter::Actionable,
         };
         let keys = audit_card_keys(dialog);
-        dialog.selected = selected_key
-            .and_then(|key| keys.iter().position(|candidate| *candidate == key))
-            .unwrap_or(0);
+        let retained =
+            selected_key.and_then(|key| keys.iter().position(|candidate| *candidate == key));
+        dialog.selected = retained.unwrap_or(0);
         dialog.selected_action = AuditFindingAction::Backlog;
-        dialog.scroll = 0;
+        if retained.is_none() {
+            dialog.scroll = 0;
+        }
     }
 
     fn scroll_audit_findings_rendered_rows(
@@ -9285,6 +10001,8 @@ impl TuiApp {
     }
 
     fn dismiss_confirmation_modal(&mut self, message: &str) {
+        self.confirmation_scroll = 0;
+        self.confirmation_rows = ReadingRows::default();
         let modal_key = VisibleNonQuestionModal::Confirmation {
             message: message.to_owned(),
         };
@@ -9308,6 +10026,10 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         match key.code {
+            KeyCode::Up => self.confirmation_scroll = self.confirmation_scroll.saturating_sub(1),
+            KeyCode::Down => self.confirmation_scroll = self.confirmation_scroll.saturating_add(1),
+            KeyCode::Home => self.confirmation_scroll = 0,
+            KeyCode::End => self.confirmation_scroll = usize::MAX,
             KeyCode::Left => {
                 if let Some((message, _)) = &self.confirmation {
                     let message = message.clone();

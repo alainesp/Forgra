@@ -9369,6 +9369,7 @@ fn startup_recovery_preserves_dirty_pooled_worktree_until_cleanup_releases_lease
 #[test]
 fn apply_confirmation_enqueues_task_delivery_item() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let run = persist_dashboard_recent_task(
         &root,
         dashboard_recent_task(&root, "apply confirmation", TaskStatus::Completed),
@@ -9392,6 +9393,7 @@ fn apply_confirmation_enqueues_task_delivery_item() {
 #[test]
 fn apply_confirmation_enqueues_fresh_item_after_reworked_apply() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let run = persist_dashboard_recent_task(
         &root,
         dashboard_recent_task(&root, "reworked apply", TaskStatus::Completed),
@@ -9556,6 +9558,47 @@ fn apply_shortcut_allows_cancelled_and_reworked_apply_items() {
             "{status:?}"
         );
     }
+}
+
+#[test]
+fn adaptive_confirmation_scrolls_and_refits_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.confirmation = Some((
+        numbered_plan_lines(100),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
+    let _guard = super::guarded_fs::forbid_io();
+    for (w, h) in [(90, 20), (200, 60), (70, 16)] {
+        let text = render_to_text(&mut app, w, h);
+        assert!(text.contains("scroll"));
+        let y = app.layout.confirmation_button_hits[0].area.y;
+        let x = app.layout.confirmation_button_hits[0].area.x;
+        let old = app.confirmation_scroll;
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::ScrollDown, x, y - 1),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(app.confirmation_scroll > old);
+        for key in [KeyCode::End, KeyCode::Up, KeyCode::Home, KeyCode::Down] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+            render_to_text(&mut app, w, h);
+            assert_eq!(app.layout.confirmation_button_hits[0].area.y, y);
+            assert_eq!(app.confirmation_scroll == 0, key == KeyCode::Home);
+        }
+    }
+    let saved = app.confirmation_scroll;
+    render_to_text(&mut app, 200, 130);
+    assert_eq!(app.confirmation_scroll, 0);
+    render_to_text(&mut app, 70, 16);
+    assert_eq!(app.confirmation_scroll, saved);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(app.confirmation.is_none());
+    assert_eq!(app.confirmation_scroll, 0);
 }
 
 #[test]
@@ -11092,7 +11135,7 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
         let mut app = test_app(root);
         app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-        let buffer = render_to_buffer(&mut app, 100, 30);
+        let buffer = render_to_buffer(&mut app, 170, 30);
         let text = buffer_to_text(&buffer);
 
         assert!(text.contains(title));
@@ -12774,7 +12817,7 @@ fn checkpoint_approval_retry_feedback_renders_input_row_for_all_presentations() 
         let (mut app, app_tx, log_tx) = test_app_with_channels(root);
         app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-        render_to_buffer(&mut app, 100, 30);
+        render_to_buffer(&mut app, 170, 30);
         let retry = approval_button_hit(&app, ApprovalButton::Retry);
         app.handle_mouse_event_with_channels(
             mouse(
@@ -12786,7 +12829,7 @@ fn checkpoint_approval_retry_feedback_renders_input_row_for_all_presentations() 
             &log_tx,
         )
         .unwrap();
-        let buffer = render_to_buffer(&mut app, 100, 30);
+        let buffer = render_to_buffer(&mut app, 170, 30);
         let text = buffer_to_text(&buffer);
 
         assert!(text.contains(title));
@@ -13095,7 +13138,7 @@ fn short_approval_dialog_height_fits_content() {
 }
 
 #[test]
-fn long_approval_dialog_height_still_caps_at_34_rows() {
+fn long_approval_dialog_grows_to_ninety_percent() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
         &root,
@@ -13121,13 +13164,19 @@ fn long_approval_dialog_height_still_caps_at_34_rows() {
     let title = text_position(&buffer, "Plan Checkpoint").unwrap();
     let continue_hit = approval_button_hit(&app, ApprovalButton::Continue);
     assert_eq!(
-        title.1, 3,
-        "34-row capped popup should be vertically centered"
+        app.layout
+            .approval_body_hit
+            .as_ref()
+            .unwrap()
+            .dialog_area
+            .height,
+        36,
+        "expanded popup should reach 90 percent"
     );
     assert_eq!(
         continue_hit.area.y.saturating_sub(title.1),
-        31,
-        "button row should leave the bottom margin inside the 34-row capped dialog"
+        33,
+        "button row should leave the bottom margin inside the expanded dialog"
     );
 }
 
@@ -13177,6 +13226,11 @@ fn plan_approval_dialog_scrolls_with_keyboard() {
     assert!(approval_body_scroll(&app) >= viewport_height);
     assert!(text.contains(&format!("plan body line {:03}", viewport_height + 1)));
     assert!(!text.contains("plan body line 001"));
+    let saved = approval_body_scroll(&app);
+    render_to_buffer(&mut app, 200, 130);
+    assert_eq!(approval_body_scroll(&app), 0);
+    render_to_buffer(&mut app, 100, 30);
+    assert_eq!(approval_body_scroll(&app), saved);
 
     app.handle_key(
         KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
@@ -13510,6 +13564,8 @@ fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
         &log_tx,
     )
     .unwrap();
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_text(&mut app, 90, 20);
     for ch in "needs body changes".chars() {
         app.handle_key(
             KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
@@ -13520,6 +13576,8 @@ fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
     }
 
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    render_to_text(&mut app, 180, 48);
+    render_to_text(&mut app, 180, 48);
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     assert_eq!(take_test_clipboard_text().as_deref(), Some(plan));
     assert_eq!(
@@ -13567,6 +13625,8 @@ fn step_failure_dialog_drag_copy_uses_exact_text_range() {
         body.text_area.y,
     ));
     let (app_tx, log_tx) = test_channels();
+    render_to_text(&mut app, 42, 16);
+    render_to_text(&mut app, 200, 60);
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     assert_eq!(take_test_clipboard_text().as_deref(), Some("beta"));
 }
@@ -13584,6 +13644,8 @@ fn completion_result_dialog_ctrl_a_copies_source_markdown() {
 
     take_test_clipboard_text();
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    render_to_text(&mut app, 42, 16);
+    render_to_text(&mut app, 200, 60);
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     assert_eq!(
         take_test_clipboard_text().as_deref(),
@@ -15022,7 +15084,7 @@ fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
         let (mut app, app_tx, log_tx) = test_app_with_channels(root);
         app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
-        let text = render_to_text(&mut app, 100, 30);
+        let text = render_to_text(&mut app, 170, 30);
         assert!(text.contains(title));
         let selection = TaskCardSelection::Recent(run.metadata.id);
         let press = |app: &mut TuiApp, code| {
@@ -15040,7 +15102,7 @@ fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
             assert!(app.pending_user_question_dialog().is_none());
             assert!(app.plan_approval_feedback.is_none());
             app.refresh_tasks();
-            assert!(!render_to_text(&mut app, 100, 30).contains(title));
+            assert!(!render_to_text(&mut app, 170, 30).contains(title));
             click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
             assert!(app.plan_approval_feedback.is_none());
             if retry {
@@ -15050,7 +15112,7 @@ fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
                 assert_eq!(edit.cursor, 4);
             }
         }
-        let text = render_to_text(&mut app, 100, 30);
+        let text = render_to_text(&mut app, 170, 30);
         assert!(app.confirmation.is_none());
         assert!(app.active_tasks.is_empty());
         assert!(text.contains(title));
@@ -15140,6 +15202,7 @@ fn blocked_checkpoint_stop_from_dashboard_keeps_task_blocked() {
 #[test]
 fn confirmation_buttons_cancel_or_execute_pending_action() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
 
     app.confirmation = Some((
@@ -15194,6 +15257,7 @@ fn confirmation_buttons_cancel_or_execute_pending_action() {
 #[test]
 fn confirmation_enter_and_escape_behaviors_remain() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
 
     app.confirmation = Some((
@@ -15237,6 +15301,7 @@ fn confirmation_enter_and_escape_behaviors_remain() {
 #[test]
 fn confirmation_dialog_button_focus_right_enter_cancels_default_enter_confirms() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     let confirm_task_id = uuid::Uuid::new_v4();
     write_completed_task_with_final_patch(&root, confirm_task_id, "confirm focused apply");
@@ -16170,6 +16235,72 @@ fn step_failure_dialogs_queue_in_finish_order_and_allow_repeated_task_ids() {
 }
 
 #[test]
+fn adaptive_failure_grows_rewraps_and_shrinks_on_content_change() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.step_failure_dialogs.push_back(StepFailureDialog {
+        task_id: uuid::Uuid::new_v4(),
+        task_title: "Build".into(),
+        step_id: "build".into(),
+        reason: "short line\n".repeat(100),
+        additional_error_count: 0,
+        body_scroll: 0,
+    });
+    show_dashboard_for_modal(&mut app);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 200, 60);
+    let hit = app.layout.step_failure_body_hit.as_ref().unwrap();
+    assert_eq!(
+        (
+            hit.dialog_area.width,
+            hit.dialog_area.height,
+            hit.viewport_height
+        ),
+        (52, 54, 47)
+    );
+    app.step_failure_dialogs.front_mut().unwrap().body_scroll = 25;
+    render_to_buffer(&mut app, 200, 60);
+    render_to_buffer(&mut app, 200, 130);
+    assert_eq!(app.layout.step_failure_body_hit.as_ref().unwrap().scroll, 0);
+    render_to_buffer(&mut app, 200, 60);
+    assert_eq!(
+        app.layout.step_failure_body_hit.as_ref().unwrap().scroll,
+        25
+    );
+
+    // Rewrapping a paragraph entirely below the fold reveals nothing.
+    app.step_failure_dialogs.front_mut().unwrap().reason += &"word ".repeat(500);
+    render_to_buffer(&mut app, 200, 60);
+    let hit = app.layout.step_failure_body_hit.as_ref().unwrap();
+    assert_eq!(hit.dialog_area.width, 110);
+    app.step_failure_dialogs.front_mut().unwrap().reason =
+        "wide paragraph with unicode 界 ".repeat(500);
+    render_to_buffer(&mut app, 200, 60);
+    assert_eq!(
+        app.layout
+            .step_failure_body_hit
+            .as_ref()
+            .unwrap()
+            .dialog_area
+            .width,
+        180
+    );
+    app.step_failure_dialogs.front_mut().unwrap().reason = "short".into();
+    render_to_buffer(&mut app, 200, 60);
+    let hit = app.layout.step_failure_body_hit.as_ref().unwrap();
+    assert_eq!(
+        (
+            hit.dialog_area.width,
+            hit.dialog_area.height,
+            hit.max_scroll
+        ),
+        (52, 8, 0)
+    );
+    render_to_buffer(&mut app, 4, 2);
+    assert!(app.layout.step_failure_body_hit.is_none());
+}
+
+#[test]
 fn long_step_failure_reason_scrolls_with_keys_and_mouse_wheel() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
@@ -16787,6 +16918,24 @@ fn completion_result_dialog_scrolls_and_open_task_click_opens_output() {
         .map(|dialog| dialog.body_scroll)
         .unwrap_or(0);
     assert!(scroll_after_mouse > scroll_after_key);
+    render_to_buffer(&mut app, 200, 130);
+    assert_eq!(
+        app.layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        0
+    );
+    render_to_buffer(&mut app, 100, 18);
+    assert_eq!(
+        app.layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        scroll_after_mouse
+    );
 
     render_to_text(&mut app, 100, 18);
     let open = completion_result_button_hit(&app, CompletionResultDialogButton::OpenRun);
@@ -23922,6 +24071,7 @@ fn live_user_question_mouse_choice_submits_immediately() {
 #[test]
 fn confirmation_keyboard_accepts_immediately_before_first_render() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     let task_id = uuid::Uuid::new_v4();
     write_completed_task_with_final_patch(&root, task_id, "immediate keyboard confirm apply");
@@ -23947,6 +24097,7 @@ fn confirmation_keyboard_accepts_immediately_before_first_render() {
 #[test]
 fn confirmation_mouse_accepts_immediately_after_render() {
     let (_temp, root) = temp_root();
+    init_git_repo(&root);
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     let task_id = uuid::Uuid::new_v4();
     write_completed_task_with_final_patch(&root, task_id, "immediate mouse confirm apply");
@@ -26992,6 +27143,7 @@ fn modal_dialogs_suppress_harness_limits_overlay() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        positions: ReadingRows::default(),
         view: LimitsView::Overview,
         confirmation: None,
         anchor: Rect::new(10, 10, 12, 1),
@@ -27066,6 +27218,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        positions: ReadingRows::default(),
         view: LimitsView::Overview,
         confirmation: None,
         anchor: hit.area,
@@ -27078,6 +27231,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        positions: ReadingRows::default(),
         view: LimitsView::Overview,
         confirmation: None,
         anchor: hit.area,
@@ -40590,6 +40744,7 @@ fn composer_right_click_ignores_visible_dialog_picker_overlay_and_suggestions() 
     assert!(app.composer.popover.is_some());
     app.composer.popover = None;
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        positions: ReadingRows::default(),
         anchor: Rect::new(10, 10, 12, 1),
         ..Default::default()
     });
@@ -41942,6 +42097,70 @@ fn feature_suggestions_modal_adds_multiple_backlog_items_without_closing() {
 }
 
 #[test]
+fn adaptive_card_dialogs_anchor_and_keep_filtered_details() {
+    for audit in [false, true] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        let task = dashboard_recent_task(&root, "ask", TaskStatus::Completed);
+        let task_id = task.metadata.id;
+        app.recent_tasks = vec![task];
+        let details = "long details ".repeat(900);
+        if audit {
+            app.audit_findings_dialogs.push_back(AuditFindingsDialog {
+                summary_task_id: task_id,
+                target: root,
+                workflow_id: "ask".into(),
+                options: TaskOptions::default(),
+                summary: details,
+                empty_message: None,
+                min_severity: None,
+                findings: vec![audit_finding_item("Fix race", "high", "Queue", "Fix")],
+                gaps: Vec::new(),
+                filter: AuditCardFilter::Actionable,
+                selected: 0,
+                selected_action: AuditFindingAction::Backlog,
+                scroll: 10,
+            });
+        } else {
+            let mut item = feature_suggestion_item("Keep", &details, 90, "Source");
+            item.suggestion.evidence[0].url = Some("https://example.com".into());
+            app.feature_suggestions_dialogs
+                .push_back(FeatureSuggestionsDialog {
+                    task_id,
+                    features: vec![feature_suggestion_item("Hide", "Local", 80, "Local"), item],
+                    filter: FeatureSuggestionFilter::All,
+                    selected: 1,
+                    scroll: 10,
+                });
+        }
+        show_dashboard_for_modal(&mut app);
+        let _guard = super::guarded_fs::forbid_io();
+        for expected in [10, if audit { 10 } else { 9 }, 10] {
+            let buffer = render_to_buffer(&mut app, 120, 32);
+            let card = main_hit(&app, |kind| {
+                matches!(
+                    kind,
+                    MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id
+                )
+            });
+            assert_dashboard_connector_below(&buffer, card.area, "↑│");
+            let scroll = if audit {
+                app.audit_findings_dialogs[0].scroll
+            } else {
+                app.feature_suggestions_dialogs[0].scroll
+            };
+            assert_eq!(scroll, expected);
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn feature_suggestions_add_all_confirms_and_processes_only_visible_unadded_cards() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
@@ -42915,7 +43134,7 @@ fn feature_suggestions_modal_renders_score_colored_wrapped_blocks_and_hits() {
     assert_ne!(added_cell.bg, app.palette.selection_bg);
 
     app.feature_suggestions_dialogs.front_mut().unwrap().scroll = 1;
-    let _ = render_to_buffer(&mut app, 82, 14);
+    let _ = render_to_buffer(&mut app, 82, first_hit.area.height + 5);
     assert_eq!(
         app.layout
             .feature_suggestions_body_hit
@@ -67785,20 +68004,21 @@ fn popover_hit(app: &TuiApp, matches: impl Fn(&PopoverHitKind) -> bool) -> Popov
 }
 
 fn text_position(buffer: &Buffer, text: &str) -> Option<(u16, u16)> {
-    for y in 0..buffer.area.height {
-        let row = buffer_row_text(buffer, y, 0, buffer.area.width);
-        if let Some(byte_index) = row.find(text) {
-            let x = row[..byte_index].chars().count() as u16;
-            return Some((x, y));
-        }
-    }
-    None
+    (0..buffer.area.height).find_map(|y| text_position_in_row(buffer, text, y))
 }
 
 fn text_position_in_row(buffer: &Buffer, text: &str, y: u16) -> Option<(u16, u16)> {
+    // A cell can contain an entire grapheme, including variation selectors.
     let row = buffer_row_text(buffer, y, 0, buffer.area.width);
-    row.find(text)
-        .map(|byte_index| (row[..byte_index].chars().count() as u16, y))
+    let mut remaining = row.find(text)?;
+    for x in 0..buffer.area.width {
+        let bytes = buffer[(x, y)].symbol().len();
+        if remaining < bytes {
+            return Some((x, y));
+        }
+        remaining -= bytes;
+    }
+    None
 }
 
 fn assert_approval_body_starts_inside_margin(buffer: &Buffer, app: &TuiApp) {
@@ -68444,6 +68664,8 @@ fn agent_progress_dialog_is_live_and_turn_scoped() {
     let text = render_to_text(&mut app, 130, 36);
     assert!(text.contains("Agent Progress"));
     assert!(text.contains("169,240 / 272,000 tokens (62%)"));
+    let tall = render_to_text(&mut app, 200, 60);
+    assert!(tall.contains("Item 39") && tall.contains("Item 0"));
     let (tx, _) = mpsc::unbounded_channel();
     let (log, _) = mpsc::unbounded_channel();
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &log)

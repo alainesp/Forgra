@@ -90,13 +90,23 @@ fn workflow_question_uses_available_height_before_scrolling() {
     );
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    for height in [30, 20] {
+    for height in [48, 52] {
         let text = render_to_text(&mut app, 100, height);
         assert!(text.contains("First line"));
         assert!(text.contains("Last line"), "{text}");
         assert!(text.contains("Proceed") && !text.contains("PgUp/PgDn"));
         assert!(app.layout.approval_body_hit.is_none());
     }
+    let text = render_to_text(&mut app, 100, 20);
+    assert!(text.contains("PgUp/PgDn"));
+    assert!(
+        app.layout
+            .approval_body_hit
+            .as_ref()
+            .unwrap()
+            .viewport_height
+            >= 5
+    );
     let text = render_to_text(&mut app, 100, 12);
     assert!(text.contains("PgUp/PgDn  1–9 of 17"), "{text}");
     app.handle_key(
@@ -158,7 +168,7 @@ fn harness_questions_wrap_oversized_titles_and_show_the_last_line() {
             .is_acp()
             .then(|| crate::acp::tag_question_request(&mut question));
         show_question(&mut app, kind, &question, &["Continue", "Other"]);
-        let text = render_to_text(&mut app, 80, 30);
+        let text = render_to_text(&mut app, 80, 48);
         assert!(text.contains("Question"), "{text}");
         assert!(text.contains("Start"));
         assert!(text.contains("title-end") && text.contains("Final café"));
@@ -199,7 +209,7 @@ fn wide_terminal_expands_only_when_the_normal_width_does_not_fit() {
     assert_eq!(app.layout.user_question_option_hits[0].area.width, 114);
     assert!(render_to_text(&mut app, 124, 14).contains("PgUp/PgDn"));
     let text = render_to_text(&mut app, 200, 14);
-    assert_eq!(app.layout.user_question_option_hits[0].area.width, 190);
+    assert_eq!(app.layout.user_question_option_hits[0].area.width, 174);
     assert!(text.contains("Paragraph end"), "{text}");
     assert!(!text.contains("PgUp/PgDn"));
 }

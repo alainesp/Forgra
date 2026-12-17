@@ -436,7 +436,13 @@ Feature and audit results use expandable cards: the selected visible card expand
 
 For [Antigravity Plan interviews](workflows.md#antigravity-plan-interview), choose a model-proposed answer or **Other** for custom text. Without clear choices, type a reply. Forgra adds no built-in plan decisions. Automatic execution still pauses for answers.
 
-Questions and permission prompts grow to show the full text, choices and active answer editor. If the usual 120-column width is too narrow, the dialog uses the available terminal width. When the question still overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.
+Results, step previews, failures, approvals, questions, permission prompts, audit findings, feature suggestions and confirmations adapt to the text and active controls. Agent Progress and Harness Limits do the same. Short dialogs keep their usual size. Longer dialogs grow taller first and widen only when that reveals more content. New growth stops at 90% of each terminal dimension, rounded down. A 200×60 terminal normally allows 180×54. Existing larger dimensions are preserved. Resizing the terminal, changing a filter or selection, or opening or closing an editor can change the fit.
+
+When the task card is visible, Forgra tries both sides, above and below, leaving a two-cell connector gap. The dialog can shrink to keep the card visible if its minimum width, controls and five body rows still fit, or the whole body if shorter. Forgra chooses the placement that hides the least content and centers the dialog if none qualifies. Harness Limits stays anchored to the footer.
+
+When a question overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.
+
+When a confirmation shows the scroll hint, use Up, Down, Home, End or the mouse wheel to read the message. **Confirm** and **Cancel** stay fixed. Left and Right change focus, Enter activates the focused button and Esc cancels.
 
 When **Explain** is closed, press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. Starting the 400 ms delay before an answer is sent closes Explain and cancels generation. Esc during that delay cancels the submission. An answer already sent stays final. The next waiting prompt appears automatically.
 

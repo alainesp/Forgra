@@ -1453,7 +1453,12 @@ impl TuiApp {
                         return;
                     }
                 }
-                VisibleModalDialog::Confirmation => {}
+                VisibleModalDialog::Confirmation => {
+                    self.confirmation_scroll = self
+                        .confirmation_scroll
+                        .saturating_add_signed(delta.saturating_mul(3));
+                    return;
+                }
             }
         }
         if let Some(confirmation) = self

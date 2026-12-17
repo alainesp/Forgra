@@ -405,6 +405,7 @@ impl TuiApp {
                 {
                     self.error_message = Some(format!("{error:#}"));
                 }
+                let diagnostic = self.is_active_diagnostic(task_key);
                 if outcome.status == TaskStatus::WaitingForUser {
                     if let Some(active) = self.active_tasks.get_mut(&task_key) {
                         active.worker_exited = true;
@@ -417,7 +418,9 @@ impl TuiApp {
                     self.status_message =
                         Some(format!("task {} waiting for user", outcome.task_id));
                     self.request_workflow_refresh(true);
-                    self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                    if !diagnostic {
+                        self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                    }
                     return;
                 }
                 let suppress_step_failure_dialog = self
@@ -440,7 +443,7 @@ impl TuiApp {
                     self.refresh_project_state();
                 }
                 self.harness_limits_refresh_due = true;
-                if outcome.status != TaskStatus::Blocked
+                if (!diagnostic && outcome.status != TaskStatus::Blocked)
                     || self.selected_task_card == Some(TaskCardSelection::Active(task_key))
                 {
                     self.selected_task_card = Some(TaskCardSelection::Recent(outcome.task_id));
@@ -463,7 +466,11 @@ impl TuiApp {
                 if let Some(task_id) = failed_task_id {
                     self.replace_active_task_tab(task_key, task_id);
                     self.run_action_errors.insert(task_id, error.clone());
-                    self.selected_task_card = Some(TaskCardSelection::Recent(task_id));
+                    if !self.is_active_diagnostic(task_key)
+                        || self.selected_task_card == Some(TaskCardSelection::Active(task_key))
+                    {
+                        self.selected_task_card = Some(TaskCardSelection::Recent(task_id));
+                    }
                 }
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.error = Some(error.clone());

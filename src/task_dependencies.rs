@@ -20,6 +20,25 @@ pub enum TaskDependencyState {
     Problem(String),
 }
 
+// Older dependency blocks did not persist a reason. Reconstruct it in memory.
+pub(crate) fn populate_dependency_blocker(base: &Utf8Path, metadata: &mut TaskMetadata) {
+    if metadata.dependency_blocker.is_none()
+        && metadata.worktree_recovery_error.is_none()
+        && crate::task_runner::dependency_blocked_without_step_blockers(metadata)
+    {
+        let dependencies = evaluate_task_dependencies(base, metadata);
+        metadata.dependency_blocker = Some(dependencies.problem_message().unwrap_or_else(|| {
+            let ids = metadata
+                .depends_on
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Dependencies {ids}. Resume explicitly to continue.")
+        }));
+    }
+}
+
 impl TaskDependencyState {
     fn is_satisfied(&self) -> bool {
         matches!(self, Self::Satisfied(_))

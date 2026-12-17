@@ -160,6 +160,7 @@ pub struct FakeHarnessCall {
     pub timeout: Duration,
     pub permission: PermissionPosture,
     pub options: HarnessOptions,
+    pub diagnostic: bool,
     pub image_attachments: Vec<HarnessImageAttachment>,
 }
 
@@ -216,6 +217,7 @@ impl HarnessAdapter for FakeHarnessAdapter {
                 timeout: request.timeout,
                 permission: request.permission,
                 options: request.options.clone(),
+                diagnostic: request.execution.workspace.diagnostic,
                 image_attachments: request.image_attachments.clone(),
             });
         let action = {

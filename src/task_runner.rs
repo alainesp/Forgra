@@ -413,7 +413,15 @@ pub(crate) fn resolved_step_harness_profile(
             profile.approval_policy = explicit.approval_policy;
         }
     }
-    effective_profile_from_base(catalog, profile_role, profile)
+    let mut profile = effective_profile_from_base(catalog, profile_role, profile);
+    if run_options.diagnostic.is_some() {
+        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
+        profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
+        if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
+            profile.approval_policy = Some(ApprovalPolicy::Auto);
+        }
+    }
+    profile
 }
 
 fn configured_role_profile(
@@ -2185,6 +2193,7 @@ impl TaskRunner {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
         run_options.review_minimum = review_minimum(&metadata);
+        run_options.diagnostic = crate::diagnostic::origin(&metadata);
         if metadata.status == TaskStatus::Blocked {
             return run_outcome_from_base(base, &metadata);
         }
@@ -2331,6 +2340,7 @@ impl TaskRunner {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
         run_options.review_minimum = review_minimum(&metadata);
+        run_options.diagnostic = crate::diagnostic::origin(&metadata);
         let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
@@ -3244,6 +3254,7 @@ impl TaskRunner {
                 ),
             };
 
+            request.execution.workspace.diagnostic = crate::diagnostic::origin(metadata).is_some();
             request.execution.workspace.retain_thread =
                 control.tui_owned && metadata.is_user_ask() && step.id == "ask";
 
@@ -15432,6 +15443,75 @@ mod tests {
         assert!(error.is::<std::io::Error>());
         assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
         crate::checkout_gate::check(&root, &root, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn why_checkout_gate_and_permissions() {
+        let (_temp, root) = temp_git_repo();
+        let mut source = TaskMetadata::new("failed", root.clone(), None, TaskKind::Workflow, 1);
+        source.status = TaskStatus::Failed;
+        let store = ArtifactStore::create(&root, &source).unwrap();
+        crate::checkout_gate::register(&root, &source).unwrap();
+        let before = fs::read(store.metadata_path()).unwrap();
+        let mut options = TaskOptions::with_step_harness_overrides([(
+            "ask".to_owned(),
+            StepHarnessOverride {
+                approval_policy: Some(ApprovalPolicy::FullAccess),
+                codex_sandbox: Some(CodexSandboxMode::DangerFullAccess),
+                ..Default::default()
+            },
+        )]);
+        options.diagnostic = crate::diagnostic::Origin::workflow(&source);
+        let fake = ask_harness(FakeAction::text("# Answer".into()));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, fake.clone());
+        let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
+        let task = runner
+            .prepare_start_with_options("ask", workflow_input(&root, "Why?"), 1, options.clone())
+            .unwrap();
+        let mut m = ArtifactStore::open(&root, task.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert!(
+            crate::checkout_gate::Projection::default()
+                .wait(&root, &m)
+                .is_none()
+        );
+        m.graph = None;
+        assert!(
+            crate::checkout_gate::Projection::default()
+                .wait(&root, &m)
+                .is_some()
+        );
+        let result = runner
+            .start_prepared_with_options(&root, task.task_id, TaskControl::default(), options)
+            .await
+            .unwrap();
+        assert_eq!(result.status, TaskStatus::Completed);
+        assert_eq!(before, fs::read(store.metadata_path()).unwrap());
+        let requests = fake.requests();
+        assert!(requests[0].diagnostic);
+        assert_eq!(
+            requests[0].options.codex_sandbox,
+            Some(CodexSandboxMode::ReadOnly)
+        );
+        assert_eq!(
+            requests[0].options.approval_policy,
+            Some(ApprovalPolicy::Auto)
+        );
+        assert!(crate::checkout_gate::owns(&root, &source).unwrap());
+        crate::checkout_gate::finish(&root, &source, false).unwrap();
+        source.status = TaskStatus::Completed;
+        store.replace_metadata(&source).unwrap();
+        let ask_store = ArtifactStore::open(&root, task.task_id).unwrap();
+        let ask = ask_store.read_metadata().unwrap();
+        assert!(
+            crate::checkout_gate::Projection::default()
+                .wait(&root, &ask)
+                .is_some()
+        );
+        assert!(crate::checkout_gate::admit(&ask_store, &ask, &TaskControl::default()).is_err());
     }
 
     #[tokio::test]

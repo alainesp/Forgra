@@ -58,6 +58,8 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) diagnostic: Option<crate::diagnostic::Origin>,
     #[serde(default = "legacy_review_minimum")]
     pub(crate) review_minimum: crate::workflows::types::ReviewImpact,
     #[serde(deserialize_with = "step_map")]

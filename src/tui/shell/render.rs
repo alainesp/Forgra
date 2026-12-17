@@ -368,6 +368,23 @@ impl TuiApp {
                     },
                 )
             };
+            self.layout.why_popup = None;
+            if let Some(o) = self.popup_why()
+                && let Some(body) = &hits.body
+                && body.content_area.width >= 15
+            {
+                let area = Rect::new(
+                    body.content_area.right() - 9,
+                    body.content_area.y.saturating_sub(1),
+                    9,
+                    1,
+                );
+                frame.render_widget(
+                    Paragraph::new("[ w Why ]").style(Style::default().fg(palette.accent)),
+                    area,
+                );
+                self.layout.why_popup = Some((area, o));
+            }
             self.layout.step_failure_button_hits = hits.buttons;
             self.layout.step_failure_body_hit = hits.body;
             if let Some(hit) = self.layout.step_failure_body_hit.as_ref() {

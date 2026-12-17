@@ -763,7 +763,7 @@ fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
 
 #[test]
 fn retry_keeps_earlier_output_chat_and_combines_both_histories() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
     let store = ArtifactStore::open(&root, id).unwrap();
     let mut app = test_app(root.clone());

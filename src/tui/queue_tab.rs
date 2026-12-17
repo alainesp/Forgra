@@ -155,7 +155,12 @@ impl TuiApp {
         }
         let mut spans = Vec::new();
         let mut x = inner.x;
-        for spec in queue_action_specs(self.palette) {
+        let why = self.queue_why().map(|o| QueueActionSpec {
+            label: "[ Why ]",
+            action: QueueAction::Why(o),
+            style: Style::default().fg(self.palette.accent),
+        });
+        for spec in why.into_iter().chain(queue_action_specs(self.palette)) {
             let width = display_width(spec.label) as u16;
             if x.saturating_add(width) > inner.x.saturating_add(inner.width) {
                 break;

@@ -16,6 +16,7 @@ pub(crate) mod commands;
 pub(crate) mod conflict_resolution_prompt;
 pub mod connectors;
 pub mod crash;
+mod diagnostic;
 pub(crate) mod doctor;
 pub mod git;
 pub mod github;

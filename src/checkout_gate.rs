@@ -360,7 +360,7 @@ impl Projection {
             .entry(m.target.clone())
             .or_insert_with(|| project_target(base, &m.target).map_err(|e| format!("{e:#}")));
         match result {
-            Ok(snapshot) => snapshot.eligible(Some(m.id)).err().map(|e| e.to_string()),
+            Ok(snapshot) => snapshot.admit_task(base, m).err().map(|e| e.to_string()),
             Err(error) => Some(error.clone()),
         }
     }
@@ -385,6 +385,45 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn admit_task(&self, base: &Utf8Path, task: &TaskMetadata) -> Result<()> {
+        if let Some(origin) = crate::diagnostic::origin(task) {
+            crate::diagnostic::validate_graph(task)?;
+            let (source, _) = origin.validate(base, &task.target)?;
+            if !self.blockers.is_empty() {
+                ensure!(
+                    self.local.len() == self.blockers.len()
+                        && self
+                            .local
+                            .iter()
+                            .all(|id| *id == origin.source || Some(*id) == origin.blocker),
+                    "Waiting for Git commit {}",
+                    self.blockers.join(", ")
+                );
+                if let Some(id) = origin.blocker
+                    && self.local.contains(&id)
+                {
+                    let blocker = ArtifactStore::open(base, id)?.read_metadata()?;
+                    ensure!(
+                        blocker.id == id
+                            && blocker.target == task.target
+                            && crate::task_dependencies::evaluate_task_dependencies(base, &source)
+                                .dependencies
+                                .iter()
+                                .any(|dep| dep.task_id == id
+                                    && matches!(
+                                        dep.state,
+                                        crate::task_dependencies::TaskDependencyState::Problem(_)
+                                    )),
+                        "Direct blocker changed for {}",
+                        source.id
+                    );
+                }
+            }
+            return Ok(());
+        }
+        self.eligible(Some(task.id))
+    }
+
     fn eligible(&self, id: Option<Uuid>) -> Result<()> {
         ensure!(
             self.blockers.is_empty() || id.is_some_and(|id| self.local.contains(&id)),
@@ -480,7 +519,7 @@ fn snapshot(
         // execution using evidence read before admission. Only outstanding
         // queue work can carry over to the new execution.
         if let Some((task, pending)) = admission {
-            result.eligible(Some(task.id))?;
+            result.admit_task(base, task)?;
             if let Some(owner) = l
                 .owners
                 .iter_mut()

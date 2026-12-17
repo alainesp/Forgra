@@ -245,6 +245,10 @@ async fn resolve_codex_approval(
     method: &str,
     params: &Value,
 ) -> Result<bool> {
+    // No escalation beyond the read-only sandbox, even for contained writes.
+    if request.execution.workspace.diagnostic {
+        return Ok(false);
+    }
     let policy = request
         .options
         .approval_policy
@@ -365,6 +369,53 @@ fn prompt_for_cli_answer(question: &str, options: &[UserQuestionOption]) -> Resu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn why_denies_contained_writes_without_changing_ordinary_auto() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut request = HarnessRequest {
+            harness: HarnessKind::Codex,
+            harness_role: Some(HarnessRole::WorkflowAsk),
+            step_id: "ask".into(),
+            skill: None,
+            skill_source: None,
+            prompt: String::new(),
+            image_attachments: vec![],
+            cwd: Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap(),
+            output_schema: Value::Null,
+            output_format: StepArtifactFormat::Markdown,
+            timeout: Duration::ZERO,
+            mode: StepMode::ReadOnly,
+            permission: PermissionPosture::ReadOnly,
+            options: HarnessOptions {
+                approval_policy: Some(ApprovalPolicy::Auto),
+                codex_sandbox: Some(CodexSandboxMode::ReadOnly),
+                ..Default::default()
+            },
+            execution: HarnessExecution::default(),
+        };
+        for (method, params) in [
+            (
+                "item/fileChange/requestApproval",
+                json!({"path":"file.txt"}),
+            ),
+            (
+                "item/permissions/requestApproval",
+                json!({"permissions":{"writeAccess":["file.txt"]}}),
+            ),
+        ] {
+            for diagnostic in [true, false] {
+                request.execution.workspace.diagnostic = diagnostic;
+                let mut stderr = BoundedTextTail::default();
+                assert_eq!(
+                    resolve_codex_approval(&request, &mut stderr, method, &params)
+                        .await
+                        .unwrap(),
+                    !diagnostic
+                );
+            }
+        }
+    }
 
     #[test]
     fn approval_response_uses_current_command_and_file_shapes() {

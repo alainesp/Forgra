@@ -302,26 +302,8 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     record_projection_load();
     let mut tasks = load_recent_tasks_cached(base, &mut recent_cache)?;
     recent_cache.refresh_target_quota_models(base, &tasks);
-    // Older dependency blocks did not persist a reason. Calculate it on the
-    // projection worker so drawing the card never needs to inspect a dependency.
     for task in &mut tasks {
-        let metadata = &mut task.metadata;
-        if metadata.dependency_blocker.is_none()
-            && metadata.worktree_recovery_error.is_none()
-            && crate::task_runner::dependency_blocked_without_step_blockers(metadata)
-        {
-            let dependencies = evaluate_task_dependencies(base, metadata);
-            metadata.dependency_blocker =
-                Some(dependencies.problem_message().unwrap_or_else(|| {
-                    let ids = metadata
-                        .depends_on
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("Dependencies {ids}. Resume explicitly to continue.")
-                }));
-        }
+        crate::task_dependencies::populate_dependency_blocker(base, &mut task.metadata);
     }
     let mut interactive_sessions = load_interactive_sessions(base)?;
     for task in &tasks {

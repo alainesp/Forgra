@@ -151,6 +151,7 @@ mod git_panel;
 mod harness_limits;
 mod interactive;
 mod interactive_sessions;
+mod why;
 use self::ask_chat::*;
 mod limit_forecast;
 mod markdown;

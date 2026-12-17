@@ -2467,7 +2467,9 @@ impl TuiApp {
                 {
                     tab.task_id = Some(task_id);
                 }
-                self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                if !self.is_active_diagnostic(task_key) {
+                    self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                }
                 self.request_workflow_refresh(false);
                 return;
             }
@@ -2612,7 +2614,9 @@ impl TuiApp {
                         active.pending_live_question = Some(question);
                     }
                 }
-                self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                if !self.is_active_diagnostic(task_key) {
+                    self.selected_task_card = Some(TaskCardSelection::Active(task_key));
+                }
                 self.request_workflow_refresh(false);
                 return;
             }

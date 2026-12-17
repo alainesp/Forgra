@@ -5866,7 +5866,7 @@ impl TuiApp {
         });
     }
 
-    fn dismiss_step_failure_dialog(&mut self) {
+    pub(in crate::tui) fn dismiss_step_failure_dialog(&mut self) {
         self.dismiss_task_step_dialog(TaskStepDialogKind::StepFailure);
     }
 

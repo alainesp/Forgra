@@ -215,6 +215,7 @@ pub struct HarnessExecutionWorkspace {
     pub(crate) catalog_root: Option<Utf8PathBuf>,
     /// Keep the native Codex thread for interactive follow-ups.
     pub retain_thread: bool,
+    pub(crate) diagnostic: bool,
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
@@ -231,6 +232,7 @@ impl HarnessExecutionWorkspace {
         Self {
             catalog_root: None,
             retain_thread: false,
+            diagnostic: false,
             acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,

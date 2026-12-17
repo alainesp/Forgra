@@ -43,7 +43,13 @@ impl TuiApp {
                 }
                 VisibleModalDialog::StepFailure => {
                     self.clear_transient_overlays();
-                    self.handle_step_failure_dialog_key(key);
+                    if key.code == KeyCode::Char('w') && key.modifiers.is_empty() {
+                        if self.launch_why(self.popup_why(), app_tx) {
+                            self.dismiss_step_failure_dialog();
+                        }
+                    } else {
+                        self.handle_step_failure_dialog_key(key);
+                    }
                     self.sync_modal_dialog_reveal_override();
                     return Ok(false);
                 }
@@ -579,6 +585,11 @@ impl TuiApp {
                 self.confirm_abort_selected_dashboard_task();
             }
             (MainView::Dashboard, KeyCode::Char('f')) => self.toggle_selected_dashboard_favorite(),
+            (MainView::Dashboard, KeyCode::Char('w')) => self.why_selected_card(false, app_tx),
+            (MainView::ArchivedTasks, KeyCode::Char('w')) => self.why_selected_card(true, app_tx),
+            (MainView::Queue, KeyCode::Char('w')) => {
+                self.launch_why(self.queue_why(), app_tx);
+            }
             (MainView::Dashboard, KeyCode::Char('r')) => {
                 self.resume_selected_dashboard_task(app_tx)
             }
@@ -938,7 +949,15 @@ impl TuiApp {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }
-                self.handle_step_failure_dialog_mouse_down(column, row);
+                if let Some((area, o)) = self.layout.why_popup
+                    && area.contains((column, row).into())
+                {
+                    if self.popup_why() == Some(o) && self.launch_why(Some(o), app_tx) {
+                        self.dismiss_step_failure_dialog();
+                    }
+                } else {
+                    self.handle_step_failure_dialog_mouse_down(column, row);
+                }
                 self.sync_modal_dialog_reveal_override();
                 Ok(Some(false))
             }
@@ -1853,6 +1872,9 @@ impl TuiApp {
                 self.selected_queue_item = index.min(self.queue_items.len().saturating_sub(1));
             }
             MainContentHitKind::QueueAction(action) => match action {
+                QueueAction::Why(o) => {
+                    self.launch_why(Some(o), app_tx);
+                }
                 QueueAction::Retry => self.retry_selected_queue_item(app_tx),
                 QueueAction::Confirm => {
                     self.confirm_selected_queue_item();

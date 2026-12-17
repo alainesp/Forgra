@@ -1822,6 +1822,12 @@ impl TuiApp {
             snapshot.action_run,
             hide_resume,
         );
+        if let Some(origin) =
+            crate::diagnostic::Origin::delivery(&snapshot.parent.metadata, &self.queue_items)
+                .or_else(|| crate::diagnostic::Origin::workflow(&snapshot.display.metadata))
+        {
+            actions.insert(0, DashboardCardAction::Why(origin));
+        }
         if let Some(action) = actions
             .iter_mut()
             .find(|action| matches!(action, DashboardCardAction::Favorite(_)))
@@ -2697,14 +2703,41 @@ impl TuiApp {
         self.open_selected_archived_task();
     }
 
+    pub(super) fn why_selected_card(
+        &mut self,
+        archived: bool,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let (cards, selected) = if archived {
+            (self.archived_task_cards(), self.archived_task_card)
+        } else {
+            (self.dashboard_cards(), self.selected_task_card)
+        };
+        let origin = cards
+            .iter()
+            .find(|c| Some(c.selection) == selected)
+            .and_then(|c| {
+                c.actions.iter().find_map(|a| match a {
+                    DashboardCardAction::Why(o) => Some(*o),
+                    _ => None,
+                })
+            });
+        self.launch_why(origin, tx);
+    }
+
     pub(super) fn activate_dashboard_card_action(
         &mut self,
         selection: TaskCardSelection,
         action: DashboardCardAction,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
-        self.selected_task_card = Some(selection);
+        if !matches!(action, DashboardCardAction::Why(_)) {
+            self.selected_task_card = Some(selection);
+        }
         match action {
+            DashboardCardAction::Why(o) => {
+                self.launch_why(Some(o), app_tx);
+            }
             DashboardCardAction::Favorite(_) => self.toggle_task_favorite_selection(selection),
             DashboardCardAction::Abort => match selection {
                 TaskCardSelection::Session(session_id) => {
@@ -2728,8 +2761,13 @@ impl TuiApp {
         action: DashboardCardAction,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
-        self.archived_task_card = Some(selection);
+        if !matches!(action, DashboardCardAction::Why(_)) {
+            self.archived_task_card = Some(selection);
+        }
         match action {
+            DashboardCardAction::Why(o) => {
+                self.launch_why(Some(o), app_tx);
+            }
             DashboardCardAction::Favorite(_) => self.toggle_task_favorite_selection(selection),
             DashboardCardAction::Abort => match selection {
                 TaskCardSelection::Session(session_id) => {
@@ -4544,6 +4582,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
             DashboardCardAction::Favorite(false) => "f",
             DashboardCardAction::Favorite(true) => "*",
             DashboardCardAction::Abort => "a",
+            DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "r",
             DashboardCardAction::Apply => "p",
             DashboardCardAction::Queue => "o",
@@ -4553,6 +4592,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
             DashboardCardAction::Favorite(false) => "☆",
             DashboardCardAction::Favorite(true) => "★",
             DashboardCardAction::Abort => "✕",
+            DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "↻",
             DashboardCardAction::Apply => "✓",
             DashboardCardAction::Queue => "▤",
@@ -4562,6 +4602,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
             DashboardCardAction::Favorite(false) => "",
             DashboardCardAction::Favorite(true) => "",
             DashboardCardAction::Abort => "󰜺",
+            DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "",
             DashboardCardAction::Apply => "",
             DashboardCardAction::Queue => "",
@@ -4574,6 +4615,7 @@ fn dashboard_action_label(action: DashboardCardAction) -> &'static str {
     match action {
         DashboardCardAction::Favorite(_) => "fav",
         DashboardCardAction::Abort => "abort",
+        DashboardCardAction::Why(_) => "Why",
         DashboardCardAction::Resume => "resume",
         DashboardCardAction::Apply => "apply",
         DashboardCardAction::Queue => "queue",
@@ -4584,7 +4626,9 @@ fn dashboard_action_label(action: DashboardCardAction) -> &'static str {
 fn dashboard_action_style(action: DashboardCardAction, palette: ThemePalette) -> Style {
     let bg = match action {
         DashboardCardAction::Abort | DashboardCardAction::Cleanup => palette.error,
-        DashboardCardAction::Apply | DashboardCardAction::Resume => palette.success,
+        DashboardCardAction::Why(_) | DashboardCardAction::Apply | DashboardCardAction::Resume => {
+            palette.success
+        }
         DashboardCardAction::Favorite(_) | DashboardCardAction::Queue => palette.warning,
     };
     Style::default()

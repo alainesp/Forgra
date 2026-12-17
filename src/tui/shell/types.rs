@@ -503,6 +503,7 @@ pub(in crate::tui) struct DialogAnchor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum DashboardCardAction {
+    Why(crate::diagnostic::Origin),
     Favorite(bool),
     Abort,
     Resume,
@@ -513,6 +514,7 @@ pub(in crate::tui) enum DashboardCardAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum QueueAction {
+    Why(crate::diagnostic::Origin),
     Retry,
     Confirm,
     Cancel,
@@ -829,6 +831,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) branch_picker_area: Option<Rect>,
     pub(in crate::tui) branch_picker_row_hits: Vec<BranchPickerRowHit>,
     pub(in crate::tui) confirmation_button_hits: Vec<ConfirmationButtonHit>,
+    pub(in crate::tui) why_popup: Option<(Rect, crate::diagnostic::Origin)>,
     pub(in crate::tui) step_failure_button_hits: Vec<StepFailureDialogButtonHit>,
     pub(in crate::tui) step_failure_body_hit: Option<DialogBodyHit>,
     pub(in crate::tui) completion_result_button_hits: Vec<CompletionResultDialogButtonHit>,

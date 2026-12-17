@@ -5850,7 +5850,7 @@ impl QueueExecutor {
             }
             Err(error) => {
                 item.status = QueueItemStatus::Blocked;
-                item.error = Some(format!("{error:#}"));
+                item.error = Some(format!("git commit failed: {error:#}"));
                 Err(error).with_context(|| "git commit failed; staged state is preserved")
             }
         }

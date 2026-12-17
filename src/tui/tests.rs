@@ -15207,6 +15207,357 @@ fn current_session_step_error_renders_failure_dialog_and_enter_opens_step_output
     ));
 }
 
+#[tokio::test]
+async fn why_popup_and_dashboard_preserve_selection_and_draft() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let (id, _) = write_step_error_task(
+        &root,
+        "test",
+        TaskStatus::Failed,
+        &[("implement", Some("token=verysecretvalue"))],
+    );
+    app.refresh_tasks();
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    app.enqueue_step_failure_dialog_for_task(id);
+    show_dashboard_for_modal(&mut app);
+    app.composer.prompt = "draft".into();
+    app.reveal_pending_modal_dialogs();
+    let mut catalog = crate::prompt_catalog::PromptCatalog::load_from_owner(&root).unwrap();
+    catalog
+        .save_override(
+            "tui.task.why",
+            "Explain carefully {{source_prompt}}".into(),
+            vec![],
+        )
+        .unwrap();
+    let before = fs::read(task_metadata_path(&task_root(&root, id))).unwrap();
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for width in [55, 100, 100] {
+            assert!(render_to_text(&mut app, width, 24).contains("Why"));
+        }
+    }
+    let (area, origin) = app.layout.why_popup.unwrap();
+    let mut passive = test_app(root.clone());
+    assert!(!passive.launch_why(Some(origin), &tx));
+    assert_passive_error(&passive);
+    assert_eq!(origin.pending(&root).unwrap(), None);
+    drop(passive);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        area.y,
+    ));
+    assert!(
+        app.pending_step_failure_dialog().is_none(),
+        "{:?}",
+        app.error_message
+    );
+    let ask = origin.pending(&root).unwrap().unwrap();
+    let m = ArtifactStore::open(&root, ask)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    assert!(m.title.starts_with("Why did"));
+    assert!(m.prompt.contains("Explain carefully"));
+    let manifest =
+        crate::launch_manifest::read_tui_launch_manifest(&task_root(&root, ask)).unwrap();
+    assert_eq!(
+        manifest.workflow_options().unwrap().diagnostic,
+        Some(origin)
+    );
+    assert!(crate::diagnostic::Origin::workflow(&m).is_none());
+    app.status_message = None;
+    assert!(m.prompt.contains("[unavailable]"));
+    assert!(!m.prompt.contains("verysecretvalue"));
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Recent(id)));
+    app.focus_pane = FocusPane::Main;
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(
+        app.status_message
+            .as_ref()
+            .unwrap()
+            .contains(&ask.to_string())
+    );
+    assert_eq!(app.composer.prompt, "draft");
+    let task_key = app.active_task_key_for_task_id(ask).unwrap();
+    let task_dir = task_root(&root, ask);
+    app.handle_task_event(
+        task_key,
+        TaskEvent::Started {
+            task_id: ask,
+            task_dir: task_dir.clone(),
+        },
+    );
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Recent(id)));
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Finished {
+        task_key,
+        result: Ok(crate::task_runner::TaskOutcome {
+            task_id: ask,
+            status: TaskStatus::Completed,
+            task_dir,
+        }),
+    }));
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Recent(id)));
+    drop(app);
+    let mut restarted = test_app(root.clone());
+    assert!(restarted.launch_why(Some(origin), &tx));
+    assert!(restarted.status_message.unwrap().contains(&ask.to_string()));
+    assert_eq!(
+        before,
+        fs::read(task_metadata_path(&task_root(&root, id))).unwrap()
+    );
+}
+
+#[test]
+fn why_direct_blocker_and_stale_checkout_projection() {
+    let (_temp, root) = temp_git_root();
+    let (id, _) = write_step_error_task(
+        &root,
+        "upstream",
+        TaskStatus::Failed,
+        &[(
+            "tests",
+            Some(r#"compiler failed {"token":"verysecretvalue"}"#),
+        )],
+    );
+    let blocker = ArtifactStore::open(&root, id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    crate::checkout_gate::register(&root, &blocker).unwrap();
+    let mut source = TaskMetadata::new("downstream", root.clone(), None, TaskKind::Workflow, 1);
+    source.status = TaskStatus::Blocked;
+    source.depends_on.push(id);
+    let source_store = ArtifactStore::create(&root, &source).unwrap();
+    crate::task_dependencies::populate_dependency_blocker(&root, &mut source);
+    let text = crate::diagnostic::evidence(&root, &source, None);
+    assert!(text.contains("compiler failed"));
+    assert!(!text.contains("verysecretvalue"));
+    let mut options = TaskOptions::default();
+    let origin = crate::diagnostic::Origin::workflow(&source).unwrap();
+    assert_eq!(origin.blocker, Some(id));
+    origin.validate(&root, &root).unwrap();
+    source.updated_at += time::Duration::seconds(1);
+    source_store.replace_metadata(&source).unwrap();
+    assert_eq!(crate::diagnostic::Origin::workflow(&source), Some(origin));
+    options.diagnostic = Some(origin);
+    let (task, _) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        &root,
+        "ask",
+        WorkflowInput {
+            user_prompt: "Why?".into(),
+            target: root.clone(),
+            input: None,
+            image_attachments: vec![],
+        },
+        1,
+        options,
+    )
+    .unwrap();
+    let store = ArtifactStore::open(&root, task.task_id).unwrap();
+    let mut ask = store.read_metadata().unwrap();
+    let mut projection = crate::checkout_gate::Projection::default();
+    assert_eq!(projection.wait(&root, &ask), None);
+    assert_eq!(origin.pending(&root).unwrap(), Some(task.task_id));
+    let (other, _) = write_step_error_task(
+        &root,
+        "unrelated",
+        TaskStatus::Failed,
+        &[("test", Some("failed"))],
+    );
+    let unrelated = ArtifactStore::open(&root, other)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    crate::checkout_gate::register(&root, &unrelated).unwrap();
+    assert_eq!(projection.wait(&root, &ask), None);
+    assert!(crate::checkout_gate::admit(&store, &ask, &TaskControl::default()).is_err());
+    assert!(
+        crate::checkout_gate::Projection::default()
+            .wait(&root, &ask)
+            .is_some()
+    );
+    for status in [
+        TaskStatus::Stopped,
+        TaskStatus::Blocked,
+        TaskStatus::Failed,
+        TaskStatus::Completed,
+    ] {
+        ask.status = status;
+        store.replace_metadata(&ask).unwrap();
+        assert!(crate::diagnostic::Origin::workflow(&ask).is_none());
+        assert_eq!(origin.pending(&root).unwrap(), None);
+    }
+}
+
+#[test]
+fn why_failed_test_evidence_and_new_execution() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_step_error_task(
+        &root,
+        "tests",
+        TaskStatus::Failed,
+        &[("tests", Some("failed"))],
+    );
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let result = json!({
+        "passed": false,
+        "summary": "failed",
+        "commands": [{
+            "command": ["cargo","test","--token","private-value"],
+            "success": false,
+            "status_code": 101,
+            "stderr": "compiler failed"
+        }]
+    });
+    store.write_artifact("tests", &result, &json!({})).unwrap();
+    let mut m = store.read_metadata().unwrap();
+    let text = crate::diagnostic::evidence(&root, &m, None);
+    assert!(
+        text.contains("cargo") && text.contains("101") && text.contains("compiler failed"),
+        "{text}"
+    );
+    assert!(!text.contains("private-value") && !text.contains("tests transcript"));
+    let previous = crate::diagnostic::Origin::workflow(&m).unwrap();
+    m.record_step_execution_start("tests", 2, OffsetDateTime::now_utc());
+    assert_ne!(crate::diagnostic::Origin::workflow(&m), Some(previous));
+    for status in [
+        TaskStatus::Stopped,
+        TaskStatus::WaitingForUser,
+        TaskStatus::WaitingForDependencies,
+        TaskStatus::Completed,
+    ] {
+        m.status = status;
+        assert!(crate::diagnostic::Origin::workflow(&m).is_none());
+    }
+}
+
+#[test]
+fn why_grouped_child_and_parent_delivery() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Failed,
+        TaskStatus::Completed,
+        TaskStatus::Failed,
+    );
+    let child = second.metadata.id;
+    let group = parent.metadata.id;
+    app.recent_tasks = vec![parent, first, second];
+    for expected in [child, group] {
+        if expected == group {
+            app.queue_items = vec![write_task_delivery_queue_item(
+                &root,
+                group,
+                QueueItemStatus::Conflict,
+            )];
+        }
+        let _guard = super::guarded_fs::forbid_io();
+        for width in [95, 140, 140] {
+            render_to_buffer(&mut app, width, 32);
+            main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                matches!(
+                    kind,
+                    MainContentHitKind::DashboardAction {
+                        action: DashboardCardAction::Why(o), ..
+                    } if o.source == expected
+                )
+            });
+        }
+    }
+}
+
+#[test]
+fn why_queue_eligibility_and_evidence() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let run = persist_dashboard_recent_task(
+        &root,
+        dashboard_recent_task(&root, "fail", TaskStatus::Completed),
+    );
+    let mut item =
+        write_task_delivery_queue_item(&root, run.metadata.id, QueueItemStatus::Conflict);
+    item.ai_conflict_recovery_conflicted_paths
+        .push("lib.rs".into());
+    assert!(crate::diagnostic::evidence(&root, &run.metadata, Some(&item)).contains("lib.rs"));
+    let mut push = item.clone();
+    push.kind = QueueItemKind::RemotePush {
+        task_id: run.metadata.id,
+        apply_item_id: item.id,
+        target: serde_json::from_value(
+            serde_json::json!({"commit":"abc","source_ref":"refs/heads/main"}),
+        )
+        .unwrap(),
+    };
+    assert!(
+        crate::diagnostic::evidence(&root, &run.metadata, Some(&push))
+            .contains("push failed after commit")
+    );
+    app.recent_tasks = vec![run];
+    app.recent_tasks[0].metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(24);
+    app.queue_items = vec![push];
+    for view in [MainView::ArchivedTasks, MainView::Queue] {
+        app.open_core_tab(view);
+        let _guard = super::guarded_fs::forbid_io();
+        for width in [80, 140, 140] {
+            let text = render_to_text(&mut app, width, 32);
+            assert!(text.contains("Why"), "{text}");
+        }
+    }
+    let mut publication = item.clone();
+    publication.phase = QueuePhase::RunningGit;
+    publication.error = Some("git push failed: rejected".into());
+    let snapshot = |item: &QueueItem| {
+        crate::diagnostic::evidence(&root, &app.recent_tasks[0].metadata, Some(item))
+    };
+    assert!(snapshot(&publication).contains("push failed after commit"));
+    publication.phase = QueuePhase::Committing;
+    publication.error = Some("saving metadata failed".into());
+    assert!(!snapshot(&publication).contains("Commit failed"));
+    publication.error = Some("replay failed: git commit failed; staged state is preserved".into());
+    assert!(snapshot(&publication).contains("Commit failed"));
+    let mut newer = item.clone();
+    newer.id = uuid::Uuid::new_v4();
+    newer.created_at += time::Duration::seconds(1);
+    newer.status = QueueItemStatus::Succeeded;
+    QueueStore::new(root.clone()).write_item(&newer).unwrap();
+    app.queue_items = vec![item, newer];
+    let old = app.queue_why().unwrap();
+    old.validate(&root, &root).unwrap();
+    let retried = update_task_delivery_queue_item_status(
+        &root,
+        old.item.unwrap(),
+        QueueItemStatus::Succeeded,
+    );
+    assert!(old.validate(&root, &root).is_err());
+    assert_eq!(retried.status, QueueItemStatus::Succeeded);
+    for status in [
+        QueueItemStatus::Failed,
+        QueueItemStatus::Conflict,
+        QueueItemStatus::Blocked,
+        QueueItemStatus::Interrupted,
+    ] {
+        app.queue_items[0].status = status;
+        assert!(app.queue_why().is_some());
+    }
+    for status in [
+        QueueItemStatus::Succeeded,
+        QueueItemStatus::ConfirmationRequired,
+        QueueItemStatus::WaitingForUser,
+    ] {
+        app.queue_items[0].status = status;
+        assert!(app.queue_why().is_none());
+    }
+}
+
 #[test]
 fn step_failure_dialog_button_focus_right_enter_dismisses_default_enter_opens_output() {
     let (_temp, root) = temp_root();

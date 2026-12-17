@@ -384,6 +384,10 @@ impl TuiApp {
             terminal_size,
             registration.detached,
         );
+        active.diagnostic = registration
+            .manifest
+            .workflow_options()
+            .is_some_and(|options| options.diagnostic.is_some());
         active.serial_predecessors = registration.serial_predecessors;
         self.active_tasks.insert(registration.task_key, active);
         self.register_pending_launch_requests(

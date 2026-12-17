@@ -6,6 +6,20 @@ impl TuiApp {
             return;
         };
         match &popover {
+            SettingsPopover::ReviewEffort { selected } => {
+                let entries = crate::harness_config::ReviewReworkEffort::ALL
+                    .map(|impact| impact.label().to_owned());
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Review rework effort",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ReviewEffortOption,
+                    },
+                );
+            }
             SettingsPopover::ReviewImpact { selected } => {
                 let entries = REVIEW_IMPACTS.map(|impact| format!("{impact:?}"));
                 self.render_settings_list_popover(
@@ -229,7 +243,7 @@ impl TuiApp {
     ) -> Rect {
         let anchor = if matches!(
             self.settings.popover,
-            Some(SettingsPopover::ReviewImpact { .. })
+            Some(SettingsPopover::ReviewImpact { .. } | SettingsPopover::ReviewEffort { .. })
         ) {
             self.review_impact_anchor()
         } else {
@@ -242,6 +256,15 @@ impl TuiApp {
     }
 
     fn review_impact_anchor(&self) -> Option<Rect> {
+        let effort = matches!(
+            self.settings.popover,
+            Some(SettingsPopover::ReviewEffort { .. })
+        );
+        let action = if effort {
+            SettingsAction::ReviewEffort
+        } else {
+            SettingsAction::MinimumReviewImpact
+        };
         let tab_id = self.active_pane_tab_id()?;
         let mut row = self
             .layout
@@ -252,11 +275,15 @@ impl TuiApp {
                     && hit.tab_id == tab_id
                     && matches!(
                         hit.kind,
-                        MainContentHitKind::SettingsAction(SettingsAction::MinimumReviewImpact)
+                        MainContentHitKind::SettingsAction(a) if a==action
                     )
             })?
             .area;
-        let offset = display_width(super::render::REVIEW_IMPACT_PREFIX);
+        let offset = display_width(if effort {
+            "Review rework effort  "
+        } else {
+            super::render::REVIEW_IMPACT_PREFIX
+        });
         if offset < usize::from(row.width) {
             row.x += offset as u16;
             row.width -= offset as u16;

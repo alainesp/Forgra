@@ -3,7 +3,7 @@ use super::{
     is_antigravity_default_model, normalized_string, push_unique,
 };
 
-const EFFORTS: &[&str] = &["Low", "Medium", "High", "XHigh", "Max", "Thinking"];
+const EFFORTS: &[&str] = &["Low", "Medium", "High", "XHigh", "Max", "Ultra", "Thinking"];
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
 pub(crate) const OBSERVED_MODELS: &str = "\

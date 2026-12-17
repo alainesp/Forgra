@@ -149,3 +149,9 @@ Inspect evidence in this order:
 7. For fixture failures, inspect the recorded arguments, working directory and prompt.
 
 Do not fix only the fake. When fake and real Codex differ, first make the production path correctly handle observed output, then align deterministic fixtures.
+
+## Review repair effort
+
+Review repair records keep the selection source, original Implement baseline, model and decision reason. The Implement execution links to the numbered repair. Retries reuse the decision. A changed model triggers a fresh Auto calculation. An unavailable manual level prompts for Auto or an available level without adding the answer to the implementation prompt.
+
+The invocation audit records the request separately from provider evidence. Codex still needs turn-specific confirmation. Antigravity uses its reported active selection when available, including for an implicit original effort. Missing evidence displays as Unconfirmed.

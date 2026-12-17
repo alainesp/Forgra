@@ -20,6 +20,8 @@ pub struct PlanRevision {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRework {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReviewEffortDecision>,
     pub index: usize,
     pub review_step: String,
     pub implement_step: String,
@@ -82,6 +84,7 @@ pub enum StepUserAnswerKind {
     #[default]
     Clarification,
     TerminalControl,
+    ReviewEffort,
     ResolverClarification,
 }
 

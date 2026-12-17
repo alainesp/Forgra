@@ -393,6 +393,17 @@ impl TuiApp {
                 Span::styled("  ", style),
                 Span::styled(dashboard_max_age_label(self), style),
             ]),
+            SettingsAction::ReviewEffort => Line::styled(
+                format!(
+                    "Review rework effort  {}",
+                    self.forgra_config
+                        .review
+                        .rework_effort
+                        .unwrap_or_default()
+                        .label()
+                ),
+                style,
+            ),
             SettingsAction::MinimumReviewImpact => Line::styled(
                 format!(
                     "{REVIEW_IMPACT_PREFIX}{:?}  Findings below the minimum are optional.",

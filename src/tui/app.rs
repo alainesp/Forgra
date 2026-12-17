@@ -334,6 +334,7 @@ impl TuiApp {
         let worktree_snapshot = WorktreeSnapshot::default();
         let onboarding = (!config.onboarding.completed_v1()).then(|| {
             OnboardingWizard::new(&base_dir, None)
+                .with_effort(forgra_config.review.rework_effort)
                 .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact)
         });
         let restored_workspace = restore_workspace_state(

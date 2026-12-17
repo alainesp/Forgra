@@ -7366,6 +7366,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::MaxActiveTasks,
         SettingsAction::DashboardTaskAge,
         SettingsAction::MinimumReviewImpact,
+        SettingsAction::ReviewEffort,
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
     ];
@@ -11777,6 +11778,126 @@ fn ordinary_user_question_preserves_block_action_words() {
 }
 
 #[test]
+fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
+    use crate::task_runner::review_effort::ReviewEffortContext;
+    let (_temp, root) = temp_root();
+    let mut run = reworkable_review_blocked_task(&root);
+    let meta = &mut run.metadata;
+    let mut step = meta
+        .graph
+        .as_ref()
+        .unwrap()
+        .step("implement")
+        .unwrap()
+        .clone();
+    step.harness = HarnessKind::FakeAntigravity;
+    meta.runtime_options
+        .get_or_insert_default()
+        .review_rework_effort = crate::harness_config::ReviewReworkEffort::Adaptive;
+    let mut audit = dashboard_harness_invocation_audit(
+        "implement",
+        1,
+        HarnessInvocationStatus::Completed,
+        "Gemini 4 Neon (Medium)",
+        StepUsageMetrics::default(),
+    );
+    audit.harness = step.harness;
+    audit.requested_model = None;
+    audit.actual.as_mut().unwrap().effort = Some("Medium".into());
+    let now = OffsetDateTime::UNIX_EPOCH;
+    meta.record_step_execution_start("implement", 10, now);
+    meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
+    let context = |meta: &TaskMetadata| {
+        ReviewEffortContext::new(
+            meta,
+            "review",
+            &step,
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    let review = serde_json::from_value(
+        json!({"blockers":[{"impact":"high","issue":"A"},{"impact":"high","issue":"B"}]}),
+    )
+    .unwrap();
+    audit.requested_model = Some("Gemini 4 Neon".into());
+    meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
+    let default = context(meta);
+    assert!(default.levels.is_empty());
+    assert_eq!(default.resolve(&review, &[0, 1], None).requested, None);
+    audit.requested_model = None;
+    meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
+    let first = context(meta).resolve(&review, &[0, 1], None);
+    assert_eq!(first.requested.as_deref(), Some("High"));
+    meta.record_step_execution_start("implement", 11, now);
+    let exec = meta.step_executions.last_mut().unwrap();
+    exec.review_effort = Some(Box::new(first));
+    exec.completed_at = Some(now);
+    audit.requested_effort = Some("High".into());
+    audit.actual = None;
+    exec.invocation = Some(Box::new((&audit).into()));
+    assert_eq!(
+        super::tasks::review_effort_details(exec).unwrap(),
+        "Adaptive · 2 High · Requested High · Unconfirmed"
+    );
+    exec.invocation.as_mut().unwrap().actual_effort = Some("Medium".into());
+    assert!(
+        super::tasks::review_effort_details(exec)
+            .unwrap()
+            .ends_with("Requested High · Confirmed Medium")
+    );
+    meta.record_step_execution_start("implement", 12, now);
+    meta.step_executions.last_mut().unwrap().completed_at = Some(now);
+    assert_eq!(
+        context(meta)
+            .resolve(&review, &[0], None)
+            .requested
+            .as_deref(),
+        Some("XHigh")
+    );
+}
+#[test]
+fn review_effort_picker_cold_warm_and_dismissal() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers":[{"impact":"high","issue":"one"},{"impact":"high","issue":"two"}]}),
+    );
+    let (mut app, tx, log) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap();
+    };
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        render_to_text(&mut app, 110, 34);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(render_to_text(&mut app, 110, 34).contains("Rework effort"));
+        press(&mut app, KeyCode::Esc);
+        render_to_text(&mut app, 46, 19);
+        let rect = app
+            .layout
+            .approval_body_hit
+            .as_ref()
+            .unwrap()
+            .effort_button
+            .unwrap();
+        assert!(app.handle_review_checkbox_mouse_down(rect.x, rect.y));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.user_question_state
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .picker
+                .is_none()
+        );
+    }
+}
+#[test]
 fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     let (_temp, root) = temp_root();
     let long = format!("First high {}\nsecond line", "wrapped issue ".repeat(35));
@@ -11811,8 +11932,12 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
             }
         }
         let second = text_position(&buffer, "Second high").unwrap().1;
-        let medium = text_position(&buffer, "Medium defect").unwrap().1;
-        let low = text_position(&buffer, "Low defect").unwrap().1;
+        let medium = text_position(&buffer, "Medium defect")
+            .unwrap_or_else(|| panic!("{text}"))
+            .1;
+        let low = text_position(&buffer, "Low defect")
+            .unwrap_or_else(|| panic!("{text}"))
+            .1;
         assert_eq!(second, continuation.1 + 2);
         assert_eq!(medium, second + 2);
         assert_eq!(low, medium + 2);
@@ -11885,6 +12010,9 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
         press(&mut app, KeyCode::Char(key));
         assert!(app.plan_approval_feedback.is_none());
     }
+    press(&mut app, KeyCode::Char('F'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('r'));
     let feedback = render_to_text(&mut app, 100, 32);
     assert!(feedback.contains("2 of 4 selected"));
@@ -11909,6 +12037,7 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     let record = store.latest_review_rework("implement").unwrap().unwrap();
     assert_eq!(record.review, original);
     assert_eq!(record.selected_indices, Some(vec![3, 0]));
+    assert_eq!(record.effort.unwrap().requested.as_deref(), Some("low"));
     assert_eq!(
         record.feedback,
         "[HIGH] Second high\n[LOW] Low defect\nnote"
@@ -12116,6 +12245,9 @@ fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
             .unwrap();
     };
     render_to_text(&mut app, 100, 30);
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Enter);
     app.handle_user_question_paste("keep this note");
@@ -12133,6 +12265,7 @@ fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
     press(&mut app, KeyCode::Enter);
     let record = store.latest_review_rework("implement").unwrap().unwrap();
     assert_eq!(record.selected_indices, Some(vec![1]));
+    assert_eq!(record.effort.unwrap().requested.as_deref(), Some("low"));
     assert_eq!(record.feedback, "[HIGH] second\nkeep this note");
 }
 
@@ -12571,6 +12704,10 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
         invalidated: false,
     });
     app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::ReviewEffort);
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        app.handle_settings_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
     app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReviewImpact);
     for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
         app.handle_settings_key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -12610,6 +12747,10 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
         hit.area.x,
         hit.area.y,
     ));
+    assert_eq!(
+        test_app(root.clone()).forgra_config.review.rework_effort,
+        Some(crate::harness_config::ReviewReworkEffort::Adaptive)
+    );
     assert_eq!(
         test_app(root).forgra_config.review.minimum_impact,
         crate::workflows::types::ReviewImpact::Low
@@ -18784,6 +18925,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence: 1,
             execution_dir: "01-plan".to_owned(),
@@ -18796,6 +18939,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence: 2,
             execution_dir: "02-implement".to_owned(),
@@ -18808,6 +18953,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence: 3,
             execution_dir: "03-tests".to_owned(),
@@ -18820,6 +18967,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence: 4,
             execution_dir: "04-implement".to_owned(),
@@ -18977,6 +19126,8 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     }];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence: 1,
             execution_dir: "01-review".to_owned(),
@@ -18989,6 +19140,8 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence: 2,
             execution_dir: "02-review-conflict-resolution".to_owned(),
@@ -31136,6 +31289,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
             KeyCode::BackTab,
             KeyCode::Tab,
             KeyCode::Tab,
+            KeyCode::Tab,
         ] {
             app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
                 .unwrap();
@@ -31260,8 +31414,13 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     let wizard = app.onboarding.as_mut().unwrap();
     assert_eq!(wizard.max_active, Some(1));
     assert_eq!(wizard.minimum, ReviewImpact::High);
+    assert_eq!(
+        wizard.effort,
+        crate::harness_config::ReviewReworkEffort::Adaptive
+    );
     wizard.max_active = None;
     wizard.minimum = ReviewImpact::Low;
+    wizard.effort = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
     let mut newer: serde_json::Value = serde_json::from_slice(&fs::read(&tui).unwrap()).unwrap();
     newer["workflow_overrides"]["plan_implement_review"]["tests"]["commands"] = json!([["newer"]]);
     fs::write(&tui, newer.to_string()).unwrap();
@@ -31277,6 +31436,7 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
         json!([["newer"]])
     );
     let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(config["review"]["rework_effort"], "always_higher");
     assert_eq!(config["queue"]["tests"], json!([["delivery"]]));
     assert_eq!(config["automation"]["max_active_tasks"], 123);
     drop(app);
@@ -31285,10 +31445,19 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     app.start_onboarding_from_settings();
     let wizard = app.onboarding.as_mut().unwrap();
     assert_eq!(wizard.minimum, ReviewImpact::Low);
+    assert_eq!(
+        wizard.effort,
+        crate::harness_config::ReviewReworkEffort::AlwaysHigher
+    );
+    wizard.effort = crate::harness_config::ReviewReworkEffort::Same;
     assert_eq!(wizard.max_active, None);
     wizard.max_active = Some(1);
     wizard.minimum = ReviewImpact::High;
     app.skip_onboarding();
+    assert_eq!(
+        app.forgra_config.review.rework_effort,
+        Some(crate::harness_config::ReviewReworkEffort::AlwaysHigher)
+    );
     assert_eq!(app.max_active_tasks_config, None);
     assert_eq!(app.forgra_config.review.minimum_impact, ReviewImpact::Low);
 }

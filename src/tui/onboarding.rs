@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::harness_config::ForgraConfig;
+use crate::harness_config::ReviewReworkEffort;
 use crate::task_tests::{
     DEFAULT_TEST_TIMEOUT, TestCommandProgress, TestFailurePolicy, TestRunOptions, run_test_commands,
 };
@@ -69,6 +70,7 @@ pub(super) enum OnboardingSetupFocus {
     Harnesses,
     MaxActive,
     Review,
+    Effort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +280,7 @@ enum CommandSource {
 #[derive(Debug, Clone)]
 pub(super) struct OnboardingWizard {
     pub(super) max_active: Option<usize>,
+    pub(super) effort: ReviewReworkEffort,
     pub(super) minimum: ReviewImpact,
     cpu_limit: usize,
     git_request: Option<u64>,
@@ -335,6 +338,7 @@ impl OnboardingWizard {
         let mut wizard = Self {
             max_active: None,
             minimum: ReviewImpact::default(),
+            effort: ReviewReworkEffort::Adaptive,
             cpu_limit: crate::runtime_config::available_cpus(),
             git_request: None,
             git: OnboardingGit::Pending,
@@ -448,6 +452,10 @@ impl OnboardingWizard {
         })
     }
 
+    pub(super) fn with_effort(mut self, value: Option<ReviewReworkEffort>) -> Self {
+        self.effort = value.unwrap_or(ReviewReworkEffort::Adaptive);
+        self
+    }
     pub(super) fn with_settings(
         mut self,
         max_active: Option<usize>,
@@ -465,7 +473,7 @@ impl OnboardingWizard {
 
     fn move_focus(&mut self, delta: isize) {
         use OnboardingSetupFocus::*;
-        let order = [Automation, Harnesses, MaxActive, Review];
+        let order = [Automation, Harnesses, MaxActive, Review, Effort];
         self.setup_focus = order[offset_index(self.setup_focus as usize, order.len(), delta)];
     }
 
@@ -485,6 +493,9 @@ impl OnboardingWizard {
                         .saturating_add_signed(delta)
                         .clamp(1, self.cpu_limit),
                 )
+            }
+            OnboardingSetupFocus::Effort => {
+                self.effort = ReviewReworkEffort::ALL[offset_index(self.effort as usize, 3, delta)]
             }
             OnboardingSetupFocus::Review => {
                 let values = [ReviewImpact::Low, ReviewImpact::Medium, ReviewImpact::High];
@@ -980,10 +991,14 @@ impl TuiApp {
             onboarding.cancel_pending_tokens();
         }
         self.onboarding = Some(
-            OnboardingWizard::new(&self.base_dir, self.doctor_report.as_ref()).with_settings(
-                self.max_active_tasks_config,
-                self.forgra_config.review.minimum_impact,
-            ),
+            OnboardingWizard::new(&self.base_dir, self.doctor_report.as_ref())
+                .with_effort(Some(
+                    self.forgra_config.review.rework_effort.unwrap_or_default(),
+                ))
+                .with_settings(
+                    self.max_active_tasks_config,
+                    self.forgra_config.review.minimum_impact,
+                ),
         );
         if let Some(tx) = self.runtime_tx.clone()
             && tokio::runtime::Handle::try_current().is_ok()
@@ -1070,6 +1085,9 @@ impl TuiApp {
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
                         OnboardingSetupFocus::Review => {
                             onboarding.minimum = ReviewImpact::default()
+                        }
+                        OnboardingSetupFocus::Effort => {
+                            onboarding.effort = ReviewReworkEffort::Adaptive
                         }
                         OnboardingSetupFocus::Automation => {}
                     },
@@ -1451,6 +1469,7 @@ impl TuiApp {
             || !commands.is_empty())
         .then_some(commands);
         let minimum = onboarding.minimum;
+        let effort = onboarding.effort;
         let previous_review = apply_onboarding_config(
             &self.state_dir,
             &enabled_harnesses,
@@ -1458,7 +1477,7 @@ impl TuiApp {
             approval_policy,
             commands,
             onboarding.detection_result.environment_setup.as_ref(),
-            Some(minimum),
+            Some((minimum, effort)),
         )
         .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
         self.invalidate_pending_project_refresh();
@@ -1498,7 +1517,7 @@ impl TuiApp {
         .map_err(|error| {
             match crate::harness_config::restore_onboarding_review(
                 &self.state_dir,
-                minimum,
+                (minimum, effort),
                 previous_review,
             ) {
                 Ok(()) => error,
@@ -1561,8 +1580,9 @@ impl TuiApp {
                         body_lines.len() - 3 - onboarding.harnesses.len()
                             + onboarding.selected_harness
                     }
-                    OnboardingSetupFocus::MaxActive => body_lines.len() - 2,
-                    OnboardingSetupFocus::Review => body_lines.len() - 1,
+                    OnboardingSetupFocus::MaxActive => body_lines.len() - 3,
+                    OnboardingSetupFocus::Review => body_lines.len() - 2,
+                    OnboardingSetupFocus::Effort => body_lines.len() - 1,
                 };
                 onboarding.body_scroll = onboarding.body_scroll.clamp(
                     (row + 1).saturating_sub(usize::from(layout.body_viewport_height.max(1))),
@@ -1623,6 +1643,7 @@ impl TuiApp {
                     OnboardingSetupFocus::Automation => "[Arrows Mode] ",
                     OnboardingSetupFocus::Harnesses => "[Arrows] [Space Toggle] [P Primary] ",
                     OnboardingSetupFocus::MaxActive => "[Arrows Count] [Space Default] ",
+                    OnboardingSetupFocus::Effort => "[Arrows Effort] [Space Default] ",
                     OnboardingSetupFocus::Review => "[Arrows Impact] [Space Default] ",
                 };
                 spans.push(Span::styled(hint, muted));
@@ -1824,6 +1845,11 @@ impl TuiApp {
                 OnboardingSetupFocus::Review,
                 "Minimum review impact",
                 format!("{:?}", onboarding.minimum),
+            ),
+            (
+                OnboardingSetupFocus::Effort,
+                "Review rework effort",
+                onboarding.effort.label().to_string(),
             ),
         ] {
             let selected = focus == onboarding.setup_focus;

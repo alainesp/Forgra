@@ -46,7 +46,7 @@ pub(in crate::tui) struct SettingsActionDescriptor {
     pub(in crate::tui) slot: SettingsActionSlot,
 }
 
-const SETTINGS_ACTION_DESCRIPTORS: [SettingsActionDescriptor; 5] = [
+const SETTINGS_ACTION_DESCRIPTORS: [SettingsActionDescriptor; 6] = [
     SettingsActionDescriptor {
         action: SettingsAction::MaxActiveTasks,
         visual_row: 0,
@@ -63,13 +63,18 @@ const SETTINGS_ACTION_DESCRIPTORS: [SettingsActionDescriptor; 5] = [
         slot: SettingsActionSlot::Full,
     },
     SettingsActionDescriptor {
-        action: SettingsAction::RerunOnboarding,
+        action: SettingsAction::ReviewEffort,
         visual_row: 3,
+        slot: SettingsActionSlot::Full,
+    },
+    SettingsActionDescriptor {
+        action: SettingsAction::RerunOnboarding,
+        visual_row: 4,
         slot: SettingsActionSlot::Left,
     },
     SettingsActionDescriptor {
         action: SettingsAction::LabelDefinitions,
-        visual_row: 3,
+        visual_row: 4,
         slot: SettingsActionSlot::Right,
     },
 ];

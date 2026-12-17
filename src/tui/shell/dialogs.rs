@@ -3667,6 +3667,8 @@ pub(in crate::tui) fn render_user_question_dialog(
         state.approval_body_scroll
     });
     let approval_body = (max_scroll > 0).then(|| ApprovalBodyHit {
+        effort_button: None,
+        effort_rows: Vec::new(),
         key: question.key.clone(),
         task_id: question.task_id,
         step_id: question.step_id.clone(),
@@ -4825,48 +4827,62 @@ pub(in crate::tui) fn render_approval_dialog(
         .min(area.width);
     let show_question = approval_dialog_shows_footer_question(question);
     let checklist = review_checklist(question);
-    let (popup, (body, review_checkbox_rows, button_rows, footer_height)) = fit_reading(
+    let measure = |width: u16| {
+        let inner_width = width.saturating_sub(2).max(1);
+        let content_width = inner_width
+            .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
+            .max(1);
+        let (body, review_checkbox_rows) =
+            approval_dialog_body(question, content_width, palette, state.as_deref());
+
+        let button_rows = if checklist.is_some() && feedback.is_none() {
+            wrapped_approval_buttons(question, content_width)
+        } else {
+            Vec::new()
+        };
+        let extra = button_rows.len().saturating_sub(1) as u16;
+        let footer_height =
+            approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
+        let wrapped_body_row_count = body.row_count();
+        let desired_height = u16::try_from(wrapped_body_row_count)
+            .unwrap_or(u16::MAX)
+            .saturating_add(footer_height)
+            .saturating_add(2)
+            .saturating_add(APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN.saturating_mul(2));
+        let available_height = area
+            .height
+            .saturating_sub(4)
+            .clamp(1, APPROVAL_DIALOG_MAX_HEIGHT);
+        let height = desired_height.min(available_height);
+        Reading {
+            rows: wrapped_body_row_count,
+            chrome: footer_height + 4,
+            baseline: height,
+            title: 0,
+            model: (body, review_checkbox_rows, button_rows, footer_height),
+            progress: |(body, ..), n| body_progress(body, n),
+        }
+    };
+    let mut layout = fit_reading(
         area,
         width,
         APPROVAL_DIALOG_MIN_WIDTH,
         anchor.as_ref(),
-        |width| {
-            let inner_width = width.saturating_sub(2).max(1);
-            let content_width = inner_width
-                .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
-                .max(1);
-            let (body, review_checkbox_rows) =
-                approval_dialog_body(question, content_width, palette, state.as_deref());
-
-            let button_rows = if checklist.is_some() && feedback.is_none() {
-                wrapped_approval_buttons(question, content_width)
-            } else {
-                Vec::new()
-            };
-            let extra = button_rows.len().saturating_sub(1) as u16;
-            let footer_height =
-                approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
-            let wrapped_body_row_count = body.row_count();
-            let desired_height = u16::try_from(wrapped_body_row_count)
-                .unwrap_or(u16::MAX)
-                .saturating_add(footer_height)
-                .saturating_add(2)
-                .saturating_add(APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN.saturating_mul(2));
-            let available_height = area
-                .height
-                .saturating_sub(4)
-                .clamp(1, APPROVAL_DIALOG_MAX_HEIGHT);
-            let height = desired_height.min(available_height);
-            Reading {
-                rows: wrapped_body_row_count,
-                chrome: footer_height + 4,
-                baseline: height,
-                title: 0,
-                model: (body, review_checkbox_rows, button_rows, footer_height),
-                progress: |(body, ..), n| body_progress(body, n),
-            }
-        },
+        measure,
     );
+    // Keep all findings visible if anchoring alone would force the checklist to scroll.
+    if checklist.is_some()
+        && anchor.is_some()
+        && layout.1.0.row_count() + usize::from(layout.1.3) + 4 > usize::from(layout.0.height)
+    {
+        let centered = fit_reading(area, width, APPROVAL_DIALOG_MIN_WIDTH, None, measure);
+        if centered.1.0.row_count() + usize::from(centered.1.3) + 4
+            <= usize::from(centered.0.height)
+        {
+            layout = centered;
+        }
+    }
+    let (popup, (body, review_checkbox_rows, button_rows, footer_height)) = layout;
     let wrapped_body_row_count = body.row_count();
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
@@ -4926,7 +4942,38 @@ pub(in crate::tui) fn render_approval_dialog(
     if let Some(bottom) = bottom {
         border = border.title_bottom(bottom);
     }
+    let effort_button = state.as_deref().and_then(|s| s.review.as_ref()).map(|d| {
+        let auto = d
+            .recommendation()
+            .and_then(|v| v.requested)
+            .unwrap_or_else(|| "Provider".into());
+        let value = d.effort.as_deref().map_or_else(
+            || format!("Auto · {}", review_effort_label(&auto)),
+            |s| review_effort_label(s).to_owned(),
+        );
+        let mut label = format!("Effort [{value} ▾]");
+        if title.width() + label.chars().count() + 4 > usize::from(popup.width) {
+            label = "[F ▾]".into();
+        }
+        let width = (label.chars().count() as u16).min(popup.width.saturating_sub(2));
+        (
+            Rect::new(
+                popup.right().saturating_sub(width + 1),
+                if title.width() + usize::from(width) + 2 > usize::from(popup.width) {
+                    popup.bottom().saturating_sub(1)
+                } else {
+                    popup.y
+                },
+                width,
+                1,
+            ),
+            label,
+        )
+    });
     frame.render_widget(border.title(title), popup);
+    if let Some((rect, label)) = &effort_button {
+        frame.render_widget(Span::styled(label.as_str(), palette.text_style()), *rect);
+    }
     render_selectable_body(
         frame,
         chunks[0],
@@ -4941,7 +4988,9 @@ pub(in crate::tui) fn render_approval_dialog(
         width: inner.width,
         height: body_layout.body_area.height,
     };
-    let approval_body = Some(ApprovalBodyHit {
+    let mut approval_body = Some(ApprovalBodyHit {
+        effort_button: effort_button.map(|v| v.0),
+        effort_rows: Vec::new(),
         key: question.key.clone(),
         task_id: question.task_id,
         step_id: question.step_id.clone(),
@@ -5068,6 +5117,79 @@ pub(in crate::tui) fn render_approval_dialog(
             frame.render_widget(Span::styled(label, style), area);
             approval_buttons.push(ApprovalButtonHit { button, area });
             x = area.right().saturating_add(gap);
+        }
+    }
+    if let Some(d) = state.as_deref().and_then(|s| s.review.as_ref())
+        && let Some(selected) = d.picker
+        && let Some(hit) = approval_body.as_mut()
+    {
+        let recommendation = d.recommendation();
+        let auto = recommendation
+            .as_ref()
+            .and_then(|v| v.requested.as_deref())
+            .map_or("Provider", review_effort_label);
+        let reason = if d.levels().is_empty() {
+            "Provider managed or unavailable".into()
+        } else if let Some(v) = &recommendation {
+            format!(
+                "{} · {} → {auto}",
+                v.reason,
+                v.baseline
+                    .as_deref()
+                    .map_or("Provider", review_effort_label)
+            )
+        } else {
+            "Unavailable".into()
+        };
+        let w = area.width.min(42);
+        let h = area.height.min(d.levels().len() as u16 + 4);
+        let menu = Rect::new(
+            popup.right().saturating_sub(w).max(area.x),
+            (popup.y + 1).min(area.bottom().saturating_sub(h)),
+            w,
+            h,
+        );
+        frame.render_widget(ratatui::widgets::Clear, menu);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Rework effort "),
+            menu,
+        );
+        let visible = usize::from(h.saturating_sub(3)).max(1);
+        let start = (selected + 1).saturating_sub(visible);
+        let mut y = menu.y + 1;
+        for (i, label) in std::iter::once(format!("Auto · {auto}"))
+            .chain(d.levels().iter().map(|v| review_effort_label(v).to_owned()))
+            .enumerate()
+            .skip(start)
+            .take(visible)
+        {
+            if y >= menu.bottom().saturating_sub(1) {
+                break;
+            }
+            let rect = Rect::new(menu.x + 1, y, w.saturating_sub(2), 1);
+            let style = if i == selected {
+                palette.selection_style()
+            } else {
+                palette.text_style()
+            };
+            frame.render_widget(
+                Span::styled(
+                    format!("{} {label}", if i == selected { "●" } else { " " }),
+                    style,
+                ),
+                rect,
+            );
+            hit.effort_rows.push((rect, i));
+            y += 1;
+            if i == 0 && y < menu.bottom().saturating_sub(1) {
+                frame.render_widget(
+                    Span::styled(reason.clone(), palette.muted_style()),
+                    Rect { y, ..rect },
+                );
+                y += 1;
+            }
         }
     }
     ApprovalDialogRenderResult {
@@ -7909,7 +8031,10 @@ impl TuiApp {
         question: &UserQuestionDialog,
     ) -> &mut UserQuestionUiState {
         let key = user_question_key(question);
-        let review = review_checklist(question);
+        let review = match &question.checkpoint_body {
+            Some(CheckpointBody::Review(r)) => Some(r),
+            _ => None,
+        };
         let reset = !matches!(
             self.user_question_state.as_ref(),
             Some(state) if state.key == key
@@ -7943,6 +8068,9 @@ impl TuiApp {
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() {
                 draft.review = review.map(|checkpoint| ReviewDraft {
+                    effort: None,
+                    picker: None,
+                    context: None,
                     checkpoint: checkpoint.clone(),
                     checked: checkpoint
                         .artifact
@@ -7968,6 +8096,16 @@ impl TuiApp {
             .user_question_state
             .as_mut()
             .expect("user question state was initialized");
+        if let Some(draft) = state.review.as_mut()
+            && let Some(context) = self
+                .dashboard_task_projections
+                .get(&question.task_id)
+                .and_then(|p| p.review_efforts.get(&question.step_id))
+            && draft.context.as_ref() != Some(context)
+        {
+            draft.context = Some(context.clone());
+            draft.picker = None;
+        }
         if question.options.is_empty() {
             state.selected_option = 0;
         } else {
@@ -7999,6 +8137,7 @@ impl TuiApp {
             if let Some(review) = state.review.as_mut() {
                 review.error = None;
                 review.reveal_cursor = false;
+                review.picker = None;
             }
         }
         self.stash_current_user_question_state();
@@ -9051,6 +9190,27 @@ impl TuiApp {
                 }
             }
         }
+        if self.plan_approval_feedback.is_none()
+            && !self.user_question_submission_pending_for(&question.key)
+            && matches!(question.checkpoint_body, Some(CheckpointBody::Review(_)))
+            && let Some(d) = self.ensure_user_question_state(&question).review.as_mut()
+        {
+            if let Some(i) = d.picker {
+                let count = d.levels().len() + 1;
+                match key.code {
+                    KeyCode::Down | KeyCode::Right => d.picker = Some((i + 1) % count),
+                    KeyCode::Up | KeyCode::Left => d.picker = Some((i + count - 1) % count),
+                    KeyCode::Enter => d.choose(i),
+                    KeyCode::Esc => d.picker = None,
+                    _ => (),
+                }
+                return Ok(());
+            }
+            if matches!(key.code, KeyCode::Char('f' | 'F')) {
+                d.open_picker();
+                return Ok(());
+            }
+        }
         // Releasing the protected prompt also cancels its unsent delayed answer.
         if key.code == KeyCode::Esc && question.key.workflow_task_id().is_some() {
             self.dismiss_user_question_dialog(&question);
@@ -9101,14 +9261,7 @@ impl TuiApp {
                 if let Some(state) = self.user_question_state.as_mut()
                     && let Some(draft) = state.draft.review.as_mut()
                 {
-                    let indices: Vec<_> = draft
-                        .checkpoint
-                        .artifact
-                        .checklist()
-                        .iter()
-                        .zip(&draft.checked)
-                        .filter_map(|(row, &checked)| checked.then_some(row.index))
-                        .collect();
+                    let indices = draft.indices();
                     if indices.is_empty() && feedback_text.is_empty() {
                         draft.error = Some("Select a finding or enter feedback.".into());
                         return Ok(());
@@ -9118,6 +9271,7 @@ impl TuiApp {
                         question.task_id,
                         &question.step_id,
                         crate::task_runner::ReviewSubmission {
+                            effort: draft.effort.as_deref(),
                             checkpoint: &draft.checkpoint,
                             selected_indices: &indices,
                             feedback: &feedback_text,
@@ -9163,6 +9317,7 @@ impl TuiApp {
         }
         if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Char(' '))
             && let Some(draft) = self.ensure_user_question_state(&question).review.as_mut()
+            && !draft.checked.is_empty()
         {
             match key.code {
                 KeyCode::Up => draft.cursor = draft.cursor.saturating_sub(1),
@@ -9430,6 +9585,32 @@ impl TuiApp {
         column: u16,
         row: u16,
     ) -> bool {
+        if let Some(hit) = &self.layout.approval_body_hit
+            && self.plan_approval_feedback.is_none()
+            && let Some(state) = self.user_question_state.as_mut()
+            && state.key == hit.key
+            && let Some(d) = state.draft.review.as_mut()
+        {
+            if d.picker.is_some() {
+                if let Some((_, index)) = hit
+                    .effort_rows
+                    .iter()
+                    .find(|(rect, _)| point_in_rect(column, row, *rect))
+                {
+                    d.choose(*index)
+                } else {
+                    d.picker = None
+                }
+                return true;
+            }
+            if hit
+                .effort_button
+                .is_some_and(|r| point_in_rect(column, row, r))
+            {
+                d.open_picker();
+                return true;
+            }
+        }
         let Some(hit) = self.approval_body_hit_at(column, row) else {
             return false;
         };

@@ -224,6 +224,12 @@ Numbered rework history keeps the complete original review and, for filtered rew
 
 Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Implement runs with its configured harness, permissions, and approval rules. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review.
 
+#### Review repair effort
+
+The target repository’s `review.rework_effort` in `.forgra/config.json` is saved with the task at preparation or queue time. Missing settings and older tasks use `same`, which repeats the original Implement effort. `always_higher` raises effort even for a note alone. `adaptive` raises it for two High findings, five combined High and Medium findings, or a High issue selected again after the previous completed repair of the same Review and Implement steps. Matching ignores case and whitespace differences. Intervening Tests repairs do not reset this comparison. Automatic and CLI repairs count findings meeting the saved minimum. Interactive repairs count checked findings.
+
+Consecutive increases advance one supported level per repair through XHigh. Max and Ultra remain unchanged. A simple Adaptive repair returns to baseline. Task and step effort overrides pin Auto. A manual choice applies once and resets escalation while retaining the selected issues for matching. These rules leave Review, Tests, approvals and the one automatic Review repair limit unchanged.
+
 The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. The reviewer reports concrete findings at every impact level. The target repository’s `review.minimum_impact` determines which findings block progression.
 
 | Minimum | Blocking findings | Optional findings |

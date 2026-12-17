@@ -114,6 +114,7 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 
 pub(crate) mod blocked_worktree;
 mod difficulty;
+pub(crate) mod review_effort;
 mod types;
 #[cfg(test)]
 use self::types::{PreparedSubtaskGroup, SubtaskGroupExecutionMode, SubtaskSpec};
@@ -343,7 +344,11 @@ fn record_retry_attempt(
         step.record_attempt();
         step.attempts
     };
+    let effort = metadata
+        .latest_step_execution(step_id)
+        .and_then(|e| e.review_effort.clone());
     let sequence = metadata.record_step_execution_start(step_id, attempt, started_at);
+    metadata.step_executions.last_mut().unwrap().review_effort = effort;
     if counter == RetryCounter::StructuredRepair
         && metadata
             .graph
@@ -601,6 +606,7 @@ impl GraphExecutionSettings {
         metadata: &mut TaskMetadata,
     ) -> Result<TaskOptions> {
         options.review_minimum = self.harness_config.review.minimum_impact;
+        options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         options.apply_to_fresh_metadata(metadata)?;
         Ok(options)
     }
@@ -1664,6 +1670,16 @@ fn persist_harness_invocation_audit(
     latest: &HarnessInvocationAudit,
 ) -> Result<()> {
     let path = store.write_harness_invocations(parent_step_id, invocations)?;
+    if latest.step_id == parent_step_id
+        && latest.mode == StepMode::Mutating
+        && let Some(exec) = metadata
+            .step_executions
+            .iter_mut()
+            .rev()
+            .find(|e| e.step_id == parent_step_id)
+    {
+        exec.invocation = Some(Box::new(latest.into()));
+    }
     metadata.ensure_step_auxiliary_artifact(
         parent_step_id,
         "harness-invocations.json",
@@ -2206,6 +2222,11 @@ impl TaskRunner {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
         run_options.review_minimum = review_minimum(&metadata);
+        run_options.review_rework_effort = metadata
+            .runtime_options
+            .as_ref()
+            .map(|o| o.review_rework_effort)
+            .unwrap_or_default();
         run_options.diagnostic = crate::diagnostic::origin(&metadata);
         if metadata.status == TaskStatus::Blocked {
             return run_outcome_from_base(base, &metadata);
@@ -2353,6 +2374,11 @@ impl TaskRunner {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
         run_options.review_minimum = review_minimum(&metadata);
+        run_options.review_rework_effort = metadata
+            .runtime_options
+            .as_ref()
+            .map(|o| o.review_rework_effort)
+            .unwrap_or_default();
         run_options.diagnostic = crate::diagnostic::origin(&metadata);
         let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
@@ -2968,7 +2994,7 @@ impl TaskRunner {
         options: &mut GraphExecutionOptions,
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
-        let (harness, harness_options) = resolved_step_harness_options(
+        let (harness, mut harness_options) = resolved_step_harness_options(
             step,
             &options.run_options,
             &options.harness_config,
@@ -3066,6 +3092,7 @@ impl TaskRunner {
             workflow_implement_preflight_applies(step) || delivery_rework.is_some();
         let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
         let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
+        let mut effort_recovery = None;
         let mut step_started = false;
         let acp_plan = harness.real_kind() == HarnessKind::Antigravity
             && step.harness_role == Some(HarnessRole::WorkflowPlan)
@@ -3102,6 +3129,40 @@ impl TaskRunner {
                     mark_step_resumed_running(store, metadata, step, run_worktree, Some(harness))?;
                 } else {
                     mark_step_running(store, metadata, step, run_worktree, Some(harness))?;
+                }
+                if step.mode == StepMode::Mutating
+                    && let Some(at) = rework_at
+                    && let Some(record) = store
+                        .latest_review_rework(&step.id)?
+                        .filter(|r| r.requested_at == at && r.effort.is_some())
+                {
+                    let ctx = review_effort::ReviewEffortContext::new(
+                        metadata,
+                        &record.review_step,
+                        step,
+                        &options.harness_config,
+                        &options.model_catalog,
+                    );
+                    let decision = match ctx.validate(store, metadata, &record)? {
+                        review_effort::Resolution::Ready(d) => d,
+                        review_effort::Resolution::Ask(q) => {
+                            return persist_user_question(store, metadata, step, *q);
+                        }
+                    };
+                    if decision.manual
+                        && let Some(value) = &decision.requested
+                    {
+                        effort_recovery = Some(ctx.question(metadata, &record, value));
+                    }
+                    harness_options.effort.clone_from(&decision.requested);
+                    let exec = metadata
+                        .step_executions
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.step_id == step.id)
+                        .context("missing repair execution")?;
+                    exec.review_effort = Some(Box::new(decision));
+                    store.write_runtime_metadata_preserving_user_fields(metadata)?;
                 }
                 record_codex_trust_warning_for_role(
                     store,
@@ -3371,7 +3432,11 @@ impl TaskRunner {
                     )? {
                         return Ok(disposition);
                     }
-                    if error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
+                    let recovery = effort_recovery
+                        .as_ref()
+                        .filter(|_| review_effort::rejected(&error));
+                    if recovery.is_some()
+                        || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
                         || (acp_plan && control.cancellation_token.is_cancelled())
                         || !retry_available(metadata, step, RetryCounter::Process)?
                     {
@@ -3390,6 +3455,9 @@ impl TaskRunner {
                             TranscriptStreamKind::Stderr,
                             &format!("{error:#}"),
                         )?;
+                        if let Some(question) = recovery {
+                            return persist_user_question(store, metadata, step, question.clone());
+                        }
                         return Err(error);
                     }
                     let error_note = format!("{error:#}");
@@ -5884,7 +5952,16 @@ fn handle_completed_step(
                         &feedback,
                         true,
                         output.as_json()?.clone(),
-                        Some(indices),
+                        Some(indices.clone()),
+                        Some(review_effort::snapshot(
+                            metadata,
+                            graph,
+                            &step.id,
+                            &implement_step,
+                            &review,
+                            &indices,
+                            None,
+                        )?),
                     )?;
                     reset_rework_descendants(store, metadata, graph, &implement_step)?;
                     *automatic_review_reworks += 1;
@@ -9156,7 +9233,10 @@ pub(crate) fn answer_user_step_if_current(
                 .step(&step.id)
                 .map(|step_meta| step_meta.attempts)
                 .unwrap_or(0);
+            let control = queued.output_schema["title"] == "ReviewEffortControl"
+                && queued.question_kind.is_none();
             let kind = match queued.question_kind {
+                _ if control => StepUserAnswerKind::ReviewEffort,
                 Some(HarnessQuestionKind::AcpPermission) => StepUserAnswerKind::TerminalControl,
                 // Replay full form answers only after matching the elicitation identity.
                 Some(HarnessQuestionKind::AcpForm) if answer["action"].is_string() => {
@@ -9167,14 +9247,36 @@ pub(crate) fn answer_user_step_if_current(
                 }
                 _ => StepUserAnswerKind::Clarification,
             };
-            store.append_step_user_answer_with_kind(&step.id, &question, answer.clone(), kind)?;
-            append_queued_harness_answer_transcript(
-                &store,
-                &step.id,
-                attempt,
-                &answer,
-                &queued.options,
-            )?;
+            if control {
+                let value = answer
+                    .as_str()
+                    .or_else(|| answer["answer"].as_str())
+                    .context("select a review effort")?;
+                anyhow::ensure!(
+                    queued.options.iter().any(|o| o.label == value),
+                    "unsupported review effort"
+                );
+                store.append_step_user_answer_with_kind(
+                    &step.id,
+                    &question,
+                    Value::String(value.into()),
+                    kind,
+                )?;
+            } else {
+                store.append_step_user_answer_with_kind(
+                    &step.id,
+                    &question,
+                    answer.clone(),
+                    kind,
+                )?;
+                append_queued_harness_answer_transcript(
+                    &store,
+                    &step.id,
+                    attempt,
+                    &answer,
+                    &queued.options,
+                )?;
+            }
             if let Some(next) = queued.remaining.pop_front() {
                 queued.question = next.question;
                 queued.options = next.options;
@@ -9342,6 +9444,7 @@ impl ReviewCheckpoint {
 
 pub(crate) struct ReviewSubmission<'a> {
     pub checkpoint: &'a ReviewCheckpoint,
+    pub effort: Option<&'a str>,
     pub selected_indices: &'a [usize],
     pub feedback: &'a str,
 }
@@ -9400,7 +9503,16 @@ pub(crate) fn submit_review_rework(
         &lines.join("\n"),
         false,
         original,
-        Some(indices),
+        Some(indices.clone()),
+        Some(review_effort::snapshot(
+            &metadata,
+            &graph,
+            step_id,
+            &implement_step,
+            &current.artifact,
+            &indices,
+            submission.effort,
+        )?),
     )?;
     reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
@@ -9453,7 +9565,16 @@ pub(crate) fn reject_checkpoint(
                 &feedback,
                 false,
                 original,
-                Some(indices),
+                Some(indices.clone()),
+                Some(review_effort::snapshot(
+                    &metadata,
+                    &graph,
+                    &step.id,
+                    &implement_step,
+                    &review,
+                    &indices,
+                    None,
+                )?),
             )?;
             reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
         }
@@ -24397,6 +24518,11 @@ exit 1
     #[tokio::test]
     async fn review_automatic_reworks_once_then_continues() {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_review_effort(
+            &target,
+            crate::harness_config::ReviewReworkEffort::AlwaysHigher,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -24491,6 +24617,18 @@ exit 1
         assert!(!prompt.contains("Fix confirmed variants"));
         assert!(!prompt.contains("optional defect"));
         assert_eq!(review_reworks[0].selected_indices, Some(vec![1]));
+        let decision = review_reworks[0].effort.as_ref().unwrap();
+        assert_eq!(decision.baseline.as_deref(), Some("medium"));
+        assert_eq!(decision.requested.as_deref(), Some("high"));
+        let metadata = store.read_metadata().unwrap();
+        let exec = metadata.latest_step_execution("implement").unwrap();
+        assert_eq!(exec.review_effort.as_deref(), Some(decision));
+        assert_eq!(
+            exec.invocation.as_ref().unwrap().requested_effort,
+            decision.requested
+        );
+        let requests = fake.requests();
+        assert_eq!(requests[2].options.effort, requests[4].options.effort);
         assert_eq!(
             review_reworks[0].review["blockers"][0]["issue"],
             "optional defect"
@@ -29528,6 +29666,33 @@ exit 1
     }
 
     #[test]
+    fn review_effort_nested_target_uses_root_profile() {
+        let (_temp, root) = temp_git_repo();
+        let target = root.join("nested");
+        fs::create_dir_all(&target).unwrap();
+        crate::harness_config::update_role_profile(&root, HarnessRole::WorkflowImplement, |p| {
+            p.effort = Some("low".into());
+        })
+        .unwrap();
+        let store = create_blocked_review_checkpoint(&target);
+        let meta = store.read_metadata().unwrap();
+        let implement = meta
+            .graph
+            .as_ref()
+            .unwrap()
+            .step("implement")
+            .unwrap()
+            .clone()
+            .with_harness_role(HarnessRole::WorkflowImplement);
+        let graph = WorkflowGraph::new(vec![implement]).unwrap();
+        let review = serde_json::from_value(store.read_artifact("review").unwrap()).unwrap();
+        let decision =
+            review_effort::snapshot(&meta, &graph, "review", "implement", &review, &[0], None)
+                .unwrap();
+        assert_eq!(decision.baseline.as_deref(), Some("low"));
+    }
+
+    #[test]
     fn review_selection_accepts_all_findings_with_clarification() {
         let (_temp, target) = temp_utf8_dir();
         let store = create_blocked_review_checkpoint(&target);
@@ -29539,6 +29704,7 @@ exit 1
             metadata.id,
             "review",
             ReviewSubmission {
+                effort: None,
                 checkpoint: &ReviewCheckpoint::new(&metadata, "review", review).unwrap(),
                 selected_indices: &[0],
                 feedback: "operator note",
@@ -29573,6 +29739,7 @@ exit 1
                 metadata.id,
                 "review",
                 ReviewSubmission {
+                    effort: None,
                     checkpoint,
                     selected_indices,
                     feedback,
@@ -29615,6 +29782,7 @@ exit 1
                 "implement".into(),
                 vec![
                     implementation_edit("README.md", "first"),
+                    FakeAction::fail("unsupported effort low".into()),
                     implementation_edit("README.md", "revised"),
                 ],
             ),
@@ -29659,6 +29827,7 @@ exit 1
             id,
             "review",
             ReviewSubmission {
+                effort: Some("obsolete"),
                 checkpoint: &ReviewCheckpoint::new(&before, "review", review).unwrap(),
                 selected_indices: &[1],
                 feedback: "operator note",
@@ -29669,6 +29838,20 @@ exit 1
             "implement",
             "review"
         )?);
+        runner.resume(&target, id).await?;
+        let question = read_queued_user_question(&store, "implement")?;
+        assert_eq!(question.options[0].label, "Auto");
+        assert!(question.options.iter().any(|o| o.label == "low"));
+        answer_user_step(&target, id, "implement", json!({"answer":"low"}))?;
+        runner.resume(&target, id).await?;
+        let question = read_queued_user_question(&store, "implement")?;
+        assert_eq!(question.options[0].label, "Auto");
+        assert!(!question.options.iter().any(|o| o.label == "low"));
+        answer_user_step(&target, id, "implement", json!({"answer":"Auto"}))?;
+        assert_eq!(
+            store.step_user_answers("implement")?.last().unwrap().kind,
+            StepUserAnswerKind::ReviewEffort
+        );
         runner.resume(&target, id).await?;
         let pending = store.read_metadata()?;
         assert_eq!(
@@ -29682,6 +29865,7 @@ exit 1
         let edit = calls.last().unwrap();
         assert_eq!(edit.options.effort.as_deref(), Some("medium"));
         assert_eq!(edit.harness_role, Some(HarnessRole::WorkflowImplement));
+        assert!(!edit.prompt.contains("selected effort unavailable"));
         assert!(edit.prompt.contains("[HIGH] selected issue\noperator note"));
         assert!(edit.prompt.contains("Limit edits to the supplied feedback"));
         assert!(!edit.prompt.contains("skipped issue"));
@@ -29707,6 +29891,7 @@ exit 1
                 .unwrap()
                 .with_harness_role(HarnessRole::WorkflowImplement);
         implement.retries.process_retries = 1;
+        implement.retries.structured_repair_retries = 1;
         let review = read_only_step::<ReviewResultV3>(
             "review",
             HarnessKind::FakeAntigravity,
@@ -29731,6 +29916,7 @@ exit 1
                 vec![
                     fix("first"),
                     FakeAction::fail("disconnected".into()),
+                    FakeAction::invalid_json("malformed".into()),
                     fix("second"),
                 ],
             ),
@@ -29768,7 +29954,8 @@ exit 1
             waiting.task_id,
             "review",
             ReviewSubmission {
-                checkpoint: &ReviewCheckpoint::new(&metadata, "review", artifact).unwrap(),
+                effort: Some("low"),
+                checkpoint: &ReviewCheckpoint::new(&metadata, "review", artifact.clone()).unwrap(),
                 selected_indices: &[0, 2],
                 feedback: "operator note",
             },
@@ -29816,12 +30003,21 @@ exit 1
         assert_eq!(next.status, TaskStatus::WaitingForUser);
         assert_eq!(
             fake.calls(),
-            ["implement", "review", "implement", "implement", "review"]
+            [
+                "implement",
+                "review",
+                "implement",
+                "implement",
+                "implement",
+                "review"
+            ]
         );
         let requests = fake.requests();
         assert!(!requests[2].prompt.contains("disconnected"));
         assert!(requests[3].prompt.contains("disconnected"));
+        assert_eq!(requests[4].options.effort.as_deref(), Some("low"));
         for request in &requests[2..4] {
+            assert_eq!(request.options.effort.as_deref(), Some("low"));
             assert!(
                 request
                     .prompt
@@ -29836,7 +30032,28 @@ exit 1
             assert!(!request.prompt.contains("unchecked issue"));
             assert!(!request.prompt.contains("old history"));
         }
-        let current = store.read_metadata().unwrap();
+        let mut current = store.read_metadata().unwrap();
+        for attempt in 2..=4 {
+            let exec = current.step_execution("implement", attempt).unwrap();
+            assert_eq!(exec.review_effort.as_deref(), record.effort.as_ref());
+        }
+        // Legacy executions only retained a step-wide latest invocation.
+        for exec in &mut current.step_executions {
+            if exec.step_id == "implement" && exec.attempt == 1 {
+                exec.invocation = None;
+            }
+        }
+        let next = review_effort::snapshot(
+            &current,
+            &graph,
+            "review",
+            "implement",
+            &artifact,
+            &[2],
+            None,
+        )
+        .unwrap();
+        assert_eq!(next.requested.as_deref(), Some("medium"));
         assert_eq!(review_minimum(&current), ReviewImpact::High);
         assert_ne!(current.step("review").unwrap().pending_question, question);
         assert_eq!(store.read_artifact("review").unwrap(), original);
@@ -33414,6 +33631,8 @@ exit 1
         let (_repo, target) = temp_git_repo();
         crate::harness_config::update_review_minimum(&base, ReviewImpact::Low).unwrap();
         crate::harness_config::update_review_minimum(&target, ReviewImpact::High).unwrap();
+        let mode = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
+        crate::harness_config::update_review_effort(&target, mode).unwrap();
         let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
             &base,
             "plan_implement_review",
@@ -33422,6 +33641,10 @@ exit 1
             TaskOptions::default(),
         )
         .unwrap();
+        assert_eq!(
+            manifest.workflow_options().unwrap().review_rework_effort,
+            mode
+        );
         assert_eq!(
             manifest.workflow_options().unwrap().review_minimum,
             ReviewImpact::High
@@ -33457,6 +33680,9 @@ exit 1
         for invalid in [
             json!(["high"]),
             json!({"minimum_impact":{"high":null}}),
+            json!({"rework_effort":"Adaptive"}),
+            json!({"rework_effort":null}),
+            json!({"rework_effort":{"adaptive":null}}),
             json!({"minimum_impact":"High"}),
             json!({"minimum_impact":null}),
             json!({"extra":true}),

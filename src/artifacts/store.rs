@@ -1206,9 +1206,11 @@ impl ArtifactStore {
             automatic,
             review,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_review_rework(
         &self,
         review_step: &str,
@@ -1217,8 +1219,13 @@ impl ArtifactStore {
         automatic: bool,
         review: Value,
         selected_indices: Option<Vec<usize>>,
+        effort: Option<ReviewEffortDecision>,
     ) -> Result<ReviewRework> {
         self.append_numbered_json_record(review_step, |index| ReviewRework {
+            effort: effort.map(|mut d| {
+                d.index = index;
+                d
+            }),
             index,
             review_step: review_step.to_owned(),
             implement_step: implement_step.to_owned(),

@@ -104,6 +104,15 @@ impl TuiApp {
                     self.reset_dashboard_max_age_hours();
                 }
             }
+            SettingsAction::ReviewEffort => {
+                let selected = crate::harness_config::ReviewReworkEffort::ALL
+                    .iter()
+                    .position(|&value| {
+                        value == self.forgra_config.review.rework_effort.unwrap_or_default()
+                    })
+                    .unwrap_or(1);
+                self.settings.popover = Some(SettingsPopover::ReviewEffort { selected });
+            }
             SettingsAction::MinimumReviewImpact => {
                 let selected = REVIEW_IMPACTS
                     .iter()
@@ -203,6 +212,32 @@ impl TuiApp {
             return;
         };
         match popover {
+            SettingsPopover::ReviewEffort { mut selected } => {
+                let count = crate::harness_config::ReviewReworkEffort::ALL.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        let effort = crate::harness_config::ReviewReworkEffort::ALL[selected];
+                        if self.ensure_workspace_owner("update review settings") {
+                            match crate::harness_config::update_review_effort(
+                                &self.state_dir,
+                                effort,
+                            ) {
+                                Ok(()) => {
+                                    self.invalidate_pending_project_refresh();
+                                    self.forgra_config.review.rework_effort = Some(effort);
+                                }
+                                Err(error) => self.error_message = Some(format!("{error:#}")),
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::ReviewEffort { selected });
+            }
             SettingsPopover::ReviewImpact { mut selected } => {
                 let count = REVIEW_IMPACTS.len();
                 match key.code {
@@ -536,9 +571,9 @@ fn settings_owner_action(
     trigger: SettingsActionTrigger,
 ) -> Option<&'static str> {
     match action {
-        SettingsAction::MinimumReviewImpact | SettingsAction::GitRemotePushAfterTaskDelivery => {
-            Some("update TUI settings")
-        }
+        SettingsAction::ReviewEffort
+        | SettingsAction::MinimumReviewImpact
+        | SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),
         SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge
             if trigger == SettingsActionTrigger::Keyboard =>
         {

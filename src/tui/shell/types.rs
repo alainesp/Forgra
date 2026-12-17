@@ -266,6 +266,7 @@ pub(in crate::tui) enum PopoverHitKind {
     SettingsSpeedEntry(usize),
     SettingsApprovalEntry(usize),
     ReviewImpactOption(usize),
+    ReviewEffortOption(usize),
     GitHubOption(usize),
     ChartsPickerEntry(usize),
     ComposerModeEntry(usize),
@@ -555,6 +556,8 @@ pub(in crate::tui) struct ApprovalButtonHit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct ApprovalBodyHit {
+    pub(in crate::tui) effort_button: Option<Rect>,
+    pub(in crate::tui) effort_rows: Vec<(Rect, usize)>,
     pub(in crate::tui) key: UserQuestionKey,
     pub(in crate::tui) task_id: Uuid,
     pub(in crate::tui) step_id: String,

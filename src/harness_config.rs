@@ -430,8 +430,28 @@ pub fn config_path(base: &Utf8Path) -> Utf8PathBuf {
     forgra_root(base).join("config.json")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewReworkEffort {
+    #[default]
+    Same,
+    Adaptive,
+    AlwaysHigher,
+}
+impl ReviewReworkEffort {
+    pub const ALL: [Self; 3] = [Self::Same, Self::Adaptive, Self::AlwaysHigher];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Same => "Same",
+            Self::Adaptive => "Adaptive",
+            Self::AlwaysHigher => "Always higher",
+        }
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ReviewConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rework_effort: Option<ReviewReworkEffort>,
     pub minimum_impact: crate::workflows::types::ReviewImpact,
 }
 
@@ -450,9 +470,22 @@ impl<'de> Deserialize<'de> for ReviewConfig {
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut minimum = None;
+                let mut rework_effort = None;
                 while let Some(key) = map.next_key::<String>()? {
+                    if key == "rework_effort" {
+                        if rework_effort.is_some() {
+                            return Err(Error::duplicate_field("rework_effort"));
+                        }
+                        rework_effort = Some(Deserialize::deserialize(
+                            map.next_value::<String>()?.into_deserializer(),
+                        )?);
+                        continue;
+                    }
                     if key != "minimum_impact" {
-                        return Err(Error::unknown_field(&key, &["minimum_impact"]));
+                        return Err(Error::unknown_field(
+                            &key,
+                            &["minimum_impact", "rework_effort"],
+                        ));
                     }
                     if minimum.is_some() {
                         return Err(Error::duplicate_field("minimum_impact"));
@@ -461,6 +494,7 @@ impl<'de> Deserialize<'de> for ReviewConfig {
                     minimum = Some(Deserialize::deserialize(value.into_deserializer())?);
                 }
                 Ok(ReviewConfig {
+                    rework_effort,
                     minimum_impact: minimum.unwrap_or_default(),
                 })
             }
@@ -470,13 +504,19 @@ impl<'de> Deserialize<'de> for ReviewConfig {
     }
 }
 
+pub(crate) fn update_review_effort(base: &Utf8Path, effort: ReviewReworkEffort) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    root["review"]["rework_effort"] = serde_json::json!(effort);
+    write_config_root(&path, &root)
+}
 pub(crate) fn update_review_minimum(
     base: &Utf8Path,
     minimum: crate::workflows::types::ReviewImpact,
 ) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
-    root["review"] = serde_json::json!({"minimum_impact": minimum});
+    root["review"]["minimum_impact"] = serde_json::json!(minimum);
     write_config_root(&path, &root)
 }
 
@@ -530,7 +570,7 @@ pub(crate) fn apply_onboarding_config(
     approval_policy: ApprovalPolicy,
     queue_tests: Option<&[Vec<String>]>,
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
-    minimum: Option<crate::workflows::types::ReviewImpact>,
+    minimum: Option<(crate::workflows::types::ReviewImpact, ReviewReworkEffort)>,
 ) -> Result<Option<serde_json::Value>> {
     if !HarnessKind::REAL_HARNESSES.contains(&primary_harness) {
         bail!(
@@ -554,8 +594,9 @@ pub(crate) fn apply_onboarding_config(
         write_queue_tests_to_root(&mut root, commands)?;
     }
     let previous_review = root.get("review").cloned();
-    if let Some(minimum) = minimum {
-        root["review"] = serde_json::json!({"minimum_impact": minimum});
+    if let Some((minimum, effort)) = minimum {
+        root["review"]["minimum_impact"] = serde_json::json!(minimum);
+        root["review"]["rework_effort"] = serde_json::json!(effort);
     }
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
     for info in HARNESS_ROLE_INFOS {
@@ -580,19 +621,21 @@ pub(crate) fn apply_onboarding_config(
 
 pub(crate) fn restore_onboarding_review(
     base: &Utf8Path,
-    applied: crate::workflows::types::ReviewImpact,
+    applied: (crate::workflows::types::ReviewImpact, ReviewReworkEffort),
     previous: Option<serde_json::Value>,
 ) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
-    if root.get("review") != Some(&serde_json::json!({"minimum_impact": applied})) {
+    if root.get("review")
+        != Some(&serde_json::json!({"minimum_impact": applied.0,"rework_effort":applied.1}))
+    {
         // Preserve a newer edit made while onboarding was finishing.
         return Ok(());
     }
     if let Some(review) = previous {
         root["review"] = review;
     } else {
-        remove_config_object_field(&mut root, "review", "minimum_impact")?;
+        root.as_object_mut().unwrap().remove("review");
     }
     write_config_root(&path, &root)
 }

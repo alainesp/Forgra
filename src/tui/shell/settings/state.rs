@@ -17,6 +17,7 @@ pub(in crate::tui) enum SettingsAction {
     MaxActiveTasks,
     DashboardTaskAge,
     MinimumReviewImpact,
+    ReviewEffort,
     RerunOnboarding,
     LabelDefinitions,
     GitRemotePushAfterTaskDelivery,
@@ -284,6 +285,9 @@ pub(in crate::tui) enum SettingsPopover {
     },
     LabelDefinitions {
         edit: DialogTextEditState,
+    },
+    ReviewEffort {
+        selected: usize,
     },
     ReviewImpact {
         selected: usize,

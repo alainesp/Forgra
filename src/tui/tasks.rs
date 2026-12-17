@@ -91,6 +91,26 @@ struct ActiveSemanticTranscriptViewport {
     header_lines: Vec<(usize, FoldId)>,
 }
 
+pub(super) fn review_effort_details(
+    execution: &crate::artifacts::StepExecutionRecord,
+) -> Option<String> {
+    let decision = execution.review_effort.as_ref()?;
+    let audit = execution.invocation.as_deref();
+    let requested = audit
+        .and_then(|a| a.requested_effort.as_deref())
+        .or(decision.requested.as_deref())
+        .map_or("Provider", review_effort_label);
+    let confirmed = audit.and_then(|a| a.actual_effort.as_deref()).map_or_else(
+        || "Unconfirmed".into(),
+        |level| format!("Confirmed {}", review_effort_label(level)),
+    );
+    Some(format!(
+        "{} · {} · Requested {requested} · {confirmed}",
+        decision.mode.label(),
+        decision.reason
+    ))
+}
+
 impl TuiApp {
     pub(super) fn render_task_tab(
         &mut self,
@@ -1065,9 +1085,13 @@ impl TuiApp {
                 if let Some(run) = run
                     && let Some(sequence) = key.strip_prefix("exec:").and_then(|s| s.parse().ok())
                     && let Some(execution) = run.metadata.execution(sequence)
-                    && let Some(details) = execution_cost_details(self, run, execution)
                 {
-                    text = format!("{details}\n\n{text}");
+                    if let Some(details) = execution_cost_details(self, run, execution) {
+                        text = format!("{details}\n\n{text}");
+                    }
+                    if let Some(details) = review_effort_details(execution) {
+                        text = format!("{details}\n{text}");
+                    }
                 }
                 frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
             }

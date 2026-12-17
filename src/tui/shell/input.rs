@@ -1747,6 +1747,10 @@ impl TuiApp {
                     }
                 }
             }
+            PopoverHitKind::ReviewEffortOption(index) => {
+                self.settings.popover = Some(SettingsPopover::ReviewEffort { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             PopoverHitKind::ReviewImpactOption(index) => {
                 self.settings.popover = Some(SettingsPopover::ReviewImpact { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

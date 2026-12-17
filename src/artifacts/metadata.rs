@@ -699,6 +699,10 @@ pub struct AutomationTaskSource {
 #[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<Box<StepHarnessInvocationSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_effort: Option<Box<ReviewEffortDecision>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub difficulty: Option<PlanClassification>,
     pub sequence: u32,
     pub step_id: String,
@@ -1102,6 +1106,8 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
+            review_effort: None,
+            invocation: None,
             difficulty: None,
             sequence,
             step_id: step_id.to_owned(),
@@ -1466,6 +1472,8 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
+                    review_effort: None,
+                    invocation: None,
                     difficulty: None,
                     sequence: 1,
                     step_id: "plan".to_owned(),
@@ -1478,6 +1486,8 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
+                    review_effort: None,
+                    invocation: None,
                     difficulty: None,
                     sequence: 2,
                     step_id: "review".to_owned(),
@@ -1660,4 +1670,20 @@ mod tests {
             serde_json::from_value(value).expect("metadata without pinned skill sources");
         assert!(parsed.pinned_skill_sources.is_empty());
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewEffortDecision {
+    pub review_step: String,
+    pub index: usize,
+    pub mode: crate::harness_config::ReviewReworkEffort,
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub baseline: Option<String>,
+    pub requested: Option<String>,
+    pub manual: bool,
+    pub increased: bool,
+    pub reason: String,
+    pub highs: Vec<String>,
 }

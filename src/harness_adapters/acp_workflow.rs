@@ -963,6 +963,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
             crate::artifacts::HarnessInvocationActual {
                 thread_id: Some(s.session_id.clone()),
                 model: s.model_label(None).map(str::to_owned),
+                effort: s.current_model_selection().1,
                 ..Default::default()
             }
         }),

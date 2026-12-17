@@ -523,6 +523,9 @@ pub(super) struct UserQuestionDraftState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewDraft {
+    pub(super) effort: Option<String>,
+    pub(super) picker: Option<usize>,
+    pub(super) context: Option<crate::task_runner::review_effort::ReviewEffortContext>,
     pub(super) checkpoint: crate::task_runner::ReviewCheckpoint,
     pub(super) checked: Vec<bool>,
     pub(super) cursor: usize,
@@ -530,7 +533,48 @@ pub(super) struct ReviewDraft {
     pub(super) error: Option<String>,
 }
 
+pub(super) fn review_effort_label(level: &str) -> &str {
+    ["Minimal", "Low", "Medium", "High", "XHigh", "Max", "Ultra"]
+        .into_iter()
+        .find(|label| label.eq_ignore_ascii_case(level))
+        .unwrap_or(level)
+}
 impl ReviewDraft {
+    pub(super) fn indices(&self) -> Vec<usize> {
+        self.checkpoint
+            .artifact
+            .checklist()
+            .iter()
+            .zip(&self.checked)
+            .filter_map(|(r, &checked)| checked.then_some(r.index))
+            .collect()
+    }
+    pub(super) fn recommendation(&self) -> Option<crate::artifacts::ReviewEffortDecision> {
+        Some(
+            self.context
+                .as_ref()?
+                .resolve(&self.checkpoint.artifact, &self.indices(), None),
+        )
+    }
+    pub(super) fn levels(&self) -> &[String] {
+        self.context.as_ref().map_or(&[], |c| c.levels.as_slice())
+    }
+    pub(super) fn open_picker(&mut self) {
+        self.picker = Some(
+            self.levels()
+                .iter()
+                .position(|s| Some(s) == self.effort.as_ref())
+                .map_or(0, |i| i + 1),
+        );
+    }
+    pub(super) fn choose(&mut self, index: usize) {
+        self.effort = index
+            .checked_sub(1)
+            .and_then(|i| self.levels().get(i))
+            .cloned();
+        self.picker = None;
+    }
+
     pub(super) fn toggle(&mut self, position: usize) {
         self.cursor = position;
         self.checked[position] = !self.checked[position];

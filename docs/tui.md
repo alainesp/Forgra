@@ -472,6 +472,10 @@ If a workflow resolver needs additional files, the dialog shows the resolution s
 
 ### Review checkpoint
 
+**Review rework effort** below **Minimum review impact** offers Same, Adaptive and Always higher. First-time onboarding preselects Adaptive and preserves a configured choice on rerun. Skip leaves project settings alone. See [review repair rules](workflows.md#review-repair-effort).
+
+In a Review checkpoint click the effort control or press **F** outside feedback. Use arrows and **Enter** to choose Auto or a model-supported level. **Esc** closes the picker. Auto updates as you check findings. A manual choice stays with the draft until a new review or restart. Empty reviews still need a note for Retry. The compact control shows **F** on narrow screens. Open the Implement execution folder to compare requested and confirmed effort.
+
 In **Settings → General**, click **Minimum review impact** or select it and press Enter. Choose Low, Medium (default) or High with the arrow keys and Enter, or click an option. This edits the workspace project. New tasks use the target repository’s setting when launched or queued.
 
 The Review dialog and completed-step preview show the verdict and saved minimum. Manual Review always pauses. Only findings at or above the minimum start checked. You can include optional findings in rework. The checklist shows the selection count. It lists `HIGH`, `MEDIUM`, then `LOW`, preserving reviewer order within each level.
@@ -578,7 +582,7 @@ The task-cost histogram uses positive known-cost filtered tasks only, reports ex
 
 On first launch and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. Codex starts as primary when available. Otherwise, Antigravity starts as primary if available. Missing harnesses stay disabled.
 
-Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Max active tasks and Minimum review impact. The last two start at the current project values. Arrows adjust the count or cycle Low, Medium and High. **Space** restores automatic concurrency or Medium. Selecting a number fixes `tasks.max_active` in `.forgra/tui.json`, even when it equals today's default. Automatic mode omits the key so the limit follows available CPUs. Apply updates the live scheduler and `review.minimum_impact` in `.forgra/config.json`. Background automation keeps its own limit.
+Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Max active tasks, Minimum review impact and Review rework effort. The count and impact start at the current project values. Arrows adjust the count or cycle Low, Medium and High. **Space** restores automatic concurrency or Medium. Selecting a number fixes `tasks.max_active` in `.forgra/tui.json`, even when it equals today's default. Automatic mode omits the key so the limit follows available CPUs. Apply updates the live scheduler and `review.minimum_impact` in `.forgra/config.json`. Background automation keeps its own limit.
 
 Press **Enter** or **N** for Project Tests and **Backspace** to return. Edits stay in the wizard through detection and failed tests. **Esc** cancels a command edit first, otherwise it discards drafts. Passive windows dismiss the wizard for this session without saving a marker. Saving requires workspace ownership. Existing version 1 completion markers remain valid.
 

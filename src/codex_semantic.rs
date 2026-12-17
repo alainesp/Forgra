@@ -273,8 +273,12 @@ pub(crate) fn codex_item_is_agent_or_plan_output(item: &Value) -> bool {
 pub(crate) fn codex_item_is_turn_progress(item: &Value) -> bool {
     codex_item_is_agent_or_plan_output(item)
         || codex_item_is_reasoning(item)
-        || codex_item_is_command(item)
+        || codex_item_is_tool(item)
         || (item["type"] == "message" && item["role"] == "assistant")
+}
+
+pub(crate) fn codex_item_is_tool(item: &Value) -> bool {
+    codex_item_is_command(item)
         || matches!(
             codex_item_type(item),
             Some(

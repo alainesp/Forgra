@@ -110,7 +110,8 @@ pub struct HarnessIdleRecoveryPolicy {
 
 impl HarnessIdleRecoveryPolicy {
     pub fn enabled(self) -> bool {
-        !self.idle_timeout.is_zero() && self.max_recoveries > 0
+        // A zero recovery budget fails on the first stall.
+        !self.idle_timeout.is_zero()
     }
 }
 

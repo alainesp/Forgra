@@ -152,6 +152,18 @@ pub(super) async fn handle_codex_server_request(
     method: &str,
     params: &Value,
 ) -> Result<CodexServerRequestOutcome> {
+    if request.step_id == PLAN_DIFFICULTY_INVOCATION
+        && matches!(
+            method,
+            "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval"
+                | "mcpServer/elicitation/request"
+        )
+    {
+        client.respond_unsupported(id, method).await?;
+        bail!("unexpected request during Plan classification");
+    }
     match method {
         "item/tool/requestUserInput" => {
             if request.execution.control.live_answer_receiver.is_none() {

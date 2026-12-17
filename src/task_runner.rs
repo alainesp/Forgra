@@ -113,6 +113,7 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 }
 
 pub(crate) mod blocked_worktree;
+mod difficulty;
 mod types;
 #[cfg(test)]
 use self::types::{PreparedSubtaskGroup, SubtaskGroupExecutionMode, SubtaskSpec};
@@ -1407,6 +1408,9 @@ fn begin_harness_invocation_audit(
         idle_recoveries: 0,
         idle_recovery_notes: Vec::new(),
     };
+    if request.step_id == difficulty::INVOCATION {
+        difficulty::set_progress(metadata, crate::artifacts::PlanClassification::Submitted)?;
+    }
     invocations.push(audit.clone());
     persist_harness_invocation_audit(store, metadata, parent_step_id, &invocations, &audit)?;
     Ok(invocation_index)
@@ -1554,6 +1558,14 @@ fn record_harness_invocation_event(
     stream_formatter: &mut CodexJsonlDisplayFormatter,
     event_batcher: &mut HarnessStreamBatcher,
 ) -> Result<()> {
+    if invocation_step_id == difficulty::INVOCATION
+        && matches!(event, HarnessStreamEvent::UserQuestion { .. })
+    {
+        return Err(difficulty::ProviderError(anyhow!(
+            "unexpected question during classification"
+        ))
+        .into());
+    }
     // Auxiliary invocations (e.g. conflict resolution) belong to the live workflow step.
     if let HarnessStreamEvent::RateLimit { step_id, .. }
     | HarnessStreamEvent::Progress { step_id, .. } = &mut event
@@ -1659,7 +1671,8 @@ fn persist_harness_invocation_audit(
         StepAuxiliaryArtifactKind::HarnessInvocation,
     )?;
     metadata.update_step(parent_step_id, |step| {
-        if latest.role != Some(HarnessRole::Fast) {
+        // Keep the Plan session visible while accounting for both requests.
+        if latest.role != Some(HarnessRole::Fast) && latest.step_id != difficulty::INVOCATION {
             step.latest_harness_invocation = Some(latest.into());
         }
         step.usage = aggregate_step_usage(invocations);
@@ -2955,6 +2968,47 @@ impl TaskRunner {
         options: &mut GraphExecutionOptions,
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
+        let (harness, harness_options) = resolved_step_harness_options(
+            step,
+            &options.run_options,
+            &options.harness_config,
+            &options.model_catalog,
+        );
+        let classify = difficulty::enabled(metadata, step);
+        if classify
+            && options.retry_step.as_deref() != Some("plan")
+            && difficulty::recoverable(store, metadata, step)?
+        {
+            // Exclude time spent stopped and reopen the same execution for classification.
+            let plan = metadata.step_mut("plan")?;
+            if let (Some(start), Some(end)) = (plan.started_at, plan.completed_at) {
+                let resumed_start = OffsetDateTime::now_utc() - (end - start);
+                plan.started_at = Some(resumed_start);
+                let execution = metadata
+                    .step_executions
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.step_id == "plan")
+                    .context("missing Plan execution")?;
+                execution.started_at = resumed_start;
+                execution.completed_at = None;
+            }
+            mark_step_resumed_running(store, metadata, step, run_worktree, Some(harness))?;
+            return self
+                .finish_classified_plan(
+                    step,
+                    graph,
+                    store,
+                    metadata,
+                    run_worktree,
+                    control,
+                    options,
+                    automatic_review_reworks,
+                    harness,
+                    harness_options,
+                )
+                .await;
+        }
         let cwd = process_cwd.to_path_buf();
         let (base_prompt, rework_at) = render_lifecycle_prompt(step, graph, store)?;
         let (base_prompt, mut answer_index) =
@@ -2990,12 +3044,6 @@ impl TaskRunner {
                 ..ImplementationRetryInput::default()
             },
         };
-        let (harness, harness_options) = resolved_step_harness_options(
-            step,
-            &options.run_options,
-            &options.harness_config,
-            &options.model_catalog,
-        );
         let skill = resolved_step_skill(step, &options.run_options);
         let image_attachments = workflow_image_attachments_for_request(store, metadata)?;
         if !image_attachments.is_empty() {
@@ -3429,6 +3477,29 @@ impl TaskRunner {
                 }
                 Ok(output)
             }) {
+                Ok(HarnessOutput::Markdown(plan)) if classify => {
+                    let artifact = store.write_markdown_artifact(&step.id, &plan)?;
+                    metadata.step_mut(&step.id)?.artifact = Some(artifact);
+                    difficulty::save(
+                        store,
+                        metadata,
+                        crate::artifacts::PlanClassification::Pending,
+                    )?;
+                    return self
+                        .finish_classified_plan(
+                            step,
+                            graph,
+                            store,
+                            metadata,
+                            run_worktree,
+                            control,
+                            options,
+                            automatic_review_reworks,
+                            harness,
+                            harness_options,
+                        )
+                        .await;
+                }
                 Ok(output) => {
                     complete_step(store, metadata, step, &output)?;
                     return handle_completed_step(
@@ -5093,10 +5164,12 @@ impl TaskRunner {
                 .as_deref(),
         )
         .await?;
+        let interactive = request.step_id != difficulty::INVOCATION;
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(event_sender);
         let (live_sender, live_receiver) = std::sync::mpsc::channel();
-        if request.harness.real_kind() == HarnessKind::Antigravity
+        if interactive
+            && request.harness.real_kind() == HarnessKind::Antigravity
             && control.live_answer_receiver.is_some()
         {
             request.execution.control.live_answer_receiver =
@@ -5117,7 +5190,15 @@ impl TaskRunner {
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);
-        let response = self.adapters.execute(request);
+        let response = async {
+            self.adapters.execute(request).await.map_err(|error| {
+                if interactive {
+                    error
+                } else {
+                    difficulty::ProviderError(error).into()
+                }
+            })
+        };
         tokio::pin!(response);
         let mut live_sender = Some(live_sender);
         let mut pending_live_question: Option<PendingLiveHarnessQuestion> = None;
@@ -5286,7 +5367,7 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && request_harness.real_kind() == HarnessKind::Antigravity {
+                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.real_kind() == HarnessKind::Antigravity {
                         let step = metadata.graph.as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
                         let pending = start_live_harness_question(
                             store,
@@ -6642,6 +6723,17 @@ pub(crate) fn prepare_blocked_resume_rework(
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Result<()> {
+    if let Some(plan) = graph.step("plan")
+        && difficulty::enabled(metadata, plan)
+        && difficulty::recoverable(store, metadata, plan)?
+        && metadata
+            .step("plan")
+            .is_some_and(|s| s.status == StepStatus::Blocked)
+        && matches!(metadata.status, TaskStatus::Stopped | TaskStatus::Queued)
+    {
+        metadata.step_mut("plan")?.status = StepStatus::Running;
+        return store.write_runtime_metadata_preserving_user_fields(metadata);
+    }
     // Preserve the resolver failure until execute_graph can replay original.patch.
     if git_conflict_recovery_step(store, metadata, graph).is_some() {
         return Ok(());
@@ -15883,6 +15975,367 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_difficulty_follows_provider_and_revision() {
+        for harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
+            let (_temp, target) = temp_git_repo();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                (
+                    "plan".into(),
+                    vec![
+                        FakeAction::text("Edit file".into()),
+                        FakeAction::text("Edit again".into()),
+                    ],
+                ),
+                (
+                    "plan_difficulty".into(),
+                    vec![
+                        FakeAction::json(
+                            json!({"difficulty":"low","reason":"One local edit is needed. Check the file directly."}),
+                        ),
+                        FakeAction::fail("offline".into()),
+                    ],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = TaskOptions::with_step_harness_overrides([(
+                "plan".into(),
+                StepHarnessOverride {
+                    harness: Some(harness),
+                    effort: (harness == HarnessKind::Codex).then(|| "medium".into()),
+                    codex_service_tier: (harness == HarnessKind::Codex)
+                        .then_some(crate::harness_adapters::CodexServiceTierOverride::Fast),
+                    ..Default::default()
+                },
+            )]);
+            let outcome = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "private interview"),
+                    1,
+                    TaskControl::default(),
+                    options,
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+            let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+            let metadata = store.read_metadata().unwrap();
+            assert!(matches!(
+                metadata.latest_step_execution("plan").unwrap().difficulty,
+                Some(crate::artifacts::PlanClassification::Classified {
+                    difficulty: crate::artifacts::Difficulty::Low,
+                    ..
+                })
+            ));
+            let calls = fake.requests();
+            assert_eq!(calls[1].harness, harness);
+            assert_eq!(calls[1].options.effort, calls[0].options.effort);
+            assert_eq!(calls[1].permission, PermissionPosture::ReadOnly);
+            assert_eq!(calls[1].harness_role, None);
+            assert_eq!(
+                metadata
+                    .step("plan")
+                    .unwrap()
+                    .latest_harness_invocation
+                    .as_ref()
+                    .unwrap()
+                    .step_id,
+                "plan"
+            );
+            assert_ne!(calls[1].cwd, calls[0].cwd);
+            assert!(calls[1].workspace_writable_root.is_none());
+            assert_eq!(calls[1].timeout, calls[0].timeout);
+            assert_eq!(calls[1].options.model, calls[0].options.model);
+            assert_eq!(
+                calls[1].options.codex_service_tier,
+                calls[0].options.codex_service_tier
+            );
+            assert!(calls[1].skill.is_none() && calls[1].image_attachments.is_empty());
+            assert!(!calls[1].prompt.contains("private interview"));
+            assert!(calls[1].prompt.contains("Edit file"));
+            reject_plan_approval(&target, outcome.task_id, "plan", "change it").unwrap();
+            let revised = runner.resume(&target, outcome.task_id).await.unwrap();
+            assert_eq!(revised.status, TaskStatus::WaitingForUser);
+            let metadata = store.read_metadata().unwrap();
+            assert_eq!(metadata.step_executions.len(), 2);
+            assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 4);
+            assert!(!metadata.step("plan").unwrap().warnings.is_empty());
+            assert_eq!(
+                fake.calls(),
+                ["plan", "plan_difficulty", "plan", "plan_difficulty"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn difficulty_legacy_snapshot_skips_classification() {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::text("Existing plan".into())],
+        )]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "legacy"),
+                1,
+                TaskOptions::default(),
+            )
+            .unwrap();
+        let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata
+            .prompt_snapshot
+            .as_mut()
+            .unwrap()
+            .templates
+            .remove("workflow.plan_implement_review.difficulty");
+        store.replace_metadata(&metadata).unwrap();
+        let outcome = runner.resume(&target, prepared.task_id).await.unwrap();
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan"]);
+        let metadata = store.read_metadata().unwrap();
+        assert!(metadata.step_executions[0].difficulty.is_none());
+        assert!(
+            serde_json::to_value(&metadata.step_executions[0])
+                .unwrap()
+                .get("difficulty")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn difficulty_recovery_keeps_saved_plan_and_never_replays_uncertain_requests() {
+        use crate::artifacts::PlanClassification;
+        let (_temp, target) = temp_git_repo();
+        let classification = || {
+            FakeAction::json(json!({
+                "difficulty":"medium","reason":"Preserving the plan requires persistence. Test restart."
+            }))
+        };
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::text("Preserve this plan".into())],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![classification(), classification()],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone()).with_rate_limit_reader(Arc::new(
+            ScriptedRateLimitReader::with_checks([
+                unknown_rate_limit(HarnessKind::Codex),
+                unknown_rate_limit(HarnessKind::Codex),
+                reached_rate_limit(HarnessKind::Codex),
+            ]),
+        ));
+        let task = runner
+            .start(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+            )
+            .await
+            .unwrap();
+        let store = ArtifactStore::open(&target, task.task_id).unwrap();
+        assert_eq!(task.status, TaskStatus::Stopped);
+        assert_eq!(fake.calls(), ["plan"]);
+        assert_eq!(
+            store.read_metadata().unwrap().step_executions[0].difficulty,
+            Some(PlanClassification::Pending)
+        );
+        let mut stopped = store.read_metadata().unwrap();
+        let gap = time::Duration::hours(2);
+        let plan = stopped.step_mut("plan").unwrap();
+        plan.started_at = plan.started_at.map(|t| t - gap);
+        plan.completed_at = plan.completed_at.map(|t| t - gap);
+        let execution = &mut stopped.step_executions[0];
+        execution.started_at -= gap;
+        execution.completed_at = execution.completed_at.map(|t| t - gap);
+        store.replace_metadata(&stopped).unwrap();
+        let resumed = runner.resume(&target, task.task_id).await.unwrap();
+        assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+        let after = store.read_metadata().unwrap();
+        let plan = after.step("plan").unwrap();
+        let execution = &after.step_executions[0];
+        assert!(plan.total_elapsed_ms(OffsetDateTime::now_utc()) < 3_600_000);
+        assert_eq!(plan.started_at, Some(execution.started_at));
+        assert_eq!(plan.completed_at, execution.completed_at);
+        let original = execution.difficulty.clone().unwrap();
+        for state in [original, PlanClassification::Submitted] {
+            store.remove_question("plan").unwrap();
+            let mut metadata = store.read_metadata().unwrap();
+            metadata.status = TaskStatus::Stopped;
+            let plan = metadata.step_mut("plan").unwrap();
+            plan.status = StepStatus::Running;
+            plan.pending_question = None;
+            plan.completed_at = None;
+            metadata.step_executions[0].completed_at = None;
+            metadata.step_executions[0].difficulty = Some(state.clone());
+            store.replace_metadata(&metadata).unwrap();
+            let resumed = runner.resume(&target, task.task_id).await.unwrap();
+            assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+            let after = store.read_metadata().unwrap();
+            assert_eq!(after.step_executions.len(), 1);
+            assert_eq!(
+                store.read_markdown_artifact("plan").unwrap(),
+                "Preserve this plan"
+            );
+            if state == PlanClassification::Submitted {
+                assert!(matches!(
+                    after.step_executions[0].difficulty,
+                    Some(PlanClassification::Skipped { .. })
+                ));
+            } else {
+                assert_eq!(after.step_executions[0].difficulty, Some(state));
+            }
+        }
+        // Startup found the artifact before Pending was persisted.
+        store.remove_question("plan").unwrap();
+        let plan = stopped.step_mut("plan").unwrap();
+        plan.status = StepStatus::Failed;
+        plan.artifact = None;
+        stopped.step_executions[0].completed_at = None;
+        stopped.step_executions[0].difficulty = None;
+        store.replace_metadata(&stopped).unwrap();
+        let resumed = runner.resume(&target, task.task_id).await.unwrap();
+        assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty", "plan_difficulty"]);
+    }
+
+    #[tokio::test]
+    async fn difficulty_usage_and_elapsed_include_each_request_once_even_on_question() {
+        let (_temp, target) = temp_git_repo();
+        let plan = || {
+            scripted_action(|_| {
+                let mut response = scripted_markdown_response("Edit the cache");
+                response.usage.tokens_read = 10;
+                Ok(response)
+            })
+        };
+        let classify = || {
+            scripted_action(|request| {
+                let policy = request.execution.idle_recovery.policy;
+                assert!(policy.enabled());
+                assert_eq!(policy.max_recoveries, 0);
+                assert_eq!(std::fs::read_dir(&request.cwd)?.count(), 0);
+                let mut response = if request.execution.control.attempt == 1 {
+                    scripted_user_question_response("Need details?")
+                } else {
+                    let mut response = scripted_json_response(json!({
+                        "difficulty":"low","reason":"Change one key. Verify the cache."
+                    }))?;
+                    response.usage.tool_calls = 1;
+                    response
+                };
+                response.usage.tokens_read = 4;
+                Ok(response)
+            })
+        };
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+            ("plan".into(), vec![plan(), plan()]),
+            ("plan_difficulty".into(), vec![classify(), classify()]),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, adapter);
+        let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters)
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let task = runner
+            .start(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+            )
+            .await
+            .unwrap();
+        let store = ArtifactStore::open(&target, task.task_id).unwrap();
+        for revision in 1..=2 {
+            if revision == 2 {
+                reject_plan_approval(&target, task.task_id, "plan", "revise").unwrap();
+                runner.resume(&target, task.task_id).await.unwrap();
+            }
+            let metadata = store.read_metadata().unwrap();
+            let step = metadata.step("plan").unwrap();
+            assert_eq!(step.usage.tokens_read, revision * 14);
+            assert!(!step.warnings.is_empty());
+            let audits = store.read_harness_invocations("plan").unwrap();
+            assert_eq!(audits.len() as u64, revision * 2);
+            for (execution, pair) in metadata.step_executions.iter().zip(audits.chunks_exact(2)) {
+                assert!(execution.started_at <= pair[0].started_at);
+                assert!(pair[0].completed_at.unwrap() <= pair[1].started_at);
+                assert!(pair[1].completed_at.unwrap() <= execution.completed_at.unwrap());
+            }
+            let total: u64 = metadata
+                .step_executions
+                .iter()
+                .map(|execution| {
+                    (execution.completed_at.unwrap() - execution.started_at).whole_milliseconds()
+                        as u64
+                })
+                .sum();
+            assert!(
+                step.total_elapsed_ms(OffsetDateTime::now_utc())
+                    .abs_diff(total)
+                    < 100
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn difficulty_invalid_output_continues_automatic_plan() {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Add a file".into())]),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(
+                    json!({"difficulty":"medium","reason":"Incomplete."}),
+                )],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("new.txt", "added")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await
+            .unwrap();
+        let metadata = ArtifactStore::open(&target, task.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty", "implement"]);
+        assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Completed);
+        assert_eq!(
+            metadata.step("implement").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        assert_eq!(
+            fake.requests()[2].harness_role,
+            Some(HarnessRole::WorkflowImplement)
+        );
+        assert!(matches!(
+            metadata.step_executions[0].difficulty,
+            Some(crate::artifacts::PlanClassification::Skipped { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn parallel_subtask_restores_its_original_inherited_patch_after_plan() {
         for inherited in [false, true] {
             let (_temp, target) = temp_git_repo();
@@ -24554,7 +25007,14 @@ exit 1
         assert_eq!(task.status, TaskStatus::Completed);
         assert_eq!(
             fake.calls(),
-            ["plan", "implement", "implement", "review", "git"]
+            [
+                "plan",
+                "plan_difficulty",
+                "implement",
+                "implement",
+                "review",
+                "git"
+            ]
         );
         let store = ArtifactStore::open(&target, task.task_id).unwrap();
         assert_archived_attempt_contains(&store, "implement", 1, "patch.patch", UNFORMATTED_RUST);

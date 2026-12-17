@@ -905,10 +905,32 @@ impl TuiApp {
             let mut border = Block::default()
                 .borders(Borders::ALL)
                 .border_style(border_style);
-            if let Some(label) = dashboard_progress_label(card, card_area.width, self.palette) {
+            let badge = run_ref.and_then(|run| {
+                let (rating, _) = current_difficulty(run)?;
+                let (area, label) = difficulty_badge(card_area, rating, self.palette)?;
+                Some((area, label, run.metadata.id))
+            });
+            // The progress helper reserves six cells for corners, gaps and padding.
+            let progress_width = badge.as_ref().map_or(card_area.width, |(area, _, _)| {
+                card_area
+                    .right()
+                    .saturating_sub(area.right())
+                    .saturating_add(2)
+            });
+            if let Some(label) = dashboard_progress_label(card, progress_width, self.palette) {
                 border = border.title_bottom(label);
             }
             frame.render_widget(border, card_area);
+            if let Some((area, label, id)) = badge {
+                frame.render_widget(label, area);
+                self.layout.main_content_hits.push(MainContentHit {
+                    pane_id: hit.pane_id,
+                    tab_id: hit.tab_id,
+                    scope,
+                    area,
+                    kind: MainContentHitKind::Difficulty(card.selection, id),
+                });
+            }
             let body = SelectableTextBody::from_exact_text(
                 Text::from(render_parts.lines.clone()),
                 usize::from(card_inner.width),
@@ -3823,6 +3845,57 @@ fn dashboard_action_segment(action: DashboardCardAction, mode: IconMode) -> Stri
     )
 }
 
+pub(super) fn current_difficulty(run: &RecentTask) -> Option<(crate::artifacts::Difficulty, &str)> {
+    use crate::artifacts::StepStatus;
+    let plan = run.metadata.step("plan")?;
+    if !matches!(
+        plan.status,
+        StepStatus::Completed | StepStatus::WaitingForUser
+    ) {
+        return None;
+    }
+    let execution = run.metadata.latest_step_execution("plan")?;
+    match execution.difficulty.as_ref()? {
+        crate::artifacts::PlanClassification::Classified { difficulty, reason }
+            if execution.attempt == plan.attempts =>
+        {
+            Some((*difficulty, reason))
+        }
+        _ => None,
+    }
+}
+
+fn difficulty_badge(
+    card: Rect,
+    rating: crate::artifacts::Difficulty,
+    palette: ThemePalette,
+) -> Option<(Rect, Span<'static>)> {
+    use crate::artifacts::Difficulty;
+    let color = match rating {
+        Difficulty::High => palette.error,
+        Difficulty::Medium => palette.warning,
+        Difficulty::Low => palette.success,
+    };
+    let available = card.width.saturating_sub(2) as usize;
+    let label = [format!("Difficulty: {rating:?}"), format!("{rating:?}")]
+        .into_iter()
+        .find(|text| text.len() <= available && card.height >= 2)?;
+    let width = label.len() as u16;
+    let area = Rect::new(
+        card.x + (card.width - width) / 2,
+        card.bottom() - 1,
+        width,
+        1,
+    );
+    Some((
+        area,
+        Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ))
+}
+
 fn dashboard_progress_label(
     card: &DashboardCard,
     width: u16,
@@ -5524,6 +5597,39 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+
+    #[test]
+    fn difficulty_badge_narrow_and_progress_fit() {
+        use crate::artifacts::Difficulty;
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
+        let mut card = app.dashboard_cards().remove(0);
+        card.aggregate_metadata.agents = 5;
+        for width in 7..100 {
+            let area = Rect::new(1, 0, width, 10);
+            let Some((badge, label)) = difficulty_badge(area, Difficulty::Medium, app.palette)
+            else {
+                assert!(width < 8);
+                continue;
+            };
+            assert_eq!(
+                label.content,
+                if width >= 20 {
+                    "Difficulty: Medium"
+                } else {
+                    "Medium"
+                }
+            );
+            assert_eq!(label.style.fg, Some(app.palette.warning));
+            assert!(label.style.add_modifier.contains(Modifier::BOLD));
+            let space = area.right() - badge.right();
+            if let Some(progress) = dashboard_progress_label(&card, space + 2, app.palette) {
+                assert!(progress.width() < usize::from(space));
+            }
+        }
+    }
 
     #[test]
     fn dashboard_progress_prioritizes_complete_readings_and_preserves_colors() {

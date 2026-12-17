@@ -127,6 +127,9 @@ fn acp_full_access_plan_grants_ten_commands_and_pauses_only_for_the_planning_que
     ws.run(&["task", "resume", id, "--json"], None);
     let after = metadata();
     let plan = &after["steps"][0];
+    let classification =
+        &after["step_executions"].as_array().unwrap().last().unwrap()["difficulty"];
+    assert_eq!(classification["difficulty"], "low", "{classification}");
     assert_eq!(
         plan["latest_harness_invocation"]["status"], "completed",
         "{plan}"
@@ -146,7 +149,11 @@ fn acp_full_access_plan_grants_ten_commands_and_pauses_only_for_the_planning_que
         .collect();
     assert_eq!(
         launches,
-        vec![json!(["acp", "--dangerously-skip-permissions"]); 2]
+        vec![
+            json!(["acp", "--dangerously-skip-permissions"]),
+            json!(["acp", "--dangerously-skip-permissions"]),
+            json!(["acp", "--sandbox"]),
+        ]
     );
 }
 

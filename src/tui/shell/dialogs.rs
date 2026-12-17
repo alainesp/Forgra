@@ -180,7 +180,9 @@ impl TaskStepDialogKind {
 
 impl CompletionResultDialog {
     fn buttons(&self) -> &'static [CompletionResultDialogButton] {
-        if self.origin.is_some() {
+        if self.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
+            &[CompletionResultDialogButton::Close]
+        } else if self.origin.is_some() {
             &STEP_PREVIEW_BUTTONS
         } else {
             &ASK_RESULT_BUTTONS
@@ -800,6 +802,9 @@ pub(in crate::tui) fn render_completion_result_dialog(
         .min(area.width);
     let preview = dialog.origin.is_some();
     let (labels, gap): (&[&str], u16) = match width.saturating_sub(2) {
+        _ if dialog.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION => {
+            (&[COMPLETION_RESULT_CLOSE_LABEL], 0)
+        }
         _ if preview => (
             &[STEP_PREVIEW_OPEN_LABEL, COMPLETION_RESULT_CLOSE_LABEL],
             COMPLETION_RESULT_BUTTON_GAP.len() as u16,

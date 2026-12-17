@@ -464,7 +464,13 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                             .unwrap_or(policy.idle_timeout)
                             .min(policy.idle_timeout)
                             .min(CODEX_APP_SERVER_METHOD_TIMEOUT);
-                        match codex_thread_heartbeat(runtime, heartbeat_timeout).await {
+                        // With no retries, an active heartbeat must not extend silence forever.
+                        let heartbeat = if policy.max_recoveries == 0 {
+                            CodexThreadHeartbeatStatus::NeedsRecovery("idle timeout".into())
+                        } else {
+                            codex_thread_heartbeat(runtime, heartbeat_timeout).await
+                        };
+                        match heartbeat {
                             CodexThreadHeartbeatStatus::Active => {
                                 runtime.last_activity = tokio::time::Instant::now();
                             }

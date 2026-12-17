@@ -104,6 +104,12 @@ Unregistered workflow IDs and retired planner metadata are unsupported. Hidden a
 
 Structured schemas are normalized once when a structured step or direct contract is built: local references are inlined, unsupported annotations/defaults are removed, every object is closed, every property is required, and optional values are represented by required nullable keys. Every adapter receives that identical schema, and Forgra validates the response with it before typed parsing and semantic validation. One repair attempt is allowed; it repeats the authoritative objective and includes a bounded head/tail excerpt of the rejected output as untrusted evidence. Markdown output must be non-empty.
 
+### Plan difficulty
+
+After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. The advisory rating leaves Implement and Review routing unchanged.
+
+Each Plan execution stores classification progress and, on success, a high, medium or low rating with a short explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer, unexpected question or ordinary provider failure produces a warning and no badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
+
 ### Codex Plan interview
 
 Markdown Plan uses native Plan collaboration. A blocking request can contain several questions. The live TUI collects one answer per question and returns the batch. For an asynchronous question, Forgra interrupts an active turn and sends the answers on a new turn in the same thread. Only a nonempty native plan supplies `plan.md`. Assistant commentary and earlier drafts cannot replace it. The Plan checkpoint follows artifact validation. See [Codex protocol and recovery](codex-workflow-harness.md#app-server-invariants) and [CLI answers](cli.md#answering-a-waiting-task).

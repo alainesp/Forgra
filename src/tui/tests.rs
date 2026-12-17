@@ -18589,6 +18589,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            difficulty: None,
             sequence: 1,
             execution_dir: "01-plan".to_owned(),
             step_id: "plan".to_owned(),
@@ -18600,6 +18601,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            difficulty: None,
             sequence: 2,
             execution_dir: "02-implement".to_owned(),
             step_id: "implement".to_owned(),
@@ -18611,6 +18613,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            difficulty: None,
             sequence: 3,
             execution_dir: "03-tests".to_owned(),
             step_id: "tests".to_owned(),
@@ -18622,6 +18625,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            difficulty: None,
             sequence: 4,
             execution_dir: "04-implement".to_owned(),
             step_id: "implement".to_owned(),
@@ -18777,6 +18781,7 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     }];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            difficulty: None,
             sequence: 1,
             execution_dir: "01-review".to_owned(),
             step_id: "review".to_owned(),
@@ -18788,6 +18793,7 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            difficulty: None,
             sequence: 2,
             execution_dir: "02-review-conflict-resolution".to_owned(),
             step_id: "review_conflict_resolution".to_owned(),

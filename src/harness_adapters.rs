@@ -22,6 +22,8 @@ mod deps {
     };
 }
 
+pub(crate) const PLAN_DIFFICULTY_INVOCATION: &str = "plan_difficulty";
+
 mod acp_workflow;
 mod codex_app;
 pub(crate) use codex_app::CodexFinalMessageTracker;
@@ -2771,6 +2773,28 @@ mod tests {
         assert_eq!(shim.records().len(), 1);
         assert!(!response.stderr.contains("idle recovery"));
         assert!(idle_notes.snapshot().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn difficulty_idle_stops_before_any_continuation() {
+        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatActiveCompletes);
+        let mut request = harness_request_for_command_contract(
+            workdir(&shim),
+            None,
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        request.step_id = PLAN_DIFFICULTY_INVOCATION.into();
+        request.timeout = Duration::ZERO;
+        request.execution = short_idle_execution();
+        request.execution.idle_recovery.policy.max_recoveries = 0;
+        let error = CodexAdapter.execute(request).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("after 0 idle recovery"),
+            "{error:#}"
+        );
+        assert_eq!(shim.records().len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

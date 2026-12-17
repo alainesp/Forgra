@@ -1909,6 +1909,24 @@ impl TuiApp {
                     self.status_message = Some("queue refreshed".to_owned());
                 }
             },
+            MainContentHitKind::Difficulty(selection, id) => {
+                if let Some(run) = self.recent_task(id)
+                    && let Some((rating, reason)) = crate::tui::dashboard::current_difficulty(run)
+                {
+                    self.show_step_preview(CompletionResultDialog {
+                        task_id: id,
+                        step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),
+                        title: format!("Difficulty: {rating:?}"),
+                        execution: None,
+                        origin: Some(TaskCardDialogOwner {
+                            scope: hit.scope,
+                            selection,
+                        }),
+                        result: CompletionResult::Markdown(reason.to_owned()),
+                        body_scroll: 0,
+                    });
+                }
+            }
             MainContentHitKind::DashboardCard(selection) => {
                 if hit.scope == TaskDetailHitScope::ArchivedTasks {
                     self.select_archived_task_card(selection);

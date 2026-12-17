@@ -292,3 +292,112 @@ fn narrow_preview_scrolls_and_keeps_both_buttons_inside_popup() {
         assert!(app.pending_completion_result_dialog().is_none());
     }
 }
+
+#[test]
+fn difficulty_badge_and_dialog_use_cached_metadata() {
+    use crate::artifacts::{Difficulty, PlanClassification};
+    for rating in [Difficulty::Low, Difficulty::Medium, Difficulty::High] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Edit");
+        run.metadata.step_executions[0].difficulty = Some(PlanClassification::Classified {
+            difficulty: rating,
+            reason: "Verify the cache. Exercise restart.".into(),
+        });
+        let archived = rating == Difficulty::High;
+        let scope = if archived {
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            run.metadata.updated_at -= time::Duration::hours(24);
+            app.open_core_tab(MainView::ArchivedTasks);
+            TaskDetailHitScope::ArchivedTasks
+        } else {
+            app.open_core_tab(MainView::Dashboard);
+            TaskDetailHitScope::Dashboard
+        };
+        app.recent_tasks = vec![run];
+        let stale = seed_modal_dismissal_composer_draft(&mut app, "keep draft");
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 160, 44);
+            assert!(text.contains(&format!("Difficulty: {rating:?}")), "{text}");
+        }
+        let hit = main_hit_with_scope(&app, scope, |kind| {
+            matches!(kind, MainContentHitKind::Difficulty(..))
+        });
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+        let text = render_to_text(&mut app, 160, 44);
+        assert!(text.contains("Verify the cache"), "{text}");
+        if archived {
+            let close = app.layout.completion_result_button_hits[0].area;
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                close.x,
+                close.y,
+            ));
+        } else {
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+        assert_composer_focus_restored_after_modal_dismissal(&app, "keep draft", stale);
+        assert!(!app.modal_dialogs_visible());
+    }
+}
+
+#[test]
+fn difficulty_follows_displayed_child_and_hides_during_revision() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (parent, first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+    );
+    let (plan, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Edit");
+    second.metadata.steps = plan.metadata.steps;
+    second.metadata.step_executions = plan.metadata.step_executions;
+    second.metadata.step_executions[0].difficulty =
+        Some(crate::artifacts::PlanClassification::Classified {
+            difficulty: crate::artifacts::Difficulty::High,
+            reason: "The plan changes persistence. Test rollback.".into(),
+        });
+    app.recent_tasks = vec![first, parent, second];
+    assert!(render_to_text(&mut app, 160, 44).contains("Difficulty: High"));
+    app.recent_tasks[2].metadata.steps[0].reset_for_retry();
+    assert!(!render_to_text(&mut app, 160, 44).contains("Difficulty: High"));
+}
+
+#[test]
+fn difficulty_price_includes_both_requests_across_revisions() {
+    let audits = ["plan", "plan_difficulty", "plan", "plan_difficulty"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut audit = dashboard_harness_invocation_audit(
+                id,
+                i as u32 + 1,
+                HarnessInvocationStatus::Completed,
+                "gpt-5.3-codex",
+                StepUsageMetrics {
+                    tokens_read: 1_000_000,
+                    ..Default::default()
+                },
+            );
+            audit.attempt = (i / 2 + 1) as u32;
+            audit.role =
+                (id == "plan").then_some(crate::workflows::types::HarnessRole::WorkflowPlan);
+            audit
+        })
+        .collect::<Vec<_>>();
+    let cost = crate::tui::task_cost::estimate_harness_invocations_cost_result(
+        &audits,
+        crate::tui::PricingPeriod::at(OffsetDateTime::now_utc()),
+    )
+    .unwrap();
+    assert_eq!(cost.amount_usd, 7.0);
+}

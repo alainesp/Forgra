@@ -239,6 +239,15 @@ pub(super) async fn handle_codex_notification(
     params: &Value,
     raw: &str,
 ) -> Result<()> {
+    if request.step_id == PLAN_DIFFICULTY_INVOCATION
+        && matches!(
+            method,
+            "item/started" | "item/completed" | "rawResponseItem/completed"
+        )
+        && codex_notification_item(params).is_some_and(crate::codex_semantic::codex_item_is_tool)
+    {
+        bail!("unexpected tool use during Plan classification");
+    }
     if let Some(event) = codex_notification_transcript_event(method, params, raw) {
         emit_semantic_transcript_event(request, event);
     }

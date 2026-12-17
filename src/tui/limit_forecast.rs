@@ -239,9 +239,11 @@ impl ForecastCalls {
         let Some(latest) = &step.latest_harness_invocation else {
             return;
         };
-        // Fast can finish after the main invocation without replacing its summary.
+        // Auxiliary calls can finish after the main invocation without replacing its summary.
         audits.retain(|call| {
-            call.invocation_index < latest.invocation_index || call.role == Some(HarnessRole::Fast)
+            call.invocation_index < latest.invocation_index
+                || call.role == Some(HarnessRole::Fast)
+                || call.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
         });
         if !audits.is_empty() {
             self.0.entry(step.id.clone()).or_default().extend(audits);
@@ -1191,6 +1193,64 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn difficulty_forecast_counts_both_revisions_and_each_classifier_once() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut step = dollar_step("plan", 2, StepStatus::Completed);
+        step.latest_harness_invocation
+            .as_mut()
+            .unwrap()
+            .invocation_index = 3;
+        let mut calls = ForecastCalls::default();
+        let audits = (1..=4)
+            .map(|index| {
+                let classifier = index % 2 == 0;
+                HarnessInvocationAudit {
+                    step_id: if classifier {
+                        "plan_difficulty"
+                    } else {
+                        "plan"
+                    }
+                    .into(),
+                    invocation_index: index,
+                    attempt: index.div_ceil(2),
+                    harness: HarnessKind::Codex,
+                    role: None,
+                    mode: StepMode::ReadOnly,
+                    cwd: ".".into(),
+                    requested_model: Some("gpt-6.3-astra".into()),
+                    requested_effort: None,
+                    requested_service_tier: None,
+                    requested_sandbox: None,
+                    requested_approval: None,
+                    image_attachments: vec![],
+                    started_at: now,
+                    completed_at: Some(now),
+                    status: HarnessInvocationStatus::Completed,
+                    error: None,
+                    actual: None,
+                    usage: step.usage,
+                    request_usage: vec![],
+                    idle_recoveries: 0,
+                    idle_recovery_notes: vec![],
+                }
+            })
+            .collect();
+        calls.record(&step, audits);
+        let task = metadata("wf", TaskStatus::Completed, now, vec![step]);
+        let run = LimitTask::new(&task, Some(&calls));
+        assert_close(
+            run.step_cost(
+                &task.steps[0],
+                HarnessKind::Codex,
+                PricingPeriod::Verified,
+                CostScope::All,
+            )
+            .unwrap(),
+            8.0,
+        );
     }
 
     #[test]

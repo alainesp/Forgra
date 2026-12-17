@@ -630,6 +630,9 @@ impl Host for WorkflowHost<'_> {
             }
             anyhow::bail!("explanation cannot request user input");
         }
+        if self.request.step_id == PLAN_DIFFICULTY_INVOCATION {
+            bail!("unexpected question during Plan classification");
+        }
         let session = self
             .session
             .as_ref()
@@ -804,6 +807,7 @@ fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, 
             "Prepare the implementation plan for this request. This is a read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n{}",
             plan::INSTRUCTIONS
         ),
+        (_, PermissionPosture::ReadOnly) if request.step_id == PLAN_DIFFICULTY_INVOCATION => prompt,
         (_, PermissionPosture::ReadOnly) => format!(
             "This is a read-only workflow step. Inspect the workspace and return the requested result in your final message. Leave workspace files unchanged.\n\n{prompt}"
         ),

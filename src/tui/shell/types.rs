@@ -158,6 +158,7 @@ pub(in crate::tui) enum MainContentHitKind {
     QueueItem(usize),
     QueueAction(QueueAction),
     DashboardCard(TaskCardSelection),
+    Difficulty(TaskCardSelection, Uuid),
     DashboardAction {
         selection: TaskCardSelection,
         action: DashboardCardAction,

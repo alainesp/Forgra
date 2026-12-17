@@ -271,6 +271,10 @@ fn request_planning_commands(
 
 fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
     match schema_title {
+        Some("PlanDifficulty") => json!({
+            "difficulty": "low",
+            "reason": "The plan describes a local edit. Its output can be checked directly."
+        }),
         Some("ImplementationResult") => json!({
             "summary": "fake fixture implementation completed",
             "validation_summary": "fake fixture implementation did not run external tests",

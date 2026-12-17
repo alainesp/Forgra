@@ -668,6 +668,8 @@ pub struct AutomationTaskSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<PlanClassification>,
     pub sequence: u32,
     pub step_id: String,
     pub attempt: u32,
@@ -682,6 +684,28 @@ pub struct StepExecutionRecord {
     pub started_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlanClassification {
+    Pending,
+    Submitted,
+    Classified {
+        difficulty: Difficulty,
+        reason: String,
+    },
+    Skipped {
+        warning: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Difficulty {
+    High,
+    Medium,
+    Low,
 }
 
 impl StepExecutionRecord {
@@ -1048,6 +1072,7 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
+            difficulty: None,
             sequence,
             step_id: step_id.to_owned(),
             attempt,
@@ -1411,6 +1436,7 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
+                    difficulty: None,
                     sequence: 1,
                     step_id: "plan".to_owned(),
                     attempt: 1,
@@ -1422,6 +1448,7 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
+                    difficulty: None,
                     sequence: 2,
                     step_id: "review".to_owned(),
                     attempt: 2,

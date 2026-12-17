@@ -270,7 +270,7 @@ pub(super) enum SubmissionIntent {
 
 fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
     match command.kind {
-        SlashCommandKind::ChatModel
+        SlashCommandKind::ChatPicker(_)
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::InteractiveSelector { .. }
         | SlashCommandKind::Exit => true,
@@ -3418,8 +3418,8 @@ impl TuiApp {
                 self.composer.mode = ComposerMode::Workflow;
                 self.composer.workflow_id = workflow_id.clone();
             }
-            SlashCommandKind::ChatModel => {
-                self.open_chat_model();
+            SlashCommandKind::ChatPicker(picker) => {
+                self.open_chat_picker(*picker);
                 return true;
             }
             SlashCommandKind::ChatMode(preset) => {
@@ -3682,13 +3682,15 @@ impl TuiApp {
             && let Some(line) = slash_command_line(&self.composer.prompt)
         {
             let (prefix, _) = split_slash_command_line(line);
-            if "/model".starts_with(prefix) {
-                matches.retain(|command| command.name != "/model");
-                matches.push(SlashCommandMetadata {
-                    name: "/model".into(),
-                    description: "Select model and effort".into(),
-                    kind: SlashCommandKind::ChatModel,
-                });
+            for (name, description, picker) in CHAT_PICKERS {
+                if name.starts_with(prefix) {
+                    matches.retain(|command| command.name != name);
+                    matches.push(SlashCommandMetadata {
+                        name: name.into(),
+                        description: description.into(),
+                        kind: SlashCommandKind::ChatPicker(picker),
+                    });
+                }
             }
             for preset in InteractivePreset::all() {
                 let name = format!("/{}", preset.id());
@@ -3705,7 +3707,13 @@ impl TuiApp {
                     });
                 }
             }
-            matches.sort_by_key(|command| (command.name != prefix, !interactive_builtin(command)));
+            matches.sort_by_key(|command| {
+                (
+                    command.name != prefix,
+                    !interactive_builtin(command),
+                    prefix == "/e" && command.kind == SlashCommandKind::Exit,
+                )
+            });
         }
         matches
     }
@@ -3719,7 +3727,7 @@ impl TuiApp {
                 SlashCommandKind::InteractiveSelector { harness, .. } => {
                     chat.is_draft || chat.harness == harness
                 }
-                SlashCommandKind::ChatModel
+                SlashCommandKind::ChatPicker(_)
                 | SlashCommandKind::ChatMode(_)
                 | SlashCommandKind::Skill { .. }
                 | SlashCommandKind::Exit
@@ -3781,7 +3789,7 @@ impl TuiApp {
         }
     }
 
-    fn open_chat_model(&mut self) {
+    fn open_chat_picker(&mut self, picker: ChatPicker) {
         let end = self.composer.selector_end();
         self.composer.strip_selector(end);
         self.reset_file_mention_candidate_refresh_session();
@@ -3789,7 +3797,10 @@ impl TuiApp {
         self.composer.file_completion = None;
         self.composer.focus = ComposerFocus::Prompt;
         self.focus_pane = FocusPane::Composer;
-        self.composer.popover = Some(self.model_popover(true));
+        self.composer.popover = match picker {
+            ChatPicker::Model => Some(self.model_popover(true)),
+            ChatPicker::Effort => self.effort_popover(false),
+        };
     }
 
     fn effort_popover(&self, after_model: bool) -> Option<ComposerPopover> {
@@ -5549,8 +5560,11 @@ impl TuiApp {
                 return Ok(false);
             }
             let (token, rest) = split_slash_command_line(&line);
-            if token == "/model" && self.chat_modes_enabled() {
-                self.open_chat_model();
+            if self.chat_modes_enabled()
+                && let Some((_, _, picker)) =
+                    CHAT_PICKERS.into_iter().find(|(name, ..)| *name == token)
+            {
+                self.open_chat_picker(picker);
                 return Ok(false);
             }
             if let Some(session) = self.focused_chat()

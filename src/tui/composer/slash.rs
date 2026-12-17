@@ -4,10 +4,21 @@ const FOR_EACH_DEFAULT_MAX_ITEMS: usize = 50;
 pub(in crate::tui) const FOR_EACH_ITEM_PLACEHOLDER: &str = "{{item}}";
 const AUDIT_CODEBASE_DEFAULT_MAX_MODULES: usize = 6;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ChatPicker {
+    Model,
+    Effort,
+}
+
+pub(super) const CHAT_PICKERS: [(&str, &str, ChatPicker); 2] = [
+    ("/model", "Select model and effort", ChatPicker::Model),
+    ("/effort", "Select reasoning effort", ChatPicker::Effort),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum SlashCommandKind {
     Acp,
-    ChatModel,
+    ChatPicker(ChatPicker),
     ChatMode(InteractivePreset),
     WorkflowSelector {
         workflow_id: String,
@@ -324,7 +335,7 @@ fn slash_command_generic_hint(command: &SlashCommandMetadata) -> Option<&'static
         SlashCommandKind::Terminal => Some("[command]"),
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
-        | SlashCommandKind::ChatModel
+        | SlashCommandKind::ChatPicker(_)
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
@@ -464,7 +475,7 @@ fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
         }
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
-        | SlashCommandKind::ChatModel
+        | SlashCommandKind::ChatPicker(_)
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
@@ -508,7 +519,7 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
             _ => None,
         },
         SlashCommandKind::InteractiveSelector { .. }
-        | SlashCommandKind::ChatModel
+        | SlashCommandKind::ChatPicker(_)
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
@@ -666,7 +677,7 @@ pub(in crate::tui) fn slash_command_spec(prompt: &str) -> Result<Option<ProcessC
     let spec = match &command.kind {
         SlashCommandKind::Acp => bail!("ACP commands run in the active session"),
         SlashCommandKind::WorkflowSelector { .. }
-        | SlashCommandKind::ChatModel
+        | SlashCommandKind::ChatPicker(_)
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::InteractiveSelector { .. } => {
             bail!("selector slash commands are handled by the composer")

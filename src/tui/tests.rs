@@ -45145,6 +45145,118 @@ fn chat_draft_transfer_isolated_reuse_and_discard() {
 }
 
 #[test]
+fn chat_effort_completion_and_drafts() {
+    for harness in InteractiveHarness::all() {
+        for preset in InteractivePreset::all() {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            app.captured_chat_launches = Some(Vec::new());
+            app.open_chat_draft(harness, preset, 0);
+            app.cached_skill_names = vec!["effort".into(), "example".into()];
+            let before = app.composer.active_target_config();
+            let key = |app: &mut TuiApp, code| {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                    .unwrap();
+            };
+            for _ in 0..2 {
+                let _guard = super::guarded_fs::forbid_io();
+                key(&mut app, KeyCode::Char('/'));
+                key(&mut app, KeyCode::Char('e'));
+                let matches = app.composer_slash_command_matches();
+                assert_eq!(matches[0].name, "/effort");
+                assert_eq!(matches[0].description, "Select reasoning effort");
+                assert!(render_to_text(&mut app, 120, 36).contains("/effort"));
+                key(&mut app, KeyCode::Enter);
+                assert!(render_to_text(&mut app, 120, 36).contains("Effort"));
+                key(&mut app, KeyCode::Esc);
+                assert!(app.composer.prompt.is_empty());
+            }
+            app.composer.set_prompt("/ex".into());
+            assert_eq!(app.composer_slash_command_matches()[0].name, "/exit");
+            app.cached_skill_names.push("e".into());
+            app.composer.set_prompt("/e".into());
+            assert_eq!(app.composer_slash_command_matches()[0].name, "/e");
+            app.composer.set_prompt("/ef".into());
+            app.refresh_slash_completion(false);
+            key(&mut app, KeyCode::Esc);
+            assert!(app.composer.slash_completion.is_none());
+            assert_eq!(app.composer.prompt, "/ef");
+            app.refresh_slash_completion(false);
+            key(&mut app, KeyCode::Tab);
+            assert_eq!(app.composer.prompt, "/effort ");
+            assert!(app.composer.popover.is_none());
+            app.composer.clear_prompt();
+            app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+                .unwrap();
+            let draft = "high\n".repeat(40);
+            app.handle_composer_paste_text(&format!("  /effort {draft}"));
+            key(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::Effort { .. })
+            ));
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.prompt, draft);
+            assert_eq!(app.composer.collapsed_pastes[0].start, 0);
+            assert_eq!(app.composer.image_attachments.len(), 1);
+            assert_eq!(app.composer.active_target_config(), before);
+            assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+            assert!(app.composer.prompt_history.is_empty());
+            assert!(app.captured_chat_launches.unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn chat_effort_excludes_dashboard_workflows_and_ask() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    for mode in [ComposerMode::Interactive, ComposerMode::Workflow] {
+        app.composer.mode = mode;
+        app.composer.set_prompt("/effort".into());
+        assert!(app.composer_slash_command_matches().is_empty());
+    }
+    let mut session = codex_session_stub("Ask");
+    session.ask = Some(super::ask_chat::AskKey {
+        task: session.session_id,
+        sequence: 1,
+    });
+    app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    app.composer.set_prompt("/effort".into());
+    assert!(app.composer_slash_command_matches().is_empty());
+}
+
+#[test]
+fn chat_effort_codex_active_saves_custom_value() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let session = codex_session_stub("Codex");
+    app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.focus_pane = FocusPane::Composer;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("/effort high".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert_eq!(app.composer.prompt, "high");
+    app.handle_paste("custom-effort").unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert_eq!(app.composer.prompt, "high");
+    drop(app);
+    let mut reopened = test_app(root);
+    reopened.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    reopened.composer.set_prompt("/effort".into());
+    reopened.handle_key(enter, &tx, &logs).unwrap();
+    assert!(matches!(
+        reopened.composer.popover,
+        Some(ComposerPopover::Effort {
+            ref value,
+            selected_entry: Some(_),
+        }) if value == "custom-effort"
+    ));
+}
+
+#[test]
 fn chat_model_drafts_keep_pastes_images_and_history() {
     for harness in InteractiveHarness::all() {
         let (_temp, root) = temp_root();

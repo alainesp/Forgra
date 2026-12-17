@@ -67775,6 +67775,91 @@ fn interactive_proposal_split_pane_respects_pause_and_stale_hits() {
 }
 
 #[test]
+fn interactive_proposal_context_defaults_and_resize() {
+    use crate::agent_progress::Context;
+
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+        tab.is_draft = false;
+        tab.proposal = Some(super::shell::PlanProposal::new(
+            tab.turn_generation,
+            "Plan".into(),
+        ));
+        let key = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        };
+        let reopen = |app: &mut TuiApp| {
+            let entry = app.palette_entries("Review Proposed Plan").remove(0);
+            app.execute_palette_entry(entry, &tx);
+        };
+        let _guard = super::guarded_fs::forbid_io();
+        for (used, capacity, suffix, clear) in [
+            (0, Some(100), " (Ctx 0%)", false),
+            (39, Some(100), " (Ctx 39%)", false),
+            (40, Some(100), " (Ctx 40%)", true),
+            (41, Some(100), " (Ctx 41%)", true),
+            (80, Some(100), " (Ctx 80%)", true),
+            (100, Some(100), " (Ctx 100%)", true),
+            (42_000, None, " (Ctx 42k)", false),
+            (0, None, "", false),
+        ] {
+            app.icon_mode = IconMode::Unicode;
+            app.codex_session_tab_mut_by_id(id)
+                .unwrap()
+                .progress
+                .context = (!suffix.is_empty()).then_some(Context { used, capacity });
+            reopen(&mut app);
+            let marker = if clear { "❯ 2." } else { "❯ 1." };
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 110, 32);
+                let text = buffer_to_text(&buffer);
+                assert!(text.contains(marker), "{text}");
+                let first = text
+                    .lines()
+                    .find(|line| line.contains("1. Implement"))
+                    .unwrap();
+                assert!(
+                    first.contains(&format!("Implement in this session{suffix}")),
+                    "{text}"
+                );
+                assert_eq!(first.contains("(Ctx"), !suffix.is_empty());
+                assert!(text.contains("2. Implement in a clear session"));
+                if matches!(used, 80 | 100) {
+                    let pos = text_position(&buffer, suffix.trim()).unwrap();
+                    let expected = if used == 80 {
+                        app.palette.warning
+                    } else {
+                        app.palette.error
+                    };
+                    assert_eq!(buffer[pos].fg, expected);
+                }
+            }
+            key(&mut app, if clear { KeyCode::Up } else { KeyCode::Down });
+            app.icon_mode = IconMode::Ascii;
+            // The sidebar and borders take five columns outside the dialog.
+            for width in [37, 110] {
+                let text = render_to_text(&mut app, width, 32);
+                assert!(text.contains(if clear { "> 1." } else { "> 2." }), "{text}");
+                if width == 37 {
+                    assert!(text.contains(&format!("1. This session{suffix}")), "{text}");
+                    assert!(text.contains("2. Clear session"));
+                }
+            }
+            key(&mut app, KeyCode::Esc);
+            reopen(&mut app);
+            let text = render_to_text(&mut app, 110, 32);
+            assert!(text.contains(if clear { "> 2." } else { "> 1." }));
+            key(&mut app, KeyCode::Esc);
+        }
+    }
+}
+
+#[test]
 fn interactive_proposal_dialog_and_dispatch() {
     for harness in InteractiveHarness::all() {
         for (clear, failure) in [
@@ -67860,6 +67945,7 @@ fn interactive_proposal_dialog_and_dispatch() {
                     .position(|s| s.contains("Implement this plan?"))
                     .unwrap();
                 assert!(rows[header + 3].contains("Add additional details"));
+                key(&mut app, KeyCode::Up);
                 let row = rows
                     .iter()
                     .position(|s| s.contains("plan body line 100"))
@@ -67944,13 +68030,18 @@ fn interactive_proposal_dialog_and_dispatch() {
                 assert_eq!(app.composer.collapsed_pastes, pastes);
                 app.composer.clear_prompt();
                 assert!(!render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
-                reopen(&mut app);
-                key(&mut app, KeyCode::Up);
-                if !clear {
-                    key(&mut app, KeyCode::Up);
+                if clear && failure.is_none() {
+                    app.codex_session_tab_mut_by_id(id)
+                        .unwrap()
+                        .progress
+                        .context = Some(crate::agent_progress::Context {
+                        used: 40,
+                        capacity: Some(100),
+                    });
                 }
+                reopen(&mut app);
             }
-            if clear {
+            if clear && failure.is_some() {
                 let text = render_to_text(&mut app, 110, 32);
                 let row = text
                     .lines()
@@ -68074,7 +68165,9 @@ async fn interactive_proposal_provider_round_trip() {
                         !copied.contains("proposed_plan")
                             && !copied.contains("Implement this plan?")
                     );
-                    key(&mut app, if clear { KeyCode::Up } else { KeyCode::Down });
+                    if clear {
+                        key(&mut app, KeyCode::Down);
+                    }
                 } else {
                     assert!(!app.plan_ready());
                     app.composer.set_prompt(input.into());

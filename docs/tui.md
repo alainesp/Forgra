@@ -345,7 +345,11 @@ After a standalone Plan turn is saved, Forgra offers **Implement this plan?** wh
 
 The proposal stays in the transcript. Forgra hides Antigravity’s proposal tags when displaying or copying text. When you’re following the latest output, the composer is empty and no other dialog is active, four rows of approval controls replace the composer. Scrolling up keeps your reading position.
 
-Use Up and Down to select an action and Enter to confirm, or click an action. Page Up, Page Down, Home, End and the mouse wheel scroll the transcript. Drag to select text and press Ctrl+C to copy. **Add additional details** is selected initially and focuses the Plan composer without sending anything. Esc dismisses the controls. Click **Plan ready** or choose **Review Proposed Plan** in the command palette to jump to the end and reopen them. Starting another turn, switching modes or closing the tab clears the proposal. Queued turns prevent approval.
+Each time the dialog opens, Forgra selects **Implement in this session** below 40% context usage and **Implement in a clear session** at 40% or higher. Both choices remain available. The first option shows usage such as `(Ctx 37%)`. If only a token count is available, it shows `(Ctx 42k)`. With no reading, it shows no suffix. Both fallback cases select the current session. Narrow panes shorten the labels to **This session** and **Clear session**.
+
+Use Up and Down to select an action and Enter to confirm immediately, or click an action. **Add additional details** focuses the Plan composer without sending anything. If you reopen the dialog with a draft, attachment or collapsed paste, Forgra selects this action and disables both implementation choices until you clear the input.
+
+Page Up, Page Down, Home, End and the mouse wheel scroll the transcript. Scrolling and resizing preserve your selection. Drag to select text and press Ctrl+C to copy. Esc dismisses the controls. Click **Plan ready** or choose **Review Proposed Plan** in the command palette to jump to the end and reopen them. Starting another turn, switching modes or closing the tab clears the proposal. Queued turns prevent approval.
 
 Interactive Codex questions appear as assistant messages. Each submitted answer follows its question with a **>** prefix. Secret replies appear as `[REDACTED]`. Older transcripts show the questions but can only show answers recorded at the time. Dashboard cards label each saved Plan or Review turn by mode. Default turns use the provider name first and the turn number thereafter.
 

@@ -1,5 +1,7 @@
 use super::*;
 
+const CLEAR_SESSION_CONTEXT_PERCENT: u128 = 40;
+
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct PlanProposal {
     generation: u64,
@@ -62,10 +64,21 @@ impl TuiApp {
         if let Some(id) = self.active_pane_tab_id() {
             self.follow_chat_tail(id);
         }
+        let selected = if self.plan_blocked() {
+            2
+        } else if self
+            .focused_chat()
+            .and_then(|tab| tab.progress.context?.percent())
+            .is_some_and(|percent| percent >= CLEAR_SESSION_CONTEXT_PERCENT)
+        {
+            1
+        } else {
+            0
+        };
         if let Some(plan) = self.plan_mut() {
             plan.shown = true;
             plan.dialog = Some(PlanDialog {
-                selected: 2,
+                selected,
                 actions: Rect::default(),
             });
         }
@@ -102,6 +115,7 @@ impl TuiApp {
     pub(in crate::tui) fn render_plan(&mut self, frame: &mut Frame<'_>, root: Rect) {
         self.clear_composer_layout_hits();
         let blocked = self.plan_blocked();
+        let context = self.focused_chat().and_then(|tab| tab.progress.context);
         let palette = self.palette;
         let ascii = self.icon_mode == IconMode::Ascii;
         let Some(plan) = self.plan_mut() else { return };
@@ -137,30 +151,49 @@ impl TuiApp {
         if blocked {
             dialog.selected = 2;
         }
-        let rows = [
-            "Implement in this session",
-            "Implement in a clear session",
-            "Add additional details",
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, label)| {
-            let selected = dialog.selected == i;
-            let style = if selected {
-                palette.composer_accent_style()
-            } else if blocked {
-                palette.muted_style()
-            } else {
-                Style::default()
-            };
-            let marker = if selected {
-                if ascii { ">" } else { "❯" }
-            } else {
-                " "
-            };
-            Line::styled(format!("{marker} {}. {label}", i + 1), style)
-        })
-        .collect::<Vec<_>>();
+        let suffix = context
+            .map(|ctx| format!(" ({})", ctx.label()))
+            .unwrap_or_default();
+        let full_labels = ["Implement in this session", "Implement in a clear session"];
+        let required = display_width(full_labels[1])
+            .max(display_width(full_labels[0]) + display_width(&suffix));
+        let [current, clear] = if display_width("❯ 1. ") + required <= usize::from(actions.width)
+        {
+            full_labels
+        } else {
+            ["This session", "Clear session"]
+        };
+        let rows = [current, clear, "Add additional details"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let selected = dialog.selected == i;
+                let style = if selected {
+                    palette.composer_accent_style()
+                } else if blocked {
+                    palette.muted_style()
+                } else {
+                    Style::default()
+                };
+                let marker = if selected {
+                    if ascii { ">" } else { "❯" }
+                } else {
+                    " "
+                };
+                let mut line = Line::styled(format!("{marker} {}. {label}", i + 1), style);
+                if i == 0
+                    && let Some(ctx) = context
+                {
+                    let color = if blocked {
+                        style
+                    } else {
+                        ctx.style(style, palette)
+                    };
+                    line.push_span(Span::styled(suffix.as_str(), color));
+                }
+                line
+            })
+            .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(rows), actions);
         self.set_cursor_target(None);
     }

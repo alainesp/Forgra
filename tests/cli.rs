@@ -1,4 +1,4 @@
-use std::env;
+mod support;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
@@ -25,76 +25,6 @@ use uuid::Uuid;
 
 const FAKE_CODEX_EMAIL: &str = "fake@example.com";
 const FAKE_CODEX_PLAN: &str = "fake-plan";
-const FAKE_CODEX_SOURCE: &str = r#"
-use std::env;
-use std::io::{BufRead, Write};
-
-fn main() {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    if args == ["--version"] {
-        println!("codex-cli 0.0.0-redaction-test");
-        return;
-    }
-    if args != ["app-server", "--stdio"] {
-        std::process::exit(2);
-    }
-
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.expect("read app-server stdin");
-        let Some(method) = json_method(&line) else {
-            continue;
-        };
-        let Some(id) = json_id(&line) else {
-            continue;
-        };
-        match method.as_str() {
-            "initialize" => write_response(
-                &mut stdout,
-                &id,
-                "{\"userAgent\":\"forgra-fake-codex/identity-redaction\",\"codexHome\":null,\"platformFamily\":\"test\",\"platformOs\":\"test\"}",
-            ),
-            "account/read" => write_response(
-                &mut stdout,
-                &id,
-                "{\"account\":{\"type\":\"chatgpt\",\"email\":\"fake@example.com\",\"planType\":\"fake-plan\"},\"requiresOpenaiAuth\":true}",
-            ),
-            _ => write_response(&mut stdout, &id, "{}"),
-        }
-        stdout.flush().expect("flush app-server stdout");
-    }
-}
-
-fn write_response(stdout: &mut std::io::Stdout, id: &str, result: &str) {
-    stdout.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":").unwrap();
-    stdout.write_all(id.as_bytes()).unwrap();
-    stdout.write_all(b",\"result\":").unwrap();
-    stdout.write_all(result.as_bytes()).unwrap();
-    stdout.write_all(b"}\n").unwrap();
-}
-
-fn json_method(line: &str) -> Option<String> {
-    let marker = "\"method\":\"";
-    let start = line.find(marker)? + marker.len();
-    let rest = &line[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
-}
-
-fn json_id(line: &str) -> Option<String> {
-    let marker = "\"id\":";
-    let start = line.find(marker)? + marker.len();
-    let rest = &line[start..];
-    if let Some(rest) = rest.strip_prefix('"') {
-        let end = rest.find('"')?;
-        return Some(format!("\"{}\"", &rest[..end]));
-    }
-    let end = rest.find(',').or_else(|| rest.find('}')).unwrap_or(rest.len());
-    Some(rest[..end].trim().to_owned())
-}
-"#;
-
 #[test]
 fn no_args_non_tty_prints_help_and_exits_2() {
     forgra()
@@ -119,17 +49,13 @@ fn help_and_version_do_not_create_forgra_storage() {
 fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
     let workspace = CliWorkspace::with_git();
     let shims = tempdir().unwrap();
-    for name in ["codex", "agy"] {
-        let dest = shims
-            .path()
-            .join(format!("{name}{}", env::consts::EXE_SUFFIX));
-        std::fs::copy(env!("CARGO_BIN_EXE_tui_status_probe"), dest).unwrap();
-    }
+    let paths = support::install(shims.path(), &["codex", "agy"]);
     let records = shims.path().join("invocations.jsonl");
     let launch = || {
         let mut cmd = workspace.command();
-        cmd.env("PATH", prepend_path(shims.path()))
-            .env("FORGRA_FAKE_AGENT_RECORDS", &records)
+        cmd.env("PATH", &paths)
+            .env("FORGRA_FAKE_AGENT_MODE", "integration")
+            .env("FORGRA_FAKE_AGENT_RECORD", &records)
             .args(["ask", "What files are present?"]);
         cmd
     };
@@ -1418,29 +1344,9 @@ struct FakeCodex {
 impl FakeCodex {
     fn new() -> Self {
         let temp = tempdir().unwrap();
-        let source = temp.path().join("fake_codex.rs");
-        let executable = temp
-            .path()
-            .join(format!("codex{}", env::consts::EXE_SUFFIX));
-        std::fs::write(&source, FAKE_CODEX_SOURCE).unwrap();
-
-        let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
-        let output = StdCommand::new(rustc)
-            .arg("--edition=2021")
-            .arg(&source)
-            .arg("-o")
-            .arg(&executable)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "rustc failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
         let workdir = temp.path().join("work");
         std::fs::create_dir_all(&workdir).unwrap();
-        let path_env = prepend_path(temp.path());
+        let path_env = support::install(temp.path(), &["codex"]);
 
         Self {
             _temp: temp,
@@ -1453,19 +1359,16 @@ impl FakeCodex {
         let mut command = forgra();
         command
             .current_dir(&self.workdir)
-            .env("PATH", &self.path_env);
+            .env("PATH", &self.path_env)
+            .env("FORGRA_FAKE_AGENT_MODE", "identity")
+            .env(
+                "FORGRA_FAKE_AGENT_RECORD",
+                self._temp.path().join("identity.jsonl"),
+            );
         #[cfg(windows)]
         command.env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
         command
     }
-}
-
-fn prepend_path(path: &Path) -> OsString {
-    let mut paths = vec![path.to_path_buf()];
-    if let Some(current) = env::var_os("PATH") {
-        paths.extend(env::split_paths(&current));
-    }
-    env::join_paths(paths).expect("join PATH")
 }
 
 #[derive(Serialize)]

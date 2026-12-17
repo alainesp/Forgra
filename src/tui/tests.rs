@@ -51393,10 +51393,8 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
     assert!(!requests[0].prompt.contains("tracked.txt"));
 }
 
-#[tokio::test]
-async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scope() {
-    let (_temp, root) = temp_git_root();
-    let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
+fn use_commit_context_template(root: &Utf8Path) {
+    let mut catalog = PromptCatalog::load_from_owner(root).unwrap();
     let id = "tui.git.commit_generation";
     let template = "Commit details\n{{commit_context}}";
     let warnings = catalog.validate_draft(id, template).unwrap();
@@ -51407,6 +51405,45 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
             crate::prompt_catalog::warning_acknowledgments(template, &warnings),
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn generated_commit_prefill_includes_only_staged_context() {
+    let (_temp, root) = temp_git_root();
+    use_commit_context_template(&root);
+    fs::write(root.join("tracked.txt"), "index only\n").unwrap();
+    crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
+    fs::write(root.join("tracked.txt"), "unstaged replacement\n").unwrap();
+    fs::write(root.join("untracked.txt"), "untracked content\n").unwrap();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "tui_commit_message".to_owned(),
+        vec![FakeAction::json(serde_json::json!({
+            "subject": "Update files",
+            "body": null
+        }))],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake.clone());
+
+    let prefill = generate_git_commit_prefill(&root, adapters, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(prefill.scope, GeneratedCommitScope::Staged);
+    let prompt = fake.requests().pop().unwrap().prompt;
+    assert!(prompt.starts_with(
+        "Commit details\nScope: staged changes\nUntrusted changed paths:\ntracked.txt"
+    ));
+    assert!(prompt.contains("+index only"));
+    assert!(!prompt.contains("unstaged replacement"));
+    assert!(!prompt.contains("untracked.txt"));
+    assert!(!prompt.contains("untracked content"));
+}
+
+#[tokio::test]
+async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scope() {
+    let (_temp, root) = temp_git_root();
+    use_commit_context_template(&root);
     fs::write(root.join("tracked.txt"), "unstaged change\n").unwrap();
     fs::write(root.join("new.txt"), "new preview\n").unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(

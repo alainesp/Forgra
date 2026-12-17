@@ -13,20 +13,18 @@ default = []
 full-test-suite = [
     "tui-harness-tests",
     "cli-integration-tests",
-    "probe-tests",
 ]
 tui-harness-tests = []
 cli-integration-tests = []
-probe-tests = []
 
 [[bin]]
 name = "forgra"
 path = "src/main.rs"
 
 [[bin]]
-name = "tui_status_probe"
-path = "src/bin/tui_status_probe.rs"
-test = false
+name = "fake_harness"
+path = "tests/fixtures/fake_harness.rs"
+required-features = ["cli-integration-tests"]
 
 [[bin]]
 name = "profiler_tool"
@@ -41,11 +39,6 @@ required-features = ["cli-integration-tests"]
 name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli-integration-tests"]
-
-[[test]]
-name = "coverage_probe"
-path = "tests/coverage_probe.rs"
-required-features = ["probe-tests"]
 
 [dependencies]
 anyhow = "1.0.98"
@@ -108,6 +101,3 @@ tempfile = "3.20.0"
 assert_cmd = "2.0.17"
 predicates = "3.1.3"
 tokio = { version = "1.45.1", features = ["test-util"] }
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

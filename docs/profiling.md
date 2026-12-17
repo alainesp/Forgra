@@ -26,36 +26,7 @@ WPR captures CPU sampling, scheduling, context switches, disk/file I/O, child pr
 
 References: [WPR](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/windows-performance-recorder), [WPA](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/windows-performance-analyzer), [Windows Performance Toolkit](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/), and the [Rust Performance Book](https://nnethercote.github.io/perf-book/profiling.html).
 
-## Four-workflow composer probe
-
-Use a release build on a machine that allows four active tasks. The probe creates a disposable fixture and starts four fake Codex plan turns. Each emits a reasoning delta every 30 ms. The probe sends 100 ASCII keys one at a time and waits for the growing string in the PTY screen before sending the next key. It records microseconds in injection order in `latency-us.json` and prints nearest-rank p50, p95 and maximum. The target is p95 at or below 50,000 microseconds. PTY visibility includes parser and polling delay and excludes physical monitor presentation.
-
-```powershell
-$env:CARGO_PROFILE_RELEASE_DEBUG = "line-tables-only"
-cargo build --release --bin forgra --bin tui_status_probe
-$env:FORGRA_PROBE_LATENCY = "1"
-try {
-    $out = ".forgra/profiles/keys-$(Get-Date -Format yyyyMMdd-HHmmss)"
-    target/release/tui_status_probe.exe --forgra-bin target/release/forgra.exe --out-dir $out
-} finally {
-    Remove-Item Env:FORGRA_PROBE_LATENCY
-}
-```
-
-For a comparison, pass the original release executable to the same probe in a separate output directory. Use an elevated WPR session with GeneralProfile, CPU and FileIO enabled. In WPA, select the injection interval and group file events by process, thread and stack. Identify the terminal event loop by its draw and input frames. Check file opens, metadata queries, directory enumeration and writes, and correlate Git process starts with the creating thread. Report projection workers and the workspace writer separately. A latency result alone cannot verify the I/O requirement.
-
-### Windows measurement on 2026-12-16
-
-The comparison uses the unchanged parent from `git archive 77fe743` and the modified worktree. Both builds use line-table debug information and the same release probe at 180 columns by 48 rows. Each run injected 100 keys with Dashboard visible and four streams. The directory names identify the raw samples under `.forgra/profiles/`.
-
-| Build | p50 (ms) | p95 (ms) | Maximum (ms) |
-| --- | ---: | ---: | ---: |
-| Parent 77fe743 (`before77match`) | 15.796 | 17.607 | 488.868 |
-| Modified (`after77`) | 15.885 | 21.815 | 33.261 |
-
-Both builds met the 50 ms p95 target. The modified run had a higher p95 and a lower maximum. One paired run cannot establish how often long stalls occur.
-
-Windows rejected WPR startup with error `0xc5585011` while enabling the profiling policy for GeneralProfile, CPU and FileIO. No ETW trace was available to attribute individual stalls or verify zero UI-thread I/O by call stack. The thread-local regression guards cover the TUI filesystem wrappers, artifact JSON reads and atomic writes, manifest reads, store discovery and Git command creation. They cannot detect every direct operating system or library call.
+In WPA, select the interval containing the stall and group file events by process, thread and stack. Identify the terminal event loop by its draw and input frames. Check file opens, metadata queries, directory enumeration and writes. Correlate Git process starts with the creating thread. Report projection workers and the workspace writer separately.
 
 ## Capture helper
 
@@ -140,5 +111,3 @@ Record the workload command, lag interval, hot thread/stack, Windows build, term
 If recording fails for ETW permission or missing-toolkit reasons, install or repair Windows Performance Toolkit and retry. Use `wpr -cancel` to discard an active recording that should not be saved.
 
 Consider `tokio-console` only after the external trace points to async scheduling/resource stalls and dev-only `tokio_unstable` instrumentation is acceptable. See [console-subscriber](https://docs.rs/console-subscriber/latest/console_subscriber/).
-
-After identifying a likely path, use `cargo run --bin tui_status_probe -- --all --timeout 300` as a repeatability check. The probe is not the first profiling target because it exercises deterministic fake workloads rather than the manually observed stall.

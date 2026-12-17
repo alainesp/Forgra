@@ -596,6 +596,25 @@ mod tests {
     }
 
     #[test]
+    fn terminal_transcript_survives_visible_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(temp.path().join("terminal.log")).unwrap();
+        let mut writer = BatchedTranscriptWriter::new(fs::File::create(&path).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let buffer = shared_output_buffer_with_cap(1, path.clone(), tx, 8);
+        for chunk in ["early", "0123456789", "late"] {
+            writer.write_all(chunk.as_bytes()).unwrap();
+            push_shared_output(&buffer, chunk.as_bytes());
+        }
+        writer.flush().unwrap();
+        let visible = String::from_utf8(drain_shared_output(&buffer).bytes).unwrap();
+        assert!(visible.contains("Forgra omitted older live output"));
+        assert!(!visible.contains("early"));
+        assert!(visible.ends_with("late"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "early0123456789late");
+    }
+
+    #[test]
     fn batched_transcript_writer_preserves_exact_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().join("transcript.log")).unwrap();

@@ -5,6 +5,8 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(feature = "cli-integration-tests")]
+mod integration;
 #[cfg(windows)]
 mod windows_console;
 
@@ -296,8 +298,8 @@ fn run_fake_codex_app_server(mode: &str) {
         } else if line.contains("\"method\":\"account/read\"") {
             writeln!(
                 stdout,
-                "{{\"id\":{},\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"email\":\"fake@example.com\",\"planType\":\"pro\"}},\"requiresOpenaiAuth\":true}}}}",
-                id
+                "{{\"id\":{},\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"email\":\"fake@example.com\",\"planType\":\"{}\"}},\"requiresOpenaiAuth\":true}}}}",
+                id, if mode == "identity" {"fake-plan"} else {"pro"}
             )
             .unwrap();
         } else if line.contains("\"method\":\"account/rateLimits/read\"") {
@@ -984,24 +986,19 @@ fn agy_quota_probe(args: &[String], record: &Path) {
     match scenario.as_str() {
         "success" => return print!("{}", include_str!("agy_usage.json")),
         "argon" => {
-            return print!(
-                "{}",
-                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-argon-wtu-weekly","remaining_fraction":0.93}]}]}}}"#
-            );
+            let response = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-argon-wtu-weekly","remaining_fraction":0.93}]}]}}}"#;
+            return print!("{response}");
         }
         "malformed" => return print!("private response"),
         "empty" => return,
         "positional-group" => {
-            return print!(
-                "{}",
-                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[[[{"id":"gemini-5h","remaining_fraction":1}]]]}}}"#
-            );
+            let response = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[[[{"id":"gemini-5h","remaining_fraction":1}]]]}}}"#;
+            return print!("{response}");
         }
         "no-buckets" => {
-            return print!(
-                "{}",
-                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#
-            );
+            let response =
+                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#;
+            return print!("{response}");
         }
         "unsupported" => eprintln!("Error: unknown command 'usage'."),
         "flag" => println!("flag provided but not defined: -json"),
@@ -1090,6 +1087,11 @@ fn main() {
     record_invocation(&mut record, &harness, &cwd, &args_json, stdin_record);
     drop(record);
 
+    #[cfg(feature = "cli-integration-tests")]
+    if matches!(mode.as_str(), "integration" | "identity") {
+        integration::run(&mode, &harness, &args, Path::new(&record_path)).unwrap();
+        return;
+    }
     if harness == "agy" && mode == "agy-quota" {
         agy_quota_probe(&args, Path::new(&record_path));
         return;

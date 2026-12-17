@@ -1,11 +1,53 @@
-use super::*;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{BufRead, Write},
+    path::Path,
+};
 
-pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
-    let model = json!({"id":"model","category":"model","type":"select","currentValue":"Gemini Probe","options":[{"name":"Gemini Probe","value":"Gemini Probe"},{"name":"Gemini 3.5 Flash","value":"Gemini 3.5 Flash"}]});
+const IMPLEMENTATION_FILE: &str = "fixture-implementation.txt";
+const IMPLEMENTATION_CONTENT: &str = "changed by fake harness\n";
+
+pub(super) fn run(mode: &str, harness: &str, args: &[String], record: &Path) -> Result<()> {
+    match (mode, harness, args.first().map(String::as_str)) {
+        ("integration", "agy", Some("acp")) => run_fake_acp(record),
+        ("identity", "codex", Some("--version")) if args.len() == 1 => {
+            println!("codex-cli 0.0.0-redaction-test");
+            Ok(())
+        }
+        ("identity", "codex", Some("app-server")) if args == ["app-server", "--stdio"] => {
+            super::run_fake_codex_app_server(mode);
+            Ok(())
+        }
+        _ => bail!("unsupported {mode} command: {harness} {args:?}"),
+    }
+}
+
+fn schema_title(prompt: &str) -> Option<String> {
+    let (_, schema) = prompt.rsplit_once("\n\nRespond with JSON matching this schema:\n")?;
+    let value: Value = serde_json::from_str(schema).ok()?;
+    value["title"].as_str().map(str::to_owned)
+}
+
+fn response(root: &Path, schema: Option<&str>, plan: bool) -> Result<String> {
+    if schema == Some("ImplementationResult") {
+        fs::write(root.join(IMPLEMENTATION_FILE), IMPLEMENTATION_CONTENT)?;
+    }
+    Ok(if schema.is_some() {
+        fake_json_value_for_schema(schema).to_string()
+    } else if plan {
+        "<forgra_plan>Gemini ACP response</forgra_plan>".into()
+    } else {
+        "Gemini ACP response".into()
+    })
+}
+
+fn run_fake_acp(record_path: &Path) -> Result<()> {
+    let model = json!({"id":"model","category":"model","type":"select","currentValue":"Gemini 3.5 Flash","options":[{"name":"Gemini 3.5 Flash","value":"Gemini 3.5 Flash"}]});
     let thinking = json!({"id":"thought_level","category":"thought_level","type":"select","currentValue":"High","options":[{"name":"High","value":"High"},{"name":"Low","value":"Low"}]});
-    let settings = json!({"sessionId":"probe-acp","modes":{"availableModes":[{"id":"plan"},{"id":"default"}],"currentModeId":"default"},"configOptions":[model,thinking]});
+    let settings = json!({"sessionId":"fixture-acp","modes":{"availableModes":[{"id":"plan"},{"id":"default"}],"currentModeId":"default"},"configOptions":[model,thinking]});
     let mut pending = Value::Null;
-    let mut held = false;
     let mut resumed = false;
     let mut plan_mode = false;
     let mut partial_edit = false;
@@ -14,7 +56,7 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
     let update = |u: Value| {
         println!(
             "{}",
-            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"probe-acp","update":u}})
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-acp","update":u}})
         )
     };
     let mut lines = std::io::stdin().lock().lines();
@@ -27,15 +69,6 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
             }
             Some("session/new" | "session/resume" | "session/load") => {
                 resumed = message["method"] != "session/new";
-                if message["method"] != "session/new"
-                    && env::var_os("FORGRA_FAKE_ACP_MISSING").is_some()
-                {
-                    println!(
-                        "{}",
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"unknown session"}})
-                    );
-                    continue;
-                }
                 if message["method"] == "session/load" {
                     update(
                         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAY"}}),
@@ -53,29 +86,21 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                     .pointer("/params/prompt/0/text")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let prompt_args = ["acp-prompt".to_owned()];
-                record_fake_harness_invocation(record_path, "agy", &prompt_args, prompt, "")?;
-                if prompt.contains("probe agy interactive session")
-                    || prompt.contains("FORGRA_ACP_PERMISSION")
-                {
+                let mut record = fs::OpenOptions::new().append(true).open(record_path)?;
+                super::record_invocation(
+                    &mut record,
+                    "agy",
+                    &env::current_dir()?.display().to_string(),
+                    r#""acp-prompt""#,
+                    Some(prompt),
+                );
+                if prompt.contains("FORGRA_ACP_PERMISSION") {
                     let total = if resumed { 0.32 } else { 0.20 };
                     let cost = json!({"sessionUpdate":"usage_update","size":1000,"used":400,"cost":{"currency":"USD","amount":total}});
                     update(cost.clone());
                     update(cost);
                 }
-                if held {
-                    held = false;
-                    update(
-                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"steered"}}),
-                    );
-                    println!(
-                        "{}",
-                        json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"end_turn"}})
-                    );
-                }
-                let schema = prompt
-                    .rsplit_once("\n\nRespond with JSON matching this schema:\n")
-                    .and_then(|(_, schema)| schema_title_from_json_text(schema));
+                let schema = schema_title(prompt);
                 if prompt.contains("FORGRA_ACP_PLANNING_QUESTION") && schema.is_none() {
                     anyhow::ensure!(
                         plan_mode && prompt.contains("Leave all workspace files unchanged."),
@@ -86,7 +111,7 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                         "{}",
                         json!({
                             "jsonrpc":"2.0", "id":"plan-question", "method":"elicitation/create",
-                            "params":{"sessionId":"probe-acp", "message":"Which file should the plan cover?",
+                            "params":{"sessionId":"fixture-acp", "message":"Which file should the plan cover?",
                                 "requestedSchema":{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]}}
                         })
                     );
@@ -101,12 +126,11 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                 if partial_edit {
                     if resumed {
                         anyhow::ensure!(
-                            fs::read_to_string(PROBE_IMPLEMENTATION_FILE)?
-                                == PROBE_IMPLEMENTATION_CONTENT,
+                            fs::read_to_string(IMPLEMENTATION_FILE)? == IMPLEMENTATION_CONTENT,
                             "partial edit was lost"
                         );
                     } else {
-                        fs::write(PROBE_IMPLEMENTATION_FILE, PROBE_IMPLEMENTATION_CONTENT)?;
+                        fs::write(IMPLEMENTATION_FILE, IMPLEMENTATION_CONTENT)?;
                     }
                 }
                 if prompt.contains("FORGRA_ACP_PERMISSION")
@@ -134,26 +158,18 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                     }
                     println!(
                         "{}",
-                        json!({"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"probe-acp","toolCall":{"toolCallId":"read"},"options":[{"optionId":"this-one","kind":"allow_once","name":"Allow once"},{"optionId":"deny","kind":"reject_once","name":"Deny"}]}})
+                        json!({"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"fixture-acp","toolCall":{"toolCallId":"read"},"options":[{"optionId":"this-one","kind":"allow_once","name":"Allow once"},{"optionId":"deny","kind":"reject_once","name":"Deny"}]}})
                     );
                     pending = id.clone();
                     continue;
                 }
-                if prompt.contains("FORGRA_ACP_HOLD") {
-                    held = true;
-                    pending = id.clone();
-                    continue;
-                }
-                let output = if schema.is_some() {
-                    fake_json_output_for_schema(schema.as_deref())?
-                } else if plan_mode && prompt.contains("<forgra_plan>") {
-                    FakeHarnessOutput::text("<forgra_plan>Gemini ACP response</forgra_plan>")
-                } else {
-                    FakeHarnessOutput::text("Gemini ACP response")
-                };
-                apply_fake_implementation_mutation(&output)?;
+                let output = response(
+                    Path::new("."),
+                    schema.as_deref(),
+                    plan_mode && prompt.contains("<forgra_plan>"),
+                )?;
                 update(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":output.stdout}}),
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":output}}),
                 );
                 json!({"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}})
             }
@@ -170,15 +186,15 @@ pub(super) fn run_fake_acp(record_path: &OsStr) -> Result<()> {
                         message.pointer("/result/outcome/optionId") == Some(&json!("this-one")),
                         "resolver permission declined"
                     );
-                    fs::write(PROBE_IMPLEMENTATION_FILE, "resolved probe change\n")?;
+                    fs::write(IMPLEMENTATION_FILE, "resolved fixture change\n")?;
                     anyhow::ensure!(
                         std::process::Command::new("git")
-                            .args(["add", "--", PROBE_IMPLEMENTATION_FILE])
+                            .args(["add", "--", IMPLEMENTATION_FILE])
                             .status()?
                             .success(),
-                        "staging probe resolution"
+                        "staging fixture resolution"
                     );
-                    json!({"resolved":true,"remaining_paths":[],"summary":"resolved probe change","blocker":null}).to_string()
+                    json!({"resolved":true,"remaining_paths":[],"summary":"resolved fixture change","blocker":null}).to_string()
                 } else if partial_edit {
                     fake_json_value_for_schema(Some("ImplementationResult")).to_string()
                 } else if commit_message_permission {
@@ -237,7 +253,7 @@ fn request_planning_commands(
             "{}",
             json!({
                 "jsonrpc":"2.0", "id":id, "method":"session/request_permission",
-                "params":{"sessionId":"probe-acp", "toolCall":{"toolCallId":id,"kind":"execute",
+                "params":{"sessionId":"fixture-acp", "toolCall":{"toolCallId":id,"kind":"execute",
                     "rawInput":{"CommandLine":format!("cargo check -p crate-{n}")}}, "options":options}
             })
         );
@@ -251,4 +267,98 @@ fn request_planning_commands(
         );
     }
     Ok(())
+}
+
+fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
+    match schema_title {
+        Some("ImplementationResult") => json!({
+            "summary": "fake fixture implementation completed",
+            "validation_summary": "fake fixture implementation did not run external tests",
+            "changed_files": [IMPLEMENTATION_FILE],
+            "file_line_stats": null,
+            "patch_artifact": null
+        }),
+        Some("ReviewResultV3") => json!({"blockers": []}),
+        Some("CommitMessage" | "QueueCommitMessage") => json!({
+            "subject": "Implement fixture change",
+            "body": "Generated by fake harness."
+        }),
+        _ => json!({
+            "summary": "fake fixture response",
+            "steps": ["record prompt", "make deterministic fixture change"],
+            "risks": [],
+            "required_tests": ["git status --short"]
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_explicit_implementation_schema_mutates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join(IMPLEMENTATION_FILE);
+        for prompt in [
+            "ImplementationResult implement commit review",
+            r#"{"title":"ImplementationResult"}"#,
+        ] {
+            assert_eq!(
+                response(root, schema_title(prompt).as_deref(), false).unwrap(),
+                "Gemini ACP response"
+            );
+            assert!(!file.exists());
+        }
+        for title in [
+            "ReviewResultV3",
+            "CommitMessage",
+            "QueueCommitMessage",
+            "ImplementationResult",
+        ] {
+            let prompt = format!(
+                "task\n\nRespond with JSON matching this schema:\n{}",
+                json!({"title":title})
+            );
+            let schema = schema_title(&prompt);
+            let value: Value =
+                serde_json::from_str(&response(root, schema.as_deref(), false).unwrap()).unwrap();
+            match title {
+                "ImplementationResult" => {
+                    assert_eq!(value["changed_files"], json!([IMPLEMENTATION_FILE]));
+                    assert_eq!(fs::read_to_string(&file).unwrap(), IMPLEMENTATION_CONTENT);
+                }
+                "ReviewResultV3" => assert_eq!(value, json!({"blockers":[]})),
+                _ => {
+                    assert_eq!(value["subject"], "Implement fixture change");
+                    assert!(value["body"].is_string());
+                }
+            }
+            assert_eq!(file.exists(), title == "ImplementationResult");
+        }
+    }
+
+    #[test]
+    fn identity_accepts_version_and_rejects_exec() {
+        let path = Path::new(".");
+        run("identity", "codex", &["--version".into()], path).unwrap();
+        assert!(run("identity", "codex", &["exec".into()], path).is_err());
+    }
+
+    #[test]
+    fn records_launch_and_prompt() {
+        let mut record = tempfile::NamedTempFile::new().unwrap();
+        super::super::record_invocation(
+            record.as_file_mut(),
+            "agy",
+            "work",
+            r#""acp","--flag""#,
+            Some("prompt\ntext"),
+        );
+        let value: Value = serde_json::from_slice(&fs::read(record.path()).unwrap()).unwrap();
+        assert_eq!(
+            value,
+            json!({"harness":"agy","cwd":"work","args":["acp","--flag"],"stdin":"prompt\ntext"})
+        );
+    }
 }

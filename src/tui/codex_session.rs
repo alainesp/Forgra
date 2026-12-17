@@ -4618,6 +4618,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_logs_survive_visible_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("session.md"),
+            jsonl: root.join("session.jsonl"),
+        };
+        let mut writer = CodexSessionLogWriter::open(&paths).unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let buffer = shared_codex_session_output_buffer(1, paths.markdown.clone(), tx);
+        let padding = "x".repeat(VISIBLE_OUTPUT_CAP_BYTES);
+        for chunk in ["early", &padding, "late"] {
+            writer
+                .write_raw_message(&CodexAppServerMessage::Invalid {
+                    raw: serde_json::json!({"text":chunk}).to_string(),
+                })
+                .unwrap();
+            writer
+                .write_semantic_event(&crate::artifacts::TranscriptEvent::agent(chunk))
+                .unwrap();
+            push_codex_session_output(&buffer, 1, chunk);
+        }
+        writer.flush().unwrap();
+        let drain = drain_codex_session_output(&buffer);
+        let visible = String::from_utf8_lossy(&drain.batches[0].output);
+        assert!(visible.contains("Forgra omitted older live output"));
+        assert!(!visible.contains("early"));
+        assert!(visible.ends_with("late"));
+        let events = decode_transcript_events(&fs::read_to_string(paths.markdown).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(events.first().unwrap().body(), "early");
+        assert_eq!(events.last().unwrap().body(), "late");
+        let raw = fs::read_to_string(paths.jsonl).unwrap();
+        assert_eq!(raw.lines().next(), Some(r#"{"text":"early"}"#));
+        assert_eq!(raw.lines().next_back(), Some(r#"{"text":"late"}"#));
+    }
+
+    #[test]
     fn codex_session_log_writer_preserves_full_markdown_and_jsonl() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();

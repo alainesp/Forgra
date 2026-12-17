@@ -87,7 +87,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - TUI repainting and ordinary typing must never perform synchronous filesystem or disk I/O on the UI thread. Render exclusively from in-memory state. Both paths may enqueue nonblocking background work and must never wait for disk-backed results.
 - Apply this to every view, dialog and pane, including frame preparation, layout, animation, resize and recovery repaint. Forbid direct and indirect reads, writes, metadata and existence checks, directory enumeration, canonicalization, persistence and disk-dependent Git operations. Show cached data or loading state and repaint on worker publication. Explicit actions and independent workers may access disk outside these paths. Preserve durable writes and recovery. See [TUI rules and known gaps](docs/tui.md#disk-free-repainting-and-typing).
 - Process keyboard actions only for key-press events. File and diff tabs remain read-only.
-- For terminal encoding fixes, replay the failing raw input through the decoder, cover relevant fragmentation, modifiers, lock states, releases and paste variants, and verify composer editing and submission. Preserve context-specific chat shortcuts. Run `cargo nextest run --features tui-harness-tests --lib windows_vt_ windows_composer_paste_` because the TUI probe lists harness tests without executing them.
+- For terminal encoding fixes, replay the failing raw input through the decoder, cover relevant fragmentation, modifiers, lock states, releases and paste variants, and verify composer editing and submission. Preserve context-specific chat shortcuts. Run `cargo nextest run --features tui-harness-tests --lib windows_vt_ windows_composer_paste_`.
 - Do not edit tracked ignore files for `.forgra/`, revert unrelated worktree changes, or weaken secret redaction in retained output.
 
 ## Validation
@@ -104,12 +104,14 @@ The table describes the full validation gate across implementation and Tests. Us
 | Focused Rust behavior | `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; focused tests, then `cargo nextest run` |
 | Broad Rust behavior | Focused gate above, then `cargo clippy-full` and `cargo test-full` |
 | Command or registry surface | Add `cargo run --bin forgra -- workflow list --json` and `cargo run --bin forgra -- doctor --json` |
-| TUI behavior | Add `cargo run --bin tui_status_probe -- --timeout 180` |
-| Broad scheduler, PTY, process, or live-session behavior | Use `cargo run --bin tui_status_probe -- --all --timeout 300` |
+| TUI behavior | Add focused regressions and `cargo test-tui` |
+| Broad scheduler, PTY, process, or live-session behavior | Run relevant focused tests and `cargo test-full` |
+| Terminal encoding | Run the Windows decoder and composer regressions specified above |
+| Performance investigation | Optionally use the [Windows profiling and tracing tools](docs/profiling.md#optional-windows-tracing) |
 
 For changes affecting repaint or ordinary typing, require [focused no-I/O regression coverage](docs/profiling.md#checking-for-ui-thread-io) with `tui-harness-tests`. Exercise cold and warm paths. OS tracing is optional.
 
-Run the TUI library suite separately with `cargo test-tui` (`tui-harness-tests`). The timed probe lists those tests, checks registry and Doctor JSON, and exercises terminal scenarios. `--all` adds scenarios, formatting and full-feature Clippy. `--timeout` bounds individual commands and waits. Leave scheduled probes to Tests. `cargo test-probe` targets the probe binary’s own tests. `cargo test-cli` runs the CLI and ACP integration targets (`cli-integration-tests`). `full-test-suite` enables both features and `probe-tests` for `coverage_probe`. See [Cargo aliases](.cargo/config.toml) and [targets](Cargo.toml).
+`cargo test-tui` runs the TUI library tests (`tui-harness-tests`). `cargo test-cli` runs the CLI and ACP integration targets (`cli-integration-tests`). Run fixture unit tests with `cargo nextest run --features cli-integration-tests --bin fake_harness`. The full suite includes both features and the fixture binary tests. Skip standalone gated suites when the scheduled full suite includes them. For broad Windows validation, schedule `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy-full`, `cargo nextest run` and `cargo test-full` once each in Tests. See [Cargo aliases](.cargo/config.toml) and [targets](Cargo.toml).
 
 When validating Linux builds from Windows via WSL (`Ubuntu`), set a persistent Linux ext4 `CARGO_TARGET_DIR` (for example `CARGO_TARGET_DIR="$HOME/.cache/forgra-linux-target"`) so Linux artifacts stay fast, survive WSL VM restarts (unlike `/tmp`), and do not overwrite Windows `./target` outputs.
 

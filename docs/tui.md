@@ -562,7 +562,7 @@ If Cargo reports that `nextest` is missing during `cargo nextest run`, onboardin
 
 Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Ask uses the standalone default until its role is configured.
 
-For TUI behavior changes, add focused tests and run the risk-based probe from [AGENTS.md](../AGENTS.md). For latency investigations, begin with [Profiling](profiling.md). Render/input changes must keep action hitboxes limited to the visible glyph or text rather than trailing padding.
+For TUI behavior changes, add focused tests and run `cargo test-tui` unless the scheduled full suite covers it. Follow the [validation rules](../AGENTS.md#validation) for broader changes. For latency investigations, begin with [Profiling](profiling.md). Render/input changes must keep action hitboxes limited to the visible glyph or text rather than trailing padding.
 
 ## Waiting for Git commit
 

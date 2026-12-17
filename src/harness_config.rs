@@ -1822,8 +1822,8 @@ mod tests {
                 HarnessKind::Codex,
                 HarnessCatalogEntry {
                     models: vec![HarnessModel {
-                        value: "gpt-probe".to_owned(),
-                        display: Some("GPT Probe".to_owned()),
+                        value: "gpt-5.4".to_owned(),
+                        display: Some("GPT-5.4".to_owned()),
                         is_default: true,
                         context_window_tokens: None,
                         input_modalities: None,
@@ -1840,7 +1840,7 @@ mod tests {
 
         let profile = effective_profile_for_role(&config, &catalog, HarnessRole::Git);
 
-        assert_eq!(profile.model.as_deref(), Some("gpt-probe"));
+        assert_eq!(profile.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(profile.effort.as_deref(), Some("low"));
     }
 

@@ -25,7 +25,7 @@ The integration has two ownership levels.
 | `src/codex_app_server/effort.rs` | Turn parameters and effort evidence. |
 | `src/tui/codex_session/steering.rs` | Interactive corrections and fallback to queued replies. |
 | `src/harness_adapters/fake.rs` | Deterministic task-runner fake behavior. |
-| `src/bin/tui_status_probe.rs`, `src/bin/tui_status_probe/` | Fake app-server protocol and end-to-end TUI scenarios. |
+| `tests/fixtures/fake_harness.rs`, `tests/fixtures/integration.rs` | Shared executable and integration-only ACP and Doctor responses. |
 | `src/harness_adapters/stream_display.rs` | Presentation-only normalization of streamed JSONL/log chunks. |
 | `src/harness_adapters/types/` | Shared requests, responses, streams, terminal size, and live-answer types. |
 
@@ -55,7 +55,7 @@ Use a disposable branch/worktree and exercise the full boundary:
 6. Deliver through the queue.
 7. Verify applied task state, succeeded queue items, the expected commit, and clean `git status --short`.
 
-After observation, encode the smallest deterministic protocol fixture and focused tests, then update the probe if the scenario is user-visible.
+After observation, encode the smallest deterministic protocol fixture and focused tests.
 
 ## App-server invariants
 
@@ -130,27 +130,11 @@ For a saved workflow batch, [answer each pending question and resume](cli.md#ans
 
 Without a live answer channel, or if the interrupt fails, Forgra saves the batch for recovery. Live continuations, resumed steps and Codex repairs use the frozen `callsite.task.question_answers` template. Resume also uses the stored graph and task options. Queue conflict recovery stores its own pending batch and retries the resolver only after all answers are available.
 
-## Fake and probe expectations
+## Deterministic fixtures
 
-The probe fake models the observed app-server protocol.
+Library tests install the dependency-free executable built by [build.rs](../tests/fixtures/build.rs) and embedded in the test binary. The Cargo binary uses the same source with `cli-integration-tests` for ACP and Doctor. Set `FORGRA_FAKE_AGENT_RECORD` to the invocation log path and select behavior with `FORGRA_FAKE_AGENT_MODE`. Prefer the fake adapter for task-runner unit tests.
 
-- It handles `initialize`, account, rate-limit, model and config reads, thread start, resume and unsubscribe, and turn start and interrupt.
-- It interleaves turn notifications, completion, blocking and async questions, and approval requests.
-- It returns schema-matching JSON for structured steps, native plan items for Markdown Plan steps, and assistant text for ordinary Markdown.
-- Only the implementation fixture changes files.
-- It records argv, thread and turn parameters, collaboration mode, sandbox, approval policy, model, effort, service tier, and prompt excerpts.
-- It reports cumulative and per-request usage across turns, including cache writes.
-- It validates response shapes for command, file-change, permission, and question answers.
-
-Run broad validation with:
-
-```powershell
-cargo run --bin tui_status_probe -- --all --timeout 300
-```
-
-The probe lists the feature-gated TUI library tests. To execute them, use `cargo test-tui` separately. Follow [scheduled Tests guidance](../AGENTS.md#validation) for overlapping commands.
-
-Use `--out-dir <path>` to choose a new or empty report directory. Inspect `report.json` or `report.md`. The exit summary passes with `required_failures: 0`. Check skipped and best-effort scenarios separately. The smaller fake adapter remains preferred for task-runner unit tests.
+Run focused protocol regressions and use `cargo test-tui` for TUI changes. Broad live-session changes require `cargo test-full`, which includes the gated suites. Follow the [scheduled Tests guidance](../AGENTS.md#validation).
 
 ## Failure triage
 
@@ -162,6 +146,6 @@ Inspect evidence in this order:
 4. `harness-invocations.json` for the effective request and invocation audit.
 5. `question-NNNN.json` and numbered `answer-NNNN.json` records for pending and applied user input.
 6. Numbered `revision-NNNN.json`, `rework-NNNN.json`, `test-rework-NNNN.json`, `retry-NNNN.json`, and `retry-feedback-NNNN.json` records for checkpoint and retry routing.
-7. Probe snapshots and fake records for the actual rendered screen, argv, prompt, and policy.
+7. For fixture failures, inspect the recorded arguments, working directory and prompt.
 
 Do not fix only the fake. When fake and real Codex differ, first make the production path correctly handle observed output, then align deterministic fixtures.

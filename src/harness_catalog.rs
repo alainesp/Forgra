@@ -1,7 +1,6 @@
 pub(crate) mod antigravity;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -21,9 +20,6 @@ use crate::harness_adapters::CodexServiceTier;
 use crate::workflows::types::{HarnessKind, HarnessRole};
 
 const CATALOG_FILE: &str = "tui-model-catalog.json";
-const ALLOW_PROBE_CATALOG_ENV: &str = "FORGRA_ALLOW_PROBE_MODEL_CATALOG";
-const TUI_PROBE_OUT_DIR_ENV: &str = "FORGRA_TUI_PROBE_OUT_DIR";
-const FAKE_AGENT_RECORDS_ENV: &str = "FORGRA_FAKE_AGENT_RECORDS";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_CATALOG_PAGE_SIZE: usize = 100;
 const CODEX_CATALOG_MAX_PAGES: usize = 20;
@@ -489,8 +485,7 @@ pub fn load_tui_model_catalog(base: &Utf8Path) -> (HarnessCatalog, Option<String
     match parsed {
         Ok(mut catalog) => {
             catalog.ensure_static_fallbacks();
-            let scrubbed_probe =
-                !probe_model_catalogs_allowed() && scrub_probe_model_catalog(&mut catalog);
+            let scrubbed_probe = scrub_probe_model_catalog(&mut catalog);
             if scrubbed_probe {
                 catalog.ensure_static_fallbacks();
             }
@@ -571,15 +566,14 @@ pub fn merge_catalog_results(
     results: impl IntoIterator<Item = (HarnessKind, Result<HarnessCatalogEntry>)>,
 ) -> (HarnessCatalog, Vec<String>) {
     let mut warnings = Vec::new();
-    let allow_probe = probe_model_catalogs_allowed();
-    if !allow_probe && scrub_probe_model_catalog(&mut cached) {
+    if scrub_probe_model_catalog(&mut cached) {
         warnings
             .push("cached model catalog contained probe fake entries; ignoring them".to_owned());
     }
     for (harness, result) in results {
         match result {
             Ok(mut catalog) => {
-                if !allow_probe && scrub_probe_catalog_entry(&mut catalog) {
+                if scrub_probe_catalog_entry(&mut catalog) {
                     warnings.push(format!(
                         "{} model discovery returned probe fake entries; ignoring them",
                         harness.display_name()
@@ -600,18 +594,6 @@ pub fn merge_catalog_results(
     (cached, warnings)
 }
 
-fn probe_model_catalogs_allowed() -> bool {
-    env_truthy(ALLOW_PROBE_CATALOG_ENV)
-        || env::var_os(TUI_PROBE_OUT_DIR_ENV).is_some()
-        || env::var_os(FAKE_AGENT_RECORDS_ENV).is_some()
-}
-
-fn env_truthy(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-}
-
 fn scrub_probe_model_catalog(catalog: &mut HarnessCatalog) -> bool {
     let mut scrubbed = false;
     for entry in catalog.harnesses.values_mut() {
@@ -621,14 +603,16 @@ fn scrub_probe_model_catalog(catalog: &mut HarnessCatalog) -> bool {
 }
 
 fn scrub_probe_catalog_entry(entry: &mut HarnessCatalogEntry) -> bool {
-    let before = entry.models.len();
+    let before = entry.models.len() + entry.antigravity_model_labels.len();
     entry
         .models
         .retain(|model| !known_probe_model_signature(model));
-    entry
-        .antigravity_model_labels
-        .retain(|id, label| !known_probe_model_text(antigravity::model_choice(id, label).0));
-    entry.models.len() != before
+    entry.antigravity_model_labels.retain(|id, label| {
+        !known_probe_model_text(id)
+            && !known_probe_model_text(label)
+            && !known_probe_model_text(antigravity::model_choice(id, label).0)
+    });
+    entry.models.len() + entry.antigravity_model_labels.len() != before
 }
 
 fn known_probe_model_signature(model: &HarnessModel) -> bool {
@@ -2029,12 +2013,7 @@ mod tests {
     }
 
     #[test]
-    fn load_scrubs_probe_catalog_entries_outside_probe_context() {
-        let _env = EnvVarGuard::set([
-            (ALLOW_PROBE_CATALOG_ENV, None),
-            (TUI_PROBE_OUT_DIR_ENV, None),
-            (FAKE_AGENT_RECORDS_ENV, None),
-        ]);
+    fn load_scrubs_probe_catalog_entries() {
         let (_temp, root) = temp_utf8_dir();
         let catalog = HarnessCatalog {
             harnesses: BTreeMap::from([
@@ -2089,41 +2068,38 @@ mod tests {
     }
 
     #[test]
-    fn probe_catalog_entries_are_allowed_in_probe_context() {
-        let _env = EnvVarGuard::set([
-            (ALLOW_PROBE_CATALOG_ENV, Some("1")),
-            (TUI_PROBE_OUT_DIR_ENV, None),
-            (FAKE_AGENT_RECORDS_ENV, None),
-        ]);
-        let (_temp, root) = temp_utf8_dir();
-        let catalog = HarnessCatalog {
-            harnesses: BTreeMap::from([(
-                HarnessKind::Codex,
-                HarnessCatalogEntry {
-                    models: vec![HarnessModel {
-                        value: "gpt-probe".to_owned(),
-                        display: Some("GPT Probe".to_owned()),
-                        is_default: true,
-                        context_window_tokens: None,
-                        input_modalities: None,
-                        efforts: Vec::new(),
-                        default_effort: None,
-                        codex_fast: CodexFastCapability::Unknown,
-                        codex_ultrafast: CodexFastCapability::Unknown,
-                    }],
-                    fallback_efforts: Vec::new(),
-                    ..Default::default()
-                },
-            )]),
-        };
-        save_tui_model_catalog(&root, &catalog).unwrap();
-
-        let (loaded, warning) = load_tui_model_catalog(&root);
-
-        assert!(warning.is_none());
-        assert_eq!(
-            loaded.models_for_harness(HarnessKind::Codex)[0].value,
-            "gpt-probe"
+    fn merge_scrubs_probe_catalog_entries_and_preserves_real_choices() {
+        let mut entry = HarnessCatalogEntry::default();
+        for name in ["Gemini Probe", "Gemini 3.5 Flash"] {
+            entry
+                .models
+                .push(discovered_model(&Map::new(), name.into(), vec![]));
+            entry
+                .antigravity_model_labels
+                .insert(name.into(), name.into());
+        }
+        entry
+            .antigravity_model_labels
+            .insert("old".into(), "Gemini Probe".into());
+        let mut cached = HarnessCatalog::default();
+        cached
+            .harnesses
+            .entry(HarnessKind::Codex)
+            .or_default()
+            .models
+            .push(discovered_model(&Map::new(), "gpt-probe".into(), vec![]));
+        let (merged, warnings) =
+            merge_catalog_results(cached, [(HarnessKind::Antigravity, Ok(entry))]);
+        assert_eq!(warnings.len(), 2);
+        assert!(merged.models_for_harness(HarnessKind::Codex).is_empty());
+        let entry = &merged.harnesses[&HarnessKind::Antigravity];
+        assert_eq!(entry.models.len(), 1);
+        assert_eq!(entry.models[0].value, "Gemini 3.5 Flash");
+        assert_eq!(entry.antigravity_model_labels.len(), 1);
+        assert!(
+            entry
+                .antigravity_model_labels
+                .contains_key("Gemini 3.5 Flash")
         );
     }
 
@@ -2433,52 +2409,6 @@ mod tests {
     struct PathEnvGuard {
         _lock: MutexGuard<'static, ()>,
         originals: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    struct EnvVarGuard {
-        _lock: MutexGuard<'static, ()>,
-        originals: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    impl EnvVarGuard {
-        fn set<const N: usize>(vars: [(&'static str, Option<&str>); N]) -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let originals = vars
-                .iter()
-                .map(|(name, _)| (*name, env::var_os(name)))
-                .collect::<Vec<_>>();
-            for (name, value) in vars {
-                // SAFETY: the test guard serializes and restores environment mutation.
-                unsafe {
-                    if let Some(value) = value {
-                        env::set_var(name, value);
-                    } else {
-                        env::remove_var(name);
-                    }
-                }
-            }
-            Self {
-                _lock: lock,
-                originals,
-            }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            for (name, value) in &self.originals {
-                // SAFETY: EnvVarGuard holds ENV_LOCK for the entire mutation window.
-                unsafe {
-                    if let Some(value) = value {
-                        env::set_var(name, value);
-                    } else {
-                        env::remove_var(name);
-                    }
-                }
-            }
-        }
     }
 
     impl PathEnvGuard {

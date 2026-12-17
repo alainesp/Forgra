@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -23,17 +24,9 @@ impl Workspace {
         let bin = temp.path().join("bin");
         fs::create_dir_all(root.join(".forgra")).unwrap();
         fs::create_dir(&bin).unwrap();
-        fs::copy(
-            env!("CARGO_BIN_EXE_tui_status_probe"),
-            bin.join(format!("agy{}", std::env::consts::EXE_SUFFIX)),
-        )
-        .unwrap();
-        let paths = std::env::join_paths(
-            std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
+        let paths = support::install(&bin, &["agy"]);
         let records = temp.path().join("calls.jsonl");
-        fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":policy,"model":"Gemini Probe"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
+        fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":policy,"model":"Gemini 3.5 Flash"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
         for args in [
             &["init", "-q"][..],
             &["config", "core.autocrlf", "false"],
@@ -61,7 +54,8 @@ impl Workspace {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgra"));
         cmd.current_dir(&self.root)
             .env("PATH", &self.paths)
-            .env("FORGRA_FAKE_AGENT_RECORDS", &self.records)
+            .env("FORGRA_FAKE_AGENT_RECORD", &self.records)
+            .env("FORGRA_FAKE_AGENT_MODE", "integration")
             .env("FORGRA_FAKE_ACP_PARTIAL", "1")
             .args(args);
         for (key, value) in extra_env {
@@ -200,7 +194,7 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["reported_turn_usd"], 0.20);
-    assert_eq!(reports[0]["model"], "Gemini Probe");
+    assert_eq!(reports[0]["model"], "Gemini 3.5 Flash");
     assert!(metadata["steps"][0]["usage"].is_null());
     let step = metadata["steps"][0]["id"].as_str().unwrap();
     assert_eq!(step, "ask");

@@ -69109,10 +69109,12 @@ fn agent_progress_dialog_is_live_and_turn_scoped() {
 }
 
 #[test]
-fn agent_progress_survives_detach_and_artifacts_but_resets_on_retry() {
-    use crate::agent_progress::{Context, Update};
+fn agent_progress_survives_detach_resets_on_retry_and_stays_out_of_artifacts() {
+    use crate::agent_progress::{Context, Entry, Status, Update, acp_tool};
     use crate::harness_adapters::HarnessStreamEvent;
     let (_temp, root) = temp_root();
+    // Keep viewport dimensions comparable across tab changes.
+    write_tui_config(&root, r#"{"panes":{"max_auto_open":1}}"#);
     let mut app = test_app(root.clone());
     let (key, id) = seed_detached_active_task(&mut app, &root, "implement");
     let report = |app: &mut TuiApp, step: &str| {
@@ -69136,12 +69138,39 @@ fn agent_progress_survives_detach_and_artifacts_but_resets_on_retry() {
     let dashboard = app.open_dashboard_task_output_tab(id).unwrap();
     assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
     let height = app.task_output_content_viewport_height(dashboard);
+    let assert_artifacts = |app: &mut TuiApp, tab_id| {
+        assert!(matches!(
+            app.tab_by_id(tab_id).unwrap().kind,
+            MainTabKind::Task(_)
+        ));
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(app, 120, 32);
+            for label in ["Ctx ", "Checklist", "Agents 1", "Agent Progress"] {
+                assert!(!text.contains(label), "{text}");
+            }
+            assert_eq!(app.task_output_content_viewport_height(tab_id), height);
+            assert!(app.layout.progress_hits.is_empty());
+            assert!(app.progress_dialog.is_none());
+            assert!(
+                !app.palette_entries("")
+                    .iter()
+                    .any(|entry| entry.label == "Agent Progress")
+            );
+        }
+    };
     report(&mut app, "step");
-    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
-    assert_eq!(
-        app.task_output_content_viewport_height(dashboard),
-        height - 1
-    );
+    assert_artifacts(&mut app, dashboard);
+    let progress = &mut app.active_tasks.get_mut(&key).unwrap().progress;
+    progress.context.as_mut().unwrap().capacity = Some(200000);
+    progress.apply(Update::Checklist(vec![Entry {
+        status: Status::Active,
+        text: "Working".into(),
+    }]));
+    progress.apply(acp_tool("child", &serde_json::json!({"name":"subagent"}), false).unwrap());
+    let browser = app.push_tab(MainTabKind::Task(TaskTab::output(id)));
+    assert_artifacts(&mut app, browser);
+    app.close_active_tab();
     app.open_or_focus_active_task_output(key);
     let first = app.active_pane_tab_id().unwrap();
     let second = app.push_tab(MainTabKind::ActiveTask(super::tasks::active_task_tab(
@@ -69150,20 +69179,29 @@ fn agent_progress_survives_detach_and_artifacts_but_resets_on_retry() {
         Some(id),
     )));
     app.active_tasks.get_mut(&key).unwrap().tab_id = Some(second);
-    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(
+        text.contains("Ctx 21% · Checklist 0/1 · Working  Agents 1"),
+        "{text}"
+    );
+    assert_eq!(app.task_output_content_viewport_height(second), height - 1);
+    assert_eq!(app.layout.progress_hits[0].1, second);
+    app.progress_dialog = Some((second, 0));
+    assert!(render_to_text(&mut app, 120, 32).contains("Agent Progress"));
     app.replace_active_task_tab(key, id);
     app.active_tasks.remove(&key);
-    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    assert_artifacts(&mut app, second);
     app.close_active_tab();
     app.activate_tab_by_id(first);
-    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    assert_artifacts(&mut app, first);
     app.close_active_tab();
     app.activate_tab_by_id(dashboard);
-    assert!(render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    assert_artifacts(&mut app, dashboard);
     app.close_active_tab();
-    app.push_tab(MainTabKind::Task(TaskTab::output(id)));
-    assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    let reopened = app.push_tab(MainTabKind::Task(TaskTab::output(id)));
+    assert_artifacts(&mut app, reopened);
 }
+
 #[test]
 fn review_detaches_only_on_submission_and_keeps_the_original_queue() {
     for harness in InteractiveHarness::all() {

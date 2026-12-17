@@ -1070,21 +1070,17 @@ impl TuiApp {
 
     pub(super) fn replace_active_task_tab(&mut self, task_key: TaskKey, task_id: Uuid) {
         self.save_live_transcript_view(task_key);
-        let Some(active) = self.active_tasks.get(&task_key) else {
+        if !self.active_tasks.contains_key(&task_key) {
             return;
-        };
+        }
         for tab in &mut self.tabs {
-            match &mut tab.kind {
-                MainTabKind::ActiveTask(view) if view.task_key == Some(task_key) => {
-                    let mut run = TaskTab::output(task_id);
-                    run.progress = active.progress.clone();
-                    run.output = view.output.clone();
-                    tab.kind = MainTabKind::Task(run);
-                }
-                MainTabKind::Task(run) if run.task_id == task_id => {
-                    run.progress = active.progress.clone();
-                }
-                _ => {}
+            if let MainTabKind::ActiveTask(view) = &tab.kind
+                && view.task_key == Some(task_key)
+            {
+                tab.kind = MainTabKind::Task(TaskTab {
+                    task_id,
+                    output: view.output.clone(),
+                });
             }
         }
     }

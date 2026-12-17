@@ -159,7 +159,6 @@ pub(super) fn main_tab_from_state(
                 return None;
             }
             MainTabKind::Task(TaskTab {
-                progress: Default::default(),
                 task_id: *task_id,
                 output: TaskOutputViewState {
                     focus: output_focus

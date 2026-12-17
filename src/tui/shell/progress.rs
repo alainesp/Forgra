@@ -138,11 +138,6 @@ impl TuiApp {
     pub(super) fn tab_progress(&self, id: u64) -> Option<&Progress> {
         match &self.tab_by_id(id)?.kind {
             MainTabKind::ActiveTask(tab) => Some(&self.active_tasks.get(&tab.task_key?)?.progress),
-            MainTabKind::Task(tab) => Some(
-                self.active_task_key_for_task_id(tab.task_id)
-                    .map(|key| &self.active_tasks[&key].progress)
-                    .unwrap_or(&tab.progress),
-            ),
             MainTabKind::CodexSession(tab) => Some(&tab.progress),
             _ => None,
         }

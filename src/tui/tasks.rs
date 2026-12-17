@@ -3895,7 +3895,6 @@ impl TaskTab {
     pub(super) fn output(task_id: Uuid) -> Self {
         Self {
             task_id,
-            progress: Default::default(),
             output: TaskOutputViewState::saved_default(),
         }
     }

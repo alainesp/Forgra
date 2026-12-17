@@ -279,15 +279,9 @@ impl TuiApp {
                     )
             })?
             .area;
-        let offset = display_width(if effort {
-            "Review rework effort  "
-        } else {
-            super::render::REVIEW_IMPACT_PREFIX
-        });
-        if offset < usize::from(row.width) {
-            row.x += offset as u16;
-            row.width -= offset as u16;
-        }
+        let offset = super::render::preference_column(row.width);
+        row.x += offset;
+        row.width -= offset;
         Some(row)
     }
 

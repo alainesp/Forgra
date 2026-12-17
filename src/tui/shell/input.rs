@@ -1494,6 +1494,25 @@ impl TuiApp {
             self.scroll_composer_workflow_preview(delta);
             return;
         }
+        if self
+            .layout
+            .preference_panels
+            .iter()
+            .any(|&area| point_in_rect(column, row, area))
+        {
+            if self.settings.popover.is_none() {
+                let action = match self.settings.selection {
+                    SettingsSelection::Role(_) => settings_first_action(),
+                    SettingsSelection::Action(action) if delta > 0 => settings_next_action(action),
+                    SettingsSelection::Action(action) => match settings_previous_action(action) {
+                        SettingsSelection::Action(previous) => previous,
+                        SettingsSelection::Role(_) => action,
+                    },
+                };
+                self.settings.selection = SettingsSelection::Action(action);
+            }
+            return;
+        }
         if let Some(hit) = self.prompt_hit_at(column, row)
             && self.handle_prompt_mouse_wheel(hit, delta)
         {

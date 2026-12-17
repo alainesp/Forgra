@@ -830,6 +830,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) git_history_splitter_y: Option<u16>,
     pub(in crate::tui) git_action_hits: Vec<GitActionHit>,
     pub(in crate::tui) task_output_action_hits: Vec<TaskOutputActionHit>,
+    pub(in crate::tui) preference_panels: Vec<Rect>,
     pub(in crate::tui) main_content_hits: Vec<MainContentHit>,
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,

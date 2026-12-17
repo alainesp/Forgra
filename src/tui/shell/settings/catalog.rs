@@ -33,50 +33,21 @@ const SETTINGS_APPROVAL_ENTRIES: [ApprovalPolicy; 3] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum SettingsActionSlot {
-    Full,
-    Left,
-    Right,
+pub(super) enum PreferenceRow {
+    Heading(&'static str),
+    Control(&'static str, SettingsAction),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) struct SettingsActionDescriptor {
-    pub(in crate::tui) action: SettingsAction,
-    pub(in crate::tui) visual_row: u16,
-    pub(in crate::tui) slot: SettingsActionSlot,
-}
-
-const SETTINGS_ACTION_DESCRIPTORS: [SettingsActionDescriptor; 6] = [
-    SettingsActionDescriptor {
-        action: SettingsAction::MaxActiveTasks,
-        visual_row: 0,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::DashboardTaskAge,
-        visual_row: 1,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::MinimumReviewImpact,
-        visual_row: 2,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::ReviewEffort,
-        visual_row: 3,
-        slot: SettingsActionSlot::Full,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::RerunOnboarding,
-        visual_row: 4,
-        slot: SettingsActionSlot::Left,
-    },
-    SettingsActionDescriptor {
-        action: SettingsAction::LabelDefinitions,
-        visual_row: 4,
-        slot: SettingsActionSlot::Right,
-    },
+pub(super) const PREFERENCES: &[PreferenceRow] = &[
+    PreferenceRow::Heading("Tasks"),
+    PreferenceRow::Control("Max active tasks", SettingsAction::MaxActiveTasks),
+    PreferenceRow::Control("Dashboard task age", SettingsAction::DashboardTaskAge),
+    PreferenceRow::Heading("Review"),
+    PreferenceRow::Control("Minimum review impact", SettingsAction::MinimumReviewImpact),
+    PreferenceRow::Control("Review rework effort", SettingsAction::ReviewEffort),
+    PreferenceRow::Heading("Workspace"),
+    PreferenceRow::Control("First-use onboarding", SettingsAction::RerunOnboarding),
+    PreferenceRow::Control("Label definitions", SettingsAction::LabelDefinitions),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,45 +68,31 @@ pub(in crate::tui) fn settings_approval_entries() -> &'static [ApprovalPolicy] {
     &SETTINGS_APPROVAL_ENTRIES
 }
 
-pub(in crate::tui) fn settings_action_descriptors() -> &'static [SettingsActionDescriptor] {
-    &SETTINGS_ACTION_DESCRIPTORS
+pub(in crate::tui) fn preference_actions() -> impl Iterator<Item = SettingsAction> {
+    PREFERENCES.iter().filter_map(|row| match row {
+        PreferenceRow::Control(_, action) => Some(*action),
+        PreferenceRow::Heading(_) => None,
+    })
 }
 
 pub(in crate::tui) fn settings_first_action() -> SettingsAction {
-    SETTINGS_ACTION_DESCRIPTORS[0].action
+    preference_actions()
+        .next()
+        .expect("Preferences has controls")
 }
 
 pub(in crate::tui) fn settings_next_action(action: SettingsAction) -> SettingsAction {
-    let index = settings_action_index(action).unwrap_or(0);
-    SETTINGS_ACTION_DESCRIPTORS
-        .get(index + 1)
-        .map(|descriptor| descriptor.action)
-        .unwrap_or(action)
+    let mut actions = preference_actions();
+    actions.find(|&item| item == action);
+    actions.next().unwrap_or(action)
 }
 
 pub(in crate::tui) fn settings_previous_action(action: SettingsAction) -> SettingsSelection {
-    let Some(index) = settings_action_index(action) else {
-        return SettingsSelection::Action(settings_first_action());
-    };
-    if index == 0 {
-        SettingsSelection::Role(settings_roles().len().saturating_sub(1))
-    } else {
-        SettingsSelection::Action(SETTINGS_ACTION_DESCRIPTORS[index - 1].action)
-    }
-}
-
-pub(in crate::tui) fn settings_action_index(action: SettingsAction) -> Option<usize> {
-    SETTINGS_ACTION_DESCRIPTORS
-        .iter()
-        .position(|descriptor| descriptor.action == action)
-}
-
-pub(in crate::tui) fn settings_action_panel_height() -> u16 {
-    SETTINGS_ACTION_DESCRIPTORS
-        .iter()
-        .map(|d| d.visual_row + 3)
-        .max()
-        .unwrap_or(0)
+    preference_actions()
+        .take_while(|&item| item != action)
+        .last()
+        .map(SettingsSelection::Action)
+        .unwrap_or_else(|| SettingsSelection::Role(settings_roles().len().saturating_sub(1)))
 }
 
 pub(in crate::tui) fn settings_cell(
@@ -443,21 +400,6 @@ pub(in crate::tui) fn label_definitions_summary(definitions: &[ConfiguredLabel<C
         "none".to_owned()
     } else {
         truncate_display_width(&tokens, 48)
-    }
-}
-
-pub(in crate::tui) fn max_active_task_label(app: &TuiApp) -> String {
-    match app.max_active_tasks_config {
-        Some(value) => value.to_string(),
-        None => format!("{}  default", app.max_active_tasks),
-    }
-}
-
-pub(in crate::tui) fn dashboard_max_age_label(app: &TuiApp) -> String {
-    let value = dashboard_max_age_summary_label(app.dashboard_max_age_hours);
-    match app.dashboard_max_age_hours_config {
-        Some(_) => value,
-        None => format!("{value}  default"),
     }
 }
 

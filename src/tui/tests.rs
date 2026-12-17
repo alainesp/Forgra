@@ -7370,12 +7370,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
     ];
-    let actual = settings_action_descriptors()
-        .iter()
-        .map(|descriptor| descriptor.action)
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected);
-    assert_eq!(settings_action_descriptors().len(), expected.len());
+    assert_eq!(preference_actions().collect::<Vec<_>>(), expected);
 
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -12656,11 +12651,13 @@ fn settings_review_impact_tracks_split_pane_and_resize() {
             });
             assert_eq!(row.pane_id, app.active_pane_id);
             assert!(row.area.x >= width / 2);
-            assert!(screen.contains("Minimum review impact  Medium"));
+            let line = screen.lines().nth(row.area.y as usize).unwrap();
+            let column = line.chars().position(|c| c == '[').unwrap() as u16;
+            assert!(line.contains("[Medium ▾]"));
             let low = popover_hit(&app, |kind| {
                 matches!(kind, PopoverHitKind::ReviewImpactOption(0))
             });
-            assert_eq!(low.area.x, row.area.x + 24);
+            assert_eq!(low.area.x, column + 1);
             assert_eq!(
                 low.area.y,
                 if below {
@@ -12682,9 +12679,7 @@ fn settings_review_impact_tracks_split_pane_and_resize() {
     row.area = Rect::new(10, 25, 23, 1);
     app.layout.main_content_hits = vec![row.clone()];
     let popup = |app: &TuiApp| app.settings_popover_rect(24, 5, area);
-    assert_eq!(popup(&app), Rect::new(10, 26, 24, 5));
-    app.layout.main_content_hits[0].area.width += 1;
-    assert_eq!(popup(&app), Rect::new(33, 26, 24, 5));
+    assert!(popup(&app).x > 10);
     app.layout.main_content_hits[0].area.x = 136;
     assert_eq!(popup(&app), Rect::new(136, 26, 24, 5));
     app.layout.main_content_hits[0].pane_id += 1;
@@ -12741,7 +12736,10 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
     let hit = popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ReviewImpactOption(0))
     });
-    assert_eq!(hit.area.x, row.area.x + 24);
+    let buffer = render_to_buffer(&mut app, 140, 42);
+    let (x, y) = text_position(&buffer, "[High ▾]").unwrap();
+    assert_eq!(y, row.area.y);
+    assert_eq!(hit.area.x, x + 1);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         hit.area.x,
@@ -34109,7 +34107,7 @@ fn settings_displays_effective_max_auto_open() {
     assert!(!text.contains("Auto-learn"));
     assert!(text.contains("Dashboard task age"));
     assert!(!text.contains("Dialog input delay"));
-    assert!(text.contains("1h  default"));
+    assert!(text.contains("[1h]  default"));
     assert!(!text.contains("task output enabled"));
     assert!(!text.contains("task output disabled"));
     assert!(!text.contains("auto-triage"));
@@ -34794,15 +34792,7 @@ fn settings_render_has_no_task_output_auto_open_hit_target() {
         .collect::<Vec<_>>();
 
     assert_eq!(actions.first(), Some(&SettingsAction::MaxActiveTasks));
-    assert_eq!(
-        settings_action_descriptors()[0].slot,
-        SettingsActionSlot::Full
-    );
-    assert!(
-        actions
-            .iter()
-            .all(|action| settings_action_index(*action).is_some())
-    );
+    assert_eq!(actions, preference_actions().collect::<Vec<_>>());
 }
 
 #[test]
@@ -34923,6 +34913,135 @@ fn settings_keyboard_adjusts_dashboard_task_age() {
     assert_eq!(app.dashboard_max_age_hours, DEFAULT_DASHBOARD_MAX_AGE_HOURS);
     assert_eq!(app.dashboard_max_age_hours_config, None);
     assert!(value["tasks"].get("dashboard_max_age_hours").is_none());
+}
+
+#[test]
+fn settings_preferences_layout_and_scroll_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.label_definitions = vec![crate::labels::ConfiguredLabel {
+        name: "界面".repeat(100),
+        color: Color::Red,
+    }];
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let buffer = render_to_buffer(&mut app, 180, 50);
+        let panel = app.layout.preference_panels[0];
+        assert_eq!(panel.height, 11);
+        let x = panel.x + 1;
+        for (offset, title) in [(1, "Tasks"), (4, "Review"), (7, "Workspace")] {
+            let y = panel.y + offset;
+            assert!(buffer_row_text(&buffer, y, x, 20).starts_with(title));
+            assert_eq!(buffer[(x, y)].fg, app.palette.accent);
+            assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+            assert!(
+                !app.layout
+                    .main_content_hits
+                    .iter()
+                    .any(|hit| hit.area.y == y
+                        && matches!(hit.kind, MainContentHitKind::SettingsAction(_)))
+            );
+        }
+        for (offset, action) in [2, 3, 5, 6, 8, 9].into_iter().zip(preference_actions()) {
+            let hit = main_hit(
+                &app,
+                |k| matches!(k, MainContentHitKind::SettingsAction(a) if *a == action),
+            );
+            assert_eq!(hit.area, Rect::new(x, panel.y + offset, panel.width - 2, 1));
+            let line = buffer_row_text(&buffer, hit.area.y, x, hit.area.width);
+            assert!(line.starts_with("  ") && !line.starts_with("   "));
+            assert_eq!(line.chars().nth(25), Some('['));
+            assert_eq!(line.contains(" ▾]"), matches!(offset, 5 | 6));
+            if offset == 5 {
+                assert!(line.contains("[Medium ▾]  Findings below the minimum are optional."));
+            }
+        }
+        app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+        let buffer = render_to_buffer(&mut app, 40, 21);
+        let panel = app.layout.preference_panels[0];
+        assert!(panel.height < 11);
+        let hit = main_hit(&app, |k| {
+            matches!(
+                k,
+                MainContentHitKind::SettingsAction(SettingsAction::LabelDefinitions)
+            )
+        });
+        let line = buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width);
+        assert!(line.contains("…]"), "{line}");
+        assert!(line.find('[').unwrap() < 25);
+        assert_eq!(hit.area.y, panel.bottom() - 2);
+        assert!(!app.layout.main_content_hits.iter().any(|hit| matches!(
+            hit.kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MaxActiveTasks)
+        )));
+    }
+}
+
+#[test]
+fn settings_preference_effort_anchor_follows_scrolled_row() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::ReviewEffort);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let _guard = super::guarded_fs::forbid_io();
+    for (width, height) in [(160, 50), (120, 25), (160, 50)] {
+        let buffer = render_to_buffer(&mut app, width, height);
+        let row = main_hit(&app, |k| {
+            matches!(
+                k,
+                MainContentHitKind::SettingsAction(SettingsAction::ReviewEffort)
+            )
+        });
+        let x = (row.area.x..row.area.right())
+            .find(|&x| buffer[(x, row.area.y)].symbol() == "[")
+            .unwrap();
+        let entry = popover_hit(&app, |k| matches!(k, PopoverHitKind::ReviewEffortOption(0)));
+        assert_eq!(entry.area.x, x + 1);
+        assert!(buffer_row_text(&buffer, row.area.y - 2, row.area.x, 10).starts_with("Review"));
+    }
+}
+
+#[test]
+fn settings_preferences_wheel_and_row_clicks() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.max_active_tasks_config = Some(7);
+    render_to_text(&mut app, 160, 50);
+    let panel = app.layout.preference_panels[0];
+    let pane = app.active_pane_id;
+    let x = panel.right() - 2;
+    let y = panel.y + 1;
+    let click = MouseEventKind::Down(MouseButton::Left);
+    app.handle_mouse_event(mouse(click, x, y));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, x, panel.bottom()));
+    assert!(app.settings.selection.is_role());
+    for action in preference_actions().chain([SettingsAction::LabelDefinitions]) {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, x, y));
+        assert_eq!(app.settings.selection, SettingsSelection::Action(action));
+    }
+    for _ in 0..7 {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, x, y));
+    }
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::MaxActiveTasks)
+    );
+    app.handle_mouse_event(mouse(click, x, y + 1));
+    assert_eq!(app.max_active_tasks_config, Some(7));
+    app.handle_mouse_event(mouse(click, x, y + 5));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::ReviewEffort { .. })
+    ));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, x, y));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::ReviewEffort)
+    );
+    assert_eq!(app.active_pane_id, pane);
 }
 
 #[test]

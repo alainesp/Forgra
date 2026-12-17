@@ -1,6 +1,17 @@
 use super::*;
 
-pub(super) const REVIEW_IMPACT_PREFIX: &str = "Minimum review impact  ";
+pub(super) fn preference_column(width: u16) -> u16 {
+    // Reserve the longest picker entry, brackets and arrow.
+    let reserved = crate::harness_config::ReviewReworkEffort::ALL
+        .iter()
+        .map(|effort| display_width(effort.label()) as u16 + 4)
+        .max()
+        .unwrap_or(4);
+    width
+        .saturating_sub(reserved)
+        .clamp(6, 25)
+        .min(width.saturating_sub(5))
+}
 
 impl TuiApp {
     fn settings_approval_label_for_role(
@@ -58,11 +69,18 @@ impl TuiApp {
             .len()
             .saturating_add(3)
             .min(usize::from(u16::MAX)) as u16;
-        let action_height = settings_action_panel_height();
+        // Keep the role table intact until a selected preference needs room
+        // for its heading, controls and borders.
+        let table_height = if self.settings.selection.is_role() {
+            table_height.min(content.height)
+        } else {
+            table_height.min(content.height.saturating_sub(5))
+        };
+        let action_height = (PREFERENCES.len() as u16 + 2).min(content.height - table_height);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(table_height),
+                Constraint::Length(table_height),
                 Constraint::Length(action_height),
                 Constraint::Length(content.height.saturating_sub(table_height + action_height)),
             ])
@@ -135,6 +153,7 @@ impl TuiApp {
         frame.render_widget(table, chunks[0]);
 
         let preference_area = chunks[1];
+        self.layout.preference_panels.push(preference_area);
         let preference_block = panel_block("Preferences", self.palette);
         let preference_inner = preference_block.inner(preference_area);
         frame.render_widget(preference_block, preference_area);
@@ -359,88 +378,114 @@ impl TuiApp {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        for descriptor in settings_action_descriptors() {
-            let Some(rect) = settings_action_rect(inner, descriptor) else {
-                continue;
+        let height = usize::from(inner.height);
+        let selected = PREFERENCES.iter().position(|row| {
+            matches!(row, PreferenceRow::Control(_, action)
+                if self.settings.selection == SettingsSelection::Action(*action))
+        });
+        let start = (selected.unwrap_or(0) + 1).saturating_sub(height);
+        let column = usize::from(preference_column(inner.width));
+        for (index, row) in PREFERENCES.iter().enumerate().skip(start).take(height) {
+            let rect = Rect::new(inner.x, inner.y + (index - start) as u16, inner.width, 1);
+            let line = match *row {
+                PreferenceRow::Heading(title) => Line::styled(
+                    title,
+                    Style::default()
+                        .fg(self.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                PreferenceRow::Control(label, action) => {
+                    self.layout.main_content_hits.push(MainContentHit {
+                        pane_id,
+                        tab_id,
+                        scope: TaskDetailHitScope::Tab,
+                        area: rect,
+                        kind: MainContentHitKind::SettingsAction(action),
+                    });
+                    self.settings_action_line(
+                        label,
+                        action,
+                        pane_focused && selected == Some(index),
+                        column,
+                        usize::from(inner.width),
+                    )
+                }
             };
-            self.layout.main_content_hits.push(MainContentHit {
-                pane_id,
-                tab_id,
-                scope: TaskDetailHitScope::Tab,
-                area: rect,
-                kind: MainContentHitKind::SettingsAction(descriptor.action),
-            });
-
-            let selected = pane_focused
-                && self.settings.selection == SettingsSelection::Action(descriptor.action);
-            frame.render_widget(
-                Paragraph::new(self.settings_action_line(descriptor.action, selected)),
-                rect,
-            );
+            frame.render_widget(Paragraph::new(line), rect);
         }
     }
 
-    fn settings_action_line(&self, action: SettingsAction, selected: bool) -> Line<'static> {
+    fn settings_action_line(
+        &self,
+        label: &str,
+        action: SettingsAction,
+        selected: bool,
+        column: usize,
+        width: usize,
+    ) -> Line<'static> {
         let style = preference_row_style(selected, self.palette);
-        match action {
-            SettingsAction::MaxActiveTasks => Line::from(vec![
-                Span::styled("Max active tasks", style),
-                Span::styled("  ", style),
-                Span::styled(max_active_task_label(self), style),
-            ]),
-            SettingsAction::DashboardTaskAge => Line::from(vec![
-                Span::styled("Dashboard task age", style),
-                Span::styled("  ", style),
-                Span::styled(dashboard_max_age_label(self), style),
-            ]),
-            SettingsAction::ReviewEffort => Line::styled(
-                format!(
-                    "Review rework effort  {}",
-                    self.forgra_config
-                        .review
-                        .rework_effort
-                        .unwrap_or_default()
-                        .label()
-                ),
-                style,
+        let (value, picker, hint) = match action {
+            SettingsAction::MaxActiveTasks => (
+                self.max_active_tasks_config
+                    .unwrap_or(self.max_active_tasks)
+                    .to_string(),
+                false,
+                self.max_active_tasks_config.is_none().then_some("default"),
             ),
-            SettingsAction::MinimumReviewImpact => Line::styled(
-                format!(
-                    "{REVIEW_IMPACT_PREFIX}{:?}  Findings below the minimum are optional.",
-                    self.forgra_config.review.minimum_impact
-                ),
-                style,
+            SettingsAction::DashboardTaskAge => (
+                dashboard_max_age_summary_label(self.dashboard_max_age_hours),
+                false,
+                self.dashboard_max_age_hours_config
+                    .is_none()
+                    .then_some("default"),
             ),
-            SettingsAction::RerunOnboarding => Line::from(vec![
-                Span::styled("First-use onboarding", style),
-                Span::styled("  ", style),
-                Span::styled("rerun", style),
-            ]),
-            SettingsAction::LabelDefinitions => Line::from(vec![
-                Span::styled("Label definitions", style),
-                Span::styled("  ", style),
-                Span::styled(label_definitions_summary(&self.label_definitions), style),
-            ]),
+            SettingsAction::ReviewEffort => (
+                self.forgra_config
+                    .review
+                    .rework_effort
+                    .unwrap_or_default()
+                    .label()
+                    .to_owned(),
+                true,
+                None,
+            ),
+            SettingsAction::MinimumReviewImpact => (
+                format!("{:?}", self.forgra_config.review.minimum_impact),
+                true,
+                Some("Findings below the minimum are optional."),
+            ),
+            SettingsAction::RerunOnboarding => ("rerun".to_owned(), false, None),
+            SettingsAction::LabelDefinitions => (
+                if self.label_definitions.is_empty() {
+                    "none".to_owned()
+                } else {
+                    label_definition_tokens(&self.label_definitions)
+                },
+                false,
+                None,
+            ),
             _ => unreachable!("GitHub actions have a separate page"),
-        }
-    }
-}
+        };
 
-fn settings_action_rect(inner: Rect, descriptor: &SettingsActionDescriptor) -> Option<Rect> {
-    if inner.height <= descriptor.visual_row || inner.width == 0 {
-        return None;
+        let label = truncate_display_width(label, column.saturating_sub(3));
+        let prefix = if column >= 3 {
+            format!("  {label:<padding$}", padding = column - 2)
+        } else {
+            " ".repeat(column)
+        };
+        let available = width - column;
+        let arrow = if picker && available >= 5 { " ▾" } else { "" };
+        let value =
+            truncate_display_width(&value, available.saturating_sub(2 + display_width(arrow)));
+        let mut line = Line::styled(format!("{prefix}[{value}{arrow}]"), style);
+        if let Some(hint) = hint
+            && line.width() + 2 + display_width(hint) <= width
+        {
+            line.push_span(Span::styled(
+                format!("  {hint}"),
+                self.palette.muted_style(),
+            ));
+        }
+        line
     }
-    let left_width = inner.width / 2;
-    let right_width = inner.width.saturating_sub(left_width);
-    let (x, width) = match descriptor.slot {
-        SettingsActionSlot::Full => (inner.x, inner.width),
-        SettingsActionSlot::Left => (inner.x, left_width),
-        SettingsActionSlot::Right => (inner.x.saturating_add(left_width), right_width),
-    };
-    (width > 0).then_some(Rect {
-        x,
-        y: inner.y.saturating_add(descriptor.visual_row),
-        width,
-        height: 1,
-    })
 }

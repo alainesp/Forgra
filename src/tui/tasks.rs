@@ -2808,23 +2808,6 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn task_status_tone_for_task(&self, run: &RecentTask) -> FooterTone {
-        if task_delivery_delivered_status_label(run).is_some() {
-            return FooterTone::Success;
-        }
-        if let Some(presentation) = self.task_delivery_queue_presentation_for_run(run) {
-            return presentation.tone();
-        }
-        if task_delivery_status_ready(run.metadata.status)
-            && DeliveryChannel::from_metadata(&run.metadata).is_none()
-            && self.task_final_patch_ready(run)
-        {
-            FooterTone::Success
-        } else {
-            task_status_tone(run.metadata.status)
-        }
-    }
-
     pub(super) fn task_final_patch_ready(&self, run: &RecentTask) -> bool {
         let projected = self
             .dashboard_task_projections
@@ -2851,7 +2834,7 @@ impl TuiApp {
         if !self.active_tasks.is_empty() {
             return Some((
                 format!("running {}", self.active_tasks.len()),
-                FooterTone::Warning,
+                FooterTone::Accent,
             ));
         }
         let run = self.active_task_metadata()?;

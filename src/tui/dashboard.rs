@@ -876,26 +876,13 @@ impl TuiApp {
             let border_style = if matches!(card.selection, TaskCardSelection::Session(_)) {
                 dashboard_session_card_border_style(card, is_selected, blink_on, self.palette)
             } else {
-                card.queue_presentation
-                    .map(|presentation| {
-                        dashboard_card_border_style_for_queue_presentation(
-                            presentation,
-                            run_ref,
-                            is_selected,
-                            card.running,
-                            blink_on,
-                            self.palette,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        dashboard_card_border_style(
-                            run_ref,
-                            is_selected,
-                            card.running,
-                            blink_on,
-                            self.palette,
-                        )
-                    })
+                self.dashboard_card_border_style(
+                    card.queue_presentation,
+                    run_ref,
+                    is_selected,
+                    card.running,
+                    blink_on,
+                )
             };
             let card_inner = inner_panel_rect(card_area);
             let render_parts =
@@ -1420,26 +1407,52 @@ impl TuiApp {
         run: Option<&RecentTask>,
     ) -> Style {
         let is_selected = self.selected_task_card_for_scope(scope) == Some(card.selection);
-        card.queue_presentation
-            .map(|presentation| {
-                dashboard_card_border_style_for_queue_presentation(
-                    presentation,
-                    run,
-                    is_selected,
-                    card.running,
-                    running_blink_on(),
-                    self.palette,
-                )
-            })
-            .unwrap_or_else(|| {
-                dashboard_card_border_style(
-                    run,
-                    is_selected,
-                    card.running,
-                    running_blink_on(),
-                    self.palette,
-                )
-            })
+        self.dashboard_card_border_style(
+            card.queue_presentation,
+            run,
+            is_selected,
+            card.running,
+            running_blink_on(),
+        )
+    }
+
+    pub(super) fn dashboard_card_border_style(
+        &self,
+        queue: Option<TaskDeliveryQueuePresentation>,
+        run: Option<&RecentTask>,
+        is_selected: bool,
+        running: bool,
+        blink_on: bool,
+    ) -> Style {
+        let palette = self.palette;
+        if run.is_some_and(|run| run.metadata.status == TaskStatus::Blocked) {
+            return Style::default().fg(palette.error);
+        }
+        if let Some(queue) = queue
+            && queue != TaskDeliveryQueuePresentation::Applying
+        {
+            return Style::default().fg(palette.tone_color(queue.tone(run)));
+        }
+        if running || queue == Some(TaskDeliveryQueuePresentation::Applying) {
+            return if blink_on {
+                palette.focus_border_style()
+            } else {
+                palette.border_style()
+            };
+        }
+        if let Some(run) = run {
+            if self.task_has_completion_status(run) {
+                return Style::default().fg(palette.tone_color(completion_tone(Some(run))));
+            }
+            if task_has_retry_warning(run) {
+                return Style::default().fg(palette.warning);
+            }
+        }
+        if is_selected {
+            palette.focus_border_style()
+        } else {
+            palette.border_style()
+        }
     }
 
     fn dashboard_action_line(
@@ -1913,31 +1926,7 @@ impl TuiApp {
     }
 
     fn dashboard_status_color_for_task(&self, run: &RecentTask) -> Color {
-        match self.task_delivery_queue_presentation_for_run(run) {
-            Some(TaskDeliveryQueuePresentation::GitQueued) => {
-                self.dashboard_git_queued_status_color_for_task(run)
-            }
-            Some(presentation) => presentation.color(self.palette),
-            None => self.dashboard_base_status_color_for_task(run),
-        }
-    }
-
-    fn dashboard_git_queued_status_color_for_task(&self, run: &RecentTask) -> Color {
-        if dashboard_task_has_retry_warning(run) {
-            self.palette.warning
-        } else {
-            self.dashboard_base_status_color_for_task(run)
-        }
-    }
-
-    fn dashboard_base_status_color_for_task(&self, run: &RecentTask) -> Color {
-        if run.metadata.status == TaskStatus::Running && dashboard_task_has_retried_step(run) {
-            self.palette.warning
-        } else if run.metadata.status == TaskStatus::Running {
-            self.palette.accent
-        } else {
-            status_color(run.metadata.status, self.palette)
-        }
+        self.palette.tone_color(self.task_status_tone_for_task(run))
     }
 
     fn dashboard_task_visible(
@@ -3821,32 +3810,6 @@ fn dashboard_progress_label(
     Some(Line::from(spans).right_aligned())
 }
 
-fn dashboard_card_border_style_for_queue_presentation(
-    presentation: TaskDeliveryQueuePresentation,
-    run: Option<&RecentTask>,
-    is_selected: bool,
-    running: bool,
-    blink_on: bool,
-    palette: ThemePalette,
-) -> Style {
-    match presentation {
-        TaskDeliveryQueuePresentation::GitQueued => {
-            let baseline = dashboard_card_border_style(run, is_selected, running, false, palette);
-            if run.is_some_and(|run| {
-                run.metadata.status == TaskStatus::Blocked || dashboard_task_has_retry_warning(run)
-            }) {
-                baseline
-            } else if blink_on {
-                palette.focus_border_style()
-            } else {
-                baseline
-            }
-        }
-        TaskDeliveryQueuePresentation::Applying => Style::default().fg(palette.warning),
-        TaskDeliveryQueuePresentation::QueueBlocked => Style::default().fg(palette.error),
-    }
-}
-
 fn dashboard_session_card_border_style(
     card: &DashboardCard,
     is_selected: bool,
@@ -3870,47 +3833,6 @@ fn dashboard_session_card_border_style(
         return Style::default().fg(palette.error);
     }
     palette.border_style()
-}
-
-pub(in crate::tui) fn dashboard_card_border_style(
-    run: Option<&RecentTask>,
-    is_selected: bool,
-    running: bool,
-    blink_on: bool,
-    palette: ThemePalette,
-) -> Style {
-    if run.is_some_and(|run| run.metadata.status == TaskStatus::Blocked) {
-        return Style::default().fg(palette.error);
-    }
-    if running {
-        return if blink_on {
-            palette.focus_border_style()
-        } else {
-            palette.border_style()
-        };
-    }
-    if run.is_some_and(dashboard_task_has_retry_warning) {
-        return Style::default().fg(palette.warning);
-    }
-    if run.is_some_and(|run| matches!(run.metadata.status, TaskStatus::Completed)) {
-        return Style::default().fg(palette.success);
-    }
-    if is_selected {
-        palette.focus_border_style()
-    } else {
-        palette.border_style()
-    }
-}
-
-fn dashboard_task_has_retry_warning(run: &RecentTask) -> bool {
-    run.metadata
-        .steps
-        .iter()
-        .any(|step| step.status == crate::artifacts::StepStatus::Completed && step.attempts > 1)
-}
-
-fn dashboard_task_has_retried_step(run: &RecentTask) -> bool {
-    run.metadata.steps.iter().any(|step| step.attempts > 1)
 }
 
 fn dashboard_task_done(status: TaskStatus) -> bool {
@@ -6201,75 +6123,6 @@ mod tests {
             plan_title_from_markdown("\nfirst useful line\nsecond").as_deref(),
             Some("first useful line")
         );
-    }
-
-    #[test]
-    fn dashboard_card_border_style_blinks_for_running_and_git_queued_cards() {
-        use crate::artifacts::{StepStatus, StepTaskMetadata, StepUsageMetrics};
-
-        let palette = ThemePalette::default_theme();
-        let run_with_step = |task_status: TaskStatus, step_status: StepStatus, attempts: u32| {
-            let mut metadata = TaskMetadata::new(
-                "border style",
-                Utf8PathBuf::from("."),
-                None,
-                TaskKind::Workflow,
-                1,
-            );
-            metadata.status = task_status;
-            metadata.steps = vec![StepTaskMetadata {
-                id: "implement".to_owned(),
-                harness: None,
-                mode: StepMode::Mutating,
-                status: step_status,
-                attempts,
-                worktree: None,
-                artifact: None,
-                patch: None,
-                pending_question: None,
-                auxiliary_artifacts: Vec::new(),
-                warnings: Vec::new(),
-                latest_harness_invocation: None,
-                usage: StepUsageMetrics::default(),
-                request_usage: Vec::new(),
-                eta_threshold_reached: false,
-                retry_state: Default::default(),
-                error: None,
-                accumulated_elapsed_ms: 0,
-                started_at: None,
-                completed_at: None,
-            }];
-            RecentTask {
-                metadata,
-                task_dir: Utf8PathBuf::from("."),
-            }
-        };
-        let clean_completed = run_with_step(TaskStatus::Completed, StepStatus::Completed, 1);
-        let completed_retry = run_with_step(TaskStatus::Completed, StepStatus::Completed, 2);
-        for selected in [true, false] {
-            for (frame, color) in [(false, palette.border), (true, palette.accent)] {
-                let style = dashboard_card_border_style(None, selected, true, frame, palette);
-                assert_eq!(style.fg, Some(color), "selected={selected} frame={frame}");
-            }
-        }
-        use TaskDeliveryQueuePresentation::{Applying, GitQueued, QueueBlocked};
-        for (queue, run, frame, expected) in [
-            (GitQueued, &clean_completed, false, palette.success),
-            (GitQueued, &clean_completed, true, palette.accent),
-            (GitQueued, &completed_retry, true, palette.warning),
-            (Applying, &clean_completed, true, palette.warning),
-            (QueueBlocked, &clean_completed, true, palette.error),
-        ] {
-            let style = dashboard_card_border_style_for_queue_presentation(
-                queue,
-                Some(run),
-                false,
-                false,
-                frame,
-                palette,
-            );
-            assert_eq!(style.fg, Some(expected), "{queue:?} frame={frame}");
-        }
     }
 
     #[test]

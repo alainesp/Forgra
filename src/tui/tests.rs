@@ -4218,6 +4218,113 @@ fn dashboard_stopped_run_with_stale_running_step_freezes_timer_and_can_resume() 
     assert!(resume.area.width > 0);
 }
 
+fn assert_task_status_palette(app: &mut TuiApp, label: &str, tone: FooterTone, blinking: bool) {
+    let palette = app.palette;
+    let color = palette.tone_color(tone);
+    // In-memory fixture updates bypass projection publication and its cache invalidation.
+    app.dashboard_frame_cache.clear();
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let buffer = render_to_buffer(app, 160, 32);
+        let status =
+            text_position(&buffer, label).unwrap_or_else(|| panic!("{}", buffer_to_text(&buffer)));
+        assert_eq!(buffer[status].fg, color, "{label}");
+        assert_eq!(app.footer_task_status(), Some((label.to_lowercase(), tone)));
+        let run = &app.recent_tasks[0];
+        if run.metadata.steps[0].attempts > 1 && label == "APPLYING" {
+            let step = text_position(&buffer, "step").unwrap();
+            assert_eq!(buffer[step].fg, palette.warning);
+        }
+        let queue = app.task_delivery_queue_presentation_for_run(run);
+        for selected in [false, true] {
+            for phase in [false, true] {
+                let style = app.dashboard_card_border_style(
+                    queue,
+                    Some(run),
+                    selected,
+                    run.metadata.status == TaskStatus::Running,
+                    phase,
+                );
+                let expected = match (blinking, phase) {
+                    (true, true) => palette.accent,
+                    (true, false) => palette.border,
+                    _ => color,
+                };
+                assert_eq!(style.fg, Some(expected), "{label} {selected} {phase}");
+            }
+        }
+    }
+}
+
+#[test]
+fn task_status_palette_tracks_retries_and_delivery_transitions() {
+    for attempts in [1, 2] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        app.palette = ThemePalette::light();
+        app.set_side_panel_visible(false);
+        let mut run = dashboard_recent_task(&root, "palette", TaskStatus::Running);
+        let id = run.metadata.id;
+        run.metadata.steps[0].attempts = attempts;
+        run.metadata.steps[0].status = StepStatus::Running;
+        app.recent_tasks = vec![run];
+        app.selected_task_card = Some(TaskCardSelection::Recent(id));
+        let running = if attempts == 1 {
+            FooterTone::Accent
+        } else {
+            FooterTone::Warning
+        };
+        let completed = if attempts == 1 {
+            FooterTone::Success
+        } else {
+            FooterTone::Warning
+        };
+        assert_task_status_palette(&mut app, "RUNNING", running, true);
+        app.recent_tasks[0].metadata.status = TaskStatus::Completed;
+        app.recent_tasks[0].metadata.steps[0].status = StepStatus::Completed;
+        assert_task_status_palette(&mut app, "COMPLETED", completed, false);
+        app.dashboard_task_projections
+            .entry(id)
+            .or_default()
+            .final_patch_ready = true;
+        assert_task_status_palette(&mut app, "COMMIT-READY", completed, false);
+        write_task_delivery_queue_item(&root, id, QueueItemStatus::Pending);
+        app.refresh_queue();
+        assert_task_status_palette(&mut app, "GIT-QUEUED", completed, false);
+        app.queue_items[0].status = QueueItemStatus::Running;
+        assert_task_status_palette(&mut app, "APPLYING", FooterTone::Accent, true);
+        app.queue_items[0].status = QueueItemStatus::Blocked;
+        assert_task_status_palette(&mut app, "QUEUE-BLOCKED", FooterTone::Error, false);
+        app.queue_items[0].status = QueueItemStatus::Running;
+        assert_task_status_palette(&mut app, "APPLYING", FooterTone::Accent, true);
+        app.queue_items[0].status = QueueItemStatus::Succeeded;
+        mark_recent_task_committed(&mut app.recent_tasks[0]);
+        assert_task_status_palette(&mut app, "COMMITTED", completed, false);
+        app.recent_tasks[0]
+            .metadata
+            .git_commit
+            .as_mut()
+            .unwrap()
+            .branch = Some("task/test".into());
+        assert_task_status_palette(&mut app, "TASK-BRANCH", completed, false);
+        mark_recent_task_pr_created(&mut app.recent_tasks[0]);
+        assert_task_status_palette(&mut app, "PR-CREATED", completed, false);
+    }
+}
+
+#[test]
+fn task_status_palette_running_count_is_always_accent() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    for name in ["first", "second"] {
+        seed_detached_active_task(&mut app, &root, name);
+    }
+    assert_eq!(
+        app.footer_task_status(),
+        Some(("running 2".into(), FooterTone::Accent))
+    );
+}
+
 #[test]
 fn dashboard_retry_passed_run_uses_warning_card_and_step_color() {
     let (_temp, root) = temp_root();
@@ -4558,7 +4665,7 @@ fn dashboard_task_delivery_queue_items_replace_apply_presentation() {
             QueueItemStatus::Running,
             "queued running",
             "APPLYING",
-            ThemePalette::default().warning,
+            ThemePalette::default().accent,
         ),
         (
             QueueItemStatus::Conflict,
@@ -58958,7 +59065,7 @@ fn working_agent_sessions_schedule_animation_redraws() {
 }
 
 #[test]
-fn pending_task_delivery_queue_items_animate_only_with_visible_dashboard() {
+fn pending_task_delivery_queue_items_do_not_animate() {
     let (_temp, root) = temp_root();
     let run = dashboard_recent_task(&root, "queued redraw", TaskStatus::Completed);
     let task_id = run.metadata.id;
@@ -58978,11 +59085,11 @@ fn pending_task_delivery_queue_items_animate_only_with_visible_dashboard() {
     assert!(app.active_tasks.is_empty());
     assert_eq!(app.next_animation_redraw_at(now), None);
     app.open_core_tab(MainView::Dashboard);
-    assert!(app.next_animation_redraw_at(now).is_some());
+    assert_eq!(app.next_animation_redraw_at(now), None);
 }
 
 #[test]
-fn active_queue_worker_schedules_animation_only_with_visible_dashboard() {
+fn running_delivery_schedules_animation_only_with_visible_dashboard() {
     let (_temp, root) = temp_root();
     let run = dashboard_recent_task(&root, "running delivery redraw", TaskStatus::Completed);
     let task_id = run.metadata.id;
@@ -59000,9 +59107,10 @@ fn active_queue_worker_schedules_animation_only_with_visible_dashboard() {
     assert_eq!(app.next_animation_redraw_at(now), None);
 
     app.queue_worker_active = true;
-
     assert_eq!(app.next_animation_redraw_at(now), None);
     app.open_core_tab(MainView::Dashboard);
+    assert!(app.next_animation_redraw_at(now).is_some());
+    app.queue_worker_active = false;
     assert!(app.next_animation_redraw_at(now).is_some());
 }
 

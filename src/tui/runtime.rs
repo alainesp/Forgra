@@ -82,7 +82,7 @@ impl TuiApp {
                     .recent_tasks
                     .iter()
                     .any(|run| run.metadata.status == TaskStatus::Running)
-                || self.has_pending_task_delivery_queue_animation())
+                || self.has_running_task_delivery_queue_animation())
     }
 
     fn dashboard_pane_visible(&self) -> bool {
@@ -92,9 +92,9 @@ impl TuiApp {
         })
     }
 
-    fn has_pending_task_delivery_queue_animation(&self) -> bool {
+    fn has_running_task_delivery_queue_animation(&self) -> bool {
         self.queue_items.iter().any(|item| {
-            item.status == QueueItemStatus::Pending
+            item.status == QueueItemStatus::Running
                 && matches!(item.kind, QueueItemKind::TaskDelivery { .. })
         })
     }

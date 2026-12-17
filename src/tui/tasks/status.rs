@@ -93,43 +93,33 @@ impl TaskDeliveryQueuePresentation {
         }
     }
 
-    pub(in crate::tui::tasks) fn tone(self) -> FooterTone {
+    pub(in crate::tui) fn tone(self, run: Option<&RecentTask>) -> FooterTone {
         match self {
-            Self::GitQueued | Self::Applying => FooterTone::Warning,
+            Self::GitQueued => completion_tone(run),
+            Self::Applying => FooterTone::Accent,
             Self::QueueBlocked => FooterTone::Error,
         }
     }
+}
 
-    pub(in crate::tui) fn color(self, palette: ThemePalette) -> Color {
-        match self {
-            Self::GitQueued | Self::Applying => palette.warning,
-            Self::QueueBlocked => palette.error,
-        }
+pub(in crate::tui) fn task_has_retry_warning(run: &RecentTask) -> bool {
+    run.metadata
+        .steps
+        .iter()
+        .any(|step| step.status == crate::artifacts::StepStatus::Completed && step.attempts > 1)
+}
+
+pub(in crate::tui) fn completion_tone(run: Option<&RecentTask>) -> FooterTone {
+    if run.is_some_and(task_has_retry_warning) {
+        FooterTone::Warning
+    } else {
+        FooterTone::Success
     }
 }
 
-#[derive(Debug, Clone, Copy)]
 struct TaskStatusPresentation {
     label: &'static str,
     tone: FooterTone,
-    color: StatusColor,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum StatusColor {
-    Warning,
-    Error,
-    Success,
-}
-
-impl StatusColor {
-    fn resolve(self, palette: ThemePalette) -> Color {
-        match self {
-            Self::Warning => palette.warning,
-            Self::Error => palette.error,
-            Self::Success => palette.success,
-        }
-    }
 }
 
 fn task_status_presentation(status: TaskStatus) -> TaskStatusPresentation {
@@ -137,52 +127,42 @@ fn task_status_presentation(status: TaskStatus) -> TaskStatusPresentation {
         TaskStatus::Backlog => TaskStatusPresentation {
             label: "backlog",
             tone: FooterTone::Warning,
-            color: StatusColor::Warning,
         },
         TaskStatus::Queued => TaskStatusPresentation {
             label: "queued",
             tone: FooterTone::Success,
-            color: StatusColor::Success,
         },
         TaskStatus::Running => TaskStatusPresentation {
             label: "running",
-            tone: FooterTone::Warning,
-            color: StatusColor::Warning,
+            tone: FooterTone::Accent,
         },
         TaskStatus::WaitingForUser => TaskStatusPresentation {
             label: "waiting-for-user",
             tone: FooterTone::Warning,
-            color: StatusColor::Warning,
         },
         TaskStatus::WaitingForDependencies => TaskStatusPresentation {
             label: "waiting-for-dependencies",
             tone: FooterTone::Warning,
-            color: StatusColor::Warning,
         },
         TaskStatus::Blocked => TaskStatusPresentation {
             label: "blocked",
             tone: FooterTone::Error,
-            color: StatusColor::Error,
         },
         TaskStatus::Stopped => TaskStatusPresentation {
             label: "stopped",
             tone: FooterTone::Error,
-            color: StatusColor::Error,
         },
         TaskStatus::Failed => TaskStatusPresentation {
             label: "failed",
             tone: FooterTone::Error,
-            color: StatusColor::Error,
         },
         TaskStatus::CompletedPendingDelivery => TaskStatusPresentation {
             label: "delivery-pending",
             tone: FooterTone::Warning,
-            color: StatusColor::Warning,
         },
         TaskStatus::Completed => TaskStatusPresentation {
             label: "completed",
             tone: FooterTone::Success,
-            color: StatusColor::Success,
         },
     }
 }
@@ -191,12 +171,30 @@ pub(in crate::tui) fn task_status_label(status: TaskStatus) -> &'static str {
     task_status_presentation(status).label
 }
 
-pub(in crate::tui) fn task_status_tone(status: TaskStatus) -> FooterTone {
-    task_status_presentation(status).tone
-}
+impl TuiApp {
+    pub(in crate::tui) fn task_has_completion_status(&self, run: &RecentTask) -> bool {
+        run.metadata.status == TaskStatus::Completed
+            || (task_delivery_status_ready(run.metadata.status) && self.task_final_patch_ready(run))
+            || task_delivery_delivered_status_label(run).is_some()
+    }
 
-pub(in crate::tui) fn status_color(status: TaskStatus, palette: ThemePalette) -> Color {
-    task_status_presentation(status).color.resolve(palette)
+    pub(in crate::tui) fn task_status_tone_for_task(&self, run: &RecentTask) -> FooterTone {
+        let status = run.metadata.status;
+        if status == TaskStatus::Blocked {
+            return FooterTone::Error;
+        }
+        if let Some(presentation) = self.task_delivery_queue_presentation_for_run(run) {
+            return presentation.tone(Some(run));
+        }
+        if self.task_has_completion_status(run) {
+            return completion_tone(Some(run));
+        }
+        if status == TaskStatus::Running && run.metadata.steps.iter().any(|step| step.attempts > 1)
+        {
+            return FooterTone::Warning;
+        }
+        task_status_presentation(status).tone
+    }
 }
 
 pub(in crate::tui) fn format_time(time: OffsetDateTime) -> String {

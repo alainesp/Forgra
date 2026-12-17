@@ -616,15 +616,20 @@ pub(super) enum FooterTone {
 }
 
 impl ThemePalette {
-    pub(super) fn footer_style(self, tone: FooterTone) -> Style {
-        let color = match tone {
+    pub(super) fn tone_color(self, tone: FooterTone) -> Color {
+        match tone {
             FooterTone::Muted => self.muted,
             FooterTone::Accent => self.accent,
             FooterTone::Success => self.success,
             FooterTone::Warning => self.warning,
             FooterTone::Error => self.error,
-        };
-        Style::default().fg(color).bg(self.footer_bg)
+        }
+    }
+
+    pub(super) fn footer_style(self, tone: FooterTone) -> Style {
+        Style::default()
+            .fg(self.tone_color(tone))
+            .bg(self.footer_bg)
     }
 }
 

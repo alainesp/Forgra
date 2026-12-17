@@ -135,6 +135,8 @@ mod agent_session;
 mod app;
 mod ask_chat;
 mod backlog;
+mod review;
+use review::*;
 mod branch_picker;
 mod charts;
 mod clipboard;

@@ -292,7 +292,12 @@ impl TuiApp {
                 ) {
                     return None;
                 }
-                item.status = status;
+                item.status = if item.launch.preset == InteractivePreset::Review && status == Queued
+                {
+                    NotSent
+                } else {
+                    status
+                };
                 Some(item.clone())
             })
             .context("Missing session")?;
@@ -321,6 +326,9 @@ impl TuiApp {
         for item in &mut items {
             match item.status {
                 Dispatched => item.status = Unconfirmed,
+                Pending | Queued if item.launch.preset == InteractivePreset::Review => {
+                    item.status = NotSent
+                }
                 Pending | Queued => {
                     if !item.launch.image_attachments.is_empty()
                         && self
@@ -596,7 +604,11 @@ impl TuiApp {
                                 Some("Clear the draft before restoring a message".into());
                         } else {
                             let input = self.composer.failed_inputs.remove(i);
+                            let target = input.review.clone();
                             self.composer.restore_input(input);
+                            if let Some(target) = target {
+                                self.recover_review_target(session, target);
+                            }
                             self.focus_pane = FocusPane::Composer;
                         }
                         return true;
@@ -642,7 +654,13 @@ impl TuiApp {
                     format!(
                         "Not sent [{} image(s)] - {}",
                         input.images.len(),
-                        crate::log_redaction::redact_secrets(&input.prompt)
+                        crate::log_redaction::redact_secrets(
+                            &input
+                                .review
+                                .as_ref()
+                                .map(ReviewTarget::description)
+                                .unwrap_or_else(|| input.prompt.clone())
+                        )
                     )
                 }
             });

@@ -322,6 +322,7 @@ pub(super) enum CodexSessionEvent {
         request_usage: Vec<RequestUsageRecord>,
         completed_at: OffsetDateTime,
     },
+    EmptyReview,
     Stopped,
     Failed {
         error: String,
@@ -365,6 +366,11 @@ impl TuiApp {
                 return;
             }
         };
+        let draft_preset = if preset == InteractivePreset::Review {
+            self.composer.interactive_preset.persistent()
+        } else {
+            preset
+        };
         let reuse = self.tabs.iter().find_map(|t| {
             let MainTabKind::CodexSession(tab) = &t.kind else {
                 return None;
@@ -373,7 +379,7 @@ impl TuiApp {
             (tab.is_draft
                 && tab.cwd == cwd
                 && tab.harness == harness
-                && state.interactive_preset == preset
+                && state.interactive_preset == draft_preset
                 && !state.has_chat_input())
             .then_some(t.id)
         });
@@ -395,10 +401,16 @@ impl TuiApp {
         self.composer.set_prompt(prompt);
         self.composer.collapsed_pastes = pastes;
         self.composer.image_attachments = images;
-        self.set_chat_preset(preset);
+        if preset == InteractivePreset::Review {
+            self.composer.interactive_preset = draft_preset;
+        } else {
+            self.set_chat_preset(preset);
+        }
         self.composer.focus = ComposerFocus::Prompt;
         self.focus_pane = FocusPane::Composer;
-        self.persist_composer_config();
+        if preset != InteractivePreset::Review {
+            self.persist_composer_config();
+        }
     }
 
     fn new_chat_draft(
@@ -590,6 +602,12 @@ impl TuiApp {
                 .then(|| codex_requested_service_tier_label(&options).to_owned()),
         );
         let first = record.turns.last_mut().expect("first turn");
+        if options.preset == InteractivePreset::Review {
+            record.composer_settings = Some((
+                InteractivePreset::Default,
+                self.composer.active_target_config().harness_options(),
+            ));
+        }
         first.acp_launch = acp_launch;
         first.requested_effort = requested_effort(harness, &options);
         tab.session_id = record.id;
@@ -623,7 +641,7 @@ impl TuiApp {
         } else {
             self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
             if let Some((preset, targets)) = linked_settings {
-                self.composer.interactive_preset = preset;
+                self.composer.interactive_preset = preset.persistent();
                 self.composer.targets = targets;
                 self.composer.focus = ComposerFocus::Prompt;
                 self.focus_pane = FocusPane::Composer;
@@ -737,9 +755,14 @@ impl TuiApp {
         }
         if is_running {
             tab.acp_edits = HarnessOptions::default();
+            let mut input = self.composer.snapshot_input(corrections_before);
+            input.review = options
+                .review
+                .clone()
+                .filter(|target| *target != ReviewTarget::Custom);
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index)
-                .input = Some(self.composer.snapshot_input(corrections_before));
+                .input = Some(input);
             tab.follow_tail = true;
             self.status_message = Some(format!(
                 "queued {} prompt ({})",
@@ -769,6 +792,11 @@ impl TuiApp {
             session_title,
             session_attachments,
         );
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        if let Some(launches) = &mut self.captured_chat_launches {
+            launches.push(launch.options);
+            return true;
+        }
         spawn_codex_session_turn(launch, app_tx.clone());
         true
     }
@@ -887,6 +915,7 @@ impl TuiApp {
         if matches!(
             event,
             CodexSessionEvent::Finished { .. }
+                | CodexSessionEvent::EmptyReview
                 | CodexSessionEvent::Stopped
                 | CodexSessionEvent::Failed { .. }
                 | CodexSessionEvent::UserQuestion { .. }
@@ -901,9 +930,9 @@ impl TuiApp {
         }
         let event = if tab.cancellation_token.is_cancelled() {
             match event {
-                CodexSessionEvent::Finished { .. } | CodexSessionEvent::Failed { .. } => {
-                    CodexSessionEvent::Stopped
-                }
+                CodexSessionEvent::Finished { .. }
+                | CodexSessionEvent::EmptyReview
+                | CodexSessionEvent::Failed { .. } => CodexSessionEvent::Stopped,
                 CodexSessionEvent::UserQuestion { .. } => return,
                 event => event,
             }
@@ -913,6 +942,7 @@ impl TuiApp {
         let terminal = matches!(
             &event,
             CodexSessionEvent::Finished { .. }
+                | CodexSessionEvent::EmptyReview
                 | CodexSessionEvent::Stopped
                 | CodexSessionEvent::Failed { .. }
         );
@@ -1178,11 +1208,54 @@ impl TuiApp {
                 });
                 self.clear_codex_session_question_dialog_state(&key);
                 if let (Some(app_tx), Some(next_turn)) = (app_tx, next_turn) {
+                    if next_turn.options.review.is_some()
+                        && let Some(state) = self.chat_input_mut(session_id)
+                        && std::mem::take(&mut state.queued_review_reset)
+                    {
+                        state.interactive_preset = InteractivePreset::Default;
+                    }
                     self.status_message = Some(format!("started queued {harness} prompt"));
                     spawn_codex_session_turn(next_turn, app_tx.clone());
                 } else {
                     self.status_message = Some(format!("{harness} session finished"));
                 }
+            }
+            CodexSessionEvent::EmptyReview => {
+                let session_id = tab.session_id;
+                let first = tab
+                    .pending_first_send
+                    .as_ref()
+                    .is_some_and(|p| p.draft.is_draft || p.linked.is_some());
+                let queued = !tab.queued_turns.is_empty();
+                finish_active_codex_session_turn(tab);
+                self.update_interactive_session(session_id, |record| {
+                    record.mark_terminal(InteractiveSessionStatus::Completed);
+                    record.empty_review = first;
+                });
+                self.recover_queued_inputs(tab_id);
+                if let Some(pending) = self
+                    .codex_session_tab_mut_by_id(tab_id)
+                    .and_then(|tab| tab.pending_first_send.take())
+                {
+                    if first {
+                        let draft = self.new_chat_draft(
+                            tab_id,
+                            pending.draft.harness,
+                            pending.draft.cwd.clone(),
+                        );
+                        self.restore_chat_tab(tab_id, session_id, draft);
+                    }
+                    self.finish_first_send(session_id, *pending);
+                }
+                self.interactive_sessions.retain(|r| !r.empty_review);
+                self.status_message = Some(
+                    if queued {
+                        "No changes to review. Recover unsent messages with Ctrl+R"
+                    } else {
+                        "No changes to review"
+                    }
+                    .into(),
+                );
             }
             CodexSessionEvent::Stopped => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
@@ -1221,6 +1294,7 @@ impl TuiApp {
         let id = tab.session_id;
         let queued = std::mem::take(&mut tab.queued_turns.turns);
         if let Some(state) = self.chat_input_mut(id) {
+            state.queued_review_reset = false;
             let count = state.failed_inputs.len();
             state
                 .failed_inputs
@@ -1229,6 +1303,22 @@ impl TuiApp {
                 self.status_message = Some("Recover unsent messages with Ctrl+R".into());
             }
         }
+    }
+
+    fn restore_chat_tab(&mut self, tab_id: u64, id: Uuid, draft: CodexSessionTab) -> Uuid {
+        let tab = self.codex_session_tab_mut_by_id(tab_id).unwrap();
+        let generation = tab.turn_generation;
+        *tab = draft;
+        tab.turn_generation = generation;
+        let draft_id = tab.session_id;
+        if let Some((active, _)) = &mut self.chat_composer
+            && *active == id
+        {
+            *active = draft_id;
+        } else if let Some(state) = self.chat_drafts.remove(&id) {
+            self.chat_drafts.insert(draft_id, state);
+        }
+        draft_id
     }
 
     fn restore_failed_first_send(&mut self, tab_id: u64, id: Uuid) {
@@ -1260,18 +1350,7 @@ impl TuiApp {
             Some(linked) => Some(linked.origin),
             None => None,
         };
-        let tab = self.codex_session_tab_mut_by_id(tab_id).unwrap();
-        let generation = tab.turn_generation;
-        *tab = pending.draft;
-        tab.turn_generation = generation;
-        let draft_id = tab.session_id;
-        if let Some((active, _)) = &mut self.chat_composer
-            && *active == id
-        {
-            *active = draft_id;
-        } else if let Some(state) = self.chat_drafts.remove(&id) {
-            self.chat_drafts.insert(draft_id, state);
-        }
+        let draft_id = self.restore_chat_tab(tab_id, id, pending.draft);
         let recipient = origin
             .filter(|id| self.chat_input_mut(*id).is_some())
             .unwrap_or(draft_id);
@@ -2517,9 +2596,18 @@ async fn persist_ask_opened(
 }
 
 async fn run_codex_session_turn(
-    launch: CodexSessionTurnLaunch,
+    mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionTurnOutcome> {
+    if let Some(target) = &launch.options.review
+        && !target.prepare(&launch.cwd, &mut launch.options.prompt)?
+    {
+        let _ = app_tx.send(codex_session_event_message(
+            launch.identity,
+            CodexSessionEvent::EmptyReview,
+        ));
+        return Ok(CodexSessionTurnOutcome::Finished);
+    }
     if let Some(key) = launch.ask {
         key.checkout(&launch.state_dir, &launch.cwd)?;
     }
@@ -3476,6 +3564,9 @@ pub(super) async fn resolve_codex_session_approval(
         output_buffer,
         app_tx,
     } = context;
+    if options.preset == InteractivePreset::Review {
+        return Ok(false);
+    }
     let policy = options.harness_options.codex_approval_policy();
     let decision = codex_approval_decision(policy, method, params, base_dir);
     if policy != ApprovalPolicy::AskUser {
@@ -3737,7 +3828,8 @@ fn codex_session_sandbox_label(options: &InteractiveLaunchOptions) -> &'static s
 
 fn codex_session_sandbox_mode(options: &InteractiveLaunchOptions) -> CodexSandboxMode {
     let default = match options.preset {
-        InteractivePreset::Plan | InteractivePreset::Review => CodexSandboxMode::ReadOnly,
+        InteractivePreset::Review => return CodexSandboxMode::ReadOnly,
+        InteractivePreset::Plan => CodexSandboxMode::ReadOnly,
         InteractivePreset::Default => CodexSandboxMode::WorkspaceWrite,
     };
     options.harness_options.effective_codex_sandbox(default)
@@ -4202,6 +4294,7 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,

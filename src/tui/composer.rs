@@ -224,6 +224,7 @@ pub(super) struct ComposerImageAttachment {
 
 #[derive(Debug, Clone)]
 pub(super) struct FailedChatInput {
+    pub(super) review: Option<ReviewTarget>,
     pub(super) corrections_before: usize,
     pub(super) submitted_at: Instant,
     pub(super) prompt: String,
@@ -233,6 +234,7 @@ pub(super) struct FailedChatInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
+    pub(super) queued_review_reset: bool,
     pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
     pub(super) cursor: usize,
@@ -259,8 +261,9 @@ pub(super) struct ComposerState {
     pub(super) history_draft: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) enum SubmissionIntent {
+    Review(ReviewTarget),
     Automatic,
     Queue,
 }
@@ -285,6 +288,7 @@ impl ComposerState {
             prompt: String::new(),
             cursor: 0,
             selection: None,
+            queued_review_reset: false,
             failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
             prompt_render_cache: None,
@@ -425,6 +429,7 @@ impl ComposerState {
 
     pub(super) fn snapshot_input(&self, corrections_before: usize) -> FailedChatInput {
         FailedChatInput {
+            review: None,
             corrections_before,
             submitted_at: Instant::now(),
             prompt: self.prompt.clone(),
@@ -934,6 +939,8 @@ enum ComposerWorkflowTitleMenuAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveLaunchOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review: Option<ReviewTarget>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) compact: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1485,10 +1492,20 @@ impl TuiApp {
             .as_ref()
             .map(|spans| spans_width(spans))
             .unwrap_or(0);
+        let shown = if self.focused_chat().is_some_and(|t| {
+            t.status.is_running()
+                && t.active_options
+                    .as_ref()
+                    .is_some_and(|o| o.preset == InteractivePreset::Review)
+        }) {
+            InteractivePreset::Review
+        } else {
+            self.composer.interactive_preset.persistent()
+        };
         let mode = (self.composer.mode == ComposerMode::Interactive
             && self.focused_ask().is_none()
-            && self.composer.interactive_preset != InteractivePreset::Default)
-            .then(|| self.composer.interactive_preset.label())
+            && shown != InteractivePreset::Default)
+            .then(|| shown.label())
             .filter(|label| {
                 usize::from(notice_width) + usize::from(notice_width > 0) + label.len()
                     <= usize::from(area.width)
@@ -3398,10 +3415,35 @@ impl TuiApp {
                 if !self.ensure_workspace_owner("update composer selection") {
                     return true;
                 }
-                self.record_history_entry(command.name.clone());
+                if *preset != InteractivePreset::Review {
+                    self.record_history_entry(command.name.clone());
+                }
                 let end = self.composer.selector_end();
                 self.reset_file_mention_candidate_refresh_session();
-                if self.focused_chat().is_none() {
+                if *preset == InteractivePreset::Review {
+                    if self.focused_chat().is_none() {
+                        self.open_chat_draft(*harness, *preset, end);
+                        if self.focused_chat().is_none() {
+                            return true;
+                        }
+                    } else {
+                        self.composer.strip_selector(end);
+                        self.composer.interactive_harness = *harness;
+                        if let Some(id) = self.active_pane_tab_id()
+                            && let Some(t) = self.codex_session_tab_mut_by_id(id)
+                            && t.is_draft
+                        {
+                            t.harness = *harness
+                        }
+                    }
+                    self.composer.slash_completion = None;
+                    if self.composer.prompt.trim().is_empty() {
+                        self.open_review()
+                    } else {
+                        self.composer.replace_text_range(0, 0, "/review ");
+                        self.composer.cursor = self.composer.prompt.len();
+                    }
+                } else if self.focused_chat().is_none() {
                     self.open_chat_draft(*harness, *preset, end);
                 } else {
                     self.composer.strip_selector(end);
@@ -3639,7 +3681,11 @@ impl TuiApp {
                     matches.retain(|command| command.name != name);
                     matches.push(SlashCommandMetadata {
                         name,
-                        description: format!("Switch to {} mode", preset.label()),
+                        description: if preset == InteractivePreset::Review {
+                            "Choose a one-time read-only review".into()
+                        } else {
+                            format!("Switch to {} mode", preset.label())
+                        },
                         kind: SlashCommandKind::ChatMode(preset),
                     });
                 }
@@ -5417,6 +5463,7 @@ impl TuiApp {
     }
 
     pub(super) fn set_chat_preset(&mut self, preset: InteractivePreset) {
+        self.composer.queued_review_reset = false;
         self.composer.interactive_preset = preset;
         if let Some((_, dashboard)) = &mut self.chat_composer {
             dashboard.interactive_preset = preset;
@@ -5426,6 +5473,10 @@ impl TuiApp {
     fn select_chat_mode(&mut self, preset: InteractivePreset, standalone: bool) -> bool {
         if !self.ensure_workspace_owner("update composer selection") {
             return false;
+        }
+        if preset == InteractivePreset::Review {
+            self.open_review();
+            return true;
         }
         self.set_chat_preset(preset);
         self.composer.focus = ComposerFocus::Prompt;
@@ -5457,7 +5508,17 @@ impl TuiApp {
                 && let Some(mode) = chat_mode_input(&line, self.discovered_skill_names())
             {
                 let standalone = mode.rest.is_empty();
-                if self.select_chat_mode(mode.preset, standalone) && !standalone {
+                if mode.preset == InteractivePreset::Review && !standalone {
+                    if !self.ensure_workspace_owner("start review") {
+                        return Ok(false);
+                    }
+                    self.submit_interactive_launch(
+                        mode.skill.map(str::to_owned),
+                        mode.prompt,
+                        app_tx,
+                        SubmissionIntent::Review(ReviewTarget::Custom),
+                    )?;
+                } else if self.select_chat_mode(mode.preset, standalone) && !standalone {
                     self.submit_interactive_launch(
                         mode.skill.map(str::to_owned),
                         mode.prompt,
@@ -5513,6 +5574,7 @@ impl TuiApp {
                     return Ok(false);
                 }
                 let mut options = InteractiveLaunchOptions {
+                    review: None,
                     compact,
                     selections: None,
                     native_thread: None,
@@ -5567,6 +5629,13 @@ impl TuiApp {
                             .clone()
                             .unwrap_or_else(|| saved.prompt.clone()),
                     );
+                    if saved.preset == InteractivePreset::Review {
+                        options.preset = saved.preset;
+                        options.review = saved.review.clone();
+                        options
+                            .harness_options
+                            .force_codex_read_only_without_full_access();
+                    }
                     options.prompt = saved.prompt.clone();
                     options.skill = saved.skill.clone();
                     options.image_attachments = saved.image_attachments.clone();
@@ -6899,7 +6968,7 @@ impl TuiApp {
         self.submit_interactive_launch(Some(skill), prompt, app_tx, SubmissionIntent::Queue)
     }
 
-    fn submit_interactive_launch(
+    pub(super) fn submit_interactive_launch(
         &mut self,
         skill: Option<String>,
         raw_prompt: &str,
@@ -6918,7 +6987,11 @@ impl TuiApp {
             return Ok(());
         }
         let selected_harness = self.composer.interactive_harness;
-        let preset = self.composer.interactive_preset;
+        let preset = if self.composer.queued_review_reset && intent == SubmissionIntent::Queue {
+            InteractivePreset::Default
+        } else {
+            self.composer.interactive_preset.persistent()
+        };
         let prompt = self
             .composer_submission_prompt(raw_prompt)?
             .unwrap_or_default();
@@ -6934,6 +7007,7 @@ impl TuiApp {
             harness_options.model.clone()
         };
         let mut options = InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -6945,6 +7019,25 @@ impl TuiApp {
             harness_options,
             image_attachments: Vec::new(),
         };
+        if let SubmissionIntent::Review(target) = &intent {
+            options.preset = InteractivePreset::Review;
+            options
+                .harness_options
+                .force_codex_read_only_without_full_access();
+            if *target != ReviewTarget::Custom {
+                options.display_prompt = Some(target.description());
+            }
+            options.review = Some(target.clone());
+        } else if intent == SubmissionIntent::Automatic
+            && let Some(active) = self
+                .focused_chat()
+                .and_then(|t| t.active_options.as_ref())
+                .filter(|o| o.preset == InteractivePreset::Review)
+            && !options.prompt.trim_start().starts_with('/')
+        {
+            options.preset = active.preset;
+            options.harness_options = active.harness_options.clone();
+        }
         let active_images = intent == SubmissionIntent::Automatic
             && !self.composer.image_attachments.is_empty()
             && self.can_steer_images(&options);
@@ -6959,7 +7052,7 @@ impl TuiApp {
         options.image_attachments = self.persist_composer_images_for_interactive_submission()?;
         self.error_message = None;
         let steering = match intent {
-            SubmissionIntent::Queue => false,
+            SubmissionIntent::Queue | SubmissionIntent::Review(_) => false,
             SubmissionIntent::Automatic => match self.try_steering(options.clone()) {
                 Ok(sent) => sent,
                 Err(error) => {
@@ -6968,11 +7061,27 @@ impl TuiApp {
                 }
             },
         };
+        if !steering && options.preset == InteractivePreset::Review && options.review.is_none() {
+            self.error_message =
+                Some("Review ended. Use Ctrl+Enter for a separate message.".into());
+            return Ok(());
+        }
+        let options_review = options.review.is_some();
         if !steering && !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
             self.open_native_chat(selected_harness, options, app_tx, None);
         }
         if self.error_message.is_some() {
             return Ok(());
+        }
+        if options_review {
+            if self
+                .focused_chat()
+                .is_some_and(|t| !t.queued_turns.is_empty())
+            {
+                self.composer.queued_review_reset = true;
+            } else {
+                self.composer.interactive_preset = InteractivePreset::Default;
+            }
         }
         if self.focused_chat().is_none_or(|tab| {
             tab.pending_first_send.is_none() && (steering || tab.queued_turns.is_empty())
@@ -8446,6 +8555,11 @@ pub(super) fn catalog_interactive_launch_options_from_snapshot(
         return Ok((options, snapshot));
     }
     let catalog = PromptCatalog::load_for_target(target)?;
+    if options.preset == InteractivePreset::Review {
+        options
+            .harness_options
+            .force_codex_read_only_without_full_access();
+    }
     let id = match options.preset {
         InteractivePreset::Plan => Some("tui.interactive.plan"),
         InteractivePreset::Review => Some("tui.interactive.review"),

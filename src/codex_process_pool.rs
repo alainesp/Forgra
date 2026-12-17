@@ -1231,7 +1231,9 @@ fn json_string(value: &str) -> String {
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let ask = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").as_deref()==Ok("ask-chat");
-    if !(ask && args==["acp","--sandbox"]) && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
+    let review_test = ask && std::path::Path::new("review-test").exists();
+    let acp = ask && (args==["acp","--sandbox"] || (review_test && args==["acp"]));
+    if !acp && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
     let mode = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").unwrap_or_else(|_| "default".to_owned());
@@ -1364,7 +1366,13 @@ fn main() {
                     stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":120,\"outputTokens\":8,\"cachedInputTokens\":0}}}}\n").unwrap();
                     "{}"
                 }
+                "session/prompt" if review_test && line.contains("Inspect all staged")=>{
+                    assert_eq!(args, ["acp","--sandbox"]);
+                    stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"1. First finding\\n2. Second finding\"}}}}\n").unwrap();
+                    "{\"stopReason\":\"end_turn\"}"
+                }
                 "session/prompt"=>{
+                    if review_test { assert_eq!(args, ["acp"]); }
                     if let Ok(status) = std::fs::read_to_string("compact-status") {
                         writeln!(stdout,"{{\"method\":\"session/update\",\"params\":{{\"sessionId\":\"saved\",\"update\":{{\"sessionUpdate\":\"compaction_update\",\"status\":{},\"compactionId\":\"maintenance\"}}}}}}",json_string(&status)).unwrap();
                     }
@@ -1373,7 +1381,10 @@ fn main() {
                 }
                 "turn/start"=>{
                     write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"reply\"}}");
-                    if line.contains("cleanup-test") {
+                    if review_test && line.contains("Inspect all staged") {
+                        stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"1. First finding\\n2. Second finding\"}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"1. First finding\\n2. Second finding\"}]}}}\n").unwrap();
+                    } else if line.contains("cleanup-test") {
                         if line.contains("cleanup-test-id-only") {
                             stdout.write_all(b"{\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cleanup\",\"reason\":\"cleanup-reason\"},\"id\":\"cleanup\"}\n").unwrap();
                         } else {

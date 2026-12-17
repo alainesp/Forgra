@@ -33121,7 +33121,7 @@ fn saving_composer_config_preserves_existing_fields() {
     assert_eq!(value["footer"]["fields"][0], "workspace");
     assert_eq!(value["composer"]["mode"], "interactive");
     assert_eq!(value["composer"]["interactive_harness"], "antigravity");
-    assert_eq!(value["composer"]["interactive_preset"], "review");
+    assert_eq!(value["composer"]["interactive_preset"], "default");
     assert_eq!(
         value["composer"]["targets"]["antigravity"]["effort"],
         "high"
@@ -44468,13 +44468,11 @@ fn composer_slash_selector_tab_completes_but_enter_applies() {
 
     assert_eq!(app.composer.mode, ComposerMode::Interactive);
     assert_eq!(app.composer.interactive_harness, InteractiveHarness::Codex);
-    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
-    assert_eq!(app.composer.prompt, "");
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+    assert_eq!(app.composer.prompt, "/review");
+    assert!(app.review_picker.is_some());
     assert!(app.composer.slash_completion.is_none());
-    assert_eq!(
-        app.composer.prompt_history,
-        vec!["previous prompt", "/codex-review"]
-    );
+    assert_eq!(app.composer.prompt_history, vec!["previous prompt"]);
 }
 
 #[test]
@@ -44499,9 +44497,10 @@ fn composer_slash_enter_records_fully_typed_selector_command() {
 
     assert_eq!(app.composer.mode, ComposerMode::Interactive);
     assert_eq!(app.composer.interactive_harness, InteractiveHarness::Codex);
-    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
-    assert_eq!(app.composer.prompt, "");
-    assert_eq!(app.composer.prompt_history, vec!["/codex-review"]);
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+    assert_eq!(app.composer.prompt, "/review");
+    assert!(app.review_picker.is_some());
+    assert!(app.composer.prompt_history.is_empty());
 }
 
 #[test]
@@ -44649,7 +44648,7 @@ fn chat_draft_legacy_startup_and_pane_switches() {
         app.focused_chat().unwrap().harness,
         InteractiveHarness::Antigravity
     );
-    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
     app.composer.set_prompt("chat text".into());
     render_to_text(&mut app, 180, 40);
     app.split_active_pane_right();
@@ -44683,8 +44682,13 @@ fn chat_draft_transfer_isolated_reuse_and_discard() {
         let chat = app.focused_chat().unwrap();
         assert!(chat.is_draft && chat.codex_process_owner.is_none());
         assert!(app.interactive_sessions.is_empty());
-        assert_eq!(app.composer.prompt_history, [selector]);
-        assert_eq!(app.composer.prompt, "one\ntwo\nthree");
+        if selector == "/codex-review" {
+            assert!(app.composer.prompt_history.is_empty());
+            assert_eq!(app.composer.prompt, "/review one\ntwo\nthree");
+        } else {
+            assert_eq!(app.composer.prompt_history, [selector]);
+            assert_eq!(app.composer.prompt, "one\ntwo\nthree");
+        }
         assert_eq!(app.composer.collapsed_pastes.len(), 1);
         assert_eq!(app.composer.image_attachments.len(), 1);
         assert!(render_to_text(&mut app, 130, 30).contains("Target:"));
@@ -44945,6 +44949,14 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
                     matches!(app.composer_slash_command_matches()[0].kind, SlashCommandKind::ChatMode(mode) if mode == preset)
                 );
                 app.handle_key(enter, &tx, &logs).unwrap();
+                if preset == InteractivePreset::Review {
+                    assert!(app.review_picker.is_some());
+                    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+                        .unwrap();
+                    assert_eq!(app.composer.image_attachments.len(), 1);
+                    assert!(app.composer.prompt.is_empty());
+                    continue;
+                }
                 assert_eq!(app.composer.interactive_preset, preset);
                 assert_eq!(app.composer.focus, ComposerFocus::Prompt);
                 assert_eq!(app.composer.image_attachments.len(), 1);
@@ -44952,7 +44964,10 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
                 assert!(app.composer.prompt.is_empty());
                 assert!(app.interactive_sessions.is_empty());
             }
-            assert_eq!(load_tui_config(&root).0.composer.interactive_preset, preset);
+            assert_eq!(
+                load_tui_config(&root).0.composer.interactive_preset,
+                preset.persistent()
+            );
             let input = format!("  {command} /my-skill inspect\nrouting\nnow");
             app.handle_composer_paste_text(&input);
             app.handle_key(enter, &tx, &logs).unwrap();
@@ -44986,15 +45001,17 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
             app.open_chat_draft(harness, InteractivePreset::Default, 0);
             app.composer.set_prompt("/review".into());
             app.handle_key(enter, &tx, &logs).unwrap();
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
             app.activate_tab_by_id(id);
             assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
             app.composer.targets.entry(harness).or_default().model = Some("older".into());
             app.persist_composer_config();
             app.activate_tab_by_id(dashboard);
-            assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+            assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
             assert_eq!(
                 load_tui_config(&root).0.composer.interactive_preset,
-                InteractivePreset::Review
+                InteractivePreset::Default
             );
         }
     }
@@ -45066,7 +45083,12 @@ fn chat_modes_click_scrolled_mode_and_skill_rows() {
             &logs,
         )
         .unwrap();
-        assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+        if name == "/review" {
+            assert!(app.review_picker.is_some());
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
         assert_eq!(app.composer.interactive_harness, InteractiveHarness::Codex);
     }
     assert_eq!(app.composer.prompt, "/review /skill8 ");
@@ -45133,7 +45155,14 @@ fn chat_header_context_fits_after_controls_and_before_mode() {
                 app.focused_chat().unwrap().title,
                 format!("{} draft", harness.label())
             );
-            app.composer.set_prompt("initial".into());
+            app.composer.set_prompt(
+                if preset == InteractivePreset::Review {
+                    "/review initial"
+                } else {
+                    "initial"
+                }
+                .into(),
+            );
             app.handle_key(
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 &tx,
@@ -45175,12 +45204,12 @@ fn chat_header_context_fits_after_controls_and_before_mode() {
 fn chat_modes_header_aligns_and_prioritizes_notice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
-    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Review, 0);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
     let buffer = render_to_buffer(&mut app, 120, 28);
     let area = app.layout.composer.unwrap();
-    let x = area.right() - 6;
+    let x = area.right() - 4;
     assert_eq!(
-        text_position_in_row(&buffer, "Review", area.y),
+        text_position_in_row(&buffer, "Plan", area.y),
         Some((x, area.y))
     );
     assert_eq!(buffer[(x, area.y)].fg, app.palette.renamed);
@@ -45201,7 +45230,7 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
     let area = app.layout.composer.unwrap();
     let hit = app.layout.composer_dialog_notice_hit.unwrap();
     assert_eq!(hit.right(), area.right());
-    assert!(text_position_in_row(&buffer, "Review", area.y).is_none());
+    assert!(text_position_in_row(&buffer, "Plan", area.y).is_none());
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
     assert!(app.modal_dialog_reveal_override);
 }
@@ -46046,7 +46075,9 @@ fn chat_clear_prefix_shortcuts_and_quit() {
         app.composer.interactive_harness,
         InteractiveHarness::Antigravity
     );
-    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+    assert!(app.review_picker.is_some());
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.composer.prompt.is_empty());
     for c in "/qui".chars() {
         key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
@@ -51360,6 +51391,7 @@ fn composer_model_popover_accepts_modifier_bearing_printable_chars() {
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,
@@ -51402,6 +51434,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -51428,6 +51461,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,
@@ -51440,6 +51474,7 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         image_attachments: Vec::new(),
     };
     let review = InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,
@@ -51478,6 +51513,7 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,
@@ -51640,6 +51676,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -51662,6 +51699,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -51692,13 +51730,17 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
         ["acp", "--sandbox"]
     );
 
-    for mut options in [plan, review] {
-        options.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
-        assert_eq!(
-            crate::acp::command_args(options.preset.read_only_intent(), &options.harness_options),
-            ["acp", "--dangerously-skip-permissions"]
-        );
-    }
+    let mut full = review;
+    full.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
+    let (safe, _) = catalog_interactive_launch_options(&root, full).unwrap();
+    assert_eq!(
+        crate::acp::command_args(true, &safe.harness_options),
+        ["acp", "--sandbox"]
+    );
+    assert_eq!(
+        safe.harness_options.codex_sandbox,
+        Some(CodexSandboxMode::ReadOnly)
+    );
 }
 
 #[test]
@@ -51785,6 +51827,7 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(app.error_message.take().unwrap().contains(setting));
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -57448,7 +57491,7 @@ async fn codex_reopen_compact_and_queue() {
     let mut app = test_app(root.clone());
     app.interactive_sessions = load_interactive_sessions(&root).unwrap();
     app.open_interactive_session_card(session);
-    assert_eq!(app.composer.interactive_preset, InteractivePreset::Review);
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
     assert_eq!(
         app.composer.active_target_config().model.as_deref(),
         Some("changed")
@@ -58774,6 +58817,39 @@ async fn codex_session_auto_approval_policy_resolves_allowlisted_command_without
             event: CodexSessionEvent::Output { ref chunk },
         }) if chunk.contains("Codex approval approve:")
     ));
+    assert!(app_rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn review_denies_workspace_approval() {
+    let (_temp, root) = temp_root();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let mut options = codex_launch_options("prompt");
+    options.harness_options.approval_policy = Some(ApprovalPolicy::Auto);
+    options.preset = InteractivePreset::Review;
+    let params = json!({});
+
+    let approved = resolve_codex_session_approval(CodexSessionApprovalRequest {
+        context: CodexSessionApprovalContext {
+            identity: CodexSessionTurnIdentity {
+                tab_id: 7,
+                session_id: uuid::Uuid::new_v4(),
+                turn_index: 1,
+                turn_generation: 3,
+            },
+            base_dir: &root,
+            options: &options,
+            cancellation_token: CancellationToken::new(),
+            output_buffer: None,
+            app_tx,
+        },
+        method: "item/fileChange/requestApproval",
+        params: &params,
+    })
+    .await
+    .unwrap();
+
+    assert!(!approved);
     assert!(app_rx.try_recv().is_err());
 }
 
@@ -61665,6 +61741,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,
@@ -66107,6 +66184,7 @@ fn live_antigravity_native_chat_lifecycle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,
@@ -66520,4 +66598,283 @@ fn agent_progress_survives_detach_and_artifacts_but_resets_on_retry() {
     app.close_active_tab();
     app.push_tab(MainTabKind::Task(TaskTab::output(id)));
     assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+}
+#[test]
+fn review_queue_keeps_plan_steering_and_recovers_target() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.composer.set_prompt("Plan changes".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+        let target = super::ReviewTarget::Base("refs/heads/develop".into());
+        app.composer.set_prompt("/review".into());
+        app.submit_interactive_launch(
+            None,
+            &target.description(),
+            &tx,
+            super::SubmissionIntent::Review(target.clone()),
+        )
+        .unwrap();
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+        app.composer.set_prompt("Consider compatibility".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(
+            app.interactive_sessions[0].turns[0].steering[0]
+                .launch
+                .preset,
+            InteractivePreset::Plan
+        );
+        assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+        app.handle_codex_session_event(id, CodexSessionEvent::Stopped);
+        assert!(
+            app.composer
+                .failed_inputs
+                .iter()
+                .any(|i| i.review.as_ref() == Some(&target))
+        );
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(app.review_picker.is_some());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(
+            app.captured_chat_launches
+                .as_ref()
+                .unwrap()
+                .last()
+                .unwrap()
+                .review,
+            Some(target)
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_clean_draft_stays_unsent() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.composer.set_prompt("/review".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        while app.focused_chat().unwrap().status.is_running() {
+            app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        }
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("No changes to review"),
+            "{:?}",
+            app.error_message
+        );
+        assert!(app.focused_chat().unwrap().is_draft);
+        assert!(app.composer.prompt.is_empty());
+        assert_eq!(app.composer.prompt_history.last().unwrap(), "/review");
+        assert!(app.interactive_sessions.is_empty());
+        assert!(load_interactive_sessions(&root).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn review_once_then_fix_in_same_chat() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.composer.set_prompt("/review".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        for _ in 0..2 {
+            let _guard = super::guarded_fs::forbid_io();
+            assert!(render_to_text(&mut app, 110, 32).contains("Review current changes"));
+        }
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let session = app.focused_chat().unwrap().session_id;
+        let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
+        assert_eq!(launch.review, Some(super::ReviewTarget::Current));
+        assert_eq!(
+            launch.harness_options.codex_sandbox,
+            Some(CodexSandboxMode::ReadOnly)
+        );
+        assert!(!launch.harness_options.full_access_requested());
+        let index = app.focused_chat().unwrap().active_turn_index.unwrap();
+        app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+        assert_eq!(app.composer.prompt_history.last().unwrap(), "/review");
+        // The fake receiver has gone away. Late input must stay recoverable.
+        app.composer.set_prompt("Check null handling".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(app.focused_chat().unwrap().queued_turns.is_empty());
+        app.handle_codex_session_event(
+            id,
+            CodexSessionEvent::Output {
+                chunk: "1. First finding\n2. Second finding".into(),
+            },
+        );
+        app.handle_codex_session_event(
+            id,
+            CodexSessionEvent::Finished {
+                effective_effort: None,
+                turn_index: index,
+                requested_model: None,
+                usage: StepUsageMetrics::default(),
+                request_usage: vec![],
+                completed_at: OffsetDateTime::now_utc(),
+            },
+        );
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+        assert_eq!(
+            load_tui_config(&root).0.composer.interactive_preset,
+            InteractivePreset::Plan
+        );
+        assert_eq!(
+            app.interactive_sessions[0].turns[0].steering[0].status,
+            crate::acp::Delivery::NotSent
+        );
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.composer.prompt, "Check null handling");
+        app.composer.set_prompt("Fix findings 1 and 2".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let fix = &app.captured_chat_launches.as_ref().unwrap()[1];
+        assert_eq!(fix.preset, InteractivePreset::Default);
+        assert_eq!(fix.prompt, "Fix findings 1 and 2");
+        assert_ne!(
+            fix.harness_options.codex_sandbox,
+            Some(CodexSandboxMode::ReadOnly)
+        );
+        assert_eq!(app.focused_chat().unwrap().session_id, session);
+        let buffer = render_to_buffer(&mut app, 120, 28);
+        let area = app.layout.composer.unwrap();
+        assert!(!buffer_row_text(&buffer, area.y, area.x, area.width).contains("Review"));
+    }
+}
+
+#[tokio::test]
+async fn review_picker_mouse_and_filter_are_disk_free() {
+    let (_tmp, root) = temp_git_root();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Antigravity, InteractivePreset::Plan, 0);
+    app.captured_chat_launches = Some(vec![]);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let click = |app: &mut TuiApp, label: &str| {
+        let screen = render_to_text(app, 110, 32);
+        let (y, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, s)| s.contains(label))
+            .unwrap();
+        let x = line[..line.find(label).unwrap()].chars().count();
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    };
+    app.composer.set_prompt("/review".into());
+    key(&mut app, KeyCode::Enter);
+    click(&mut app, "Review a specific commit");
+    loop {
+        let msg = receive_tui_message(&mut rx).await;
+        let ready = matches!(msg, TuiMessage::ReviewRows(..));
+        app.handle_tui_message(msg);
+        if ready {
+            break;
+        }
+    }
+    for c in ['i', 'n'] {
+        let _guard = super::guarded_fs::forbid_io();
+        key(&mut app, KeyCode::Char(c));
+        assert!(render_to_text(&mut app, 110, 32).contains("initial"));
+    }
+    key(&mut app, KeyCode::Esc);
+    click(&mut app, "Custom review instructions");
+    assert_eq!(app.composer.prompt, "/review ");
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+    key(&mut app, KeyCode::Enter);
+    click(&mut app, "Review current changes");
+    assert_eq!(
+        app.captured_chat_launches.as_ref().unwrap()[0].review,
+        Some(super::ReviewTarget::Current)
+    );
+}
+
+#[tokio::test]
+async fn review_provider_replay_and_default_permissions() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        fs::write(root.join("tracked.txt"), "changed").unwrap();
+        fs::write(root.join("review-test"), "").unwrap();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for input in ["/review", "Fix findings 1 and 2", "/review", "/fresh"] {
+            if input.starts_with("Fix") {
+                let chat = app.focused_chat().unwrap();
+                let reply = fs::read_to_string(&chat.markdown_log_path).unwrap();
+                assert!(reply.contains("Second finding"), "{harness:?}: {reply}");
+            }
+            if input == "/fresh" {
+                assert_eq!(
+                    app.focused_chat().unwrap().session_id,
+                    app.interactive_sessions[0].id
+                );
+            }
+            app.composer.set_prompt(input.into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            if input == "/review" {
+                app.handle_key(enter, &tx, &logs).unwrap();
+            }
+            while app.focused_chat().unwrap().status.is_running() {
+                app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+            }
+            assert!(app.error_message.is_none(), "{:?}", app.error_message);
+            assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+        }
+        let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        let turns: Vec<_> = requests
+            .lines()
+            .filter(|l| l.contains("turn/start") || l.contains("session/prompt"))
+            .collect();
+        assert_eq!(turns.len(), 4);
+        for i in [0, 2, 3] {
+            assert!(turns[i].contains("Inspect all staged"));
+            if harness == InteractiveHarness::Codex {
+                assert!(turns[i].contains("readOnly"));
+            }
+        }
+        assert!(turns[1].contains("Fix findings 1 and 2"));
+        if harness == InteractiveHarness::Codex {
+            assert!(turns[1].contains("workspaceWrite"));
+        }
+    }
 }

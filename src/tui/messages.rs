@@ -2,6 +2,7 @@ use super::app::PendingFinish;
 use super::*;
 
 pub(super) enum TuiMessage {
+    ReviewRows(Uuid, Result<Vec<ReviewRow>, String>),
     DoctorFinished(DoctorReport),
     Task(TuiTaskMessage),
     QueueFinished {
@@ -179,6 +180,7 @@ impl TuiMessage {
             | Self::Projection(_)
             | Self::GeneratedCommitMessage { .. }
             | Self::WorktreePruneFinished { .. }
+            | Self::ReviewRows(..)
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
         }
     }
@@ -317,6 +319,7 @@ impl TuiApp {
             TuiMessage::ProcessPtyReaderFinished { tab_id, result } => {
                 self.handle_process_pty_reader_finished(tab_id, result);
             }
+            TuiMessage::ReviewRows(id, rows) => self.publish_review_rows(id, rows),
             TuiMessage::Refresh(message) => self.handle_refresh_message(message),
             TuiMessage::Projection(message) => {
                 self.handle_projection_message(message, app_tx);

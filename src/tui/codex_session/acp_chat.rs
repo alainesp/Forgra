@@ -495,7 +495,7 @@ impl TuiApp {
         }
         self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
         if let Some((preset, settings)) = settings {
-            self.composer.interactive_preset = preset;
+            self.composer.interactive_preset = preset.persistent();
             let target = self.composer.active_target_config_mut();
             target.model = settings.model;
             target.effort = settings.effort;

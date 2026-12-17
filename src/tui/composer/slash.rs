@@ -1121,11 +1121,15 @@ fn interactive_slash_commands() -> Vec<SlashCommandMetadata> {
             for preset in [InteractivePreset::Plan, InteractivePreset::Review] {
                 commands.push(SlashCommandMetadata {
                     name: format!("/{slash_id}-{}", preset.id()),
-                    description: format!(
-                        "Use {} interactive in {} mode",
-                        harness.label(),
-                        preset.id()
-                    ),
+                    description: if preset == InteractivePreset::Review {
+                        format!("Start a one-time read-only {} review", harness.label())
+                    } else {
+                        format!(
+                            "Use {} interactive in {} mode",
+                            harness.label(),
+                            preset.id()
+                        )
+                    },
                     kind: SlashCommandKind::InteractiveSelector { harness, preset },
                 });
             }

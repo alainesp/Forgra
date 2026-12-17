@@ -75,6 +75,8 @@ pub(super) struct InteractiveSessionTurnRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) empty_review: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) composer_settings: Option<(InteractivePreset, HarnessOptions)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +310,7 @@ impl InteractiveSessionRecord {
         Self {
             ask: None,
             acp: (harness == InteractiveHarness::Antigravity).then_some(true),
+            empty_review: false,
             composer_settings: None,
             linked_session: None,
             id: Uuid::new_v4(),
@@ -767,7 +770,9 @@ pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<Interacti
             continue;
         };
         record.live_tab_id = None;
-        sessions.push(record);
+        if !record.empty_review {
+            sessions.push(record);
+        }
     }
     if !skipped.is_empty() {
         tracing::warn!("skipped {} session records: {skipped:?}", skipped.len());
@@ -1105,7 +1110,7 @@ impl TuiApp {
             if let Some(launch) = &acp_launch
                 && let Some(settings) = &launch.selections
             {
-                record.composer_settings = Some((launch.preset, settings.clone()));
+                record.composer_settings = Some((launch.preset.persistent(), settings.clone()));
             }
             turn.acp_launch = acp_launch;
             turn.requested_effort = requested_effort;
@@ -1488,6 +1493,7 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                review: None,
                 compact: false,
                 selections: None,
                 native_thread: None,
@@ -1546,6 +1552,7 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -2002,6 +2009,7 @@ mod tests {
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: Some(Default::default()),
             native_thread: Some("thread-1".into()),
@@ -2260,6 +2268,7 @@ mod tests {
             },
         ));
         let launch = InteractiveLaunchOptions {
+            review: None,
             compact: false,
             selections: None,
             native_thread: None,
@@ -2311,6 +2320,7 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
+                    review: None,
                     compact: false,
                     selections: None,
                     native_thread: None,

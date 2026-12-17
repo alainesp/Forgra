@@ -184,6 +184,7 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     let turn = &mut record.turns[0];
     turn.turn_generation = Some(1);
     turn.acp_launch = Some(InteractiveLaunchOptions {
+        review: None,
         compact: false,
         selections: None,
         native_thread: None,

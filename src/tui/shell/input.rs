@@ -85,6 +85,10 @@ impl TuiApp {
             self.handle_command_palette_key(key, app_tx);
             return Ok(false);
         }
+        if self.review_picker.is_some() {
+            self.review_key(key, app_tx)?;
+            return Ok(false);
+        }
         if self.branch_picker.is_some() {
             self.handle_branch_picker_key(key, app_tx);
             return Ok(false);
@@ -179,6 +183,10 @@ impl TuiApp {
                     return Ok(());
                 }
             }
+        }
+        if let Some(p) = &mut self.review_picker {
+            p.filter(text);
+            return Ok(());
         }
         if self.onboarding.is_some() {
             self.clear_transient_overlays();
@@ -619,6 +627,10 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if self.review_picker.is_some() && self.select_visible_modal_dialog().is_none() {
+            self.review_mouse(mouse, app_tx)?;
             return Ok(false);
         }
         if self.recovery_picker.is_some() && self.select_visible_modal_dialog().is_none() {

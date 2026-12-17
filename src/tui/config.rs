@@ -839,7 +839,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
             interactive_preset: match composer.interactive_preset {
                 InteractivePresetId::Default => InteractivePreset::Default,
                 InteractivePresetId::Plan => InteractivePreset::Plan,
-                InteractivePresetId::Review => InteractivePreset::Review,
+                InteractivePresetId::Review => InteractivePreset::Default,
             },
             targets: composer
                 .targets
@@ -1224,7 +1224,7 @@ fn composer_config_value(composer: &ComposerConfig) -> serde_json::Value {
         "mode": composer.mode.id(),
         "workflow": composer.workflow_id,
         "interactive_harness": composer.interactive_harness.id(),
-        "interactive_preset": composer.interactive_preset.id(),
+        "interactive_preset": composer.interactive_preset.persistent().id(),
         "targets": targets,
     })
 }

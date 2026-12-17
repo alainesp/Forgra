@@ -98,6 +98,13 @@ const INTERACTIVE_PRESET_INFOS: &[InteractivePresetInfo] = &[
 ];
 
 impl InteractivePreset {
+    pub(super) fn persistent(self) -> Self {
+        if self == Self::Review {
+            Self::Default
+        } else {
+            self
+        }
+    }
     pub(super) fn all() -> impl Iterator<Item = Self> {
         INTERACTIVE_PRESET_INFOS.iter().map(|info| info.preset)
     }

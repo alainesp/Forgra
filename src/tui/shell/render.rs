@@ -482,6 +482,10 @@ impl TuiApp {
         if self.task_label_editor.is_some() {
             self.render_task_label_editor(frame, root);
         }
+        if self.review_picker.is_some() {
+            self.set_cursor_target(None);
+            self.render_review(frame, root);
+        }
         if self.branch_picker.is_some() {
             self.set_cursor_target(None);
             self.render_branch_picker(frame, root);
@@ -520,6 +524,7 @@ impl TuiApp {
         self.progress_dialog.is_some()
             || self.command_palette.is_some()
             || self.task_label_editor.is_some()
+            || self.review_picker.is_some()
             || self.branch_picker.is_some()
             || self.settings.popover.is_some()
             || self.charts.picker.is_some()

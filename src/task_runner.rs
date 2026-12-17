@@ -5702,6 +5702,7 @@ impl TaskRunner {
         } else {
             mark_step_running(store, metadata, step, run_worktree, None)?;
         }
+        send_step_started(control, store, metadata, step, run_worktree);
         if workflow_lifecycle_refresh_applies(step) {
             let preserve_refresh_edits = task_has_mutating_progress(store, metadata, graph)?;
             let apply_parent_patch_after_refresh =
@@ -15317,12 +15318,24 @@ mod tests {
         let fake = Arc::new(FakeHarnessAdapter::default());
         let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake);
 
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let waiting = runner
-            .start("single", workflow_input(&target, "test"), 1)
+            .start_controlled(
+                "single",
+                workflow_input(&target, "test"),
+                1,
+                TaskControl {
+                    event_sender: Some(sender),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
 
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(
+            |event| matches!(event, TaskEvent::StepStarted { step_id, .. } if step_id == "confirm")
+        ));
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
         assert_eq!(

@@ -17,6 +17,7 @@ use super::requests::{
 };
 use super::usage::{CodexUsageTracker, emit_usage_snapshot};
 use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
+use crate::agent_progress::Update;
 use crate::artifacts::{HarnessInvocationActual, RequestUsageRecord, StepUsageMetrics};
 use crate::codex_app_server::effort::{self, Evidence};
 use crate::codex_app_server::{
@@ -57,7 +58,7 @@ async fn report_effort_warning(
     append_stderr(request, stderr, &note).await
 }
 
-fn emit_progress(request: &HarnessRequest, update: crate::agent_progress::Update) {
+fn emit_progress(request: &HarnessRequest, update: Update) {
     if let Some(sender) = &request.execution.output.event_sender {
         let _ = sender.send(HarnessStreamEvent::Progress {
             step_id: request.step_id.clone(),
@@ -75,12 +76,13 @@ pub(super) async fn run_codex_app_server_turn(
     deadline: Option<tokio::time::Instant>,
     retained_usage: (StepUsageMetrics, Vec<RequestUsageRecord>),
 ) -> Result<CodexAppServerTurnResult> {
-    emit_progress(request, crate::agent_progress::Update::Reset);
+    emit_progress(request, Update::Reset);
     let CodexStartedTurn {
         mut client,
         thread_id,
         mut turn_id,
         mut actual_invocation,
+        progress_model,
         mut evidence,
     } = start_codex_app_server_turn(request, stderr).await?;
     let mut final_message = CodexFinalMessageTracker::default();
@@ -100,6 +102,7 @@ pub(super) async fn run_codex_app_server_turn(
             thread_id: &thread_id,
             turn_id: &mut turn_id,
             actual_invocation: &mut actual_invocation,
+            progress_model,
             evidence: &mut evidence,
             stdout,
             stderr,
@@ -168,6 +171,7 @@ struct CodexStartedTurn {
     thread_id: String,
     turn_id: String,
     actual_invocation: HarnessInvocationActual,
+    progress_model: ProgressModel,
     evidence: Evidence,
 }
 
@@ -252,6 +256,12 @@ async fn start_codex_app_server_turn(
     let turn_id = turn_id_from_start_response(&started)?;
     actual_invocation.turn_id = Some(turn_id.clone());
     let turn_selection = actual_invocation_from_turn_start(&started);
+    let progress_model = ProgressModel(
+        turn_selection
+            .model
+            .clone()
+            .or_else(|| actual_invocation.model.clone()),
+    );
     merge_turn_selection(&mut actual_invocation, turn_selection);
 
     Ok(CodexStartedTurn {
@@ -260,6 +270,7 @@ async fn start_codex_app_server_turn(
         thread_id,
         turn_id,
         actual_invocation,
+        progress_model,
     })
 }
 
@@ -283,6 +294,7 @@ struct CodexTurnRuntime<'a> {
     thread_id: &'a str,
     turn_id: &'a mut String,
     actual_invocation: &'a mut HarnessInvocationActual,
+    progress_model: ProgressModel,
     evidence: &'a mut Evidence,
     stdout: &'a mut BoundedTextTail,
     stderr: &'a mut BoundedTextTail,
@@ -521,7 +533,7 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                     let input = vec![
                         serde_json::json!({"type": "text", "text": follow_up, "text_elements": []}),
                     ];
-                    start_continuation(runtime, input).await?;
+                    start_continuation(runtime, input, Update::AnswerContinuation).await?;
                     *runtime.original_prompt = follow_up;
                     runtime.request.prompt.clone_from(runtime.original_prompt);
                     continue;
@@ -567,9 +579,12 @@ async fn handle_codex_turn_message(
             } else if runtime.rate_limited && ends_rate_limit_wait(&method, &params) {
                 runtime.set_rate_limit(None);
             }
-            if let Some(update) =
-                crate::agent_progress::codex(&method, &params, runtime.thread_id, runtime.turn_id)
-            {
+            if let Some(update) = runtime.progress_model.notification(
+                &method,
+                &params,
+                runtime.thread_id,
+                runtime.turn_id,
+            ) {
                 emit_progress(runtime.request, update);
             }
             if let Some(usage) = runtime.usage_tracker.observe_notification(&method, &params) {
@@ -584,10 +599,7 @@ async fn handle_codex_turn_message(
                 .observe_notification(&method, &params)
             {
                 if key.matches(runtime.thread_id, runtime.turn_id) {
-                    emit_progress(
-                        runtime.request,
-                        crate::agent_progress::Update::Context(None),
-                    );
+                    emit_progress(runtime.request, Update::Context(None));
                 }
                 emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
             }
@@ -596,11 +608,10 @@ async fn handle_codex_turn_message(
                 .observe(&method, &params, runtime.thread_id, runtime.turn_id);
             if method == "thread/settings/updated" {
                 let model = effective_model_from_settings(&params);
-                if model.is_some() && model != runtime.actual_invocation.model {
-                    emit_progress(
-                        runtime.request,
-                        crate::agent_progress::Update::Context(None),
-                    );
+                if runtime.progress_model.update(model.as_deref()) {
+                    emit_progress(runtime.request, Update::Context(None));
+                }
+                if model.is_some() {
                     runtime.actual_invocation.model = model.clone();
                 }
                 let service_tier = effective_service_tier_from_settings(&params);
@@ -960,10 +971,53 @@ async fn recover_codex_app_server_turn(
     runtime.request.prompt = harness_idle_recovery_continuation(runtime.request)?;
     let input = codex_turn_input(runtime.request)?;
     runtime.request.prompt = prompt_for_codex_app_server_log(runtime.request)?;
-    start_continuation(runtime, input).await
+    start_continuation(runtime, input, Update::Reset).await
 }
 
-async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value>) -> Result<()> {
+// A turn override or reroute changes the context window without changing
+// the thread model used to request the next turn.
+struct ProgressModel(Option<String>);
+
+impl ProgressModel {
+    fn update(&mut self, reported: Option<&str>) -> bool {
+        let Some(model) = reported.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if self.0.as_deref() == Some(model) {
+            return false;
+        }
+        self.0 = Some(model.to_owned());
+        true
+    }
+
+    fn continuation(&mut self, update: Update, reported: Option<&str>) -> Update {
+        if self.update(reported) {
+            Update::Reset
+        } else {
+            update
+        }
+    }
+
+    fn notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        thread: &str,
+        turn: &str,
+    ) -> Option<Update> {
+        let update = crate::agent_progress::codex(method, params, thread, turn)?;
+        if method == "model/rerouted" {
+            self.update(params["toModel"].as_str());
+        }
+        Some(update)
+    }
+}
+
+async fn start_continuation(
+    runtime: &mut CodexTurnRuntime<'_>,
+    input: Vec<Value>,
+    progress: Update,
+) -> Result<()> {
     let mut params = codex_turn_start_params(runtime.request, runtime.thread_id, input);
     effort::use_thread_model(&mut params, runtime.actual_invocation.model.as_deref());
     let started = runtime
@@ -985,13 +1039,16 @@ async fn start_continuation(runtime: &mut CodexTurnRuntime<'_>, input: Vec<Value
     *runtime.final_message = CodexFinalMessageTracker::default();
     runtime.last_activity = tokio::time::Instant::now();
     *runtime.evidence = Evidence::started(&started, runtime.thread_id);
-    emit_progress(runtime.request, crate::agent_progress::Update::Reset);
+    let selection = actual_invocation_from_turn_start(&started);
+    emit_progress(
+        runtime.request,
+        runtime
+            .progress_model
+            .continuation(progress, selection.model.as_deref()),
+    );
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);
-    merge_turn_selection(
-        runtime.actual_invocation,
-        actual_invocation_from_turn_start(&started),
-    );
+    merge_turn_selection(runtime.actual_invocation, selection);
     runtime.usage_tracker.set_context(
         runtime.actual_invocation.model.as_deref(),
         runtime.actual_invocation.service_tier.as_deref(),
@@ -1115,6 +1172,48 @@ fn effective_model_from_settings(params: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_continuation_resets_on_a_reported_model_change() {
+        use Update::{AnswerContinuation, Reset};
+        let mut model = ProgressModel(Some("a".into()));
+        for (reported, expected) in [
+            (None, AnswerContinuation),
+            (Some("b"), Reset),
+            (Some("b"), AnswerContinuation),
+            (None, AnswerContinuation),
+            (Some("a"), Reset),
+        ] {
+            assert_eq!(model.continuation(AnswerContinuation, reported), expected);
+        }
+    }
+
+    #[test]
+    fn answer_continuation_tracks_settings_and_only_current_reroutes() {
+        use Update::{AnswerContinuation, Reset};
+        let mut model = ProgressModel(Some("a".into()));
+        let settings = serde_json::json!({"threadSettings":{"model":"b"}});
+        assert!(model.update(effective_model_from_settings(&settings).as_deref()));
+        assert!(!model.update(effective_model_from_settings(&settings).as_deref()));
+        assert_eq!(
+            model.continuation(AnswerContinuation, None),
+            AnswerContinuation
+        );
+        let params = serde_json::json!({"threadId":"t","turnId":"2","fromModel":"b","toModel":"c"});
+        assert_eq!(
+            model.notification("model/rerouted", &params, "t", "1"),
+            None
+        );
+        assert_eq!(
+            model.continuation(AnswerContinuation, Some("b")),
+            AnswerContinuation
+        );
+        assert_eq!(
+            model.notification("model/rerouted", &params, "t", "2"),
+            Some(Update::Context(None))
+        );
+        assert_eq!(model.continuation(AnswerContinuation, Some("b")), Reset);
+    }
 
     #[test]
     fn service_tier_telemetry_preserves_unknown_strings_and_maps_null() {

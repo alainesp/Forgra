@@ -2129,7 +2129,16 @@ mod tests {
             request.execution.workspace.prompt_snapshot = Some(Box::new(snapshot));
             let answer = async {
                 let mut seen = vec![];
+                let mut boundaries = vec![];
+                use crate::agent_progress::Update;
                 while let Some(event) = dialogs.recv().await {
+                    if let HarnessStreamEvent::Progress {
+                        update: update @ (Update::Reset | Update::AnswerContinuation),
+                        ..
+                    } = &event
+                    {
+                        boundaries.push(update.clone());
+                    }
                     let HarnessStreamEvent::UserQuestion { batch, .. } = event else {
                         continue;
                     };
@@ -2161,6 +2170,7 @@ mod tests {
                             .unwrap();
                     }
                 }
+                assert_eq!(boundaries, [Update::Reset, Update::AnswerContinuation]);
                 seen
             };
             let (result, seen) = tokio::time::timeout(Duration::from_secs(60), async {
@@ -2497,7 +2507,9 @@ mod tests {
         let shim = HarnessCliShim::new(ShimMode::CodexAppIdleRecovery);
         let cwd = workdir(&shim);
         let codex = CodexAdapter;
-        let execution = short_idle_execution();
+        let mut execution = short_idle_execution();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        execution.output.event_sender = Some(sender);
         let idle_notes = execution.idle_recovery_notes_handle();
 
         let response = codex
@@ -2530,6 +2542,17 @@ mod tests {
         assert_eq!(shim.records().len(), 1);
         assert!(response.stderr.contains("idle recovery 1/1"));
         assert!(!response.stderr.contains("turn interrupt received"));
+        use crate::agent_progress::Update;
+        let boundaries = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                HarnessStreamEvent::Progress {
+                    update: update @ (Update::Reset | Update::AnswerContinuation),
+                    ..
+                } => Some(update),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries, [Update::Reset, Update::Reset]);
         assert!(
             response
                 .stderr

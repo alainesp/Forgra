@@ -77,7 +77,9 @@ impl Host for TestHost {
         Ok(self
             .continuation
             .take()
-            .map_or(PromptAction::Complete, PromptAction::Continue))
+            .map_or(PromptAction::Complete, |input| {
+                PromptAction::Continue(input, crate::agent_progress::Update::Reset)
+            }))
     }
 
     fn progress(&mut self, update: crate::agent_progress::Update) {

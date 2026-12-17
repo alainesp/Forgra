@@ -940,7 +940,41 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
     let text = render_to_text(&mut app, 180, 40);
     assert!(!text.contains("ETA "));
     assert!(text.contains(" ctx 63% ┘"), "{text}");
-    assert_eq!(text.matches("ctx ").count(), 1, "{text}");
+    let active = app.active_tasks.get_mut(&second_key).unwrap();
+    active.progress.entries.push(crate::agent_progress::Entry {
+        text: "Checking".into(),
+        status: crate::agent_progress::Status::Active,
+    });
+    assert!(render_to_text(&mut app, 180, 40).contains("List 0/1"));
+    app.active_tasks
+        .get_mut(&second_key)
+        .unwrap()
+        .queued_live_questions
+        .push_back(super::active_task::LiveUserQuestion {
+            step_id: "current".into(),
+            question: "Continue?".into(),
+            options: Vec::new(),
+            kind: HarnessQuestionKind::Clarification,
+        });
+    for _ in 0..2 {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 180, 40);
+        assert!(text.contains(" ctx 63% ┘"), "{text}");
+        assert!(!text.contains("List 0/1"), "{text}");
+    }
+    app.active_tasks
+        .get_mut(&second_key)
+        .unwrap()
+        .queued_live_questions
+        .clear();
+    app.recent_tasks[2].metadata.status = TaskStatus::WaitingForUser;
+    for _ in 0..2 {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 180, 40);
+        assert!(text.contains(" ctx 63% ┘"), "{text}");
+        assert!(!text.contains("List 0/1"), "{text}");
+        assert_eq!(text.matches("ctx ").count(), 1, "{text}");
+    }
     app.abort_all_active_tasks();
 }
 
@@ -21941,9 +21975,15 @@ fn continuing_active_review_checkpoint_replaces_waiting_active_task() {
     if let Some(MainTabKind::ActiveTask(tab)) = active_tab_kind_mut(&mut app) {
         tab.task_id = Some(run.metadata.id);
     }
+    let active = app.active_tasks.get_mut(&task_key).unwrap();
+    active.progress.context = Some(crate::agent_progress::Context {
+        used: 42,
+        capacity: Some(100),
+    });
     show_dashboard_for_modal(&mut app);
-    let text = render_to_text(&mut app, 100, 30);
+    let text = render_to_text(&mut app, 160, 40);
     assert!(text.contains("✓ Review passed"));
+    assert!(text.contains("ctx 42%"), "{text}");
 
     app.handle_key(
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -21954,9 +21994,11 @@ fn continuing_active_review_checkpoint_replaces_waiting_active_task() {
 
     assert!(app.error_message.is_none());
     assert!(!app.active_tasks.contains_key(&task_key));
+    assert!(!render_to_text(&mut app, 160, 40).contains("ctx 42%"));
     assert!(app.active_tasks.values().any(|active| {
         active.task_id == Some(run.metadata.id)
             && active.phase == super::scheduler::ActiveTaskPhase::Queued
+            && active.progress.context.is_none()
     }));
 }
 
@@ -23147,6 +23189,132 @@ fn promoted_queued_user_question_accepts_input_immediately() {
         "Second answer"
     );
     assert!(app.pending_user_question_dialog().is_none());
+}
+
+#[test]
+fn dashboard_context_survives_live_questions() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    use crate::harness_adapters::{HarnessQuestionKind, HarnessStreamEvent};
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    // Leave the cached task running until we simulate the worker publication.
+    app.runtime_tx = Some(app_tx.clone());
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "test",
+        "plan",
+        "Choose?",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let id = run.metadata.id;
+    run.metadata.status = TaskStatus::Running;
+    run.metadata.labels = vec!["implementation".into(), "verification".into()];
+    let key = insert_scheduler_task(&mut app, &run, super::ActiveTaskPhase::Running);
+    app.recent_tasks = vec![run];
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.active_tasks.get_mut(&key).unwrap().live_answer_sender = Some(tx);
+    let report = |app: &mut TuiApp, step: &str, update| {
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(HarnessStreamEvent::Progress {
+                step_id: step.into(),
+                update,
+            }),
+        )
+    };
+    let context = |used| {
+        Update::Context(Some(Context {
+            used,
+            capacity: Some(100),
+        }))
+    };
+    let check = |app: &mut TuiApp, reading: &str| {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(app, 160, 40);
+            assert!(text.contains(reading), "{text}");
+            if app.active_tasks[&key].pending_live_question.is_some() {
+                assert!(!text.contains("List 0/1"), "{text}");
+            }
+        }
+    };
+    report(&mut app, "plan", context(42));
+    check(&mut app, "ctx 42%");
+    for (step, kind) in [
+        ("plan", HarnessQuestionKind::Clarification),
+        ("plan", HarnessQuestionKind::Clarification),
+        ("implement", HarnessQuestionKind::AcpPermission),
+    ] {
+        if step == "implement" {
+            app.handle_task_event(
+                key,
+                TaskEvent::StepStarted {
+                    task_id: id,
+                    step_id: step.into(),
+                    worktree: None,
+                    transcript_path: None,
+                    transcript_events: Vec::new(),
+                    transcript_had_omissions: false,
+                },
+            );
+            assert!(app.active_tasks[&key].progress.context.is_none());
+            report(&mut app, step, context(42));
+        }
+        report(
+            &mut app,
+            step,
+            Update::Checklist(vec![Entry {
+                text: "Working".into(),
+                status: Status::Active,
+            }]),
+        );
+        check(&mut app, "List 0/1");
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
+                step_id: step.into(),
+                batch: HarnessUserQuestion {
+                    question: format!("Continue {step}?"),
+                    kind,
+                    options: vec![UserQuestionOption {
+                        label: "Yes".into(),
+                        description: String::new(),
+                        recommended: true,
+                    }],
+                }
+                .into(),
+            }),
+        );
+        assert_eq!(app.recent_tasks[0].metadata.status, TaskStatus::Running);
+        check(&mut app, "ctx 42%");
+        app.recent_tasks[0].metadata.status = TaskStatus::WaitingForUser;
+        check(&mut app, "ctx 42%");
+        app.handle_user_question_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        check(&mut app, "ctx 42%");
+        app.restore_dismissed_user_question(&UserQuestionKey::question(id, step));
+        check(&mut app, "ctx 42%");
+        app.handle_user_question_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        rx.try_recv().unwrap();
+        if step == "plan" {
+            report(&mut app, step, Update::AnswerContinuation);
+        }
+        app.recent_tasks[0].metadata.status = TaskStatus::Running;
+        check(&mut app, "ctx 42%");
+    }
+    report(&mut app, "implement", context(84));
+    check(&mut app, "ctx 84%");
 }
 
 #[test]

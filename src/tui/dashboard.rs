@@ -32,6 +32,7 @@ pub(in crate::tui) struct DashboardCard {
     queued_active_fallback: bool,
     aggregate_metadata: DashboardAggregateMetadata,
     running: bool,
+    waiting_for_user: bool,
     done: bool,
     actions: Vec<DashboardCardAction>,
     steps: Vec<DashboardStepSummary>,
@@ -1637,6 +1638,7 @@ impl TuiApp {
             ])
             .with_progress(self.session_progress(record.id)),
             running,
+            waiting_for_user: false,
             done,
             actions: if running {
                 vec![DashboardCardAction::Abort]
@@ -1707,6 +1709,7 @@ impl TuiApp {
                         }
                         .with_progress(Some(&active.progress)),
                         running: dashboard_active_card_running(recent),
+                        waiting_for_user: dashboard_waiting_for_user(active, recent),
                         done: false,
                         actions: self.dashboard_actions_for_active(
                             active,
@@ -1790,6 +1793,9 @@ impl TuiApp {
         let replying = self
             .ask_for_task(snapshot.display.metadata.id)
             .is_some_and(|r| r.status.is_running());
+        let active = indexes
+            .active_for_run(snapshot.display.metadata.id)
+            .map(|(_, active)| active);
         let done = !replying && feed.done(self, snapshot);
         let section = if replying {
             DashboardCardSection::Active
@@ -1837,23 +1843,20 @@ impl TuiApp {
                         snapshot.parent,
                         snapshot.display,
                         now,
-                        indexes
-                            .active_for_run(snapshot.display.metadata.id)
+                        active
                             .filter(|_| feed == DashboardTaskFeed::Dashboard)
-                            .and_then(|(_, active)| {
+                            .and_then(|active| {
                                 self.dashboard_rate_limit_metadata(active, Some(snapshot.display))
                             }),
                         indexes,
                     )
-                    .with_progress(
-                        indexes
-                            .active_for_run(snapshot.display.metadata.id)
-                            .map(|(_, active)| &active.progress)
-                            .or_else(|| {
-                                self.ask_for_task(snapshot.display.metadata.id)
-                                    .and_then(|chat| self.session_progress(chat.id))
-                            }),
-                    ),
+                    .with_progress(active.map(|active| &active.progress).or_else(|| {
+                        self.ask_for_task(snapshot.display.metadata.id)
+                            .and_then(|chat| self.session_progress(chat.id))
+                    })),
+                waiting_for_user: active.is_some_and(|active| {
+                    dashboard_waiting_for_user(active, Some(snapshot.display))
+                }),
                 running: replying || snapshot.display.metadata.status == TaskStatus::Running,
                 done,
                 actions,
@@ -2027,12 +2030,7 @@ impl TuiApp {
         if let Some(run) = run {
             actions.push(DashboardCardAction::Favorite(run.metadata.favorite));
         }
-        if !hide_resume
-            && active.task_id.is_some()
-            && (active.pending_live_question.is_some()
-                || !active.queued_live_questions.is_empty()
-                || run.is_some_and(|run| run.metadata.status == TaskStatus::WaitingForUser))
-        {
+        if !hide_resume && active.task_id.is_some() && dashboard_waiting_for_user(active, run) {
             actions.push(DashboardCardAction::Resume);
         }
         actions.push(DashboardCardAction::Abort);
@@ -3779,7 +3777,7 @@ fn dashboard_progress_label(
     width: u16,
     palette: ThemePalette,
 ) -> Option<Line<'static>> {
-    if !card.running {
+    if !card.running && !card.waiting_for_user {
         return None;
     }
 
@@ -3801,11 +3799,13 @@ fn dashboard_progress_label(
         label.make_ascii_lowercase();
         fit(Span::styled(label, ctx.style(muted, palette)))
     });
+    let show_counts = card.running && !card.waiting_for_user;
     let list = metadata
         .checklist
         .as_ref()
+        .filter(|_| show_counts)
         .and_then(|count| fit(Span::styled(format!("List {count}"), muted)));
-    let agents = if metadata.agents > 0 {
+    let agents = if show_counts && metadata.agents > 0 {
         fit(Span::styled(format!("Agents {}", metadata.agents), muted))
     } else {
         None
@@ -4571,6 +4571,12 @@ pub(super) fn compact_duration(seconds: u64) -> String {
 
 fn dashboard_active_card_running(run: Option<&RecentTask>) -> bool {
     run.is_none_or(|run| run.metadata.status == TaskStatus::Running)
+}
+
+fn dashboard_waiting_for_user(active: &ActiveTask, run: Option<&RecentTask>) -> bool {
+    active.pending_live_question.is_some()
+        || !active.queued_live_questions.is_empty()
+        || run.is_some_and(|run| run.metadata.status == TaskStatus::WaitingForUser)
 }
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -5610,6 +5616,20 @@ mod tests {
         assert_eq!(label(&card, 14).unwrap().to_string(), " List 2/5 ");
         card.running = false;
         assert!(label(&card, 80).is_none());
+        card.waiting_for_user = true;
+        assert!(label(&card, 14).is_none());
+        card.aggregate_metadata.context = None;
+        assert!(label(&card, 80).is_none());
+        card.aggregate_metadata.context = Some(Context {
+            used: 80,
+            capacity: Some(100),
+        });
+        let line = label(&card, 80).unwrap();
+        assert_eq!(line.to_string(), " ctx 80% ");
+        assert_eq!(line.spans[1].style.fg, Some(palette.warning));
+        card.running = true;
+        card.aggregate_metadata.agents = 2;
+        assert_eq!(label(&card, 80).unwrap().to_string(), " ctx 80% ");
     }
 
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {
@@ -6641,6 +6661,7 @@ mod tests {
                 2,
             ),
             running: true,
+            waiting_for_user: false,
             done: false,
             actions: Vec::new(),
             steps: Vec::new(),

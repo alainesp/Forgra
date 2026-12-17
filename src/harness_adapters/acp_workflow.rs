@@ -681,7 +681,10 @@ impl Host for WorkflowHost<'_> {
                     Some("Plan clarification".into()),
                     message.clone(),
                 ))?;
-                Ok(PromptAction::Continue(message))
+                Ok(PromptAction::Continue(
+                    message,
+                    crate::agent_progress::Update::Reset,
+                ))
             }
             plan::Reply::Question(mut question) => {
                 self.prior = None;
@@ -690,7 +693,10 @@ impl Host for WorkflowHost<'_> {
                 if let Some(live) = LiveQuestions::new(self.request) {
                     let answer = live.ask(&mut pause, question).await?;
                     self.prior = Some(pause);
-                    Ok(PromptAction::Continue(plan_continuation(&answer.answer)))
+                    Ok(PromptAction::Continue(
+                        plan_continuation(&answer.answer),
+                        crate::agent_progress::Update::AnswerContinuation,
+                    ))
                 } else {
                     pause.save_question(recovery_path(self.request), &mut question)?;
                     Ok(PromptAction::Pause(question))

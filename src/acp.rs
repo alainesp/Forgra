@@ -397,7 +397,7 @@ pub(crate) trait Host {
 
 pub(crate) enum PromptAction {
     Complete,
-    Continue(String),
+    Continue(String, crate::agent_progress::Update),
     Pause(HarnessUserQuestion),
 }
 
@@ -1115,7 +1115,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     result.question = Some(question);
                     return Ok(result);
                 }
-                PromptAction::Continue(input) => {
+                PromptAction::Continue(input, progress) => {
+                    host.progress(progress);
                     result.text.clear();
                     assistant_message = None;
                     TurnEvent::Prompt(PromptKind::Primary, input,None)
@@ -1150,7 +1151,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             TurnEvent::Prompt(kind, input, steer) => {
                 if kind == PromptKind::Primary {
                     launches.clear();
-                    host.progress(crate::agent_progress::Update::Reset);
                 }
                 let (submission, blocks) = match steer {
                     Some((id, blocks)) => (Some(id), blocks),

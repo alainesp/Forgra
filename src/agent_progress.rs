@@ -30,6 +30,7 @@ pub struct Entry {
 pub enum Update {
     Agents(Vec<Agent>),
     Reset,
+    AnswerContinuation,
     Context(Option<Context>),
     Checklist(Vec<Entry>),
 }
@@ -69,6 +70,10 @@ impl Progress {
                         self.agents.push(a);
                     }
                 }
+            }
+            Update::AnswerContinuation => {
+                self.entries.clear();
+                self.agents.clear();
             }
             Update::Reset => *self = Self::default(),
             Update::Context(value) => self.context = value,
@@ -387,6 +392,23 @@ mod tests {
         assert_eq!(progress.agents[1].status, "launched");
         assert!(progress.agents[1].role.contains("batch of 2"));
         assert!(acp_tool("", &batch).is_none());
+        progress.apply(Update::Checklist(vec![Entry {
+            status: Status::Active,
+            text: "working".into(),
+        }]));
+        let context = Some(Context {
+            used: 42,
+            capacity: Some(100),
+        });
+        progress.apply(Update::Context(context));
+        progress.apply(Update::AnswerContinuation);
+        assert_eq!(
+            progress,
+            Progress {
+                context,
+                ..Default::default()
+            }
+        );
         progress.apply(Update::Reset);
         assert_eq!(progress, Progress::default());
     }

@@ -122,7 +122,16 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     let run = runner.resume_controlled(&target, store.task_id(), control);
     let interview = async {
         let mut tokens = vec![];
+        let mut boundaries = vec![];
+        use crate::agent_progress::Update;
         while let Some(event) = dialogs.recv().await {
+            if let TaskEvent::Harness(HarnessStreamEvent::Progress {
+                update: update @ (Update::Reset | Update::AnswerContinuation),
+                ..
+            }) = &event
+            {
+                boundaries.push(update.clone());
+            }
             let TaskEvent::Harness(HarnessStreamEvent::UserQuestion { batch, .. }) = event else {
                 continue;
             };
@@ -189,6 +198,16 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
             }
             tokens.push(token);
         }
+        assert_eq!(
+            boundaries,
+            [
+                Update::Reset,
+                Update::Reset,
+                Update::AnswerContinuation,
+                Update::AnswerContinuation,
+                Update::Reset
+            ]
+        );
         Ok::<_, anyhow::Error>(tokens)
     };
     let (outcome, tokens) = tokio::time::timeout(Duration::from_secs(90), async {

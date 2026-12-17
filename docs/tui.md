@@ -228,7 +228,9 @@ When a provider reports child agents, **Subagents** lists their names, roles and
 
 Context uses the provider’s last reported window usage. The warning color starts at 80% and the critical color at 95%. Neither threshold triggers an action. Without a positive capacity, the line shows a token count such as `Ctx 42k`. Missing readings stay hidden. Some versions of Antigravity may never send a structured checklist.
 
-Readings belong to the running task or chat and survive detaching its view. A new step, attempt or turn clears both. A confirmed compaction or model change clears context until another reading arrives. An open tab keeps the final snapshot, including when a workflow switches to artifacts. Closing that tab discards the snapshot. Reopening saved output or restarting Forgra does not reconstruct it.
+While a workflow waits for an answer, permission or checkpoint approval, the Dashboard shows only the last available `ctx` reading on the progress border. Dismissing or reopening the question keeps that reading. When an answer starts another turn in the same step, the checklist and agent counts reset. Context stays visible until the provider reports fresh usage or the reading becomes invalid. Requeuing after checkpoint approval clears progress.
+
+Readings belong to the running task or chat and survive detaching its view. A new step, retry or chat turn clears progress. A confirmed compaction or model change clears context until another reading arrives. An open tab keeps the final snapshot, including when a workflow switches to artifacts. Closing that tab discards the snapshot. Reopening saved output or restarting Forgra does not reconstruct it.
 
 ## Interaction safety
 

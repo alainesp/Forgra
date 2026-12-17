@@ -10,7 +10,7 @@ use crate::rate_limits::{
     read_codex_rate_limits,
 };
 pub(super) use antigravity::AntigravityLimits;
-pub(super) use relevance::{LimitRelevance, QuotaModel};
+pub(super) use relevance::{LimitRelevance, QuotaModel, StepQuota};
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const LIMIT_STATIC_WARNING_PERCENT: f64 = 70.0;

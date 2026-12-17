@@ -301,7 +301,7 @@ impl TuiApp {
                                 profile.codex_service_tier = None;
                             }
                             profile.harness = harness;
-                            self.set_role_profile(role, profile);
+                            self.save_role_profile(role, profile, false);
                         }
                     }
                     _ => self.settings.popover = Some(SettingsPopover::Harness { selected }),
@@ -372,7 +372,7 @@ impl TuiApp {
                         ) {
                             profile.codex_service_tier = Some(speed);
                         }
-                        self.set_role_profile(role, profile);
+                        self.save_role_profile(role, profile, false);
                     }
                     _ => {
                         self.settings.popover = Some(SettingsPopover::Model {
@@ -436,7 +436,7 @@ impl TuiApp {
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
                         profile.effort = normalized_optional_value(Some(&effort));
-                        self.set_role_profile(role, profile);
+                        self.save_role_profile(role, profile, false);
                     }
                     _ => {
                         self.settings.popover = Some(SettingsPopover::Effort {
@@ -468,7 +468,7 @@ impl TuiApp {
                             let mut profile = self.settings_edit_profile(role);
                             if profile.harness.real_kind() == HarnessKind::Codex {
                                 profile.codex_service_tier = *tier;
-                                self.set_role_profile(role, profile);
+                                self.save_role_profile(role, profile, false);
                             }
                         } else {
                             self.settings.popover = Some(SettingsPopover::Speed { selected });

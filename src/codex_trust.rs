@@ -552,7 +552,8 @@ mod tests {
     }
 
     fn representative_dangerous_config() -> ForgraConfig {
-        parse_forgra_config(
+        // Reconstruct the original mapping to pin historical fingerprints.
+        let mut config = parse_forgra_config(
             r#"{
                 "harness_profiles": {
                     "alpha": {
@@ -579,13 +580,18 @@ mod tests {
                 },
                 "roles": {
                     "git": "beta",
-                    "plan": "both",
-                    "implement": "alpha",
-                    "review": "both"
+                    "plan": "both"
                 }
             }"#,
         )
-        .unwrap()
+        .unwrap();
+        config
+            .roles
+            .insert(HarnessRole::WorkflowImplement, "alpha".into());
+        config
+            .roles
+            .insert(HarnessRole::WorkflowReview, "both".into());
+        config
     }
 
     #[test]
@@ -1130,7 +1136,7 @@ mod tests {
         let before = evaluate_codex_trust(&repo_root, &config).unwrap();
         let generic = before.warnings[0].clone();
         let plan = before.role_warning(HarnessRole::WorkflowPlan).unwrap();
-        let review = before.role_warning(HarnessRole::WorkflowReview).unwrap();
+        let review = before.role_warning(HarnessRole::ReviewHigh).unwrap();
 
         trust_codex_profile(&repo_root, &config, "plan-danger").unwrap();
         let evaluation = evaluate_codex_trust(&repo_root, &config).unwrap();

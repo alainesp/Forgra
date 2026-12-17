@@ -65,6 +65,20 @@ fn finish_transcript(
 const PROMPT: &str = "workflow.plan_implement_review.difficulty";
 pub(super) use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as INVOCATION;
 
+pub(super) fn current(metadata: &TaskMetadata) -> Option<Difficulty> {
+    let plan = metadata.step("plan")?;
+    let execution = metadata.latest_step_execution("plan")?;
+    if execution.attempt != plan.attempts || plan.status != StepStatus::Completed {
+        return None;
+    }
+    match execution.difficulty.as_ref()? {
+        Progress::Classified { difficulty, reason } if valid_reason(reason.trim()) => {
+            Some(*difficulty)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn enabled(metadata: &TaskMetadata, step: &Step) -> bool {
     metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
         && step.id == "plan"
@@ -149,6 +163,16 @@ fn parse(value: &serde_json::Value) -> Result<Progress> {
     validate_json(value, &schema())?;
     let difficulty: Difficulty = serde_json::from_value(value["difficulty"].clone())?;
     let reason = value["reason"].as_str().unwrap_or_default().trim();
+    if !valid_reason(reason) {
+        bail!("expected two or three sentences");
+    }
+    Ok(Progress::Classified {
+        difficulty,
+        reason: reason.to_owned(),
+    })
+}
+
+fn valid_reason(reason: &str) -> bool {
     let sentences = reason
         .split_whitespace()
         .filter(|word| {
@@ -157,17 +181,10 @@ fn parse(value: &serde_json::Value) -> Result<Progress> {
                 && word.chars().any(char::is_alphanumeric)
         })
         .count();
-    if !(2..=3).contains(&sentences)
-        || !reason
+    (2..=3).contains(&sentences)
+        && reason
             .trim_end_matches(['"', ')', '”'])
             .ends_with(['.', '!', '?'])
-    {
-        bail!("expected two or three sentences");
-    }
-    Ok(Progress::Classified {
-        difficulty,
-        reason: reason.to_owned(),
-    })
 }
 
 // Only provider failures are advisory. Keep errors from the audit, transcript

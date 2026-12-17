@@ -25,18 +25,38 @@ pub(super) fn load_workflow_target_settings(
 
 impl WorkflowPreviewProfiles<'_> {
     pub(super) fn launch_profile(&self, step: &Step) -> HarnessProfile {
-        resolved_step_harness_profile(step, &self.options, &self.config, &self.catalog)
+        self.manual_profile(step, false)
     }
 
-    pub(super) fn inherited_model(&self, step: &Step) -> Option<String> {
+    fn manual_profile(&self, step: &Step, inherit_model: bool) -> HarnessProfile {
         let mut local = self
             .options
             .harness_override_for_step(&step.id)
             .cloned()
             .unwrap_or_default();
-        local.model = None;
+        local.role_selection = Some(crate::task_options::RoleSelection::Manual);
+        if inherit_model {
+            local.model = None;
+        }
         let options = TaskOptions::with_step_harness_overrides([(step.id.clone(), local)]);
-        resolved_step_harness_profile(step, &options, &self.config, &self.catalog).model
+        resolved_step_harness_profile(
+            step,
+            step.harness_role.map(HarnessRole::manual_profile),
+            &options,
+            &self.config,
+            &self.catalog,
+        )
+    }
+
+    pub(super) fn candidates(&self, step: &Step) -> Vec<HarnessProfile> {
+        crate::task_runner::possible_step_profiles(step, &self.options, &self.config, &self.catalog)
+            .into_iter()
+            .map(|(_, p)| p.for_display(&self.catalog))
+            .collect()
+    }
+
+    pub(super) fn inherited_model(&self, step: &Step) -> Option<String> {
+        self.manual_profile(step, true).model
     }
 
     pub(super) fn role_speed(&self, step: &Step) -> CodexServiceTier {
@@ -215,13 +235,16 @@ impl TuiApp {
             .iter()
             .map(|step| {
                 let automation = self.effective_workflow_step_automation(workflow_id, step);
-                let profile = composer_workflow_step_has_profile(step)
-                    .then(|| profiles.display_profile(step));
+                let candidates = if composer_workflow_step_has_profile(step) {
+                    profiles.candidates(step)
+                } else {
+                    Vec::new()
+                };
                 composer_workflow_node_visual(
                     step,
                     automation,
                     self.icon_mode,
-                    profile.as_ref(),
+                    &candidates,
                     density,
                 )
             })
@@ -340,6 +363,7 @@ impl TuiApp {
                     harness_overrides.push((
                         step_id.clone(),
                         StepHarnessOverride {
+                            role_selection: override_config.role_selection,
                             harness: override_config.harness,
                             model: override_config.model.clone(),
                             effort: override_config.effort.clone(),
@@ -367,7 +391,7 @@ impl TuiApp {
         if let Some(options) = &metadata.runtime_options {
             return options.clone();
         }
-        let options = self.workflow_options(&metadata.workflow_id);
+        let options = TaskOptions::default();
         if let Some(delivery) = metadata.git_delivery {
             options.with_git_delivery(delivery)
         } else {
@@ -867,10 +891,10 @@ fn composer_workflow_node_visual(
     step: &Step,
     automation: StepAutomationMode,
     icon_mode: IconMode,
-    profile: Option<&HarnessProfile>,
+    profiles: &[HarnessProfile],
     density: ComposerWorkflowLabelDensity,
 ) -> ComposerWorkflowNodeVisual {
-    let (detail, detail_segments) = composer_workflow_detail_row(step, profile, density);
+    let (detail, detail_segments) = composer_workflow_detail_row(step, profiles, density);
     let title = composer_workflow_title_row(step_display_name(&step.id));
     let style = if step.mode == StepMode::Mutating {
         WorkflowNodeStyle::Mutating
@@ -897,15 +921,15 @@ fn composer_workflow_title_row(step_id: &str) -> String {
 
 fn composer_workflow_detail_row(
     step: &Step,
-    profile: Option<&HarnessProfile>,
+    profiles: &[HarnessProfile],
     density: ComposerWorkflowLabelDensity,
 ) -> (String, Vec<ComposerWorkflowDetailSegment>) {
     match &step.kind {
-        StepKind::Harness => composer_workflow_harness_detail_row(step, profile, density),
+        StepKind::Harness => composer_workflow_harness_detail_row(step, profiles, density),
         StepKind::Tool {
             tool: ToolSpec::Git { .. },
         } if composer_workflow_step_has_profile(step) => {
-            composer_workflow_harness_detail_row(step, profile, density)
+            composer_workflow_harness_detail_row(step, profiles, density)
         }
         StepKind::Tool { tool } => (
             truncate_display_width_ascii(
@@ -931,30 +955,58 @@ pub(super) fn composer_workflow_step_has_profile(step: &Step) -> bool {
         )
 }
 
-fn composer_workflow_harness_detail_row(
+pub(super) fn workflow_profile_labels(
     step: &Step,
-    profile: Option<&HarnessProfile>,
-    density: ComposerWorkflowLabelDensity,
-) -> (String, Vec<ComposerWorkflowDetailSegment>) {
-    let profile = workflow_step_display_profile(step, profile);
-    let default = if profile.harness.real_kind() == HarnessKind::Antigravity {
+    profiles: &[HarnessProfile],
+    compact: bool,
+) -> [String; 3] {
+    let first = workflow_step_display_profile(step, profiles.first());
+    let default = if first.harness.real_kind() == HarnessKind::Antigravity {
         "Auto"
     } else {
         ""
     };
+    let mut provider = if compact {
+        composer_workflow_harness_label(first.harness)
+    } else {
+        first.harness.display_name()
+    };
+    let mut model = model_label(first.model.as_deref().unwrap_or(default));
+    let mut effort = first.effort.as_deref().unwrap_or(default).to_owned();
+    for other in profiles.iter().skip(1) {
+        if other.harness != first.harness {
+            provider = "Multiple";
+        }
+        if other.model != first.model {
+            model = "Multiple".into();
+        }
+        if !other
+            .effort
+            .as_deref()
+            .unwrap_or(default)
+            .eq_ignore_ascii_case(&effort)
+        {
+            effort = "Multiple".into();
+        }
+    }
+    if profiles.len() > 1
+        && let Some(initial) = effort.get_mut(..1)
+    {
+        initial.make_ascii_uppercase();
+    }
+    [provider.to_owned(), model, effort]
+}
+
+fn composer_workflow_harness_detail_row(
+    step: &Step,
+    profiles: &[HarnessProfile],
+    density: ComposerWorkflowLabelDensity,
+) -> (String, Vec<ComposerWorkflowDetailSegment>) {
+    let [provider, model, effort] = workflow_profile_labels(step, profiles, true);
     let all_parts = [
-        (
-            ComposerWorkflowDetailField::Harness,
-            composer_workflow_harness_label(profile.harness).to_owned(),
-        ),
-        (
-            ComposerWorkflowDetailField::Model,
-            model_label(profile.model.as_deref().unwrap_or(default)),
-        ),
-        (
-            ComposerWorkflowDetailField::Effort,
-            profile.effort.as_deref().unwrap_or(default).to_owned(),
-        ),
+        (ComposerWorkflowDetailField::Harness, provider),
+        (ComposerWorkflowDetailField::Model, model),
+        (ComposerWorkflowDetailField::Effort, effort),
     ];
     let parts = match density {
         ComposerWorkflowLabelDensity::Full | ComposerWorkflowLabelDensity::Tight => &all_parts[..],

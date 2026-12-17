@@ -49,21 +49,40 @@ impl TaskCostForecastInput {
         )
     }
 
-    fn step_harness_kind(&self, step: &StepTaskMetadata) -> Option<HarnessKind> {
-        self.metadata
+    fn step_harness_kinds(&self, step: &StepTaskMetadata) -> BTreeSet<HarnessKind> {
+        let Some(graph_step) = self
+            .metadata
             .graph
             .as_ref()
             .and_then(|graph| graph.step(&step.id))
-            .and_then(|graph_step| {
-                resolved_graph_step_harness_kind(
-                    graph_step,
-                    &self.run_options,
-                    &self.harness_config,
-                    &self.model_catalog,
-                )
+            .filter(|step| matches!(step.kind, StepKind::Harness))
+        else {
+            return step_harness_kind(step).into_iter().collect();
+        };
+        if self.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            && self.metadata.step("plan").is_some_and(|plan| {
+                !matches!(plan.status, StepStatus::Completed | StepStatus::Skipped)
             })
-            .or_else(|| step_harness_kind(step))
-            .map(HarnessKind::real_kind)
+        {
+            return crate::task_runner::possible_step_profiles(
+                graph_step,
+                &self.run_options,
+                &self.harness_config,
+                &self.model_catalog,
+            )
+            .into_iter()
+            .map(|(_, profile)| profile.harness.real_kind())
+            .collect();
+        }
+        let role = crate::task_runner::selected_role(graph_step, &self.run_options, &self.metadata);
+        let (harness, _) = crate::task_runner::resolved_step_harness_options(
+            graph_step,
+            role,
+            &self.run_options,
+            &self.harness_config,
+            &self.model_catalog,
+        );
+        BTreeSet::from([harness.real_kind()])
     }
 }
 
@@ -665,24 +684,23 @@ fn estimate_remaining_task_cost_bands(
         if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
             continue;
         }
-        let Some(harness) = input.step_harness_kind(step) else {
-            continue;
-        };
-        let progress = if matches!(
-            step.status,
-            StepStatus::Running | StepStatus::WaitingForUser
-        ) {
-            input
-                .limit_task()
-                .step_cost(step, harness, period, CostScope::Continuing(step.attempts))
-                .unwrap_or_default()
-        } else {
-            0.0
-        };
-        unfinished
-            .entry(harness)
-            .or_default()
-            .push((&step.id, progress));
+        for harness in input.step_harness_kinds(step) {
+            let progress = if matches!(
+                step.status,
+                StepStatus::Running | StepStatus::WaitingForUser
+            ) {
+                input
+                    .limit_task()
+                    .step_cost(step, harness, period, CostScope::Continuing(step.attempts))
+                    .unwrap_or_default()
+            } else {
+                0.0
+            };
+            unfinished
+                .entry(harness)
+                .or_default()
+                .push((&step.id, progress));
+        }
     }
     unfinished
         .into_iter()
@@ -775,24 +793,6 @@ fn step_harness_kind(step: &StepTaskMetadata) -> Option<HarnessKind> {
         .map(|invocation| invocation.harness)
         .or(step.harness)
         .map(HarnessKind::real_kind)
-}
-
-fn resolved_graph_step_harness_kind(
-    step: &Step,
-    run_options: &TaskOptions,
-    harness_config: &crate::harness_config::ForgraConfig,
-    model_catalog: &HarnessCatalog,
-) -> Option<HarnessKind> {
-    matches!(&step.kind, StepKind::Harness).then(|| {
-        crate::task_runner::resolved_step_harness_options(
-            step,
-            run_options,
-            harness_config,
-            model_catalog,
-        )
-        .0
-        .real_kind()
-    })
 }
 
 pub(super) fn harness_limit_display_name(harness: HarnessKind) -> &'static str {
@@ -1959,5 +1959,33 @@ mod tests {
             .expect("Codex override should warn");
 
         assert_eq!(risk.harness, HarnessKind::Codex);
+
+        // Before Plan completes, only Low can spend Codex quota.
+        let mut candidate = away_input;
+        candidate.metadata.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.into();
+        let plan = candidate.metadata.graph.as_ref().unwrap().steps()[0]
+            .clone()
+            .with_harness_role(HarnessRole::WorkflowPlan);
+        let mut implement = plan
+            .clone()
+            .with_harness_role(HarnessRole::WorkflowImplement);
+        implement.id = "implement".into();
+        candidate
+            .metadata
+            .steps
+            .push(StepTaskMetadata::pending(&implement));
+        candidate.metadata.graph = Some(WorkflowGraph::new(vec![plan, implement]).unwrap());
+        let mut agy = crate::harness_config::default_profile_for_role(HarnessRole::ImplementHigh);
+        agy.harness = HarnessKind::Antigravity;
+        candidate.run_options = TaskOptions::with_role_overrides([
+            (HarnessRole::WorkflowPlan, agy.clone()),
+            (HarnessRole::ImplementHigh, agy.clone()),
+            (HarnessRole::ImplementMedium, agy),
+        ]);
+        let risk = assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now)
+            .expect("Low implementation may use Codex");
+        assert_eq!(risk.harness, HarnessKind::Codex);
+        candidate.metadata.steps[0].status = StepStatus::Completed;
+        assert!(assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now).is_none());
     }
 }

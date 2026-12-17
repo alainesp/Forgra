@@ -77,7 +77,24 @@ pub enum HarnessRole {
     WorkflowImplement,
     #[serde(rename = "review")]
     WorkflowReview,
+    ImplementHigh,
+    ImplementMedium,
+    ImplementLow,
+    ReviewHigh,
+    ReviewMedium,
+    ReviewLow,
+
     Fast,
+}
+
+impl HarnessRole {
+    pub(crate) fn manual_profile(self) -> Self {
+        match self {
+            Self::WorkflowImplement => Self::ImplementMedium,
+            Self::WorkflowReview => Self::ReviewHigh,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

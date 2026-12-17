@@ -8107,7 +8107,7 @@ mod tests {
         let config = load_validated_forgra_config(&root).unwrap();
         let before = crate::codex_trust::evaluate_codex_trust(&root, &config).unwrap();
         let plan_warning = before.role_warning(HarnessRole::WorkflowPlan).unwrap();
-        let review_warning = before.role_warning(HarnessRole::WorkflowReview).unwrap();
+        let review_warning = before.role_warning(HarnessRole::ReviewHigh).unwrap();
         crate::codex_trust::trust_codex_profile(&root, &config, "plan-danger").unwrap();
         let evaluation = crate::codex_trust::evaluate_codex_trust(&root, &config).unwrap();
         let store = QueueStore::new(root);

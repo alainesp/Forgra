@@ -342,6 +342,7 @@ impl TuiApp {
         };
         let mut options = self
             .workflow_options(&workflow_id)
+            .without_composer_role_selections(&workflow_id)
             .with_depends_on(item.depends_on.clone())
             .with_labels(item.labels.clone());
         if let Some(source) = item.tracker_source() {

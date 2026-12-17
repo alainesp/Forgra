@@ -31,6 +31,46 @@ fn models_footer(app: &mut TuiApp, now: i64) -> Vec<String> {
 }
 
 #[test]
+fn difficulty_quota_and_preview_follow_possible_providers_without_io() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+        "roles":{"review_low":"low","implement_low":"small"},
+        "harness_profiles":{
+            "low":{"harness":"antigravity","model":"Claude Opus","effort":"High"},
+            "small":{"harness":"codex","effort":"medium"}
+        }
+    }"#,
+    );
+    let mut app = test_app(root);
+    let id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&id).unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let preview = app.composer_workflow_graph_layout(&id, &graph);
+        assert_eq!(preview.nodes[3].detail, "Multiple / Multiple / High");
+        assert_eq!(preview.nodes[1].detail, "Codex / Multiple / Multiple");
+        assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
+    }
+    app.workflow_overrides
+        .entry(id.clone())
+        .or_default()
+        .insert(
+            "review".into(),
+            WorkflowNodeOverride {
+                harness: Some(HarnessKind::Codex),
+                ..Default::default()
+            },
+        );
+    assert!(models_footer(&mut app, 100).is_empty());
+    assert_eq!(
+        app.composer_workflow_graph_layout(&id, &graph).nodes[3].detail,
+        "Codex / Astra 6.3 / high"
+    );
+}
+
+#[test]
 fn harness_limits_preview_and_cancel_without_io() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);

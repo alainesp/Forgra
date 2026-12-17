@@ -1577,7 +1577,7 @@ impl TuiApp {
                         notice_rows + 1 + 2 * onboarding.automation as usize
                     }
                     OnboardingSetupFocus::Harnesses => {
-                        body_lines.len() - 3 - onboarding.harnesses.len()
+                        body_lines.len() - 4 - onboarding.harnesses.len()
                             + onboarding.selected_harness
                     }
                     OnboardingSetupFocus::MaxActive => body_lines.len() - 3,

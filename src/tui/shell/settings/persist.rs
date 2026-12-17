@@ -35,18 +35,35 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn set_role_profile(&mut self, role: HarnessRole, profile: HarnessProfile) {
+        self.save_role_profile(role, profile, true);
+    }
+
+    pub(super) fn save_role_profile(
+        &mut self,
+        role: HarnessRole,
+        profile: HarnessProfile,
+        approval_selected: bool,
+    ) {
         if !self.ensure_workspace_owner("update settings profile") {
             return;
         }
         match update_role_profile(&self.state_dir, role, |current| {
             *current = profile;
         }) {
-            Ok(_profile) => {
+            Ok(saved) => {
                 self.invalidate_pending_project_refresh();
                 let (config, _warning) = load_forgra_config(&self.state_dir);
                 let profile_name = profile_name_for_role_or_default(&config, role);
-                let trust_result =
-                    sync_codex_profile_trust(&self.state_dir, &config, &profile_name);
+                // A model or effort edit must never acknowledge a newly expanded
+                // Full Access mapping. Only the approval picker grants trust.
+                let trust_result = if !approval_selected
+                    && saved.harness == HarnessKind::Codex
+                    && saved.approval_policy == Some(ApprovalPolicy::FullAccess)
+                {
+                    Ok(())
+                } else {
+                    sync_codex_profile_trust(&self.state_dir, &config, &profile_name)
+                };
                 self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
                 self.forgra_config = config;
                 match trust_result {

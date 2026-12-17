@@ -112,7 +112,17 @@ Execution metadata links explanations by request UUID and classification by invo
 
 ### Plan difficulty
 
-After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. The advisory rating leaves Implement and Review routing unchanged.
+After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. Classification also runs when both steps use Manual role selection.
+
+By default Implement and Review independently select profiles from the accepted Plan attempt. A revision replaces the previous rating. Missing, invalid, skipped or unavailable results use the configured High profiles without adding a rating.
+
+| Plan rating | Implement role | Codex default | Review role | Codex default |
+| --- | --- | --- | --- | --- |
+| High or unavailable | `implement_high` | Astra 6.3 High | `review_high` | Astra 6.3 High |
+| Medium | `implement_medium` | Astra 6.3 Medium | `review_medium` | Astra 6.3 High |
+| Low | `implement_low` | Sol 6.2 High | `review_low` | Astra 6.3 High |
+
+This applies to CLI, tracker and automation launches and existing tasks. Start, resume and retry read current project profiles while retaining the task’s graph, frozen prompts and saved [composer choices](tui.md#composer-workflows). Each invocation records its effective role and settings. Before a launch with images, Forgra checks all automatic candidates and each Manual selection for known incompatibilities. The selected model is checked again during execution.
 
 Each Plan execution stores classification progress and, on success, a high, medium or low rating with a short explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer, unexpected question or ordinary provider failure produces a warning and no badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
 
@@ -228,7 +238,7 @@ Use `{{#if review_all_findings_selected}}…{{/if}}` for complete, nonempty sele
 
 Numbered rework history keeps the complete original review and, for filtered rework, the selected zero-based indices in the original array. Resume and retry use the recorded selection. A later Review examines the work afresh and can report skipped issues again.
 
-Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Implement runs with its configured harness, permissions, and approval rules. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review.
+Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Tests and Review repairs keep the selected Implement role and use its effort as the baseline. An explicit Manual effort stays pinned unless you choose a different effort for that repair. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review.
 
 #### Review repair effort
 

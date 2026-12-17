@@ -254,6 +254,7 @@ pub(super) type WorkflowGitDelivery = BTreeMap<String, TaskDeliveryOptions>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct WorkflowNodeOverride {
+    pub(super) role_selection: Option<crate::task_options::RoleSelection>,
     pub(super) harness: Option<HarnessKind>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
@@ -266,7 +267,8 @@ pub(super) struct WorkflowNodeOverride {
 
 impl WorkflowNodeOverride {
     pub(super) fn has_harness_override(&self) -> bool {
-        self.harness.is_some()
+        self.role_selection.is_some()
+            || self.harness.is_some()
             || self.model.is_some()
             || self.effort.is_some()
             || self.codex_service_tier.is_some()
@@ -894,6 +896,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
                         (
                             step_id,
                             WorkflowNodeOverride {
+                                role_selection: node.role_selection,
                                 harness: node.harness,
                                 model: node.model,
                                 effort: node.effort,
@@ -1248,6 +1251,9 @@ fn workflow_overrides_config_value(overrides: &WorkflowOverrides) -> serde_json:
                 continue;
             }
             let mut value = serde_json::Map::new();
+            if let Some(mode) = override_config.role_selection {
+                value.insert("role_selection".into(), serde_json::json!(mode));
+            }
             if let Some(harness) = override_config.harness {
                 value.insert(
                     "harness".to_owned(),

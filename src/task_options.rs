@@ -11,9 +11,18 @@ use crate::workflows::types::{
     HarnessKind, HarnessRole, Step, StepAutomationMode, TaskAutomationMode,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleSelection {
+    ByDifficulty,
+    Manual,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepHarnessOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_selection: Option<RoleSelection>,
     pub harness: Option<HarnessKind>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -25,8 +34,16 @@ pub struct StepHarnessOverride {
 }
 
 impl StepHarnessOverride {
+    pub(crate) fn manual(&self) -> bool {
+        self.role_selection.map_or_else(
+            || self.harness.is_some() || self.model.is_some() || self.effort.is_some(),
+            |mode| mode == RoleSelection::Manual,
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.harness.is_none()
+        self.role_selection.is_none()
+            && self.harness.is_none()
             && self.model.is_none()
             && self.effort.is_none()
             && self.codex_service_tier.is_none()
@@ -206,6 +223,23 @@ impl TaskOptions {
             options.role_overrides = role_overrides;
         }
         options
+    }
+
+    pub(crate) fn without_composer_role_selections(mut self, workflow: &str) -> Self {
+        if workflow == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            self.step_harness_overrides.retain(|id, node| {
+                if matches!(id.as_str(), "implement" | "review") {
+                    node.role_selection = None;
+                    node.harness = None;
+                    node.model = None;
+                    node.effort = None;
+                    node.codex_service_tier = None;
+                    node.approval_policy = None;
+                }
+                !node.is_empty()
+            });
+        }
+        self
     }
 
     pub fn harness_override_for_step(&self, step_id: &str) -> Option<&StepHarnessOverride> {

@@ -1496,6 +1496,23 @@ impl TuiApp {
         }
         if self
             .layout
+            .role_panels
+            .iter()
+            .any(|&area| point_in_rect(column, row, area))
+        {
+            if self.settings.popover.is_none() {
+                let last = settings_roles().len().saturating_sub(1);
+                let index = match self.settings.selection {
+                    SettingsSelection::Role(index) if delta > 0 => (index + 1).min(last),
+                    SettingsSelection::Role(index) => index.saturating_sub(1),
+                    SettingsSelection::Action(_) => last,
+                };
+                self.settings.selection = SettingsSelection::Role(index);
+            }
+            return;
+        }
+        if self
+            .layout
             .preference_panels
             .iter()
             .any(|&area| point_in_rect(column, row, area))

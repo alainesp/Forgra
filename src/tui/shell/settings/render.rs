@@ -13,7 +13,21 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .min(width.saturating_sub(5))
 }
 
+const DIFFICULTY_HEADING: usize = 4;
+
+fn role_row(index: usize) -> usize {
+    index + usize::from(index >= DIFFICULTY_HEADING)
+}
+
 impl TuiApp {
+    fn role_scroll(&self, height: u16) -> usize {
+        let selected = self
+            .settings
+            .selection
+            .selected_role_index(settings_roles().len());
+        (role_row(selected) + 1).saturating_sub(usize::from(height.saturating_sub(3)))
+    }
+
     fn settings_approval_label_for_role(
         &self,
         role: HarnessRole,
@@ -67,15 +81,16 @@ impl TuiApp {
         let content = settings_chunks[1];
         let table_height = settings_roles()
             .len()
-            .saturating_add(3)
+            .saturating_add(4)
             .min(usize::from(u16::MAX)) as u16;
-        // Keep the role table intact until a selected preference needs room
-        // for its heading, controls and borders.
-        let table_height = if self.settings.selection.is_role() {
-            table_height.min(content.height)
+        // Keep Preferences reachable by mouse while the role table scrolls.
+        let preferences = (PREFERENCES.len() as u16 + 2).min(content.height.saturating_sub(9));
+        let reserved = if self.settings.selection.is_role() {
+            preferences
         } else {
-            table_height.min(content.height.saturating_sub(5))
+            preferences.max(5)
         };
+        let table_height = table_height.min(content.height.saturating_sub(reserved));
         let action_height = (PREFERENCES.len() as u16 + 2).min(content.height - table_height);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -85,7 +100,7 @@ impl TuiApp {
                 Constraint::Length(content.height.saturating_sub(table_height + action_height)),
             ])
             .split(content);
-        let rows = settings_roles()
+        let mut rows = settings_roles()
             .iter()
             .enumerate()
             .map(|(index, info)| {
@@ -137,6 +152,11 @@ impl TuiApp {
                 ])
             })
             .collect::<Vec<_>>();
+        rows.insert(
+            DIFFICULTY_HEADING,
+            Row::new(["Plan difficulty"]).style(Style::default().add_modifier(Modifier::BOLD)),
+        );
+        let rows = rows.into_iter().skip(self.role_scroll(chunks[0].height));
         let header = Row::new(["Role", "Harness", "Model", "Effort", "Speed", "Approval"])
             .style(Style::default().add_modifier(Modifier::BOLD));
         let table = Table::new(
@@ -149,6 +169,7 @@ impl TuiApp {
             pane_focused,
             self.palette,
         ));
+        self.layout.role_panels.push(chunks[0]);
         self.push_settings_cell_hits(chunks[0], pane_id, tab_id);
         frame.render_widget(table, chunks[0]);
 
@@ -340,7 +361,10 @@ impl TuiApp {
             .constraints(settings_table_columns(inner.width))
             .split(inner);
         for role_index in 0..settings_roles().len() {
-            let y = inner.y.saturating_add(1).saturating_add(role_index as u16);
+            let Some(row) = role_row(role_index).checked_sub(self.role_scroll(area.height)) else {
+                continue;
+            };
+            let y = inner.y.saturating_add(1).saturating_add(row as u16);
             if y >= inner.y.saturating_add(inner.height) {
                 break;
             }

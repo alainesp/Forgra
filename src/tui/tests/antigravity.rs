@@ -543,6 +543,7 @@ impl Picker {
                     .harness_options();
                 let (_, launched) = crate::task_runner::resolved_step_harness_options(
                     step,
+                    step.harness_role,
                     &app.workflow_options("ask"),
                     &app.forgra_config,
                     &app.model_catalog,

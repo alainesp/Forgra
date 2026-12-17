@@ -378,25 +378,104 @@ fn record_retry_attempt(
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
+/// The graph keeps its structural roles. Only the invocation and its previews
+/// use a difficulty profile. A manual step inherits any missing fields from
+/// the same profile as its chat preset.
+pub(crate) fn automatic_roles(step: &Step, options: &TaskOptions) -> Option<[HarnessRole; 3]> {
+    if options
+        .harness_override_for_step(&step.id)
+        .is_some_and(StepHarnessOverride::manual)
+        || step
+            .harness_role
+            .is_some_and(|role| options.role_override(role).is_some())
+    {
+        return None;
+    }
+    crate::harness_config::DIFFICULTY_ROLES
+        .into_iter()
+        .find_map(|(role, family)| (Some(role) == step.harness_role).then_some(family))
+}
+
+pub(crate) fn selected_role(
+    step: &Step,
+    options: &TaskOptions,
+    meta: &TaskMetadata,
+) -> Option<HarnessRole> {
+    use crate::artifacts::Difficulty;
+    if meta.workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+        return step.harness_role;
+    }
+    let Some([high, medium, low]) = automatic_roles(step, options) else {
+        return step.harness_role.map(HarnessRole::manual_profile);
+    };
+    Some(match difficulty::current(meta) {
+        Some(Difficulty::Low) => low,
+        Some(Difficulty::Medium) => medium,
+        _ => high,
+    })
+}
+
+pub(crate) fn possible_step_profiles(
+    step: &Step,
+    options: &TaskOptions,
+    config: &ForgraConfig,
+    catalog: &HarnessCatalog,
+) -> Vec<(Option<HarnessRole>, HarnessProfile)> {
+    let resolve = |role| {
+        (
+            role,
+            resolved_step_harness_profile(step, role, options, config, catalog),
+        )
+    };
+    match automatic_roles(step, options) {
+        Some(roles) => roles.into_iter().map(|role| resolve(Some(role))).collect(),
+        None => vec![resolve(step.harness_role.map(HarnessRole::manual_profile))],
+    }
+}
+
 pub(crate) fn resolved_step_harness_options(
     step: &Step,
+    role: Option<HarnessRole>,
     run_options: &TaskOptions,
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> (HarnessKind, HarnessOptions) {
-    let profile = resolved_step_harness_profile(step, run_options, config, catalog);
+    let profile = resolved_step_harness_profile(step, role, run_options, config, catalog);
     (profile.harness, profile.harness_options())
 }
 
 pub(crate) fn resolved_step_harness_profile(
     step: &Step,
+    profile_role: Option<HarnessRole>,
     run_options: &TaskOptions,
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> HarnessProfile {
-    let profile_role = step.harness_role;
+    use crate::harness_adapters::ApprovalPolicy;
+
+    let difficulty_step = matches!(
+        step.harness_role,
+        Some(HarnessRole::WorkflowImplement | HarnessRole::WorkflowReview)
+    );
     let mut profile = profile_role
-        .map(|role| configured_role_profile(role, run_options, config))
+        .map(|role| {
+            let profile = configured_role_profile(role, run_options, config);
+            let Some(legacy) = step
+                .harness_role
+                .filter(|original| *original != role)
+                .and_then(|original| run_options.role_override(original))
+            else {
+                return profile;
+            };
+            // A legacy provider-only selection can inherit the Manual model
+            // and effort only when the providers match.
+            let mut saved = legacy.clone();
+            if saved.model.is_none() && saved.harness.real_kind() == profile.harness.real_kind() {
+                saved.model = profile.model;
+                saved.effort = saved.effort.or(profile.effort);
+            }
+            saved
+        })
         .unwrap_or_else(|| HarnessProfile {
             harness: step.harness,
             model: None,
@@ -406,7 +485,29 @@ pub(crate) fn resolved_step_harness_profile(
             approval_policy: None,
         });
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
-        profile.apply_step_model_settings(explicit.harness, &explicit.model, &explicit.effort);
+        if explicit.manual() {
+            let previous = profile.harness.real_kind();
+            profile.apply_step_model_settings(explicit.harness, &explicit.model, &explicit.effort);
+            // The repository trust gate evaluated the original provider only.
+            if previous != HarnessKind::Codex
+                && profile.harness.real_kind() == HarnessKind::Codex
+                && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
+            {
+                profile.approval_policy = Some(ApprovalPolicy::AskUser);
+            }
+            if difficulty_step
+                && profile.harness.real_kind() == HarnessKind::Codex
+                && explicit.effort.is_none()
+                && let (Some(model), Some(effort)) = (&explicit.model, &profile.effort)
+                && let Some(levels) = catalog.efforts_for_model(profile.harness, model)
+                && !levels.is_empty()
+                && !levels
+                    .iter()
+                    .any(|level| level.eq_ignore_ascii_case(effort))
+            {
+                profile.effort = None;
+            }
+        }
         if let Some(service_tier) = explicit.codex_service_tier {
             profile.codex_service_tier = Some(service_tier);
         }
@@ -418,8 +519,14 @@ pub(crate) fn resolved_step_harness_profile(
         }
     }
     let mut profile = effective_profile_from_base(catalog, profile_role, profile);
+    if difficulty_step
+        && let Some(speed) = profile.codex_service_tier
+        && let Some(compatible) = catalog.speed_downgrade(profile.model.as_deref(), speed)
+    {
+        profile.codex_service_tier = Some(compatible);
+    }
     if run_options.diagnostic.is_some() {
-        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
+        use crate::harness_adapters::CodexSandboxMode;
         profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
         if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
             profile.approval_policy = Some(ApprovalPolicy::Auto);
@@ -496,12 +603,28 @@ fn reconcile_pinned_skill_sources(
         if !step_emits_harness_request_with_skill(step) {
             continue;
         }
-        let (harness, _) =
-            resolved_step_harness_options(step, run_options, harness_config, catalog);
-        if !matches!(
-            harness.real_kind(),
-            HarnessKind::Codex | HarnessKind::FakeCodex
-        ) {
+        // Pin before mutation if Plan could route this step to Codex.
+        let needs_codex = if metadata
+            .step("plan")
+            .is_some_and(|plan| plan.status != StepStatus::Completed)
+            || retry_step == Some("plan")
+        {
+            possible_step_profiles(step, run_options, harness_config, catalog)
+                .iter()
+                .any(|(_, p)| p.harness.real_kind() == HarnessKind::Codex)
+        } else {
+            resolved_step_harness_profile(
+                step,
+                selected_role(step, run_options, metadata),
+                run_options,
+                harness_config,
+                catalog,
+            )
+            .harness
+            .real_kind()
+                == HarnessKind::Codex
+        };
+        if !needs_codex {
             continue;
         }
 
@@ -604,11 +727,29 @@ impl GraphExecutionSettings {
         &self,
         mut options: TaskOptions,
         metadata: &mut TaskMetadata,
+        graph: &WorkflowGraph,
     ) -> Result<TaskOptions> {
         options.review_minimum = self.harness_config.review.minimum_impact;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
+        self.validate_images(metadata, graph, &options)?;
         options.apply_to_fresh_metadata(metadata)?;
         Ok(options)
+    }
+
+    fn validate_images(
+        &self,
+        metadata: &TaskMetadata,
+        graph: &WorkflowGraph,
+        options: &TaskOptions,
+    ) -> Result<()> {
+        if metadata
+            .input
+            .as_ref()
+            .is_some_and(|input| !input.image_attachments.is_empty())
+        {
+            validate_image_profiles(graph, options, &self.harness_config, &self.model_catalog)?;
+        }
+        Ok(())
     }
 }
 
@@ -638,20 +779,37 @@ pub(crate) fn validate_workflow_image_input(
 ) -> Result<()> {
     let repo = GitRepo::require(target)?;
     let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
+    validate_image_profiles(
+        graph,
+        options,
+        &settings.harness_config,
+        &settings.model_catalog,
+    )
+}
+
+fn validate_image_profiles(
+    graph: &WorkflowGraph,
+    options: &TaskOptions,
+    config: &ForgraConfig,
+    catalog: &HarnessCatalog,
+) -> Result<()> {
+    let mut errors = Vec::new();
     for step in graph
         .steps()
         .iter()
         .filter(|step| matches!(step.kind, StepKind::Harness))
     {
-        let (harness, harness_options) = resolved_step_harness_options(
-            step,
-            options,
-            &settings.harness_config,
-            &settings.model_catalog,
-        );
-        settings
-            .model_catalog
-            .validate_image_input(harness, harness_options.model.as_deref())?;
+        for (role, profile) in possible_step_profiles(step, options, config, catalog) {
+            if let Err(error) =
+                catalog.validate_image_input(profile.harness, profile.model.as_deref())
+            {
+                let name = role.map(crate::harness_config::role_id).unwrap_or(&step.id);
+                errors.push(format!("{name}: {error:#}"));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
     }
     Ok(())
 }
@@ -1846,7 +2004,7 @@ impl TaskRunner {
             jobs.max(1),
         );
         capture_prompt_snapshot(&mut metadata, &graph)?;
-        let options = settings.snapshot_options(options, &mut metadata)?;
+        let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(&repo_root, &target, metadata.id, &metadata.depends_on)?;
         metadata.steps = graph
             .steps()
@@ -1932,7 +2090,7 @@ impl TaskRunner {
             jobs.max(1),
         );
         capture_prompt_snapshot(&mut metadata, &graph)?;
-        let options = settings.snapshot_options(options, &mut metadata)?;
+        let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(&repo.root, &target, metadata.id, &metadata.depends_on)?;
         metadata.steps = graph
             .steps()
@@ -2119,7 +2277,7 @@ impl TaskRunner {
             jobs.max(1),
         );
         capture_prompt_snapshot(&mut metadata, &graph)?;
-        let options = settings.snapshot_options(options, &mut metadata)?;
+        let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(&storage_base, &target, metadata.id, &metadata.depends_on)?;
         metadata.steps = graph
             .steps()
@@ -2178,7 +2336,7 @@ impl TaskRunner {
         metadata.kind = TaskKind::Workflow;
         metadata.jobs = jobs.max(1);
         capture_prompt_snapshot(&mut metadata, &graph)?;
-        let options = settings.snapshot_options(options, &mut metadata)?;
+        let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(
             &storage_base,
             &metadata.target,
@@ -2261,6 +2419,7 @@ impl TaskRunner {
             );
         }
         let settings = load_graph_execution_settings(&repo.root, base)?;
+        settings.validate_images(&metadata, &graph, &run_options)?;
         if metadata.status == TaskStatus::Backlog {
             store.set_task_status(&mut metadata, TaskStatus::Queued)?;
         }
@@ -3014,8 +3173,10 @@ impl TaskRunner {
         options: &mut GraphExecutionOptions,
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
+        let role = selected_role(step, &options.run_options, metadata);
         let (harness, mut harness_options) = resolved_step_harness_options(
             step,
+            role,
             &options.run_options,
             &options.harness_config,
             &options.model_catalog,
@@ -3132,7 +3293,7 @@ impl TaskRunner {
             self.stop_if_provider_rate_limited(
                 ProviderRateLimitRequest {
                     harness,
-                    harness_role: step.harness_role,
+                    harness_role: role,
                     step_id: step.id.clone(),
                     cwd: cwd.clone(),
                     codex_process_owner: options.codex_process_owner.clone(),
@@ -3184,13 +3345,7 @@ impl TaskRunner {
                     exec.review_effort = Some(Box::new(decision));
                     store.write_runtime_metadata_preserving_user_fields(metadata)?;
                 }
-                record_codex_trust_warning_for_role(
-                    store,
-                    metadata,
-                    &step.id,
-                    step.harness_role,
-                    options,
-                )?;
+                record_codex_trust_warning_for_role(store, metadata, &step.id, role, options)?;
                 send_step_started(control, store, metadata, step, run_worktree);
                 step_started = true;
             }
@@ -3339,7 +3494,7 @@ impl TaskRunner {
             }
             let mut request = HarnessRequest {
                 harness,
-                harness_role: step.harness_role,
+                harness_role: role,
                 step_id: step.id.clone(),
                 skill: skill.clone(),
                 skill_source: skill
@@ -5734,6 +5889,7 @@ impl TaskRunner {
     ) -> Result<Option<CommitMessage>> {
         let (harness, harness_options) = resolved_step_harness_options(
             step,
+            step.harness_role,
             &options.run_options,
             &options.harness_config,
             &options.model_catalog,
@@ -16215,6 +16371,13 @@ mod tests {
             assert_eq!(revised.status, TaskStatus::WaitingForUser);
             let metadata = store.read_metadata().unwrap();
             assert_eq!(metadata.step_executions.len(), 2);
+            accept_plan_approval(&target, outcome.task_id, "plan").unwrap();
+            let accepted = store.read_metadata().unwrap();
+            let step = accepted.graph.as_ref().unwrap().step("implement").unwrap();
+            assert_eq!(
+                selected_role(step, accepted.runtime_options.as_ref().unwrap(), &accepted),
+                Some(HarnessRole::ImplementHigh)
+            );
             assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 4);
             assert!(!metadata.step("plan").unwrap().warnings.is_empty());
             assert_eq!(
@@ -16260,6 +16423,18 @@ mod tests {
                 .unwrap()
                 .get("difficulty")
                 .is_none()
+        );
+        accept_plan_approval(&target, prepared.task_id, "plan").unwrap();
+        let meta = store.read_metadata().unwrap();
+        let graph = meta.graph.as_ref().unwrap();
+        let opts = meta.runtime_options.as_ref().unwrap();
+        assert_eq!(
+            selected_role(graph.step("implement").unwrap(), opts, &meta),
+            Some(HarnessRole::ImplementHigh)
+        );
+        assert_eq!(
+            selected_role(graph.step("review").unwrap(), opts, &meta),
+            Some(HarnessRole::ReviewHigh)
         );
     }
 
@@ -16469,6 +16644,362 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn difficulty_prepared_images_recheck_changed_review_profile_before_plan() {
+        let (_temp, target) = temp_git_repo();
+        let source = forgra_root(&target).join("tmp/composer-attachments/test/source.png");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"png-bytes").unwrap();
+        let mut input = workflow_input(&target, "inspect");
+        input.image_attachments.push(HarnessImageAttachment {
+            name: "source.png".into(),
+            path: source,
+            mime_type: "image/png".into(),
+            width: 10,
+            height: 12,
+            size_bytes: 9,
+        });
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::text("Inspect the image".into())],
+        )]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let prepared = runner
+            .prepare_start_with_options("plan_implement_review", input, 1, TaskOptions::default())
+            .unwrap();
+        let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+            {"value":"vision","input_modalities":["text","image"]},
+            {"value":"limited","input_modalities":["text"]}
+        ]}}}))
+        .unwrap();
+        crate::harness_catalog::save_tui_model_catalog(&target, &catalog).unwrap();
+        crate::harness_config::update_role_profile(&target, HarnessRole::ReviewLow, |p| {
+            p.model = Some("limited".into());
+        })
+        .unwrap();
+        let error = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("review_low: Codex model 'limited'")
+        );
+        assert!(fake.calls().is_empty());
+        crate::harness_config::update_role_profile(&target, HarnessRole::ReviewLow, |p| {
+            p.model = Some("vision".into());
+        })
+        .unwrap();
+        runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await
+            .unwrap();
+        assert_eq!(fake.calls()[0], "plan");
+    }
+
+    #[test]
+    fn difficulty_manual_codex_switch_requires_explicit_full_access() {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_role_profile(&target, HarnessRole::ImplementMedium, |p| {
+            p.harness = HarnessKind::Antigravity;
+            p.approval_policy = Some(ApprovalPolicy::FullAccess);
+        })
+        .unwrap();
+        let settings = load_graph_execution_settings(&target, &target).unwrap();
+        let graph = crate::workflows::built_in_registry()
+            .unwrap()
+            .require("plan_implement_review")
+            .unwrap()
+            .graph(&workflow_input(&target, "test"))
+            .unwrap();
+        let resolve = |harness, approval_policy| {
+            let options = TaskOptions::with_step_harness_overrides([(
+                "implement".into(),
+                StepHarnessOverride {
+                    harness: Some(harness),
+                    approval_policy,
+                    ..Default::default()
+                },
+            )]);
+            resolved_step_harness_profile(
+                graph.step("implement").unwrap(),
+                Some(HarnessRole::ImplementMedium),
+                &options,
+                &settings.harness_config,
+                &settings.model_catalog,
+            )
+            .approval_policy
+        };
+        assert_eq!(
+            resolve(HarnessKind::Codex, None),
+            Some(ApprovalPolicy::AskUser)
+        );
+        let full = Some(ApprovalPolicy::FullAccess);
+        assert_eq!(resolve(HarnessKind::Antigravity, None), full);
+        assert_eq!(resolve(HarnessKind::Codex, full), full);
+    }
+
+    #[tokio::test]
+    async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
+        use HarnessRole::*;
+        for (rating, implement, review, model, effort) in [
+            ("high", ImplementHigh, ReviewHigh, "gpt-6.3-astra", "high"),
+            (
+                "medium",
+                ImplementMedium,
+                ReviewMedium,
+                "gpt-6.3-astra",
+                "medium",
+            ),
+            ("low", ImplementLow, ReviewLow, "gpt-6.2-sol", "high"),
+        ] {
+            let (_temp, target) = temp_git_repo();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+                (
+                    "plan_difficulty".into(),
+                    vec![FakeAction::json(
+                        json!({"difficulty":rating,"reason":"Edit a file. Verify it."}),
+                    )],
+                ),
+                (
+                    "implement".into(),
+                    vec![implementation_edit("new.txt", "added")],
+                ),
+                (
+                    "review".into(),
+                    vec![
+                        FakeAction::json(json!({"blockers":[]})),
+                        FakeAction::json(json!({"blockers":[]})),
+                    ],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = TaskOptions::with_step_harness_overrides([(
+                "implement".into(),
+                StepHarnessOverride {
+                    role_selection: Some(crate::task_options::RoleSelection::ByDifficulty),
+                    harness: Some(HarnessKind::Antigravity),
+                    effort: Some("low".into()),
+                    ..Default::default()
+                },
+            )])
+            .with_step_automation_overrides([("implement".into(), StepAutomationMode::Automatic)]);
+            let outcome = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    options,
+                )
+                .await
+                .unwrap();
+            let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+            accept_plan_approval(&target, outcome.task_id, "plan").unwrap();
+            crate::harness_config::update_role_profile(&target, review, |p| {
+                p.harness = HarnessKind::Antigravity
+            })
+            .unwrap();
+            runner.resume(&target, outcome.task_id).await.unwrap();
+            assert_eq!(
+                fake.calls(),
+                ["plan", "plan_difficulty", "implement", "review"]
+            );
+            let audit = store.read_harness_invocations("implement").unwrap();
+            assert_eq!(audit[0].role, Some(implement));
+            assert_eq!(audit[0].requested_model.as_deref(), Some(model));
+            assert_eq!(audit[0].requested_effort.as_deref(), Some(effort));
+            let audit = store.read_harness_invocations("review").unwrap();
+            assert_eq!(audit[0].role, Some(review));
+            assert_eq!(audit[0].harness, HarnessKind::Antigravity);
+            if rating == "low" {
+                crate::harness_config::update_role_profile(&target, review, |p| {
+                    p.harness = HarnessKind::Codex;
+                    p.model = Some("retry-model".into());
+                })
+                .unwrap();
+                runner
+                    .retry_step(&target, outcome.task_id, "review")
+                    .await
+                    .unwrap();
+                let retried = store.read_harness_invocations("review").unwrap();
+                assert_eq!(retried[0].harness, HarnessKind::Antigravity);
+                assert_eq!(retried[1].role, Some(ReviewLow));
+                assert_eq!(retried[1].requested_model.as_deref(), Some("retry-model"));
+            }
+            let meta = store.read_metadata().unwrap();
+            let graph = meta.graph.as_ref().unwrap();
+            if rating == "low" {
+                let legacy = TaskOptions::with_role_overrides([(
+                    WorkflowImplement,
+                    crate::harness_config::default_profile_for_role(WorkflowImplement),
+                )]);
+                let step = graph.step("implement").unwrap();
+                let role = selected_role(step, &legacy, &meta);
+                assert_eq!(role, Some(ImplementMedium));
+                let config = crate::harness_config::parse_forgra_config(
+                    r#"{"harness_profiles":{"custom":{"harness":"codex","model":"custom-model","effort":"low"}},
+                        "roles":{"implement_medium":"custom"}}"#,
+                )
+                .unwrap();
+                let profiles =
+                    possible_step_profiles(step, &legacy, &config, &HarnessCatalog::default());
+                assert_eq!(profiles.len(), 1);
+                assert_eq!(profiles[0].1.model.as_deref(), Some("custom-model"));
+                assert_eq!(profiles[0].1.effort.as_deref(), Some("low"));
+                assert_eq!(
+                    selected_role(graph.step("review").unwrap(), &legacy, &meta),
+                    Some(ReviewLow)
+                );
+            }
+            assert_eq!(
+                graph.step("implement").unwrap().harness_role,
+                Some(WorkflowImplement)
+            );
+            assert_eq!(
+                graph.step("review").unwrap().harness_role,
+                Some(WorkflowReview)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn difficulty_routing_survives_tests_and_review_repairs() {
+        for (model, effort, manual_review, efforts) in [
+            (None, None, false, ["high", "high", "xhigh"]),
+            (
+                Some("gpt-6.3-astra"),
+                None,
+                false,
+                ["medium", "medium", "high"],
+            ),
+            (None, Some("low"), false, ["low"; 3]),
+            (None, Some("low"), true, ["low"; 3]),
+        ] {
+            let (_temp, target) = temp_git_repo();
+            crate::harness_config::update_review_effort(
+                &target,
+                crate::harness_config::ReviewReworkEffort::AlwaysHigher,
+            )
+            .unwrap();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+                (
+                    "plan_difficulty".into(),
+                    vec![FakeAction::json(
+                        json!({"difficulty":"low","reason":"Edit a file. Verify it."}),
+                    )],
+                ),
+                (
+                    "implement".into(),
+                    vec![
+                        implementation_edit("new.txt", "added"),
+                        implementation_edit("new.txt", "tests fixed"),
+                        implementation_edit("new.txt", "review fixed"),
+                    ],
+                ),
+                (
+                    "review".into(),
+                    vec![
+                        FakeAction::json(
+                            json!({"blockers":[{"impact":"high","issue":"Fix new.txt"}]}),
+                        ),
+                        FakeAction::json(json!({"blockers":[]})),
+                    ],
+                ),
+                (
+                    "git".into(),
+                    vec![FakeAction::json(commit_message_value("Apply edits"))],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = TaskOptions::with_runtime_overrides(
+                [
+                    (
+                        "implement".into(),
+                        StepHarnessOverride {
+                            model: model.map(str::to_owned),
+                            effort: effort.map(str::to_owned),
+                            approval_policy: Some(crate::harness_adapters::ApprovalPolicy::Auto),
+                            codex_service_tier: Some(
+                                crate::harness_adapters::CodexServiceTierOverride::Fast,
+                            ),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "review".into(),
+                        StepHarnessOverride {
+                            model: manual_review.then(|| "manual-model".into()),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+                [("tests".into(), vec![flaky_test_command(&target)])],
+                [],
+            )
+            .with_automation(TaskAutomationMode::Automatic);
+            let outcome = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    options,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                fake.calls(),
+                [
+                    "plan",
+                    "plan_difficulty",
+                    "implement",
+                    "implement",
+                    "review",
+                    "implement",
+                    "review",
+                    "git"
+                ]
+            );
+            let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+            let implement = if model.is_some() || effort.is_some() {
+                HarnessRole::ImplementMedium
+            } else {
+                HarnessRole::ImplementLow
+            };
+            let calls = store.read_harness_invocations("implement").unwrap();
+            assert_eq!(calls.len(), 3);
+            for (call, effort) in calls.iter().zip(efforts) {
+                assert_eq!(call.role, Some(implement));
+                assert_eq!(call.requested_effort.as_deref(), Some(effort));
+            }
+            let review = if manual_review {
+                HarnessRole::ReviewHigh
+            } else {
+                HarnessRole::ReviewLow
+            };
+            for call in store.read_harness_invocations("review").unwrap() {
+                assert_eq!(call.role, Some(review));
+            }
+            for call in fake.requests().iter().filter(|c| c.step_id == "implement") {
+                assert_eq!(
+                    call.options.approval_policy,
+                    Some(crate::harness_adapters::ApprovalPolicy::Auto)
+                );
+                assert_eq!(
+                    call.options.codex_service_tier,
+                    Some(crate::harness_adapters::CodexServiceTierOverride::Fast)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn difficulty_invalid_output_continues_automatic_plan() {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
@@ -16510,7 +17041,7 @@ mod tests {
         );
         assert_eq!(
             fake.requests()[2].harness_role,
-            Some(HarnessRole::WorkflowImplement)
+            Some(HarnessRole::ImplementHigh)
         );
         assert!(matches!(
             metadata.step_executions[0].difficulty,
@@ -17864,6 +18395,7 @@ exit 1
     #[test]
     fn run_options_constructors_share_storage_rules() {
         let step_override = StepHarnessOverride {
+            role_selection: None,
             harness: None,
             model: Some("step-model".to_owned()),
             effort: Some("high".to_owned()),
@@ -17949,6 +18481,7 @@ exit 1
         )]));
         let runner = fake_runner(Box::new(AskThenPlanWorkflow), fake.clone());
         let step_override = StepHarnessOverride {
+            role_selection: None,
             harness: Some(HarnessKind::FakeAntigravity),
             model: Some("runtime-model".to_owned()),
             effort: Some("high".to_owned()),
@@ -32283,6 +32816,7 @@ exit 1
                     [(
                         "ask".to_owned(),
                         StepHarnessOverride {
+                            role_selection: None,
                             harness: None,
                             model: None,
                             effort: None,
@@ -32738,6 +33272,7 @@ exit 1
                     [(
                         "plan".to_owned(),
                         StepHarnessOverride {
+                            role_selection: None,
                             harness: Some(HarnessKind::FakeAntigravity),
                             model: Some("node-model".to_owned()),
                             effort: Some("max".to_owned()),
@@ -32803,6 +33338,7 @@ exit 1
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
         let override_for = |harness| StepHarnessOverride {
+            role_selection: None,
             harness: Some(harness),
             model: Some("gpt-5.5".to_owned()),
             effort: Some("xhigh".to_owned()),

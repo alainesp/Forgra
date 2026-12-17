@@ -412,8 +412,5 @@ pub(in crate::tui) fn dashboard_max_age_summary_label(hours: usize) -> String {
 }
 
 pub(in crate::tui) fn role_id_label(role: HarnessRole) -> &'static str {
-    settings_roles()
-        .iter()
-        .find_map(|info| (info.role == role).then_some(info.id))
-        .expect("all settings roles have ids")
+    crate::harness_config::role_id(role)
 }

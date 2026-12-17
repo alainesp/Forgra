@@ -20,7 +20,8 @@ impl ReviewEffortContext {
     ) -> Self {
         let defaults = TaskOptions::default();
         let opts = meta.runtime_options.as_ref().unwrap_or(&defaults);
-        let (harness, options) = resolved_step_harness_options(step, opts, config, catalog);
+        let role = selected_role(step, opts, meta);
+        let (harness, options) = resolved_step_harness_options(step, role, opts, config, catalog);
         let harness = harness.real_kind();
         let executions = meta.step_executions.iter().filter(|e| e.step_id == step.id);
         let first_repair = executions.clone().find_map(|e| e.review_effort.as_deref());
@@ -34,7 +35,9 @@ impl ReviewEffortContext {
                 }
                 meta.step(&step.id)?.latest_harness_invocation.as_ref()
             })
-            .filter(|i| i.harness.real_kind() == harness);
+            .filter(|i| {
+                i.harness.real_kind() == harness && (role == step.harness_role || i.role == role)
+            });
         // ACP may advertise the active model and effort together in the label.
         let original_model = original.and_then(|i| {
             i.requested_model.clone().or_else(|| {
@@ -56,7 +59,10 @@ impl ReviewEffortContext {
         });
         let pinned = opts
             .harness_override_for_step(&step.id)
-            .is_some_and(|p| p.effort.is_some())
+            .is_some_and(|p| p.manual() && p.effort.is_some())
+            || role
+                .and_then(|role| opts.role_override(role))
+                .is_some_and(|p| p.effort.is_some())
             || step
                 .harness_role
                 .and_then(|role| opts.role_override(role))
@@ -66,7 +72,7 @@ impl ReviewEffortContext {
             .and_then(|m| {
                 catalog.efforts_for_model(harness, m).or_else(|| {
                     catalog
-                        .selectable_models_for_harness(harness, step.harness_role)
+                        .selectable_models_for_harness(harness, role)
                         .into_iter()
                         .find(|entry| entry.value == m)
                         .map(|entry| entry.efforts)

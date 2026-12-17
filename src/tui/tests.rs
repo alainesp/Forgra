@@ -9473,6 +9473,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
         [(
             "step".to_owned(),
             StepHarnessOverride {
+                role_selection: None,
                 harness: Some(HarnessKind::Antigravity),
                 model: Some("gemini-preserved".to_owned()),
                 effort: Some("high".to_owned()),
@@ -32729,16 +32730,9 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
     assert!(forgra_config["roles"].get("triage").is_none());
     assert_eq!(forgra_config["roles"]["ask"], "ask");
     assert_eq!(forgra_config["roles"]["plan"], "plan");
-    assert_eq!(forgra_config["roles"]["implement"], "implement");
-    assert_eq!(forgra_config["roles"]["review"], "review");
-    for profile_name in [
-        "git",
-        "git_conflict_resolution",
-        "ask",
-        "plan",
-        "implement",
-        "review",
-    ] {
+    for info in crate::harness_config::HARNESS_ROLE_INFOS {
+        let profile_name = info.id;
+        assert_eq!(forgra_config["roles"][profile_name], profile_name);
         assert_eq!(
             forgra_config["harness_profiles"][profile_name]["harness"],
             "codex"
@@ -38303,7 +38297,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     app.open_core_tab(MainView::Settings);
 
     let text = render_to_text(&mut app, 120, 24);
-    assert_eq!(settings_roles().len(), 6);
+    assert_eq!(settings_roles().len(), 10);
     assert_eq!(settings_roles()[0].role, HarnessRole::Git);
     assert_eq!(settings_roles()[0].id, "git");
     let rendered_role_rows = text
@@ -38693,7 +38687,7 @@ fn refresh_queue_defers_codex_trust_warning_scrub_while_queue_worker_active() {
 }
 
 #[test]
-fn settings_full_access_trusts_all_roles_sharing_profile() {
+fn settings_full_access_requires_renewed_trust_for_expanded_roles() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
     write_forgra_config(
@@ -38717,6 +38711,26 @@ fn settings_full_access_trusts_all_roles_sharing_profile() {
     let text = render_to_text(&mut app, 120, 44);
     assert!(text.contains("Full Access (ignored)"), "{text}");
 
+    let index = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::ReviewLow)
+        .unwrap();
+    app.settings.selection = SettingsSelection::Role(index);
+    app.settings.selected_column = SettingsColumn::Effort;
+    app.open_settings_popover_for_column();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(
+        app.codex_trust_evaluation
+            .as_ref()
+            .unwrap()
+            .affects_role(HarnessRole::ReviewLow)
+    );
+
     app.settings.selection = SettingsSelection::Role(
         settings_roles()
             .iter()
@@ -38738,13 +38752,13 @@ fn settings_full_access_trusts_all_roles_sharing_profile() {
     .unwrap();
 
     let text = render_to_text(&mut app, 120, 44);
-    assert!(!text.contains("Full Access (ignored)"), "{text}");
+    assert!(text.contains("Full Access (ignored)"), "{text}");
     let (config, warning) = crate::harness_config::load_forgra_config(&root);
     assert_eq!(warning, None);
     let evaluation = crate::codex_trust::evaluate_codex_trust(&root, &config).unwrap();
-    assert!(!evaluation.has_untrusted_dangerous_config());
+    assert!(evaluation.has_untrusted_dangerous_config());
     assert!(!evaluation.affects_role(HarnessRole::WorkflowPlan));
-    assert!(!evaluation.affects_role(HarnessRole::WorkflowReview));
+    assert!(evaluation.affects_role(HarnessRole::ReviewHigh));
 }
 
 #[test]
@@ -41622,12 +41636,15 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
 
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
-    assert_eq!(
-        app.error_message.as_deref(),
-        Some(
-            "Codex model 'provider/text' is advertised as text-only and cannot receive image attachments"
-        )
-    );
+    let message = app.error_message.as_deref().unwrap();
+    for role in ["review_high", "review_medium", "review_low"] {
+        assert!(
+            message.contains(&format!(
+                "{role}: Codex model 'provider/text' is advertised as text-only"
+            )),
+            "{message}"
+        );
+    }
     assert_eq!(app.composer.prompt, "Inspect this");
     assert_eq!(app.composer.image_attachments.len(), 1);
     assert!(app.active_tasks.is_empty());
@@ -41692,12 +41709,22 @@ fn composer_workflow_image_submit_blocks_known_text_only_antigravity_model_befor
     )
     .unwrap();
 
-    assert_eq!(
-        app.error_message.as_deref(),
-        Some(
-            "Antigravity model 'text-only' is advertised as text-only and cannot receive image attachments"
-        )
-    );
+    let message = app.error_message.as_deref().unwrap();
+    for role in ["review_high", "review_medium", "review_low"] {
+        assert!(
+            message.contains(&format!("{role}: Antigravity model 'text-only'")),
+            "{message}"
+        );
+    }
+    let graph = app.workflow_graph_for_id("plan_implement_review").unwrap();
+    let options = TaskOptions::with_step_harness_overrides([(
+        "review".into(),
+        StepHarnessOverride {
+            harness: Some(HarnessKind::Codex),
+            ..Default::default()
+        },
+    )]);
+    crate::task_runner::validate_workflow_image_input(&root, &graph, &options).unwrap();
     assert_eq!(app.composer.image_attachments.len(), 1);
     assert!(app.active_tasks.is_empty());
     assert_eq!(task_metadata_count(&root), 0);
@@ -50643,6 +50670,211 @@ fn terminal_width_for_composer_workflow_preview_content(
 }
 
 #[test]
+fn difficulty_composer_modes_restore_selections_and_render_without_io() {
+    use crate::task_options::RoleSelection;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            render_to_text(&mut app, 240, 30);
+            let hit = composer_workflow_field_hit(&app, "implement", ComposerWorkflowField::Effort);
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.area.x,
+                hit.area.y,
+            ));
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(app.workflow_node_override(&workflow, "implement").is_none());
+        }
+    }
+    let toggle = |app: &mut TuiApp| {
+        app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+            step_id: "implement".into(),
+            selected: 0,
+        });
+        app.handle_composer_popover_key(enter);
+    };
+    render_to_text(&mut app, 240, 30);
+    let hit = composer_workflow_field_hit(&app, "review", ComposerWorkflowField::Model);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    app.handle_composer_popover_key(enter);
+    assert_eq!(
+        app.workflow_node_override(&workflow, "review")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::Manual)
+    );
+    assert!(app.workflow_node_override(&workflow, "implement").is_none());
+    app.update_workflow_node_override(&workflow, "review", |node| {
+        node.approval_policy = Some(ApprovalPolicy::FullAccess);
+        node.codex_service_tier = Some(CodexServiceTierOverride::Fast);
+    });
+    let options = app.workflow_options(&workflow);
+    let review = options.harness_override_for_step("review").unwrap();
+    assert_eq!(review.approval_policy, Some(ApprovalPolicy::FullAccess));
+    assert_eq!(
+        review.codex_service_tier,
+        Some(CodexServiceTierOverride::Fast)
+    );
+    assert!(
+        options
+            .without_composer_role_selections(&workflow)
+            .harness_override_for_step("review")
+            .is_none()
+    );
+    toggle(&mut app);
+    let local = app.workflow_node_override(&workflow, "implement").unwrap();
+    assert_eq!(local.role_selection, Some(RoleSelection::Manual));
+    assert_eq!(local.effort, None);
+    assert_eq!(
+        app.effective_workflow_step_profile(&workflow, graph.step("implement").unwrap())
+            .effort
+            .as_deref(),
+        Some("medium")
+    );
+    app.update_workflow_node_override(&workflow, "implement", |o| o.effort = Some("low".into()));
+    toggle(&mut app);
+    drop(app);
+    let mut app = test_app(root);
+    let opts = app.workflow_options(&workflow);
+    assert_eq!(
+        opts.harness_override_for_step("implement")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::ByDifficulty)
+    );
+    assert!(opts.harness_override_for_step("review").unwrap().manual());
+    let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    assert_eq!(layout.nodes[1].detail, "Codex / Multiple / Multiple");
+    toggle(&mut app);
+    assert_eq!(
+        app.composer_workflow_graph_layout(&workflow, &graph).nodes[1].detail,
+        "Codex / Astra 6.3 / low"
+    );
+    assert_eq!(
+        interactive_preset_role(InteractivePreset::Default),
+        HarnessRole::ImplementMedium
+    );
+    assert_eq!(
+        interactive_preset_role(InteractivePreset::Review),
+        HarnessRole::ReviewHigh
+    );
+}
+
+#[test]
+fn difficulty_composer_pickers_follow_displayed_policy_and_preserve_inheritance() {
+    use crate::harness_adapters::CodexServiceTier;
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let step = graph.step("implement").unwrap();
+    let mut medium = crate::harness_config::default_profile_for_role(HarnessRole::ImplementMedium);
+    medium.approval_policy = Some(ApprovalPolicy::FullAccess);
+    medium.codex_service_tier = Some(CodexServiceTier::Fast);
+    medium.effort = Some("medium".into());
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::ImplementMedium, "medium".into());
+    app.forgra_config
+        .harness_profiles
+        .insert("medium".into(), medium);
+    app.model_catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"quick","codex_fast":"supported","efforts":["medium","high"]},
+        {"value":"limited","codex_fast":"unsupported","efforts":["low"],"default_effort":"low"}
+    ]}}}))
+    .unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let open = |app: &mut TuiApp, label: &str| {
+        let entries = app.composer_workflow_title_menu_entries_for_step_id("implement");
+        let selected = entries
+            .iter()
+            .position(|entry| format!("{entry:?}").contains(label))
+            .unwrap();
+        app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+            step_id: "implement".into(),
+            selected,
+        });
+        app.handle_composer_popover_key(enter);
+    };
+    open(&mut app, "Approval: Ask the User");
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowApproval { selected: 0, .. })
+    ));
+    open(&mut app, "Speed: Standard");
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowSpeed { selected: 0, .. })
+    ));
+    app.composer.popover = Some(ComposerPopover::WorkflowModel {
+        step_id: "implement".into(),
+        value: "limited".into(),
+        selected_entry: None,
+    });
+    app.handle_composer_popover_key(enter);
+    let node = app.workflow_node_override(&workflow, "implement").unwrap();
+    assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+    assert_eq!(node.effort, None);
+    assert_eq!(
+        app.effective_workflow_step_profile(&workflow, step)
+            .effort
+            .as_deref(),
+        Some("low")
+    );
+    open(&mut app, "Role selection: Manual");
+    open(&mut app, "Speed: Standard");
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_composer_popover_key(enter);
+    let node = app.workflow_node_override(&workflow, "implement").unwrap();
+    assert_eq!(node.role_selection, Some(RoleSelection::ByDifficulty));
+    assert_eq!(node.codex_service_tier, Some(CodexServiceTier::Fast));
+    open(&mut app, "Role selection: By difficulty");
+    let profile = app.effective_workflow_step_profile(&workflow, step);
+    assert_eq!(profile.model.as_deref(), Some("limited"));
+    assert_eq!(profile.codex_service_tier, Some(CodexServiceTier::Standard));
+}
+
+#[test]
+fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(9);
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 120, 24);
+        let hit = main_hit(&app, |kind| {
+            matches!(
+                kind,
+                MainContentHitKind::SettingsCell {
+                    role_index: 9,
+                    column: SettingsColumn::Harness
+                }
+            )
+        });
+        assert!(
+            text.lines()
+                .nth(hit.area.y as usize)
+                .unwrap()
+                .contains("review_low"),
+            "{text}"
+        );
+        assert!(render_to_text(&mut app, 120, 50).contains("Plan difficulty"));
+    }
+}
+
+#[test]
 fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -50664,8 +50896,8 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     );
     assert_eq!(layout.nodes[0].title, "PLAN");
     assert_eq!(layout.nodes[0].detail, "Codex / Astra 6.3 / xhigh");
-    assert_eq!(layout.nodes[1].detail, "Codex / Astra 6.3 / medium");
-    assert_eq!(layout.nodes[3].detail, "Codex / Astra 6.3 / high");
+    assert_eq!(layout.nodes[1].detail, "Codex / Multiple / Multiple");
+    assert_eq!(layout.nodes[3].detail, "Codex / Astra 6.3 / High");
     assert_eq!(layout.nodes[2].title, "TESTS");
     assert_eq!(layout.nodes[2].detail, "run tests");
     assert_eq!(git_node.title, "GIT");
@@ -51660,6 +51892,7 @@ fn workflow_composer_git_preview_matches_target_repo_launch_with_partial_overrid
         let preview = app.effective_workflow_step_profile(&workflow_id, step);
         let (_, launched) = crate::task_runner::resolved_step_harness_options(
             step,
+            step.harness_role,
             &app.workflow_options(&workflow_id),
             &target_config,
             &catalog,
@@ -51761,7 +51994,7 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
     app.open_core_tab(MainView::Settings);
     let review_idx = settings_roles()
         .iter()
-        .position(|info| info.role == HarnessRole::WorkflowReview)
+        .position(|info| info.role == HarnessRole::ReviewHigh)
         .unwrap();
     app.settings.selection = SettingsSelection::Role(review_idx);
     app.settings.selected_column = SettingsColumn::Approval;
@@ -51776,7 +52009,7 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
     assert_eq!(
-        saved["harness_profiles"]["shared"]["approval_policy"],
+        saved["harness_profiles"]["review_high"]["approval_policy"],
         "full_access"
     );
     assert!(saved["harness_profiles"]["shared"].get("model").is_none());
@@ -51785,7 +52018,7 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
     let git_effective = app.effective_role_profile(HarnessRole::Git);
     assert_eq!(git_effective.model.as_deref(), Some("gpt-6.2-sol"));
     assert_eq!(git_effective.effort.as_deref(), Some("high"));
-    let review_effective = app.effective_role_profile(HarnessRole::WorkflowReview);
+    let review_effective = app.effective_role_profile(HarnessRole::ReviewHigh);
     assert_eq!(review_effective.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(review_effective.effort.as_deref(), Some("high"));
 }
@@ -51831,6 +52064,7 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
     let (harness, options) = crate::task_runner::resolved_step_harness_options(
         graph.step("plan").unwrap(),
+        graph.step("plan").unwrap().harness_role,
         &app.workflow_options(&workflow_id),
         &app.forgra_config,
         &app.model_catalog,
@@ -52981,10 +53215,10 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
         ));
         app.handle_composer_popover_key(enter);
     }
-    let mut profile = app.effective_role_profile(HarnessRole::WorkflowImplement);
+    let mut profile = app.effective_role_profile(HarnessRole::ImplementMedium);
     profile.model = Some("Gemini 4 Neon".into());
     profile.effort = Some("High".into());
-    app.set_role_profile(HarnessRole::WorkflowImplement, profile);
+    app.set_role_profile(HarnessRole::ImplementMedium, profile);
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
     assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
@@ -52992,8 +53226,8 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
     let profile = app
         .workflow_preview_profiles(&workflow)
         .launch_profile(step);
-    assert_eq!(profile.model, options.model);
-    assert_eq!(profile.effort, options.effort);
+    assert_eq!(profile.model.as_deref(), Some("Gemini 3.5 Flash"));
+    assert_eq!(profile.effort.as_deref(), Some("Medium"));
 }
 
 #[test]
@@ -53122,6 +53356,7 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
         .insert(
             "plan".to_owned(),
             WorkflowNodeOverride {
+                role_selection: None,
                 harness: Some(HarnessKind::Antigravity),
                 model: Some("node-gemini".to_owned()),
                 effort: Some("max".to_owned()),

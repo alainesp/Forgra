@@ -15,7 +15,8 @@ pub(in crate::tui) struct RecentTaskCacheEntry {
 #[derive(Debug, Default, Clone)]
 pub(in crate::tui) struct RecentTaskCache {
     pub(in crate::tui) entries: BTreeMap<Utf8PathBuf, RecentTaskCacheEntry>,
-    pub(in crate::tui) target_quota_models: BTreeMap<Uuid, Vec<(String, QuotaModel)>>,
+    pub(in crate::tui) target_quota_models:
+        BTreeMap<Uuid, Vec<crate::tui::harness_limits::StepQuota>>,
 }
 
 #[cfg(test)]

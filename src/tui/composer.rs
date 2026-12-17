@@ -921,11 +921,12 @@ pub(super) struct ComposerWorkflowTitleMenuEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ComposerWorkflowTitleMenuAction {
+    ToggleRoleSelection,
     EditHarness,
     EditModel,
     EditEffort,
-    EditSpeed,
-    EditApproval,
+    EditSpeed(CodexServiceTier),
+    EditApproval(ApprovalPolicy),
     EditSkill,
     ResetSkill,
     EditCommand(usize),
@@ -2794,16 +2795,29 @@ impl TuiApp {
         let override_config = self.workflow_node_override(workflow_id, &step.id);
         let mut entries = Vec::new();
 
-        let profile = composer_workflow_step_has_profile(step)
-            .then(|| self.effective_workflow_step_profile(workflow_id, step));
-        if let Some(profile) = &profile {
+        let candidates = if composer_workflow_step_has_profile(step) {
+            self.workflow_preview_profiles(workflow_id).candidates(step)
+        } else {
+            Vec::new()
+        };
+        if difficulty_step(workflow_id, &step.id) {
+            let auto = candidates.len() > 1;
+            let label = if auto { "By difficulty" } else { "Manual" };
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: format!("Role selection: {label}"),
+                action: ComposerWorkflowTitleMenuAction::ToggleRoleSelection,
+                trailing_action: None,
+            });
+        }
+        if let Some(profile) = candidates.first() {
+            let [provider, model, effort] = workflow_profile_labels(step, &candidates, false);
             if !self.composer_workflow_field_is_visible(
                 workflow_id,
                 &step.id,
                 ComposerWorkflowField::Harness,
             ) {
                 entries.push(ComposerWorkflowTitleMenuEntry {
-                    label: format!("Harness: {}", profile.harness.display_name()),
+                    label: format!("Harness: {provider}"),
                     action: ComposerWorkflowTitleMenuAction::EditHarness,
                     trailing_action: None,
                 });
@@ -2814,10 +2828,7 @@ impl TuiApp {
                 ComposerWorkflowField::Model,
             ) {
                 entries.push(ComposerWorkflowTitleMenuEntry {
-                    label: format!(
-                        "Model: {}",
-                        model_label(profile.model.as_deref().unwrap_or(""))
-                    ),
+                    label: format!("Model: {model}"),
                     action: ComposerWorkflowTitleMenuAction::EditModel,
                     trailing_action: None,
                 });
@@ -2828,20 +2839,15 @@ impl TuiApp {
                 ComposerWorkflowField::Effort,
             ) {
                 entries.push(ComposerWorkflowTitleMenuEntry {
-                    label: format!("Effort: {}", profile.effort.as_deref().unwrap_or("")),
+                    label: format!("Effort: {effort}"),
                     action: ComposerWorkflowTitleMenuAction::EditEffort,
                     trailing_action: None,
                 });
             }
+            let approval = profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser);
             entries.push(ComposerWorkflowTitleMenuEntry {
-                label: format!(
-                    "Approval: {}",
-                    profile
-                        .approval_policy
-                        .unwrap_or(ApprovalPolicy::AskUser)
-                        .display_label()
-                ),
-                action: ComposerWorkflowTitleMenuAction::EditApproval,
+                label: format!("Approval: {}", approval.display_label()),
+                action: ComposerWorkflowTitleMenuAction::EditApproval(approval),
                 trailing_action: None,
             });
         }
@@ -2916,16 +2922,14 @@ impl TuiApp {
             });
         }
 
-        if let Some(profile) = profile
-            && profile.harness.real_kind() == HarnessKind::Codex
+        if let Some(profile) = candidates
+            .iter()
+            .find(|p| p.harness.real_kind() == HarnessKind::Codex)
         {
-            let configured = profile
-                .codex_service_tier
-                .unwrap_or_default()
-                .display_label();
+            let configured = profile.codex_service_tier.unwrap_or_default();
             entries.push(ComposerWorkflowTitleMenuEntry {
-                label: format!("Speed: {configured}"),
-                action: ComposerWorkflowTitleMenuAction::EditSpeed,
+                label: format!("Speed: {}", configured.display_label()),
+                action: ComposerWorkflowTitleMenuAction::EditSpeed(configured),
                 trailing_action: None,
             });
         }
@@ -3917,6 +3921,18 @@ impl TuiApp {
         action: ComposerWorkflowTitleMenuAction,
     ) -> bool {
         match action {
+            ComposerWorkflowTitleMenuAction::ToggleRoleSelection => {
+                if crate::task_runner::automatic_roles(step, &self.workflow_options(workflow_id))
+                    .is_some()
+                {
+                    self.commit_manual_profile(workflow_id, &step.id, |_| {})
+                } else {
+                    self.update_workflow_node_override(workflow_id, &step.id, |node| {
+                        node.role_selection =
+                            Some(crate::task_options::RoleSelection::ByDifficulty);
+                    })
+                }
+            }
             ComposerWorkflowTitleMenuAction::EditHarness => {
                 self.open_composer_workflow_field(ComposerWorkflowFieldHit {
                     workflow_id: workflow_id.to_owned(),
@@ -3944,24 +3960,17 @@ impl TuiApp {
                 });
                 true
             }
-            ComposerWorkflowTitleMenuAction::EditSpeed => {
-                let selected = self
-                    .effective_workflow_step_profile(workflow_id, step)
-                    .codex_service_tier
-                    .unwrap_or_default() as usize;
+            ComposerWorkflowTitleMenuAction::EditSpeed(speed) => {
                 self.composer.popover = Some(ComposerPopover::WorkflowSpeed {
                     step_id: step.id.clone(),
-                    selected,
+                    selected: speed as usize,
                 });
                 true
             }
-            ComposerWorkflowTitleMenuAction::EditApproval => {
-                let profile = self.effective_workflow_step_profile(workflow_id, step);
+            ComposerWorkflowTitleMenuAction::EditApproval(approval) => {
                 let selected = settings_approval_entries()
                     .iter()
-                    .position(|policy| {
-                        *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
-                    })
+                    .position(|policy| *policy == approval)
                     .unwrap_or(0);
                 self.composer.popover = Some(ComposerPopover::WorkflowApproval {
                     step_id: step.id.clone(),
@@ -4018,6 +4027,35 @@ impl TuiApp {
         }
     }
 
+    fn commit_manual_profile(
+        &mut self,
+        workflow_id: &str,
+        step_id: &str,
+        update: impl FnOnce(&mut WorkflowNodeOverride),
+    ) -> bool {
+        let initial = difficulty_step(workflow_id, step_id)
+            .then(|| self.composer_workflow_step(step_id))
+            .flatten()
+            .map(|step| {
+                self.workflow_preview_profiles(workflow_id)
+                    .launch_profile(&step)
+            });
+        self.update_workflow_node_override(workflow_id, step_id, |node| {
+            if let Some(profile) = initial {
+                node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+                node.harness = Some(profile.harness);
+                // Only explicit efforts pin repairs. An explicit Antigravity
+                // model would also reset inherited effort to the provider default.
+                if profile.harness.real_kind() == HarnessKind::Codex {
+                    node.model = profile.model;
+                } else {
+                    node.codex_service_tier = None;
+                }
+            }
+            update(node);
+        })
+    }
+
     fn commit_composer_workflow_harness_selection(
         &mut self,
         step_id: &str,
@@ -4032,7 +4070,7 @@ impl TuiApp {
             if let Some(step) = self.composer_workflow_step(step_id) {
                 let profiles = self.workflow_preview_profiles(&workflow_id);
                 let changed = profiles.launch_profile(&step).harness != harness;
-                self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+                self.commit_manual_profile(&workflow_id, step_id, |override_config| {
                     override_config.harness = Some(harness);
                     if changed {
                         override_config.model = None;
@@ -4067,7 +4105,7 @@ impl TuiApp {
             resolved_model.as_deref(),
             profile.codex_service_tier.unwrap_or_default(),
         );
-        self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+        self.commit_manual_profile(&workflow_id, step_id, |override_config| {
             override_config.model = profile.model;
             if profile.harness.real_kind() == HarnessKind::Antigravity {
                 override_config.effort = profile.effort;
@@ -4086,7 +4124,7 @@ impl TuiApp {
         let profile = self
             .composer_workflow_step(step_id)
             .map(|step| self.effective_workflow_step_profile(&workflow_id, &step));
-        self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
+        self.commit_manual_profile(&workflow_id, step_id, |override_config| {
             if override_config.model.is_some()
                 && let Some(profile) =
                     profile.filter(|p| p.harness.real_kind() == HarnessKind::Antigravity)
@@ -7633,9 +7671,27 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<(String, Option<CodexServiceTierOverride>, bool)> {
         let profiles = self.workflow_preview_profiles(workflow_id);
-        let profile = profiles.launch_profile(step);
-        if profile.harness.real_kind() != HarnessKind::Codex {
+        let mut candidates = profiles.candidates(step);
+        let automatic = candidates.len() > 1;
+        candidates.retain(|p| p.harness.real_kind() == HarnessKind::Codex);
+        let Some(profile) = candidates.first() else {
             return Vec::new();
+        };
+        if automatic {
+            return CodexServiceTier::ALL
+                .into_iter()
+                .map(|speed| {
+                    let enabled = candidates.iter().any(|p| {
+                        profiles.catalog.speed_capability(p.model.as_deref(), speed)
+                            != CodexFastCapability::Unsupported
+                    });
+                    let mut label = speed.display_label().to_owned();
+                    if !enabled {
+                        label.push_str(" (unsupported by model)");
+                    }
+                    (label, Some(speed), enabled)
+                })
+                .collect();
         }
         Self::speed_entries(
             &profiles.catalog,
@@ -8648,8 +8704,8 @@ pub(super) fn catalog_interactive_launch_options_from_snapshot(
 pub(super) fn interactive_preset_role(preset: InteractivePreset) -> HarnessRole {
     match preset {
         InteractivePreset::Plan => HarnessRole::WorkflowPlan,
-        InteractivePreset::Review => HarnessRole::WorkflowReview,
-        InteractivePreset::Default => HarnessRole::WorkflowImplement,
+        InteractivePreset::Review => HarnessRole::ReviewHigh,
+        InteractivePreset::Default => HarnessRole::ImplementMedium,
     }
 }
 
@@ -8699,6 +8755,11 @@ pub(super) struct ComposerWorkflowFinalAutomationIcon {
     pub(super) x: usize,
     pub(super) y: usize,
     pub(super) width: usize,
+}
+
+fn difficulty_step(workflow: &str, step: &str) -> bool {
+    workflow == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+        && matches!(step, "implement" | "review")
 }
 
 fn composer_workflow_preview_content_width(

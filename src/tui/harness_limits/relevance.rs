@@ -1,5 +1,5 @@
 use super::*;
-use crate::task_runner::resolved_step_harness_profile;
+use crate::task_runner::{possible_step_profiles, selected_role};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::tui) enum QuotaModel {
@@ -36,12 +36,42 @@ impl QuotaModel {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct StepQuota {
+    step: String,
+    role: Option<HarnessRole>,
+    model: QuotaModel,
+}
+
+impl StepQuota {
+    // Cache every candidate at launch. A new Plan rating can narrow the list
+    // without reading target settings again on the UI thread.
+    fn relevant(&self, metadata: &TaskMetadata) -> bool {
+        if metadata
+            .step("plan")
+            .is_none_or(|plan| plan.status != crate::artifacts::StepStatus::Completed)
+        {
+            return true;
+        }
+        let Some(step) = metadata
+            .graph
+            .as_ref()
+            .and_then(|graph| graph.step(&self.step))
+        else {
+            return true;
+        };
+        let defaults = TaskOptions::default();
+        let options = metadata.runtime_options.as_ref().unwrap_or(&defaults);
+        self.role == selected_role(step, options, metadata)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::tui) struct LimitRelevance {
     pub(in crate::tui) codex: bool,
     pub(in crate::tui) codex_read_due: bool,
     composer_graph: Option<ComposerGraph>,
-    running: BTreeMap<Uuid, Vec<(String, QuotaModel)>>,
+    running: BTreeMap<Uuid, Vec<StepQuota>>,
 }
 
 struct ComposerGraph {
@@ -56,26 +86,27 @@ fn workflow_models(
     options: &TaskOptions,
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
-) -> Vec<(String, QuotaModel)> {
+) -> Vec<StepQuota> {
     graph
         .steps()
         .iter()
         .filter(|step| composer_workflow_step_has_profile(step))
-        .map(|step| {
-            let profile =
-                resolved_step_harness_profile(step, options, config, catalog).for_display(catalog);
-            (
-                step.id.clone(),
-                QuotaModel::new(profile.harness, profile.model),
-            )
+        .flat_map(|step| {
+            possible_step_profiles(step, options, config, catalog)
+                .into_iter()
+                .map(move |(role, profile)| {
+                    let profile = profile.for_display(catalog);
+                    StepQuota {
+                        step: step.id.clone(),
+                        role,
+                        model: QuotaModel::new(profile.harness, profile.model),
+                    }
+                })
         })
         .collect()
 }
 
-fn target_run_models(
-    base: &Utf8Path,
-    metadata: &TaskMetadata,
-) -> Option<Vec<(String, QuotaModel)>> {
+fn target_run_models(base: &Utf8Path, metadata: &TaskMetadata) -> Option<Vec<StepQuota>> {
     let graph = metadata.graph.as_ref()?;
     let (config, catalog) =
         super::super::scheduler::load_limit_forecast_harness_settings(base, metadata).ok()?;
@@ -167,10 +198,8 @@ impl TuiApp {
                     .steps()
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
-                    .map(|step| {
-                        let profile = profiles.display_profile(step);
-                        QuotaModel::new(profile.harness, profile.model)
-                    })
+                    .flat_map(|step| profiles.candidates(step))
+                    .map(|profile| QuotaModel::new(profile.harness, profile.model))
                     .collect()
             })
             .unwrap_or_default()
@@ -190,7 +219,7 @@ impl TuiApp {
         &self,
         metadata: &TaskMetadata,
         graph: &WorkflowGraph,
-    ) -> Vec<(String, QuotaModel)> {
+    ) -> Vec<StepQuota> {
         workflow_models(
             graph,
             metadata
@@ -241,7 +270,17 @@ impl TuiApp {
             .retain(|id, _| running.contains(id) || waiting.contains(id));
         for id in running {
             if let Some(assigned) = self.limit_relevance.running.get(&id) {
-                for (step, preview) in assigned {
+                let metadata = self
+                    .recent_tasks
+                    .iter()
+                    .find(|task| task.metadata.id == id)
+                    .map(|task| &task.metadata);
+                for candidate in assigned {
+                    if metadata.is_some_and(|meta| !candidate.relevant(meta)) {
+                        continue;
+                    }
+                    let step = &candidate.step;
+                    let preview = &candidate.model;
                     let projection = self.dashboard_task_projections.get(&id);
                     let live = projection
                         .and_then(|p| p.live_quota_keys.get(step))

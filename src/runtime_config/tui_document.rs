@@ -293,6 +293,7 @@ pub(crate) type ValidatedWorkflowOverrides =
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ValidatedWorkflowNodeOverride {
+    pub(crate) role_selection: Option<crate::task_options::RoleSelection>,
     pub(crate) harness: Option<HarnessKind>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
@@ -305,7 +306,8 @@ pub(crate) struct ValidatedWorkflowNodeOverride {
 
 impl ValidatedWorkflowNodeOverride {
     fn is_empty(&self) -> bool {
-        self.harness.is_none()
+        self.role_selection.is_none()
+            && self.harness.is_none()
             && self.model.is_none()
             && self.effort.is_none()
             && self.codex_service_tier.is_none()
@@ -505,6 +507,7 @@ struct RawComposerTargetConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkflowNodeOverride {
+    role_selection: Option<crate::task_options::RoleSelection>,
     harness: Option<String>,
     model: Option<String>,
     effort: Option<String>,
@@ -802,7 +805,14 @@ fn validate_workflow_overrides(
                 .with_context(|| {
                     format!("invalid workflow_overrides.{workflow_id}.{step_id}.harness")
                 })?;
-            if harness.is_some_and(|harness| harness.real_kind() != HarnessKind::Codex)
+            if raw_override.role_selection.is_some()
+                && (workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                    || !matches!(step_id.as_str(), "implement" | "review"))
+            {
+                bail!("invalid role selection for '{workflow_id}.{step_id}'");
+            }
+            if raw_override.role_selection != Some(crate::task_options::RoleSelection::ByDifficulty)
+                && harness.is_some_and(|harness| harness.real_kind() != HarnessKind::Codex)
                 && raw_override.codex_service_tier.is_some()
             {
                 bail!(
@@ -840,6 +850,7 @@ fn validate_workflow_overrides(
                 }
             };
             let node = ValidatedWorkflowNodeOverride {
+                role_selection: raw_override.role_selection,
                 harness,
                 model: normalized_optional_value(raw_override.model.as_deref()),
                 effort: normalized_optional_value(raw_override.effort.as_deref()),

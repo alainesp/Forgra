@@ -13,10 +13,11 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .min(width.saturating_sub(5))
 }
 
-const DIFFICULTY_HEADING: usize = 4;
+const FIRST_IMPLEMENT: usize = 4;
+const FIRST_REVIEW: usize = 7;
 
 fn role_row(index: usize) -> usize {
-    index + usize::from(index >= DIFFICULTY_HEADING)
+    index + 2 * usize::from(index >= FIRST_IMPLEMENT) + usize::from(index >= FIRST_REVIEW)
 }
 
 impl TuiApp {
@@ -79,10 +80,8 @@ impl TuiApp {
         let footer_fields =
             footer_fields_summary(&self.footer_config.fields, &self.footer_config.right_fields);
         let content = settings_chunks[1];
-        let table_height = settings_roles()
-            .len()
-            .saturating_add(4)
-            .min(usize::from(u16::MAX)) as u16;
+        // The row after the last role gives the body height, plus header and borders.
+        let table_height = (role_row(settings_roles().len()) + 3) as u16;
         // Keep Preferences reachable by mouse while the role table scrolls.
         let preferences = (PREFERENCES.len() as u16 + 2).min(content.height.saturating_sub(9));
         let reserved = if self.settings.selection.is_role() {
@@ -152,10 +151,12 @@ impl TuiApp {
                 ])
             })
             .collect::<Vec<_>>();
+        rows.insert(role_row(FIRST_IMPLEMENT) - 2, Row::new([""]));
         rows.insert(
-            DIFFICULTY_HEADING,
+            role_row(FIRST_IMPLEMENT) - 1,
             Row::new(["Plan difficulty"]).style(Style::default().add_modifier(Modifier::BOLD)),
         );
+        rows.insert(role_row(FIRST_REVIEW) - 1, Row::new([""]));
         let rows = rows.into_iter().skip(self.role_scroll(chunks[0].height));
         let header = Row::new(["Role", "Harness", "Model", "Effort", "Speed", "Approval"])
             .style(Style::default().add_modifier(Modifier::BOLD));

@@ -38309,7 +38309,11 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(text.contains("git"));
     assert!(text.contains("git_conflict_resolution"), "{text}");
     assert!(text.contains("ask"), "{text}");
-    assert!(text.contains("implement"));
+    assert!(!text.contains("implement_high"), "{text}");
+    app.settings.selection = SettingsSelection::Role(4);
+    let scrolled = render_to_text(&mut app, 120, 24);
+    assert!(scrolled.contains("implement_high"), "{scrolled}");
+    app.settings.selection = SettingsSelection::Role(0);
     assert!(text.contains("Harness"));
     assert!(text.contains("Model"));
     assert!(text.contains("Effort"));
@@ -50843,6 +50847,81 @@ fn difficulty_composer_pickers_follow_displayed_policy_and_preserve_inheritance(
     let profile = app.effective_workflow_step_profile(&workflow, step);
     assert_eq!(profile.model.as_deref(), Some("limited"));
     assert_eq!(profile.codex_service_tier, Some(CodexServiceTier::Standard));
+}
+
+#[test]
+fn difficulty_settings_groups_and_navigation_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.open_core_tab(MainView::Settings);
+    let _guard = super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 180, 50);
+    let panel = app.layout.role_panels[0];
+    let expected = [
+        "git",
+        "git_conflict_resolution",
+        "ask",
+        "plan",
+        "",
+        "Plan difficulty",
+        "implement_high",
+        "implement_medium",
+        "implement_low",
+        "",
+        "review_high",
+        "review_medium",
+        "review_low",
+    ];
+    assert_eq!(panel.height as usize, expected.len() + 3);
+    let mut index = 0;
+    for (offset, label) in expected.into_iter().enumerate() {
+        let y = panel.y + 2 + offset as u16;
+        let row = buffer_row_text(&buffer, y, panel.x + 1, panel.width - 2);
+        if label.is_empty() || label == "Plan difficulty" {
+            assert_eq!(row.trim(), label);
+            assert!(!app.layout.main_content_hits.iter().any(|hit| {
+                hit.area.y == y && matches!(hit.kind, MainContentHitKind::SettingsCell { .. })
+            }));
+        } else {
+            assert_eq!(row.split_whitespace().next(), Some(label));
+            let cell = settings_cell_hit(&app, index, SettingsColumn::Harness);
+            assert_eq!(cell.area.y, y);
+            index += 1;
+        }
+    }
+
+    for before in [3, 6] {
+        app.settings.selection = SettingsSelection::Role(before);
+        for (key, index) in [(KeyCode::Down, before + 1), (KeyCode::Up, before)] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &app_tx, &log_tx)
+                .unwrap();
+            assert_eq!(app.settings.selection, SettingsSelection::Role(index));
+            let text = render_to_text(&mut app, 120, 24);
+            let cell = settings_cell_hit(&app, index, SettingsColumn::Harness);
+            let line = text.lines().nth(cell.area.y as usize).unwrap();
+            assert!(line.contains(settings_roles()[index].id), "{text}");
+        }
+        render_to_text(&mut app, 180, 50);
+        let cell = settings_cell_hit(&app, before + 1, SettingsColumn::Harness);
+        let click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            cell.area.x,
+            cell.area.y,
+        );
+        app.handle_mouse_event_with_channels(click, &app_tx, &log_tx)
+            .unwrap();
+        assert_eq!(app.settings.selection, SettingsSelection::Role(before + 1));
+        assert!(matches!(
+            app.settings.popover,
+            Some(SettingsPopover::Harness { .. })
+        ));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
 }
 
 #[test]

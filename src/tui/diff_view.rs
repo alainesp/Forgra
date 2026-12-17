@@ -17,8 +17,6 @@ const DIFF_REVEAL_ROWS: usize = 20;
 const DIFF_AUTO_SPLIT_CODE_WIDTH: u16 = 40;
 const DIFF_PINNED_SPLIT_CODE_WIDTH: u16 = 12;
 pub(super) const DIFF_INTRALINE_DIFF_BYTE_LIMIT: usize = 8 * 1024;
-const DIFF_ROW_BACKGROUND_STRONG_NUMERATOR: u16 = 1;
-const DIFF_ROW_BACKGROUND_BLEND_DENOMINATOR: u16 = 2;
 
 #[derive(Debug, Clone)]
 pub(super) struct GitDiffTab {
@@ -3785,8 +3783,8 @@ fn blended_diff_row_background(strong: Color, palette: ThemePalette) -> Color {
     blend_colors(
         strong,
         palette.composer_bg,
-        DIFF_ROW_BACKGROUND_STRONG_NUMERATOR,
-        DIFF_ROW_BACKGROUND_BLEND_DENOMINATOR,
+        palette.diff_row_tint_percent,
+        100,
     )
     .unwrap_or(strong)
 }

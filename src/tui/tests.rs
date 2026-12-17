@@ -34389,6 +34389,109 @@ fn git_diff_hunk_navigation_advances_through_context_overlap() {
 }
 
 #[test]
+fn git_diff_row_tints_follow_theme_and_color_overrides() {
+    use Color::Rgb;
+
+    let custom = |theme| {
+        parse_tui_config(&format!(
+            r##"{{"theme":"{theme}","colors":{{
+                "composer_bg":"#101010","diff_add_bg":"#005000",
+                "diff_delete_bg":"#500000","diff_modify_bg":"#505000"
+            }}}}"##
+        ))
+        .unwrap()
+        .theme
+    };
+    for (palette, added, deleted, modified) in [
+        (
+            ThemePalette::default_theme(),
+            Rgb(21, 35, 25),
+            Rgb(38, 25, 25),
+            Rgb(37, 34, 22),
+        ),
+        (
+            ThemePalette::dark(),
+            Rgb(18, 30, 23),
+            Rgb(32, 22, 22),
+            Rgb(32, 29, 20),
+        ),
+        (
+            ThemePalette::light(),
+            Rgb(231, 239, 233),
+            Rgb(242, 233, 233),
+            Rgb(241, 237, 226),
+        ),
+        (
+            ThemePalette::high_contrast(),
+            Rgb(0, 85, 0),
+            Rgb(85, 0, 0),
+            Rgb(85, 42, 0),
+        ),
+        (
+            custom("light"),
+            Rgb(12, 32, 12),
+            Rgb(32, 12, 12),
+            Rgb(32, 32, 12),
+        ),
+        (
+            custom("high-contrast"),
+            Rgb(8, 48, 8),
+            Rgb(48, 8, 8),
+            Rgb(48, 48, 8),
+        ),
+    ] {
+        let row = |kind, side| diff_row_background(kind, side, palette);
+        assert_eq!(row(DiffRowKind::Added, DiffSide::Right), Some(added));
+        assert_eq!(row(DiffRowKind::Deleted, DiffSide::Left), Some(deleted));
+        for side in [DiffSide::Left, DiffSide::Right] {
+            assert_eq!(row(DiffRowKind::Modified, side), Some(modified));
+            assert_eq!(row(DiffRowKind::Unchanged, side), None);
+        }
+    }
+}
+
+#[test]
+fn git_diff_wrapped_tints_switch_themes_without_repaint_io() {
+    let (_temp, root) = temp_root();
+    let long = "added ".repeat(16);
+    for layout in [GitDiffLayoutMode::Split, GitDiffLayoutMode::Unified] {
+        let mut app = test_app(root.clone());
+        let mut tab = synthetic_diff_tab(synthetic_diff_document(&[], &["first", &long]));
+        tab.layout_mode = layout;
+        app.push_tab(MainTabKind::GitDiff(tab));
+        let _guard = super::guarded_fs::forbid_io();
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::high_contrast(),
+            ThemePalette::light(),
+        ] {
+            app.palette = palette;
+            app.service_diffs();
+            finish_diff_loads(&mut app);
+            let tint = diff_row_background(DiffRowKind::Added, DiffSide::Right, palette).unwrap();
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 76, 36);
+                let (left, right) = diff_content_areas(&app);
+                let start = if layout == GitDiffLayoutMode::Split {
+                    right.x
+                } else {
+                    left.x
+                };
+                let y = find_buffer_row_containing(&buffer, right, "added").unwrap();
+                for line in [y, y + 1] {
+                    assert_eq!(buffer[(start, line)].bg, tint);
+                    assert!((start..right.right()).any(|x| {
+                        let cell = &buffer[(x, line)];
+                        cell.symbol() == "a" && cell.bg == palette.diff_add_bg
+                    }));
+                }
+                assert_eq!(buffer[(right.right() - 1, y + 1)].bg, tint);
+            }
+        }
+    }
+}
+
+#[test]
 fn git_diff_changed_background_fills_affected_pane_width() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);

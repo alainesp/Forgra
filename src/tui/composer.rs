@@ -1099,6 +1099,7 @@ impl TuiApp {
     }
 
     pub(super) fn clear_composer_layout_hits(&mut self) {
+        self.layout.plan_ready_hit = None;
         self.layout.composer = None;
         self.layout.composer_prompt = None;
         self.layout.commit_cancel = None;
@@ -1424,6 +1425,12 @@ impl TuiApp {
             }
             ComposerMode::Interactive => {
                 if self.plan_ready() {
+                    if x + 10 <= area.right() {
+                        self.layout.plan_ready_hit = self
+                            .active_pane_tab_id()
+                            .zip(self.focused_chat())
+                            .map(|(id, t)| (id, t.turn_generation, Rect::new(x, y, 10, 1)));
+                    }
                     push_styled(
                         &mut spans,
                         &mut x,

@@ -59734,8 +59734,8 @@ fn codex_session_user_input_none_of_the_above_submits_notes() {
     assert_eq!(answer.selected_index, 1);
     assert_eq!(answer.answer["answer"], "None of the above");
     assert_eq!(answer.notes.as_deref(), Some("custom guidance"));
-    let text = render_to_text(&mut app, 100, 24);
-    assert!(text.contains("> custom guidance"), "{text}");
+    // The reader appends the marker once it knows whether the question is secret.
+    assert!(!render_to_text(&mut app, 100, 24).contains("custom guidance"));
 }
 
 #[test]
@@ -67122,6 +67122,63 @@ async fn review_provider_replay_and_default_permissions() {
 }
 
 #[test]
+fn interactive_proposal_split_pane_respects_pause_and_stale_hits() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    app.codex_session_tab_mut_by_id(id).unwrap().is_draft = false;
+    let plan = numbered_plan_lines(100);
+    super::codex_session::append_codex_session_semantic_event(
+        app.codex_session_tab_mut_by_id(id).unwrap(),
+        TranscriptEvent::agent(plan.clone()),
+    );
+    render_to_text(&mut app, 160, 34);
+    app.split_active_pane_right();
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    render_to_text(&mut app, 160, 34);
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.turn_generation = 1;
+    tab.active_turn_generation = None;
+    tab.follow_tail = false;
+    tab.scroll = 5;
+    tab.proposal = Some(super::shell::PlanProposal::new(1, plan.clone()));
+    let _guard = super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 160, 34);
+    assert!(!text.contains("Implement this plan?"));
+    assert_eq!(app.focused_chat().unwrap().scroll, 5);
+    let (_, _, hit) = app.layout.plan_ready_hit.unwrap();
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.turn_generation = 2;
+    tab.proposal = Some(super::shell::PlanProposal::new(2, plan));
+    let click = |app: &mut TuiApp, area: Rect| {
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), area.x, area.y),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    };
+    click(&mut app, hit);
+    assert!(!app.plan_visible());
+    render_to_text(&mut app, 140, 32);
+    let (_, _, new_hit) = app.layout.plan_ready_hit.unwrap();
+    assert_ne!(new_hit.x, hit.x);
+    click(&mut app, new_hit);
+    let text = render_to_text(&mut app, 140, 32);
+    assert!(
+        text.contains("Implement this plan?") && text.contains("plan body line 100"),
+        "{text}"
+    );
+    assert!(app.layout.plan_ready_hit.is_none());
+    app.focus_pane = FocusPane::Side;
+    assert!(!app.plan_visible());
+    assert!(!render_to_text(&mut app, 140, 32).contains("Implement this plan?"));
+    app.focus_pane = FocusPane::Main;
+    assert!(app.plan_visible());
+}
+
+#[test]
 fn interactive_proposal_dialog_and_dispatch() {
     for harness in InteractiveHarness::all() {
         for (clear, failure) in [
@@ -67162,6 +67219,10 @@ fn interactive_proposal_dialog_and_dispatch() {
                 numbered_plan_lines(100),
                 "wide ".repeat(65)
             );
+            app.codex_session_tab_mut_by_id(id)
+                .unwrap()
+                .semantic_transcript
+                .push(crate::artifacts::TranscriptEvent::agent(plan.clone()));
             let index = app.focused_chat().unwrap().active_turn_index.unwrap();
             let displayed = app.effective_composer_target_config(harness, InteractivePreset::Plan);
             let defaults = app.interactive_harness_options(harness, InteractivePreset::Default);
@@ -67197,8 +67258,34 @@ fn interactive_proposal_dialog_and_dispatch() {
                     assert!(text.contains("Implement this plan?"), "{text}");
                 }
                 let top = render_to_text(&mut app, 110, 32);
+                let rows = top.lines().collect::<Vec<_>>();
+                let header = rows
+                    .iter()
+                    .position(|s| s.contains("Implement this plan?"))
+                    .unwrap();
+                assert!(rows[header + 3].contains("Add additional details"));
+                let row = rows
+                    .iter()
+                    .position(|s| s.contains("plan body line 100"))
+                    .unwrap();
+                let col =
+                    super::display_width(rows[row].split_once("plan body line 100").unwrap().0);
+                for (kind, x) in [
+                    (MouseEventKind::Down(MouseButton::Left), col),
+                    (MouseEventKind::Drag(MouseButton::Left), col + 8),
+                    (MouseEventKind::Up(MouseButton::Left), col + 8),
+                ] {
+                    app.handle_mouse_event_with_channels(
+                        mouse(kind, x as u16, row as u16),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
+                }
+                app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                assert!(take_test_clipboard_text().unwrap().contains("plan"));
                 app.handle_mouse_event_with_channels(
-                    mouse(MouseEventKind::ScrollDown, 30, 10),
+                    mouse(MouseEventKind::ScrollUp, 30, 10),
                     &tx,
                     &logs,
                 )
@@ -67227,7 +67314,20 @@ fn interactive_proposal_dialog_and_dispatch() {
                 for _ in 0..2 {
                     assert!(render_to_text(&mut app, 110, 32).contains("Plan ready"));
                 }
-                reopen(&mut app);
+                let (_, _, hit) = app.layout.plan_ready_hit.unwrap();
+                assert_eq!(hit.width, 10);
+                app.scroll_codex_session_by_id(id, -10);
+                app.handle_mouse_event_with_channels(
+                    mouse(
+                        MouseEventKind::Down(MouseButton::Left),
+                        hit.right() - 1,
+                        hit.y,
+                    ),
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+                assert!(app.plan_visible() && app.focused_chat().unwrap().follow_tail);
                 key(&mut app, KeyCode::Up);
                 key(&mut app, KeyCode::Enter);
                 assert_eq!(app.composer.prompt, "keep");
@@ -67240,8 +67340,13 @@ fn interactive_proposal_dialog_and_dispatch() {
                 key(&mut app, KeyCode::Enter);
                 assert_eq!(app.composer.image_attachments.len(), 1);
                 app.composer.image_attachments.clear();
+                app.handle_paste("a\nb\nc").unwrap();
+                assert!(!app.composer.collapsed_pastes.is_empty());
+                let pastes = app.composer.collapsed_pastes.clone();
                 reopen(&mut app);
                 key(&mut app, KeyCode::Esc);
+                assert_eq!(app.composer.collapsed_pastes, pastes);
+                app.composer.clear_prompt();
                 assert!(!render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
                 reopen(&mut app);
                 key(&mut app, KeyCode::Up);
@@ -67361,7 +67466,18 @@ async fn interactive_proposal_provider_round_trip() {
             let prefs = app.chat_composer.as_ref().unwrap().1.config().targets;
             for input in ["probe-plan-question", "probe-plan", ""] {
                 if input.is_empty() {
-                    assert!(render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
+                    let text = render_to_text(&mut app, 110, 32);
+                    assert!(text.contains("Implement this plan?"));
+                    assert_eq!(text.matches("Ship it").count(), 1, "{text}");
+                    assert!(!text.contains("proposed_plan"));
+                    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+                    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                    let copied = take_test_clipboard_text().unwrap();
+                    assert_eq!(copied.matches("Ship it").count(), 1);
+                    assert!(
+                        !copied.contains("proposed_plan")
+                            && !copied.contains("Implement this plan?")
+                    );
                     key(&mut app, if clear { KeyCode::Up } else { KeyCode::Down });
                 } else {
                     assert!(!app.plan_ready());

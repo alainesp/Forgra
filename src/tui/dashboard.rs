@@ -4321,10 +4321,11 @@ fn interactive_session_step_summaries(
         .map(|(position, turn)| {
             let started = turn.started_at.is_some();
             let cost = estimate_interactive_turn_cost(record, turn, PricingPeriod::current());
-            let mut label = if position == 0 {
-                record.harness.label().to_owned()
-            } else {
-                format!("turn {}", turn.index)
+            let mut label = match turn.acp_launch.as_ref().map(|l| l.preset) {
+                Some(InteractivePreset::Plan) => "Plan".into(),
+                Some(InteractivePreset::Review) => "Review".into(),
+                _ if position == 0 => record.harness.label().to_owned(),
+                _ => format!("turn {}", turn.index),
             };
             if let Some(cost) = &cost {
                 for source in cost.price_sources() {
@@ -5907,6 +5908,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interactive_mixed_turn_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        for harness in InteractiveHarness::all() {
+            let mut record = dashboard_test_interactive_session(
+                &root,
+                harness,
+                "Modes",
+                InteractiveSessionStatus::Running,
+            );
+            for preset in [
+                InteractivePreset::Plan,
+                InteractivePreset::Review,
+                InteractivePreset::Default,
+            ] {
+                record.push_running_turn(None, None);
+                record.turns.last_mut().unwrap().acp_launch = Some(InteractiveLaunchOptions {
+                    review: None,
+                    compact: false,
+                    selections: None,
+                    native_thread: None,
+                    display_prompt: None,
+                    submitted: None,
+                    prompt: "chat".into(),
+                    skill: None,
+                    preset,
+                    harness_options: HarnessOptions::default(),
+                    image_attachments: Vec::new(),
+                });
+            }
+            for status in [
+                InteractiveSessionTurnStatus::Pending,
+                InteractiveSessionTurnStatus::Running,
+                InteractiveSessionTurnStatus::Completed,
+            ] {
+                for turn in &mut record.turns {
+                    turn.status = status;
+                }
+                let restored =
+                    serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+                assert_eq!(
+                    interactive_session_step_summaries(&restored, OffsetDateTime::now_utc())
+                        .into_iter()
+                        .map(|s| s.label)
+                        .collect::<Vec<_>>(),
+                    ["Plan", "Review", "turn 3"]
+                );
+            }
+        }
+    }
     #[test]
     fn interactive_codex_turn_labels_ignore_requested_and_effective_speed() {
         let temp = tempfile::tempdir().unwrap();

@@ -799,6 +799,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) main_content: Option<Rect>,
     pub(in crate::tui) composer: Option<Rect>,
     pub(in crate::tui) commit_cancel: Option<Rect>,
+    pub(in crate::tui) plan_ready_hit: Option<(u64, u64, Rect)>,
     pub(in crate::tui) composer_prompt: Option<Rect>,
     pub(in crate::tui) activity_rail: Option<Rect>,
     pub(in crate::tui) side_panel: Option<Rect>,

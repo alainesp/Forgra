@@ -11,21 +11,8 @@ pub(in crate::tui) struct PlanProposal {
 #[derive(Debug, Clone)]
 struct PlanDialog {
     selected: usize,
-    scroll: usize,
-    max: usize,
-    page: usize,
     actions: Rect,
-    preview: Option<Box<PlanPreview>>,
 }
-
-#[derive(Debug, Clone)]
-struct PlanPreview {
-    width: u16,
-    palette: ThemePalette,
-    ascii: bool,
-    lines: Vec<Line<'static>>,
-}
-
 impl PlanProposal {
     pub(in crate::tui) fn new(generation: u64, text: String) -> Self {
         Self {
@@ -69,90 +56,84 @@ impl TuiApp {
     }
 
     pub(super) fn open_plan(&mut self) {
+        if !self.plan_ready() {
+            return;
+        }
+        if let Some(id) = self.active_pane_tab_id() {
+            self.follow_chat_tail(id);
+        }
         if let Some(plan) = self.plan_mut() {
             plan.shown = true;
             plan.dialog = Some(PlanDialog {
                 selected: 2,
-                scroll: 0,
-                max: 0,
-                page: 1,
                 actions: Rect::default(),
-                preview: None,
             });
         }
     }
 
     fn plan_overlay_allowed(&self) -> bool {
-        !self.non_footer_transient_overlay_open()
+        self.current_visible_modal_dialog().is_none()
+            && !self.non_footer_transient_overlay_open()
             && self.harness_limits_overlay.is_none()
             && self.recovery_picker.is_none()
             && self.onboarding.is_none()
             && self.pending_quit.is_none()
     }
 
-    pub(super) fn plan_visible(&self) -> bool {
-        self.current_plan().is_some_and(|p| p.dialog.is_some()) && self.plan_overlay_allowed()
+    pub(in crate::tui) fn plan_visible(&self) -> bool {
+        self.focused_codex_session_embeds_composer()
+            && self.current_plan().is_some_and(|p| p.dialog.is_some())
+            && self.plan_overlay_allowed()
     }
 
-    pub(super) fn render_plan(&mut self, frame: &mut Frame<'_>, root: Rect) {
+    pub(in crate::tui) fn prepare_plan(&mut self) {
         if !self.plan_overlay_allowed() {
             return;
         }
         let blocked = self.plan_blocked();
         if self.focus_pane != FocusPane::Side
             && !blocked
+            && self.focused_chat().is_some_and(|tab| tab.follow_tail)
             && self.current_plan().is_some_and(|p| !p.shown)
         {
             self.open_plan();
         }
+    }
+    pub(in crate::tui) fn render_plan(&mut self, frame: &mut Frame<'_>, root: Rect) {
+        self.clear_composer_layout_hits();
+        let blocked = self.plan_blocked();
         let palette = self.palette;
         let ascii = self.icon_mode == IconMode::Ascii;
         let Some(plan) = self.plan_mut() else { return };
         let Some(dialog) = plan.dialog.as_mut() else {
             return;
         };
-        let popup = centered_rect(
-            root.width.min(96),
-            root.height.saturating_sub(4).max(10).min(root.height),
-            root,
-        );
-        let block = panel_block("Implement this plan?", palette);
-        let inner = block.inner(popup);
-        frame.render_widget(Clear, popup);
-        frame.render_widget(block, popup);
-        let footer_height = u16::from(inner.height >= 4);
-        let [body, actions, footer] = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(3),
-            Constraint::Length(footer_height),
-        ])
-        .areas(inner);
+        let [header, actions] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(root);
         dialog.actions = actions;
-        dialog.page = usize::from(body.height).max(1);
-        if dialog.preview.as_ref().is_none_or(|preview| {
-            preview.width != body.width || preview.palette != palette || preview.ascii != ascii
-        }) {
-            let text = markdown_preview_text(
-                &plan.text.lines().map(str::to_owned).collect::<Vec<_>>(),
-                palette,
-                MarkdownPreviewOptions {
-                    max_width: Some(body.width.max(1) as usize),
-                    ascii,
-                    ..Default::default()
-                },
-            );
-            dialog.preview = Some(Box::new(PlanPreview {
-                width: body.width,
-                palette,
-                ascii,
-                lines: crate::tui::shared::soft_wrap_text(&text, body.width.max(1)).lines,
-            }));
-        }
-        let lines = &dialog.preview.as_ref().unwrap().lines;
-        dialog.max = lines.len().saturating_sub(dialog.page);
-        dialog.scroll = dialog.scroll.min(dialog.max);
-        let visible = &lines[dialog.scroll..(dialog.scroll + dialog.page).min(lines.len())];
-        frame.render_widget(Paragraph::new(visible.to_vec()), body);
+        let title = "Implement this plan?";
+        let full = if blocked {
+            "Clear draft to implement  Esc Dismiss"
+        } else if ascii {
+            "Up/Down Select  Enter Confirm  Esc Dismiss"
+        } else {
+            "↑↓ Select  Enter Confirm  Esc Dismiss"
+        };
+        let hint = [full, "Enter Confirm  Esc Dismiss", "Esc Dismiss"]
+            .into_iter()
+            .find(|h| title.len() + 2 + display_width(h) <= usize::from(header.width))
+            .unwrap_or("");
+        frame.render_widget(Clear, root);
+        frame.render_widget(
+            Paragraph::new(title).style(palette.composer_accent_style()),
+            header,
+        );
+        frame.render_widget(
+            Paragraph::new(hint)
+                .right_aligned()
+                .style(palette.muted_style()),
+            header,
+        );
         if blocked {
             dialog.selected = 2;
         }
@@ -177,18 +158,10 @@ impl TuiApp {
             } else {
                 " "
             };
-            Line::styled(format!(" {marker}{}. {label}", i + 1), style)
+            Line::styled(format!("{marker} {}. {label}", i + 1), style)
         })
         .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(rows), actions);
-        let hint = if blocked {
-            "Clear draft to implement | Esc Dismiss"
-        } else if ascii {
-            "Up/Down Select  Enter Confirm  Esc Dismiss  PgUp/PgDn Scroll"
-        } else {
-            "↑↓ Select  Enter Confirm  Esc Dismiss  PgUp/PgDn Scroll"
-        };
-        frame.render_widget(Paragraph::new(hint).style(palette.muted_style()), footer);
         self.set_cursor_target(None);
     }
 
@@ -211,10 +184,11 @@ impl TuiApp {
             KeyCode::Esc => plan.dialog = None,
             KeyCode::Up if !blocked => d.selected = (d.selected + 2) % 3,
             KeyCode::Down if !blocked => d.selected = (d.selected + 1) % 3,
-            KeyCode::Home => d.scroll = 0,
-            KeyCode::End => d.scroll = d.max,
-            KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(d.page),
-            KeyCode::PageDown => d.scroll = (d.scroll + d.page).min(d.max),
+            KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Char('c' | 'a') => self.handle_codex_session_tab_key(key),
             KeyCode::Enter => {
                 let choice = d.selected;
                 self.confirm_plan(choice, tx)?;
@@ -228,24 +202,35 @@ impl TuiApp {
         &mut self,
         mouse: MouseEvent,
         tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) -> Result<()> {
-        let Some(d) = self.plan_mut().and_then(|p| p.dialog.as_mut()) else {
-            return Ok(());
-        };
-        match mouse.kind {
-            MouseEventKind::ScrollUp => d.scroll = d.scroll.saturating_sub(3),
-            MouseEventKind::ScrollDown => d.scroll = (d.scroll + 3).min(d.max),
-            MouseEventKind::Down(MouseButton::Left)
-                if d.actions.contains((mouse.column, mouse.row).into()) =>
-            {
-                let choice = usize::from(mouse.row - d.actions.y);
-                self.confirm_plan(choice, tx)?;
-            }
-            _ => {}
+    ) -> Result<bool> {
+        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            || !self.plan_overlay_allowed()
+        {
+            return Ok(false);
         }
-        Ok(())
+        let point = (mouse.column, mouse.row).into();
+        if self.plan_visible() {
+            if let Some(actions) = self
+                .current_plan()
+                .and_then(|p| p.dialog.as_ref())
+                .map(|d| d.actions)
+                && actions.contains(point)
+            {
+                self.confirm_plan(usize::from(mouse.row - actions.y), tx)?;
+                return Ok(true);
+            }
+        } else if let Some((id, generation, area)) = self.layout.plan_ready_hit
+            && area.contains(point)
+            && self.active_pane_tab_id() == Some(id)
+            && self
+                .current_plan()
+                .is_some_and(|p| p.generation == generation)
+        {
+            self.open_plan();
+            return Ok(true);
+        }
+        Ok(false)
     }
-
     fn confirm_plan(
         &mut self,
         choice: usize,

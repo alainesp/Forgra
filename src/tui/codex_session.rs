@@ -1490,7 +1490,13 @@ impl TuiApp {
         } else {
             0
         };
-        let composer_height = if embed_composer {
+        if embed_composer {
+            self.prepare_plan();
+        }
+        let panel = embed_composer && self.plan_visible();
+        let composer_height = if panel {
+            4
+        } else if embed_composer {
             dynamic_composer_height_for_area(
                 &self.composer,
                 ComposerMode::Interactive,
@@ -1644,7 +1650,16 @@ impl TuiApp {
         self.push_codex_session_transcript_body_hit(inner, tab_id, scroll, row_count);
         self.push_transcript_fold_hits(inner, tab_id, scroll, &header_lines);
         if let Some(composer_area) = composer_area {
-            self.render_codex_session_embedded_composer(frame, composer_area, tab_id, stop_width);
+            if panel {
+                self.render_plan(frame, composer_area);
+            } else {
+                self.render_codex_session_embedded_composer(
+                    frame,
+                    composer_area,
+                    tab_id,
+                    stop_width,
+                );
+            }
         }
     }
 
@@ -1818,6 +1833,7 @@ impl TuiApp {
             KeyCode::Left | KeyCode::Right => {
                 self.navigate_chat_fold(tab_id, if key.code == KeyCode::Left { -1 } else { 1 });
             }
+            KeyCode::Home => self.scroll_codex_session_by_id(tab_id, isize::MIN),
             KeyCode::End => self.follow_chat_tail(tab_id),
             KeyCode::Down => self.scroll_codex_session_by_id(tab_id, 1),
             KeyCode::Up => self.scroll_codex_session_by_id(tab_id, -1),
@@ -2216,14 +2232,20 @@ impl TuiApp {
         if tab.active_turn_generation != Some(turn_generation) {
             bail!("Codex session question is stale");
         }
-        if let Some(q) = &tab.pending_question
-            && q.kind.is_acp()
-            && crate::acp::question_request_token(&q.question)
+        let Some(request) = &tab.pending_question else {
+            bail!("Codex session is not waiting for input");
+        };
+        if request.kind.is_acp()
+            && crate::acp::question_request_token(&request.question)
                 != answer.answer["acpRequest"].as_str()
         {
             bail!("Antigravity question has changed");
         }
-        if (tab.ask.is_some() || tab.harness == InteractiveHarness::Antigravity)
+        // The Codex reader owns both sides of an input exchange, including Ask.
+        let recorded_by_reader = tab.harness == InteractiveHarness::Codex
+            && request.kind == HarnessQuestionKind::CodexAppServerUserInput;
+        if !recorded_by_reader
+            && (tab.ask.is_some() || tab.harness == InteractiveHarness::Antigravity)
             && let Some(marker) = codex_session_answer_marker_event(turn_generation, answer_text)
         {
             let mut writer = CodexSessionLogWriter::open(&CodexSessionLogPaths {
@@ -2234,13 +2256,14 @@ impl TuiApp {
             writer.flush()?;
             tab.turn_body_bytes += marker.body().len();
         }
-        let Some(request) = tab.pending_question.take() else {
-            bail!("Codex session is not waiting for input");
-        };
         request
             .answer_sender
             .send(answer)
             .map_err(|_| anyhow!("Codex session answer channel closed"))?;
+        tab.pending_question = None;
+        if recorded_by_reader {
+            return Ok(());
+        }
         let text = answer_text.trim();
         if !text.is_empty() {
             if tab.semantic_transcript.is_empty() {
@@ -3190,6 +3213,7 @@ async fn wait_for_codex_session_turn(
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
     let mut plan = (context.ask.is_none() && is_plan_request(context.options))
         .then(crate::harness_adapters::CodexFinalMessageTracker::default);
+    let mut stream = PlanStream::default();
     let mut proposal = None;
     let mut turn_complete = false;
     let mut interrupt = None;
@@ -3281,8 +3305,15 @@ async fn wait_for_codex_session_turn(
                 {
                     continue;
                 }
-                if let Some(plan) = &mut plan {
-                    plan.observe_plan(&method, &params);
+                if let Some(plan) = &mut plan
+                    && let Some(event) = stream.observe(plan, &method, &params, turn_id)
+                {
+                    log_writer.write_semantic_event(&event)?;
+                    push_codex_session_semantic_event(
+                        context.output_buffer,
+                        context.identity.turn_generation,
+                        event,
+                    );
                 }
                 if let Some(evidence) = &mut context.evidence {
                     evidence.observe(&method, &params, thread_id, turn_id);
@@ -3346,8 +3377,9 @@ async fn wait_for_codex_session_turn(
                 let completed = answer
                     .as_mut()
                     .and_then(|a| a.observe(&method, &params, turn_id));
-                if let Some(event) =
-                    completed.or_else(|| codex_notification_transcript_event(&method, &params, ""))
+                if !(plan.is_some() && method == "item/plan/delta")
+                    && let Some(event) = completed
+                        .or_else(|| codex_notification_transcript_event(&method, &params, ""))
                 {
                     log_writer.write_semantic_event(&event)?;
                     push_codex_session_semantic_event(
@@ -3416,26 +3448,30 @@ async fn wait_for_codex_session_turn(
                     client.respond_unsupported(&id, &method).await?;
                     continue;
                 }
-                let mut event = codex_request_transcript_event(&method, &params);
-                log_writer.write_semantic_event(&event)?;
-                if context.ask.is_none() && context.options.harness_options.full_access_requested()
-                {
-                    project_approved_command(&mut event);
-                }
-                push_codex_session_semantic_event(
-                    context.output_buffer,
-                    context.identity.turn_generation,
-                    event,
-                );
-                if context.ask.is_some() {
-                    // The UI appends the user's answer through a separate handle.
-                    log_writer.flush()?;
+                if method != "item/tool/requestUserInput" {
+                    let mut event = codex_request_transcript_event(&method, &params);
+                    log_writer.write_semantic_event(&event)?;
+                    if context.ask.is_none()
+                        && context.options.harness_options.full_access_requested()
+                    {
+                        project_approved_command(&mut event);
+                    }
+                    push_codex_session_semantic_event(
+                        context.output_buffer,
+                        context.identity.turn_generation,
+                        event,
+                    );
+                    if context.ask.is_some() {
+                        // The UI appends the user's answer through a separate handle.
+                        log_writer.flush()?;
+                    }
                 }
                 // The reader cannot consume acknowledgements during a modal dialog.
                 let paused = tokio::time::Instant::now();
-                let result =
-                    handle_codex_session_server_request(client, &context, &id, &method, &params)
-                        .await;
+                let result = handle_codex_session_server_request(
+                    client, &context, log_writer, &id, &method, &params,
+                )
+                .await;
                 let elapsed = paused.elapsed();
                 for (_, deadline) in pending.values_mut() {
                     *deadline += elapsed;
@@ -3485,18 +3521,14 @@ pub(super) fn codex_session_notification_output<'a>(
 async fn handle_codex_session_server_request(
     client: &mut CodexPooledClient,
     context: &CodexSessionTurnContext<'_>,
+    log_writer: &mut CodexSessionLogWriter,
     id: &Value,
     method: &str,
     params: &Value,
 ) -> Result<()> {
     if method == "item/tool/requestUserInput" {
-        let answers = answer_codex_session_user_input_questions(
-            context.identity,
-            params,
-            context.cancellation_token.clone(),
-            context.app_tx.clone(),
-        )
-        .await?;
+        let answers =
+            answer_codex_session_user_input_questions(context, log_writer, params).await?;
         return client
             .respond_result(id, json!({ "answers": answers }))
             .await;
@@ -3537,27 +3569,133 @@ async fn handle_codex_session_server_request(
     Ok(())
 }
 
+const PLAN_STREAM: &str = "forgra/codex-session-plan";
+
+// Keep deltas identifiable in the append-only transcript. A revised completion
+// supersedes just this turn's earlier plan, never adjacent assistant messages.
+#[derive(Default)]
+struct PlanStream {
+    item: Option<String>,
+    visible: String,
+    revision: usize,
+    completed: bool,
+}
+
+impl PlanStream {
+    fn observe(
+        &mut self,
+        tracker: &mut crate::harness_adapters::CodexFinalMessageTracker,
+        method: &str,
+        params: &Value,
+        turn_id: &str,
+    ) -> Option<crate::artifacts::TranscriptEvent> {
+        let body = match method {
+            "item/plan/delta" => {
+                let delta = params["delta"].as_str().filter(|s| !s.is_empty())?;
+                let id = params["itemId"]
+                    .as_str()
+                    .or_else(|| params["item_id"].as_str());
+                if self.completed || self.item.as_deref() != id {
+                    *tracker = Default::default();
+                    self.visible.clear();
+                    self.revision += 1;
+                    self.item = id.map(str::to_owned);
+                    self.completed = false;
+                }
+                tracker.observe_plan(method, params);
+                self.visible.push_str(delta);
+                delta.to_owned()
+            }
+            "item/completed" | "turn/completed" => {
+                if method == "item/completed" {
+                    let item = crate::codex_semantic::codex_notification_item(params)?;
+                    if item["type"] != "plan" {
+                        return None;
+                    }
+                    tracker.observe_plan(method, params);
+                    self.completed = true;
+                } else if params["turn"]["id"] != turn_id {
+                    return None;
+                }
+                let text = tracker.finish(&params["turn"], true);
+                if text.is_empty() || self.visible.trim() == text {
+                    return None;
+                }
+                // Publish the whole correction even when it only extends
+                // a prefix. Other output may have arrived since the delta.
+                self.revision += 1;
+                self.visible.clone_from(&text);
+                text
+            }
+            _ => return None,
+        };
+        Some(
+            crate::artifacts::TranscriptEvent::tool_output(Some(PLAN_STREAM.into()), None, body)
+                .with_item_id(Some(turn_id.into()))
+                .with_status(Some(self.revision.to_string())),
+        )
+    }
+}
+
+fn secret_question(question: &Value) -> bool {
+    question["isSecret"] == true || question["is_secret"] == true
+}
+
+fn question_body(question: &Value) -> &str {
+    question["question"]
+        .as_str()
+        .unwrap_or("Codex requested input.")
+}
+
 async fn answer_codex_session_user_input_questions(
-    identity: CodexSessionTurnIdentity,
+    context: &CodexSessionTurnContext<'_>,
+    log_writer: &mut CodexSessionLogWriter,
     params: &Value,
-    cancellation_token: CancellationToken,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<Value> {
+    let identity = context.identity;
+    let mut emit = |event: crate::artifacts::TranscriptEvent| -> Result<()> {
+        log_writer.write_semantic_event(&event)?;
+        log_writer.flush()?;
+        push_codex_session_semantic_event(context.output_buffer, identity.turn_generation, event);
+        Ok(())
+    };
     let questions = codex_user_input_questions(params)?;
     let mut answers = serde_json::Map::new();
     for question in questions {
+        if context.cancellation_token.is_cancelled() {
+            bail!("Codex session canceled");
+        }
         let question_id = codex_user_question_id(question)?;
+        emit(crate::artifacts::TranscriptEvent::agent(format!(
+            "\n\n{}\n\n",
+            question_body(question)
+        )))?;
         let options = codex_user_question_options(question);
         let answer = ask_codex_session_question(
             identity,
             codex_user_question_text(question),
             options.clone(),
             HarnessQuestionKind::CodexAppServerUserInput,
-            cancellation_token.clone(),
-            app_tx.clone(),
+            context.cancellation_token.clone(),
+            context.app_tx.clone(),
         )
         .await?;
         let answer_text = codex_live_answer_text(&answer, &options);
+        let display = if secret_question(question) {
+            "[REDACTED]".into()
+        } else if answer
+            .notes
+            .as_deref()
+            .is_some_and(|n| !n.trim().is_empty())
+        {
+            answer_text.clone()
+        } else {
+            crate::user_questions::sanitized_user_question_option_label(&answer_text)
+        };
+        if let Some(marker) = codex_session_answer_marker_event(identity.turn_generation, &display)
+        {
+            emit(marker)?;
+        }
         answers.insert(question_id.to_owned(), json!({ "answers": [answer_text] }));
     }
     Ok(Value::Object(answers))
@@ -4254,6 +4392,77 @@ fn codex_session_markdown_options_for_body_area(
     }
 }
 
+pub(super) fn conversation_events(
+    events: &[crate::artifacts::TranscriptEvent],
+    harness: InteractiveHarness,
+) -> std::borrow::Cow<'_, [crate::artifacts::TranscriptEvent]> {
+    use crate::artifacts::TranscriptEvent;
+    let mut projected = std::borrow::Cow::Borrowed(events);
+    let mut revisions = std::collections::HashMap::new();
+    for (index, event) in events.iter().enumerate().rev() {
+        if let TranscriptEvent::ToolOutput {
+            method: Some(method),
+            item_id: Some(turn),
+            status,
+            body,
+            ..
+        } = event
+            && method == PLAN_STREAM
+        {
+            let latest = revisions.entry(turn).or_insert(status);
+            projected.to_mut()[index] =
+                TranscriptEvent::agent(if *latest == status { body.as_str() } else { "" });
+        }
+    }
+    let mut secret_answers = 0;
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            TranscriptEvent::ToolCall { method, params, .. }
+                if method == "item/tool/requestUserInput" =>
+            {
+                // Historical Ask logs may coalesce adjacent answers, losing
+                // the boundaries between secret and non-secret values.
+                let questions = params["questions"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                secret_answers = if questions.iter().any(secret_question) {
+                    questions.len()
+                } else {
+                    0
+                };
+                let body = questions
+                    .iter()
+                    .map(question_body)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                projected.to_mut()[index] = TranscriptEvent::agent(body);
+            }
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                ..
+            } if secret_answers > 0 && method == CODEX_SESSION_ANSWER_METHOD => {
+                secret_answers -= 1;
+                if let TranscriptEvent::ToolOutput { body, .. } = &mut projected.to_mut()[index] {
+                    *body = "[REDACTED]".into();
+                }
+            }
+            _ if native_prompt_text(event).is_some() => secret_answers = 0,
+            TranscriptEvent::Agent { body }
+                if harness == InteractiveHarness::Antigravity
+                    && acp_chat::proposed_plan(body).is_some() =>
+            {
+                projected.to_mut()[index] = TranscriptEvent::agent(
+                    body.replace("<proposed_plan>", "")
+                        .replace("</proposed_plan>", ""),
+                );
+            }
+            _ => {}
+        }
+    }
+    projected
+}
+
 fn codex_session_transcript_text(
     tab: &CodexSessionTab,
     fold_state: &TranscriptFoldState,
@@ -4282,8 +4491,9 @@ fn codex_session_transcript_text(
         };
     }
     let overflow = tab.semantic_overflow;
+    let events = conversation_events(&tab.semantic_transcript, tab.harness);
     let render = render_semantic_at(
-        &tab.semantic_transcript,
+        &events,
         fold_state,
         palette,
         SemanticTranscriptRenderOptions {
@@ -4443,6 +4653,164 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&paths.jsonl).unwrap(),
             "{\"jsonrpc\":\"2.0\",\"method\":\"fake\"}\n"
+        );
+    }
+
+    #[test]
+    fn conversation_events_history_and_plan_streams() {
+        use crate::artifacts::TranscriptEvent;
+        let events = [
+            codex_request_transcript_event(
+                "item/tool/requestUserInput",
+                &json!({"questions":[{"header":"Hidden","id":"key","question":"First?"},{"question":"Second?"}]}),
+            ),
+            TranscriptEvent::agent("intro <proposed_plan># Plan</proposed_plan>"),
+        ];
+        assert_eq!(
+            conversation_events(&events, InteractiveHarness::Codex)[0].body(),
+            "First?\n\nSecond?"
+        );
+        assert_eq!(
+            conversation_events(&events, InteractiveHarness::Antigravity)[1].body(),
+            "intro # Plan"
+        );
+        assert!(events[1].body().contains("<proposed_plan>"));
+        let history = [
+            codex_request_transcript_event(
+                "item/tool/requestUserInput",
+                &json!({"questions":[{"question":"Token?", "isSecret":true}]}),
+            ),
+            codex_session_answer_marker_event(1, "private").unwrap(),
+            codex_session_prompt_marker_event(2, "next").unwrap(),
+            codex_session_answer_marker_event(2, "public").unwrap(),
+        ];
+        let display = conversation_events(&history, InteractiveHarness::Codex);
+        assert_eq!(display[1].body(), "[REDACTED]");
+        assert_eq!(display[3].body(), "public");
+        assert_eq!(history[1].body(), "private");
+    }
+
+    #[test]
+    fn conversation_events_plan_completion_order_and_revisions() {
+        use crate::artifacts::TranscriptEvent;
+        for delta in ["", "Plan ", "Plan text", "obsolete"] {
+            let mut stream = PlanStream::default();
+            let mut tracker = Default::default();
+            let mut events = Vec::new();
+            events.extend(stream.observe(
+                &mut tracker,
+                "item/plan/delta",
+                &json!({"delta":delta}),
+                "t",
+            ));
+            events.extend(stream.observe(
+                &mut tracker,
+                "item/completed",
+                &json!({"item":{"type":"plan","text":"Plan text"}}),
+                "t",
+            ));
+            events.push(TranscriptEvent::agent("After"));
+            let visible = |events: &[TranscriptEvent]| {
+                conversation_events(events, InteractiveHarness::Codex)
+                    .iter()
+                    .map(TranscriptEvent::body)
+                    .collect::<String>()
+            };
+            assert_eq!(visible(&events), "Plan textAfter");
+            events.extend(stream.observe(
+                &mut tracker,
+                "item/completed",
+                &json!({"item":{"type":"plan","text":"New"}}),
+                "t",
+            ));
+            events.extend(stream.observe(
+                &mut tracker,
+                "turn/completed",
+                &json!({"turn":{"id":"t"}}),
+                "t",
+            ));
+            assert_eq!(visible(&events), "AfterNew");
+            let markdown = events
+                .iter()
+                .map(|event| encode_transcript_event(event).unwrap())
+                .collect::<String>();
+            let replay = decode_transcript_events(&markdown).unwrap().unwrap();
+            assert_eq!(visible(&replay), "AfterNew");
+        }
+    }
+    #[tokio::test]
+    async fn conversation_events_live_and_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let session_id = Uuid::new_v4();
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("session.md"),
+            jsonl: root.join("session.jsonl"),
+        };
+        let mut writer = CodexSessionLogWriter::open(&paths).unwrap();
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+        let output_buffer =
+            shared_codex_session_output_buffer(7, paths.markdown.clone(), app_tx.clone());
+        let options = test_codex_launch_options("question");
+        let context = CodexSessionTurnContext {
+            evidence: None,
+            ask: None,
+            identity: CodexSessionTurnIdentity {
+                tab_id: 7,
+                session_id,
+                turn_index: 2,
+                turn_generation: 4,
+            },
+            base_dir: &root,
+            state_dir: &root,
+            options: &options,
+            cancellation_token: CancellationToken::new(),
+            output_buffer: &output_buffer,
+            app_tx,
+        };
+
+        let params = json!({"questions":[{"id":"one","question":"First?","header":"Hidden","options":[{"label":"Go (Recommended)","description":"Hidden"}]},{"id":"two","question":"Second?"},{"id":"three","question":"Secret?","isSecret":true}]});
+        let reader = answer_codex_session_user_input_questions(&context, &mut writer, &params);
+        let dialog = async {
+            for notes in [None, Some("custom"), Some("private")] {
+                loop {
+                    if let TuiMessage::Session(TuiSessionMessage::CodexEvent {
+                        event: CodexSessionEvent::UserQuestion { answer_sender, .. },
+                        ..
+                    }) = app_rx.recv().await.unwrap()
+                    {
+                        answer_sender
+                            .send(HarnessLiveAnswer {
+                                selected_index: 0,
+                                notes: notes.map(str::to_owned),
+                                answer: json!({}),
+                            })
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+        };
+        let (answers, ()) = tokio::join!(reader, dialog);
+        assert_eq!(answers.unwrap()["three"]["answers"][0], "private");
+        context.cancellation_token.cancel();
+        assert!(
+            answer_codex_session_user_input_questions(&context, &mut writer, &params)
+                .await
+                .is_err()
+        );
+        let markdown = std::fs::read_to_string(&paths.markdown).unwrap();
+        assert!(!markdown.contains("private") && !markdown.contains("Hidden"));
+        let saved = decode_transcript_events(&markdown).unwrap().unwrap();
+        let live = drain_codex_session_output(&output_buffer)
+            .batches
+            .into_iter()
+            .flat_map(|batch| batch.semantic_events)
+            .collect::<Vec<_>>();
+        assert_eq!(saved, live);
+        assert_eq!(
+            saved.iter().map(|e| e.body().trim()).collect::<Vec<_>>(),
+            ["First?", "Go", "Second?", "custom", "Secret?", "[REDACTED]"]
         );
     }
 

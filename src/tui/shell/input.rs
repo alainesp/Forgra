@@ -649,8 +649,7 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(false);
         }
-        if self.plan_visible() && self.select_visible_modal_dialog().is_none() {
-            self.plan_mouse(mouse, app_tx)?;
+        if self.plan_mouse(mouse, app_tx)? {
             return Ok(false);
         }
         if self.review_picker.is_some() && self.select_visible_modal_dialog().is_none() {

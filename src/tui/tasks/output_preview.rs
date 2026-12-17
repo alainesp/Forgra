@@ -56,6 +56,11 @@ impl ArtifactPreviewSource {
             restore_preview_steering(history, record);
         }
         crate::tui::codex_session::project_saved_commands(record, &mut history.events);
+        if let std::borrow::Cow::Owned(events) =
+            crate::tui::codex_session::conversation_events(&history.events, record.harness)
+        {
+            history.events = events;
+        }
         Some(std::sync::Arc::new(source))
     }
 

@@ -515,7 +515,7 @@ impl TuiApp {
     }
 }
 
-fn proposed_plan(text: &str) -> Option<String> {
+pub(super) fn proposed_plan(text: &str) -> Option<String> {
     let (before, rest) = text.split_once("<proposed_plan>")?;
     let (plan, after) = rest.split_once("</proposed_plan>")?;
     let plan = plan.trim();

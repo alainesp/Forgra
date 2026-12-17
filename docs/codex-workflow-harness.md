@@ -93,7 +93,7 @@ Forgra sends the resolved `serviceTier` on `thread/start`, `thread/resume` and `
 
 Model discovery checks `serviceTiers` independently for Fast (`fast` or `priority`) and UltraFast (`ultrafast`). An explicit list without a tier marks it unsupported. Missing metadata, including older caches, leaves support unknown and selectable. Only a user model edit downgrades unsupported speeds. UltraFast falls back to supported Fast or Standard, and Fast falls back to Standard. Catalog refresh, launch, resume and retry preserve saved speeds.
 
-Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask, Plan, and Review default to `xhigh` effort, and Implement defaults to `high`.
+Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask and Plan default to `xhigh` effort. Implement and Default chat use `medium`. Review uses `high`, including one-time Codex reviews and their `/fresh` replays. Explicit effort selections take precedence.
 
 Forgra resolves reasoning effort for the upcoming turn and sends the same value in all four places. For example, a selection of `xhigh` produces these parameters.
 

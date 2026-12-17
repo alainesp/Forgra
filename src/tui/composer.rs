@@ -5650,11 +5650,8 @@ impl TuiApp {
                             .unwrap_or_else(|| saved.prompt.clone()),
                     );
                     if saved.preset == InteractivePreset::Review {
-                        options.preset = saved.preset;
+                        self.apply_review_preset(harness, &mut options);
                         options.review = saved.review.clone();
-                        options
-                            .harness_options
-                            .force_codex_read_only_without_full_access();
                     }
                     options.prompt = saved.prompt.clone();
                     options.skill = saved.skill.clone();
@@ -6988,6 +6985,22 @@ impl TuiApp {
         self.submit_interactive_launch(Some(skill), prompt, app_tx, SubmissionIntent::Queue)
     }
 
+    fn apply_review_preset(
+        &self,
+        harness: InteractiveHarness,
+        options: &mut InteractiveLaunchOptions,
+    ) {
+        options.preset = InteractivePreset::Review;
+        if harness == InteractiveHarness::Codex {
+            options.harness_options.effort = self
+                .effective_composer_target_config(harness, options.preset)
+                .effort;
+        }
+        options
+            .harness_options
+            .force_codex_read_only_without_full_access();
+    }
+
     pub(super) fn submit_interactive_launch(
         &mut self,
         skill: Option<String>,
@@ -7042,10 +7055,7 @@ impl TuiApp {
             image_attachments: Vec::new(),
         };
         if let SubmissionIntent::Review(target) = &intent {
-            options.preset = InteractivePreset::Review;
-            options
-                .harness_options
-                .force_codex_read_only_without_full_access();
+            self.apply_review_preset(selected_harness, &mut options);
             if *target != ReviewTarget::Custom {
                 options.display_prompt = Some(target.description());
             }

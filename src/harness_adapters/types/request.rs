@@ -233,7 +233,7 @@ mod tests {
         );
         assert_eq!(
             options.codex_effort_for_role(Some(HarnessRole::WorkflowImplement)),
-            "high"
+            "medium"
         );
         assert_eq!(options.codex_approval_policy(), ApprovalPolicy::AskUser);
         assert!(!options.full_access_requested());
@@ -241,7 +241,7 @@ mod tests {
         let mut request = codex_request(options, PermissionPosture::WorkspaceWrite);
         assert_eq!(request.codex_effort(), DEFAULT_REASONING_EFFORT);
         request.harness_role = Some(HarnessRole::WorkflowReview);
-        assert_eq!(request.codex_effort(), "xhigh");
+        assert_eq!(request.codex_effort(), "high");
         assert_eq!(request.codex_approval_policy(), ApprovalPolicy::AskUser);
     }
 

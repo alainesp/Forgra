@@ -44870,7 +44870,7 @@ fn composer_slash_selector_tab_completes_but_enter_applies() {
 
 #[test]
 fn composer_slash_enter_records_fully_typed_selector_command() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
 
     for ch in "/codex-review".chars() {
@@ -44894,6 +44894,17 @@ fn composer_slash_enter_records_fully_typed_selector_command() {
     assert_eq!(app.composer.prompt, "/review");
     assert!(app.review_picker.is_some());
     assert!(app.composer.prompt_history.is_empty());
+
+    app.captured_chat_launches = Some(vec![]);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let launches = app.captured_chat_launches.unwrap();
+    assert_eq!(launches[0].preset, InteractivePreset::Review);
+    assert_eq!(launches[0].harness_options.effort.as_deref(), Some("high"));
 }
 
 #[test]
@@ -48444,6 +48455,8 @@ fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     );
     assert_eq!(layout.nodes[0].title, "PLAN");
     assert_eq!(layout.nodes[0].detail, "Codex / Astra 6.3 / xhigh");
+    assert_eq!(layout.nodes[1].detail, "Codex / Astra 6.3 / medium");
+    assert_eq!(layout.nodes[3].detail, "Codex / Astra 6.3 / high");
     assert_eq!(layout.nodes[2].title, "TESTS");
     assert_eq!(layout.nodes[2].detail, "run tests");
     assert_eq!(git_node.title, "GIT");
@@ -49565,7 +49578,7 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
     assert_eq!(git_effective.effort.as_deref(), Some("high"));
     let review_effective = app.effective_role_profile(HarnessRole::WorkflowReview);
     assert_eq!(review_effective.model.as_deref(), Some("gpt-6.3-astra"));
-    assert_eq!(review_effective.effort.as_deref(), Some("xhigh"));
+    assert_eq!(review_effective.effort.as_deref(), Some("high"));
 }
 
 #[test]
@@ -50555,7 +50568,7 @@ fn interactive_composer_header_keeps_model_and_effort() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Astra 6.3 / high"));
+    assert!(header_line.contains("Interactive: Codex / Astra 6.3 / medium"));
     assert!(!header_line.contains("[Interactive]"));
     assert!(!header_line.contains("Model:"));
     assert!(!header_line.contains("Effort:"));
@@ -50607,7 +50620,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
 
     assert!(header_line.contains("gpt-default"));
     assert!(!header_line.contains("Default"));
-    assert!(header_line.contains("high"));
+    assert!(header_line.contains("medium"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
@@ -50615,7 +50628,7 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
     let options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default);
     assert_eq!(options.model.as_deref(), Some("gpt-default"));
-    assert_eq!(options.effort.as_deref(), Some("high"));
+    assert_eq!(options.effort.as_deref(), Some("medium"));
 }
 
 #[test]
@@ -50629,7 +50642,7 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("Interactive: Codex / Astra 6.3 / high"));
+    assert!(header_line.contains("Interactive: Codex / Astra 6.3 / medium"));
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
@@ -50637,7 +50650,7 @@ fn interactive_composer_default_chips_fall_back_to_default_text() {
     let options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default);
     assert_eq!(options.model.as_deref(), Some("gpt-6.3-astra"));
-    assert_eq!(options.effort.as_deref(), Some("high"));
+    assert_eq!(options.effort.as_deref(), Some("medium"));
 }
 
 #[test]
@@ -50663,10 +50676,10 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let review_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let review_header = review_text.lines().nth(composer.y as usize).unwrap();
-    assert!(review_header.contains("Interactive: Codex / Astra 6.3 / xhigh"));
+    assert!(review_header.contains("Interactive: Codex / Astra 6.3 / high"));
     let review_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Review);
-    assert_eq!(review_options.effort.as_deref(), Some("xhigh"));
+    assert_eq!(review_options.effort.as_deref(), Some("high"));
 }
 
 #[test]
@@ -51947,11 +51960,11 @@ fn codex_session_start_params_default_to_implement_effort() {
     );
     assert!(thread_params.get("reasoningEffort").is_none());
     assert!(turn_params.get("reasoningEffort").is_none());
-    assert_eq!(turn_params["effort"], "high");
+    assert_eq!(turn_params["effort"], "medium");
     assert_eq!(turn_params["collaborationMode"]["mode"], "default");
     assert_eq!(
         turn_params["collaborationMode"]["settings"]["reasoning_effort"],
-        "high"
+        "medium"
     );
 }
 
@@ -67327,6 +67340,9 @@ fn review_detached_fresh_failure_restores_read_only_submission() {
                     app.handle_key(enter, &tx, &logs).unwrap();
                 }
             };
+            let explicit = (harness == InteractiveHarness::Codex && command != "/review")
+                .then(|| "xhigh".to_owned());
+            app.composer.active_target_config_mut().effort = explicit.clone();
             app.composer.set_prompt(command.into());
             submit(&mut app);
             let id = app.active_pane_tab_id().unwrap();
@@ -67352,6 +67368,14 @@ fn review_detached_fresh_failure_restores_read_only_submission() {
             submit(&mut app);
             let launches = app.captured_chat_launches.unwrap();
             assert_eq!(launches.len(), 4);
+            if harness == InteractiveHarness::Codex {
+                for launch in &launches[..2] {
+                    assert_eq!(
+                        launch.harness_options.effort.as_deref(),
+                        Some(explicit.as_deref().unwrap_or("high"))
+                    );
+                }
+            }
             assert_eq!(launches[3].review, launches[0].review);
             assert_eq!(launches[3].preset, InteractivePreset::Review);
             assert_eq!(
@@ -67505,6 +67529,20 @@ fn review_once_then_fix_in_same_chat() {
         let fix = &app.captured_chat_launches.as_ref().unwrap()[1];
         assert_eq!(fix.preset, InteractivePreset::Default);
         assert_eq!(fix.prompt, "Fix findings 1 and 2");
+        if harness == InteractiveHarness::Codex {
+            assert_eq!(app.composer.active_target_config().effort, None);
+            let launches = app.captured_chat_launches.as_ref().unwrap();
+            for (launch, effort) in [(&launches[0], "high"), (fix, "medium")] {
+                let thread = codex_session_thread_start_params(&root, launch);
+                let turn = codex_session_turn_start_params(&root, launch, "thread_fake").unwrap();
+                assert_eq!(thread["config"]["model_reasoning_effort"], effort);
+                assert_eq!(turn["effort"], effort);
+                assert_eq!(
+                    turn["collaborationMode"]["settings"]["reasoning_effort"],
+                    effort
+                );
+            }
+        }
         assert_ne!(
             fix.harness_options.codex_sandbox,
             Some(CodexSandboxMode::ReadOnly)
@@ -67873,6 +67911,9 @@ fn interactive_proposal_dialog_and_dispatch() {
             let (mut app, tx, logs) = test_app_with_channels(root);
             app.captured_chat_launches = Some(vec![]);
             app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+            let explicit = (harness == InteractiveHarness::Codex && failure.is_some())
+                .then(|| "high".to_owned());
+            app.composer.active_target_config_mut().effort = explicit.clone();
             let id = app.active_pane_tab_id().unwrap();
             let key = |a: &mut TuiApp, k| {
                 a.handle_key(KeyEvent::new(k, KeyModifiers::NONE), &tx, &logs)
@@ -68072,7 +68113,15 @@ fn interactive_proposal_dialog_and_dispatch() {
             assert_eq!(app.focused_chat().unwrap().cwd, cwd);
             assert_eq!(app.focused_chat().unwrap().harness, harness);
             assert_eq!(launch.harness_options.model, displayed.model);
-            assert_eq!(launch.harness_options.effort, displayed.effort);
+            if harness == InteractiveHarness::Codex {
+                assert_eq!(app.composer.active_target_config().effort, explicit);
+                assert_eq!(
+                    launch.harness_options.effort.as_deref(),
+                    Some(explicit.as_deref().unwrap_or("medium"))
+                );
+            } else {
+                assert_eq!(launch.harness_options.effort, displayed.effort);
+            }
             assert_eq!(launch.harness_options.codex_sandbox, defaults.codex_sandbox);
             assert_eq!(
                 launch.harness_options.approval_policy,
@@ -68206,7 +68255,13 @@ async fn interactive_proposal_provider_round_trip() {
                 assert_eq!(implementation["input"][0]["text"], expected);
                 assert_eq!(implementation["sandboxPolicy"]["type"], "workspaceWrite");
                 assert_eq!(implementation["collaborationMode"]["mode"], "default");
-                for field in ["model", "effort", "serviceTier"] {
+                assert_eq!(turns[1]["params"]["effort"], "xhigh");
+                assert_eq!(implementation["effort"], "medium");
+                assert_eq!(
+                    implementation["collaborationMode"]["settings"]["reasoning_effort"],
+                    "medium"
+                );
+                for field in ["model", "serviceTier"] {
                     assert_eq!(implementation[field], turns[1]["params"][field]);
                 }
             } else {

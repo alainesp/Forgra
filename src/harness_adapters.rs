@@ -988,8 +988,8 @@ mod tests {
         for (role, expected_effort) in [
             (HarnessRole::WorkflowAsk, "xhigh"),
             (HarnessRole::WorkflowPlan, "xhigh"),
-            (HarnessRole::WorkflowImplement, "high"),
-            (HarnessRole::WorkflowReview, "xhigh"),
+            (HarnessRole::WorkflowImplement, "medium"),
+            (HarnessRole::WorkflowReview, "high"),
             (HarnessRole::Git, "high"),
             (HarnessRole::ConflictResolution, "xhigh"),
         ] {

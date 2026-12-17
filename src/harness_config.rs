@@ -813,10 +813,11 @@ pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
 
 pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
     match role {
-        HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan | HarnessRole::WorkflowReview => {
+        HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan => {
             CODEX_WORKFLOW_DEEP_REASONING_EFFORT
         }
-        HarnessRole::Fast | HarnessRole::WorkflowImplement | HarnessRole::Git => "high",
+        HarnessRole::WorkflowImplement => "medium",
+        HarnessRole::Fast | HarnessRole::WorkflowReview | HarnessRole::Git => "high",
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
     }
 }
@@ -1774,14 +1775,14 @@ mod tests {
             &catalog,
             HarnessRole::WorkflowImplement,
             Some("gpt-6.3-astra"),
-            Some("high"),
+            Some("medium"),
         );
         assert_effective_role(
             &config,
             &catalog,
             HarnessRole::WorkflowReview,
             Some("gpt-6.3-astra"),
-            Some("xhigh"),
+            Some("high"),
         );
     }
 
@@ -1797,11 +1798,11 @@ mod tests {
         );
         assert_eq!(
             codex_default_effort_for_role(HarnessRole::WorkflowReview),
-            "xhigh"
+            "high"
         );
         assert_eq!(
             codex_default_effort_for_role(HarnessRole::WorkflowImplement),
-            "high"
+            "medium"
         );
         assert_eq!(codex_default_effort_for_role(HarnessRole::Git), "high");
         assert_eq!(

@@ -284,8 +284,11 @@ impl TuiApp {
         }
         let harness = self.composer.interactive_harness;
         let mut target = self.effective_composer_target_config(harness, InteractivePreset::Plan);
-        if harness == InteractiveHarness::Codex && target.codex_service_tier.is_none() {
-            target.codex_service_tier = Some(self.composer_role_speed());
+        if harness == InteractiveHarness::Codex {
+            target.effort = self.composer.active_target_config().effort;
+            if target.codex_service_tier.is_none() {
+                target.codex_service_tier = Some(self.composer_role_speed());
+            }
         }
         let id = self.active_pane_tab_id().unwrap();
         let tab = self.codex_session_tab_mut_by_id(id).unwrap();

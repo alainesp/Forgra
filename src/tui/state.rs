@@ -514,6 +514,7 @@ pub(super) struct UserQuestionDraftState {
     pub(super) acp_request: Option<String>,
     pub(super) selected_option: usize,
     pub(super) approval_body_scroll: usize,
+    pub(super) plan_reading: PlanReading,
     // Logical line and character, independent of the last rendered width.
     pub(super) question_position: (usize, usize),
     pub(super) editing_notes: bool,
@@ -587,6 +588,7 @@ impl UserQuestionDraftState {
         Self {
             selected_option: 0,
             approval_body_scroll: 0,
+            plan_reading: PlanReading::default(),
             question_position: (0, 0),
             acp_request: None,
             editing_notes: false,

@@ -111,7 +111,7 @@ These paths still need fixes. They have no exemption from the rule.
 | Artifact preview and transcript replay | [Preview and replay caches](../src/tui/tasks.rs) check metadata and can [read content](../src/tui/tasks/transcript_reader.rs) on misses. [Saved transcript file tabs](../src/tui/shell/render.rs) use the same preview path. |
 | Artifact Copy | [task_artifact_file_copy_available](../src/tui/tasks.rs) can read the selected file just to enable the button. |
 | Ask Continue | [output_ask_execution](../src/tui/tasks.rs) checks for `output.md` when rendering an earlier execution. |
-| Dashboard cards, tab strips and command palette searches | [Task title helpers](../src/tui/task_labels.rs) can read Plan Markdown and Git commit JSON. This reaches [active cards](../src/tui/dashboard.rs), [tab layout](../src/tui/shell/render.rs) and [search results](../src/tui/shell/palette.rs) as the query changes. |
+| Command palette searches | [Task title helpers](../src/tui/task_labels.rs) can read Plan Markdown and Git commit JSON for [search results](../src/tui/shell/palette.rs) as the query changes. Dashboard cards and task tabs use projected artifact titles. |
 
 ### Windows redraw recovery
 
@@ -487,6 +487,12 @@ Requests time out after two minutes. Use **Retry** to try again or **Retry with 
 ### Review Extra Changes
 
 If a workflow resolver needs additional files, the dialog shows the resolution summary, original conflicts, Git status and a scrollable unified diff of the extra changes. **Approve** accepts the entire proposal and continues the interrupted step. At a manual Git checkpoint this also confirms the resolution. **Retry** accepts optional feedback and starts from the original patch. A second scope violation blocks the task and saves the work. **Stop** preserves the proposal for reopening from the dashboard. Esc hides the dialog without deciding.
+
+### Plan difficulty
+
+Workflow Plan approvals, including reopened stopped checkpoints, and completed Plan previews on the Dashboard and in Archived Tasks show the saved difficulty at the right of the title when available. Click the label to read **Why this rating?** above the plan. Click it again to return to your previous passage. On narrow screens the label can shrink to the rating or disappear. An expanded explanation keeps a clickable collapse arrow.
+
+Toggling clears the text selection and keeps any feedback draft. While expanded, Select All and Copy include the heading, quoted explanation and plan. Hiding and reopening the same pending approval during a session preserves expansion and scroll position. A new attempt or newly opened preview starts collapsed.
 
 ### Review checkpoint
 

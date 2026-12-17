@@ -1711,7 +1711,10 @@ impl TuiApp {
                     DashboardCard {
                         selection: TaskCardSelection::Active(*task_key),
                         section,
-                        name: active_task_display_name(active, recent),
+                        name: recent.map_or_else(
+                            || active_task_display_name(active, None),
+                            |run| self.projected_task_display_name(run),
+                        ),
                         subtask_badge: None,
                         status: self.dashboard_active_status_text(active, recent),
                         status_color: recent.map(|run| self.dashboard_status_color_for_task(run)),
@@ -1862,7 +1865,7 @@ impl TuiApp {
             DashboardCard {
                 selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
                 section,
-                name: task_display_name(snapshot.parent),
+                name: self.projected_task_display_name(snapshot.parent),
                 subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
                 status: if replying {
                     "RUNNING".into()

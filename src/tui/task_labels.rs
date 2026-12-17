@@ -8,6 +8,24 @@ pub(in crate::tui) fn task_display_name(run: &RecentTask) -> String {
 }
 
 pub(in crate::tui) fn task_full_title(run: &RecentTask) -> String {
+    task_title_with_artifact(run, artifact_title(run).as_deref())
+}
+
+pub(super) fn artifact_title(run: &RecentTask) -> Option<String> {
+    commit_subject_for_task(run).or_else(|| plan_title_for_task(run))
+}
+
+impl TuiApp {
+    pub(super) fn projected_task_display_name(&self, run: &RecentTask) -> String {
+        let title = self
+            .dashboard_task_projections
+            .get(&run.metadata.id)
+            .and_then(|projection| projection.artifact_title.as_deref());
+        task_title_display(&task_title_with_artifact(run, title))
+    }
+}
+
+fn task_title_with_artifact(run: &RecentTask, title: Option<&str>) -> String {
     if let TaskKind::SubtaskGroup { title } = &run.metadata.kind {
         return sanitize_plain_text(title);
     }
@@ -19,11 +37,7 @@ pub(in crate::tui) fn task_full_title(run: &RecentTask) -> String {
             .map(|input| input.user_prompt.as_str()),
         None,
     );
-    composed_task_display_name(
-        prompt,
-        plan_title_for_task(run).as_deref(),
-        commit_subject_for_task(run).as_deref(),
-    )
+    composed_task_display_name(prompt, title, None)
 }
 
 pub(in crate::tui) fn active_task_display_name(

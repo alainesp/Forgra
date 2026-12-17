@@ -348,6 +348,7 @@ pub(in crate::tui) struct CompletionResultDialogHits {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum CompletionResult {
+    Plan(PlanDocument),
     Markdown(String),
     Implementation(ImplementationResult),
     Tests(RunTestsResult),
@@ -372,6 +373,7 @@ pub(in crate::tui) struct CompletionResultDialog {
     pub(in crate::tui) execution: Option<u32>,
     pub(in crate::tui) origin: Option<TaskCardDialogOwner>,
     pub(in crate::tui) result: CompletionResult,
+    pub(in crate::tui) plan_reading: PlanReading,
     pub(in crate::tui) body_scroll: usize,
 }
 
@@ -693,6 +695,10 @@ impl UserQuestionDialog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum CheckpointBody {
+    Plan {
+        execution: Option<u32>,
+        document: Option<PlanDocument>,
+    },
     ConflictScope(String, DisplayedConflictReview),
     Text(String),
     Implementation(ImplementationResult),

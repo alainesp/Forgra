@@ -1,4 +1,358 @@
 use super::*;
+use crate::artifacts::{Difficulty, PlanClassification};
+
+fn classification(rating: Difficulty) -> PlanClassification {
+    PlanClassification::Classified {
+        difficulty: rating,
+        reason: "Several subsystems.\nTest recovery carefully.".into(),
+    }
+}
+
+fn click_title(app: &mut TuiApp, area: Rect, label: &str) {
+    let x = area.right() - 1 - label.chars().count() as u16;
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, area.y));
+}
+
+#[test]
+fn plan_preview_difficulty_title_and_copy_without_io() {
+    for rating in [Difficulty::High, Difficulty::Medium, Difficulty::Low] {
+        for archived in [false, true] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            let (mut run, _) =
+                single_artifact_recent_task(&root, "plan", "plan.md", "## My plan\n\nDo work.");
+            run.metadata.step_executions[0].difficulty = Some(classification(rating));
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            app.palette.error = Color::Rgb(212, 1, 2);
+            app.palette.warning = Color::Rgb(213, 3, 4);
+            app.palette.success = Color::Rgb(214, 5, 6);
+            let expected = match rating {
+                Difficulty::High => app.palette.error,
+                Difficulty::Medium => app.palette.warning,
+                Difficulty::Low => app.palette.success,
+            };
+            let scope = if archived {
+                app.dashboard_max_age_hours = 1;
+                app.dashboard_max_age_hours_config = Some(1);
+                run.metadata.updated_at -= time::Duration::hours(24);
+                app.open_core_tab(MainView::ArchivedTasks);
+                app.icon_mode = IconMode::Ascii;
+                TaskDetailHitScope::ArchivedTasks
+            } else {
+                app.open_core_tab(MainView::Dashboard);
+                app.icon_mode = IconMode::Unicode;
+                TaskDetailHitScope::Dashboard
+            };
+            app.recent_tasks = vec![run];
+            click_step(&mut app, scope, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for expanded in [false, true] {
+                let arrow = match (archived, expanded) {
+                    (true, true) => "v",
+                    (true, false) => ">",
+                    (false, true) => "▾",
+                    (false, false) => "▸",
+                };
+                let label = format!("{arrow} Difficulty: {rating:?}");
+                for _ in 0..2 {
+                    let buffer = render_to_buffer(&mut app, 140, 44);
+                    let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+                    let area = hit.dialog_area;
+                    let x = area.right() - 1 - label.chars().count() as u16;
+                    assert_eq!(buffer_row_text(&buffer, area.y, area.x + 1, 4), "Plan");
+                    for (i, ch) in label.chars().enumerate() {
+                        let cell = &buffer[(x + i as u16, area.y)];
+                        let value = i >= "▸ Difficulty: ".chars().count();
+                        assert_eq!(cell.symbol(), ch.to_string());
+                        assert_eq!(cell.fg, if value { expected } else { app.palette.text });
+                        assert_eq!(cell.modifier.contains(Modifier::BOLD), value);
+                    }
+                    let text = buffer_area_text(&buffer, hit.text_area);
+                    assert_eq!(text.contains("Why this rating?"), expanded);
+                    assert_eq!(text.contains("Several subsystems."), expanded);
+                }
+                app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+                app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                let copied = take_test_clipboard_text().unwrap();
+                assert!(copied.contains("## My plan"));
+                assert_eq!(
+                    copied.contains("> Several subsystems.\n> Test recovery carefully."),
+                    expanded
+                );
+                let area = app
+                    .layout
+                    .completion_result_body_hit
+                    .as_ref()
+                    .unwrap()
+                    .dialog_area;
+                click_title(&mut app, area, if expanded { "x" } else { &label });
+                assert!(app.dialog_body_selection.is_none());
+            }
+            assert!(!render_to_text(&mut app, 130, 32).contains("Why this rating?"));
+        }
+    }
+}
+
+#[test]
+fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
+    let (_temp, root) = temp_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "approval",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let plan = (1..=100)
+        .map(|n| format!("- Passage {n:03} {}\n", "word ".repeat(8)))
+        .collect::<String>();
+    fs::write(step_artifact_path(&run, "plan"), &plan).unwrap();
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    ArtifactStore::find_from(&root, run.metadata.id)
+        .unwrap()
+        .replace_metadata(&run.metadata)
+        .unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    app.icon_mode = IconMode::Unicode;
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let area = |app: &TuiApp| app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+    let guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 110, 24);
+        assert!(text.contains("Plan Checkpoint 1-"));
+        assert!(text.contains("▸ Difficulty: High"));
+        assert!(!text.contains("Why this rating?"));
+    }
+    key(&mut app, KeyCode::PageDown);
+    render_to_text(&mut app, 110, 24);
+    let row = approval_body_scroll(&app);
+    assert!(row > 0);
+    let passage = format!("Passage {:03}", row + 1);
+    let retry = approval_button_hit(&app, ApprovalButton::Retry);
+    drop(guard);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            retry.area.x,
+            retry.area.y,
+        ),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let guard = crate::tui::guarded_fs::forbid_io();
+    key(&mut app, KeyCode::Char('x'));
+    render_to_text(&mut app, 110, 24);
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    assert!(app.dialog_body_selection.is_some());
+    let popup = area(&app);
+    click_title(&mut app, popup, "Difficulty: High");
+    assert!(app.dialog_body_selection.is_none());
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 110, 24);
+        assert!(text.contains("Why this rating?"));
+        assert!(text.contains("▾ Difficulty: High"));
+        assert_eq!(approval_body_scroll(&app), 0);
+        assert_eq!(app.plan_approval_feedback.as_ref().unwrap().edit.text, "x");
+    }
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains("Why this rating?"));
+    assert!(copied.contains("> Several subsystems.\n> Test recovery carefully.\n\n- Passage 001"));
+    assert!(copied.contains("Passage 100"));
+    key(&mut app, KeyCode::PageDown);
+    render_to_text(&mut app, 110, 24);
+    let expanded_scroll = approval_body_scroll(&app);
+    assert!(expanded_scroll > 0);
+    drop(guard);
+
+    // A failed refresh can show a placeholder at a different width for the same attempt.
+    let path = step_artifact_path(&app.recent_tasks[0], "plan");
+    fs::write(&path, [0xff]).unwrap();
+    project_fixture_tasks(&mut app);
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 70, 24);
+        assert!(text.contains("Checkpoint artifact could not be loaded."));
+        assert!(!text.contains("Difficulty: High"));
+    }
+    fs::write(&path, &plan).unwrap();
+    project_fixture_tasks(&mut app);
+    let guard = crate::tui::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: High"));
+    assert_eq!(approval_body_scroll(&app), expanded_scroll);
+    assert_eq!(app.plan_approval_feedback.as_ref().unwrap().edit.text, "x");
+    key(&mut app, KeyCode::Esc);
+    drop(guard);
+    let entry = app
+        .palette_entries("Plan checkpoint")
+        .into_iter()
+        .find(|e| matches!(e.kind, PaletteEntryKind::PlanApproval { .. }))
+        .unwrap();
+    app.execute_palette_entry(entry, &tx);
+    assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: High"));
+    assert_eq!(approval_body_scroll(&app), expanded_scroll);
+    render_to_text(&mut app, 52, 24);
+    let popup = area(&app);
+    click_title(&mut app, popup, "x");
+    let buffer = render_to_buffer(&mut app, 52, 24);
+    let hit = app.layout.approval_body_hit.as_ref().unwrap();
+    let first = buffer_row_text(
+        &buffer,
+        hit.text_area.y,
+        hit.text_area.x,
+        hit.text_area.width,
+    );
+    assert!(first.contains(&passage), "{passage} vs {first}");
+    assert!(hit.scroll > row);
+    assert!(app.dialog_body_selection.is_none());
+}
+
+#[test]
+fn plan_preview_difficulty_is_pinned_and_reopens_collapsed() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", &numbered_plan_lines(80));
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::Low));
+    let now = OffsetDateTime::now_utc();
+    run.metadata.record_step_execution_start("plan", 2, now);
+    run.metadata.step_executions[1].difficulty = Some(classification(Difficulty::High));
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let preview = || {
+        CompletionResultDialog::for_step(&run, "plan", Some(&run.metadata.step_executions[0]), None)
+    };
+    app.show_step_preview(preview());
+    let popup = |app: &TuiApp| {
+        app.layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .dialog_area
+    };
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    render_to_text(&mut app, 110, 28);
+    key(&mut app, KeyCode::PageDown);
+    let buffer = render_to_buffer(&mut app, 110, 28);
+    let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+    let before = hit.scroll;
+    assert!(before > 0);
+    assert!(buffer_area_text(&buffer, popup(&app)).contains("Difficulty: Low"));
+    let area = popup(&app);
+    click_title(&mut app, area, "Low");
+    assert!(render_to_text(&mut app, 110, 28).contains("Why this rating?"));
+    let area = popup(&app);
+    click_title(&mut app, area, "Low");
+    render_to_text(&mut app, 110, 28);
+    assert_eq!(
+        app.layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        before
+    );
+    let area = popup(&app);
+    click_title(&mut app, area, "Low");
+    assert!(render_to_text(&mut app, 110, 28).contains("Why this rating?"));
+    key(&mut app, KeyCode::Esc);
+    app.show_step_preview(preview());
+    assert!(!render_to_text(&mut app, 110, 28).contains("Why this rating?"));
+    assert_eq!(
+        app.layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        0
+    );
+}
+
+#[test]
+fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
+    let (_temp, root) = temp_root();
+    let mut run = queued_mutating_recent_task(
+        &root,
+        "checkpoint",
+        OffsetDateTime::now_utc(),
+        "test",
+        "# First",
+    );
+    run.metadata.runtime_options = Some(TaskOptions::default());
+    run.metadata.status = TaskStatus::Blocked;
+    run.metadata.steps[0].attempts = 1;
+    run.metadata.steps[0].status = StepStatus::Blocked;
+    run.metadata.steps[0].error = Some("plan approval dismissed".into());
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::Medium));
+    ArtifactStore::find_from(&root, run.metadata.id)
+        .unwrap()
+        .replace_metadata(&run.metadata)
+        .unwrap();
+    let (mut app, tx, _) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.resume_selected_dashboard_task(&tx);
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 140, 44);
+            assert!(text.contains("Difficulty: Medium"), "{text}");
+        }
+        let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        click_title(&mut app, popup, "Medium");
+        assert!(render_to_text(&mut app, 140, 44).contains("Why this rating?"));
+    }
+    let run = &mut app.recent_tasks[0];
+    let now = OffsetDateTime::now_utc();
+    run.metadata.record_step_execution_start("plan", 2, now);
+    let execution = run.metadata.step_executions.last_mut().unwrap();
+    execution.difficulty = Some(classification(Difficulty::Low));
+    let dir = run.task_dir.join(&execution.execution_dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("plan.md"), "# Revised").unwrap();
+    let artifact = format!("{}/plan.md", execution.execution_dir);
+    run.metadata.steps[0].attempts = 2;
+    project_fixture_tasks(&mut app);
+    assert!(!render_to_text(&mut app, 140, 44).contains("Difficulty:"));
+    app.recent_tasks[0].metadata.steps[0].artifact = Some(artifact);
+    project_fixture_tasks(&mut app);
+    let text = render_to_text(&mut app, 140, 44);
+    assert!(
+        text.contains("Difficulty: Low") && text.contains("Revised"),
+        "{text}"
+    );
+    assert!(!text.contains("Why this rating?"));
+    for unavailable in [
+        None,
+        Some(PlanClassification::Pending),
+        Some(PlanClassification::Submitted),
+        Some(PlanClassification::Skipped {
+            warning: "unavailable".into(),
+        }),
+    ] {
+        app.recent_tasks[0]
+            .metadata
+            .step_executions
+            .last_mut()
+            .unwrap()
+            .difficulty = unavailable;
+        project_fixture_tasks(&mut app);
+        let text = render_to_text(&mut app, 140, 44);
+        assert!(text.contains("Revised") && !text.contains("Difficulty:"));
+    }
+}
 
 fn click_step(app: &mut TuiApp, scope: TaskDetailHitScope, card: TaskCardSelection) {
     render_to_text(app, 160, 44);
@@ -295,7 +649,6 @@ fn narrow_preview_scrolls_and_keeps_both_buttons_inside_popup() {
 
 #[test]
 fn difficulty_badge_and_dialog_use_cached_metadata() {
-    use crate::artifacts::{Difficulty, PlanClassification};
     for (rating, archived) in [Difficulty::Low, Difficulty::Medium, Difficulty::High]
         .into_iter()
         .flat_map(|rating| [(rating, false), (rating, true)])

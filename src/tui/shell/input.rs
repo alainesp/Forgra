@@ -935,7 +935,8 @@ impl TuiApp {
                         return Ok(Some(false));
                     }
                 }
-                if self.handle_review_checkbox_mouse_down(column, row)
+                if self.toggle_approval_difficulty(column, row)
+                    || self.handle_review_checkbox_mouse_down(column, row)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
                     self.sync_modal_dialog_reveal_override();
@@ -976,7 +977,9 @@ impl TuiApp {
             }
             VisibleModalDialog::CompletionResult => {
                 self.clear_transient_overlays();
-                if self.handle_dialog_body_selection_mouse_down(column, row) {
+                if self.toggle_preview_difficulty(column, row)
+                    || self.handle_dialog_body_selection_mouse_down(column, row)
+                {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }
@@ -1969,6 +1972,7 @@ impl TuiApp {
                             selection,
                         }),
                         result: CompletionResult::Markdown(reason.to_owned()),
+                        plan_reading: PlanReading::default(),
                         body_scroll: 0,
                     });
                 }

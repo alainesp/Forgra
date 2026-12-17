@@ -5585,7 +5585,9 @@ fn dashboard_card_title_truncates_to_inner_width_with_ellipsis() {
         metadata,
         task_dir: store.root().to_path_buf(),
     }];
+    project_fixture_tasks(&mut app);
 
+    let _guard = super::guarded_fs::forbid_io();
     let buffer = render_to_buffer(&mut app, 180, 24);
     let card = main_hit(&app, |kind| {
         matches!(

@@ -13,6 +13,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod completion;
+mod plan;
+pub(in crate::tui) use plan::{PlanDocument, PlanReading};
 
 const CONFIRM_LABEL: &str = "[ Confirm ]";
 const CANCEL_LABEL: &str = "[ Cancel ]";
@@ -262,7 +264,7 @@ impl TaskStepDialogButtonHit {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct DialogReading {
     width: Option<u16>,
     desired: usize,
@@ -947,6 +949,10 @@ pub(in crate::tui) fn render_completion_result_dialog(
         )
         .min(area.width);
     let preview = dialog.origin.is_some();
+    if matches!(dialog.result, CompletionResult::Plan(_)) {
+        *reading = dialog.plan_reading.current;
+        dialog.plan_reading.button = None;
+    }
     let (labels, gap): (&[&str], u16) = match width.saturating_sub(2) {
         _ if dialog.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION => {
             (&[COMPLETION_RESULT_CLOSE_LABEL], 0)
@@ -978,7 +984,9 @@ pub(in crate::tui) fn render_completion_result_dialog(
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
-            let body = dialog.result.body(body_width, palette, icon_mode);
+            let body = dialog
+                .result
+                .body(body_width, palette, icon_mode, &dialog.plan_reading);
             Reading {
                 rows: body.row_count(),
                 chrome: 6 + u16::from(stacked),
@@ -1023,25 +1031,41 @@ pub(in crate::tui) fn render_completion_result_dialog(
         reading,
         content_area.width,
         &body,
-        |w| dialog.result.body(w, palette, icon_mode),
+        |w| {
+            dialog
+                .result
+                .body(w, palette, icon_mode, &dialog.plan_reading)
+        },
         &mut dialog.body_scroll,
         selection.as_deref_mut(),
     );
     let max_scroll = body.max_scroll(content_area.height);
     dialog.body_scroll = dialog.body_scroll.min(max_scroll);
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(completion_result_dialog_title_line(
-                dialog,
-                content_area.height,
-                rendered_row_count,
-                max_scroll,
-                palette,
-            ))
-            .border_style(palette.border_style()),
-        popup,
+    let title = completion_result_dialog_title_line(
+        dialog,
+        content_area.height,
+        rendered_row_count,
+        max_scroll,
+        palette,
     );
+    let border = Block::default()
+        .borders(Borders::ALL)
+        .border_style(palette.border_style());
+    let border = if let CompletionResult::Plan(plan) = &dialog.result {
+        reading.rendered = dialog.body_scroll;
+        dialog.plan_reading.current = *reading;
+        plan.title(
+            border,
+            title,
+            popup,
+            &mut dialog.plan_reading,
+            palette,
+            icon_mode,
+        )
+    } else {
+        border.title(title)
+    };
+    frame.render_widget(border, popup);
     render_selectable_body(
         frame,
         content_area,
@@ -4842,8 +4866,13 @@ pub(in crate::tui) fn render_approval_dialog(
         let content_width = inner_width
             .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
             .max(1);
-        let (body, review_checkbox_rows) =
-            approval_dialog_body(question, content_width, palette, state.as_deref());
+        let (body, review_checkbox_rows) = approval_dialog_body(
+            question,
+            content_width,
+            palette,
+            icon_mode,
+            state.as_deref(),
+        );
 
         let button_rows = if checklist.is_some() && feedback.is_none() {
             wrapped_approval_buttons(question, content_width)
@@ -4908,13 +4937,26 @@ pub(in crate::tui) fn render_approval_dialog(
         .split(content);
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
     let mut selection = selection;
-    let scroll = if let Some(state) = state.as_deref_mut() {
+    let plan_unavailable = matches!(
+        question.checkpoint_body,
+        Some(CheckpointBody::Plan { document: None, .. })
+    );
+    let scroll = if plan_unavailable {
+        // Keep the plan's reading position independent of the temporary error message.
+        if let Some(state) = state.as_deref_mut() {
+            state.plan_reading.button = None;
+        }
+        0
+    } else if let Some(state) = state.as_deref_mut() {
+        if question.plan().is_some() {
+            *reading = state.plan_reading.current;
+        }
         let mut offset = state.approval_body_scroll;
         reflow_reading(
             reading,
             chunks[0].width,
             &body,
-            |w| approval_dialog_body(question, w, palette, Some(state)).0,
+            |w| approval_dialog_body(question, w, palette, icon_mode, Some(state)).0,
             &mut offset,
             selection.as_deref_mut(),
         );
@@ -4980,7 +5022,21 @@ pub(in crate::tui) fn render_approval_dialog(
             label,
         )
     });
-    frame.render_widget(border.title(title), popup);
+    let border = if let (Some(plan), Some(state)) = (question.plan(), state.as_deref_mut()) {
+        reading.rendered = scroll;
+        state.plan_reading.current = *reading;
+        plan.title(
+            border,
+            title,
+            popup,
+            &mut state.plan_reading,
+            palette,
+            icon_mode,
+        )
+    } else {
+        border.title(title)
+    };
+    frame.render_widget(border, popup);
     if let Some((rect, label)) = &effort_button {
         frame.render_widget(Span::styled(label.as_str(), palette.text_style()), *rect);
     }
@@ -5270,7 +5326,12 @@ fn approval_dialog_title_line(
                 Span::styled(format!("{label} · Minimum {:?}", review.minimum), style),
             ])
         }
-        Some(CheckpointBody::Text(_) | CheckpointBody::ConflictScope(..)) | None => {
+        Some(
+            CheckpointBody::Plan { .. }
+            | CheckpointBody::Text(_)
+            | CheckpointBody::ConflictScope(..),
+        )
+        | None => {
             let title = user_question_presentation_label(&question.presentation, has_active_tasks);
             Line::from(title)
         }
@@ -5327,9 +5388,19 @@ fn approval_dialog_body(
     question: &UserQuestionDialog,
     body_width: u16,
     palette: ThemePalette,
+    icon_mode: IconMode,
     state: Option<&UserQuestionUiState>,
 ) -> (SelectableDialogBody, Vec<usize>) {
     let body = match question.checkpoint_body.as_ref() {
+        Some(CheckpointBody::Plan {
+            document: Some(plan),
+            ..
+        }) => plan.body(
+            &state.map_or(PlanReading::default(), |s| s.plan_reading),
+            body_width,
+            palette,
+            icon_mode,
+        ),
         Some(CheckpointBody::Implementation(result)) => SelectableDialogBody::from_exact_text(
             implementation_checkpoint_body_text(result, palette),
             body_width as usize,
@@ -5368,10 +5439,12 @@ fn approval_dialog_body(
                 )
             }
         }
-        None => SelectableDialogBody::from_exact_text(
-            Text::from("Checkpoint artifact could not be loaded."),
-            body_width as usize,
-        ),
+        Some(CheckpointBody::Plan { document: None, .. }) | None => {
+            SelectableDialogBody::from_exact_text(
+                Text::from("Checkpoint artifact could not be loaded."),
+                body_width as usize,
+            )
+        }
     };
     (body, Vec::new())
 }
@@ -6209,9 +6282,12 @@ impl TuiApp {
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
                 let target = task_step_body_selection_target(kind, &identity);
-                let body = dialog
-                    .result
-                    .body(hit.text_area.width, self.palette, self.icon_mode);
+                let body = dialog.result.body(
+                    hit.text_area.width,
+                    self.palette,
+                    self.icon_mode,
+                    &dialog.plan_reading,
+                );
                 let row_count = body.row_count();
                 Some((target, body, hit.text_area, hit.scroll, row_count))
             }
@@ -6246,6 +6322,7 @@ impl TuiApp {
                         &question,
                         hit.text_area.width,
                         self.palette,
+                        self.icon_mode,
                         self.user_question_state.as_ref(),
                     );
                     let row_count = body.row_count();
@@ -8041,13 +8118,14 @@ impl TuiApp {
         question: &UserQuestionDialog,
     ) -> &mut UserQuestionUiState {
         let key = user_question_key(question);
-        let review = match &question.checkpoint_body {
-            Some(CheckpointBody::Review(r)) => Some(r),
-            _ => None,
+        let (review, execution) = match &question.checkpoint_body {
+            Some(CheckpointBody::Review(r)) => (Some(r), None),
+            Some(CheckpointBody::Plan { execution, .. }) => (None, *execution),
+            _ => (None, None),
         };
         let reset = !matches!(
             self.user_question_state.as_ref(),
-            Some(state) if state.key == key
+            Some(state) if state.key == key && state.plan_reading.execution == execution
                 && state.review.as_ref().map(|d| &d.checkpoint) == review
                 && state.acp_request.as_deref() == question.acp_request_token()
         );
@@ -8055,11 +8133,13 @@ impl TuiApp {
             let saved = self
                 .saved_user_question_drafts
                 .get(&key)
+                .filter(|draft| draft.plan_reading.execution == execution)
                 .filter(|draft| draft.review.as_ref().map(|d| &d.checkpoint) == review)
                 .filter(|draft| draft.acp_request.as_deref() == question.acp_request_token())
                 .cloned();
             if saved.is_none()
                 && (review.is_some()
+                    || matches!(question.checkpoint_body, Some(CheckpointBody::Plan { .. }))
                     || self
                         .user_question_state
                         .as_ref()
@@ -8075,6 +8155,7 @@ impl TuiApp {
             {
                 draft.editing_notes = true;
             }
+            draft.plan_reading.execution = execution;
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() {
                 draft.review = review.map(|checkpoint| ReviewDraft {
@@ -8890,10 +8971,7 @@ impl TuiApp {
                 }
             }
             UserQuestionPresentation::PlanApproval { plan_step } => {
-                let artifact_path = checkpoint_artifact_path(run, plan_step);
-                fs::read_to_string(artifact_path)
-                    .ok()
-                    .map(CheckpointBody::Text)
+                Some(CheckpointBody::plan_approval(run, plan_step))
             }
             UserQuestionPresentation::ReviewApproval { review_step } => {
                 let artifact_path = checkpoint_artifact_path(run, review_step);

@@ -24,7 +24,10 @@ pub(in crate::tui) struct SelectableTextRow {
 #[derive(Debug, Clone)]
 enum SelectableTextCopySource {
     Exact(Vec<String>),
-    Markdown(Vec<String>),
+    Markdown {
+        lines: Vec<String>,
+        verbatim_select_all: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,7 +176,10 @@ impl SelectableTextBody {
         }
         Self {
             rows,
-            copy_source: SelectableTextCopySource::Markdown(preview.source_lines),
+            copy_source: SelectableTextCopySource::Markdown {
+                lines: preview.source_lines,
+                verbatim_select_all: false,
+            },
             call_rows: Vec::new(),
             focus: None,
         }
@@ -237,11 +243,27 @@ impl SelectableTextBody {
         }
     }
 
+    pub(in crate::tui) fn preserve_markdown_on_select_all(&mut self) {
+        if let SelectableTextCopySource::Markdown {
+            verbatim_select_all,
+            ..
+        } = &mut self.copy_source
+        {
+            *verbatim_select_all = true;
+        }
+    }
+
     pub(in crate::tui) fn selected_text(&self, range: SelectableTextRange) -> Option<String> {
         let (start, end) = self.normalized_selection(range)?;
         match &self.copy_source {
             SelectableTextCopySource::Exact(lines) => self.selected_exact_text(lines, start, end),
-            SelectableTextCopySource::Markdown(lines) => {
+            SelectableTextCopySource::Markdown {
+                lines,
+                verbatim_select_all,
+            } => {
+                if *verbatim_select_all && self.select_all_positions() == Some((start, end)) {
+                    return Some(lines.join("\n"));
+                }
                 self.selected_markdown_source_text(lines, start, end)
             }
         }

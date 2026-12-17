@@ -32,6 +32,7 @@ impl CompletionResultDialog {
             title: title.to_owned(),
             difficulty: None,
             result,
+            plan_reading: PlanReading::default(),
             body_scroll: 0,
         }
     }
@@ -67,6 +68,9 @@ impl CompletionResult {
             .with_context(|| format!("Could not read result artifact '{relative}'"))?;
         if text.trim().is_empty() {
             bail!("Result artifact '{relative}' is empty.");
+        }
+        if markdown && id == "plan" {
+            return Ok(Self::Plan(PlanDocument::new(text, Some(execution))));
         }
         if markdown {
             return Ok(Self::Markdown(text));
@@ -133,8 +137,10 @@ impl CompletionResult {
         width: u16,
         palette: ThemePalette,
         icon_mode: IconMode,
+        reading: &PlanReading,
     ) -> SelectableDialogBody {
         let text = match self {
+            Self::Plan(plan) => return plan.body(reading, width, palette, icon_mode),
             Self::Markdown(markdown) => {
                 return completion_markdown_body(markdown, width, palette, icon_mode);
             }

@@ -263,6 +263,7 @@ impl TranscriptUsage {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
+    pub(super) artifact_title: Option<String>,
     pub(super) transcripts: BTreeMap<String, TranscriptUsage>,
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
     pub(in crate::tui) step_quota_models: BTreeMap<String, QuotaModel>,
@@ -540,6 +541,7 @@ fn load_dashboard_task_projection(
     period: PricingPeriod,
 ) -> DashboardTaskProjection {
     let mut projection = DashboardTaskProjection {
+        artifact_title: artifact_title(task),
         final_patch_ready: final_patch_path_is_real(task.task_dir.join("final.patch")),
         ..DashboardTaskProjection::default()
     };

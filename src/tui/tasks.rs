@@ -1,6 +1,6 @@
 use super::diff_view::highlighted_file_text_without_line_numbers;
 use super::markdown::markdown_preview_text;
-use super::task_labels::{active_task_display_name, task_display_name};
+use super::task_labels::active_task_display_name;
 use super::*;
 #[cfg(test)]
 use std::cell::RefCell;
@@ -3962,7 +3962,7 @@ impl TuiApp {
         match &tab.kind {
             MainTabKind::Task(run) => self
                 .recent_task(run.task_id)
-                .map(|recent| format!("Artifacts: {}", task_display_name(recent)))
+                .map(|recent| format!("Artifacts: {}", self.projected_task_display_name(recent)))
                 .unwrap_or_else(|| format!("Artifacts: {}", short_task_id(run.task_id))),
             MainTabKind::ActiveTask(run) => run
                 .task_id
@@ -3978,7 +3978,7 @@ impl TuiApp {
                                 format!("Running: {}", task_title_display(&run.workflow_id))
                             })
                     },
-                    |recent| format!("Task: {}", task_display_name(recent)),
+                    |recent| format!("Task: {}", self.projected_task_display_name(recent)),
                 ),
             MainTabKind::CodexSession(tab) => {
                 agent_session_tab_title(self.icon_mode, codex_session_agent_state(tab), &tab.title)

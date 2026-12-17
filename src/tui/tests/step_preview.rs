@@ -305,8 +305,11 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
         let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Edit");
         run.metadata.step_executions[0].difficulty = Some(PlanClassification::Classified {
             difficulty: rating,
-            reason: "Verify the cache. Exercise restart.".into(),
+            reason: "Verify the cache. Exercise restart.\n\n".repeat(60),
         });
+        app.palette.success = Color::Rgb(1, 2, 3);
+        app.palette.warning = Color::Rgb(4, 5, 6);
+        app.palette.error = Color::Rgb(7, 8, 9);
         let scope = if archived {
             app.dashboard_max_age_hours = 1;
             app.dashboard_max_age_hours_config = Some(1);
@@ -326,6 +329,15 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
         };
         let expected = format!("Difficulty: {rating:?}");
         let _guard = crate::tui::guarded_fs::forbid_io();
+        let assert_label = |buffer: &Buffer, x: u16, y: u16, prefix_color: Color| {
+            for (i, ch) in expected.chars().enumerate() {
+                let cell = &buffer[(x + i as u16, y)];
+                let bold = i >= "Difficulty: ".len();
+                assert_eq!(cell.symbol(), ch.to_string());
+                assert_eq!(cell.fg, if bold { color } else { prefix_color });
+                assert_eq!(cell.modifier.contains(Modifier::BOLD), bold);
+            }
+        };
         for _ in 0..2 {
             let buffer = render_to_buffer(&mut app, 160, 44);
             let area = main_hit_with_scope(&app, scope, |kind| {
@@ -333,13 +345,7 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             })
             .area;
             assert_eq!(usize::from(area.width), expected.len());
-            for (i, ch) in expected.chars().enumerate() {
-                let cell = &buffer[(area.x + i as u16, area.y)];
-                let bold = i >= "Difficulty: ".len();
-                assert_eq!(cell.symbol(), ch.to_string());
-                assert_eq!(cell.fg, if bold { color } else { app.palette.text });
-                assert_eq!(cell.modifier.contains(Modifier::BOLD), bold);
-            }
+            assert_label(&buffer, area.x, area.y, app.palette.text);
         }
         let hit = main_hit_with_scope(&app, scope, |kind| {
             matches!(kind, MainContentHitKind::Difficulty(..))
@@ -349,8 +355,21 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             hit.area.x,
             hit.area.y,
         ));
-        let text = render_to_text(&mut app, 160, 44);
-        assert!(text.contains("Verify the cache"), "{text}");
+        for scrolled in [false, true] {
+            if scrolled {
+                let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+                app.handle_completion_result_dialog_key(end);
+            }
+            let buffer = render_to_buffer(&mut app, 160, 44);
+            assert!(buffer_to_text(&buffer).contains("Verify the cache"));
+            let body = app.layout.completion_result_body_hit.as_ref().unwrap();
+            let y = body.dialog_area.y;
+            let scroll = app.pending_completion_result_dialog().unwrap().body_scroll;
+            assert_eq!(scroll > 0, scrolled);
+            let title = format!("{expected} {}-", scroll + 1);
+            let (x, _) = text_position_in_row(&buffer, &title, y).unwrap();
+            assert_label(&buffer, x, y, app.palette.border);
+        }
         if archived {
             let close = app.layout.completion_result_button_hits[0].area;
             app.handle_mouse_event(mouse(

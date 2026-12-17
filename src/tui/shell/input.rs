@@ -1922,6 +1922,7 @@ impl TuiApp {
                         task_id: id,
                         step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),
                         title: format!("Difficulty: {rating:?}"),
+                        difficulty: Some(rating),
                         execution: None,
                         origin: Some(TaskCardDialogOwner {
                             scope: hit.scope,

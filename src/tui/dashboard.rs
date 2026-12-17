@@ -3865,26 +3865,36 @@ pub(super) fn current_difficulty(run: &RecentTask) -> Option<(crate::artifacts::
     }
 }
 
+pub(super) fn difficulty_style(
+    rating: crate::artifacts::Difficulty,
+    palette: ThemePalette,
+) -> Style {
+    use crate::artifacts::Difficulty;
+    let color = match rating {
+        Difficulty::High => palette.error,
+        Difficulty::Medium => palette.warning,
+        Difficulty::Low => palette.success,
+    };
+    Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
+
 fn difficulty_badge(
     card: Rect,
     rating: crate::artifacts::Difficulty,
     palette: ThemePalette,
 ) -> Option<(Rect, Line<'static>)> {
     use crate::artifacts::Difficulty;
-    let (name, color) = match rating {
-        Difficulty::High => ("High", palette.error),
-        Difficulty::Medium => ("Medium", palette.warning),
-        Difficulty::Low => ("Low", palette.success),
+    let name = match rating {
+        Difficulty::High => "High",
+        Difficulty::Medium => "Medium",
+        Difficulty::Low => "Low",
     };
     let available = card.width.saturating_sub(2) as usize;
     if card.height < 2 || name.len() > available {
         return None;
     }
     let prefix = Span::styled("Difficulty: ", palette.text_style());
-    let value = Span::styled(
-        name,
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
-    );
+    let value = Span::styled(name, difficulty_style(rating, palette));
     let label = if prefix.width() + value.width() <= available {
         Line::from(vec![prefix, value])
     } else {

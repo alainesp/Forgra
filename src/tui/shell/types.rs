@@ -367,6 +367,7 @@ pub(in crate::tui) struct CompletionResultDialog {
     pub(in crate::tui) task_id: Uuid,
     pub(in crate::tui) step_id: String,
     pub(in crate::tui) title: String,
+    pub(in crate::tui) difficulty: Option<crate::artifacts::Difficulty>,
     pub(in crate::tui) execution: Option<u32>,
     pub(in crate::tui) origin: Option<TaskCardDialogOwner>,
     pub(in crate::tui) result: CompletionResult,

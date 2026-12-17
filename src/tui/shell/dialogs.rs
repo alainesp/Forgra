@@ -1705,7 +1705,16 @@ fn completion_result_dialog_title_line(
     max_scroll: usize,
     palette: ThemePalette,
 ) -> Line<'static> {
-    let mut title = Line::from(dialog.title.clone());
+    let mut title = match dialog.difficulty {
+        Some(rating) => Line::from(vec![
+            Span::raw("Difficulty: "),
+            Span::styled(
+                format!("{rating:?}"),
+                crate::tui::dashboard::difficulty_style(rating, palette),
+            ),
+        ]),
+        None => Line::from(dialog.title.clone()),
+    };
     if max_scroll > 0 {
         let start = dialog.body_scroll.saturating_add(1);
         let end = dialog

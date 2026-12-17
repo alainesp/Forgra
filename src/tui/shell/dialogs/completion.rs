@@ -30,6 +30,7 @@ impl CompletionResultDialog {
             execution: execution.map(|e| e.sequence),
             origin,
             title: title.to_owned(),
+            difficulty: None,
             result,
             body_scroll: 0,
         }

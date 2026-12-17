@@ -10389,12 +10389,13 @@ fn render_lifecycle_prompt(
         && !tests_are_current
     {
         let mut review = rework.review.clone();
-        let mut include_history = true;
+        let mut unfiltered = true;
         if let Some(indices) = &rework.selected_indices {
             let blockers = review["blockers"]
                 .as_array_mut()
                 .context("missing blockers in saved review")?;
-            include_history = indices.len() == blockers.len();
+            unfiltered = indices.len() == blockers.len()
+                && (0..blockers.len()).all(|index| indices.contains(&index));
             *blockers = indices
                 .iter()
                 .map(|&index| {
@@ -10409,6 +10410,7 @@ fn render_lifecycle_prompt(
             .step(&rework.review_step)
             .context("review rework step missing from saved graph")?;
         let artifact = parse_review_artifact(review_step, review.clone())?;
+        let all_selected = unfiltered && !artifact.blockers.is_empty();
         let feedback = if rework.selected_indices.is_some() {
             // Only reformat the stored checklist prefix. The note can itself quote findings.
             let findings = review_feedback_lines(&artifact);
@@ -10421,7 +10423,7 @@ fn render_lifecycle_prompt(
         };
         let review = serde_json::to_string_pretty(&review)?;
         let mut history = String::new();
-        let previous = if include_history {
+        let previous = if unfiltered {
             review_reworks.len() - 1
         } else {
             0
@@ -10439,6 +10441,8 @@ fn render_lifecycle_prompt(
             &PromptValues::new()
                 .with("prompt", prompt)
                 .with("review_rework_feedback", feedback)
+                .with("review_all_findings_selected", all_selected.to_string())
+                .with("review_restricted_scope", (!all_selected).to_string())
                 .with("review_result", review)
                 .with("review_history", history),
         )?;
@@ -23913,6 +23917,8 @@ exit 1
             1
         );
         assert!(prompt.contains("blocked"));
+        assert!(prompt.contains("Limit edits to the supplied feedback"));
+        assert!(!prompt.contains("Fix confirmed variants"));
         assert!(!prompt.contains("optional defect"));
         assert_eq!(review_reworks[0].selected_indices, Some(vec![1]));
         assert_eq!(
@@ -24387,6 +24393,15 @@ exit 1
             fake.calls(),
             ["plan", "implement", "review", "implement", "review"]
         );
+        let requests = fake.requests();
+        let repair = &requests[3].prompt;
+        assert!(repair.contains("Fix confirmed variants"));
+        assert!(!repair.contains("Limit edits to the supplied feedback"));
+        assert_eq!(repair.matches("## Rework feedback").count(), 1);
+        assert!(repair.ends_with(&requests[1].prompt));
+        for index in [1, 2, 4] {
+            assert!(!requests[index].prompt.contains("## Review repair"));
+        }
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
         assert!(store.question_path("review").exists());
         assert_eq!(
@@ -28934,6 +28949,35 @@ exit 1
     }
 
     #[test]
+    fn review_selection_accepts_all_findings_with_clarification() {
+        let (_temp, target) = temp_utf8_dir();
+        let store = create_blocked_review_checkpoint(&target);
+        let metadata = store.read_metadata().unwrap();
+        let graph = metadata.graph.as_ref().unwrap();
+        let review = serde_json::from_value(store.read_artifact("review").unwrap()).unwrap();
+        submit_review_rework(
+            &target,
+            metadata.id,
+            "review",
+            ReviewSubmission {
+                checkpoint: &ReviewCheckpoint::new(&metadata, "review", review).unwrap(),
+                selected_indices: &[0],
+                feedback: "operator note",
+            },
+        )
+        .unwrap();
+        store
+            .append_step_user_answer("implement", "Which path?", json!({"answer": "Narrow path"}))
+            .unwrap();
+        let prompt = render_prompt(graph.step("implement").unwrap(), graph, &store).unwrap();
+        assert!(prompt.contains("Fix confirmed variants"));
+        assert!(prompt.contains("blocked fixture issue"));
+        assert!(prompt.contains("operator note"));
+        assert!(prompt.contains("Which path?"));
+        assert!(prompt.contains("Narrow path"));
+    }
+
+    #[test]
     fn review_selection_rejects_stale_or_empty_requests_and_allows_note_only() {
         let (_temp, target) = temp_utf8_dir();
         let store = create_blocked_review_checkpoint(&target);
@@ -28976,6 +29020,8 @@ exit 1
         assert_eq!(record.selected_indices, Some(vec![]));
         let prompt = render_prompt(graph.step("implement").unwrap(), graph, &store).unwrap();
         assert!(prompt.contains("note only"));
+        assert!(prompt.contains("Limit edits to the supplied feedback"));
+        assert!(!prompt.contains("Fix confirmed variants"));
         assert!(!prompt.contains("blocked fixture issue"));
     }
 
@@ -29058,6 +29104,7 @@ exit 1
         assert_eq!(edit.options.effort.as_deref(), Some("medium"));
         assert_eq!(edit.harness_role, Some(HarnessRole::WorkflowImplement));
         assert!(edit.prompt.contains("[HIGH] selected issue\noperator note"));
+        assert!(edit.prompt.contains("Limit edits to the supplied feedback"));
         assert!(!edit.prompt.contains("skipped issue"));
         accept_plan_approval(&target, id, "implement")?;
         runner.resume(&target, id).await?;
@@ -29168,6 +29215,13 @@ exit 1
             store.replace_metadata(metadata).unwrap();
             render_prompt(&implement, &graph, &store).unwrap()
         };
+        let prepared = metadata.clone();
+        let legacy = set_template(
+            &mut metadata,
+            "{{prompt}}{{#if review_rework_feedback}}\n\n## Rework feedback\n{{review_rework_feedback}}{{/if}}",
+        );
+        assert!(!legacy.contains("## Review repair"));
+        assert!(legacy.ends_with("selected low\noperator note"));
         let omitted = set_template(&mut metadata, "{{prompt}}\nIntentional omission");
         assert!(omitted.ends_with("Intentional omission"));
         assert!(!omitted.contains("selected high"));
@@ -29176,13 +29230,25 @@ exit 1
             "{{prompt}}\n{{review_result}}\n{{review_rework_feedback}}\n{{review_history}}";
         let rendered = set_template(&mut metadata, template);
         assert!(rendered.contains("\"impact\": \"high\""));
+        assert!(!rendered.contains("unchecked issue"));
+        assert!(!rendered.contains("old history"));
+        store.replace_metadata(&prepared).unwrap();
         let next = runner.resume(&target, waiting.task_id).await.unwrap();
         assert_eq!(next.status, TaskStatus::WaitingForUser);
         assert_eq!(
             fake.calls(),
             ["implement", "review", "implement", "implement", "review"]
         );
-        for request in &fake.requests()[2..4] {
+        let requests = fake.requests();
+        assert!(!requests[2].prompt.contains("disconnected"));
+        assert!(requests[3].prompt.contains("disconnected"));
+        for request in &requests[2..4] {
+            assert!(
+                request
+                    .prompt
+                    .contains("Limit edits to the supplied feedback")
+            );
+            assert_eq!(request.prompt.matches("## Rework feedback").count(), 1);
             assert!(
                 request
                     .prompt
@@ -29278,6 +29344,7 @@ exit 1
 
         let prompt = render_prompt(&implement, &graph, &store).unwrap();
         assert_eq!(prompt.matches("## Rework feedback").count(), 1);
+        assert!(prompt.contains("Fix confirmed variants"));
         assert_eq!(prompt.matches("second manual reviewer feedback").count(), 1);
         assert_eq!(
             prompt

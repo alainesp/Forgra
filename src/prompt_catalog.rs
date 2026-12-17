@@ -36,6 +36,8 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "previous_plan",
     "plan_revision_feedback",
     "review_rework_feedback",
+    "review_all_findings_selected",
+    "review_restricted_scope",
     "review_history",
     "tests_rework_feedback",
     "retry_feedback",
@@ -1821,7 +1823,39 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. `it
         "callsite.task.review_rework",
         "Review rework",
         "Task lifecycle",
-        "{{prompt}}{{#if review_rework_feedback}}\n\n## Rework feedback\n{{review_rework_feedback}}{{/if}}",
+        "## Review repair
+
+The implementation already exists in the current worktree.
+Preserve working behavior and previous fixes. Use the original
+implementation request below as reference for requirements,
+constraints and the output contract.
+
+Address the selected feedback with the smallest complete fix.
+
+- Confirm each reported failure against the current code before
+  editing. Group findings that share a root cause.
+- Check the closest equivalent paths and boundary conditions.
+{{#if review_all_findings_selected}}- Fix confirmed variants of the same defect within the approved plan.
+{{/if}}{{#if review_restricted_scope}}- Limit edits to the supplied feedback. Shared fixes may benefit
+  other paths, but independently discovered variants are out of scope.
+{{/if}}- Keep edits limited to the authorized repair. Avoid unrelated
+  cleanup, refactoring, feature expansion and speculative changes.
+- Verify each distinct defect and a nearby case that should keep
+  working. Add focused regression coverage when practical.
+  Shared tests may cover related findings.
+- Leave scheduled validation to the Tests step. Follow repository
+  requirements for additional focused checks.
+- Inspect your changes before finishing. Remove unnecessary edits
+  introduced during this repair.
+- Use the existing summary and validation_summary fields to report
+  fixes, verification and remaining uncertainty. Explain unconfirmed
+  findings without making speculative edits.
+
+## Rework feedback
+{{review_rework_feedback}}
+
+## Original implementation request — reference
+{{prompt}}",
         PromptRiskLevel::Low,
         &["prompt", "review_rework_feedback"],
     );
@@ -2131,6 +2165,8 @@ fn variable_description(name: &str) -> &'static str {
 fn sample_value(name: &str) -> String {
     match name {
         "user_prompt" | "source_prompt" => "Add deterministic prompt overrides.".to_owned(),
+        "review_all_findings_selected" => "true".to_owned(),
+        "review_restricted_scope" => "false".to_owned(),
         "target" => "/sample/repository".to_owned(),
         "workflow_id" => "plan_implement_review".to_owned(),
         "artifact_format" => "JSON".to_owned(),
@@ -2495,6 +2531,33 @@ mod tests {
         }
     }
     use tempfile::tempdir;
+
+    #[test]
+    fn review_rework_orders_feedback_before_the_intact_request() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let catalog = PromptCatalog::load_from_owner(&root).unwrap();
+        let id = "callsite.task.review_rework";
+        let request = "## Plan\nKeep this\n\n## Output Contract\nReturn JSON";
+        for complete in [true, false] {
+            let values = PromptValues::new()
+                .with("prompt", request)
+                .with("review_rework_feedback", "[HIGH] fix this")
+                .with("review_all_findings_selected", complete.to_string())
+                .with("review_restricted_scope", (!complete).to_string());
+            let prompt = catalog.render(id, None, &values).unwrap();
+            assert!(prompt.starts_with("## Review repair"));
+            assert_eq!(prompt.contains("Fix confirmed variants"), complete);
+            assert_eq!(
+                prompt.contains("Limit edits to the supplied feedback"),
+                !complete
+            );
+            assert_eq!(prompt.matches("## Rework feedback").count(), 1);
+            assert_eq!(prompt.matches("## Output Contract").count(), 1);
+            assert!(prompt.ends_with(&format!(
+                "## Rework feedback\n[HIGH] fix this\n\n## Original implementation request — reference\n{request}"
+            )));
+        }
+    }
 
     #[test]
     fn transport_preserves_long_rework_feedback_and_process_error() {

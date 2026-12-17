@@ -3939,10 +3939,38 @@ pub(super) fn secret_question(question: &Value) -> bool {
     question["isSecret"] == true || question["is_secret"] == true
 }
 
+pub(super) fn is_codex_question(method: &str) -> bool {
+    matches!(
+        method,
+        "item/tool/requestUserInput" | "request_user_input_async"
+    )
+}
+
+const MISSING_QUESTION: &str = "Codex requested input.";
+
 fn question_body(question: &Value) -> &str {
-    question["question"]
-        .as_str()
-        .unwrap_or("Codex requested input.")
+    question["question"].as_str().unwrap_or(MISSING_QUESTION)
+}
+
+pub(super) fn question_text(method: &str, params: &Value) -> String {
+    let field = if method == "request_user_input_async" {
+        "title"
+    } else {
+        "question"
+    };
+    let Some(questions) = params["questions"].as_array().filter(|q| !q.is_empty()) else {
+        return MISSING_QUESTION.to_owned();
+    };
+    questions
+        .iter()
+        .map(|question| {
+            question[field]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(MISSING_QUESTION)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 async fn answer_codex_session_user_input_questions(
@@ -4737,9 +4765,7 @@ pub(super) fn conversation_events(
     let mut secret_answers = 0;
     for (index, event) in events.iter().enumerate() {
         match event {
-            TranscriptEvent::ToolCall { method, params, .. }
-                if method == "item/tool/requestUserInput" =>
-            {
+            TranscriptEvent::ToolCall { method, params, .. } if is_codex_question(method) => {
                 // Historical Ask logs may coalesce adjacent answers, losing
                 // the boundaries between secret and non-secret values.
                 let questions = params["questions"]
@@ -4751,11 +4777,7 @@ pub(super) fn conversation_events(
                 } else {
                     0
                 };
-                let body = questions
-                    .iter()
-                    .map(question_body)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
+                let body = question_text(method, params);
                 projected.to_mut()[index] = TranscriptEvent::agent(body);
             }
             TranscriptEvent::ToolOutput {

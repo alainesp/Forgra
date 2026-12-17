@@ -439,7 +439,7 @@ impl TranscriptIndex {
                     .push((start, header.as_bytes()[..header.len().min(512)].to_vec()));
                 self.damaged |= meta.body_bytes != Some((body.end - body.start) as usize);
                 match meta.method.as_deref() {
-                    Some("item/tool/requestUserInput") => {
+                    Some(method) if crate::tui::codex_session::is_codex_question(method) => {
                         self.secret_answers = meta
                             .params
                             .as_ref()
@@ -1195,6 +1195,76 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(tail.events, [TranscriptEvent::agent("x")]);
+    }
+
+    #[test]
+    fn workflow_codex_questions_live_indexed_replay_and_copy() {
+        use crate::artifacts::{TRANSCRIPT_HARNESS_ANSWER_METHOD, TRANSCRIPT_HARNESS_ANSWER_NAME};
+        use crate::codex_semantic::codex_request_transcript_event;
+        use serde_json::json;
+
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut events = Vec::new();
+        for question in ["How to group?", "Keep gaps?", "Which first view?"] {
+            events.push(codex_request_transcript_event(
+                "item/tool/requestUserInput",
+                &json!({
+                    "autoResolutionMs":null, "isBlocking":true, "itemId":"exec-hidden",
+                    "threadId":"hidden", "turnId":"hidden",
+                    "questions":[{"header":"Grouping", "id":"difficulty_grouping",
+                        "isOther":true, "isSecret":false, "question":question,
+                        "options":[{"label":"Two spaced groups", "description":"hidden"}]}]
+                }),
+            ));
+            events.push(TranscriptEvent::tool_output(
+                Some(TRANSCRIPT_HARNESS_ANSWER_METHOD.into()),
+                Some(TRANSCRIPT_HARNESS_ANSWER_NAME.into()),
+                "> Yes\n",
+            ));
+        }
+        events.push(codex_request_transcript_event(
+            "request_user_input_async",
+            &json!({"type":"agentMessage","delivery":"async","id":"hidden",
+                "questions":[{"title":"First?", "options":["hidden"]},{"title":"Second?"}]}),
+        ));
+        for params in [json!({}), json!({"questions":[{},{"question":" "}]})] {
+            events.push(codex_request_transcript_event(
+                "item/tool/requestUserInput",
+                &params,
+            ));
+        }
+        let encoded: String = events
+            .iter()
+            .map(|e| encode_transcript_event(e).unwrap())
+            .collect();
+        fs::write(&path, &encoded).unwrap();
+        let folds = TranscriptFoldState::default();
+        let saved = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        let expected = "How to group?\n\n> Yes\n\nKeep gaps?\n\n> Yes\n\nWhich first view?\n\n> Yes\n\nFirst?\n\nSecond?\n\nCodex requested input.\n\nCodex requested input.\n\nCodex requested input.";
+        {
+            #[cfg(feature = "tui-harness-tests")]
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                for source in [&events, &saved.events] {
+                    let render =
+                        render_semantic_transcript(source, &folds, ThemePalette::default());
+                    assert!(render.header_lines.is_empty());
+                    assert_eq!(render.text.to_string(), expected);
+                }
+            }
+        }
+        let replay = task_transcript_replay_render(&path, IconMode::default(), 0);
+        for text in [
+            read_copyable_artifact_text(&path).unwrap(),
+            copy_folded_transcript(&path, &folds).unwrap(),
+            String::from_utf8(replay.bytes).unwrap(),
+        ] {
+            assert_eq!(text.replace("\r\n", "\n").trim(), expected);
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), encoded);
     }
 
     #[test]

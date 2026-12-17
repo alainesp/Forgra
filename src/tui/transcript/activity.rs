@@ -65,6 +65,7 @@ pub(in crate::tui) fn is_message(event: &TranscriptEvent) -> bool {
         || method.starts_with("acp/") && method != "acp/tool"
         || method.ends_with("requestApproval")
         || method.ends_with("requestUserInput")
+        || codex_session::is_codex_question(method)
         || matches!(
             method,
             "warning"

@@ -582,7 +582,16 @@ fn render_blocks(
                 }
                 continue;
             }
-            ConversationBlock::Message(i) => &events[i],
+            ConversationBlock::Message(i) => {
+                if let TranscriptEvent::ToolCall { method, params, .. } = &events[i]
+                    && codex_session::is_codex_question(method)
+                {
+                    joined = TranscriptEvent::agent(codex_session::question_text(method, params));
+                    &joined
+                } else {
+                    &events[i]
+                }
+            }
             ConversationBlock::JoinedAgent(body) => {
                 joined = TranscriptEvent::agent(body);
                 &joined

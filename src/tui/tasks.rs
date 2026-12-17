@@ -3111,6 +3111,7 @@ impl TuiApp {
                         }
                     }
                     let question = LiveUserQuestion {
+                        explain: user_question.explain,
                         step_id,
                         question: user_question.question,
                         options: user_question.options,
@@ -3991,6 +3992,7 @@ mod task_event_batching_tests {
         TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::UserQuestion {
             step_id: "plan".to_owned(),
             batch: crate::harness_adapters::HarnessUserQuestion {
+                explain: None,
                 question: "continue?".to_owned(),
                 options: Vec::new(),
                 kind: HarnessQuestionKind::Clarification,

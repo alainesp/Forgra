@@ -41,7 +41,7 @@ pub(crate) use self::codex_questions::{
     codex_answer_text as codex_live_answer_text, codex_approval_answer_approved,
     codex_approval_answer_text, codex_approval_options, codex_approval_question,
     codex_approval_response_payload, codex_elicitation_response_payload,
-    codex_harness_user_question, codex_user_input_questions, codex_user_question_id,
+    codex_harness_user_questions, codex_user_input_questions, codex_user_question_id,
     codex_user_question_options, codex_user_question_text,
 };
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
@@ -766,6 +766,27 @@ mod tests {
     }
 
     #[test]
+    fn explain_codex_provider_defaults_skip_forgra_effort() {
+        let (_temp, cwd) = temp_utf8_dir();
+        let mut request = harness_request_for_command_contract(
+            cwd,
+            None,
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        request.execution.workspace.explanation = true;
+        request.execution.workspace.provider_defaults = true;
+        let thread = codex_thread_start_params(&request);
+        let turn = codex_turn_start_params(&request, "thread", Vec::new());
+        assert!(thread.pointer("/config/model_reasoning_effort").is_none());
+        assert!(thread.get("model").is_none());
+        assert!(turn.get("collaborationMode").is_none());
+        assert!(turn.get("effort").is_none());
+        assert!(turn.get("model").is_none());
+    }
+
+    #[test]
     fn codex_app_server_service_tier_params_override_global_defaults() {
         let (_temp, cwd) = temp_utf8_dir();
         for (tier, expected) in [
@@ -1196,16 +1217,31 @@ mod tests {
 
     #[test]
     fn codex_app_server_user_input_question_carries_kind() {
-        let question = codex_harness_user_question(&json!({
-            "questions": [{
-                "id": "q1",
-                "header": "Question 1/1",
-                "question": "For staged rows, choose how to proceed.",
-                "options": []
-            }]
-        }))
+        let (_temp, cwd) = temp_utf8_dir();
+        let request = harness_request_for_command_contract(
+            cwd,
+            None,
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        let batch = codex_harness_user_questions(
+            &json!({
+                "questions": [{
+                    "id": "q1",
+                    "header": "Question 1/1",
+                    "question": "For staged rows, choose how to proceed.",
+                    "options": []
+                }, {"id":"q2","question":"Private","isSecret":true}]
+            }),
+            &request,
+        )
         .unwrap();
-
+        let question = batch.first;
+        let safe = question.explain.unwrap();
+        let secret = batch.remaining[0].explain.as_ref().unwrap();
+        assert!(safe.batch && !safe.secret && secret.secret);
+        assert_ne!(safe.id, secret.id);
         assert_eq!(question.kind, HarnessQuestionKind::CodexAppServerUserInput);
         assert_eq!(
             question.question,
@@ -3404,6 +3440,7 @@ mod tests {
             (
                 "question".into(),
                 vec![FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Pick one".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "First".to_owned(),

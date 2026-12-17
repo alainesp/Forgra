@@ -5982,6 +5982,7 @@ fn queue_failure_checkpoint(
         step.id
     );
     let queued = QueuedUserQuestion {
+        explain: None,
         task_id: metadata.id,
         step_id: step.id.clone(),
         question,
@@ -6029,6 +6030,7 @@ fn queue_harness_user_question(
     invocation: &str,
 ) -> Result<StepDisposition> {
     let queued = QueuedUserQuestion {
+        explain: batch.first.explain,
         task_id: metadata.id,
         step_id: step.id.clone(),
         question: batch.first.question,
@@ -6050,6 +6052,7 @@ fn queue_user_question(
     presentation: UserQuestionPresentation,
 ) -> Result<StepDisposition> {
     let queued = QueuedUserQuestion {
+        explain: None,
         task_id: metadata.id,
         step_id: step.id.clone(),
         question,
@@ -9083,6 +9086,7 @@ pub(crate) fn answer_user_step_if_current(
             if let Some(next) = queued.remaining.pop_front() {
                 queued.question = next.question;
                 queued.options = next.options;
+                queued.explain = next.explain;
                 queued.question_kind = Some(next.kind);
                 persist_user_question(&store, &mut metadata, step, queued)?;
                 return Ok(Some(TaskOutcome::from_store(&store, &metadata)));
@@ -10194,7 +10198,7 @@ fn run_worktree(
     }
 }
 
-fn retained_worktree_owner(
+pub(crate) fn retained_worktree_owner(
     metadata: &TaskMetadata,
     repo: &GitRepo,
     path: &Utf8Path,
@@ -12634,6 +12638,7 @@ mod tests {
             HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Continue?".to_owned(),
                     options: Vec::new(),
                     kind: HarnessQuestionKind::Clarification,
@@ -12658,6 +12663,7 @@ mod tests {
             TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Continue?".to_owned(),
                     options: Vec::new(),
                     kind: HarnessQuestionKind::Clarification,
@@ -16572,6 +16578,7 @@ mod tests {
                 .send(HarnessStreamEvent::UserQuestion {
                     step_id: request.step_id.clone(),
                     batch: HarnessUserQuestion {
+                        explain: None,
                         question: "Live choice?".to_owned(),
                         options: vec![
                             UserQuestionOption {
@@ -16760,6 +16767,7 @@ mod tests {
             output: None,
             user_question: Some(
                 HarnessUserQuestion {
+                    explain: None,
                     question: question.to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Use latest".to_owned(),
@@ -18925,6 +18933,7 @@ exit 1
             vec![
                 FakeAction::invalid_json("malformed".into()),
                 FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Which file?".into(),
                     options: vec![],
                     kind: HarnessQuestionKind::Clarification,
@@ -20583,6 +20592,7 @@ exit 1
             "plan".into(),
             vec![
                 FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Which staged action should be used?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Delete/discard".to_owned(),
@@ -20671,6 +20681,7 @@ exit 1
             "plan".into(),
             vec![
                 FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Choose a recovery path.".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Continue".to_owned(),
@@ -20738,6 +20749,7 @@ exit 1
             "plan".into(),
             vec![
                 FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Choose an answer.".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Proceed".to_owned(),
@@ -20829,6 +20841,7 @@ exit 1
             .write_question(
                 "plan",
                 &QueuedUserQuestion {
+                    explain: None,
                     task_id: metadata.id,
                     step_id: "plan".to_owned(),
                     question: "Approve the plan?".to_owned(),
@@ -20885,6 +20898,7 @@ exit 1
             .write_question(
                 "plan",
                 &QueuedUserQuestion {
+                    explain: None,
                     task_id: metadata.id,
                     step_id: "plan".to_owned(),
                     question: "Approve the plan?".to_owned(),
@@ -20933,6 +20947,7 @@ exit 1
             .write_question(
                 "plan",
                 &QueuedUserQuestion {
+                    explain: None,
                     task_id: metadata.id,
                     step_id: "plan".into(),
                     question: "Proceed?".into(),
@@ -20962,6 +20977,7 @@ exit 1
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "plan".into(),
             vec![FakeAction::ask_user(HarnessUserQuestion {
+                explain: None,
                 question: "Choose an answer.".to_owned(),
                 options: vec![UserQuestionOption {
                     label: "Proceed".to_owned(),
@@ -23293,6 +23309,7 @@ exit 1
             "plan".into(),
             vec![
                 FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Which staged action should be used?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Delete/discard".to_owned(),
@@ -25191,6 +25208,7 @@ exit 1
                     .send(HarnessStreamEvent::UserQuestion {
                         step_id: request.step_id.clone(),
                         batch: HarnessUserQuestion {
+                            explain: None,
                             question: "[acp:1] Allow command?".to_owned(),
                             options: vec![],
                             kind: HarnessQuestionKind::AcpPermission,
@@ -26732,6 +26750,7 @@ exit 1
                 "git_conflict_resolution".into(),
                 vec![
                     FakeAction::ask_user(HarnessUserQuestion {
+                        explain: None,
                         question: "Confirm README resolution".into(),
                         options: vec![],
                         kind: HarnessQuestionKind::Clarification,
@@ -31293,6 +31312,7 @@ exit 1
             "ask".into(),
             vec![
                 FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
                     question: "Which module?".into(),
                     options: vec![],
                     kind: HarnessQuestionKind::Clarification,
@@ -31759,6 +31779,7 @@ exit 1
         let config = load_validated_forgra_config(&target).unwrap();
         crate::codex_trust::trust_codex_profile(&target, &config, "ui_full_access").unwrap();
         let fake = ask_harness(FakeAction::ask_user(HarnessUserQuestion {
+            explain: None,
             question: "Which explanation should I provide?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Architecture".to_owned(),

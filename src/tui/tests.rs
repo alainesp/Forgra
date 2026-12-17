@@ -457,6 +457,7 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: perm_question,
             options: vec![UserQuestionOption {
                 label: "Allow once".to_owned(),
@@ -508,6 +509,7 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: form_question,
             options: vec![
                 UserQuestionOption {
@@ -580,6 +582,7 @@ fn acp_stop_confirmation_renders_on_chat_tab_without_dashboard_and_over_pending_
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Antigravity requests permission\n{}".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Allow once".to_owned(),
@@ -951,6 +954,7 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
         .unwrap()
         .queued_live_questions
         .push_back(super::active_task::LiveUserQuestion {
+            explain: None,
             step_id: "current".into(),
             question: "Continue?".into(),
             options: Vec::new(),
@@ -9763,6 +9767,7 @@ fn live_codex_user_question_uses_first_line_as_title() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Question 1/1\nFor staged rows, choose how to proceed.".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Proceed".to_owned(),
@@ -9803,6 +9808,7 @@ fn live_codex_approval_uses_first_line_as_title() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Approve Codex command execution?\nNeed network".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Approve".to_owned(),
@@ -14319,6 +14325,7 @@ fn same_step_live_question_waits_behind_visible_live_question() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -14386,6 +14393,7 @@ fn dismissed_live_question_promotes_queued_live_question() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -22916,6 +22924,7 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "review".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Choose next.".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Continue".to_owned(),
@@ -24030,6 +24039,7 @@ fn promoted_queued_user_question_accepts_input_immediately() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "review".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -24155,6 +24165,7 @@ fn dashboard_context_survives_live_questions() {
             TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
                 step_id: step.into(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: format!("Continue {step}?"),
                     kind,
                     options: vec![UserQuestionOption {
@@ -24233,6 +24244,7 @@ fn live_user_question_repeated_same_step_reopens_dialog() {
             crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                 step_id: "plan".to_owned(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: "Second question?".to_owned(),
                     options: vec![UserQuestionOption {
                         label: "Second answer".to_owned(),
@@ -24299,6 +24311,7 @@ fn dismissed_live_question_does_not_hide_next_question_on_same_or_different_step
                 crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                     step_id: step.to_owned(),
                     batch: HarnessUserQuestion {
+                        explain: None,
                         question: "Second question?".to_owned(),
                         options: vec![UserQuestionOption {
                             label: "Second answer".to_owned(),
@@ -25487,7 +25500,7 @@ fn live_user_question_escape_dismisses_details_and_preserves_draft() {
     .unwrap();
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Details (optional)"));
-    assert!(text.contains("Esc dismiss  Up/Down select"));
+    assert!(text.contains("Up/Down select") && !text.contains("Esc dismiss"));
     assert!(text.contains("draft detail"));
     assert!(app.user_question_state.as_ref().is_some_and(|state| {
         state.selected_option == 1
@@ -27006,6 +27019,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Approve command?".to_owned(),
             options: vec![
                 UserQuestionOption {
@@ -57626,6 +57640,7 @@ fn codex_session_pending_question_renders_prompt_before_question_ui() {
         tab_id,
         turn_generation,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Continue?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -60468,6 +60483,7 @@ fn codex_session_pending_request_accepts_keyboard_answer() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: crate::harness_adapters::codex_approval_question(method, &params),
             options: crate::harness_adapters::codex_approval_options(method, &params),
             kind: HarnessQuestionKind::CodexAppServerApproval,
@@ -60526,6 +60542,7 @@ fn codex_session_user_input_delays_non_default_answer_and_cancels_on_stop() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![
                 UserQuestionOption {
@@ -60565,6 +60582,7 @@ fn codex_session_user_input_delays_non_default_answer_and_cancels_on_stop() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose again.".to_owned(),
             options: vec![
                 UserQuestionOption {
@@ -60608,6 +60626,7 @@ fn codex_session_approval_approve_submits_selected_label() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Approve command?".to_owned(),
             options: vec![
                 UserQuestionOption {
@@ -60769,6 +60788,7 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
         turn_generation: 4,
         event:
             CodexSessionEvent::UserQuestion {
+                explain: None,
                 kind,
                 options: question_options,
                 answer_sender,
@@ -60830,6 +60850,7 @@ async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_com
         turn_generation: 5,
         event:
             CodexSessionEvent::UserQuestion {
+                explain: None,
                 kind,
                 answer_sender,
                 ..
@@ -60930,6 +60951,7 @@ fn codex_session_approval_display_includes_decision_and_notes() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Approve command?".to_owned(),
             options: options.clone(),
             kind: HarnessQuestionKind::CodexAppServerApproval,
@@ -60964,6 +60986,7 @@ fn codex_session_question_dialog_hides_and_restores_from_session_focus() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -61011,6 +61034,7 @@ fn hidden_codex_session_question_restores_when_switching_active_pane_tab() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -61057,6 +61081,7 @@ fn hidden_codex_session_question_restores_when_focusing_session_pane() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -61109,6 +61134,7 @@ fn codex_session_hidden_question_restores_from_command_palette() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -61164,6 +61190,7 @@ fn codex_session_stop_clears_hidden_question_state() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -61202,6 +61229,7 @@ fn codex_session_question_with_composer_draft_uses_modal_notice() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Continue".to_owned(),
@@ -61273,6 +61301,7 @@ fn codex_session_question_preserves_unrelated_workflow_question_draft_state() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Codex question?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -61310,6 +61339,7 @@ fn codex_session_user_input_none_of_the_above_submits_notes() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![
                 UserQuestionOption {
@@ -61377,6 +61407,7 @@ fn codex_session_pending_requests_use_first_line_as_heading() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Question 1/1\nFor staged rows, choose how to proceed.".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Proceed".to_owned(),
@@ -61401,6 +61432,7 @@ fn codex_session_pending_requests_use_first_line_as_heading() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Approve Codex command execution?\nNeed network".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Approve".to_owned(),
@@ -61435,6 +61467,7 @@ fn hidden_codex_session_request_uses_notice_until_revealed() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Hidden tab question?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -61483,6 +61516,7 @@ fn visible_codex_session_question_opens_without_dashboard() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Visible session question?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -61524,6 +61558,7 @@ fn visible_codex_session_question_does_not_host_latched_dashboard_modal() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Visible session question?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -61558,6 +61593,7 @@ fn dismissed_codex_session_request_can_be_revealed_from_notice() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Dismissed Codex question?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -61610,6 +61646,7 @@ fn visible_codex_session_request_renders_with_composer_draft() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Visible Codex question with draft?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -61654,6 +61691,7 @@ fn visible_codex_session_request_takes_priority_over_workflow_question() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: "Codex question?".to_owned(),
             options: vec![UserQuestionOption {
                 label: "Answer".to_owned(),
@@ -63627,6 +63665,7 @@ fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
 fn codex_session_pending_question_stub() -> CodexSessionPendingQuestion {
     let (answer_sender, _answer_receiver) = mpsc::unbounded_channel();
     CodexSessionPendingQuestion {
+        explain: None,
         question: "Continue?".to_owned(),
         options: vec![UserQuestionOption {
             label: "Continue".to_owned(),
@@ -64576,7 +64615,7 @@ fn write_test_raw_artifact(store: &ArtifactStore, step_id: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-fn waiting_question_task_with_id(
+pub(super) fn waiting_question_task_with_id(
     root: &Utf8Path,
     task_id: Option<uuid::Uuid>,
     workflow_id: &str,
@@ -66454,6 +66493,7 @@ fn seed_live_user_question(
         task_id,
         answer_tx,
         HarnessUserQuestion {
+            explain: None,
             question: question.to_owned(),
             options,
             kind: HarnessQuestionKind::CodexUpdate,

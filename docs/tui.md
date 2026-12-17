@@ -436,11 +436,21 @@ For [Antigravity Plan interviews](workflows.md#antigravity-plan-interview), choo
 
 Questions and permission prompts grow to show the full text, choices and active answer editor. If the usual 120-column width is too narrow, the dialog uses the available terminal width. When the question still overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.
 
-Press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. If you press Esc during the 400 ms delay before an answer is sent, Forgra cancels that submission. An answer already sent stays final. The next waiting prompt appears automatically.
+When **Explain** is closed, press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. Starting the 400 ms delay before an answer is sent closes Explain and cancels generation. Esc during that delay cancels the submission. An answer already sent stays final. The next waiting prompt appears automatically.
 
 To reopen a prompt without restarting the workflow, click **Resume** on its task card. With the dashboard focused, you can also select the task and press `r`. Resume stays hidden while the dialog is open. Your composer draft stays intact.
 
 The dialog opens at the main choices with your selection, Review checklist, filter and scroll position restored. Reopen the editor to continue at the saved cursor position. Dismissals and drafts apply only to that request in the current TUI session.
+
+### Explain a question
+
+Click **Explain** or press `E` on an ordinary Codex or Antigravity question in a workflow, Plan interview or interactive chat. While editing, use `Alt+E` so you can still type either case of “e”. The workspace owner can request an explanation for a saved question when Forgra can verify the original task worktree and working directory. Secret questions, permissions, approvals, checkpoints, generic forms and older questions without eligibility information have no Explain button.
+
+You can keep answering while the explanation loads. Page Up and Page Down scroll the explanation. The mouse wheel scrolls the section under the pointer. On short terminals, close the reading view before typing, pasting or answering. Esc cancels generation or hides the explanation first. Reopening a successful explanation for the same pending question uses the in-memory copy until you answer, the question changes or the TUI exits.
+
+Each generation uses additional model capacity and may incur charges. Forgra opens a separate read-only request with the same provider and allows project inspection. It sends the current question and options, the step or chat mode, and redacted excerpts of up to 4,000 characters each from the submitted prompt and recent assistant prose when available. Batch questions omit assistant prose and sibling questions. Explain does not send your draft or attachments, start a follow-up conversation or add the result to task artifacts, chat history or task accounting.
+
+Requests time out after two minutes. Use **Retry** to try again or **Retry with provider defaults** when the selected model or effort is unavailable. Edit `tui.question.explain` under **Settings → Prompts** and keep `{{question_context}}` in the template.
 
 ### Review Extra Changes
 

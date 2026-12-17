@@ -16,12 +16,14 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
         "approvalsReviewer": "user",
         "sandboxPolicy": codex_sandbox_policy(request),
     });
-    crate::codex_app_server::effort::configure(
-        &mut params,
-        request.options.model.as_deref(),
-        request.codex_effort(),
-        codex_collaboration_mode_kind(request),
-    );
+    if !request.execution.workspace.provider_defaults {
+        crate::codex_app_server::effort::configure(
+            &mut params,
+            request.options.model.as_deref(),
+            request.codex_effort(),
+            codex_collaboration_mode_kind(request),
+        );
+    }
     params["serviceTier"] = request.options.codex_speed().wire_value();
     if request.output_format == StepArtifactFormat::Json {
         params["outputSchema"] = codex_strict_output_schema(&request.output_schema);
@@ -38,7 +40,9 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
         "ephemeral": !request.execution.workspace.retain_thread,
         "threadSource": "forgra",
     });
-    crate::codex_app_server::effort::configure_thread(&mut params, request.codex_effort());
+    if !request.execution.workspace.provider_defaults {
+        crate::codex_app_server::effort::configure_thread(&mut params, request.codex_effort());
+    }
     if let Some(model) = request.options.model.as_deref() {
         params["model"] = Value::String(model.to_owned());
     }

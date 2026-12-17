@@ -2824,6 +2824,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     options: UserQuestionDialogRenderOptions<'_>,
 ) -> UserQuestionDialogHits {
     let UserQuestionDialogRenderOptions {
+        mut panel,
         feedback,
         mut state,
         selection,
@@ -2870,7 +2871,35 @@ pub(in crate::tui) fn render_user_question_dialog(
         .map_or(0, |state| state.selected_option)
         .min(question.options.len().saturating_sub(1));
     let editing = state.as_deref().is_some_and(|state| state.editing_notes);
-    let layout = ordinary_question_layout(area, question, selected, editing, palette, icon_mode);
+    let open = panel.as_ref().is_some_and(|p| p.open);
+    if let Some(p) = panel.as_mut() {
+        p.compact = area.height < 16;
+    }
+    let compact = panel.as_ref().is_some_and(|p| p.open && p.compact);
+    let extra = if open { (area.height / 3).min(12) } else { 0 };
+    let button_rows = u16::from(panel.is_some() && !editing);
+    let reserved = extra + button_rows;
+    let mut layout = ordinary_question_layout(
+        Rect {
+            height: area.height.saturating_sub(reserved),
+            ..area
+        },
+        question,
+        selected,
+        editing,
+        palette,
+        icon_mode,
+    );
+    let height = if compact {
+        area.height
+    } else {
+        layout
+            .popup
+            .height
+            .saturating_add(reserved)
+            .min(area.height)
+    };
+    layout.popup = centered_rect(layout.popup.width, height, area);
     let popup = anchored_or_centered_popup_rect(area, layout.popup, anchor.as_ref());
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
@@ -2888,11 +2917,71 @@ pub(in crate::tui) fn render_user_question_dialog(
         popup,
     );
 
-    let inner = inset_rect(inner_panel_rect(popup), 2, layout.padding);
+    let mut inner = inset_rect(
+        inner_panel_rect(popup),
+        2,
+        if compact { 0 } else { layout.padding },
+    );
     if inner.width == 0 || inner.height == 0 {
         return UserQuestionDialogHits::default();
     }
 
+    let mut action = String::new();
+    if let Some(p) = panel.as_mut() {
+        let shortcut = if editing { "Alt+E" } else { "E" };
+        action = format!("[ {shortcut} {} ]", p.action());
+        let height = if compact {
+            inner.height.saturating_sub(1)
+        } else {
+            extra
+        };
+        p.body = Rect {
+            y: inner.bottom().saturating_sub(height),
+            height,
+            ..inner
+        };
+        if height > 0 {
+            let mut lines = Vec::new();
+            for line in p.text().lines() {
+                dialog_wrap_line(
+                    line,
+                    &question_wrap_graphemes(line),
+                    inner.width.into(),
+                    |_, text| lines.push(Line::from(text)),
+                );
+            }
+            p.max = lines.len().saturating_sub(height.into());
+            p.offset = p.offset.min(p.max);
+            frame.render_widget(
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .skip(p.offset)
+                        .take(height.into())
+                        .collect::<Vec<_>>(),
+                )
+                .style(palette.text_style()),
+                p.body,
+            );
+        }
+        inner.height = inner.height.saturating_sub(height);
+        if !editing || compact {
+            inner.height = inner.height.saturating_sub(1);
+            p.button = Rect {
+                y: inner.bottom(),
+                height: 1,
+                width: inner.width.min(action.len() as u16),
+                ..inner
+            };
+            frame.render_widget(
+                Paragraph::new(action.as_str()).style(palette.composer_accent_style()),
+                p.button,
+            );
+        }
+        if compact {
+            return UserQuestionDialogHits::default();
+        }
+    }
     let question_height = layout.question_height;
     let question_area = Rect {
         height: question_height,
@@ -3025,23 +3114,57 @@ pub(in crate::tui) fn render_user_question_dialog(
             );
             y = y.saturating_add(layout.editor_gap);
             let label_height = u16::from(layout.editor_height > 1);
+            let label = if custom_answer {
+                "Your answer"
+            } else {
+                "Details (optional)"
+            };
+            let label = if !action.is_empty()
+                && usize::from(inner.width) < label.len() + 2 + action.len()
+            {
+                ""
+            } else {
+                label
+            };
+            let gap = if label.is_empty() || action.is_empty() {
+                ""
+            } else {
+                "  "
+            };
+            if let Some(p) = panel.as_mut() {
+                let x = inner.x + (label.len() + gap.len()) as u16;
+                p.button = Rect {
+                    x,
+                    y,
+                    width: inner.right().saturating_sub(x).min(action.len() as u16),
+                    height: label_height,
+                };
+            }
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
-                        if custom_answer {
-                            "Your answer"
-                        } else {
-                            "Details (optional)"
-                        },
+                        label,
                         Style::default()
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled(format!("{gap}{action}"), palette.composer_accent_style()),
                     Span::styled(
-                        if question.key.workflow_task_id().is_some() {
-                            "  Esc dismiss  Up/Down select"
+                        if matches!(
+                            question.question_kind,
+                            Some(
+                                HarnessQuestionKind::AcpForm
+                                    | HarnessQuestionKind::AcpPermission
+                                    | HarnessQuestionKind::CodexAppServerApproval
+                            )
+                        ) {
+                            if question.key.workflow_task_id().is_some() {
+                                "  Esc dismiss  Up/Down select"
+                            } else {
+                                "  Esc back  Up/Down select"
+                            }
                         } else {
-                            "  Esc back  Up/Down select"
+                            "  Up/Down select"
                         },
                         palette.muted_style(),
                     ),
@@ -3081,6 +3204,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 }
 
 pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
+    pub(in crate::tui) panel: Option<&'a mut explain::Panel>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
     pub(in crate::tui) selection: Option<&'a DialogBodySelectionState>,
@@ -3600,6 +3724,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
         return None;
     }
     Some(UserQuestionDialog {
+        explain: question.explain.clone(),
         key: UserQuestionKey::question(task_id, question.step_id.clone()),
         question_path: None,
         task_id,
@@ -7591,6 +7716,7 @@ impl TuiApp {
             let turn_generation = session.active_turn_generation?;
             let pending = session.pending_question.as_ref()?;
             Some(UserQuestionDialog {
+                explain: pending.explain.clone(),
                 key: UserQuestionKey::codex_session(tab.id, turn_generation),
                 question_path: None,
                 task_id: Uuid::nil(),
@@ -7949,6 +8075,9 @@ impl TuiApp {
             UserQuestionPresentation::Question => None,
         };
         Some(UserQuestionDialog {
+            explain: value
+                .as_ref()
+                .and_then(|v| serde_json::from_value(v.get("explain")?.clone()).ok()),
             key: UserQuestionKey::new(run.metadata.id, run.metadata.step(step_id)?, &presentation),
             question_path: run.metadata.step(step_id)?.pending_question.clone(),
             task_id: run.metadata.id,
@@ -8155,12 +8284,48 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return Ok(());
         };
+        if let Some(id) = question.explain_id()
+            && !self.user_question_submission_pending_for(&question.key)
+        {
+            let editing = self.ensure_user_question_state(&question).editing_notes;
+            if matches!(key.code, KeyCode::Char('e' | 'E'))
+                && ((key.modifiers - KeyModifiers::SHIFT) == KeyModifiers::ALT
+                    || (!editing && (key.modifiers - KeyModifiers::SHIFT).is_empty()))
+            {
+                self.explain_action(&question, app_tx);
+                return Ok(());
+            }
+            if let Some(panel) = self.explanations.get_mut(&id)
+                && panel.open
+            {
+                match key.code {
+                    KeyCode::Esc => {
+                        panel.close();
+                        return Ok(());
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        let page = panel.body.height.max(1) as isize;
+                        panel.scroll(if key.code == KeyCode::PageUp {
+                            -page
+                        } else {
+                            page
+                        });
+                        return Ok(());
+                    }
+                    _ if panel.compact => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
         // Releasing the protected prompt also cancels its unsent delayed answer.
         if key.code == KeyCode::Esc && question.key.workflow_task_id().is_some() {
             self.dismiss_user_question_dialog(&question);
             return Ok(());
         }
         if self.user_question_submission_pending_for(&question.key) {
+            if key.code == KeyCode::Esc {
+                self.pending_user_question_submission = None;
+            }
             return Ok(());
         }
         if self.handle_dialog_body_selection_key(key) {
@@ -8438,7 +8603,12 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return;
         };
-        if self.user_question_submission_pending_for(&question.key) {
+        if self.user_question_submission_pending_for(&question.key)
+            || question
+                .explain_id()
+                .and_then(|id| self.explanations.get(&id))
+                .is_some_and(|p| p.open && p.compact)
+        {
             return;
         }
         let editing_feedback = self
@@ -8656,7 +8826,14 @@ impl TuiApp {
                 .question_kind
                 .is_some_and(HarnessQuestionKind::is_acp)
         {
+            if let Some(panel) = question
+                .explain_id()
+                .and_then(|id| self.explanations.get_mut(&id))
+            {
+                panel.close();
+            }
             self.pending_user_question_submission = Some(PendingUserQuestionSubmission {
+                question_id: question.explain.as_ref().map(|e| e.id),
                 key: question.key.clone(),
                 selected_option: index,
                 deadline: Instant::now() + USER_QUESTION_SUBMISSION_FEEDBACK,
@@ -8685,9 +8862,10 @@ impl TuiApp {
         let Some(pending) = self.pending_user_question_submission.as_ref() else {
             return false;
         };
-        let still_current = self
-            .pending_user_question_dialog()
-            .is_some_and(|question| question.key == pending.key);
+        let still_current = self.pending_user_question_dialog().is_some_and(|question| {
+            question.key == pending.key
+                && question.explain.as_ref().map(|e| e.id) == pending.question_id
+        });
         if still_current {
             return false;
         }
@@ -8923,6 +9101,7 @@ impl TuiApp {
             current.key == displayed.key
                 && current.question_path == displayed.question_path
                 && current.question == displayed.question
+                && current.explain == displayed.explain
                 && current.question_kind == displayed.question_kind
                 && current.options == displayed.options
                 && current.presentation == displayed.presentation
@@ -8998,6 +9177,9 @@ impl TuiApp {
                     codex_live_answer_text(&answer, &question.options)
                 };
             self.answer_codex_session_user_question(tab_id, turn_generation, answer, &answer_text)?;
+            if let Some(id) = question.explain_id() {
+                self.explanations.remove(&id);
+            }
             self.dismissed_user_questions.remove(&key_id);
             self.release_protected_user_question(&key_id);
             self.user_question_state = None;
@@ -9033,6 +9215,9 @@ impl TuiApp {
             self.release_protected_user_question(&key_id);
             self.user_question_state = None;
             self.saved_user_question_drafts.remove(&key_id);
+            if let Some(id) = question.explain_id() {
+                self.explanations.remove(&id);
+            }
             self.status_message = Some(match question.question_kind {
                 Some(HarnessQuestionKind::CodexUpdate) => "sent Codex update choice".to_owned(),
                 _ => "sent live answer".to_owned(),
@@ -9064,6 +9249,9 @@ impl TuiApp {
                 Some("The question changed. Review the current question before answering.".into());
             return Ok(());
         };
+        if let Some(id) = question.explain_id() {
+            self.explanations.remove(&id);
+        }
         self.dismissed_user_questions.remove(&key_id);
         self.release_protected_user_question(&key_id);
         self.user_question_state = None;

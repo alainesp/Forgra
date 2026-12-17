@@ -119,6 +119,7 @@ impl AcpDialog {
                 let action =
                     crate::log_redaction::redact_secrets(&serde_json::to_string_pretty(tool)?);
                 let question = HarnessUserQuestion {
+                    explain: None,
                     question: format!("Antigravity requests permission\n{action}"),
                     kind: HarnessQuestionKind::AcpPermission,
                     options,
@@ -142,6 +143,7 @@ impl AcpDialog {
                 );
                 (
                     HarnessUserQuestion {
+                        explain: None,
                         question,
                         kind: HarnessQuestionKind::AcpForm,
                         options: vec![
@@ -251,6 +253,7 @@ impl AcpDialog {
                 }
                 loop {
                     let answer = ask(HarnessUserQuestion {
+                        explain: None,
                         kind: HarnessQuestionKind::AcpForm,
                         question: prompt.clone(),
                         options: options.clone(),
@@ -287,6 +290,7 @@ impl AcpDialog {
                 }
             }
             let review = HarnessUserQuestion {
+                explain: None,
                 kind: HarnessQuestionKind::AcpForm,
                 question: format!("{message}\n{}", serde_json::to_string_pretty(&values)?),
                 options: vec![
@@ -326,10 +330,48 @@ impl AcpDialog {
 }
 
 struct AskQuestionField<'a> {
+    sensitive: bool,
     id: String,
     other_id: String,
     prompt: &'a str,
     choices: Vec<(String, Value)>,
+}
+
+fn sensitive_schema<'a>(field: &'a Value, form: &'a FormSchema) -> bool {
+    let mut pending = vec![field];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        if !seen.insert(std::ptr::from_ref(value)) {
+            continue;
+        }
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    match key.as_str() {
+                        "format" if value == "password" => return true,
+                        "writeOnly" | "isSecret" | "is_secret" | "secret" | "sensitive"
+                        | "isSensitive" | "is_sensitive"
+                            if value != false =>
+                        {
+                            return true;
+                        }
+                        "$dynamicRef" | "$recursiveRef" => return true,
+                        _ => pending.push(value),
+                    }
+                }
+                if fields.contains_key("$ref") {
+                    let mut targets = form.definitions(value).skip(1).peekable();
+                    if targets.peek().is_none() {
+                        return true;
+                    }
+                    pending.extend(targets);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // Antigravity represents each single-select question as two alternative properties.
@@ -419,6 +461,7 @@ fn ask_question_fields<'a>(
                 return None;
             }
             Some(AskQuestionField {
+                sensitive: sensitive_schema(field, form),
                 id,
                 other_id,
                 prompt,
@@ -466,6 +509,8 @@ where
         let other_index = options.len();
         options.push(option("Other", "Write your own answer"));
         let mut question = HarnessUserQuestion {
+            explain: (!field.sensitive)
+                .then(|| crate::user_questions::ExplainIdentity::new(fields.len() > 1)),
             kind: HarnessQuestionKind::AcpQuestion { other_index },
             question: field.prompt.to_owned(),
             options,

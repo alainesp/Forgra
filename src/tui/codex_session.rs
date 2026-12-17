@@ -323,6 +323,7 @@ pub(super) enum CodexSessionEvent {
         chunk: String,
     },
     UserQuestion {
+        explain: Option<Box<crate::user_questions::ExplainIdentity>>,
         question: String,
         options: Vec<UserQuestionOption>,
         kind: HarnessQuestionKind,
@@ -346,6 +347,7 @@ pub(super) enum CodexSessionEvent {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionPendingQuestion {
+    pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub(super) question: String,
     pub(super) options: Vec<UserQuestionOption>,
     pub(super) kind: HarnessQuestionKind,
@@ -1157,6 +1159,7 @@ impl TuiApp {
                     tab.history.is_none() && codex_session_retention_marker(tab) != before;
             }
             CodexSessionEvent::UserQuestion {
+                explain,
                 question,
                 options,
                 kind,
@@ -1164,6 +1167,7 @@ impl TuiApp {
             } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 tab.pending_question = Some(CodexSessionPendingQuestion {
+                    explain,
                     question,
                     options,
                     kind,
@@ -2409,6 +2413,7 @@ impl TuiApp {
             return None;
         }
         Some(UserQuestionDialog {
+            explain: pending.explain.clone(),
             key,
             question_path: None,
             task_id: Uuid::nil(),
@@ -3755,7 +3760,13 @@ async fn wait_for_codex_session_turn(
                 // The reader cannot consume acknowledgements during a modal dialog.
                 let paused = tokio::time::Instant::now();
                 let result = handle_codex_session_server_request(
-                    client, &context, log_writer, &id, &method, &params,
+                    client,
+                    &context,
+                    log_writer,
+                    &id,
+                    &method,
+                    &params,
+                    usage_tracker,
                 )
                 .await;
                 let elapsed = paused.elapsed();
@@ -3811,10 +3822,11 @@ async fn handle_codex_session_server_request(
     id: &Value,
     method: &str,
     params: &Value,
+    usage: &CodexUsageTracker,
 ) -> Result<()> {
     if method == "item/tool/requestUserInput" {
         let answers =
-            answer_codex_session_user_input_questions(context, log_writer, params).await?;
+            answer_codex_session_user_input_questions(context, log_writer, params, usage).await?;
         return client
             .respond_result(id, json!({ "answers": answers }))
             .await;
@@ -3937,8 +3949,11 @@ async fn answer_codex_session_user_input_questions(
     context: &CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
     params: &Value,
+    usage: &CodexUsageTracker,
 ) -> Result<Value> {
     let identity = context.identity;
+    let mut resolved = context.options.harness_options.clone();
+    usage.apply_question_selection(&mut resolved);
     let mut emit = |event: crate::artifacts::TranscriptEvent| -> Result<()> {
         log_writer.write_semantic_event(&event)?;
         log_writer.flush()?;
@@ -3962,7 +3977,11 @@ async fn answer_codex_session_user_input_questions(
             question_body(question)
         )))?;
         let options = codex_user_question_options(question);
+        let mut explain =
+            crate::user_questions::ExplainIdentity::codex(question, questions.len() > 1);
+        explain.origin = Some((context.base_dir.to_owned(), resolved.clone()));
         let answer = ask_codex_session_question(
+            Some(explain),
             identity,
             codex_user_question_text(question),
             options.clone(),
@@ -4002,6 +4021,7 @@ async fn ask_codex_session_approval(
 ) -> Result<bool> {
     let options = codex_approval_options(method, params);
     let answer = ask_codex_session_question(
+        None,
         identity,
         question,
         options.clone(),
@@ -4064,6 +4084,7 @@ pub(super) async fn resolve_codex_session_approval(
 }
 
 async fn ask_codex_session_question(
+    explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     identity: CodexSessionTurnIdentity,
     question: String,
     options: Vec<UserQuestionOption>,
@@ -4076,6 +4097,7 @@ async fn ask_codex_session_question(
         .send(codex_session_event_message(
             identity,
             CodexSessionEvent::UserQuestion {
+                explain,
                 question,
                 options,
                 kind,
@@ -4192,7 +4214,7 @@ fn requested_effort(
     (harness == InteractiveHarness::Codex).then(|| codex_session_effort(options).to_owned())
 }
 
-fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {
+pub(super) fn codex_session_effort(options: &InteractiveLaunchOptions) -> &str {
     options
         .harness_options
         .codex_effort_for_role(Some(super::composer::interactive_preset_role(
@@ -5146,15 +5168,30 @@ mod tests {
         };
 
         let params = json!({"questions":[{"id":"one","question":"First?","header":"Hidden","options":[{"label":"Go (Recommended)","description":"Hidden"}]},{"id":"two","question":"Second?"},{"id":"three","question":"Secret?","isSecret":true}]});
-        let reader = answer_codex_session_user_input_questions(&context, &mut writer, &params);
+        let mut usage = CodexUsageTracker::default();
+        set_codex_session_usage_context(
+            &mut usage,
+            &json!({"thread":{"model":"resolved","serviceTier":"fast"}}),
+            &options,
+        );
+        let reader =
+            answer_codex_session_user_input_questions(&context, &mut writer, &params, &usage);
         let dialog = async {
             for notes in [None, Some("custom"), Some("private")] {
                 loop {
                     if let TuiMessage::Session(TuiSessionMessage::CodexEvent {
-                        event: CodexSessionEvent::UserQuestion { answer_sender, .. },
+                        event:
+                            CodexSessionEvent::UserQuestion {
+                                answer_sender,
+                                explain,
+                                ..
+                            },
                         ..
                     }) = app_rx.recv().await.unwrap()
                     {
+                        let (_, resolved) = explain.unwrap().origin.unwrap();
+                        assert_eq!(resolved.model.as_deref(), Some("resolved"));
+                        assert_eq!(resolved.codex_speed().requested_label(), "fast");
                         answer_sender
                             .send(HarnessLiveAnswer {
                                 selected_index: 0,
@@ -5171,7 +5208,7 @@ mod tests {
         assert_eq!(answers.unwrap()["three"]["answers"][0], "private");
         context.cancellation_token.cancel();
         assert!(
-            answer_codex_session_user_input_questions(&context, &mut writer, &params)
+            answer_codex_session_user_input_questions(&context, &mut writer, &params, &usage)
                 .await
                 .is_err()
         );

@@ -51,6 +51,9 @@ async fn report_effort_warning(
     stderr: &mut BoundedTextTail,
     note: String,
 ) -> Result<()> {
+    if request.execution.workspace.explanation {
+        bail!("requested effort unavailable");
+    }
     emit_semantic_transcript_event(request, codex_tool_output_event("warning", "codex", &note));
     if let Some(sender) = &request.execution.output.effort_warnings {
         let _ = sender.send(note.trim().to_owned());
@@ -146,6 +149,7 @@ pub(super) async fn run_codex_app_server_turn(
 
     actual_invocation.effort = evidence.effective();
     if wait_result.is_ok()
+        && !request.execution.workspace.provider_defaults
         && let Some(note) =
             evidence.mismatch(request.options.model.as_deref(), request.codex_effort())
     {
@@ -246,7 +250,13 @@ async fn start_codex_app_server_turn(
     let input = codex_turn_input(request)?;
     request.prompt = prompt_for_codex_app_server_log(request)?;
     let mut params = codex_turn_start_params(request, &thread_id, input);
-    effort::use_thread_model(&mut params, actual_invocation.model.as_deref());
+    if request.execution.workspace.provider_defaults {
+        if let Some(default) = thread["reasoningEffort"].as_str() {
+            effort::configure(&mut params, model, default, "default");
+        }
+    } else {
+        effort::use_thread_model(&mut params, actual_invocation.model.as_deref());
+    }
     let started = client
         .turn_start(params, CODEX_APP_SERVER_METHOD_TIMEOUT)
         .await
@@ -325,11 +335,27 @@ impl CodexTurnRuntime<'_> {
         }
     }
 
+    fn apply_question_selection(&self, options: &mut HarnessOptions) {
+        self.usage_tracker.apply_question_selection(options);
+        if let Some(model) = &self.progress_model.0 {
+            options.model = Some(model.clone());
+        }
+    }
+
+    fn take_questions(&mut self) -> Option<HarnessQuestionBatch> {
+        let mut batch = std::mem::take(&mut self.questions).into_batch()?;
+        for question in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
+            if let Some((_, options)) = question.explain.as_mut().and_then(|e| e.origin.as_mut()) {
+                self.apply_question_selection(options);
+            }
+        }
+        Some(batch)
+    }
+
     fn abandon_turn_with_questions(&mut self) -> Result<HarnessQuestionBatch> {
         // Never start another turn on a thread that might still be running.
         self.client.evict();
-        std::mem::take(&mut self.questions)
-            .into_batch()
+        self.take_questions()
             .context("missing interrupted question")
     }
 
@@ -497,7 +523,7 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
         match handle_codex_turn_message(runtime, pending).await? {
             CodexTurnMessageOutcome::Continue => {}
             CodexTurnMessageOutcome::Completed(turn) => {
-                if let Some(batch) = std::mem::take(&mut runtime.questions).into_batch() {
+                if let Some(batch) = runtime.take_questions() {
                     // Summary-only questions never pass through the interrupt path.
                     runtime.question_interrupt = None;
                     if runtime
@@ -694,9 +720,17 @@ async fn handle_codex_turn_message(
                 codex_request_transcript_event(&method, &params),
             );
             let paused_at = tokio::time::Instant::now();
+            let mut resolved;
+            let request = if method == "item/tool/requestUserInput" {
+                resolved = runtime.request.clone();
+                runtime.apply_question_selection(&mut resolved.options);
+                &resolved
+            } else {
+                &*runtime.request
+            };
             let result = handle_codex_server_request(
                 runtime.client,
-                runtime.request,
+                request,
                 runtime.stderr,
                 &id,
                 &method,
@@ -715,7 +749,7 @@ async fn handle_codex_turn_message(
                             Duration::from_secs(2),
                         )
                         .await;
-                    return Ok(CodexTurnMessageOutcome::UserQuestion(user_question.into()));
+                    return Ok(CodexTurnMessageOutcome::UserQuestion(user_question));
                 }
                 Err(error) => {
                     if pending.deferred_heartbeat_timeout {

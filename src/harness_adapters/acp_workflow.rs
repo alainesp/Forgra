@@ -183,6 +183,8 @@ struct QueueAnswer {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pause {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     step: String,
     session: String,
     workspace: Utf8PathBuf,
@@ -224,6 +226,7 @@ impl Pause {
     ) -> Result<String> {
         let token = acp::tag_question_request(&mut question.question);
         self.question.clone_from(&question.question);
+        self.explain.clone_from(&question.explain);
         if let Some(path) = path {
             write_json(path, self)?;
         }
@@ -367,6 +370,16 @@ struct WorkflowHost<'a> {
 }
 
 impl WorkflowHost<'_> {
+    fn explain_origin(&self) -> (Utf8PathBuf, HarnessOptions) {
+        let mut options = self.request.options.clone();
+        if let Some(session) = &self.session {
+            let (model, effort) = session.current_model_selection();
+            options.model = model.or(options.model);
+            options.effort = effort.or(options.effort);
+        }
+        (self.request.cwd.clone(), options)
+    }
+
     fn pause(&self) -> Result<Pause> {
         let session = self
             .session
@@ -497,6 +510,10 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 }
 
 impl Host for WorkflowHost<'_> {
+    fn provider_defaults(&self) -> bool {
+        self.request.execution.workspace.provider_defaults
+    }
+
     fn live_usage(&self) -> Option<acp::live_usage::LiveUsageHandle> {
         self.request.execution.output.live_acp_usage.clone()
     }
@@ -607,6 +624,12 @@ impl Host for WorkflowHost<'_> {
         Ok(())
     }
     fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
+        if self.request.execution.workspace.explanation {
+            if dialog.question.kind == HarnessQuestionKind::AcpPermission {
+                return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
+            }
+            anyhow::bail!("explanation cannot request user input");
+        }
         let session = self
             .session
             .as_ref()
@@ -687,6 +710,9 @@ impl Host for WorkflowHost<'_> {
                 ))
             }
             plan::Reply::Question(mut question) => {
+                if let Some(e) = &mut question.explain {
+                    e.origin = Some(self.explain_origin());
+                }
                 self.prior = None;
                 let mut pause = self.pause()?;
                 pause.text_options = Some(question.options.clone());
@@ -718,13 +744,21 @@ impl Host for WorkflowHost<'_> {
         self.prior = None;
         if let Some(live) = LiveQuestions::new(self.request) {
             let dialog = dialog.clone();
+            let origin = self.explain_origin();
             pause.live_form_field = !permission;
             if !permission {
                 // The prompt cannot finish until the live form is answered.
                 self.clarification_sent = false;
             }
             return Ok(Box::pin(async move {
-                dialog.interact(|q| live.ask_native(pause.clone(), q)).await
+                dialog
+                    .interact(|mut q| {
+                        if let Some(e) = &mut q.explain {
+                            e.origin = Some(origin.clone());
+                        }
+                        live.ask_native(pause.clone(), q)
+                    })
+                    .await
             }));
         }
         if permission && pause.fingerprint.is_none() {
@@ -836,6 +870,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         else {
             // Interrupted between saving the question and receiving a durable answer.
             let question = HarnessUserQuestion {
+                explain: pause.explain.clone(),
                 question: pause.question.clone(),
                 options: options.clone(),
                 kind: HarnessQuestionKind::AcpQuestion {
@@ -1015,6 +1050,7 @@ mod tests {
                     id: json!(1),
                     params: json!({"toolCall":{"kind":"move","rawInput":raw}}),
                     question: HarnessUserQuestion {
+                        explain: None,
                         question: "Move file".into(),
                         kind: HarnessQuestionKind::AcpPermission,
                         options: vec![],
@@ -1040,6 +1076,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"keep":{"type":"string"}},"required":["keep"]});
         let pause = Pause {
+            explain: None,
             step: "queue_conflict_resolution".into(),
             session: "s-1".into(),
             workspace: cwd.clone(),
@@ -1176,6 +1213,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]});
         let prior = Pause {
+            explain: None,
             step: "extract".into(),
             session: "s-form".into(),
             workspace: cwd.clone(),

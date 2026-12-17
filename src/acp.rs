@@ -349,6 +349,10 @@ impl Delivery {
 }
 
 pub(crate) trait Host {
+    fn provider_defaults(&self) -> bool {
+        false
+    }
+
     async fn delivery(&mut self, _id: uuid::Uuid, _state: Delivery) -> Result<()> {
         Ok(())
     }
@@ -702,7 +706,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let (model, effort) = session.provider_model_selection(
             turn.options.model.as_deref().or(saved_model),
             turn.options.effort.as_deref().or(saved_effort),
-            new_session,
+            new_session && !host.provider_defaults(),
         )?;
         for (category, explicit) in [
             ("model", model.as_deref()),

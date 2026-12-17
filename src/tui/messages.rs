@@ -2,6 +2,7 @@ use super::app::PendingFinish;
 use super::*;
 
 pub(super) enum TuiMessage {
+    Explanation(Uuid, Uuid, explain::Outcome),
     ArtifactEntries(u64, Box<tasks::TaskOutputEntriesCache>),
     StepHistory(
         u64,
@@ -206,6 +207,7 @@ impl TuiMessage {
             | Self::Projection(_)
             | Self::GeneratedCommitMessage { .. }
             | Self::WorktreePruneFinished { .. }
+            | Self::Explanation(..)
             | Self::ArtifactEntries(..)
             | Self::StepHistory(..)
             | Self::ChatHistory(..)
@@ -352,6 +354,11 @@ impl TuiApp {
             }
             TuiMessage::ProcessPtyReaderFinished { tab_id, result } => {
                 self.handle_process_pty_reader_finished(tab_id, result);
+            }
+            TuiMessage::Explanation(id, request, result) => {
+                if let Some(panel) = self.explanations.get_mut(&id) {
+                    panel.finish(request, result);
+                }
             }
             TuiMessage::ArtifactEntries(tab, cache) => self.publish_entries(tab, *cache),
             TuiMessage::StepHistory(boundary, request, key, result) => {

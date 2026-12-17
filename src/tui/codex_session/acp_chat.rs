@@ -131,6 +131,7 @@ impl Host for ChatHost<'_> {
                 .interact(|mut q| {
                     acp::tag_question_request(&mut q.question);
                     ask_codex_session_question(
+                        q.explain,
                         identity,
                         q.question,
                         q.options,

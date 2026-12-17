@@ -9,6 +9,59 @@ use crate::artifacts::{
 use crate::harness_adapters::{HarnessQuestionKind, HarnessUserQuestion};
 use crate::workflows::types::{Step, UserQuestionOption, UserQuestionPresentation};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExplainIdentity {
+    pub id: Uuid,
+    pub secret: bool,
+    pub batch: bool,
+    pub origin: Option<(camino::Utf8PathBuf, crate::harness_adapters::HarnessOptions)>,
+}
+
+impl ExplainIdentity {
+    pub fn new(batch: bool) -> Box<Self> {
+        Box::new(Self {
+            id: Uuid::new_v4(),
+            secret: false,
+            batch,
+            origin: None,
+        })
+    }
+
+    pub fn codex(question: &Value, batch: bool) -> Box<Self> {
+        let mut identity = Self::new(batch);
+        identity.secret = [
+            "isSecret",
+            "is_secret",
+            "secret",
+            "sensitive",
+            "isSensitive",
+        ]
+        .iter()
+        .any(|key| {
+            question
+                .get(key)
+                .is_some_and(|flag| flag.as_bool() != Some(false))
+        });
+        identity
+    }
+
+    pub fn workflow(
+        mut self: Box<Self>,
+        request: &crate::harness_adapters::HarnessRequest,
+    ) -> Box<Self> {
+        let mut options = request.options.clone();
+        if request.harness == crate::workflows::types::HarnessKind::Codex {
+            options.effort = Some(
+                options
+                    .codex_effort_for_role(request.harness_role)
+                    .to_owned(),
+            );
+        }
+        self.origin = Some((request.cwd.clone(), options));
+        self
+    }
+}
+
 pub(crate) const NONE_OF_THE_ABOVE_LABEL: &str = "None of the above";
 pub(crate) const USER_QUESTION_NOTES_DESCRIPTION: &str =
     "Provide the answer in notes or type it in the CLI.";
@@ -16,6 +69,8 @@ pub(crate) const USER_QUESTION_NOTES_DESCRIPTION: &str =
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueuedUserQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub(crate) task_id: Uuid,
     pub(crate) step_id: String,
     pub(crate) question: String,

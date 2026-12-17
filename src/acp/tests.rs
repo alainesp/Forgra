@@ -23,6 +23,7 @@ fn wires() -> (Wire, Wire) {
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
+        provider_defaults: false,
         live: None,
         idle_timeout: None,
         opened: false,
@@ -60,6 +61,7 @@ fn test_turn<'a>(
 
 type ReplySender = oneshot::Sender<Value>;
 struct TestHost {
+    provider_defaults: bool,
     continuation: Option<String>,
     progress: crate::agent_progress::Progress,
     live: Option<live_usage::LiveUsageHandle>,
@@ -73,6 +75,10 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    fn provider_defaults(&self) -> bool {
+        self.provider_defaults
+    }
+
     async fn finish_prompt(&mut self, _: &mut String) -> Result<PromptAction> {
         Ok(self
             .continuation
@@ -826,6 +832,31 @@ async fn whole_form_retries_invalid_json_and_schema_errors_with_local_references
 }
 
 #[tokio::test]
+async fn explain_acp_sensitivity_includes_references() {
+    for key in ["isSensitive", "is_secret", "writeOnly"] {
+        for referenced in [false, true] {
+            for secret in [false, true] {
+                let dialog = plan_question_dialog(|schema| {
+                    if referenced {
+                        schema["$defs"]["choice"][key] = json!(secret);
+                        schema["properties"]["q1"]["$ref"] = json!("#/$defs/choice");
+                    } else {
+                        schema["properties"]["q1"][key] = json!(secret);
+                    }
+                });
+                dialog
+                    .interact(|q| {
+                        assert_eq!(q.explain.is_some(), !secret);
+                        std::future::ready(Ok(live_answer(0, "")))
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn acp_question_preserves_model_choices_and_requires_nonblank_other() {
     let dialog = plan_question_dialog(|schema| {
         schema["properties"]["q1"] =
@@ -1374,7 +1405,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
         json!({"id":"thought_level","currentValue":"low","options":choices})
     };
     let neon = "gemini-4-neon";
-    for (has_neon, has_high, explicit_model, explicit_effort, resume, selections, error) in [
+    let cases = [
         (true, true, None, None, false, vec![neon, "high"], None),
         (true, false, None, None, false, vec![neon], None),
         (false, false, None, None, false, vec![], None),
@@ -1437,7 +1468,14 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             vec!["other"],
             Some("ACP thought_level selection"),
         ),
-    ] {
+    ];
+    let retry = (true, true, None, None, false, vec![], None);
+    for (provider_defaults, case) in cases
+        .into_iter()
+        .map(|case| (false, case))
+        .chain([(true, retry)])
+    {
+        let (has_neon, has_high, explicit_model, explicit_effort, resume, selections, error) = case;
         let (mut client, mut server) = wires();
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = root.join("acp.json");
@@ -1457,6 +1495,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             .unwrap();
         }
         let (mut host, _) = test_host();
+        host.provider_defaults = provider_defaults;
         let opts = HarnessOptions {
             model: explicit_model.map(str::to_owned),
             effort: explicit_effort.map(str::to_owned),

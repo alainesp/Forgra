@@ -146,6 +146,7 @@ pub(crate) mod config;
 mod dashboard;
 mod diff_view;
 mod expandable_cards;
+mod explain;
 mod explorer;
 mod git_panel;
 mod harness_limits;

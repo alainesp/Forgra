@@ -573,6 +573,7 @@ impl UserQuestionUiState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingUserQuestionSubmission {
+    pub(super) question_id: Option<Uuid>,
     pub(super) key: UserQuestionKey,
     pub(super) selected_option: usize,
     pub(super) deadline: Instant,

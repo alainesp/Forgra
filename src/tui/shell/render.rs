@@ -135,6 +135,7 @@ pub(in crate::tui) fn push_doctor_status(
 
 impl TuiApp {
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.prune_explanations();
         self.finish_commit_generation_for_frame();
         self.reset_cursor_target();
         let root = frame.area();
@@ -197,6 +198,10 @@ impl TuiApp {
                 root,
                 &question,
                 UserQuestionDialogRenderOptions {
+                    panel: question
+                        .explain_id()
+                        .filter(|_| !self.user_question_submission_pending_for(&question.key))
+                        .map(|id| self.explanations.entry(id).or_default()),
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
                     selection: dialog_selection.as_ref(),
@@ -304,6 +309,10 @@ impl TuiApp {
                 root,
                 &question,
                 UserQuestionDialogRenderOptions {
+                    panel: question
+                        .explain_id()
+                        .filter(|_| !self.user_question_submission_pending_for(&question.key))
+                        .map(|id| self.explanations.entry(id).or_default()),
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
                     selection: dialog_selection.as_ref(),

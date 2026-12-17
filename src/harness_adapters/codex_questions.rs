@@ -5,18 +5,25 @@ use crate::harness_adapters::types::{HarnessLiveAnswer, HarnessQuestionKind, Har
 use crate::user_questions::{NONE_OF_THE_ABOVE_LABEL, USER_QUESTION_NOTES_DESCRIPTION};
 use serde_json::json;
 
-pub(crate) fn codex_harness_user_question(params: &Value) -> Result<HarnessUserQuestion> {
-    let questions = params
-        .get("questions")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("Codex app-server user input request missing questions"))?;
-    let question = questions
-        .first()
-        .ok_or_else(|| anyhow!("Codex app-server user input request contained no questions"))?;
-    Ok(HarnessUserQuestion {
+pub(crate) fn codex_harness_user_questions(
+    params: &Value,
+    request: &crate::harness_adapters::HarnessRequest,
+) -> Result<crate::harness_adapters::HarnessQuestionBatch> {
+    let questions = codex_user_input_questions(params)?;
+    let mut batch = questions.iter().map(|question| HarnessUserQuestion {
+        explain: Some(
+            crate::user_questions::ExplainIdentity::codex(question, questions.len() > 1)
+                .workflow(request),
+        ),
         question: codex_user_question_text(question),
         options: codex_user_question_options(question),
         kind: HarnessQuestionKind::CodexAppServerUserInput,
+    });
+    Ok(crate::harness_adapters::HarnessQuestionBatch {
+        first: batch
+            .next()
+            .context("Codex app-server user input request contained no questions")?,
+        remaining: batch.collect(),
     })
 }
 

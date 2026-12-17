@@ -21,6 +21,7 @@ fn show_question(
         uuid::Uuid::new_v4(),
         tx,
         HarnessUserQuestion {
+            explain: None,
             question: question.into(),
             kind,
             options,
@@ -341,4 +342,201 @@ fn draft_restores_the_same_passage_after_rewrap_edit_and_dismissal() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(first_row(&mut app, 80), original);
     assert!(render_to_text(&mut app, 80, 16).contains("saved answer"));
+}
+
+#[tokio::test]
+async fn explain_panel_preserves_editor_and_scroll_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, log) = test_app_with_channels(root.clone());
+    let task = show_question(
+        &mut app,
+        HarnessQuestionKind::CodexAppServerUserInput,
+        &format!("Choose\n{}", "Details\n".repeat(30)),
+        &["First", "Second", "None of the above"],
+    );
+    let mut identity = crate::user_questions::ExplainIdentity::new(false);
+    identity.origin = Some((root, Default::default()));
+    let id = identity.id;
+    app.active_tasks
+        .get_mut(&task)
+        .unwrap()
+        .pending_live_question
+        .as_mut()
+        .unwrap()
+        .explain = Some(identity);
+    let key = |app: &mut TuiApp, code, modifiers| {
+        app.handle_user_question_key(KeyEvent::new(code, modifiers), &tx, &log)
+            .unwrap()
+    };
+    let plain = |app: &mut TuiApp, code| key(app, code, KeyModifiers::NONE);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 100, 26);
+    assert!(text.contains("[ E Explain ]"), "{text}");
+    let hit = app.explanations[&id].button;
+    assert!(
+        hit.y
+            >= app
+                .layout
+                .user_question_option_hits
+                .last()
+                .unwrap()
+                .area
+                .bottom()
+    );
+    plain(&mut app, KeyCode::PageDown);
+    plain(&mut app, KeyCode::Char('3'));
+    for c in ['e', 'E'] {
+        plain(&mut app, KeyCode::Char(c));
+    }
+    plain(&mut app, KeyCode::Left);
+    let text = render_to_text(&mut app, 100, 26);
+    assert!(
+        text.contains("[ Alt+E Explain ]") && !text.contains("Esc dismiss"),
+        "{text}"
+    );
+    let draft = app.user_question_state.as_ref().unwrap().draft.clone();
+    assert_eq!(draft.notes.text, "eE");
+    key(&mut app, KeyCode::Char('e'), KeyModifiers::ALT);
+    assert!(render_to_text(&mut app, 100, 26).contains("Cancel"));
+    let request = app.explanations[&id].request_id();
+    // Hold publication until a second frame has completed.
+    assert!(render_to_text(&mut app, 100, 26).contains("Generating explanation"));
+    app.handle_tui_message(TuiMessage::Explanation(
+        id,
+        request,
+        super::super::explain::Outcome::Text("界 👩‍💻 consequences\n".repeat(35)),
+    ));
+    assert!(render_to_text(&mut app, 100, 26).contains("consequences"));
+    plain(&mut app, KeyCode::PageDown);
+    let before = app.explanations[&id].offset;
+    let body = app.explanations[&id].body;
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, body.x, body.y));
+    assert!(app.explanations[&id].offset > before);
+    render_to_text(&mut app, 72, 11);
+    assert!(app.explanations[&id].compact);
+    app.handle_user_question_paste("ignored");
+    plain(&mut app, KeyCode::Enter);
+    plain(&mut app, KeyCode::Char('e'));
+    plain(&mut app, KeyCode::Esc);
+    assert!(!app.explanations[&id].open);
+    key(&mut app, KeyCode::Char('e'), KeyModifiers::ALT);
+    app.handle_user_question_paste("before repaint");
+    plain(&mut app, KeyCode::Enter);
+    assert!(app.pending_user_question_submission.is_none());
+    plain(&mut app, KeyCode::Esc);
+    render_to_text(&mut app, 100, 26);
+    let state = app.user_question_state.as_ref().unwrap();
+    assert_eq!(state.notes, draft.notes);
+    assert_eq!(state.selected_option, draft.selected_option);
+    assert_eq!(state.question_position, draft.question_position);
+    let button = app.explanations[&id].button;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        button.x,
+        button.y,
+    ));
+    assert!(render_to_text(&mut app, 100, 26).contains("Hide"));
+    let pending = app.pending_user_question_dialog().unwrap();
+    plain(&mut app, KeyCode::Esc);
+    plain(&mut app, KeyCode::Esc);
+    assert!(app.pending_user_question_dialog().is_none());
+    render_to_text(&mut app, 100, 26);
+    app.restore_dismissed_user_question(&pending.key);
+    render_to_text(&mut app, 100, 26);
+    plain(&mut app, KeyCode::Char('E'));
+    assert!(render_to_text(&mut app, 100, 26).contains("consequences"));
+    plain(&mut app, KeyCode::Up);
+    plain(&mut app, KeyCode::Enter);
+    assert!(app.pending_user_question_submission.is_some());
+    assert!(!app.explanations[&id].open);
+    plain(&mut app, KeyCode::Esc);
+    assert!(app.pending_user_question_submission.is_none());
+}
+
+#[test]
+fn explain_saved_questions_require_safe_provider_metadata() {
+    for kind in [
+        HarnessQuestionKind::AcpQuestion { other_index: 1 },
+        HarnessQuestionKind::CodexAppServerUserInput,
+    ] {
+        let (_temp, root) = temp_root();
+        let run = waiting_question_task_with_id(
+            &root,
+            None,
+            "ask",
+            "confirm",
+            "Choose",
+            UserQuestionPresentation::Question,
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        let path = pending_question_path(&run, "confirm");
+        let mut saved: serde_json::Value = read_json(&path).unwrap();
+        saved["question_kind"] = json!(kind);
+        write_json(&path, &saved).unwrap();
+        assert!(
+            TuiApp::prepare_question_dialog(&run, "confirm", None)
+                .unwrap()
+                .explain_id()
+                .is_none()
+        );
+        let mut identity = crate::user_questions::ExplainIdentity::new(false);
+        identity.origin = Some((root.clone(), Default::default()));
+        for secret in [false, true] {
+            identity.secret = secret;
+            saved["explain"] = json!(identity);
+            write_json(&path, &saved).unwrap();
+            let q = TuiApp::prepare_question_dialog(&run, "confirm", None).unwrap();
+            assert_eq!(q.explain_id(), (!secret).then_some(identity.id));
+        }
+    }
+}
+
+#[test]
+fn explain_chat_repeated_questions_replace_identity() {
+    for harness in [InteractiveHarness::Codex, InteractiveHarness::Antigravity] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, log) = test_app_with_channels(root);
+        clear_startup_tab(&mut app);
+        let mut chat = codex_session_stub("Question");
+        chat.harness = harness;
+        let tab = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+        for _ in 0..2 {
+            let identity = crate::user_questions::ExplainIdentity::new(false);
+            let id = identity.id;
+            let (answer_sender, _rx) = mpsc::unbounded_channel();
+            app.handle_codex_session_event(
+                tab,
+                CodexSessionEvent::UserQuestion {
+                    explain: Some(identity),
+                    question: "Choose".into(),
+                    kind: if harness == InteractiveHarness::Codex {
+                        HarnessQuestionKind::CodexAppServerUserInput
+                    } else {
+                        HarnessQuestionKind::AcpQuestion { other_index: 1 }
+                    },
+                    options: ["Continue", "Wait"]
+                        .map(|label| UserQuestionOption {
+                            label: label.into(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    answer_sender,
+                },
+            );
+            assert!(render_to_text(&mut app, 100, 24).contains("[ E Explain ]"));
+            assert_eq!(app.explanations.len(), 1);
+            assert!(app.explanations.contains_key(&id));
+            if harness == InteractiveHarness::Codex {
+                for code in [KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+                    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+                        .unwrap();
+                    assert_eq!(
+                        app.pending_user_question_submission.is_some(),
+                        code == KeyCode::Enter
+                    );
+                }
+                assert!(app.pending_user_question_dialog().is_some());
+            }
+        }
+    }
 }

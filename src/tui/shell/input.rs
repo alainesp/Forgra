@@ -922,6 +922,19 @@ impl TuiApp {
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 self.clear_transient_overlays();
+                if let Some(question) = self.pending_user_question_dialog()
+                    && let Some(panel) = question
+                        .explain_id()
+                        .and_then(|id| self.explanations.get(&id))
+                {
+                    if point_in_rect(column, row, panel.button) {
+                        self.explain_action(&question, app_tx);
+                        return Ok(Some(false));
+                    }
+                    if (panel.open && panel.compact) || point_in_rect(column, row, panel.body) {
+                        return Ok(Some(false));
+                    }
+                }
                 if self.handle_review_checkbox_mouse_down(column, row)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
@@ -1398,6 +1411,16 @@ impl TuiApp {
         if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
             match visible_modal_dialog {
                 VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
+                    if let Some(panel) = self
+                        .pending_user_question_dialog()
+                        .and_then(|q| q.explain_id())
+                        .and_then(|id| self.explanations.get_mut(&id))
+                        && panel.open
+                        && (panel.compact || point_in_rect(column, row, panel.body))
+                    {
+                        panel.scroll(delta);
+                        return;
+                    }
                     if self.approval_body_hit_at(column, row).is_some() {
                         self.scroll_approval_body_by_mouse(delta);
                         return;

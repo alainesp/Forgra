@@ -95,6 +95,8 @@ pub type HarnessLiveAnswerReceiver = Arc<Mutex<std::sync::mpsc::Receiver<Harness
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessUserQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub question: String,
     pub options: Vec<UserQuestionOption>,
     pub kind: HarnessQuestionKind,
@@ -216,6 +218,8 @@ pub struct HarnessExecutionWorkspace {
     /// Keep the native Codex thread for interactive follow-ups.
     pub retain_thread: bool,
     pub(crate) diagnostic: bool,
+    pub(crate) explanation: bool,
+    pub(crate) provider_defaults: bool,
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
@@ -233,6 +237,8 @@ impl HarnessExecutionWorkspace {
             catalog_root: None,
             retain_thread: false,
             diagnostic: false,
+            explanation: false,
+            provider_defaults: false,
             acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,

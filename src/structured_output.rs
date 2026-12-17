@@ -79,7 +79,7 @@ where
     }
 }
 
-fn validate_direct_response<T, F>(
+pub(crate) fn validate_direct_response<T, F>(
     response: &HarnessResponse,
     schema: &Value,
     semantic_validate: &F,

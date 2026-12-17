@@ -10965,6 +10965,7 @@ mod tests {
         .unwrap();
 
         let question = |text: &str| HarnessUserQuestion {
+            explain: None,
             kind: crate::harness_adapters::HarnessQuestionKind::CodexAppServerUserInput,
             question: text.to_owned(),
             options: vec![],
@@ -11055,6 +11056,7 @@ mod tests {
             "queue_conflict_resolution".to_owned(),
             vec![
                 FakeAction::ask_user(crate::harness_adapters::HarnessUserQuestion {
+                    explain: None,
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
                     question: "Keep the remote wording?".into(),
                     options: vec![],
@@ -11499,6 +11501,7 @@ mod tests {
             "queue_conflict_resolution".to_owned(),
             vec![FakeAction::ask_user(
                 crate::harness_adapters::HarnessUserQuestion {
+                    explain: None,
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
                     question: "Which wording?".into(),
                     options: vec![],

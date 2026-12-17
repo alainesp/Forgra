@@ -75,6 +75,10 @@ impl AsyncQuestions {
                 recommended: false,
             });
             self.questions.push_back(HarnessUserQuestion {
+                explain: Some(
+                    crate::user_questions::ExplainIdentity::codex(question, questions.len() > 1)
+                        .workflow(request),
+                ),
                 question: title.to_owned(),
                 options,
                 kind: HarnessQuestionKind::CodexAppServerUserInput,
@@ -92,6 +96,13 @@ impl AsyncQuestions {
     }
 
     pub(super) fn into_batch(mut self) -> Option<HarnessQuestionBatch> {
+        if self.questions.len() > 1 {
+            for question in &mut self.questions {
+                if let Some(e) = &mut question.explain {
+                    e.batch = true;
+                }
+            }
+        }
         Some(HarnessQuestionBatch {
             first: self.questions.pop_front()?,
             remaining: self.questions,
@@ -145,7 +156,7 @@ pub(super) async fn handle_codex_server_request(
         "item/tool/requestUserInput" => {
             if request.execution.control.live_answer_receiver.is_none() {
                 return Ok(CodexServerRequestOutcome::UserQuestion(
-                    codex_harness_user_question(params)?,
+                    codex_harness_user_questions(params, request)?,
                 ));
             }
             let answers = answer_codex_user_input_questions(request, params).await?;
@@ -179,7 +190,7 @@ pub(super) async fn handle_codex_server_request(
 
 pub(super) enum CodexServerRequestOutcome {
     Responded,
-    UserQuestion(HarnessUserQuestion),
+    UserQuestion(HarnessQuestionBatch),
 }
 
 async fn answer_codex_user_input_questions(
@@ -193,6 +204,8 @@ async fn answer_codex_user_input_questions(
         let prompt = codex_user_question_text(question);
         let options = codex_user_question_options(question);
         let answer = ask_codex_question(
+            crate::user_questions::ExplainIdentity::codex(question, questions.len() > 1)
+                .workflow(request),
             request,
             prompt,
             options,
@@ -216,6 +229,7 @@ async fn ask_codex_approval(
             .send(HarnessStreamEvent::UserQuestion {
                 step_id: request.step_id.clone(),
                 batch: HarnessUserQuestion {
+                    explain: None,
                     question: question.clone(),
                     options: options.clone(),
                     kind: HarnessQuestionKind::CodexAppServerApproval,
@@ -246,7 +260,7 @@ async fn resolve_codex_approval(
     params: &Value,
 ) -> Result<bool> {
     // No escalation beyond the read-only sandbox, even for contained writes.
-    if request.execution.workspace.diagnostic {
+    if request.execution.workspace.diagnostic || request.execution.workspace.explanation {
         return Ok(false);
     }
     let policy = request
@@ -279,6 +293,7 @@ async fn resolve_codex_approval(
 }
 
 async fn ask_codex_question(
+    explain: Box<crate::user_questions::ExplainIdentity>,
     request: &HarnessRequest,
     question: String,
     options: Vec<UserQuestionOption>,
@@ -289,6 +304,7 @@ async fn ask_codex_question(
             .send(HarnessStreamEvent::UserQuestion {
                 step_id: request.step_id.clone(),
                 batch: HarnessUserQuestion {
+                    explain: Some(explain),
                     question: question.clone(),
                     options: options.clone(),
                     kind,

@@ -63,6 +63,7 @@ pub(super) struct LiveSemanticTranscriptRenderCache {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveUserQuestion {
+    pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub(super) step_id: String,
     pub(super) question: String,
     pub(super) options: Vec<UserQuestionOption>,

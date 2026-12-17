@@ -288,6 +288,7 @@ fn show_chat_question(
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            explain: None,
             question: q.question,
             options: q.options,
             kind: q.kind,
@@ -329,6 +330,7 @@ fn acp_plan_decision_scrolls_and_keeps_custom_input_visible_across_questions() {
                 crate::harness_adapters::HarnessStreamEvent::UserQuestion {
                     step_id: "plan".into(),
                     batch: HarnessUserQuestion {
+                        explain: None,
                         question,
                         options,
                         kind: HarnessQuestionKind::AcpQuestion { other_index },

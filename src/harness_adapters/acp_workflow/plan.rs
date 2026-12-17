@@ -38,6 +38,7 @@ pub(super) fn classify(text: &str) -> Reply<'_> {
             format!("{decision}\n\n{text}")
         };
         return Reply::Question(HarnessUserQuestion {
+            explain: Some(crate::user_questions::ExplainIdentity::new(false)),
             question,
             kind: HarnessQuestionKind::AcpQuestion { other_index },
             options,

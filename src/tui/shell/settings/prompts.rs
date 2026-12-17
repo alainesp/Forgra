@@ -63,6 +63,7 @@ const TUI_PROMPT_ORDER: &[&str] = &[
     "tui.onboarding.project_detection",
     "tui.onboarding.test_command_repair",
     "tui.git.commit_generation",
+    "tui.question.explain",
     "tui.for_each.item",
 ];
 

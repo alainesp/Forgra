@@ -20,6 +20,19 @@ pub(crate) struct CodexUsageTracker {
 }
 
 impl CodexUsageTracker {
+    pub(crate) fn apply_question_selection(&self, options: &mut HarnessOptions) {
+        if let Some(model) = &self.observed_model {
+            options.model = Some(model.clone());
+        }
+        if let Some(tier) = self.observed_service_tier.as_deref()
+            && let Some(speed) = CodexServiceTierOverride::ALL
+                .into_iter()
+                .find(|speed| speed.requested_label() == tier)
+        {
+            options.codex_service_tier = Some(speed);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> StepUsageMetrics {
         self.usage
     }

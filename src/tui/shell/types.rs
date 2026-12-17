@@ -657,6 +657,7 @@ pub(in crate::tui) enum VisibleModalDialog {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct UserQuestionDialog {
+    pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub(in crate::tui) key: UserQuestionKey,
     pub(in crate::tui) question_path: Option<String>,
     pub(in crate::tui) task_id: Uuid,

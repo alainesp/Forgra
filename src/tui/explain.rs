@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 const LIMIT: Duration = Duration::from_secs(120);
 
 pub(super) enum Outcome {
-    Text(String),
+    Text { text: String, cost: String },
     Error(&'static str),
     TimedOut,
     Unavailable,
@@ -67,9 +67,16 @@ impl Panel {
         }
         match self.result {
             None => "Cancel",
-            Some(Outcome::Text(_)) => "Hide",
+            Some(Outcome::Text { .. }) => "Hide",
             Some(Outcome::Error(_) | Outcome::TimedOut) => "Retry",
             Some(Outcome::Unavailable) => "Retry with provider defaults",
+        }
+    }
+
+    pub fn cost(&self) -> Option<&str> {
+        match &self.result {
+            Some(Outcome::Text { cost, .. }) if self.open => Some(cost),
+            _ => None,
         }
     }
 
@@ -79,7 +86,7 @@ impl Panel {
             Some(Outcome::Error(e)) => e,
             Some(Outcome::TimedOut) => "Explanation timed out.",
             Some(Outcome::Unavailable) => "The model or effort is unavailable.",
-            Some(Outcome::Text(text)) => text,
+            Some(Outcome::Text { text, .. }) => text,
         }
     }
 
@@ -147,12 +154,12 @@ impl TuiApp {
             return;
         };
         let panel = self.explanations.entry(id).or_default();
-        if panel.open && (panel.running.is_some() || matches!(panel.result, Some(Outcome::Text(_))))
-        {
+        let cached = matches!(panel.result, Some(Outcome::Text { .. }));
+        if panel.open && (panel.running.is_some() || cached) {
             panel.close();
             return;
         }
-        if !panel.open && matches!(panel.result, Some(Outcome::Text(_))) {
+        if !panel.open && cached {
             panel.open = true;
             return;
         }
@@ -319,7 +326,7 @@ impl TuiApp {
             let mut outcome = (TranscriptStatus::Cancelled, None);
             bounded(&token, job, |result| {
                 outcome = match &result {
-                    Outcome::Text(text) => (TranscriptStatus::Completed, Some(text.clone())),
+                    Outcome::Text { text, .. } => (TranscriptStatus::Completed, Some(text.clone())),
                     Outcome::TimedOut => (TranscriptStatus::TimedOut, None),
                     _ => (TranscriptStatus::Failed, None),
                 };
@@ -333,7 +340,7 @@ impl TuiApp {
 
 async fn bounded(
     token: &CancellationToken,
-    job: impl Future<Output = Result<String>>,
+    job: impl Future<Output = Result<Outcome>>,
     publish: impl FnOnce(Outcome),
 ) {
     if token.is_cancelled() {
@@ -349,7 +356,7 @@ async fn bounded(
         }
         result = &mut job => {
             publish(match result {
-                Ok(text) => Outcome::Text(text),
+                Ok(outcome) => outcome,
                 Err(error) => failure(&error),
             });
             return;
@@ -960,7 +967,7 @@ async fn generate(
     request_id: Uuid,
     updates: mpsc::UnboundedSender<ExplanationUsage>,
     activity: Option<mpsc::UnboundedSender<Activity>>,
-) -> Result<String> {
+) -> Result<Outcome> {
     let schema = request.output_schema.clone();
     anyhow::ensure!(
         !request.execution.control.cancellation_token.is_cancelled(),
@@ -1035,7 +1042,13 @@ async fn generate(
     for option in result.options {
         text.push_str(&format!("\n\n{} — {}", option.label, option.explanation));
     }
-    Ok(redact_secrets(&text))
+    let cost = task_cost::explanation_cost(&tracker.snapshot, task_cost::PricingPeriod::current())
+        .and_then(|cost| cost.text())
+        .unwrap_or_else(|| "$--".into());
+    Ok(Outcome::Text {
+        text: redact_secrets(&text),
+        cost,
+    })
 }
 
 fn failure(error: &anyhow::Error) -> Outcome {
@@ -1184,21 +1197,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = Utf8Path::from_path(dir.path()).unwrap();
         for harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
+            let success = || {
+                FakeAction::json(
+                    json!({"overview":"Storage","options":[{"label":"SQL","explanation":"Tables"},{"label":"Other","explanation":"Specify another store"}]}),
+                )
+            };
             let fake = Arc::new(FakeHarnessAdapter::with_actions([
                 ("occupied".into(), vec![FakeAction::wait_until_cancelled()]),
                 (
                     "tui_question_explain".into(),
                     vec![
-                        FakeAction::json(json!({"overview":"Missing options","options":[]})).with_usage(3, 5),
+                        FakeAction::json(json!({"overview":"Missing options","options":[]}))
+                            .with_usage(3, 50_000),
                         FakeAction::ask_user(HarnessUserQuestion {
                             explain: None,
                             kind: HarnessQuestionKind::AcpPermission,
                             question: "Allow?".into(),
                             options: vec![],
                         }),
-                        FakeAction::json(
-                            json!({"overview":"Storage","options":[{"label":"SQL","explanation":"Tables"},{"label":"Other","explanation":"Specify another store"}]}),
-                        ).with_usage(7, 9),
+                        success().with_usage(7, 9),
+                        success().with_usage(10, 25_000),
+                        success(),
                     ],
                 ),
             ]));
@@ -1206,7 +1225,8 @@ mod tests {
             adapters.insert(harness, fake.clone());
             let occupied = CancellationToken::new();
             let mut original = None;
-            for attempt in 0..3 {
+            let mut records = Vec::new();
+            for attempt in 0..5 {
                 let q = question();
                 let acp_token = q.acp_request_token().unwrap().to_owned();
                 let source = Source {
@@ -1216,7 +1236,11 @@ mod tests {
                     mode: "Plan".into(),
                     prompt: "user".into(),
                     options: HarnessOptions {
-                        model: Some("chosen".into()),
+                        model: Some(if harness == HarnessKind::Codex {
+                            "gpt-6.3-astra".into()
+                        } else {
+                            "gemini-3.1-pro-high".into()
+                        }),
                         effort: Some("high".into()),
                         approval_policy: Some(ApprovalPolicy::FullAccess),
                         ..Default::default()
@@ -1227,14 +1251,14 @@ mod tests {
                     q,
                     Some(source),
                     "sibling".into(),
-                    attempt == 2,
+                    attempt == 4,
                     CancellationToken::new(),
                 )
                 .unwrap();
                 let request = &prepared.0;
-                assert_eq!(request.execution.workspace.provider_defaults, attempt == 2);
-                assert_eq!(request.options.model.is_none(), attempt == 2);
-                assert_eq!(request.options.effort.is_none(), attempt == 2);
+                assert_eq!(request.execution.workspace.provider_defaults, attempt == 4);
+                assert_eq!(request.options.model.is_none(), attempt == 4);
+                assert_eq!(request.options.effort.is_none(), attempt == 4);
                 assert_eq!(request.permission, PermissionPosture::ReadOnly);
                 assert!(!request.options.full_access_requested());
                 assert!(!request.execution.workspace.retain_thread);
@@ -1262,30 +1286,45 @@ mod tests {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let id = Uuid::new_v4();
                 let result = generate(adapters.clone(), prepared, id, tx, None).await;
-                let mut records = Vec::new();
+                let before = records.len();
                 while let Some(snapshot) = rx.recv().await {
                     assert_eq!(snapshot.request_id, id);
                     assert_eq!(snapshot.harness, harness);
-                    if records.is_empty() {
-                        assert_eq!(
-                            snapshot.usage.tokens_written,
-                            if attempt == 0 { 3 } else { 7 }
-                        );
+                    if records.len() == before {
+                        assert_eq!(snapshot.usage.tokens_written, [3, 0, 7, 10, 0][attempt]);
                     }
                     snapshot.publish(&mut records);
                 }
-                if attempt == 1 {
-                    assert!(records.is_empty());
-                } else {
-                    assert_eq!(records.len(), 1);
-                    assert_eq!(
-                        records[0].usage.tokens_written,
-                        if attempt == 0 { 5 } else { 9 }
-                    );
+                let tokens = [50_000, 0, 9, 25_000, 0][attempt];
+                assert_eq!(records.len(), before + usize::from(tokens > 0));
+                if tokens > 0 {
+                    assert_eq!(records[before].usage.tokens_written, tokens);
                 }
                 assert!(!original.as_ref().unwrap().is_finished());
                 assert_eq!(fake.calls().len(), attempt + 2);
-                assert_eq!(result.is_ok(), attempt == 2, "{result:?}");
+                if attempt < 2 {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let Outcome::Text { text, cost } = result.unwrap() else {
+                    panic!("expected successful explanation");
+                };
+                assert!(text.starts_with("Storage"));
+                if attempt != 4 {
+                    let expected = task_cost::explanation_cost(
+                        &records[before],
+                        task_cost::PricingPeriod::current(),
+                    )
+                    .unwrap()
+                    .text()
+                    .unwrap();
+                    assert_eq!(cost, expected);
+                    if attempt == 2 {
+                        assert!(cost.contains("<$0.01"), "{cost}");
+                    }
+                } else {
+                    assert_eq!(cost, "$--");
+                }
             }
             occupied.cancel();
             let _ = original.unwrap().await.unwrap();
@@ -1856,7 +1895,14 @@ mod tests {
         let fresh = Uuid::new_v4();
         p.open = true;
         p.running = Some((fresh, CancellationToken::new()));
-        p.finish(stale, Outcome::Text("old".into()));
+        p.finish(
+            stale,
+            Outcome::Text {
+                text: "old".into(),
+                cost: "$1.00".into(),
+            },
+        );
+        assert_eq!(p.cost(), None);
         assert_eq!(p.action(), "Cancel");
         p.finish(fresh, failure(&anyhow!("unknown model")));
         assert_eq!(p.action(), "Retry with provider defaults");

@@ -3544,7 +3544,8 @@ pub(in crate::tui) fn render_user_question_dialog(
             compact,
             header_action: panel.as_ref().map_or(0, |p| {
                 let label = if p.loading() { "Explain" } else { p.action() };
-                label.len() as u16 + if editing { 12 } else { 8 }
+                let cost = p.cost().map_or(0, |s| UnicodeWidthStr::width(s) as u16 + 1);
+                label.len() as u16 + cost + if editing { 12 } else { 8 }
             }),
             panel_rows: extra,
         },
@@ -3598,6 +3599,15 @@ pub(in crate::tui) fn render_user_question_dialog(
             Paragraph::new(action).style(palette.composer_accent_style()),
             p.button,
         );
+        if let Some(cost) = p.cost() {
+            let width = UnicodeWidthStr::width(cost) as u16;
+            if width < available - p.button.width {
+                frame.render_widget(
+                    Paragraph::new(format!("{cost} ")).style(palette.text_style()),
+                    Rect::new(p.button.x - width - 1, popup.y, width + 1, 1),
+                );
+            }
+        }
         if p.loading() {
             let icon = tui_running_status_icon(icon_mode, tui_running_status_frame());
             let room = p.button.x.saturating_sub(start.saturating_add(1));

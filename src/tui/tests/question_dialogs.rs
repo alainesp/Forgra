@@ -361,7 +361,10 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
     let task = show_question(
         &mut app,
         HarnessQuestionKind::CodexAppServerUserInput,
-        &format!("Choose\n{}", "Details\n".repeat(30)),
+        &format!(
+            "Choose a storage strategy for this application\n{}",
+            "Details\n".repeat(30)
+        ),
         &["First", "Second", "None of the above"],
     );
     let mut identity = crate::user_questions::ExplainIdentity::new(false);
@@ -424,15 +427,31 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
     app.handle_tui_message(TuiMessage::Explanation(
         id,
         request,
-        super::super::explain::Outcome::Text("界 👩‍💻 consequences\n".repeat(35)),
+        super::super::explain::Outcome::Text {
+            text: "界 👩‍💻 consequences\n".repeat(35),
+            cost: "$0.05".into(),
+        },
     ));
     assert!(render_to_text(&mut app, 100, 26).contains("consequences"));
+    let hide = app.explanations[&id].button;
+    assert_eq!(hide.width, "[ Alt+E Hide ]".len() as u16);
+    assert_eq!(hide.right(), cancel.right());
+    assert!(render_to_text(&mut app, 100, 26).contains("$0.05 [ Alt+E Hide ]"));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hide.x - 2,
+        hide.y,
+    ));
+    assert!(app.explanations[&id].open);
     plain(&mut app, KeyCode::PageDown);
     let before = app.explanations[&id].offset;
     let body = app.explanations[&id].body;
     app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, body.x, body.y));
     assert!(app.explanations[&id].offset > before);
-    render_to_text(&mut app, 72, 11);
+    let buffer = render_to_buffer(&mut app, 60, 11);
+    let header = buffer_row_text(&buffer, app.explanations[&id].button.y, 0, 60);
+    assert!(header.contains("Question"), "{header}");
+    assert!(header.contains("$0.05 [ Alt+E Hide ]"), "{header}");
     assert!(app.explanations[&id].compact);
     app.handle_user_question_paste("ignored");
     plain(&mut app, KeyCode::Enter);
@@ -444,7 +463,7 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
     plain(&mut app, KeyCode::Enter);
     assert!(app.pending_user_question_submission.is_none());
     plain(&mut app, KeyCode::Esc);
-    render_to_text(&mut app, 100, 26);
+    assert!(!render_to_text(&mut app, 100, 26).contains("$0.05"));
     let state = app.user_question_state.as_ref().unwrap();
     assert_eq!(state.notes, draft.notes);
     assert_eq!(state.selected_option, draft.selected_option);
@@ -455,7 +474,7 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
         button.x,
         button.y,
     ));
-    assert!(render_to_text(&mut app, 100, 26).contains("Hide"));
+    assert!(render_to_text(&mut app, 100, 26).contains("$0.05 [ Alt+E Hide ]"));
     let pending = app.pending_user_question_dialog().unwrap();
     plain(&mut app, KeyCode::Esc);
     plain(&mut app, KeyCode::Esc);
@@ -534,14 +553,40 @@ async fn explain_header_fallback_and_retry_restore_the_original_popup() {
         press(&mut app, KeyCode::Char('E'));
         let request = app.explanations[&id].request_id();
         app.handle_tui_message(TuiMessage::Explanation(id, request, outcome));
-        let text = render_to_text(&mut app, 100, 30);
-        assert!(text.contains("[ E Retry"), "{text}");
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let header = buffer_row_text(&buffer, app.explanations[&id].button.y, 0, 100);
+        assert!(header.contains("[ E Retry"), "{header}");
+        assert!(!header.contains('$'), "{header}");
         assert_eq!(app.explanations[&id].body.height, 10);
         press(&mut app, KeyCode::Char('E'));
         render_to_text(&mut app, 100, 30);
         assert!(app.explanations[&id].loading());
         assert_eq!(app.explanations[&id].body.height, 0);
         press(&mut app, KeyCode::Esc);
+    }
+    press(&mut app, KeyCode::Char('E'));
+    let stale = app.explanations[&id].request_id();
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('E'));
+    let request = app.explanations[&id].request_id();
+    let success = |cost: &str| super::super::explain::Outcome::Text {
+        text: "Explanation".into(),
+        cost: cost.into(),
+    };
+    app.handle_tui_message(TuiMessage::Explanation(id, stale, success("$9.99")));
+    assert!(!render_to_text(&mut app, 100, 30).contains("$9.99"));
+    assert!(app.explanations[&id].loading());
+    app.handle_tui_message(TuiMessage::Explanation(id, request, success("~<$0.01+")));
+    for width in [100, 26, 100] {
+        let buffer = render_to_buffer(&mut app, width, 11);
+        let button = app.explanations[&id].button;
+        let header = buffer_row_text(&buffer, button.y, 0, width);
+        assert!(header.contains("[ E Hide ]"), "{header}");
+        if width == 26 {
+            assert!(!header.contains('$'), "{header}");
+        } else {
+            assert!(header.contains("~<$0.01+ [ E Hide ]"), "{header}");
+        }
     }
 }
 

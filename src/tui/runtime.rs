@@ -189,7 +189,11 @@ impl TuiApp {
             pending.deadline = pending.deadline.min(now + SIGNAL_SHUTDOWN_TIMEOUT);
             return false;
         }
-        self.abort_all_active_tasks();
+        // A signal interrupts workers without withdrawing queued resumes or
+        // treating an unanswered approval as a deliberate stop.
+        for active in self.active_tasks.values_mut() {
+            active.cancel();
+        }
         self.kill_all_codex_session_tabs();
         self.kill_all_process_tabs();
         self.persist_tui_state_if_changed();

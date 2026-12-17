@@ -259,6 +259,14 @@ impl AutomationOperator {
                     .and_then(|request| prepare(&self.base, &mut state, request))
                 {
                     Ok(launch) => launches.push(launch),
+                    Err(error) if error.is::<crate::checkout_gate::Deferred>() => {
+                        report.skipped.push(AutomationSkippedRule {
+                            rule_id: rule.id.clone(),
+                            reason: error.to_string(),
+                            fire_key: Some(fire_key),
+                        });
+                        break;
+                    }
                     Err(error) if error.is::<LaunchStorageError>() => return Err(error),
                     Err(error) => {
                         report.record_error(
@@ -382,6 +390,13 @@ fn record_launch_outcomes(
                     task_id: outcome.task_id,
                     task_dir: outcome.task_dir,
                     status: outcome.status,
+                });
+            }
+            Err(error) if error.is::<crate::checkout_gate::Deferred>() => {
+                report.skipped.push(AutomationSkippedRule {
+                    rule_id: completed.rule_id,
+                    reason: format!("{error:#}"),
+                    fire_key: Some(completed.fire_key),
                 });
             }
             Err(error) => report.record_error(
@@ -621,8 +636,16 @@ mod tests {
         assert!(diagnostic.message.contains(&directory_id.to_string()));
         assert!(diagnostic.message.contains(&metadata.id.to_string()));
         assert_eq!(diagnostic.fire_key.as_deref(), Some("broken:key"));
-        assert_eq!(report.launched_tasks[0].rule_id, "other");
-        assert_eq!(fake.calls(), ["ask"]);
+        // An unverifiable pending delivery pauses other launches on this checkout.
+        assert!(report.launched_tasks.is_empty());
+        assert!(fake.calls().is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.rule_id == "other"
+                    && skip.reason.contains(&directory_id.to_string()))
+        );
         assert!(report.queue.is_some());
         assert_eq!(fs::read(path).unwrap(), original);
         assert!(tui_launch_manifest_path(&dir).exists());
@@ -663,6 +686,42 @@ mod tests {
             );
             assert!(state.rules["every"].fired_keys.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_preserves_unprepared_fire_and_drains_queue() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let now = time::macros::datetime!(2026-01-05 12:00 UTC);
+        configure(&root, 2, &[interval_rule("every")]);
+        let task = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&root, &task).unwrap();
+        crate::checkout_gate::register(&root, &task).unwrap();
+        let operator = AutomationOperator::new(root.clone());
+        let (adapters, fake) = fake_ask(1);
+        let report = operator
+            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 0);
+        assert!(report.queue.is_some());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason.contains(&task.id.to_string()))
+        );
+        assert!(
+            load_automation_state(&root).unwrap().rules["every"]
+                .fired_keys
+                .is_empty()
+        );
+        crate::checkout_gate::stop(&root, task.id).unwrap();
+        let report = operator
+            .run_cycle_with(now, adapters, prepare_automation_launch)
+            .await
+            .unwrap();
+        assert_eq!(report.launched, 1);
+        assert_eq!(fake.calls(), ["ask"]);
     }
 
     #[tokio::test]

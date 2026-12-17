@@ -88,6 +88,7 @@ pub(crate) fn classify_dependency_delivery(
         DeliveryChannel::from_records(metadata.pull_request.as_ref(), metadata.git_commit.as_ref()),
         final_patch_path_is_real(task_final_patch_path(&task_root(base, task_id))),
         &queue_items,
+        &metadata.previous_deliveries,
     )
 }
 
@@ -110,6 +111,7 @@ pub(crate) fn classify_task_delivery_for_parts(
         DeliveryChannel::from_metadata(metadata),
         has_final_patch,
         queue_items,
+        &metadata.previous_deliveries,
     )
 }
 
@@ -119,12 +121,13 @@ fn classify_delivery(
     channel: Option<DeliveryChannel>,
     has_final_patch: bool,
     queue_items: &[QueueItem],
+    previous: &[crate::artifacts::PreviousDelivery],
 ) -> TaskDeliveryState {
     if let Some(channel) = channel {
         return TaskDeliveryState::Delivered { channel };
     }
 
-    if let Some(queue_state) = classify_delivery_queue_items(id, queue_items) {
+    if let Some(queue_state) = classify_delivery_queue_items(id, queue_items, previous) {
         return queue_state;
     }
 
@@ -193,6 +196,7 @@ pub(crate) fn delivery_queue_status_is_outstanding(status: QueueItemStatus) -> b
 fn classify_delivery_queue_items(
     task_id: Uuid,
     queue_items: &[QueueItem],
+    previous: &[crate::artifacts::PreviousDelivery],
 ) -> Option<TaskDeliveryState> {
     let mut in_flight = None;
     let mut blocked = None;
@@ -201,6 +205,10 @@ fn classify_delivery_queue_items(
         .filter(|item| delivery_queue_item_matches(item, task_id))
     {
         match item.status {
+            QueueItemStatus::Succeeded
+                if previous
+                    .iter()
+                    .any(|p| p.succeeded_items.contains(&item.id)) => {}
             QueueItemStatus::Succeeded => {
                 return Some(TaskDeliveryState::Problem(format!(
                     "delivery queue item {} succeeded but task delivery metadata is missing",
@@ -448,6 +456,7 @@ mod tests {
             generated_commit_message: None,
             task_delivery_rehearsal: None,
             conflict_resolution: None,
+            cancelled_by_user: false,
             ai_conflict_recovery_attempted: false,
             ai_conflict_recovery_conflicted_paths: Vec::new(),
             error: None,

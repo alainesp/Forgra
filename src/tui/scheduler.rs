@@ -82,7 +82,9 @@ impl TuiApp {
             .iter()
             .filter_map(|(&key, active)| {
                 let id = active.task_id?;
-                ((active.worker_exited || active.phase == ActiveTaskPhase::Queued)
+                ((active.worker_exited
+                    || (active.phase == ActiveTaskPhase::Queued
+                        && active.live_answer_sender.is_none()))
                     && self
                         .recent_task(id)
                         .is_some_and(|task| task.metadata.status == TaskStatus::Blocked))
@@ -91,6 +93,26 @@ impl TuiApp {
             .collect::<Vec<_>>();
         for (key, id) in blocked {
             self.detach_blocked_task(key, id);
+        }
+        // A changed projection can make an already hydrated row ineligible.
+        // Return it to the durable FIFO so recovery can use the bounded window.
+        let waiting = self
+            .active_tasks
+            .iter()
+            .filter_map(|(&key, active)| {
+                let id = active.task_id?;
+                (active.phase == ActiveTaskPhase::Queued
+                    && active.live_answer_sender.is_none()
+                    && self
+                        .dashboard_task_projections
+                        .get(&id)
+                        .is_some_and(|p| p.git_wait.is_some()))
+                .then_some((key, id))
+            })
+            .collect::<Vec<_>>();
+        for (key, id) in waiting {
+            self.replace_active_task_tab(key, id);
+            self.active_tasks.remove(&key);
         }
         if !self.dependency_snapshot_ready() {
             return;
@@ -261,7 +283,13 @@ impl TuiApp {
         let tasks = self.durable_queued_launch_tasks_by_order(mode);
         let mut hydrated = 0;
         'hydrate: for task in tasks {
-            while self.active_tasks.len() >= limit {
+            while self
+                .active_tasks
+                .values()
+                .filter(|a| !a.worker_exited)
+                .count()
+                >= limit
+            {
                 if task.metadata.status != TaskStatus::Queued
                     || !self.evict_dependency_waiting_task_for_hydration()?
                 {
@@ -393,6 +421,7 @@ impl TuiApp {
                 ) && (mode == QueuedTaskHydrationMode::Live
                     || task.metadata.automation_source.is_none())
                     && self.projected_manifest_present(task)
+                    && self.dashboard_task_projections.get(&task.metadata.id).is_none_or(|p| p.git_wait.is_none())
                     // A worker can exit before its last queued snapshot is replaced.
                     && !self.pending_finishes.iter().any(|finish| finish.task_id == task.metadata.id)
                     && self.active_task_key_for_task_id(task.metadata.id).is_none()
@@ -499,7 +528,7 @@ impl TuiApp {
         }
     }
 
-    fn clear_pending_launch_requests(&mut self, task_id: Uuid) {
+    pub(super) fn clear_pending_launch_requests(&mut self, task_id: Uuid) {
         self.pending_audit_codebase_extractors.remove(&task_id);
     }
 
@@ -510,7 +539,8 @@ impl TuiApp {
         let Some(mut active) = self.active_tasks.remove(&task_key) else {
             bail!("task is no longer active");
         };
-        if active.phase == ActiveTaskPhase::Running {
+        if active.phase == ActiveTaskPhase::Running || active.live_answer_sender.is_some() {
+            active.stop_requested = true;
             active.cancel();
             self.active_tasks.insert(task_key, active);
             return Ok(());
@@ -528,6 +558,7 @@ impl TuiApp {
         let mut metadata = store.read_metadata()?;
         store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
         remove_tui_launch_manifest(store.root())?;
+        crate::checkout_gate::stop_if_owner(&base, task_id)?;
         self.status_message = Some("queued task stopped".to_owned());
         self.refresh_tasks();
         Ok(())
@@ -536,13 +567,19 @@ impl TuiApp {
     pub(super) fn active_task_slot_count(&self) -> usize {
         self.active_tasks
             .values()
-            .filter(|active| active.phase != ActiveTaskPhase::Queued)
+            .filter(|active| {
+                !active.worker_exited
+                    && (active.phase != ActiveTaskPhase::Queued
+                        || active.live_answer_sender.is_some())
+            })
             .count()
     }
 
     pub(super) fn has_running_serial_run(&self) -> bool {
         self.active_tasks.iter().any(|(task_key, active)| {
-            active.phase != ActiveTaskPhase::Queued && self.active_task_is_serial(*task_key)
+            !active.worker_exited
+                && (active.phase != ActiveTaskPhase::Queued || active.live_answer_sender.is_some())
+                && self.active_task_is_serial(*task_key)
         })
     }
 
@@ -552,7 +589,15 @@ impl TuiApp {
     }
 
     pub(super) fn next_queued_task_key(&self) -> Option<TaskKey> {
-        self.queued_task_keys_by_order().into_iter().next()
+        self.queued_task_keys_by_order().into_iter().find(|key| {
+            self.active_tasks.get(key).is_some_and(|active| {
+                active.live_answer_sender.is_none()
+                    && active
+                        .task_id
+                        .and_then(|id| self.dashboard_task_projections.get(&id))
+                        .is_none_or(|p| p.git_wait.is_none())
+            })
+        })
     }
 
     fn active_task_recent_metadata(&self, task_key: TaskKey) -> Option<&TaskMetadata> {
@@ -787,9 +832,7 @@ impl TuiApp {
         }
         self.capture_run_quota_models(&run.metadata);
         let token = CancellationToken::new();
-        if let Some(active) = self.active_tasks.get_mut(&task_key) {
-            active.phase = ActiveTaskPhase::Running;
-        }
+
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_forwarder = self.spawn_task_event_forwarder(task_key, event_rx, app_tx);
         let (live_answer_sender, live_answer_receiver) = mpsc::unbounded_channel();
@@ -808,16 +851,24 @@ impl TuiApp {
         let base = run.base;
         let task_id = run.task_id;
         tokio::spawn(async move {
-            let result = execute_tui_launch_manifest(base, task_id, manifest, control)
-                .await
-                .map_err(|error| format!("{error:#}"));
+            let result = execute_tui_launch_manifest(base, task_id, manifest, control).await;
             let _ = event_forwarder.await;
+            if let Err(error) = &result
+                && let Some(reason) = error.downcast_ref::<crate::checkout_gate::Deferred>()
+            {
+                let _ = tx.send(TuiMessage::Task(TuiTaskMessage::Deferred {
+                    task_key,
+                    reason: reason.to_string(),
+                }));
+                return;
+            }
+            let result = result.map_err(|error| format!("{error:#}"));
             let _ = tx.send(TuiMessage::Task(TuiTaskMessage::Finished {
                 task_key,
                 result,
             }));
         });
-        self.status_message = Some(format!("task {} started", run.task_id));
+        self.status_message = Some(format!("checking task {}", run.task_id));
         Ok(StartQueuedRunResult::Started)
     }
 
@@ -909,7 +960,10 @@ impl TuiApp {
     ) -> Result<Vec<TaskCostForecastInput>> {
         let mut inputs = Vec::new();
         for (active_key, active) in &self.active_tasks {
-            if *active_key == candidate_task_key || active.phase == ActiveTaskPhase::Queued {
+            if *active_key == candidate_task_key
+                || active.worker_exited
+                || (active.phase == ActiveTaskPhase::Queued && active.live_answer_sender.is_none())
+            {
                 continue;
             }
             let (Some(active_task_id), Some(active_task_dir)) =

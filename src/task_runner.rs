@@ -1810,13 +1810,14 @@ impl TaskRunner {
         let store = ArtifactStore::create(&repo_root, &metadata)?;
         let _execution_lock = store.acquire_execution_lock()?;
         retain_workflow_input_image_attachments(&store, &mut metadata)?;
-        send_run_started(&control, metadata.id, store.root().to_path_buf());
+
         let metadata =
             wait_for_run_dependencies(&repo_root, &store, metadata, TaskStatus::Backlog, &control)
                 .await?;
         if matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Stopped) {
             return run_outcome_from_base(&repo_root, &metadata);
         }
+        crate::checkout_gate::admit(&store, &metadata, &control)?;
         let metadata = self
             .execute_graph(
                 graph,
@@ -2181,11 +2182,9 @@ impl TaskRunner {
         run_options: TaskOptions,
         _execution_lock: &TaskExecutionLock,
     ) -> Result<TaskOutcome> {
-        let (store, mut metadata, graph, repo) =
-            self.load_existing_workflow(base, task_id, &control)?;
+        let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
         run_options.review_minimum = review_minimum(&metadata);
-        persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         if metadata.status == TaskStatus::Blocked {
             return run_outcome_from_base(base, &metadata);
         }
@@ -2207,6 +2206,8 @@ impl TaskRunner {
         if matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Stopped) {
             return run_outcome_from_base(base, &metadata);
         }
+        crate::checkout_gate::admit(&store, &metadata, &control)?;
+        persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         if reconcile_pinned_skill_sources(
             None,
             &graph,
@@ -2276,7 +2277,18 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let execution_lock = store.acquire_execution_lock()?;
-        let metadata = store.read_metadata()?;
+        let mut metadata = store.read_metadata()?;
+        if matches!(metadata.kind, TaskKind::SubtaskGroup { .. })
+            && metadata.status == TaskStatus::Stopped
+            && crate::checkout_gate::has_patch(&store)?
+            && (crate::checkout_gate::cancelled(base, &metadata)?
+                || crate::checkout_gate::owns(base, &metadata)?)
+        {
+            crate::checkout_gate::admit(&store, &metadata, &control)?;
+            store.set_task_status(&mut metadata, TaskStatus::CompletedPendingDelivery)?;
+            let metadata = finalize_pending_task_delivery(base, &store, metadata)?;
+            return run_outcome_from_base(base, &metadata);
+        }
         let run_options = restore_task_options(&metadata);
         self.resume_controlled_with_options_locked(
             base,
@@ -2316,11 +2328,9 @@ impl TaskRunner {
         run_options: TaskOptions,
         _execution_lock: &TaskExecutionLock,
     ) -> Result<TaskOutcome> {
-        let (store, mut metadata, graph, repo) =
-            self.load_existing_workflow(base, task_id, &control)?;
+        let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
         run_options.review_minimum = review_minimum(&metadata);
-        persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
@@ -2330,6 +2340,8 @@ impl TaskRunner {
         {
             return run_outcome_from_base(base, &metadata);
         }
+        crate::checkout_gate::admit(&store, &metadata, &control)?;
+        persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
         let recover_original_patch_step = git_conflict_recovery_step(&store, &metadata, &graph);
         if recover_original_patch_step.is_none() && blocked_step_without_user_action(&metadata) {
@@ -2394,11 +2406,9 @@ impl TaskRunner {
         let execution_store = ArtifactStore::find_from(base, task_id)?;
         let _execution_lock = execution_store.acquire_execution_lock()?;
         require_saved_step(&execution_store.read_metadata()?, step_id)?;
-        let (store, mut metadata, graph, repo) =
-            self.load_existing_workflow(base, task_id, &control)?;
+        let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let settings = load_graph_execution_settings(&repo.root, base)?;
         let run_options = restore_task_options(&metadata);
-        persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         if !metadata.depends_on.is_empty() {
             metadata =
                 wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control)
@@ -2415,6 +2425,8 @@ impl TaskRunner {
                     && (s.id != step_id || s.status != StepStatus::Blocked)),
             "use the extra changes checkpoint to approve, retry or stop the resolution"
         );
+        crate::checkout_gate::admit(&store, &metadata, &control)?;
+        persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         let recover_original_patch_step =
             explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
         let effective_retry_step = if conflict_scope::active(&metadata, step_id) {
@@ -2489,7 +2501,6 @@ impl TaskRunner {
         &self,
         base: &Utf8Path,
         task_id: Uuid,
-        control: &TaskControl,
     ) -> Result<(ArtifactStore, TaskMetadata, WorkflowGraph, GitRepo)> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let mut metadata = store.read_metadata()?;
@@ -2514,7 +2525,6 @@ impl TaskRunner {
             validate_delivery_rework(&store, &metadata, &graph, step)?;
         }
         reconcile_queued_user_question(&store, &mut metadata)?;
-        send_run_started(control, metadata.id, store.root().to_path_buf());
         let repo = prepare_target(&metadata.target)?;
         Ok((store, metadata, graph, repo))
     }
@@ -2572,6 +2582,9 @@ impl TaskRunner {
                 .iter()
                 .find(|id| should_run_step(&metadata, id, options.retry_step.as_deref()))
             {
+                if graph.mutates_target() {
+                    archive_previous_delivery(&store, &mut metadata)?;
+                }
                 metadata.step_mut(id)?.worktree = Some(run_worktree.clone());
             }
             store.set_task_status(&mut metadata, TaskStatus::Running)?;
@@ -2618,6 +2631,9 @@ impl TaskRunner {
                     .step(&step_id)
                     .ok_or_else(|| anyhow!("missing step '{step_id}'"))?;
 
+                if is_git_tool_step(&graph, &step_id) && metadata.parent_subtask.is_none() {
+                    crate::checkout_gate::register(&store.storage_base()?, &metadata)?;
+                }
                 if restore_after_strict_read_only
                     && !strict_read_only_step(step)
                     && metadata
@@ -2802,8 +2818,7 @@ impl TaskRunner {
             }
             drop(options.codex_process_owner.take());
             release_completed_run_worktree(&store, &mut metadata, &repo, &run_worktree)?;
-            let completion_status = graph_completion_status(&graph, &store, &metadata);
-            store.set_task_status(&mut metadata, completion_status)?;
+            publish_completion(&graph, &store, &mut metadata)?;
             Ok(metadata)
         })
     }
@@ -6610,6 +6625,10 @@ pub(crate) fn prepare_blocked_resume_rework(
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Result<()> {
+    // Preserve the resolver failure until execute_graph can replay original.patch.
+    if git_conflict_recovery_step(store, metadata, graph).is_some() {
+        return Ok(());
+    }
     if metadata
         .steps
         .iter()
@@ -6659,7 +6678,10 @@ pub(crate) fn prepare_stopped_blocked_step_resume(
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Result<()> {
-    if !matches!(metadata.status, TaskStatus::Stopped | TaskStatus::Failed) {
+    if !matches!(
+        metadata.status,
+        TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::Queued
+    ) {
         return Ok(());
     }
 
@@ -6737,7 +6759,7 @@ fn explicit_git_retry_original_patch_step(
     .then(|| step_id.to_owned())
 }
 
-fn is_git_tool_step(graph: &WorkflowGraph, step_id: &str) -> bool {
+pub(crate) fn is_git_tool_step(graph: &WorkflowGraph, step_id: &str) -> bool {
     graph.step(step_id).is_some_and(|step| {
         matches!(
             step.kind,
@@ -6808,7 +6830,7 @@ fn reset_descendant_steps_after_checkpoint(
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
-fn send_run_started(control: &TaskControl, task_id: Uuid, task_dir: Utf8PathBuf) {
+pub(crate) fn send_run_started(control: &TaskControl, task_id: Uuid, task_dir: Utf8PathBuf) {
     if let Some(sender) = &control.event_sender {
         let _ = sender.send(TaskEvent::Started { task_id, task_dir });
     }
@@ -6953,19 +6975,50 @@ fn shutdown_codex_process_before_worktree_reset(options: &GraphExecutionOptions)
     Ok(())
 }
 
-fn graph_completion_status(
+// Keep prior commit and PR evidence, but scope it and successful queue
+// records to the previous execution before publishing Running.
+pub(crate) fn archive_previous_delivery(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+) -> Result<()> {
+    if let Some(commit) = metadata.git_commit.take() {
+        let succeeded_items = crate::queue::QueueStore::new(store.storage_base()?)
+            .list_items_for_drain()?
+            .into_iter()
+            .filter(|item| {
+                item.status == crate::queue::QueueItemStatus::Succeeded
+                    && crate::task_delivery::delivery_queue_item_matches(item, metadata.id)
+            })
+            .map(|item| item.id)
+            .collect();
+        metadata
+            .previous_deliveries
+            .push(crate::artifacts::PreviousDelivery {
+                commit,
+                pull_request: metadata.pull_request.take(),
+                succeeded_items,
+            });
+    }
+    Ok(())
+}
+
+fn publish_completion(
     graph: &WorkflowGraph,
     store: &ArtifactStore,
-    metadata: &TaskMetadata,
-) -> TaskStatus {
-    if metadata.parent_subtask.is_none()
+    metadata: &mut TaskMetadata,
+) -> Result<()> {
+    let standalone = metadata.parent_subtask.is_none()
         && matches!(metadata.kind, TaskKind::Workflow)
-        && graph.mutates_target()
-        && store.final_patch_path().exists()
-    {
-        TaskStatus::CompletedPendingDelivery
+        && graph.mutates_target();
+    if standalone && metadata.git_commit.is_none() && crate::checkout_gate::has_patch(store)? {
+        crate::checkout_gate::register(&store.storage_base()?, metadata)?;
+        store.set_task_status(metadata, TaskStatus::CompletedPendingDelivery)
     } else {
-        TaskStatus::Completed
+        store.set_task_status(metadata, TaskStatus::Completed)?;
+        if standalone {
+            crate::checkout_gate::finish(&store.storage_base()?, metadata, false)?;
+        }
+        Ok(())
     }
 }
 
@@ -6988,7 +7041,7 @@ fn finalize_pending_task_delivery(
 ) -> Result<TaskMetadata> {
     match enqueue_task_delivery_from_metadata(base, &metadata, FINAL_PATCH_SELECTOR) {
         Ok(_) => {
-            store.set_task_status(&mut metadata, TaskStatus::Completed)?;
+            metadata = store.complete_pending_delivery()?;
         }
         Err(error) => {
             store.append_history_event(
@@ -7127,7 +7180,7 @@ fn stale_head_replay_recovery_step(
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Option<String> {
-    if metadata.status != TaskStatus::Blocked {
+    if !matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Queued) {
         return None;
     }
 
@@ -7157,7 +7210,7 @@ fn lifecycle_refresh_replay_failure_recovery_step(
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Option<String> {
-    if metadata.status != TaskStatus::Blocked
+    if !matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Queued)
         || !task_has_mutating_progress(store, metadata, graph).ok()?
     {
         return None;
@@ -7193,7 +7246,7 @@ fn live_answer_channel_closed_recovery_step(
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Option<String> {
-    if metadata.status != TaskStatus::Blocked {
+    if !matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Queued) {
         return None;
     }
 
@@ -7217,7 +7270,7 @@ fn patch_capture_cleanup_recovery_step(
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Option<String> {
-    if metadata.status != TaskStatus::Blocked {
+    if !matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Queued) {
         return None;
     }
     metadata.steps.iter().find_map(|step_meta| {
@@ -9882,9 +9935,16 @@ fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> 
             "refusing to clean task '{task_id}' while it has an active execution owner; wait for the task to finish and retry"
         ),
     };
+    let _enqueue = if matches!(mode, CleanupTaskMode::Age(_)) {
+        Some(crate::queue::QueueStore::new(base.to_owned()).acquire_task_delivery_enqueue_lock()?)
+    } else {
+        None
+    };
     let metadata = store.read_metadata()?;
     if let CleanupTaskMode::Age(cutoff) = mode
-        && (metadata.updated_at >= cutoff || ask_activity_since(&store, &metadata, cutoff)?)
+        && (metadata.updated_at >= cutoff
+            || ask_activity_since(&store, &metadata, cutoff)?
+            || crate::checkout_gate::owns(base, &metadata)?)
     {
         return Ok(false);
     }
@@ -14507,6 +14567,35 @@ mod tests {
     }
 
     #[test]
+    fn checkout_gate_migrates_waiting_git_and_preserves_queued_conflict_replay() {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_git_conflict_checkpoint(&target);
+        let mut metadata = store.read_metadata().unwrap();
+        let graph = metadata.graph.clone().unwrap();
+        metadata.status = TaskStatus::WaitingForUser;
+        metadata
+            .update_step("git", |step| {
+                step.status = StepStatus::WaitingForUser;
+            })
+            .unwrap();
+        store.replace_metadata(&metadata).unwrap();
+        assert!(crate::checkout_gate::owns(&target, &metadata).unwrap());
+
+        metadata.status = TaskStatus::Queued;
+        metadata
+            .update_step("git", |step| {
+                step.status = StepStatus::Blocked;
+                step.artifact = None;
+            })
+            .unwrap();
+        prepare_blocked_resume_rework(&store, &mut metadata, &graph).unwrap();
+        assert_eq!(
+            git_conflict_recovery_step(&store, &metadata, &graph).as_deref(),
+            Some("git")
+        );
+    }
+
+    #[test]
     fn blocked_git_conflict_recovery_accepts_existing_resume_path() {
         let (_temp, target) = temp_git_repo();
         let store = create_blocked_git_conflict_checkpoint(&target);
@@ -15255,6 +15344,180 @@ mod tests {
         assert!(metadata.step_executions[0].completed_at.is_some());
     }
 
+    #[test]
+    fn checkout_gate_orphan_rejects_live_forced_cleanup_owner() {
+        use crate::checkout_gate as gate;
+        let (_temp, target) = temp_git_repo();
+        let metadata = TaskMetadata::new("ask", target.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&target, &metadata).unwrap();
+        let lock = store.acquire_execution_lock().unwrap();
+        gate::register(&target, &metadata).unwrap();
+        cleanup_task_forced(&target, metadata.id).unwrap();
+        gate::release_orphan(&target, metadata.id).unwrap_err();
+        drop(lock);
+        gate::release_orphan(&target, metadata.id).unwrap();
+        gate::check(&target, &target, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_stopped_group_resumes_aggregate_delivery() {
+        let (_temp, root) = temp_git_repo();
+        let runner = fake_runner(
+            Box::new(TestWorkflow { mutating: true }),
+            Arc::new(FakeHarnessAdapter::new()),
+        );
+        let mut metadata = TaskMetadata::new(
+            "__subtask_group",
+            root.clone(),
+            None,
+            TaskKind::SubtaskGroup {
+                title: "aggregate".into(),
+            },
+            1,
+        );
+        metadata.status = TaskStatus::CompletedPendingDelivery;
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        store.write_final_patch("aggregate patch").unwrap();
+        crate::checkout_gate::stop(&root, metadata.id).unwrap();
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+        let outcome = runner.resume(&root, metadata.id).await.unwrap();
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            QueueStore::new(root)
+                .list_items()
+                .unwrap()
+                .iter()
+                .any(|i| crate::task_delivery::delivery_queue_item_matches(i, metadata.id))
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_withdrawn_resume_cannot_restart_stopped_owner() {
+        use crate::launch_manifest::{
+            TuiLaunchManifest, execute_tui_launch_manifest, write_tui_launch_manifest,
+        };
+        let (_temp, root) = temp_git_repo();
+        let metadata = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&root, &metadata).unwrap();
+        let manifest = TuiLaunchManifest::resume_workflow(TaskOptions::default());
+        write_tui_launch_manifest(store.root(), &manifest).unwrap();
+        crate::checkout_gate::register(&root, &metadata).unwrap();
+        crate::checkout_gate::stop(&root, metadata.id).unwrap();
+        let error = execute_tui_launch_manifest(
+            root.clone(),
+            metadata.id,
+            manifest,
+            TaskControl::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<std::io::Error>());
+        assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_stale_ask_projection_preserves_manifest_and_history() {
+        use crate::launch_manifest::{
+            execute_tui_launch_manifest_with_lock, prepare_triggered_workflow_launch,
+            tui_launch_manifest_path,
+        };
+        let (_temp, root) = temp_git_repo();
+        let (pending, manifest) = prepare_triggered_workflow_launch(
+            &root,
+            "ask",
+            workflow_input(&root, "What changed?"),
+            1,
+            TaskOptions::default(),
+        )
+        .unwrap();
+        let path = tui_launch_manifest_path(&pending.task_dir);
+        let saved = fs::read(&path).unwrap();
+        let store = ArtifactStore::open(&root, pending.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        let mut projection = crate::checkout_gate::Projection::default();
+        assert!(projection.wait(&root, &metadata).is_none());
+        let blocker = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&root, &blocker).unwrap();
+        crate::checkout_gate::register(&root, &blocker).unwrap();
+        assert!(projection.wait(&root, &metadata).is_none());
+        let error = execute_tui_launch_manifest_with_lock(
+            root.clone(),
+            pending.task_id,
+            manifest,
+            TaskControl::default(),
+            HarnessAdapterMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<crate::checkout_gate::Deferred>(), "{error:#}");
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        let after = store.read_metadata().unwrap();
+        assert_eq!(after.status, TaskStatus::Queued);
+        assert_eq!(after.runtime_options, metadata.runtime_options);
+        assert!(after.step_executions.is_empty());
+        let mut refreshed = crate::checkout_gate::Projection::default();
+        assert!(
+            refreshed
+                .wait(&root, &after)
+                .unwrap()
+                .contains(&blocker.id.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_defers_without_execution_until_every_owner_clears() {
+        use crate::checkout_gate::{self as gate, Deferred};
+        let (_temp, target) = temp_git_repo();
+        let (_other, independent) = temp_git_repo();
+        let nested = target.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::json(plan_value("started"))],
+        )]));
+        let runner = fake_runner(Box::new(TestWorkflow { mutating: false }), fake);
+        let prepare = || {
+            let pending = runner
+                .create_pending_with_options(
+                    "readonly",
+                    workflow_input(&target, "plan"),
+                    1,
+                    TaskOptions::default(),
+                )
+                .unwrap();
+            ArtifactStore::open(&target, pending.task_id).unwrap()
+        };
+        let a = prepare().read_metadata().unwrap();
+        let b = prepare().read_metadata().unwrap();
+        let c = prepare();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate::register(&target, &a).unwrap();
+                barrier.wait();
+            });
+            barrier.wait();
+            gate::register(&target, &b).unwrap();
+        });
+        gate::check(&target, &nested, Some(a.id)).unwrap();
+        gate::check(&independent, &independent, None).unwrap();
+        let wait = gate::check(&independent, &nested, None)
+            .unwrap_err()
+            .to_string();
+        assert!(wait.contains(&a.id.to_string()) && wait.contains(&b.id.to_string()));
+        let start = || runner.start_prepared(&target, c.task_id(), TaskControl::default());
+        assert!(start().await.unwrap_err().is::<Deferred>());
+        assert!(c.read_metadata().unwrap().step_executions.is_empty());
+        gate::stop(&target, a.id).unwrap();
+        assert!(start().await.unwrap_err().is::<Deferred>());
+        gate::release_orphan(&target, b.id).unwrap_err();
+        gate::stop(&target, b.id).unwrap();
+        assert_eq!(start().await.unwrap().status, TaskStatus::Completed);
+    }
+
     #[tokio::test]
     async fn pending_task_create_and_start_reuses_same_task_record() {
         let (_temp, target) = temp_git_repo();
@@ -15665,7 +15928,7 @@ mod tests {
         assert!(parent_patch.contains("+first"));
         assert!(parent_patch.contains("+second"));
 
-        let queue_items = QueueStore::new(target).list_items().unwrap();
+        let queue_items = QueueStore::new(target.clone()).list_items().unwrap();
         assert!(queue_items.iter().any(|item| {
             matches!(
                 item.kind,
@@ -15680,6 +15943,45 @@ mod tests {
                         || task_id == prepared.children[1].task_id
             )
         }));
+
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(
+            HarnessKind::Codex,
+            Arc::new(FakeHarnessAdapter::with_actions([(
+                "queue_commit_message".into(),
+                vec![FakeAction::json(commit_message_value("Deliver group"))],
+            )])),
+        );
+        let report = QueueExecutor::new(target.clone(), adapters)
+            .drain()
+            .await
+            .unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        let delivered = parent_store.read_metadata().unwrap().git_commit.unwrap();
+        let child = ArtifactStore::open(&target, second.task_id).unwrap();
+        let mut retry = child.read_metadata().unwrap();
+        child
+            .set_task_status(&mut retry, TaskStatus::Running)
+            .unwrap();
+        child.write_final_patch("replacement patch").unwrap();
+        child
+            .set_task_status(&mut retry, TaskStatus::Completed)
+            .unwrap();
+        finalize_completed_subtask_parent_delivery(&target, &retry).unwrap();
+        let replacement = parent_store.read_metadata().unwrap();
+        assert!(replacement.git_commit.is_none());
+        assert_eq!(replacement.previous_deliveries[0].commit, delivered);
+        assert!(crate::checkout_gate::check(&target, &target, None).is_err());
+        assert!(
+            QueueStore::new(target)
+                .list_items()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item.status == crate::queue::QueueItemStatus::Pending
+                        && crate::task_delivery::delivery_queue_item_matches(item, replacement.id)
+                })
+        );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -26363,6 +26665,7 @@ exit 1
             fs::remove_file(target.join("removed")).unwrap();
         }
         commit_all(&target, "advance readme");
+        crate::checkout_gate::check(&target, &target, None).unwrap();
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
 
         let waiting = runner
@@ -26376,6 +26679,8 @@ exit 1
             .unwrap();
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        let reason = crate::checkout_gate::check(&target, &target, None).unwrap_err();
+        assert!(reason.to_string().contains(&waiting.task_id.to_string()));
         let git_execution = store.latest_execution("git").unwrap();
         let original = fs::read(git_execution.auxiliary_path("original.patch").unwrap()).unwrap();
         let worktree = store
@@ -29037,17 +29342,19 @@ exit 1
             ),
             (
                 "implement".into(),
-                vec![FakeAction::json_with_effects(
-                    json!({
-                        "changed_files": [],
-                        "summary": "implementation complete",
-                        "validation_summary": "not run"
-                    }),
-                    [FakeEffect::write_file(
-                        "README.md".into(),
-                        "changed\n".into(),
-                    )],
-                )],
+                ["changed\n", "second\n"]
+                    .into_iter()
+                    .map(|contents| {
+                        FakeAction::json_with_effects(
+                            json!({
+                                "changed_files": [],
+                                "summary": "implementation complete",
+                                "validation_summary": "not run"
+                            }),
+                            [FakeEffect::write_file("README.md".into(), contents.into())],
+                        )
+                    })
+                    .collect(),
             ),
             (
                 "review".into(),
@@ -29109,6 +29416,37 @@ exit 1
             fs::read_to_string(target.join("README.md")).unwrap(),
             "changed\n"
         );
+
+        let retried = runner
+            .retry_step(&target, outcome.task_id, "implement")
+            .await
+            .unwrap();
+        assert_eq!(retried.status, TaskStatus::Completed);
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let pending = store.read_metadata().unwrap();
+        assert!(pending.git_commit.is_none());
+        assert_eq!(pending.previous_deliveries.len(), 1);
+        assert!(crate::checkout_gate::check(&target, &target, None).is_err());
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(
+            HarnessKind::Codex,
+            Arc::new(FakeHarnessAdapter::with_actions([(
+                "queue_commit_message".into(),
+                vec![FakeAction::json(commit_message_value(
+                    "Update README again",
+                ))],
+            )])),
+        );
+        let report = QueueExecutor::new(target.clone(), adapters)
+            .drain()
+            .await
+            .unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert_eq!(
+            fs::read_to_string(target.join("README.md")).unwrap(),
+            "second\n"
+        );
+        crate::checkout_gate::check(&target, &target, None).unwrap();
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

@@ -139,3 +139,7 @@ Configuration, authentication, untrusted issue handling, and publication are can
 Prompt-catalog load or fallback warnings captured while automation prepares a task are stored in `prompt_snapshot.warnings`; queue items expose the corresponding warnings in their normal status and JSON output.
 
 See [Automation](automation.md) for trigger, recovery, concurrency, and failure semantics.
+
+## Resolving a Git wait
+
+A deferred run, start, resume or retry exits unsuccessfully and identifies the blocking task and workspace. Task preparation and answer persistence remain available. After saving an answer, use `forgra task resume <task_id>` once delivery clears. In the owning workspace, resume the blocker or use `forgra task stop <task_id>` to stop an idle blocker while retaining its work. For a stopped subtask group awaiting delivery, use `forgra task resume <parent_task_id>` to enqueue its saved aggregate patch without rerunning children. For outstanding deliveries use `forgra queue cancel <item_id>`. Explicit queue retry restores the pause. From the target checkout, `forgra task release-orphan <task_id>` checks that the task directory is absent and no execution or delivery owner remains. Restore access to the owning workspace before attempting recovery.

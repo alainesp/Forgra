@@ -169,6 +169,7 @@ pub(crate) fn read_task_dependency_metadata(
         depends_on: metadata.depends_on,
         parent_subtask: metadata.parent_subtask,
         git_commit: metadata.git_commit,
+        previous_deliveries: metadata.previous_deliveries,
         pull_request: metadata.pull_request,
     })
 }

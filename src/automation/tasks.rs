@@ -67,12 +67,16 @@ fn reconcile_delivery(
     metadata: &mut TaskMetadata,
     errors: &mut Vec<AutomationRuleError>,
 ) -> Result<()> {
+    match crate::checkout_gate::cancelled(base, metadata) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            report_gate_error(metadata, error, errors);
+            return Ok(());
+        }
+    }
     let items = QueueStore::new(base.to_path_buf()).list_items()?;
-    let has_patch = match fs::metadata(store.final_patch_path()) {
-        Ok(file) => file.is_file() && file.len() > 0,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
+    let has_patch = crate::checkout_gate::has_patch(store)?;
     let result = match classify_task_delivery_for_parts(metadata, has_patch, &items) {
         TaskDeliveryState::Ready => {
             enqueue_task_delivery_from_metadata(base, metadata, FINAL_PATCH_SELECTOR)
@@ -86,7 +90,18 @@ fn reconcile_delivery(
         | TaskDeliveryState::NotRequired => Ok(()),
     };
     match result {
-        Ok(()) => store.set_task_status(metadata, TaskStatus::Completed),
+        Ok(()) => {
+            *metadata = store.complete_pending_delivery()?;
+            if !has_patch
+                && matches!(
+                    classify_task_delivery_for_parts(metadata, false, &items),
+                    TaskDeliveryState::NotRequired
+                )
+            {
+                crate::checkout_gate::finish(base, metadata, false)?;
+            }
+            Ok(())
+        }
         Err(error) if error.is::<LaunchStorageError>() => Err(error),
         Err(error) => {
             let message = format!(
@@ -178,13 +193,46 @@ impl AutomationTaskSummary {
     }
 }
 
+fn report_gate_error(
+    metadata: &TaskMetadata,
+    error: anyhow::Error,
+    errors: &mut Vec<AutomationRuleError>,
+) {
+    errors.push(AutomationRuleError::new(
+        "task_delivery_reconciliation",
+        format!(
+            "checking delivery for task {} at {} failed: {error:#}",
+            metadata.id, metadata.target
+        ),
+        None,
+    ));
+}
+
 pub(super) fn assess_automation_tasks(
     tasks: &[TaskMetadataEntry],
 ) -> Result<AutomationTaskSummary> {
     use AutomationTaskDisposition::*;
 
     let mut summary = AutomationTaskSummary::default();
+    let mut queues = std::collections::BTreeMap::new();
     for entry in tasks {
+        if let Ok(base) = task_base_from_task_dir(&entry.task_dir, entry.metadata.id) {
+            let items = match queues.entry(base.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(QueueStore::new(base.clone()).list_items_for_drain()?)
+                }
+            };
+            if let Err(error) = crate::checkout_gate::reconcile(&base, &entry.metadata, items) {
+                report_gate_error(&entry.metadata, error, &mut summary.errors);
+                if needs_delivery(&entry.metadata) {
+                    if let Some(source) = &entry.metadata.automation_source {
+                        summary.unfinished_rule_ids.insert(source.rule_id.clone());
+                    }
+                    continue;
+                }
+            }
+        }
         if entry.metadata.automation_source.is_none() && !needs_delivery(&entry.metadata) {
             continue;
         }
@@ -366,6 +414,51 @@ mod tests {
             metadata,
             task_dir: store.root().to_path_buf(),
         }
+    }
+
+    #[test]
+    fn checkout_gate_assessment_isolates_missing_targets_and_migrates_manual_work() {
+        let (_workspace, root) = crate::test_support::temp_git_repo();
+        let (_checkout, target) = crate::test_support::temp_git_repo();
+        let now = OffsetDateTime::now_utc();
+        let mut missing =
+            task_without_manifest(&root, None, TaskStatus::CompletedPendingDelivery, now);
+        missing.metadata.target = root.join("deleted");
+        ArtifactStore::open(&root, missing.metadata.id)
+            .unwrap()
+            .replace_metadata(&missing.metadata)
+            .unwrap();
+        let mut manual = task_without_manifest(&root, None, TaskStatus::Completed, now);
+        let store = ArtifactStore::open(&root, manual.metadata.id).unwrap();
+        store.write_final_patch("pending changes").unwrap();
+        crate::queue::enqueue_task_commit(&root, manual.metadata.id, "final").unwrap();
+        // Simulate a legacy queue item with no gate at its target.
+        manual.metadata.target = target.clone();
+        store.replace_metadata(&manual.metadata).unwrap();
+        let summary = assess_automation_tasks(&[missing, manual]).unwrap();
+        assert!(!summary.errors.is_empty());
+        assert!(crate::checkout_gate::check(&target, &target, None).is_err());
+    }
+
+    #[test]
+    fn checkout_gate_invalid_patch_keeps_automation_delivery_pending() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let mut metadata = task_without_manifest(
+            &root,
+            Some("schedule"),
+            TaskStatus::CompletedPendingDelivery,
+            OffsetDateTime::now_utc(),
+        )
+        .metadata;
+        let store = ArtifactStore::open(&root, metadata.id).unwrap();
+        fs::create_dir_all(store.final_patch_path()).unwrap();
+        crate::checkout_gate::register(&root, &metadata).unwrap();
+        assert!(reconcile_delivery(&root, &store, &mut metadata, &mut vec![]).is_err());
+        assert_eq!(
+            store.read_metadata().unwrap().status,
+            TaskStatus::CompletedPendingDelivery
+        );
+        assert!(crate::checkout_gate::owns(&root, &metadata).unwrap());
     }
 
     #[test]

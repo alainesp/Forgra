@@ -111,6 +111,8 @@ enum TaskCommand {
     Create(TaskRunArgs),
     Run(TaskRunArgs),
     Start(TaskIdJsonArgs),
+    Stop(TaskIdJsonArgs),
+    ReleaseOrphan(TaskIdJsonArgs),
     Status(TaskIdJsonArgs),
     Show(TaskIdJsonArgs),
     Resume(ResumeArgs),
@@ -543,6 +545,18 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
     match command {
         TaskCommand::Create(args) => create_task_command(args),
         TaskCommand::Run(args) => run_task_run_command(args).await,
+        TaskCommand::Stop(args) => {
+            crate::checkout_gate::stop(&current_state_base()?, args.task_id)?;
+            print_value_or_text(args.json, &args.task_id, || {
+                format!("Stopped task {}", args.task_id)
+            })
+        }
+        TaskCommand::ReleaseOrphan(args) => {
+            crate::checkout_gate::release_orphan(&current_state_base()?, args.task_id)?;
+            print_value_or_text(args.json, &args.task_id, || {
+                format!("Released orphan {}", args.task_id)
+            })
+        }
         TaskCommand::Start(args) => {
             let base = current_state_base()?;
             let runner = real_runner()?;
@@ -571,7 +585,16 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
         TaskCommand::Answer(args) => {
             let base = current_state_base()?;
             let json = args.json;
-            let outcome = answer_user_command(&base, args).await?;
+            let id = args.task_id;
+            let outcome = answer_user_command(&base, args).await.map_err(|error| {
+                if error.is::<crate::checkout_gate::Deferred>() {
+                    error.context(format!(
+                        "Answer saved. Resume later with forgra task resume {id}"
+                    ))
+                } else {
+                    error
+                }
+            })?;
             print_outcome(json, &outcome)
         }
         TaskCommand::Resume(args) => {
@@ -2165,6 +2188,7 @@ mod tests {
             generated_commit_message: None,
             task_delivery_rehearsal: None,
             conflict_resolution: None,
+            cancelled_by_user: false,
             ai_conflict_recovery_attempted: false,
             ai_conflict_recovery_conflicted_paths: Vec::new(),
             error: None,

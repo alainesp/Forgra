@@ -224,6 +224,7 @@ pub(super) struct PendingQuit {
 }
 
 pub(super) enum ConfirmAction {
+    StopBlocker(Uuid),
     ApplyFinal {
         task_id: Uuid,
     },
@@ -289,7 +290,9 @@ pub(super) enum ConfirmAction {
 impl ConfirmAction {
     pub(super) fn task_id_target(&self) -> Option<Uuid> {
         match self {
-            Self::ApplyFinal { task_id } | Self::CleanupSelected { task_id } => Some(*task_id),
+            Self::StopBlocker(task_id)
+            | Self::ApplyFinal { task_id }
+            | Self::CleanupSelected { task_id } => Some(*task_id),
             Self::AbortInteractiveSession { .. } | Self::CleanupInteractiveSession { .. } => None,
             Self::StopAcpTurn { .. }
             | Self::DiscardChat { .. }
@@ -316,7 +319,8 @@ impl ConfirmAction {
             Self::AbortTask { task_key, .. } | Self::ContinueLimitRisk { task_key } => {
                 Some(*task_key)
             }
-            Self::ApplyFinal { .. }
+            Self::StopBlocker(_)
+            | Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
             | Self::AbortInteractiveSession { .. }
             | Self::CleanupInteractiveSession { .. }
@@ -342,7 +346,8 @@ impl ConfirmAction {
         match self {
             Self::AbortInteractiveSession { session_id }
             | Self::CleanupInteractiveSession { session_id } => Some(*session_id),
-            Self::ApplyFinal { .. }
+            Self::StopBlocker(_)
+            | Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
             | Self::StopAcpTurn { .. }
             | Self::DiscardChat { .. }
@@ -379,7 +384,7 @@ impl ConfirmAction {
             Self::CleanupSelected { .. } => Some("clean up tasks"),
             Self::AbortInteractiveSession { .. } => Some("abort interactive sessions"),
             Self::CleanupInteractiveSession { .. } => Some("clean up interactive sessions"),
-            Self::AbortTask { .. } => Some("abort tasks"),
+            Self::StopBlocker(_) | Self::AbortTask { .. } => Some("abort tasks"),
             Self::RunForEachBatch { .. } => Some("run /for-each batches"),
             Self::RunAuditCodebaseFanout { .. } => Some("run /audit-codebase fanout"),
             Self::AddVisibleFeatureSuggestions { .. } => Some("add feature suggestions to backlog"),

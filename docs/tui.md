@@ -555,3 +555,7 @@ If Cargo reports that `nextest` is missing during `cargo nextest run`, onboardin
 Visual Studio C++ detection precedes .NET and can save the Developer Shell recipe. Rerunning onboarding preserves unrelated overrides and removes a stale project-environment recipe when no environment is detected. Ask uses the standalone default until its role is configured.
 
 For TUI behavior changes, add focused tests and run the risk-based probe from [AGENTS.md](../AGENTS.md). For latency investigations, begin with [Profiling](profiling.md). Render/input changes must keep action hitboxes limited to the visible glyph or text rather than trailing padding.
+
+## Waiting for Git commit
+
+Queued cards identify the blocking task. Open task output to see the waiting reason and owning workspaces. A background refresh reconsiders the queue after delivery. Waiting tasks leave capacity available for other checkouts and eligible recovery. In task output, press `s` and confirm to stop an idle blocker without outstanding delivery. Cancel pending delivery through the queue. Existing chats, terminals and standalone Git actions remain available.

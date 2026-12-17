@@ -57,6 +57,7 @@ pub(super) fn prepare_automation_launch(
         fired_at,
         next_due,
     } = request;
+    crate::checkout_gate::check(base, &input.target, None)?;
     let serial = options.is_serial();
     let (outcome, manifest) =
         prepare_triggered_workflow_launch(base, &workflow_id, input, jobs, options)?;
@@ -154,6 +155,16 @@ pub(super) fn recover_prepared_automation_launches(
                 continue;
             }
         };
+        if let Err(error) =
+            crate::checkout_gate::check(&store.storage_base()?, &metadata.target, Some(task_id))
+        {
+            report.skipped.push(AutomationSkippedRule {
+                rule_id: source.rule_id.clone(),
+                reason: error.to_string(),
+                fire_key: Some(source.fire_key.clone()),
+            });
+            continue;
+        }
         let serial = metadata.serial
             || manifest
                 .workflow_options()
@@ -423,7 +434,7 @@ mod tests {
             prepared_automation_task, recovery_report, rule_map,
         };
 
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let (first, _) = prepared_automation_task(
             &root,
@@ -694,7 +705,7 @@ mod tests {
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn recovers_answered_stopped_automation_launch_manifests() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let mut metadata = TaskMetadata::new(
             "ask",
             root.clone(),
@@ -763,7 +774,7 @@ mod tests {
 
     #[test]
     fn recovered_schedule_launch_consumes_fire_key_and_advances_next_due() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let due_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let now = due_at + Duration::minutes(5) + Duration::seconds(5);
         let fire_key = format!("schedule:nightly:{}", format_datetime(due_at));
@@ -811,7 +822,7 @@ mod tests {
 
     #[test]
     fn schedule_candidate_after_recovery_before_next_due_does_not_relaunch() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let due_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let recovery_now = due_at + Duration::minutes(5) + Duration::seconds(5);
         let next_cycle = recovery_now + Duration::seconds(30);
@@ -859,7 +870,7 @@ mod tests {
 
     #[test]
     fn duplicate_recovered_fire_keys_recover_only_oldest_manifest() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let due_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let fire_key = format!("schedule:nightly:{}", format_datetime(due_at));
         let first_created = due_at;
@@ -955,7 +966,7 @@ mod tests {
 
     #[test]
     fn live_owner_wins_even_when_newer_and_serial_recovery_defers_successors() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let now = time::macros::datetime!(2026-01-05 12:00 UTC);
         let create = |id: &str, offset| {
             prepared_automation_task(
@@ -1032,7 +1043,7 @@ mod tests {
 
     #[test]
     fn recovery_preserves_the_last_prepared_sibling_at_the_same_timestamp() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let now = OffsetDateTime::UNIX_EPOCH;
         let mut state = AutomationState::default();
         let rule = state.rule_mut("issues");
@@ -1064,7 +1075,7 @@ mod tests {
 
     #[test]
     fn recovery_rereads_status_and_preserves_unconsumed_overdue_schedule_and_newer_fire() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let now = time::macros::datetime!(2026-01-05 12:00 UTC);
         let old = now - Duration::days(1);
         let key = format!("schedule:nightly:{}", format_datetime(old));
@@ -1113,7 +1124,7 @@ mod tests {
 
     #[test]
     fn recovered_schedule_parse_failure_recomputes_future_due_and_records_error() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (_temp, root) = crate::test_support::temp_git_repo();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let future = now
             .date()

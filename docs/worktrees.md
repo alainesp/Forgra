@@ -160,3 +160,7 @@ When `git.remote_push_after_task_delivery` is enabled in `.forgra/tui.json` (the
 Copy needed recovery files elsewhere before task cleanup. Removing the task directory also removes its editable snapshot, histories and patches, even when cleanup leaves a physical worktree in place.
 
 Cleanup never edits tracked ignore files. `.forgra/` remains excluded through `.git/info/exclude`. Retained logs and patches are inspectable recovery evidence; cleanup does not rewrite older output to apply newer redaction rules.
+
+## Checkout delivery coordination
+
+Forgra coordinates launches through a versioned `.forgra/delivery-gate.json` and a short-lived file lock under the canonical Git working-tree root. Subdirectories share the pause across workspaces. Linked worktrees remain independent. Queue conflicts, approvals, interruptions and rework retain the pause. A recorded current-branch commit releases it before push. Task branch and pull request publication release it without waiting for integration, so the target checkout may still lack those changes.

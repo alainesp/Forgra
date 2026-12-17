@@ -4,6 +4,7 @@ pub(super) struct ActiveTask {
     pub(super) progress: crate::agent_progress::Progress,
     pub(super) phase: ActiveTaskPhase,
     pub(super) worker_exited: bool,
+    pub(super) stop_requested: bool,
     pub(super) cancellation_token: CancellationToken,
     pub(super) tab_id: Option<u64>,
     pub(super) task_id: Option<Uuid>,
@@ -301,6 +302,7 @@ impl ActiveTask {
         Self {
             phase: ActiveTaskPhase::Queued,
             worker_exited: false,
+            stop_requested: false,
             cancellation_token: CancellationToken::new(),
             tab_id,
             task_id: Some(task_id),

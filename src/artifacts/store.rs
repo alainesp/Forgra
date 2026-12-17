@@ -28,6 +28,8 @@ impl Drop for MetadataWriteLock {
 #[derive(Debug)]
 pub(crate) struct TaskExecutionLock {
     file: File,
+    // Survives forced removal of the task directory.
+    _workspace_lease: File,
 }
 
 impl Drop for TaskExecutionLock {
@@ -524,11 +526,39 @@ impl ArtifactStore {
             .open(&path)
             .with_context(|| format!("opening task execution lock {path}"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(TaskExecutionLock { file })),
+            Ok(()) => {
+                let Some(lease) =
+                    Self::try_workspace_execution_lease(&self.storage_base()?, self.task_id)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(TaskExecutionLock {
+                    file,
+                    _workspace_lease: lease,
+                }))
+            }
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => {
                 Err(error).with_context(|| format!("locking task execution {path}"))
             }
+        }
+    }
+
+    pub(crate) fn try_workspace_execution_lease(base: &Utf8Path, id: Uuid) -> Result<Option<File>> {
+        let path = forgra_root(base)
+            .join(METADATA_LOCKS_DIR)
+            .join(format!("{id}.execution"));
+        ensure_parent_dir(path.as_std_path())?;
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match lease.try_lock() {
+            Ok(()) => Ok(Some(lease)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
 
@@ -717,6 +747,18 @@ impl ArtifactStore {
                 }
             }
         }
+    }
+
+    /// Queue processing may already have published a commit or requested rework.
+    /// Never write back an enqueue caller's stale copy of those fields.
+    pub(crate) fn complete_pending_delivery(&self) -> Result<TaskMetadata> {
+        self.mutate_current_metadata(|current| {
+            if current.status != TaskStatus::CompletedPendingDelivery {
+                return Ok(false);
+            }
+            current.set_status(TaskStatus::Completed);
+            Ok(true)
+        })
     }
 
     pub fn set_task_status(&self, metadata: &mut TaskMetadata, status: TaskStatus) -> Result<()> {
@@ -1492,8 +1534,10 @@ impl ArtifactStore {
 
             let mut next_status = first_non_completed.unwrap_or(TaskStatus::Completed);
             if next_status == TaskStatus::Completed
-                && parent_store.final_patch_path().try_exists()?
+                && crate::checkout_gate::has_patch(&parent_store)?
             {
+                crate::task_runner::archive_previous_delivery(&parent_store, parent)?;
+                crate::checkout_gate::register(&base, parent)?;
                 next_status = TaskStatus::CompletedPendingDelivery;
             }
             if parent.status != next_status {

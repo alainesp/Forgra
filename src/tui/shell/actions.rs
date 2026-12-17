@@ -198,6 +198,24 @@ impl TuiApp {
                 self.worktree_prune_confirmation_anchor = None;
                 self.start_worktree_prune_worker(app_tx);
             }
+            ConfirmAction::StopBlocker(id) => {
+                match crate::checkout_gate::stop(&self.state_dir, id) {
+                    Ok(()) => {
+                        self.clear_pending_launch_requests(id);
+                        if let Some(key) = self
+                            .active_tasks
+                            .iter()
+                            .find_map(|(key, active)| (active.task_id == Some(id)).then_some(*key))
+                        {
+                            self.active_tasks.remove(&key);
+                            self.replace_active_task_tab(key, id);
+                        }
+                        self.status_message = Some(format!("Stopped task {id}"));
+                        self.request_workflow_refresh(true);
+                    }
+                    Err(error) => self.error_message = Some(format!("{error:#}")),
+                }
+            }
             ConfirmAction::ContinueLimitRisk { task_key } => {
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.limit_risk_accepted = true;
@@ -318,7 +336,7 @@ impl TuiApp {
     pub(in crate::tui) fn abort_all_active_tasks(&mut self) {
         let task_keys = self.active_tasks.keys().copied().collect::<Vec<_>>();
         for task_key in task_keys {
-            self.abort_active_task(task_key, false, false, None);
+            self.abort_active_task(task_key, false, true, None);
         }
     }
 
@@ -348,6 +366,7 @@ impl TuiApp {
             if suppress_step_failure_dialog_on_finish {
                 active.suppress_step_failure_dialog_on_finish = true;
             }
+            active.stop_requested = report_missing;
             active.cancel();
             if let Some(status) = running_status {
                 self.status_message = Some(status.to_owned());
@@ -385,6 +404,7 @@ impl TuiApp {
 
         store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
         remove_tui_launch_manifest(store.root())?;
+        crate::checkout_gate::stop_if_owner(&base, task_id)?;
         self.replace_active_task_tab(task_key, task_id);
         self.active_tasks.remove(&task_key);
         self.status_message = Some(format!("task {task_id} stopped"));

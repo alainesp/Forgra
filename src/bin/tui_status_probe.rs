@@ -5814,6 +5814,7 @@ mod tests {
             generated_commit_message: None,
             task_delivery_rehearsal: None,
             conflict_resolution: None,
+            cancelled_by_user: false,
             ai_conflict_recovery_attempted: false,
             ai_conflict_recovery_conflicted_paths: Vec::new(),
             error: None,

@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod automation;
 pub(crate) mod bounded_http;
 pub(crate) mod bounded_process;
+mod checkout_gate;
 pub mod cli;
 pub(crate) mod codex_app_server;
 pub(crate) mod codex_process_pool;

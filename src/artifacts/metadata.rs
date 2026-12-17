@@ -828,6 +828,8 @@ pub struct TaskMetadata {
     pub git_delivery: Option<TaskDeliveryOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<TaskGitCommit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_deliveries: Vec<PreviousDelivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<TaskPullRequest>,
     pub steps: Vec<StepTaskMetadata>,
@@ -840,8 +842,17 @@ pub struct TaskMetadata {
     pub graph: Option<WorkflowGraph>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviousDelivery {
+    pub commit: TaskGitCommit,
+    pub pull_request: Option<TaskPullRequest>,
+    pub succeeded_items: Vec<Uuid>,
+}
+
 #[derive(Debug)]
 pub(crate) struct TaskDependencyMetadata {
+    pub previous_deliveries: Vec<PreviousDelivery>,
     pub target: Utf8PathBuf,
     pub status: TaskStatus,
     pub depends_on: Vec<Uuid>,
@@ -904,6 +915,7 @@ impl TaskMetadata {
             parent_subtask: None,
             git_delivery: None,
             git_commit: None,
+            previous_deliveries: Vec::new(),
             pull_request: None,
             steps: Vec::new(),
             step_executions: Vec::new(),

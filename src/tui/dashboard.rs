@@ -1881,6 +1881,12 @@ impl TuiApp {
     }
 
     fn dashboard_status_text_for_task(&self, run: &RecentTask) -> String {
+        if let Some(wait) = self
+            .dashboard_task_projection(run)
+            .and_then(|p| p.git_wait.as_ref())
+        {
+            return wait.split(" (").next().unwrap_or(wait).to_owned();
+        }
         let status = self.task_status_label_for_task(run).to_uppercase();
         if run.metadata.serial && !matches!(run.metadata.status, TaskStatus::Completed) {
             format!("SERIAL {status}")

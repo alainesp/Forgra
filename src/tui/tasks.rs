@@ -13,7 +13,6 @@ use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_parts,
     delivery_queue_item_matches, delivery_queue_status_is_outstanding, task_delivery_status_ready,
 };
-use crate::task_runner::prepare_blocked_resume_rework;
 
 const TASK_OUTPUT_LIST_MIN_WIDTH: u16 = 24;
 const TASK_OUTPUT_LIST_MAX_WIDTH: u16 = 34;
@@ -628,7 +627,7 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let (area, notice) = task_output_notice(area, run);
+        let (area, notice) = self.task_output_notice(area, run);
         if let Some((text, notice_area)) = notice {
             frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), notice_area);
         }
@@ -1313,9 +1312,11 @@ impl TuiApp {
     }
 
     fn task_id_for_detail_tab(&self, tab_id: u64) -> Option<Uuid> {
-        self.tab_by_id(tab_id)
-            .and_then(|tab| detail_tab_state(&tab.kind))
-            .and_then(|(task_id, _)| task_id)
+        match &self.tab_by_id(tab_id)?.kind {
+            MainTabKind::Task(tab) => Some(tab.task_id),
+            MainTabKind::ActiveTask(tab) => tab.task_id,
+            _ => None,
+        }
     }
 
     fn move_task_detail_step_for_tab(&mut self, tab_id: u64, delta: isize) {
@@ -1364,6 +1365,16 @@ impl TuiApp {
                     self.toggle_selected_task_output_folder(tab_id);
                 } else {
                     self.toggle_first_visible_transcript_fold(tab_id);
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(id) = self.task_id_for_detail_tab(tab_id)
+                    && self.ensure_workspace_owner("stop task")
+                {
+                    self.confirmation = Some((
+                        format!("Stop idle task {id} and release its Git pause?"),
+                        ConfirmAction::StopBlocker(id),
+                    ));
                 }
             }
             KeyCode::Char('C') => self.continue_task_output(tab_id),
@@ -2318,6 +2329,9 @@ impl TuiApp {
                 .map(|input| input.user_prompt.clone())
         });
         let mut metadata = store.read_metadata()?;
+        if matches!(metadata.kind, TaskKind::SubtaskGroup { .. }) {
+            bail!("resume a stopped aggregate delivery with forgra task resume {task_id}");
+        }
         if recoverable_graphless_workflow_task(&metadata) {
             let workflow_id = metadata.workflow_id.clone();
             let input = metadata
@@ -2385,18 +2399,13 @@ impl TuiApp {
                 TaskStatus::WaitingForDependencies
             }
         };
-        if let Some(graph) = metadata.graph.clone() {
-            prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
-        }
+
         store.set_task_status(&mut metadata, next_status)?;
         let outcome = TaskOutcome::from_store(&store, &metadata);
         let manifest = if tui_launch_manifest_path(store.root()).exists() {
             read_tui_launch_manifest(store.root())?
         } else {
-            match &metadata.kind {
-                TaskKind::Workflow => TuiLaunchManifest::resume_workflow(options),
-                TaskKind::SubtaskGroup { .. } => bail!("subtask group tasks cannot be resumed"),
-            }
+            TuiLaunchManifest::resume_workflow(options)
         };
         let source_tab_id = active_context_tab_id;
         let should_open_output = source_tab_id.is_some();
@@ -2434,6 +2443,7 @@ impl TuiApp {
         let line = match event {
             TaskEvent::Started { task_id, task_dir } => {
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
+                    active.phase = ActiveTaskPhase::Running;
                     active.task_id = Some(task_id);
                     active.task_dir = Some(task_dir);
                     active.progress = Default::default();
@@ -3011,7 +3021,7 @@ impl TuiApp {
             _ => None,
         };
         let content = self.progress_content_area(content, tab_id);
-        let (content, _) = task_output_notice(content, id.and_then(|id| self.recent_task(id)));
+        let (content, _) = self.task_output_notice(content, id.and_then(|id| self.recent_task(id)));
         let area = match task_output_split_layout(content) {
             Some((_, content)) => content,
             None if focus == TaskOutputFocus::Content => content,
@@ -3381,28 +3391,41 @@ fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize)> {
     }
 }
 
-fn task_output_notice(area: Rect, task: Option<&RecentTask>) -> (Rect, Option<(String, Rect)>) {
-    let Some(task) = task else {
-        return (area, None);
-    };
-    let mut lines = Vec::new();
-    if let Some(saved) = &task.metadata.worktree_recovery {
-        lines.push(format!("Recovery folder: {}", saved.folder));
+impl TuiApp {
+    fn task_output_notice(
+        &self,
+        area: Rect,
+        task: Option<&RecentTask>,
+    ) -> (Rect, Option<(String, Rect)>) {
+        let Some(task) = task else {
+            return (area, None);
+        };
+        let mut lines = Vec::new();
+        if let Some(wait) = self
+            .dashboard_task_projections
+            .get(&task.metadata.id)
+            .and_then(|p| p.git_wait.as_deref())
+        {
+            lines.push(sanitize_plain_text(wait));
+        }
+        if let Some(saved) = &task.metadata.worktree_recovery {
+            lines.push(format!("Recovery folder: {}", saved.folder));
+        }
+        if let Some(error) = &task.metadata.worktree_recovery_error {
+            lines.push(format!("Worktree recovery: {}", sanitize_plain_text(error)));
+        }
+        if lines.is_empty() {
+            return (area, None);
+        }
+        let height = lines
+            .iter()
+            .map(|line| display_width(line).div_ceil(usize::from(area.width.max(1))) + 1)
+            .sum::<usize>();
+        let height = height.min(usize::from(area.height.saturating_sub(3))) as u16;
+        let [notice, content] =
+            Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(area);
+        (content, Some((lines.join("\n"), notice)))
     }
-    if let Some(error) = &task.metadata.worktree_recovery_error {
-        lines.push(format!("Worktree recovery: {}", sanitize_plain_text(error)));
-    }
-    if lines.is_empty() {
-        return (area, None);
-    }
-    let height = lines
-        .iter()
-        .map(|line| display_width(line).div_ceil(usize::from(area.width.max(1))) + 1)
-        .sum::<usize>();
-    let height = height.min(usize::from(area.height.saturating_sub(3))) as u16;
-    let [notice, content] =
-        Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(area);
-    (content, Some((lines.join("\n"), notice)))
 }
 
 fn task_output_split_layout(area: Rect) -> Option<(Rect, Rect)> {

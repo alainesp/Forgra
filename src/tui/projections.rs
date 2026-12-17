@@ -244,6 +244,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) manifest: Option<Result<Arc<TuiLaunchManifest>, String>>,
     pub(in crate::tui) dependency_transition: bool,
     pub(in crate::tui) serial_ready: bool,
+    pub(in crate::tui) git_wait: Option<String>,
     pub(in crate::tui) questions: BTreeMap<String, Arc<UserQuestionDialog>>,
     pub(in crate::tui) blocked_recovery: Option<crate::task_runner::ActionableBlockedTaskRecovery>,
 }
@@ -334,6 +335,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
             }
         }
     }
+    let mut gate = crate::checkout_gate::Projection::default();
     let mut dashboard = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for task in &mut tasks {
@@ -353,7 +355,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                 projection
             }
         };
-        project_task_actions(base, task, &mut projection);
+        project_task_actions(base, task, &mut projection, &mut gate);
         for step in &mut task.metadata.steps {
             if let Some(projected) = projection.steps.get(&step.id)
                 && !projected.historical_acp_aggregates.is_empty()
@@ -402,11 +404,13 @@ fn project_task_actions(
     base: &Utf8Path,
     task: &RecentTask,
     projection: &mut DashboardTaskProjection,
+    gate: &mut crate::checkout_gate::Projection,
 ) {
     if matches!(
         task.metadata.status,
         TaskStatus::Queued | TaskStatus::WaitingForDependencies
     ) {
+        projection.git_wait = gate.wait(base, &task.metadata);
         if tui_launch_manifest_path(&task.task_dir).is_file() {
             projection.manifest = match read_tui_launch_manifest(&task.task_dir) {
                 Ok(manifest) => Some(Ok(Arc::new(manifest))),
@@ -459,7 +463,12 @@ pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
             &dashboard_audit_signature(task),
             PricingPeriod::current(),
         );
-        project_task_actions(&app.state_dir, task, &mut projection);
+        project_task_actions(
+            &app.state_dir,
+            task,
+            &mut projection,
+            &mut Default::default(),
+        );
         app.dashboard_task_projections
             .insert(task.metadata.id, projection);
     }

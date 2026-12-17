@@ -663,6 +663,8 @@ pub struct QueueItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_resolution: Option<QueueConflictResolutionMetadata>,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled_by_user: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub ai_conflict_recovery_attempted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ai_conflict_recovery_conflicted_paths: Vec<String>,
@@ -695,6 +697,7 @@ impl QueueItem {
             generated_commit_message: None,
             task_delivery_rehearsal: None,
             conflict_resolution: None,
+            cancelled_by_user: false,
             ai_conflict_recovery_attempted: false,
             ai_conflict_recovery_conflicted_paths: Vec::new(),
             error: None,
@@ -707,6 +710,7 @@ impl QueueItem {
     }
 
     fn reset_to_pending(&mut self) {
+        self.cancelled_by_user = false;
         self.status = QueueItemStatus::Pending;
         self.phase = QueuePhase::Queued;
         self.error = None;
@@ -970,7 +974,7 @@ impl QueueStore {
         Ok(scan.items)
     }
 
-    fn list_items_for_drain(&self) -> Result<Vec<QueueItem>> {
+    pub(crate) fn list_items_for_drain(&self) -> Result<Vec<QueueItem>> {
         let scan = self.list_items_with_quarantine()?;
         if !scan.unsupported.is_empty() {
             return Err(crate::artifacts::UnsupportedRecord(format!(
@@ -1240,10 +1244,35 @@ impl QueueStore {
         })
     }
 
+    // Call under the enqueue lock. A workflow that obtains execution ownership
+    // after this probe must wait for this transaction before admission.
+    fn delivery_execution_busy(&self, item: &QueueItem) -> Result<bool> {
+        let Some(id) = crate::task_delivery::delivery_queue_item_task_id(item) else {
+            return Ok(false);
+        };
+        Ok(crate::artifacts::task_root(self.base(), id).try_exists()?
+            && ArtifactStore::open(self.base(), id)?
+                .try_acquire_execution_lock()?
+                .is_none())
+    }
+
     pub fn retry_item(&self, id: Uuid) -> Result<QueueItem> {
+        let _enqueue_lock = self.acquire_task_delivery_enqueue_lock()?;
         let mut item = self.read_item(id)?;
         if item.status == QueueItemStatus::Running {
             bail!("cannot retry a running queue item");
+        }
+        if self.delivery_execution_busy(&item)? {
+            bail!("cannot retry delivery during task execution");
+        }
+        if let Some(task_id) = crate::task_delivery::delivery_queue_item_task_id(&item)
+            && self.list_items_for_drain()?.iter().any(|other| {
+                other.id != id
+                    && delivery_queue_item_matches(other, task_id)
+                    && crate::task_delivery::delivery_queue_status_is_outstanding(other.status)
+            })
+        {
+            bail!("task {task_id} already has another outstanding delivery");
         }
         let direct = item.conflict_resolution.clone().filter(|metadata| {
             metadata.direct_target.is_some()
@@ -1294,27 +1323,53 @@ impl QueueStore {
             item.task_delivery_rehearsal = Some(preserved.rehearsal);
             item.conflict_resolution = Some(preserved.conflict);
         }
+        if let Some(task_id) = crate::task_delivery::delivery_queue_item_task_id(&item) {
+            let metadata = ArtifactStore::open(&self.base, task_id)?.read_metadata()?;
+            if metadata.git_commit.is_none() {
+                crate::checkout_gate::bind_item(&self.base, &metadata, id)?;
+            }
+        }
         self.write_item(&item)?;
         self.append_log(id, "queued for retry")?;
         Ok(item)
     }
 
     pub fn cancel_item(&self, id: Uuid) -> Result<QueueItem> {
+        let _enqueue_lock = self.acquire_task_delivery_enqueue_lock()?;
         let mut item = self.read_item(id)?;
         if item.status == QueueItemStatus::Running {
             bail!("cannot cancel a running queue item");
         }
+        if self.delivery_execution_busy(&item)? {
+            bail!("cannot cancel delivery during task execution");
+        }
+        // Close the pending-enqueue window while the item is still outstanding.
+        // A crash after cancellation must not let startup enqueue a replacement.
+        let task = if let Some(task_id) = crate::task_delivery::delivery_queue_item_task_id(&item)
+            && (crate::task_delivery::delivery_queue_status_is_outstanding(item.status)
+                || item.status == QueueItemStatus::Cancelled)
+            && crate::artifacts::task_root(&self.base, task_id).try_exists()?
+        {
+            Some(ArtifactStore::open(&self.base, task_id)?.complete_pending_delivery()?)
+        } else {
+            None
+        };
         self.cleanup_conflict_resolution_lease(&mut item, false)?;
+        item.cancelled_by_user = true;
         item.mark_cancelled();
         self.write_item(&item)?;
+        if let Some(metadata) = task {
+            crate::checkout_gate::finish_item(&self.base, &metadata, id, true)?;
+        }
         self.append_log(id, "cancelled")?;
         Ok(item)
     }
 
     pub fn confirm_item(&self, id: Uuid) -> Result<QueueItem> {
+        let _lock = self.acquire_task_delivery_enqueue_lock()?;
         let mut item = self.read_item(id)?;
         if item.status == QueueItemStatus::WaitingForUser {
-            return self.answer_conflict_question(
+            return self.answer_conflict_question_locked(
                 id,
                 "User confirmed the conflict-resolution retry after reviewing the question in the TUI.",
             );
@@ -1330,6 +1385,11 @@ impl QueueStore {
     }
 
     pub fn answer_conflict_question(&self, id: Uuid, answer: &str) -> Result<QueueItem> {
+        let _lock = self.acquire_task_delivery_enqueue_lock()?;
+        self.answer_conflict_question_locked(id, answer)
+    }
+
+    fn answer_conflict_question_locked(&self, id: Uuid, answer: &str) -> Result<QueueItem> {
         let answer = answer.trim();
         if answer.is_empty() {
             bail!("queue conflict answer must be non-empty");
@@ -1415,7 +1475,7 @@ impl QueueStore {
         Ok(())
     }
 
-    fn acquire_task_delivery_enqueue_lock(&self) -> Result<TaskDeliveryEnqueueLock> {
+    pub(crate) fn acquire_task_delivery_enqueue_lock(&self) -> Result<TaskDeliveryEnqueueLock> {
         fs::create_dir_all(self.root())?;
         let path = self.enqueue_lock_path();
         let file = OpenOptions::new()
@@ -1444,7 +1504,7 @@ impl QueueStore {
     }
 }
 
-struct TaskDeliveryEnqueueLock {
+pub(crate) struct TaskDeliveryEnqueueLock {
     file: File,
 }
 
@@ -1983,20 +2043,32 @@ pub fn reconcile_pending_task_deliveries(
         ) else {
             continue;
         };
+        crate::checkout_gate::reconcile(base, &metadata, &queue_items)?;
         if metadata.status != TaskStatus::CompletedPendingDelivery
             || metadata.parent_subtask.is_some()
         {
             continue;
         }
         let store = ArtifactStore::open(base, metadata.id)?;
-        let state = classify_task_delivery_for_metadata(&store, &metadata, &queue_items);
+        if crate::checkout_gate::cancelled(base, &metadata)? {
+            continue;
+        }
+        let has_patch = crate::checkout_gate::has_patch(&store)?;
+        let state = crate::task_delivery::classify_task_delivery_for_parts(
+            &metadata,
+            has_patch,
+            &queue_items,
+        );
         let counts_prior_delivery = !matches!(state, TaskDeliveryState::NotRequired);
         match state {
             TaskDeliveryState::Delivered { .. }
             | TaskDeliveryState::InFlight { .. }
             | TaskDeliveryState::Blocked { .. }
             | TaskDeliveryState::NotRequired => {
-                store.set_task_status(&mut metadata, TaskStatus::Completed)?;
+                metadata = store.complete_pending_delivery()?;
+                if !counts_prior_delivery && metadata.status == TaskStatus::Completed {
+                    crate::checkout_gate::finish(base, &metadata, false)?;
+                }
                 report.marked_completed += 1;
                 if counts_prior_delivery {
                     report.skipped_prior_delivery += 1;
@@ -2021,7 +2093,7 @@ pub fn reconcile_pending_task_deliveries(
 fn reconcile_one_pending_delivery(
     base: &Utf8Path,
     store: &ArtifactStore,
-    mut metadata: TaskMetadata,
+    metadata: TaskMetadata,
     report: &mut TaskDeliveryReconciliationReport,
 ) -> Result<()> {
     match enqueue_task_delivery_from_metadata(
@@ -2030,7 +2102,7 @@ fn reconcile_one_pending_delivery(
         crate::artifacts::FINAL_PATCH_SELECTOR,
     ) {
         Ok(_) => {
-            store.set_task_status(&mut metadata, TaskStatus::Completed)?;
+            store.complete_pending_delivery()?;
             report.enqueued += 1;
             report.marked_completed += 1;
         }
@@ -2062,6 +2134,7 @@ pub fn cancel_active_task_delivery_items_for_task(
     warning: &str,
 ) -> Result<Vec<Uuid>> {
     let store = QueueStore::new(base.to_path_buf());
+    let _lock = store.acquire_task_delivery_enqueue_lock()?;
     let items = store.list_items_for_drain()?;
     let running = items
         .iter()
@@ -2109,6 +2182,7 @@ pub fn enqueue_task_commit(
         task_id,
         step,
         QueueTaskDeliveryDestination::current_branch_default_push(),
+        false,
     )
 }
 
@@ -2121,7 +2195,7 @@ pub fn enqueue_task_commit_with_delivery(
     let destination = delivery
         .map(QueueTaskDeliveryDestination::from_task_delivery_options)
         .unwrap_or_else(QueueTaskDeliveryDestination::current_branch_default_push);
-    enqueue_task_delivery(base, task_id, step, destination)
+    enqueue_task_delivery(base, task_id, step, destination, false)
 }
 
 fn enqueue_task_delivery(
@@ -2129,6 +2203,7 @@ fn enqueue_task_delivery(
     task_id: Uuid,
     step: impl Into<String>,
     destination: QueueTaskDeliveryDestination,
+    automatic: bool,
 ) -> Result<Uuid> {
     let step = step.into();
     if step == "checks" {
@@ -2141,6 +2216,11 @@ fn enqueue_task_delivery(
     if let TaskDeliveryState::InFlight { queue_item_id, .. } = state {
         return Ok(queue_item_id);
     }
+    let metadata = ArtifactStore::open(base, task_id)?.read_metadata()?;
+    if automatic && crate::checkout_gate::cancelled(base, &metadata)? {
+        bail!("delivery for task {task_id} was cancelled");
+    }
+    crate::checkout_gate::register(base, &metadata)?;
     enqueue_remote_sync(
         &store,
         destination.remote_sync_reason(task_id),
@@ -2158,6 +2238,7 @@ fn enqueue_task_delivery(
         QueueItemSource::Task { task_id },
     );
     item.warnings = task_delivery_step_warnings(base, task_id)?;
+    crate::checkout_gate::bind_item(base, &metadata, item.id)?;
     write_queued_item(&store, item, destination.queue_log())
 }
 
@@ -2173,6 +2254,7 @@ pub fn enqueue_task_delivery_from_metadata(
             metadata.id,
             step,
             QueueTaskDeliveryDestination::from_task_delivery_options(delivery),
+            metadata.status == TaskStatus::CompletedPendingDelivery,
         );
     }
 
@@ -2201,6 +2283,7 @@ pub fn enqueue_task_delivery_from_metadata(
                 branch: Some(branch),
                 base_branch,
             },
+            metadata.status == TaskStatus::CompletedPendingDelivery,
         )
     } else {
         enqueue_task_delivery(
@@ -2208,6 +2291,7 @@ pub fn enqueue_task_delivery_from_metadata(
             metadata.id,
             step,
             QueueTaskDeliveryDestination::current_branch_default_push(),
+            metadata.status == TaskStatus::CompletedPendingDelivery,
         )
     }
 }
@@ -2227,6 +2311,7 @@ pub fn enqueue_task_pr(
             branch,
             base_branch,
         },
+        false,
     )
 }
 
@@ -3147,7 +3232,20 @@ impl QueueExecutor {
             ) {
                 crate::runtime_config::check_launch_harness_settings(&self.store.base)?;
             }
-            self.mark_running(&mut item)?;
+            {
+                let _claim = self.store.acquire_task_delivery_enqueue_lock()?;
+                let current = self.store.read_item(item.id)?;
+                if current.status != item.status || current.updated_at != item.updated_at {
+                    continue;
+                }
+                // Admission owns the task execution lock before checking Running.
+                // Probe it under the claim lock so neither side can miss the other.
+                if self.store.delivery_execution_busy(&current)? {
+                    return Ok(report);
+                }
+                item = current;
+                self.mark_running(&mut item)?;
+            }
             #[cfg(test)]
             if let Some(hook) = &self.before_execute_item {
                 hook(&item);
@@ -3392,11 +3490,25 @@ impl QueueExecutor {
         self.set_phase(item, QueuePhase::Pushing)?;
         let store = self.task_delivery_store_or_block(item, task_id)?;
         let metadata = store.read_metadata()?;
-        let Some(commit) = metadata.git_commit.as_ref().filter(|commit| {
-            metadata.status == TaskStatus::Completed
-                && commit.branch.is_none()
-                && metadata.pull_request.is_none()
-        }) else {
+        let QueueItemKind::RemotePush {
+            apply_item_id,
+            target,
+            ..
+        } = &item.kind
+        else {
+            bail!("expected a remote push");
+        };
+        let previous = metadata.previous_deliveries.iter().find(|delivery| {
+            delivery.succeeded_items.contains(apply_item_id)
+                && delivery.commit.sha == target.commit
+                && delivery.commit.branch.is_none()
+                && delivery.pull_request.is_none()
+        });
+        let current = metadata
+            .git_commit
+            .as_ref()
+            .filter(|commit| commit.branch.is_none() && metadata.pull_request.is_none());
+        let Some(commit) = previous.map(|delivery| &delivery.commit).or(current) else {
             let warning = format!(
                 "remote push skipped because task {task_id} has no current-branch delivery (status {:?})",
                 metadata.status
@@ -3855,6 +3967,7 @@ impl QueueExecutor {
         });
         metadata.set_status(TaskStatus::Completed);
         store.write_runtime_metadata_preserving_user_fields_and_sync_parent_subtask(metadata)?;
+        crate::checkout_gate::finish_item(self.store.base(), metadata, item.id, false)?;
         self.store
             .append_log(item.id, format!("GitHub PR #{}: {}", link.number, link.url))?;
         Ok(())
@@ -3930,6 +4043,7 @@ impl QueueExecutor {
         metadata.pull_request = None;
         metadata.set_status(TaskStatus::Completed);
         store.write_runtime_metadata_preserving_user_fields_and_sync_parent_subtask(metadata)?;
+        crate::checkout_gate::finish_item(self.store.base(), metadata, item.id, false)?;
         self.store
             .append_log(item.id, format!("task branch {branch} updated"))?;
         Ok(())
@@ -4689,6 +4803,7 @@ impl QueueExecutor {
         metadata.pull_request = None;
         metadata.touch();
         store.write_runtime_metadata_preserving_user_fields_and_sync_parent_subtask(metadata)?;
+        crate::checkout_gate::finish_item(self.store.base(), metadata, item.id, false)?;
         Ok(())
     }
 
@@ -7632,6 +7747,171 @@ mod tests {
         assert_eq!(fs::read_to_string(&legacy_metadata_path).unwrap(), original);
     }
 
+    #[tokio::test]
+    async fn checkout_gate_cancel_between_selection_and_claim_wins() {
+        let (_temp, root) = temp_git_repo();
+        let queue = QueueStore::new(root.clone());
+        let id = enqueue_git_command(&root, vec!["status".into()], false).unwrap();
+        let executor = QueueExecutor::new(root, HarnessAdapterMap::new());
+        let report = executor
+            .drain_while(|| {
+                queue.cancel_item(id).unwrap();
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.processed, 0);
+        assert_eq!(
+            queue.read_item(id).unwrap().status,
+            QueueItemStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn checkout_gate_migrates_missing_owner_until_cancel_and_release() {
+        let (_temp, root) = temp_git_repo();
+        fs::create_dir_all(crate::artifacts::tasks_root(&root)).unwrap();
+        let task_id = Uuid::new_v4();
+        let queue = QueueStore::new(root.clone());
+        let item = QueueItem::new(
+            QueueItemKind::TaskDelivery {
+                task_id,
+                step: "final".into(),
+                destination: QueueTaskDeliveryDestination::current_branch_default_push(),
+            },
+            QueueItemSource::Task { task_id },
+        );
+        queue.write_item(&item).unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(crate::checkout_gate::release_orphan(&root, task_id).is_err());
+        queue.cancel_item(item.id).unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        crate::checkout_gate::release_orphan(&root, task_id).unwrap();
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+    }
+
+    #[test]
+    fn checkout_gate_migrates_rework_and_recovers_empty_completion() {
+        let (_temp, root) = temp_git_repo();
+        let (store, mut metadata) =
+            completed_delivery_reconciliation_fixture(&root, TaskStatus::Running);
+        let mut item = QueueItem::new(
+            QueueItemKind::TaskDelivery {
+                task_id: metadata.id,
+                step: "final".into(),
+                destination: QueueTaskDeliveryDestination::current_branch_default_push(),
+            },
+            QueueItemSource::Task {
+                task_id: metadata.id,
+            },
+        );
+        item.status = QueueItemStatus::Reworked;
+        QueueStore::new(root.clone()).write_item(&item).unwrap();
+        assert!(crate::checkout_gate::owns(&root, &metadata).unwrap());
+        store
+            .set_task_status(&mut metadata, TaskStatus::Completed)
+            .unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        store.write_final_patch("").unwrap();
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+    }
+
+    #[test]
+    fn checkout_gate_automatic_retirement_preserves_failed_retry() {
+        let (_temp, root) = temp_git_repo();
+        let (store, mut metadata) =
+            completed_delivery_reconciliation_fixture(&root, TaskStatus::Completed);
+        let id = enqueue_task_commit(&root, metadata.id, "final").unwrap();
+        let queue = QueueStore::new(root.clone());
+        let mut item = queue.read_item(id).unwrap();
+        {
+            let _lock = store.acquire_execution_lock().unwrap();
+            crate::checkout_gate::admit(&store, &metadata, &Default::default()).unwrap();
+            assert!(queue.delivery_execution_busy(&item).unwrap());
+            assert!(queue.cancel_item(id).is_err());
+            assert!(queue.retry_item(id).is_err());
+        }
+        item.mark_running();
+        queue.write_item(&item).unwrap();
+        {
+            let _lock = store.acquire_execution_lock().unwrap();
+            let error =
+                crate::checkout_gate::admit(&store, &metadata, &Default::default()).unwrap_err();
+            assert!(error.is::<crate::checkout_gate::Deferred>());
+        }
+        item.mark_cancelled();
+        queue.write_item(&item).unwrap();
+        store
+            .set_task_status(&mut metadata, TaskStatus::Failed)
+            .unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(crate::checkout_gate::owns(&root, &metadata).unwrap());
+    }
+
+    #[test]
+    fn checkout_gate_recovers_cancel_before_ledger_update() {
+        let (_temp, root) = temp_git_repo();
+        let (_, metadata) = completed_delivery_reconciliation_fixture(&root, TaskStatus::Completed);
+        let queue = QueueStore::new(root.clone());
+        let id = enqueue_task_commit(&root, metadata.id, "final").unwrap();
+        let mut item = queue.read_item(id).unwrap();
+        item.cancelled_by_user = true;
+        item.mark_cancelled();
+        queue.write_item(&item).unwrap();
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+        assert!(crate::checkout_gate::cancelled(&root, &metadata).unwrap());
+        queue.retry_item(id).unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(crate::checkout_gate::stop(&root, metadata.id).is_err());
+        let cutoff = OffsetDateTime::now_utc() + time::Duration::days(1);
+        assert_eq!(
+            crate::task_runner::cleanup_tasks_older_than(&root, cutoff).unwrap(),
+            0
+        );
+        assert!(
+            ArtifactStore::open(&root, metadata.id)
+                .unwrap()
+                .final_patch_path()
+                .exists()
+        );
+    }
+
+    #[test]
+    fn checkout_gate_deleted_unrelated_checkout_does_not_block_migration() {
+        let (_temp, root) = temp_git_repo();
+        let other = tempfile::tempdir().unwrap();
+        let (store, mut metadata) =
+            completed_delivery_reconciliation_fixture(&root, TaskStatus::CompletedPendingDelivery);
+        metadata.target = Utf8PathBuf::from_path_buf(other.path().join("deleted")).unwrap();
+        store.replace_metadata(&metadata).unwrap();
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+    }
+
+    #[test]
+    fn checkout_gate_deliberate_cancel_survives_reconciliation_and_retry_blocks_again() {
+        let (_temp, root) = temp_git_repo();
+        let (_, metadata) =
+            completed_delivery_reconciliation_fixture(&root, TaskStatus::CompletedPendingDelivery);
+        let queue = QueueStore::new(root.clone());
+        let item = enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR)
+            .unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        queue.cancel_item(item).unwrap();
+        assert_eq!(
+            reconcile_pending_task_deliveries(&root).unwrap().enqueued,
+            0
+        );
+        crate::checkout_gate::check(&root, &root, None).unwrap();
+        assert!(enqueue_task_delivery_from_metadata(&root, &metadata, "final").is_err());
+        let replacement = enqueue_task_commit(&root, metadata.id, "final").unwrap();
+        assert!(queue.retry_item(item).is_err());
+        queue.cancel_item(item).unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        queue.cancel_item(replacement).unwrap();
+        queue.retry_item(item).unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+    }
+
     #[test]
     fn reconcile_pending_delivery_with_cancelled_item_reenqueues_delivery() {
         let (_temp, root) = temp_git_repo();
@@ -9058,6 +9338,7 @@ mod tests {
         later.created_at = now + time::Duration::seconds(10);
         later.updated_at = later.created_at;
         store.write_item(&later).unwrap();
+        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
 
         let report =
             QueueExecutor::new(root.clone(), commit_message_adapters("Deliver task", None))
@@ -9071,6 +9352,7 @@ mod tests {
 
         assert_eq!(report.processed, 2);
         assert_eq!(report.blocked.unwrap().phase, QueuePhase::Pushing);
+        crate::checkout_gate::check(&root, &root, None).unwrap();
         let items = QueueStore::new(root).list_items().unwrap();
         assert!(matches!(items[0].kind, QueueItemKind::TaskDelivery { .. }));
         assert!(matches!(
@@ -9476,6 +9758,7 @@ mod tests {
         assert!(report.blocked.is_none());
         let delivered = store.read_metadata().unwrap();
         assert_eq!(delivered.status, TaskStatus::Completed);
+        crate::checkout_gate::check(&root, &root, None).unwrap();
         let commit = delivered.git_commit.as_ref().expect("task branch commit");
         let branch = commit.branch.as_ref().expect("task branch name");
         assert_eq!(
@@ -9592,6 +9875,11 @@ mod tests {
         commit_readme(&root, "later local change\n", "Keep local");
         run_git_checked_at(&root, ["checkout", "-b", "other-branch"]).unwrap();
         run_git_checked_at(&root, ["config", "remote.pushDefault", "other-remote"]).unwrap();
+        let mut retry = task_store.read_metadata().unwrap();
+        crate::task_runner::archive_previous_delivery(&task_store, &mut retry).unwrap();
+        task_store
+            .set_task_status(&mut retry, TaskStatus::Running)
+            .unwrap();
         store.retry_item(push_id).unwrap();
 
         let retry_report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
@@ -13326,6 +13614,7 @@ mod tests {
         assert_eq!(payloads.len(), 1);
         let payload = &payloads[0];
         assert_eq!(payload.repo, repo_slug("target-owner/target-repo"));
+        crate::checkout_gate::check(&root, &root, None).unwrap();
         assert_eq!(payload.head, "forgra/task-payload");
         assert_eq!(payload.base, "main");
         assert_eq!(payload.title, "Apply payload PR");

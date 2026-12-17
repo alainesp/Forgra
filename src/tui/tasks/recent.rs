@@ -132,6 +132,7 @@ fn recover_orphaned_running_tasks(
     }
 
     let mut recovered = 0;
+    let mut queue_items = None;
     for entry in fs::read_dir(&tasks_dir).with_context(|| format!("reading {tasks_dir}"))? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -164,6 +165,12 @@ fn recover_orphaned_running_tasks(
             if metadata.status != TaskStatus::Running {
                 continue;
             }
+            let items = match &queue_items {
+                Some(items) => items,
+                None => queue_items
+                    .insert(crate::queue::QueueStore::new(base.to_owned()).list_items_for_drain()?),
+            };
+            crate::checkout_gate::reconcile(base, &metadata, items)?;
             mark_task_interrupted_on_startup(&mut metadata);
             store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
             preserve_tui_launch_manifest_for_recovered_task(&task_dir)?;

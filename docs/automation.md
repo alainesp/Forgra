@@ -155,3 +155,7 @@ Failures are explicit:
 - Storage, coordination, and durable-write failures stop the cycle. If execution encounters one, the operator keeps the manifest for recovery, waits for already-started siblings, and skips all later batches and queue draining.
 
 Use `automation status`, task metadata, queue state, and connector state together when diagnosing a missed or repeated launch. Public command side effects are summarized in [CLI](cli.md).
+
+## Deferred Git launches
+
+A checkout waiting for Git delivery skips new fires without consuming their keys. Already prepared launches keep their manifests and fire reservations. The operator reports the wait and continues draining the queue. It rechecks eligibility on the next cycle or the next `--once` invocation.

@@ -235,6 +235,12 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock(
         Some(lock) => lock,
         None => store.acquire_execution_lock().context(LaunchStorageError)?,
     };
+    // A confirmed stop can withdraw a launch while the worker waits for ownership.
+    let saved = read_tui_launch_manifest(store.root()).context(LaunchStorageError)?;
+    anyhow::ensure!(
+        serde_json::to_value(&saved)? == serde_json::to_value(&manifest)?,
+        "launch manifest changed before execution for {task_id}"
+    );
     let metadata = store.read_metadata().context(LaunchStorageError)?;
     if metadata.status == TaskStatus::Blocked {
         return Ok(TaskOutcome::from_store(&store, &metadata));
@@ -268,7 +274,11 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock(
         }
         // Cleanup consumes the launch manifest. A storage failure may have
         // interrupted a metadata transition, so keep it available for retry.
-        Err(error) if error.is::<LaunchStorageError>() => Err(error),
+        Err(error)
+            if error.is::<LaunchStorageError>() || error.is::<crate::checkout_gate::Deferred>() =>
+        {
+            Err(error)
+        }
         Err(error) => {
             if let Err(cleanup_error) = cleanup_failed_tui_launch(&base, task_id) {
                 return Err(error)

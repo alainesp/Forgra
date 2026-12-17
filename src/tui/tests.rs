@@ -1669,6 +1669,120 @@ fn dashboard_serial_blocked_active_task_appears_under_queued() {
 }
 
 #[test]
+fn checkout_gate_abort_during_admission_records_explicit_stop() {
+    let (_temp, root) = temp_git_root();
+    let task = queued_recent_task(&root, "recovery", OffsetDateTime::UNIX_EPOCH);
+    let store = ArtifactStore::open(&root, task.metadata.id).unwrap();
+    super::scheduler::write_tui_launch_manifest(
+        store.root(),
+        &super::scheduler::TuiLaunchManifest::resume_workflow(TaskOptions::default()),
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    let (key, _) = seed_active_task_tab(&mut app, "recovery");
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.task_id = Some(task.metadata.id);
+    active.task_dir = Some(task.task_dir);
+    active.phase = super::ActiveTaskPhase::Queued;
+    active.live_answer_sender = Some(tokio::sync::mpsc::unbounded_channel().0);
+    app.stop_queued_run(key).unwrap();
+    let active = app.active_tasks.get(&key).unwrap();
+    assert!(active.stop_requested);
+    assert!(active.cancellation_token.is_cancelled());
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Deferred {
+        task_key: key,
+        reason: "Waiting for Git commit".into(),
+    }));
+    assert!(!app.active_tasks.contains_key(&key));
+    assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
+    assert!(!crate::launch_manifest::tui_launch_manifest_path(store.root()).exists());
+}
+
+#[test]
+fn checkout_gate_group_dashboard_resume_preserves_cli_recovery() {
+    let (_temp, root) = temp_git_root();
+    let mut task = queued_recent_task(&root, "group", OffsetDateTime::UNIX_EPOCH);
+    task.metadata.status = TaskStatus::Stopped;
+    task.metadata.kind = TaskKind::SubtaskGroup {
+        title: "group".into(),
+    };
+    let store = ArtifactStore::open(&root, task.metadata.id).unwrap();
+    store.replace_metadata(&task.metadata).unwrap();
+    let (mut app, tx, _) = test_app_with_channels(root);
+    assert!(app.launch_resume_task(task.metadata.id, &tx).is_err());
+    assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
+}
+
+#[test]
+fn checkout_gate_confirmed_stop_removes_hydrated_blocker() {
+    let (_temp, root) = temp_git_root();
+    let task = queued_recent_task(&root, "recovery", OffsetDateTime::UNIX_EPOCH);
+    crate::checkout_gate::register(&root, &task.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let (key, _) = seed_active_task_tab(&mut app, "recovery");
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.task_id = Some(task.metadata.id);
+    active.phase = super::ActiveTaskPhase::Queued;
+    app.execute_confirmed(ConfirmAction::StopBlocker(task.metadata.id), &tx, &logs)
+        .unwrap();
+    assert!(!app.active_tasks.contains_key(&key));
+}
+
+#[test]
+fn checkout_gate_startup_preserves_running_rework_before_interruption() {
+    let (_temp, root) = temp_git_root();
+    let mut task = queued_recent_task(&root, "rework", OffsetDateTime::UNIX_EPOCH);
+    task.metadata.status = TaskStatus::Running;
+    write_json(task_metadata_path(&task.task_dir), &task.metadata).unwrap();
+    write_task_delivery_queue_item(&root, task.metadata.id, QueueItemStatus::Reworked);
+    assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
+    assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+}
+
+#[test]
+fn checkout_gate_idle_stop_requires_confirmation_in_saved_task_output() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let task = queued_recent_task(&root, "idle blocker", OffsetDateTime::UNIX_EPOCH);
+    let id = task.metadata.id;
+    crate::checkout_gate::register(&root, &task.metadata).unwrap();
+    app.recent_tasks = vec![task];
+    app.open_task_tab(id);
+    let tab = app.active_pane_tab_id().unwrap();
+    app.handle_task_output_key(tab, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    let (_, action) = app.confirmation.take().expect("stop confirmation");
+    assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+    app.execute_confirmed(action, &tx, &logs).unwrap();
+    crate::checkout_gate::check(&root, &root, None).unwrap();
+    assert_eq!(
+        ArtifactStore::open(&root, id)
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .status,
+        TaskStatus::Stopped
+    );
+}
+
+#[test]
+fn checkout_gate_cold_and_warm_dashboard_uses_projected_wait() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let task = dashboard_recent_task(&root, "checkout wait", TaskStatus::Queued);
+    app.dashboard_task_projections
+        .entry(task.metadata.id)
+        .or_default()
+        .git_wait = Some("Waiting for Git commit abc (workspace)".to_owned());
+    app.recent_tasks = vec![task];
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let buffer = render_to_buffer(&mut app, 180, 34);
+        assert!(buffer_to_text(&buffer).contains("Waiting for Git commit abc"));
+    }
+}
+
+#[test]
 fn dashboard_dependency_waiting_task_appears_under_queued() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -16391,10 +16505,12 @@ async fn dashboard_resume_git_conflict_blocked_run_enqueues_without_confirmation
 }
 
 #[tokio::test]
-async fn dashboard_resume_stale_head_blocked_run_resets_step_before_queueing() {
+async fn dashboard_resume_stale_head_blocked_run_resets_step_after_admission() {
     let (_temp, root) = temp_root();
     let run = stale_head_blocked_task(&root);
     let task_id = run.metadata.id;
+    init_git_repo(&root);
+    let blocked = run.metadata.step("review").unwrap().clone();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
     app.recent_tasks = vec![run];
@@ -16420,6 +16536,14 @@ async fn dashboard_resume_stale_head_blocked_run_resets_step_before_queueing() {
     assert_eq!(active.tab_id, None);
     let store = ArtifactStore::open(&root, task_id).unwrap();
     let metadata = store.read_metadata().unwrap();
+    let queued = metadata.step("review").unwrap();
+    assert_eq!(queued.status, StepStatus::Blocked);
+    assert_eq!(queued.error, blocked.error);
+    assert_eq!(queued.artifact, blocked.artifact);
+    crate::checkout_gate::admit(&store, &metadata, &TaskControl::default()).unwrap();
+    let graph = metadata.graph.clone().unwrap();
+    let mut metadata = metadata;
+    crate::task_runner::prepare_blocked_resume_rework(&store, &mut metadata, &graph).unwrap();
     assert_eq!(metadata.status, TaskStatus::Queued);
     let review = metadata.step("review").unwrap();
     assert_eq!(review.status, StepStatus::Pending);
@@ -16432,10 +16556,12 @@ async fn dashboard_resume_stale_head_blocked_run_resets_step_before_queueing() {
 }
 
 #[tokio::test]
-async fn dashboard_resume_lifecycle_refresh_scope_blocked_run_resets_step_before_queueing() {
+async fn dashboard_resume_lifecycle_refresh_scope_blocked_run_resets_step_after_admission() {
     let (_temp, root) = temp_root();
     let run = lifecycle_refresh_scope_blocked_task(&root);
     let task_id = run.metadata.id;
+    init_git_repo(&root);
+    let blocked = run.metadata.step("tests").unwrap().clone();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
     app.recent_tasks = vec![run];
@@ -16462,6 +16588,14 @@ async fn dashboard_resume_lifecycle_refresh_scope_blocked_run_resets_step_before
     assert_eq!(active.tab_id, None);
     let store = ArtifactStore::open(&root, task_id).unwrap();
     let metadata = store.read_metadata().unwrap();
+    let queued = metadata.step("tests").unwrap();
+    assert_eq!(queued.status, StepStatus::Blocked);
+    assert_eq!(queued.error, blocked.error);
+    assert_eq!(queued.artifact, blocked.artifact);
+    crate::checkout_gate::admit(&store, &metadata, &TaskControl::default()).unwrap();
+    let graph = metadata.graph.clone().unwrap();
+    let mut metadata = metadata;
+    crate::task_runner::prepare_blocked_resume_rework(&store, &mut metadata, &graph).unwrap();
     assert_eq!(metadata.status, TaskStatus::Queued);
     let implement = metadata.step("implement").unwrap();
     assert_eq!(implement.status, StepStatus::Completed);
@@ -16488,10 +16622,12 @@ async fn dashboard_resume_lifecycle_refresh_scope_blocked_run_resets_step_before
 }
 
 #[tokio::test]
-async fn dashboard_resume_live_answer_channel_closed_blocked_run_resets_step_before_queueing() {
+async fn dashboard_resume_live_answer_channel_closed_blocked_run_resets_step_after_admission() {
     let (_temp, root) = temp_root();
     let run = live_answer_channel_closed_blocked_task(&root);
     let task_id = run.metadata.id;
+    init_git_repo(&root);
+    let blocked = run.metadata.step("plan").unwrap().clone();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
     app.recent_tasks = vec![run];
@@ -16518,6 +16654,14 @@ async fn dashboard_resume_live_answer_channel_closed_blocked_run_resets_step_bef
     assert_eq!(active.tab_id, None);
     let store = ArtifactStore::open(&root, task_id).unwrap();
     let metadata = store.read_metadata().unwrap();
+    let queued = metadata.step("plan").unwrap();
+    assert_eq!(queued.status, StepStatus::Blocked);
+    assert_eq!(queued.error, blocked.error);
+    assert_eq!(queued.artifact, blocked.artifact);
+    crate::checkout_gate::admit(&store, &metadata, &TaskControl::default()).unwrap();
+    let graph = metadata.graph.clone().unwrap();
+    let mut metadata = metadata;
+    crate::task_runner::prepare_blocked_resume_rework(&store, &mut metadata, &graph).unwrap();
     assert_eq!(metadata.status, TaskStatus::Queued);
     let plan = metadata.step("plan").unwrap();
     assert_eq!(plan.status, StepStatus::Pending);
@@ -18779,7 +18923,7 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
         .iter()
         .next()
         .expect("composer launched task");
-    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
+    assert_admission_pending(active);
     // Drive the launched task's artifact writes synchronously, before yielding to the worker.
     let mut metadata = read_active_task_metadata(active);
     let store = ArtifactStore::open(&root, metadata.id).unwrap();
@@ -26234,6 +26378,12 @@ fn run_dashboard_max_age_config_defaults_parses_and_validates() {
     assert!(parse_tui_config(r#"{"tasks":{"dashboard_max_age_hours":169}}"#).is_err());
 }
 
+fn assert_admission_pending(active: &ActiveTask) {
+    // No worker has had a chance to emit Started on this current-thread runtime.
+    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Queued);
+    assert!(active.live_answer_sender.is_some());
+}
+
 #[test]
 fn scheduler_counts_running_slots_and_promotes_queued_fifo() {
     let (_temp, root) = temp_root();
@@ -26394,7 +26544,7 @@ async fn scheduler_blocked_task_releases_single_slot_and_requires_explicit_recov
             matches!(&app.tab_by_id(tab_id).unwrap().kind, MainTabKind::Task(tab) if tab.task_id == id)
         );
         let next_key = app.active_task_key_for_task_id(next.metadata.id).unwrap();
-        assert_eq!(app.active_tasks[&next_key].phase, ActiveTaskPhase::Running);
+        assert_admission_pending(&app.active_tasks[&next_key]);
 
         if before_execution {
             // Older tasks stored only the dependency ID and Blocked status.
@@ -26514,10 +26664,7 @@ async fn scheduler_starts_mutating_task_while_another_mutating_task_runs() {
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&candidate_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&candidate_key]);
     let metadata = ArtifactStore::open(&root, candidate.metadata.id)
         .unwrap()
         .read_metadata()
@@ -26596,10 +26743,7 @@ async fn scheduler_limit_risk_prompts_before_start_and_continue_starts() {
 
     assert!(!app.execute_confirmed(action, &app_tx, &log_tx).unwrap());
 
-    assert_eq!(
-        app.active_tasks[&candidate_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&candidate_key]);
     assert!(app.active_tasks[&candidate_key].limit_risk_accepted);
     assert!(
         app.active_tasks[&candidate_key]
@@ -26974,10 +27118,7 @@ async fn scheduler_limit_risk_expired_cache_does_not_prompt() {
     app.try_start_queued_tasks(&app_tx);
 
     assert!(app.confirmation.is_none());
-    assert_eq!(
-        app.active_tasks[&candidate_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&candidate_key]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -27033,10 +27174,7 @@ async fn scheduler_limit_risk_live_estimates_override_cached_estimates() {
     app.try_start_queued_tasks(&app_tx);
 
     assert!(app.confirmation.is_none());
-    assert_eq!(
-        app.active_tasks[&candidate_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&candidate_key]);
 }
 
 #[test]
@@ -27354,7 +27492,7 @@ async fn redraw_recovery_defers_workflow_and_delivery_starts() {
     app.set_display_unavailable(false);
     app.try_start_queued_tasks(&tx);
     app.start_queue_worker_if_needed(&tx);
-    assert_eq!(app.active_tasks[&key].phase, ActiveTaskPhase::Running);
+    assert_admission_pending(&app.active_tasks[&key]);
     assert!(app.queue_worker_active);
 }
 
@@ -27411,10 +27549,7 @@ async fn scheduler_missing_cached_limits_do_not_block_start() {
     app.try_start_queued_tasks(&app_tx);
 
     assert!(app.confirmation.is_none());
-    assert_eq!(
-        app.active_tasks[&candidate_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&candidate_key]);
 }
 
 #[test]
@@ -27599,7 +27734,7 @@ async fn scheduler_startup_restore_keeps_newly_unblocked_waiting_task_ahead_of_l
     let active = app.active_tasks.values().next().unwrap();
     assert_eq!(active.task_id, Some(waiting.metadata.id));
     assert_ne!(active.task_id, Some(normal.metadata.id));
-    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
+    assert_admission_pending(active);
     let waiting_metadata: TaskMetadata = read_json(task_metadata_path(&waiting.task_dir)).unwrap();
     assert_eq!(waiting_metadata.status, TaskStatus::Queued);
 }
@@ -27707,7 +27842,7 @@ async fn scheduler_live_hydration_keeps_newly_unblocked_waiting_task_ahead_of_la
     let active = app.active_tasks.values().next().unwrap();
     assert_eq!(active.task_id, Some(waiting.metadata.id));
     assert_ne!(active.task_id, Some(normal.metadata.id));
-    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
+    assert_admission_pending(active);
     let waiting_metadata: TaskMetadata = read_json(task_metadata_path(&waiting.task_dir)).unwrap();
     assert_eq!(waiting_metadata.status, TaskStatus::Queued);
 }
@@ -27876,10 +28011,7 @@ async fn scheduler_starts_serial_only_when_no_run_is_active() {
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&serial_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&serial_key]);
     assert_eq!(
         app.active_tasks[&normal_key].phase,
         super::scheduler::ActiveTaskPhase::Queued
@@ -27936,10 +28068,7 @@ async fn scheduler_multiple_serial_tasks_execute_one_at_a_time() {
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&first_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&first_key]);
     assert_eq!(
         app.active_tasks[&second_key].phase,
         super::scheduler::ActiveTaskPhase::Queued
@@ -28101,10 +28230,7 @@ async fn scheduler_serial_starts_after_predecessor_apply_queue_succeeds() {
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&serial_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&serial_key]);
 }
 
 #[test]
@@ -28183,10 +28309,7 @@ async fn scheduler_serial_starts_after_predecessor_reaches_applied() {
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&serial_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&serial_key]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -28213,10 +28336,7 @@ async fn scheduler_serial_does_not_wait_for_completed_noop_predecessor() {
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&serial_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&serial_key]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -28263,10 +28383,7 @@ async fn scheduler_serial_waits_through_queue_rework_until_predecessor_applies()
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&predecessor_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&predecessor_key]);
     assert_eq!(
         app.active_tasks[&serial_key].phase,
         super::scheduler::ActiveTaskPhase::Queued
@@ -28279,10 +28396,7 @@ async fn scheduler_serial_waits_through_queue_rework_until_predecessor_applies()
 
     app.try_start_queued_tasks(&app_tx);
 
-    assert_eq!(
-        app.active_tasks[&serial_key].phase,
-        super::scheduler::ActiveTaskPhase::Running
-    );
+    assert_admission_pending(&app.active_tasks[&serial_key]);
 }
 
 #[test]
@@ -42999,7 +43113,7 @@ async fn for_each_hydrates_next_durable_item_after_active_item_finishes() {
         for_each_item_text(&read_active_task_metadata(active)),
         Some("second")
     );
-    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
+    assert_admission_pending(active);
 }
 
 #[test]
@@ -43424,6 +43538,29 @@ fn pending_quit_exits_after_abort_timeout() {
 
     assert!(!app.pending_quit_should_exit(pending.deadline - Duration::from_millis(1)));
     assert!(app.pending_quit_should_exit(pending.deadline));
+}
+
+#[test]
+fn checkout_gate_signal_shutdown_preserves_waiting_owner() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    let mut app = test_app(root.clone());
+    let id = uuid::Uuid::new_v4();
+    write_task_with_id(&root, id, "approval", TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    crate::checkout_gate::register(&root, &metadata).unwrap();
+    let (key, _) = seed_active_task_tab(&mut app, "approval");
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.task_id = Some(id);
+    active.task_dir = Some(task_root(&root, id));
+    active.live_answer_sender = None;
+    app.begin_signal_shutdown(Instant::now(), false);
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+    assert!(crate::checkout_gate::owns(&root, &metadata).unwrap());
 }
 
 #[test]
@@ -53561,7 +53698,7 @@ async fn queue_finished_reworked_tasks_enqueue_resume_and_start_when_slots_avail
 
     let active = restarted.active_tasks.values().next().unwrap();
     assert_eq!(active.task_id, Some(task_id));
-    assert_eq!(active.phase, super::scheduler::ActiveTaskPhase::Running);
+    assert_admission_pending(active);
 }
 
 #[test]
@@ -66021,6 +66158,7 @@ fn test_queue_item(label: &str) -> QueueItem {
         generated_commit_message: None,
         task_delivery_rehearsal: None,
         conflict_resolution: None,
+        cancelled_by_user: false,
         ai_conflict_recovery_attempted: false,
         ai_conflict_recovery_conflicted_paths: Vec::new(),
         error: None,

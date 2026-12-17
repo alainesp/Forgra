@@ -235,8 +235,7 @@ pub(super) fn finish_without_execution(
         .transpose()?;
     metadata.worktree_recovery = None;
     metadata.worktree_recovery_error = None;
-    let status = graph_completion_status(graph, store, metadata);
-    store.set_task_status(metadata, status)?;
+    publish_completion(graph, store, metadata)?;
     if let Some(directory) = directory {
         remove_snapshot(store, &directory, repo)?;
     }

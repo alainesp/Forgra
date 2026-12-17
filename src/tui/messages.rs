@@ -58,6 +58,10 @@ pub(super) enum TuiProjectionMessage {
 }
 
 pub(super) enum TuiTaskMessage {
+    Deferred {
+        task_key: TaskKey,
+        reason: String,
+    },
     Event {
         task_key: TaskKey,
         event: TaskEvent,
@@ -188,7 +192,9 @@ impl TuiMessage {
 impl TuiTaskMessage {
     fn effects(&self) -> TuiMessageEffects {
         match self {
-            Self::Finished { .. } => TuiMessageEffects::redraw_and_check_work_queues(),
+            Self::Deferred { .. } | Self::Finished { .. } => {
+                TuiMessageEffects::redraw_and_check_work_queues()
+            }
             Self::Event { event, .. } => task_event_message_effects(event),
             Self::Events { events, .. } => {
                 events
@@ -347,6 +353,32 @@ impl TuiApp {
         let finished = matches!(message, TuiTaskMessage::Finished { .. });
         self.dashboard_frame_cache.clear();
         match message {
+            TuiTaskMessage::Deferred { task_key, reason } => {
+                if let Some(active) = self.active_tasks.get_mut(&task_key)
+                    && active.stop_requested
+                {
+                    let id = active.task_id;
+                    active.live_answer_sender = None;
+                    active.phase = ActiveTaskPhase::Queued;
+                    if let Err(error) = self.stop_queued_run(task_key) {
+                        self.error_message = Some(format!("{error:#}"));
+                    } else if let Some(id) = id {
+                        self.replace_active_task_tab(task_key, id);
+                    }
+                    self.request_workflow_refresh(true);
+                    return;
+                }
+                if let Some(active) = self.active_tasks.remove(&task_key)
+                    && let Some(id) = active.task_id
+                {
+                    self.replace_active_task_tab(task_key, id);
+                    if let Some(p) = self.dashboard_task_projections.get_mut(&id) {
+                        p.git_wait = Some(reason.clone());
+                    }
+                }
+                self.status_message = Some(reason);
+                self.request_workflow_refresh(true);
+            }
             TuiTaskMessage::Event { task_key, event } => {
                 self.handle_task_event(task_key, event);
             }
@@ -359,6 +391,16 @@ impl TuiApp {
                 task_key,
                 result: Ok(outcome),
             } => {
+                if outcome.status == TaskStatus::Stopped
+                    && self
+                        .active_tasks
+                        .get(&task_key)
+                        .is_some_and(|a| a.stop_requested)
+                    && let Err(error) =
+                        crate::checkout_gate::stop_if_owner(&self.state_dir, outcome.task_id)
+                {
+                    self.error_message = Some(format!("{error:#}"));
+                }
                 if outcome.status == TaskStatus::WaitingForUser {
                     if let Some(active) = self.active_tasks.get_mut(&task_key) {
                         active.worker_exited = true;

@@ -253,3 +253,7 @@ Lifecycle replay conflicts, stale-target races, failed tests, and policy violati
 Step automation (`manual` or `auto`) controls checkpoints inside a workflow. The automation operator is a separate launcher.
 
 For each automation fire, the operator prepares a normal durable task, writes its launch manifest and automation source metadata, and then invokes the same task runner. Task execution still ends at the queue boundary. After launch evaluation, the operator reconciles task delivery and drains the shared queue through the normal safety path; trigger evaluation never writes the target checkout directly. Locks, fire keys, prepared-launch recovery, concurrency, and reset behavior are canonical in [Automation](automation.md).
+
+## Checkout admission
+
+After dependencies clear, Forgra checks the target working tree before starting or resuming a workflow, including Ask. A task entering its final Git step pauses new starts on that checkout. A workflow without Git registers its nonempty final patch before delivery. Grouped children finish against their parent’s aggregate delivery. Running work continues. Each blocker can resume or rework, and ordinary starts wait for every blocker to clear. Explicit dependencies still apply.

@@ -370,8 +370,12 @@ impl TuiApp {
                 animation_frame: render.has_running_commands.then_some(animation_frame),
                 ..key
             };
-            let (text, semantic_header_lines) =
-                wrap_artifact_preview(&render.text, &render.semantic_header_lines, area.width);
+            let (text, semantic_header_lines) = wrap_artifact_preview(
+                &render.text,
+                &render.semantic_header_lines,
+                &render.messages,
+                area.width,
+            );
             let line_count = text.lines.len();
             self.task_artifact_preview_cache.insert(
                 tab_id,
@@ -455,8 +459,12 @@ impl TuiApp {
                 animation_frame: rendered.has_running_commands.then_some(animation_frame),
                 ..key
             };
-            let (text, header_lines) =
-                wrap_artifact_preview(&rendered.text, &rendered.header_lines, viewport_width);
+            let (text, header_lines) = wrap_artifact_preview(
+                &rendered.text,
+                &rendered.header_lines,
+                &rendered.messages,
+                viewport_width,
+            );
             let rebuild_count = active.semantic_transcript.next_render_cache_rebuild_count();
             active
                 .semantic_transcript

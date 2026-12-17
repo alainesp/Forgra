@@ -137,14 +137,18 @@ impl<'a> Call<'a> {
             || (method.ends_with("outputDelta") && (method, name) == previous)
     }
 
+    fn recorded_command(&self) -> Option<&str> {
+        self.records
+            .iter()
+            .find_map(|record| record.command())
+            .or_else(|| self.approval.and_then(TranscriptEvent::command))
+    }
+
     fn push_details(&self, lines: &mut Vec<Line<'static>>, palette: ThemePalette) {
         let start = lines.len();
         let (method, name) = labels(self.records[0]);
         let title = self
-            .records
-            .iter()
-            .find_map(|record| record.command())
-            .or_else(|| self.approval.and_then(TranscriptEvent::command))
+            .recorded_command()
             .unwrap_or(if name.is_empty() { method } else { name });
         lines.extend(title.lines().map(|line| Line::raw(line.to_owned())));
         let mut output = String::new();
@@ -445,10 +449,171 @@ fn marker(mode: IconMode, open: bool) -> &'static str {
     }
 }
 
+// Split only at unquoted shell operators. Keep Windows path separators intact.
+fn executable_names(command: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut quote = None;
+    let mut word = String::new();
+    let mut args = false;
+    let mut chars = command.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' | '`'
+                if quote != Some('\'')
+                    && chars
+                        .peek()
+                        .is_some_and(|c| matches!(c, '\'' | '"' | ';' | '&' | '|' | ' ')) =>
+            {
+                let escaped = chars.next()?;
+                if !args {
+                    word.push(escaped);
+                }
+            }
+            c if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '<' if quote.is_none() && chars.peek() == Some(&'<') => return None,
+            '>' | '<' if quote.is_none() && args => {
+                // A descriptor redirect such as 2>&1 does not start a new command.
+                chars.next_if_eq(&'&');
+            }
+            '&' if quote.is_none()
+                && word.is_empty()
+                && chars.peek().is_some_and(|c| c.is_whitespace()) => {}
+            ';' | '|' | '&' | '\n' if quote.is_none() => {
+                if matches!(ch, '|' | '&') {
+                    chars.next_if_eq(&ch);
+                }
+                if word.is_empty() && ch == '\n' {
+                    continue;
+                }
+                // Three visible slots and one sentinel for an omitted chain.
+                let name = executable(&word)?;
+                if names.len() < 4 {
+                    names.push(name);
+                }
+                word.clear();
+                args = false;
+            }
+            c if quote.is_none() && c.is_whitespace() => args |= !word.is_empty(),
+            '#' if quote.is_none() => break,
+            _ if !args => word.push(ch),
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    names.push(executable(&word)?);
+    Some(names)
+}
+
+#[test]
+fn recorded_executables_require_unambiguous_names() {
+    assert_eq!(
+        executable_names(r#"& 'C:\local tools\git.exe' "a; b" | rg 'a || b'; cargo build"#)
+            .unwrap(),
+        ["git.exe", "rg", "cargo"]
+    );
+    assert_eq!(
+        executable_names("cargo check 2>&1 && git status").unwrap(),
+        ["cargo", "git"]
+    );
+    assert_eq!(
+        executable_names("echo '<<PY' && git").unwrap(),
+        ["echo", "git"]
+    );
+    for command in [
+        "python <<'PY'\nhello = 1\nPY",
+        "for x in a b; do echo $x; done",
+        "git && if test -f file; then cargo; fi",
+        "",
+        "$tool --flag",
+        "VAR=value git",
+        "git 'unfinished",
+        "git &&",
+        "tool | | grep",
+    ] {
+        assert!(executable_names(command).is_none(), "{command}");
+    }
+}
+
+fn executable(word: &str) -> Option<String> {
+    if matches!(
+        word,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "in"
+            | "select"
+            | "function"
+    ) {
+        return None;
+    }
+    let name = word.rsplit(['/', '\\']).next()?;
+    (!word.contains(['$', '=', '<', '>', '(', ')', '{', '}', '`'])
+        && !word.starts_with('-')
+        && name.chars().next()?.is_alphanumeric()
+        && !name.chars().any(char::is_control))
+    .then(|| name.to_owned())
+}
+
+fn running_names(running: &[&Call], mode: IconMode, budget: usize) -> String {
+    let (arrow, more) = if mode == IconMode::Ascii {
+        (" -> ", "...")
+    } else {
+        (" → ", "…")
+    };
+    let mut spare = 3usize.saturating_sub(running.len());
+    let mut groups = Vec::new();
+    let mut expanded = None;
+    for call in running.iter().take(3) {
+        let names = call
+            .recorded_command()
+            .filter(|_| call.category == "command")
+            .and_then(|command| executable_names(&normalize_shell_command_display(command)));
+        let Some(names) = names else {
+            if running.len() > 1 {
+                groups.push(call.category.to_owned());
+            }
+            continue;
+        };
+        let count = names.len().min(1 + spare);
+        // With two calls only one chain can use the third slot.
+        if running.len() == 2 && count > 1 {
+            expanded = Some((groups.len(), format!("{}{more}", names[0])));
+        }
+        spare -= count - 1;
+        let mut group = names[..count].join(arrow);
+        if count < names.len() {
+            group.push_str(more);
+        }
+        groups.push(group);
+    }
+    let mut result = groups.join(", ");
+    if let Some((index, compact)) = expanded
+        && display_width(&result) > budget
+    {
+        groups[index] = compact;
+        result = groups.join(", ");
+    }
+    if running.len() > 3 && !result.ends_with(more) {
+        result.push_str(more);
+    }
+    result
+}
+
 fn summary_spans(
     calls: &[Call],
     connected: bool,
-    running: Option<&Call>,
+    running: &[&Call],
     open: bool,
     width: usize,
     palette: ThemePalette,
@@ -470,20 +635,20 @@ fn summary_spans(
         (true, IconMode::Ascii) => "\\ ",
         (true, _) => "└ ",
     };
-    let prefix = running.map_or_else(
-        || format!("{indent}{} ", marker(mode, open)),
-        |call| {
-            format!(
-                "{indent}{spinner} Running {}{}{sep}",
-                if matches!(call.category, "edit" | "other tool") {
-                    "an "
-                } else {
-                    "a "
-                },
-                call.category
-            )
-        },
-    );
+    let active = !running.is_empty();
+    let icon = if active { spinner } else { marker(mode, open) };
+    let label = match running {
+        [] => String::new(),
+        [call] => {
+            let article = if matches!(call.category, "edit" | "other tool") {
+                "an"
+            } else {
+                "a"
+            };
+            format!(" Running {article} {}", call.category)
+        }
+        calls => format!(" Running {} tools", calls.len()),
+    };
     let mut full = Vec::new();
     let mut short = Vec::new();
     for (kind, abbr) in [
@@ -511,47 +676,64 @@ fn summary_spans(
         String::new()
     };
     let suffix_width = display_width(failure_sep) + display_width(&failure);
-    let title = [
+    let summary = Style::default().fg(palette.activity_summary);
+    let highlight = if active {
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        summary
+    };
+    let mut spans = Vec::new();
+    let gap = if active { sep } else { " " };
+    let prefix = format!("{indent}{icon}{label}");
+    let fixed = display_width(&prefix) + display_width(gap) + suffix_width;
+    if let Some(counts) = [
         full.join(sep),
         short.join(sep),
         format!("{} total", calls.len()),
     ]
     .into_iter()
-    .map(|counts| format!("{prefix}{counts}"))
-    .find(|s| display_width(s) + suffix_width <= width)
-    .unwrap_or_else(|| {
-        let icon = if running.is_some() {
-            spinner
-        } else {
-            marker(mode, open)
-        };
-        let compact = format!("{icon} {}", calls.len());
-        let compact_width = display_width(&compact);
+    .find(|counts| fixed + display_width(counts) <= width)
+    {
+        spans.push(Span::styled(indent, summary));
+        spans.push(Span::styled(format!("{icon}{label}"), highlight));
+        let budget = width.saturating_sub(fixed + display_width(&counts) + display_width(sep));
+        if active && budget > if mode == IconMode::Ascii { 3 } else { 1 } {
+            let names = running_names(running, mode, budget);
+            if !names.is_empty() {
+                let names = if mode == IconMode::Ascii {
+                    truncate_display_width_ascii(&names, budget)
+                } else {
+                    truncate_display_width(&names, budget)
+                };
+                spans.push(Span::styled(format!("{sep}{names}"), highlight));
+            }
+        }
+        spans.push(Span::styled(format!("{gap}{counts}{failure_sep}"), summary));
+    } else {
+        let compact_width = display_width(icon) + 1 + calls.len().to_string().len();
         let connector_width = if connected { display_width(indent) } else { 0 };
         if failures > 0 && connector_width + compact_width + suffix_width > width {
             failure_sep = " ";
             failure = format!("!{failures}");
         }
         let needed = compact_width + display_width(failure_sep) + display_width(&failure);
-        if connected && needed + connector_width <= width {
-            format!("{indent}{compact}")
-        } else if needed <= width {
-            compact
-        } else {
-            failure_sep = "";
-            if running.is_some() {
-                spinner.into()
-            } else if failures == 0 {
-                calls.len().to_string()
-            } else {
-                String::new()
+        if needed <= width {
+            if connected && needed + connector_width <= width {
+                spans.push(Span::styled(indent, summary));
             }
+            spans.push(Span::styled(icon, highlight));
+            spans.push(Span::styled(
+                format!(" {}{failure_sep}", calls.len()),
+                summary,
+            ));
+        } else if active {
+            spans.push(Span::styled(icon, highlight));
+        } else if failures == 0 {
+            spans.push(Span::styled(calls.len().to_string(), summary));
         }
-    });
-    let mut spans = vec![Span::styled(
-        format!("{title}{failure_sep}"),
-        Style::default().fg(palette.activity_summary),
-    )];
+    }
     if !failure.is_empty() {
         spans.push(Span::styled(
             failure,
@@ -574,8 +756,9 @@ pub(super) fn render_activity(
 ) -> bool {
     let mode = options.icon_mode;
     let width = options
-        .agent_markdown
-        .map_or(usize::MAX, |o| o.max_width.unwrap_or(1))
+        .viewport_width
+        .or_else(|| options.agent_markdown.and_then(|o| o.max_width))
+        .unwrap_or(usize::MAX)
         .max(1);
     let sep = if mode == IconMode::Ascii {
         " | "
@@ -586,10 +769,10 @@ pub(super) fn render_activity(
     let open = state.is_expanded(group);
     let running = calls
         .iter()
-        .rev()
-        .find(|call| call.lifecycle() == CommandLifecycle::Running);
+        .filter(|call| call.lifecycle() == CommandLifecycle::Running)
+        .collect::<Vec<_>>();
     let spinner = tui_running_status_icon(mode, options.animation_frame);
-    let spans = summary_spans(calls, connected, running, open, width, palette, options);
+    let spans = summary_spans(calls, connected, &running, open, width, palette, options);
     let mut header = |lines: &mut Vec<Line<'static>>, id, spans| {
         headers.push((lines.len(), id));
         let mut line = Line::from(truncate_spans_to_width(
@@ -615,9 +798,16 @@ pub(super) fn render_activity(
                 CommandLifecycle::Unknown => ("-", palette.muted),
             };
             let mut spans = vec![Span::styled(
-                format!("    {} {icon} ", marker(mode, expanded)),
+                format!("    {} ", marker(mode, expanded)),
                 Style::default().fg(color),
             )];
+            let icon_style = if call.lifecycle() == CommandLifecycle::Running {
+                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            spans.push(Span::styled(icon, icon_style));
+            spans.push(Span::raw(" "));
             if let Some(command) = &call.command {
                 spans.extend(command_header_spans(
                     command.lines().next().unwrap_or_default(),
@@ -645,5 +835,5 @@ pub(super) fn render_activity(
             }
         }
     }
-    running.is_some()
+    !running.is_empty()
 }

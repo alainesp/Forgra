@@ -77,6 +77,7 @@ pub(in crate::tui::tasks) fn task_transcript_replay_render(
                     .then_some((source.read_size, source.total_size)),
                 icon_mode,
                 animation_frame,
+                true,
             );
             TaskTranscriptReplayRender {
                 bytes: plain_text_terminal_bytes(&text),
@@ -123,6 +124,7 @@ fn semantic_transcript_replay_text(
     tail_sizes: Option<(u64, u64)>,
     icon_mode: IconMode,
     animation_frame: usize,
+    align_messages: bool,
 ) -> (String, bool) {
     let mut parts = Vec::new();
     if let Some((tail_size, total_size)) = tail_sizes {
@@ -135,7 +137,7 @@ fn semantic_transcript_replay_text(
     if let Some(warning) = semantic.warning {
         parts.push(warning);
     }
-    let rendered = render_semantic_transcript_with_options(
+    let mut rendered = render_semantic_transcript_with_options(
         &semantic.events,
         &TranscriptFoldState::default(),
         ThemePalette::default(),
@@ -145,6 +147,13 @@ fn semantic_transcript_replay_text(
             ..SemanticTranscriptRenderOptions::default()
         },
     );
+    if align_messages {
+        for message in rendered.messages {
+            for line in &mut rendered.text.lines[message.lines.start + 1..message.lines.end] {
+                line.spans.insert(0, Span::raw(" ".repeat(message.indent)));
+            }
+        }
+    }
     let text = rendered
         .text
         .lines
@@ -301,6 +310,7 @@ fn read_transcript_file(path: &Utf8Path) -> String {
                     .then_some((source.read_size, source.total_size)),
                 IconMode::default(),
                 0,
+                false,
             )
             .0
         }

@@ -30,6 +30,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
+    pub(super) messages: Vec<UserMessage>,
     pub(in crate::tui::tasks) text: Text<'static>,
     pub(in crate::tui::tasks) semantic_header_lines: Vec<(usize, FoldId)>,
     pub(in crate::tui::tasks) has_running_commands: bool,
@@ -85,6 +86,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     fn plain(text: Text<'static>) -> ArtifactPreviewRender {
         ArtifactPreviewRender {
             text,
+            messages: Vec::new(),
             semantic_header_lines: Vec::new(),
             has_running_commands: false,
             terminal_stream: false,
@@ -124,6 +126,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {
+                messages: rendered.messages,
                 text: rendered.text,
                 semantic_header_lines: rendered.header_lines,
                 has_running_commands: rendered.has_running_commands,
@@ -278,6 +281,10 @@ fn prepend_artifact_preview_banner(
         0,
         Line::from(Span::styled(banner, Style::default().fg(color))),
     );
+    for message in &mut render.messages {
+        message.lines.start += 1;
+        message.lines.end += 1;
+    }
     render.semantic_header_lines = render
         .semantic_header_lines
         .iter()
@@ -288,14 +295,30 @@ fn prepend_artifact_preview_banner(
 pub(in crate::tui) fn wrap_artifact_preview(
     text: &Text<'static>,
     headers: &[(usize, FoldId)],
+    messages: &[UserMessage],
     width: u16,
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
     let mut headers = headers.iter().peekable();
+    let mut messages = messages.iter().peekable();
     let mut visual_line = 0_usize;
     for (source_line, line) in text.lines.iter().enumerate() {
-        let wrapped = soft_wrap_line(line, width);
+        let wrapped =
+            if let Some(message) = messages.peek().filter(|m| m.lines.contains(&source_line)) {
+                let rows = wrap_user_preview(
+                    line,
+                    usize::from(width),
+                    message.indent,
+                    source_line == message.lines.start,
+                );
+                if source_line + 1 == message.lines.end {
+                    messages.next();
+                }
+                rows
+            } else {
+                soft_wrap_line(line, width)
+            };
         while headers
             .peek()
             .is_some_and(|(header_line, _)| *header_line == source_line)

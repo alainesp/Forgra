@@ -19285,7 +19285,12 @@ fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
         ),
     );
 
-    let text = render_to_text(&mut app, 120, 20);
+    let guarded_render = |app: &mut TuiApp| {
+        let _guard = super::guarded_fs::forbid_io();
+        render_to_text(app, 120, 20)
+    };
+    let text = guarded_render(&mut app);
+    guarded_render(&mut app);
     assert!(text.contains("1 command"), "{text}");
     assert!(!text.contains("first"), "{text}");
     let running = active_task_semantic_cache_snapshot(&app, task_key);
@@ -19304,7 +19309,7 @@ fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
         .unwrap()
         .semantic_transcript
         .update_render_cache(stale_frame_cache);
-    render_to_text(&mut app, 120, 20);
+    guarded_render(&mut app);
     let next_frame = active_task_semantic_cache_snapshot(&app, task_key);
     assert_eq!(next_frame.1, running.1 + 1);
     assert_ne!(next_frame.0.animation_frame, Some(usize::MAX));
@@ -19325,15 +19330,15 @@ fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
             },
         ),
     );
-    render_to_text(&mut app, 120, 20);
+    guarded_render(&mut app);
     let terminal = active_task_semantic_cache_snapshot(&app, task_key);
     assert_eq!(terminal.0.animation_frame, None);
-    render_to_text(&mut app, 120, 20);
+    guarded_render(&mut app);
     let reused = active_task_semantic_cache_snapshot(&app, task_key);
     assert_eq!(reused.1, terminal.1);
 
     app.icon_mode = IconMode::Ascii;
-    render_to_text(&mut app, 120, 20);
+    guarded_render(&mut app);
     let ascii = active_task_semantic_cache_snapshot(&app, task_key);
     assert_eq!(ascii.0.icon_mode, IconMode::Ascii);
     assert_eq!(ascii.1, reused.1 + 1);
@@ -20887,7 +20892,7 @@ fn artifact_preview_window_limits_large_multiline_rendering_to_visible_rows() {
             .collect::<Vec<_>>(),
     );
 
-    let (wrapped, _) = wrap_artifact_preview(&text, &[], 80);
+    let (wrapped, _) = wrap_artifact_preview(&text, &[], &[], 80);
     let window = artifact_preview_viewport_text(&wrapped, 50, 5);
     let lines = text_line_strings(&window);
 
@@ -20942,7 +20947,7 @@ fn artifact_preview_window_wraps_long_single_lines() {
     let long_line = format!("{}TAIL", "x".repeat(100));
     let text = ratatui::text::Text::from(long_line);
 
-    let (wrapped, _) = wrap_artifact_preview(&text, &[], 20);
+    let (wrapped, _) = wrap_artifact_preview(&text, &[], &[], 20);
     let window = artifact_preview_viewport_text(&wrapped, 0, 4);
     let lines = text_line_strings(&window);
 
@@ -20963,7 +20968,7 @@ fn artifact_preview_window_scrolls_by_wrapped_visual_rows() {
         ratatui::text::Line::from("second line"),
     ]);
 
-    let (wrapped, _) = wrap_artifact_preview(&text, &[], 12);
+    let (wrapped, _) = wrap_artifact_preview(&text, &[], &[], 12);
     let window = artifact_preview_viewport_text(&wrapped, 1, 2);
     let lines = text_line_strings(&window);
 
@@ -45681,8 +45686,7 @@ fn chat_draft_pending_and_recovery() {
                 for width in [100, 100, 80] {
                     let buffer = render_to_buffer(&mut app, width, 30);
                     let (x, y) = text_position(&buffer, message.lines().next().unwrap()).unwrap();
-                    let bg =
-                        blend_colors(app.palette.accent, app.palette.composer_bg, 1, 10).unwrap();
+                    let bg = user_message_background(app.palette.composer_bg);
                     assert_eq!(buffer[(x + 12, y)].bg, bg);
                     app.handle_key(
                         KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
@@ -45736,8 +45740,109 @@ fn chat_draft_pending_and_recovery() {
 }
 
 #[test]
+fn transcript_user_marker_preserves_indentation_and_tabs() {
+    use ratatui::text::Line;
+    let _guard = super::guarded_fs::forbid_io();
+    let input = "\n  first\n\tfoo";
+    let prompt = super::codex_session::prompt_with_images(input, 0);
+    assert_eq!(
+        super::codex_session::prompt_with_images(input, 1),
+        format!("{input} [1 image(s)]")
+    );
+    assert!(codex_session_answer_marker_event(1, "  \n").is_none());
+    for event in [
+        codex_session_prompt_marker_event(1, &prompt).unwrap(),
+        codex_session_answer_marker_event(1, input).unwrap(),
+    ] {
+        for width in [12, 12, 5, 1] {
+            let render = render_semantic_transcript(
+                std::slice::from_ref(&event),
+                &TranscriptFoldState::default(),
+                ThemePalette::default(),
+            );
+            let (preview, _) = wrap_artifact_preview(&render.text, &[], &render.messages, width);
+            let body = render.selectable_body(width.into());
+            let (anchor, focus) = body.select_all_positions().unwrap();
+            assert_eq!(
+                body.selected_text(super::SelectableTextRange { anchor, focus })
+                    .unwrap(),
+                format!("> {input}")
+            );
+            if width == 12 {
+                assert_eq!(preview.lines[2].to_string().trim_end(), "    foo");
+                assert_eq!(
+                    Line::from(body.rows[2].spans.clone()).to_string(),
+                    "    foo"
+                );
+                let mut start = focus;
+                start.column = 4;
+                assert_eq!(body.remap_position(&body, start), Some(start));
+                assert_eq!(
+                    body.selected_text(super::SelectableTextRange {
+                        anchor: start,
+                        focus
+                    })
+                    .unwrap(),
+                    "foo"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transcript_user_rows_reflow_and_copy_without_visual_padding() {
+    use super::SelectableTextRange;
+    let _guard = super::guarded_fs::forbid_io();
+    for (palette, shade) in [
+        (ThemePalette::default(), 33),
+        (ThemePalette::dark(), 29),
+        (ThemePalette::light(), 239),
+        (ThemePalette::high_contrast(), 12),
+    ] {
+        assert_eq!(
+            user_message_background(palette.composer_bg),
+            Color::Rgb(shade, shade, shade)
+        );
+    }
+    assert_eq!(
+        user_message_background(Color::Rgb(255, 254, 1)),
+        Color::Rgb(255, 255, 13)
+    );
+    let events = [TranscriptEvent::tool_output(
+        Some(crate::artifacts::TRANSCRIPT_HARNESS_ANSWER_METHOD.into()),
+        None,
+        "> review this long line\n>\n>   > 界nested\n",
+    )];
+    for width in [8, 8, 32, 3] {
+        let render = render_semantic_transcript(
+            &events,
+            &TranscriptFoldState::default(),
+            ThemePalette::default(),
+        );
+        let (preview, _) = wrap_artifact_preview(&render.text, &[], &render.messages, width);
+        let body = render.selectable_body(width.into());
+        let (anchor, focus) = body.select_all_positions().unwrap();
+        assert_eq!(
+            body.selected_text(SelectableTextRange { anchor, focus })
+                .unwrap(),
+            "> review this long line\n\n  > 界nested"
+        );
+        assert_eq!(preview.lines.len(), body.rows.len());
+        for (line, row) in preview.lines.iter().zip(&body.rows) {
+            assert_eq!(line.style.bg, Some(Color::Rgb(33, 33, 33)));
+            assert_eq!(line.width(), width as usize);
+            assert_eq!(line.to_string().trim_end(), row.text.trim_end());
+        }
+        if width == 8 {
+            assert_eq!(body.rows[1].text, "  this");
+        }
+    }
+}
+
+#[test]
 fn steering_wrapped_background_and_copy() {
-    use super::{SelectableTextBody, SelectableTextRange, render_selectable_text_body};
+    use super::{SelectableTextRange, render_selectable_text_body};
     use crate::acp::Delivery::*;
     let mut item = SteeringSubmission {
         id: uuid::Uuid::new_v4(),
@@ -45809,20 +45914,19 @@ fn steering_wrapped_background_and_copy() {
                         icon_mode,
                         ..Default::default()
                     },
-                )
-                .text;
-                assert_eq!(text.lines[4].spans[0].style.fg, Some(palette.accent));
-                let body = SelectableTextBody::from_exact_text(text, width);
+                );
+                assert_eq!(text.text.lines[4].spans[0].style.fg, Some(palette.accent));
+                let body = text.selectable_body(width);
                 let (anchor, focus) = body.select_all_positions().unwrap();
                 let range = SelectableTextRange { anchor, focus };
                 assert_eq!(
                     body.selected_text(range).unwrap().trim_end(),
                     format!(
-                        "> abcdefghijk\n\n> yes\n\n{marker} edit\n{marker} --api-key=[REDACTED] [2 image(s)]\n\nreply"
+                        "> abcdefghijk\n\n> yes\n\n{marker} edit\n--api-key=[REDACTED] [2 image(s)]\n\nreply"
                     )
                 );
                 let mut terminal = Terminal::new(TestBackend::new(width as u16, 24)).unwrap();
-                let bg = blend_colors(palette.accent, palette.composer_bg, 1, 10).unwrap();
+                let bg = user_message_background(palette.composer_bg);
                 for selection in [None, Some(range)] {
                     terminal
                         .draw(|frame| {

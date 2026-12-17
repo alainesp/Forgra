@@ -3919,11 +3919,11 @@ impl InteractiveLaunchOptions {
 pub(super) fn prompt_with_images(prompt: &str, count: usize) -> String {
     let text = prompt.trim();
     if count == 0 {
-        text.to_owned()
+        prompt.to_owned()
     } else if text.is_empty() || text == crate::prompt_catalog::IMAGE_ONLY_FALLBACK {
         format!("[{count} image(s)]")
     } else {
-        format!("{text} [{count} image(s)]")
+        format!("{prompt} [{count} image(s)]")
     }
 }
 
@@ -4195,12 +4195,6 @@ fn append_codex_session_failure(tab: &mut CodexSessionTab, error: &str) {
     append_codex_session_semantic_event(tab, crate::artifacts::TranscriptEvent::agent(body));
 }
 
-struct CodexSessionTranscriptText {
-    text: Text<'static>,
-    header_lines: Vec<(usize, FoldId)>,
-    has_running_commands: bool,
-}
-
 struct CodexSessionTranscriptBody {
     body: SelectableTextBody,
     header_lines: Vec<(usize, FoldId)>,
@@ -4331,7 +4325,7 @@ fn build_codex_session_transcript_body(
     icon_mode: IconMode,
     animation_frame: usize,
 ) -> CodexSessionTranscriptBody {
-    let transcript = codex_session_transcript_text(
+    let mut transcript = codex_session_transcript_text(
         tab,
         fold_state,
         palette,
@@ -4339,9 +4333,10 @@ fn build_codex_session_transcript_body(
         icon_mode,
         animation_frame,
     );
-    let body = SelectableTextBody::from_exact_text(transcript.text, usize::from(viewport_width));
-    let header_lines = transcript
-        .header_lines
+    let headers = std::mem::take(&mut transcript.header_lines);
+    let has_running_commands = transcript.has_running_commands;
+    let body = transcript.selectable_body(usize::from(viewport_width));
+    let header_lines = headers
         .into_iter()
         .flat_map(|(line, event)| {
             body.rows_for_exact_line(line)
@@ -4352,7 +4347,7 @@ fn build_codex_session_transcript_body(
     CodexSessionTranscriptBody {
         body,
         header_lines,
-        has_running_commands: transcript.has_running_commands,
+        has_running_commands,
     }
 }
 
@@ -4470,16 +4465,18 @@ fn codex_session_transcript_text(
     markdown_options: MarkdownPreviewOptions,
     icon_mode: IconMode,
     animation_frame: usize,
-) -> CodexSessionTranscriptText {
+) -> SemanticTranscriptRender {
     if tab.is_draft {
-        return CodexSessionTranscriptText {
+        return SemanticTranscriptRender {
+            messages: Vec::new(),
             text: Text::from(format!("Target: {}", tab.cwd)),
             header_lines: Vec::new(),
             has_running_commands: false,
         };
     }
     if tab.semantic_transcript.is_empty() {
-        return CodexSessionTranscriptText {
+        return SemanticTranscriptRender {
+            messages: Vec::new(),
             text: Text::from(
                 tab.transcript
                     .iter()
@@ -4492,7 +4489,7 @@ fn codex_session_transcript_text(
     }
     let overflow = tab.semantic_overflow;
     let events = conversation_events(&tab.semantic_transcript, tab.harness);
-    let render = render_semantic_at(
+    render_semantic_at(
         &events,
         fold_state,
         palette,
@@ -4508,12 +4505,7 @@ fn codex_session_transcript_text(
                     overflow.dropped_events > 0 || overflow.dropped_bytes > 0,
                 ))
         },
-    );
-    CodexSessionTranscriptText {
-        text: render.text,
-        header_lines: render.header_lines,
-        has_running_commands: render.has_running_commands,
-    }
+    )
 }
 
 pub(super) fn ensure_codex_session_turn_succeeded(turn: &Value) -> Result<()> {

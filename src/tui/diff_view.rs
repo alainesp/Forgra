@@ -3811,7 +3811,7 @@ fn blend_channel(strong: u8, base: u8, numerator: u16, inverse: u16, denominator
     ((u16::from(strong) * numerator + u16::from(base) * inverse) / denominator) as u8
 }
 
-fn color_rgb(color: Color) -> Option<(u8, u8, u8)> {
+pub(super) fn color_rgb(color: Color) -> Option<(u8, u8, u8)> {
     match color {
         Color::Reset => None,
         Color::Black => Some((0, 0, 0)),

@@ -12,6 +12,7 @@ pub(in crate::tui) struct SelectableTextBody {
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SelectableTextRow {
     background: Option<Color>,
+    tab_width: usize,
     pub(in crate::tui) spans: Vec<Span<'static>>,
     pub(in crate::tui) text: String,
     pub(in crate::tui) display_width: usize,
@@ -81,15 +82,13 @@ impl ExactTextBuilder {
         hanging_indent: Option<usize>,
     ) -> Range<usize> {
         let start = self.rows.len();
-        // A hanging indent must leave room for a double-width character.
-        let indent = hanging_indent.filter(|&indent| self.width.saturating_sub(indent) >= 2);
         for (index, line) in lines.into_iter().enumerate() {
             let source_line = self.source_lines.len();
             self.source_lines.push(line_plain_text(&line));
             self.rows.extend(wrap_line_with_source(
                 line,
                 self.width,
-                indent.map(|width| (if index == 0 { 0 } else { width }, width)),
+                hanging_indent.map(|indent| hanging_indents(self.width, indent, index == 0)),
                 |start_column, end_column| SelectableTextRowSource::Exact {
                     line: source_line,
                     start_column,
@@ -134,6 +133,7 @@ impl SelectableTextBody {
         }
         if rows.is_empty() {
             rows.push(SelectableTextRow {
+                tab_width: 0,
                 background: None,
                 spans: Vec::new(),
                 text: String::new(),
@@ -358,7 +358,9 @@ impl SelectableTextBody {
                 let prefix = substring_until_char(source_text_for_display_row(row), count);
                 result = Some(SelectableTextPosition {
                     row: index,
-                    column: row.source_text_display_start + display_width(&prefix),
+                    column: row.source_text_display_start
+                        + prefix.split('\t').map(display_width).sum::<usize>()
+                        + prefix.matches('\t').count() * row.tab_width,
                 });
             }
         }
@@ -377,6 +379,7 @@ impl SelectableTextBody {
         };
         let offset = char_offset_for_display_column(
             source_text_for_display_row(row),
+            row.tab_width,
             position
                 .column
                 .saturating_sub(row.source_text_display_start),
@@ -493,6 +496,7 @@ where
         .into_iter()
         .map(|row| SelectableTextRow {
             background,
+            tab_width: message_tab_width(width, indents),
             source: source_for_row(row.source_start_column, row.source_end_column),
             spans: row.spans,
             text: row.text,
@@ -526,13 +530,45 @@ struct SelectableWrapBreak {
     next_start: usize,
 }
 
+fn hanging_indents(width: usize, indent: usize, first: bool) -> (usize, usize) {
+    // Leave room for a double-width character even in very narrow panes.
+    let indent = if width.saturating_sub(indent) >= 2 {
+        indent
+    } else {
+        0
+    };
+    (if first { 0 } else { indent }, indent)
+}
+
+pub(super) fn wrap_user_preview(
+    line: &Line<'static>,
+    width: usize,
+    indent: usize,
+    first: bool,
+) -> Vec<Line<'static>> {
+    let indents = Some(hanging_indents(width, indent, first));
+    selectable_wrap_styled_line(line.clone(), width, indents)
+        .into_iter()
+        .map(|mut row| {
+            row.spans.push(Span::raw(
+                " ".repeat(width.saturating_sub(row.display_width)),
+            ));
+            Line::from(row.spans).style(line.style)
+        })
+        .collect()
+}
+
+fn message_tab_width(width: usize, indents: Option<(usize, usize)>) -> usize {
+    if indents.is_some() { width.min(2) } else { 0 }
+}
+
 fn selectable_wrap_styled_line(
     line: Line<'static>,
     width: usize,
     indents: Option<(usize, usize)>,
 ) -> Vec<WrappedSelectableLine> {
     let width = width.max(1);
-    let chars = selectable_wrap_chars(line);
+    let chars = selectable_wrap_chars(line, message_tab_width(width, indents));
     if chars.is_empty() {
         return vec![WrappedSelectableLine {
             spans: Vec::new(),
@@ -556,7 +592,9 @@ fn selectable_wrap_styled_line(
             first_indent
         };
         let available_width = width.saturating_sub(prefix_width).max(1);
-        let line_break = wrap_next_break(&chars, start, available_width);
+        // The marker and any typed leading spaces are part of the first word.
+        let protected = indents.map(|(first, rest)| if first == 0 { rest } else { 0 });
+        let line_break = wrap_next_break(&chars, start, available_width, protected);
         if line_break.row_end <= start && line_break.next_start <= start {
             break;
         }
@@ -575,7 +613,15 @@ fn selectable_wrap_styled_line(
     rows
 }
 
-fn selectable_wrap_chars(line: Line<'static>) -> Vec<SelectableWrapChar> {
+fn selectable_char_width(ch: char, tab_width: usize) -> usize {
+    if ch == '\t' {
+        tab_width
+    } else {
+        UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+}
+
+fn selectable_wrap_chars(line: Line<'static>, tab_width: usize) -> Vec<SelectableWrapChar> {
     let mut chars = Vec::new();
     let mut source_column = 0_usize;
     for span in line.spans {
@@ -584,7 +630,7 @@ fn selectable_wrap_chars(line: Line<'static>) -> Vec<SelectableWrapChar> {
             chars.push(SelectableWrapChar {
                 ch,
                 style,
-                width: UnicodeWidthChar::width(ch).unwrap_or(0),
+                width: selectable_char_width(ch, tab_width),
                 source_column,
             });
             source_column = source_column.saturating_add(1);
@@ -597,6 +643,7 @@ fn wrap_next_break(
     chars: &[SelectableWrapChar],
     start: usize,
     available_width: usize,
+    protected: Option<usize>,
 ) -> SelectableWrapBreak {
     let available_width = available_width.max(1);
     let mut used = 0_usize;
@@ -617,6 +664,9 @@ fn wrap_next_break(
         }
         used = used.saturating_add(char_width);
         fit_end = index.saturating_add(1);
+        if index < protected.unwrap_or(0) {
+            continue;
+        }
         if ch.is_whitespace() {
             if seen_non_whitespace {
                 last_whitespace = Some(SelectableWrapBreak {
@@ -639,6 +689,12 @@ fn wrap_next_break(
         return SelectableWrapBreak {
             row_end: chars.len(),
             next_start: chars.len(),
+        };
+    }
+    if protected.is_some() && seen_non_whitespace && chars[fit_end].ch.is_whitespace() {
+        return SelectableWrapBreak {
+            row_end: fit_end,
+            next_start: skip_whitespace(chars, fit_end),
         };
     }
     last_whitespace
@@ -677,7 +733,14 @@ fn wrapped_line_from_chars(
         display_width = display_width.saturating_add(prefix_width);
     }
     for item in chars.iter().take(end).skip(start) {
-        push_span_char(&mut spans, item.ch, item.style);
+        // Expand only the painted spans. Selection still addresses one source tab.
+        if item.ch == '\t' && item.width > 0 {
+            for _ in 0..item.width {
+                push_span_char(&mut spans, ' ', item.style);
+            }
+        } else {
+            push_span_char(&mut spans, item.ch, item.style);
+        }
         text.push(item.ch);
         display_width = display_width.saturating_add(item.width);
     }
@@ -821,11 +884,11 @@ fn line_plain_text(line: &Line<'_>) -> String {
         .collect::<String>()
 }
 
-fn char_offset_for_display_column(text: &str, display_column: usize) -> usize {
+fn char_offset_for_display_column(text: &str, tab_width: usize, display_column: usize) -> usize {
     let mut used = 0_usize;
     let mut offset = 0_usize;
     for ch in text.chars() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let char_width = selectable_char_width(ch, tab_width);
         if char_width > 0 && used.saturating_add(char_width) > display_column {
             break;
         }

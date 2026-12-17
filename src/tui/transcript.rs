@@ -129,6 +129,11 @@ impl TranscriptFoldState {
             for span in row {
                 let text = span.content.as_ref();
                 // Animated spinner frames alone are not new content.
+                if span.style.add_modifier.contains(Modifier::BOLD)
+                    && matches!(text, "◐" | "◓" | "◑" | "◒" | "-" | "\\" | "|" | "/")
+                {
+                    continue;
+                }
                 text.split_once(" Running ")
                     .map_or(text, |(_, tail)| tail)
                     .hash(&mut hash);
@@ -207,9 +212,34 @@ fn render_new_output(
 }
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
+    pub(super) messages: Vec<UserMessage>,
     pub(super) text: Text<'static>,
     pub(super) header_lines: Vec<(usize, FoldId)>,
     pub(super) has_running_commands: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UserMessage {
+    pub(super) lines: std::ops::Range<usize>,
+    pub(super) indent: usize,
+}
+
+impl SemanticTranscriptRender {
+    pub(super) fn selectable_body(self, width: usize) -> SelectableTextBody {
+        let mut builder = ExactTextBuilder::new(width);
+        let mut lines = self.text.lines.into_iter();
+        let mut start = 0;
+        for message in self.messages {
+            builder.push_block(lines.by_ref().take(message.lines.start - start), None);
+            builder.push_block(
+                lines.by_ref().take(message.lines.len()),
+                Some(message.indent),
+            );
+            start = message.lines.end;
+        }
+        builder.push_block(lines, None);
+        builder.finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -261,8 +291,7 @@ fn codex_session_user_marker_event(
     turn_generation: u64,
     body: &str,
 ) -> Option<TranscriptEvent> {
-    let body = body.trim();
-    if body.is_empty() {
+    if body.trim().is_empty() {
         return None;
     }
     Some(
@@ -339,6 +368,7 @@ fn render_blocks(
 ) -> SemanticTranscriptRender {
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
+    let mut messages = Vec::new();
     let mut has_running_commands = false;
     // Export retains every raw event, including intermediate lifecycle records.
     let blocks = match offset {
@@ -375,11 +405,17 @@ fn render_blocks(
             lines.push(Line::raw(""));
         }
         if let Some((marker, body)) = codex_session_user_marker(event, options.icon_mode) {
-            push_codex_session_user_marker_lines(&mut lines, marker, body, palette);
+            messages.push(push_user_message(&mut lines, marker, body, palette, false));
             continue;
         }
         if let Some(body) = harness_answer_quote_body(event) {
-            push_harness_answer_quote_lines(&mut lines, body, palette);
+            messages.push(push_user_message(
+                &mut lines,
+                "> ",
+                body.strip_suffix('\n').unwrap_or(body),
+                palette,
+                true,
+            ));
             continue;
         }
         if let Some(body) = semantic_overflow_marker_body(event) {
@@ -473,6 +509,7 @@ fn render_blocks(
     }
     SemanticTranscriptRender {
         text: Text::from(lines),
+        messages,
         header_lines,
         has_running_commands,
     }
@@ -508,43 +545,51 @@ fn codex_session_user_marker(
     }
 }
 
-fn push_codex_session_user_marker_lines(
+fn push_user_message(
     lines: &mut Vec<Line<'static>>,
     marker: &'static str,
     body: &str,
     palette: ThemePalette,
-) {
-    let marker_style = Style::default().fg(palette.accent);
-    let text_style = Style::default().fg(palette.text);
-    for line in body.lines() {
-        lines.push(
-            Line::from(vec![
-                Span::styled(marker, marker_style),
-                Span::styled(line.to_owned(), text_style),
-            ])
-            .style(user_row_style(palette)),
-        );
+    quoted: bool,
+) -> UserMessage {
+    let start = lines.len();
+    let text = Style::default().fg(palette.text);
+    let bg = user_message_background(palette.composer_bg);
+    for line in body.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = if quoted {
+            match line {
+                ">" => "",
+                _ => line.strip_prefix("> ").unwrap_or(line),
+            }
+        } else {
+            line
+        };
+        let mut spans = Vec::new();
+        if lines.len() == start {
+            spans.push(Span::styled(
+                marker,
+                if quoted {
+                    text
+                } else {
+                    Style::default().fg(palette.accent)
+                },
+            ));
+        }
+        spans.push(Span::styled(line.to_owned(), text));
+        lines.push(Line::from(spans).style(Style::default().bg(bg)));
+    }
+    UserMessage {
+        lines: start..lines.len(),
+        indent: display_width(marker),
     }
 }
 
-fn user_row_style(palette: ThemePalette) -> Style {
-    Style::default()
-        .bg(blend_colors(palette.accent, palette.composer_bg, 1, 10).unwrap_or(palette.composer_bg))
-}
-
-fn push_harness_answer_quote_lines(
-    lines: &mut Vec<Line<'static>>,
-    body: &str,
-    palette: ThemePalette,
-) {
-    let start = lines.len();
-    push_body_lines(
-        lines,
-        body.strip_suffix('\n').unwrap_or(body),
-        Style::default().fg(palette.text),
-    );
-    for line in &mut lines[start..] {
-        line.style = user_row_style(palette);
+pub(super) fn user_message_background(base: Color) -> Color {
+    let lift = |channel: u8| channel.saturating_add(((255 - channel) / 20).max(1));
+    match super::diff_view::color_rgb(base) {
+        Some((r, g, b)) => Color::Rgb(lift(r), lift(g), lift(b)),
+        None => base,
     }
 }
 
@@ -1221,7 +1266,7 @@ mod tests {
 
         assert_eq!(
             line_strings(&render.text),
-            vec!["> selected answer", "> with notes"]
+            vec!["> selected answer", "with notes"]
         );
         assert!(render.header_lines.is_empty());
     }
@@ -2133,6 +2178,123 @@ mod tests {
                     assert!(failure.add_modifier.contains(Modifier::BOLD));
                     folds.toggle(FoldId::Group(1));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn running_names_follow_active_calls_and_preserve_summary_styles() {
+        let command = |id: &str, cmd: &str, status: &str| {
+            TranscriptEvent::tool_output(
+                Some("item/commandExecution/outputDelta".into()),
+                Some("command".into()),
+                "",
+            )
+            .with_item_id(Some(id.into()))
+            .with_command(Some(cmd.into()))
+            .with_status(Some(status.into()))
+        };
+        let mut events = vec![
+            command(
+                "a",
+                "bash -lc 'git status && cargo test && echo ok'",
+                "running",
+            ),
+            command(
+                "b",
+                r#""C:\Program Files\Tools\check.exe" "x && y""#,
+                "running",
+            ),
+        ];
+        let palette = ThemePalette {
+            activity_summary: Color::Indexed(42),
+            ..ThemePalette::default()
+        };
+        let render = |events: &[TranscriptEvent], icon_mode, viewport_width, animation_frame| {
+            render_semantic_transcript_with_options(
+                events,
+                &TranscriptFoldState::default(),
+                palette,
+                SemanticTranscriptRenderOptions {
+                    icon_mode,
+                    viewport_width: Some(viewport_width),
+                    animation_frame,
+                    ..Default::default()
+                },
+            )
+        };
+        let concurrent = [
+            command("a", "git && cargo", "running"),
+            command("b", "rg", "running"),
+        ];
+        for (width, expected) in [(43, "git…, rg"), (60, "git → cargo, rg")] {
+            let row = &render(&concurrent, IconMode::Unicode, width, 0).text.lines[0];
+            assert!(row.to_string().contains(expected), "{row}");
+        }
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            let row = &render(&events, mode, 90, 0).text.lines[0];
+            let names = if mode == IconMode::Ascii {
+                "git -> cargo..., check.exe"
+            } else {
+                "git → cargo…, check.exe"
+            };
+            assert!(row.to_string().contains(names), "{row}");
+            for label in ["Running 2 tools", names] {
+                let span = row
+                    .spans
+                    .iter()
+                    .find(|s| s.content.contains(label))
+                    .unwrap();
+                assert_eq!(span.style.fg, Some(palette.accent));
+                assert!(span.style.add_modifier.contains(Modifier::BOLD));
+            }
+            assert_eq!(
+                row.spans.last().unwrap().style.fg,
+                Some(palette.activity_summary)
+            );
+            for width in [1, 9, 90] {
+                let mut state = TranscriptFoldState::default();
+                for frame in 0..4 {
+                    let view = render(&events, mode, width, frame);
+                    assert!(!state.new_output(
+                        frame as u64,
+                        true,
+                        view.text.lines.iter().map(|l| l.spans.as_slice())
+                    ));
+                }
+            }
+        }
+        events.push(command("a", "git", "exit 1"));
+        let view = render(&events, IconMode::Unicode, 90, 0);
+        assert!(
+            view.text.lines[0]
+                .to_string()
+                .contains("Running a command · check.exe · 2 commands · 1 failed")
+        );
+        events.push(command("b", "check.exe", "exit 0"));
+        let view = render(&events, IconMode::Unicode, 90, 0);
+        assert!(!view.has_running_commands);
+        assert!(!view.text.lines[0].to_string().contains("Running"));
+    }
+
+    #[test]
+    fn concurrent_tools_use_categories_when_no_executable_is_recorded() {
+        let events = ["command", "search", "edit_file", "read_file"].map(|name| {
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some(name.into()), "")
+                .with_item_id(Some(name.into()))
+                .with_status(Some("running".into()))
+        });
+        for n in 1..=4 {
+            let view =
+                render_semantic_transcript(&events[..n], &Default::default(), Default::default());
+            let row = view.text.lines[0].to_string();
+            if n == 1 {
+                assert!(row.contains("Running a command · 1 command"), "{row}");
+            } else if n == 4 {
+                assert!(
+                    row.contains("Running 4 tools · command, search, edit…"),
+                    "{row}"
+                );
             }
         }
     }

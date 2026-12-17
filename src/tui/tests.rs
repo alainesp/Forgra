@@ -30998,6 +30998,45 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
 }
 
 #[test]
+fn onboarding_setup_reveals_focus_on_short_terminals_without_io() {
+    for height in [15, 11] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+            true, true,
+        )));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let _guard = super::guarded_fs::forbid_io();
+        for (key, expected) in [
+            (KeyCode::Tab, "Codex"),
+            (KeyCode::Down, "Antigravity"),
+            (KeyCode::Tab, "> Max active tasks"),
+            (KeyCode::Tab, "> Minimum review impact"),
+            (KeyCode::BackTab, "> Max active tasks"),
+            (KeyCode::BackTab, "Antigravity"),
+            (KeyCode::Up, "Codex"),
+        ] {
+            app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+                .unwrap();
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 72, height);
+                let body = onboarding_body_hit(&app).body_area;
+                if height == 11 {
+                    assert_eq!(body.height, 1);
+                }
+                assert!(
+                    (body.y..body.bottom()).any(|y| {
+                        buffer_row_text(&buffer, y, body.x, body.width).contains(expected)
+                    }),
+                    "expected {expected} after {key:?}\n{}",
+                    buffer_to_text(&buffer)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn onboarding_controls_scroll_reset_and_navigate_without_io() {
     use crate::workflows::types::ReviewImpact;
     let (_temp, root) = temp_root();
@@ -31243,9 +31282,19 @@ fn onboarding_setup_page_renders_versions_and_states() {
     let codex_row = row_containing(&buffer, "Codex")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("Codex row");
-    let antigravity_row = row_containing(&buffer, "Antigravity")
-        .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
-        .expect("Antigravity row");
+    let last = row_containing(&buffer, "Antigravity").expect("Antigravity row");
+    let body = onboarding_body_hit(&app).body_area;
+    let antigravity_row = buffer_row_text(&buffer, last, body.x, body.width);
+    assert!(
+        buffer_row_text(&buffer, last + 1, body.x, body.width)
+            .trim()
+            .is_empty()
+    );
+    assert_eq!(row_containing(&buffer, "Max active tasks"), Some(last + 2));
+    assert_eq!(
+        row_containing(&buffer, "Minimum review impact"),
+        Some(last + 3)
+    );
 
     assert!(text.contains("Version"), "{text}");
     assert!(codex_row.contains("primary"), "{codex_row}");

@@ -267,7 +267,8 @@ pub(super) enum SubmissionIntent {
 
 fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
     match command.kind {
-        SlashCommandKind::ChatMode(_)
+        SlashCommandKind::ChatModel
+        | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::InteractiveSelector { .. }
         | SlashCommandKind::Exit => true,
         SlashCommandKind::Acp => matches!(command.name.as_str(), "/clear" | "/fresh" | "/compact"),
@@ -442,6 +443,13 @@ impl ComposerState {
 
     pub(super) fn has_chat_input(&self) -> bool {
         !self.prompt.is_empty() || !self.image_attachments.is_empty()
+    }
+
+    fn selector_end(&self) -> usize {
+        self.prompt.len()
+            - slash_command_line(&self.prompt).map_or(0, |line| {
+                split_slash_command_line(line).1.trim_start().len()
+            })
     }
 
     pub(super) fn strip_selector(&mut self, end: usize) {
@@ -847,6 +855,7 @@ pub(super) enum ComposerPopover {
         selected: usize,
     },
     Model {
+        open_effort_after_selection: bool,
         value: String,
         selected_preset: Option<usize>,
     },
@@ -2016,6 +2025,7 @@ impl TuiApp {
             ComposerPopover::Model {
                 value,
                 selected_preset,
+                ..
             } => {
                 let entries = self.composer_model_entries();
                 self.render_composer_editor_popover(
@@ -3376,6 +3386,10 @@ impl TuiApp {
                 self.composer.mode = ComposerMode::Workflow;
                 self.composer.workflow_id = workflow_id.clone();
             }
+            SlashCommandKind::ChatModel => {
+                self.open_chat_model();
+                return true;
+            }
             SlashCommandKind::ChatMode(preset) => {
                 self.select_chat_mode(*preset, true);
                 return true;
@@ -3385,10 +3399,7 @@ impl TuiApp {
                     return true;
                 }
                 self.record_history_entry(command.name.clone());
-                let end = self.composer.prompt.len()
-                    - slash_command_line(&self.composer.prompt).map_or(0, |line| {
-                        split_slash_command_line(line).1.trim_start().len()
-                    });
+                let end = self.composer.selector_end();
                 self.reset_file_mention_candidate_refresh_session();
                 if self.focused_chat().is_none() {
                     self.open_chat_draft(*harness, *preset, end);
@@ -3614,6 +3625,14 @@ impl TuiApp {
             && let Some(line) = slash_command_line(&self.composer.prompt)
         {
             let (prefix, _) = split_slash_command_line(line);
+            if "/model".starts_with(prefix) {
+                matches.retain(|command| command.name != "/model");
+                matches.push(SlashCommandMetadata {
+                    name: "/model".into(),
+                    description: "Select model and effort".into(),
+                    kind: SlashCommandKind::ChatModel,
+                });
+            }
             for preset in InteractivePreset::all() {
                 let name = format!("/{}", preset.id());
                 if name.starts_with(prefix) {
@@ -3639,7 +3658,8 @@ impl TuiApp {
                 SlashCommandKind::InteractiveSelector { harness, .. } => {
                     chat.is_draft || chat.harness == harness
                 }
-                SlashCommandKind::ChatMode(_)
+                SlashCommandKind::ChatModel
+                | SlashCommandKind::ChatMode(_)
                 | SlashCommandKind::Skill { .. }
                 | SlashCommandKind::Exit
                 | SlashCommandKind::Acp => true,
@@ -3683,6 +3703,71 @@ impl TuiApp {
             })
     }
 
+    fn model_popover(&self, open_effort_after_selection: bool) -> ComposerPopover {
+        let value = self
+            .composer_picker_config(
+                self.composer.interactive_harness,
+                self.composer.interactive_preset,
+            )
+            .model
+            .unwrap_or_default();
+        let entries = self.composer_model_entries();
+        let selected_preset = matching_picker_entry(&value, &entries);
+        ComposerPopover::Model {
+            value,
+            selected_preset,
+            open_effort_after_selection,
+        }
+    }
+
+    fn open_chat_model(&mut self) {
+        let end = self.composer.selector_end();
+        self.composer.strip_selector(end);
+        self.reset_file_mention_candidate_refresh_session();
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.focus = ComposerFocus::Prompt;
+        self.focus_pane = FocusPane::Composer;
+        self.composer.popover = Some(self.model_popover(true));
+    }
+
+    fn effort_popover(&self, after_model: bool) -> Option<ComposerPopover> {
+        let entries = self.composer_effort_entries();
+        if after_model && entries.iter().all(|entry| entry.value.is_empty()) {
+            return None;
+        }
+        let harness = self.composer.interactive_harness;
+        let config = self.composer_picker_config(harness, self.composer.interactive_preset);
+        let value = config.effort.unwrap_or_default();
+        let mut selected_entry = matching_picker_entry(&value, &entries);
+        // The normal picker also includes custom saved efforts outside the catalog.
+        if after_model
+            && harness == InteractiveHarness::Codex
+            && let Some(model) = self
+                .model_catalog
+                .harness(HarnessKind::Codex)
+                .models
+                .into_iter()
+                .find(|model| Some(&model.value) == config.model.as_ref())
+            && !model.efforts.is_empty()
+        {
+            let supported = |name: &str| {
+                model
+                    .efforts
+                    .iter()
+                    .find(|effort| effort.eq_ignore_ascii_case(name.trim()))
+            };
+            let preferred = supported(&value)
+                .or_else(|| model.default_effort.as_deref().and_then(supported))
+                .unwrap_or(&model.efforts[0]);
+            selected_entry = matching_picker_entry(preferred, &entries);
+        }
+        Some(ComposerPopover::Effort {
+            value,
+            selected_entry,
+        })
+    }
+
     fn open_composer_popover_for_focus(&mut self) {
         if self.chat_focus_locked() {
             if self.focused_ask().is_some() {
@@ -3711,34 +3796,10 @@ impl TuiApp {
                 Some(ComposerPopover::Target { selected })
             }
             ComposerFocus::Model if self.composer.mode == ComposerMode::Interactive => {
-                let value = self
-                    .composer_picker_config(
-                        self.composer.interactive_harness,
-                        self.composer.interactive_preset,
-                    )
-                    .model
-                    .unwrap_or_default();
-                let entries = self.composer_model_entries();
-                let selected_preset = matching_picker_entry(&value, &entries);
-                Some(ComposerPopover::Model {
-                    value,
-                    selected_preset,
-                })
+                Some(self.model_popover(false))
             }
             ComposerFocus::Effort if self.composer.mode == ComposerMode::Interactive => {
-                let value = self
-                    .composer_picker_config(
-                        self.composer.interactive_harness,
-                        self.composer.interactive_preset,
-                    )
-                    .effort
-                    .unwrap_or_default();
-                let entries = self.composer_effort_entries();
-                let selected_entry = matching_picker_entry(&value, &entries);
-                Some(ComposerPopover::Effort {
-                    value,
-                    selected_entry,
-                })
+                self.effort_popover(false)
             }
             ComposerFocus::Speed
                 if self.composer.mode == ComposerMode::Interactive
@@ -4280,6 +4341,7 @@ impl TuiApp {
             ComposerPopover::Model {
                 mut value,
                 mut selected_preset,
+                open_effort_after_selection,
             } => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Backspace => {
@@ -4288,6 +4350,7 @@ impl TuiApp {
                     self.composer.popover = Some(ComposerPopover::Model {
                         value,
                         selected_preset,
+                        open_effort_after_selection,
                     });
                 }
                 KeyCode::Char(ch) if composer_text_char(key).is_some() => {
@@ -4295,6 +4358,7 @@ impl TuiApp {
                     self.composer.popover = Some(ComposerPopover::Model {
                         value,
                         selected_preset,
+                        open_effort_after_selection,
                     });
                 }
                 KeyCode::Down | KeyCode::Tab => {
@@ -4303,6 +4367,7 @@ impl TuiApp {
                     self.composer.popover = Some(ComposerPopover::Model {
                         value,
                         selected_preset,
+                        open_effort_after_selection,
                     });
                 }
                 KeyCode::Up | KeyCode::BackTab => {
@@ -4311,6 +4376,7 @@ impl TuiApp {
                     self.composer.popover = Some(ComposerPopover::Model {
                         value,
                         selected_preset,
+                        open_effort_after_selection,
                     });
                 }
                 KeyCode::Enter => {
@@ -4318,6 +4384,7 @@ impl TuiApp {
                         self.composer.popover = Some(ComposerPopover::Model {
                             value,
                             selected_preset,
+                            open_effort_after_selection,
                         });
                         return;
                     }
@@ -4362,11 +4429,15 @@ impl TuiApp {
                         }
                     }
                     self.persist_composer_config();
+                    if open_effort_after_selection {
+                        self.composer.popover = self.effort_popover(true);
+                    }
                 }
                 _ => {
                     self.composer.popover = Some(ComposerPopover::Model {
                         value,
                         selected_preset,
+                        open_effort_after_selection,
                     });
                 }
             },
@@ -4940,11 +5011,13 @@ impl TuiApp {
             ComposerPopover::Model {
                 mut value,
                 mut selected_preset,
+                open_effort_after_selection,
             } => {
                 push_picker_pasted_text(&mut value, &mut selected_preset, &text);
                 self.composer.popover = Some(ComposerPopover::Model {
                     value,
                     selected_preset,
+                    open_effort_after_selection,
                 });
             }
             ComposerPopover::Effort {
@@ -5395,6 +5468,10 @@ impl TuiApp {
                 return Ok(false);
             }
             let (token, rest) = split_slash_command_line(&line);
+            if token == "/model" && self.chat_modes_enabled() {
+                self.open_chat_model();
+                return Ok(false);
+            }
             if let Some(session) = self.focused_chat()
                 && matches!(token, "/fresh" | "/clear" | "/compact")
             {
@@ -7129,6 +7206,7 @@ impl TuiApp {
             if let Some(ComposerPopover::Model {
                 value,
                 selected_preset: None,
+                ..
             }) = &self.composer.popover
                 && !entry.value.is_empty()
                 && *value == entry.label
@@ -7167,11 +7245,14 @@ impl TuiApp {
                 picker_entries_for_models(harness.harness_kind(), catalog.models.clone(), presets);
             return self.label_model_entries(HarnessKind::Antigravity, entries, source, &catalog);
         }
+        let saved_model = target_config
+            .model
+            .filter(|_| self.focused_chat().is_some_and(|chat| chat.ask.is_none()));
         let entries = model_picker_entries(
             &self.model_catalog,
             harness.harness_kind(),
             Some(interactive_preset_role(self.composer.interactive_preset)),
-            target_config.model_presets,
+            target_config.model_presets.into_iter().chain(saved_model),
         );
         self.with_model_status(
             &self.model_catalog,

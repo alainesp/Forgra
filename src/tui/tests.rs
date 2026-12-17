@@ -6741,6 +6741,7 @@ fn speed_pickers_inherit_clear_and_downgrade_only_on_model_edits() {
     );
     app.composer.popover = Some(ComposerPopover::Model {
         value: "limited".into(),
+        open_effort_after_selection: false,
         selected_preset: None,
     });
     app.handle_composer_popover_key(enter);
@@ -8423,13 +8424,14 @@ fn passive_composer_selection_and_workflow_overrides_are_blocked() {
     let model_before = passive.composer.active_target_config().model.clone();
     passive.composer.popover = Some(ComposerPopover::Model {
         value: "passive-model".to_owned(),
+        open_effort_after_selection: false,
         selected_preset: None,
     });
     passive.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(passive.composer.active_target_config().model, model_before);
     assert!(matches!(
         &passive.composer.popover,
-        Some(ComposerPopover::Model { value, selected_preset: None })
+        Some(ComposerPopover::Model { value, selected_preset: None, .. })
             if value == "passive-model"
     ));
     assert_passive_error(&passive);
@@ -37819,6 +37821,7 @@ fn outside_click_dismisses_picker_popovers_without_committing_typed_values() {
     app.composer.focus = ComposerFocus::Model;
     app.composer.popover = Some(ComposerPopover::Model {
         value: "typed-composer-model".to_owned(),
+        open_effort_after_selection: false,
         selected_preset: None,
     });
     render_to_text(&mut app, 120, 28);
@@ -38489,6 +38492,7 @@ fn composer_model_and_effort_popover_paste_is_single_line_without_committing() {
     app.composer.mode = ComposerMode::Interactive;
     app.composer.popover = Some(ComposerPopover::Model {
         value: "base".to_owned(),
+        open_effort_after_selection: false,
         selected_preset: None,
     });
 
@@ -38496,7 +38500,7 @@ fn composer_model_and_effort_popover_paste_is_single_line_without_committing() {
 
     assert!(matches!(
         &app.composer.popover,
-        Some(ComposerPopover::Model { value, selected_preset: None })
+        Some(ComposerPopover::Model { value, selected_preset: None, .. })
             if value == "base-model next"
     ));
     assert!(
@@ -44588,6 +44592,186 @@ fn chat_draft_transfer_isolated_reuse_and_discard() {
 }
 
 #[test]
+fn chat_model_drafts_keep_pastes_images_and_history() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(Vec::new());
+        app.composer.set_prompt("/model".into());
+        assert!(app.composer_slash_command_matches().is_empty());
+        app.composer.clear_prompt();
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        app.cached_skill_names = vec!["model".into()];
+        app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+            .unwrap();
+        let before = app.composer.active_target_config();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        for _ in 0..2 {
+            let _guard = super::guarded_fs::forbid_io();
+            app.composer.set_prompt("/mod".into());
+            app.refresh_slash_completion(false);
+            let matches = app.composer_slash_command_matches();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].description, "Select model and effort");
+            assert!(render_to_text(&mut app, 120, 36).contains("/model"));
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(render_to_text(&mut app, 120, 36).contains("Model"));
+            app.handle_key(esc, &tx, &logs).unwrap();
+            assert!(app.composer.prompt.is_empty());
+        }
+        let draft = "explain this code\n".repeat(20);
+        app.handle_composer_paste_text(&format!("  /model {draft}"));
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::Model {
+                open_effort_after_selection: true,
+                ..
+            })
+        ));
+        app.handle_key(esc, &tx, &logs).unwrap();
+        assert_eq!(app.composer.prompt, draft);
+        assert_eq!(app.composer.collapsed_pastes[0].start, 0);
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert_eq!(app.composer.active_target_config(), before);
+        assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+        assert!(app.composer.prompt_history.is_empty());
+        assert!(app.captured_chat_launches.unwrap().is_empty());
+    }
+}
+
+#[test]
+fn chat_model_codex_defaults_cancellation_and_custom_values() {
+    for (saved, default, index, confirmed) in [
+        ("unsupported", Some("High"), 1, "high"),
+        ("unsupported", None, 0, "low"),
+        ("High", Some("low"), 1, "high"),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Review, 0);
+        let mut catalog = app.model_catalog.harness(HarnessKind::Codex);
+        catalog.models = vec![serde_json::from_value(json!({"value":"sample"})).unwrap()];
+        let model = &mut catalog.models[0];
+        model.efforts = vec!["low".into(), "high".into()];
+        model.default_effort = default.map(str::to_owned);
+        let target = app.composer.active_target_config_mut();
+        target.model = Some(model.value.clone());
+        target.effort = Some(saved.into());
+        app.model_catalog
+            .harnesses
+            .insert(HarnessKind::Codex, catalog);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for cancel in [true, false] {
+            app.composer.set_prompt("/model".into());
+            app.refresh_slash_completion(false);
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::Model {
+                    selected_preset: Some(0),
+                    ..
+                })
+            ));
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::Effort { selected_entry: Some(i), .. }) if i == index
+            ));
+            let key = if cancel {
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+            } else {
+                enter
+            };
+            app.handle_key(key, &tx, &logs).unwrap();
+            assert_eq!(
+                app.composer.active_target_config().effort.as_deref(),
+                Some(if cancel { saved } else { confirmed })
+            );
+        }
+        app.composer.set_prompt("/model".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        app.handle_paste("-custom").unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        let saved = load_tui_config(&root).0.composer;
+        assert_eq!(
+            saved.targets[&InteractiveHarness::Codex].model.as_deref(),
+            Some("x-custom")
+        );
+        app.composer.set_prompt("/model".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let Some(ComposerPopover::Model {
+            selected_preset: Some(index),
+            ..
+        }) = app.composer.popover
+        else {
+            panic!("saved custom model should be selected");
+        };
+        assert_eq!(app.composer_model_entries()[index].value, "x-custom");
+        render_to_text(&mut app, 120, 36);
+        let hit = popover_hit(
+            &app,
+            |kind| matches!(kind, PopoverHitKind::ComposerModelPreset(i) if *i == index),
+        );
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.area.x,
+                hit.area.y,
+            ),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let _guard = super::guarded_fs::forbid_io();
+            assert!(render_to_text(&mut app, 120, 36).contains("Effort"));
+        }
+        app.handle_paste("custom-effort").unwrap();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        drop(app);
+        let mut reopened = test_app(root);
+        reopened.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+        let target = reopened.composer.active_target_config();
+        assert_eq!(target.model.as_deref(), Some("x-custom"));
+        assert_eq!(target.effort.as_deref(), Some("custom-effort"));
+        for replacement in ["pasted", "y"] {
+            reopened.composer.set_prompt("/model".into());
+            reopened.handle_key(enter, &tx, &logs).unwrap();
+            if replacement == "y" {
+                reopened
+                    .handle_key(
+                        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
+            } else {
+                reopened.handle_paste(replacement).unwrap();
+            }
+            reopened.handle_key(enter, &tx, &logs).unwrap();
+            assert_eq!(
+                reopened.composer.active_target_config().model.as_deref(),
+                Some(replacement)
+            );
+            reopened
+                .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
@@ -49931,6 +50115,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     app.composer.popover = Some(ComposerPopover::Model {
         value: String::new(),
+        open_effort_after_selection: false,
         selected_preset: Some(2),
     });
     app.handle_composer_popover_key(enter);
@@ -50762,6 +50947,7 @@ fn composer_model_editor_scrolls_to_the_literal_suffix_and_keeps_rows_clickable(
         .model_presets = vec![preset.clone()];
     app.composer.popover = Some(ComposerPopover::Model {
         value: prefix,
+        open_effort_after_selection: false,
         selected_preset: None,
     });
     for ch in "typed".chars() {
@@ -50832,6 +51018,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
 
     app.composer.popover = Some(ComposerPopover::Model {
         value: "standard-only".to_owned(),
+        open_effort_after_selection: false,
         selected_preset: Some(0),
     });
     app.handle_key(
@@ -51228,6 +51415,7 @@ fn interactive_codex_image_submit_retains_draft_until_model_switch() {
 
     app.composer.popover = Some(ComposerPopover::Model {
         value: "vision".to_owned(),
+        open_effort_after_selection: false,
         selected_preset: None,
     });
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);

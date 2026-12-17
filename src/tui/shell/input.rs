@@ -1726,11 +1726,11 @@ impl TuiApp {
                 self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
             PopoverHitKind::ComposerModelPreset(index) => {
-                if let Some(ComposerPopover::Model { value, .. }) = self.composer.popover.clone() {
-                    self.composer.popover = Some(ComposerPopover::Model {
-                        value,
-                        selected_preset: Some(index),
-                    });
+                if let Some(ComposerPopover::Model {
+                    selected_preset, ..
+                }) = &mut self.composer.popover
+                {
+                    *selected_preset = Some(index);
                     self.handle_composer_popover_key(KeyEvent::new(
                         KeyCode::Enter,
                         KeyModifiers::NONE,

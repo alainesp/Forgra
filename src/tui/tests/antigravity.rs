@@ -516,6 +516,7 @@ impl Picker {
             },
             (_, true) => ComposerPopover::Model {
                 value: value.into(),
+                open_effort_after_selection: false,
                 selected_preset: selected,
             },
             (_, false) => ComposerPopover::Effort {
@@ -705,18 +706,7 @@ fn antigravity_composer_offers_efforts_for_the_preset_role_model() {
     assert_eq!(options.effort.as_deref(), Some("XHigh"));
 }
 
-#[test]
-fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
-    let (_temp, root) = temp_root();
-    write_tui_config(&root, &json!({
-        "composer":{"mode":"interactive","interactive_harness":"agy","targets":{"agy":{"effort":"low"}}}
-    }).to_string());
-    let mut app = test_app(root.clone());
-    // The cache predates discovery of Argon. ACP only lists the current model's levels.
-    app.model_catalog.harnesses.insert(
-        HarnessKind::Antigravity,
-        parse_antigravity_models("Other model (High)").unwrap(),
-    );
+fn antigravity_model_chat(root: Utf8PathBuf) -> CodexSessionTab {
     let mut chat = codex_session_stub("AGY");
     chat.harness = InteractiveHarness::Antigravity;
     chat.acp_settings = Some(crate::acp::Session {
@@ -734,6 +724,93 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
         commands: Default::default(),
         images: None,
     });
+    chat
+}
+
+#[test]
+fn chat_model_antigravity_clicks_use_pending_model_and_leave_turns_alone() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let mut chat = antigravity_model_chat(root.clone());
+    chat.acp_settings.as_mut().unwrap().commands = json!([{"name":"model"}]);
+    chat.acp_settings_live = true;
+    let mut turn = codex_launch_options("existing");
+    turn.harness_options.model = Some(NEON.into());
+    chat.active_options = Some(turn.clone());
+    chat.queued_turns.push_back(turn);
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.focus_pane = FocusPane::Composer;
+    let click = |app: &mut TuiApp, kind: fn(&PopoverHitKind) -> bool| {
+        render_to_text(app, 160, 42);
+        let hit = popover_hit(app, kind);
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.area.x,
+                hit.area.y,
+            ),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    };
+    app.composer.set_prompt("/model".into());
+    app.refresh_slash_completion(false);
+    assert_eq!(app.composer_slash_command_matches().len(), 1);
+    click(&mut app, |k| {
+        matches!(k, PopoverHitKind::ComposerSlashCommand(0))
+    });
+    click(&mut app, |k| {
+        matches!(k, PopoverHitKind::ComposerModelPreset(2))
+    });
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Effort {
+            selected_entry: Some(3),
+            ..
+        })
+    ));
+    click(&mut app, |k| {
+        matches!(k, PopoverHitKind::ComposerEffortEntry(2))
+    });
+    let mut reopened = test_app(root);
+    reopened.open_chat_draft(InteractiveHarness::Antigravity, InteractivePreset::Plan, 0);
+    let target = reopened.composer.active_target_config();
+    assert_eq!(target.model.as_deref(), Some(ARGON));
+    assert_eq!(target.effort.as_deref(), Some("Medium"));
+    app.composer.set_prompt("/model".into());
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.active_target_config().effort, None);
+    assert!(app.composer.prompt_history.is_empty());
+    let chat = app.focused_chat().unwrap();
+    assert_eq!(chat.queued_turns.len(), 1);
+    for turn in [&chat.queued_turns[0], chat.active_options.as_ref().unwrap()] {
+        assert_eq!(turn.harness_options.model.as_deref(), Some(NEON));
+        assert_eq!(turn.harness_options.effort, None);
+    }
+}
+
+#[test]
+fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
+    let (_temp, root) = temp_root();
+    write_tui_config(&root, &json!({
+        "composer":{"mode":"interactive","interactive_harness":"agy","targets":{"agy":{"effort":"low"}}}
+    }).to_string());
+    let mut app = test_app(root.clone());
+    // The cache predates discovery of Argon. ACP only lists the current model's levels.
+    app.model_catalog.harnesses.insert(
+        HarnessKind::Antigravity,
+        parse_antigravity_models("Other model (High)").unwrap(),
+    );
+    let chat = antigravity_model_chat(root);
     app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Antigravity;

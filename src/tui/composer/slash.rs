@@ -7,6 +7,7 @@ const AUDIT_CODEBASE_DEFAULT_MAX_MODULES: usize = 6;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum SlashCommandKind {
     Acp,
+    ChatModel,
     ChatMode(InteractivePreset),
     WorkflowSelector {
         workflow_id: String,
@@ -323,6 +324,7 @@ fn slash_command_generic_hint(command: &SlashCommandMetadata) -> Option<&'static
         SlashCommandKind::Terminal => Some("[command]"),
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::ChatModel
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
@@ -462,6 +464,7 @@ fn slash_history_scan_mode(kind: &SlashCommandKind) -> SlashHistoryScanMode {
         }
         SlashCommandKind::WorkflowSelector { .. }
         | SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::ChatModel
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
@@ -505,6 +508,7 @@ fn slash_history_flag_value(kind: &SlashCommandKind, flag: &str) -> Option<Slash
             _ => None,
         },
         SlashCommandKind::InteractiveSelector { .. }
+        | SlashCommandKind::ChatModel
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::Acp
         | SlashCommandKind::Exit
@@ -662,6 +666,7 @@ pub(in crate::tui) fn slash_command_spec(prompt: &str) -> Result<Option<ProcessC
     let spec = match &command.kind {
         SlashCommandKind::Acp => bail!("ACP commands run in the active session"),
         SlashCommandKind::WorkflowSelector { .. }
+        | SlashCommandKind::ChatModel
         | SlashCommandKind::ChatMode(_)
         | SlashCommandKind::InteractiveSelector { .. } => {
             bail!("selector slash commands are handled by the composer")

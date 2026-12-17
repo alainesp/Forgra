@@ -397,8 +397,9 @@ pub(in crate::tui) fn composer_prompt_syntax_ranges(
 
     let (token, _) = split_slash_command_line(line);
     let mode = chat_modes.then(|| chat_mode_input(line, skills)).flatten();
-    let mode_prefix =
-        chat_modes && InteractivePreset::all().any(|preset| preset.id().starts_with(&token[1..]));
+    let mode_prefix = chat_modes
+        && ("/model".starts_with(token)
+            || InteractivePreset::all().any(|preset| preset.id().starts_with(&token[1..])));
     if !mode_prefix && !slash_command_token_has_syntax_match(token, workflows, skills) {
         return Vec::new();
     }

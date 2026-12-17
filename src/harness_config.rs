@@ -69,6 +69,7 @@ pub struct ForgraConfig {
     pub automation: AutomationConfig,
     pub project_environment: ProjectEnvironmentConfig,
     pub worktrees: WorktreeConfig,
+    pub review: ReviewConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +273,8 @@ struct RawForgraConfig {
     project_environment: ProjectEnvironmentConfig,
     #[serde(default)]
     worktrees: WorktreeConfig,
+    #[serde(default)]
+    review: ReviewConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -356,6 +359,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         automation: raw.automation,
         project_environment: raw.project_environment,
         worktrees: raw.worktrees,
+        review: raw.review,
     })
 }
 
@@ -424,6 +428,56 @@ fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<Harne
 
 pub fn config_path(base: &Utf8Path) -> Utf8PathBuf {
     forgra_root(base).join("config.json")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReviewConfig {
+    pub minimum_impact: crate::workflows::types::ReviewImpact,
+}
+
+impl<'de> Deserialize<'de> for ReviewConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IntoDeserializer, MapAccess, Visitor};
+
+        // Derived struct and enum deserializers also accept arrays and tagged objects.
+        struct ReviewVisitor;
+        impl<'de> Visitor<'de> for ReviewVisitor {
+            type Value = ReviewConfig;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a review settings object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut minimum = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "minimum_impact" {
+                        return Err(Error::unknown_field(&key, &["minimum_impact"]));
+                    }
+                    if minimum.is_some() {
+                        return Err(Error::duplicate_field("minimum_impact"));
+                    }
+                    let value = map.next_value::<String>()?;
+                    minimum = Some(Deserialize::deserialize(value.into_deserializer())?);
+                }
+                Ok(ReviewConfig {
+                    minimum_impact: minimum.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ReviewVisitor)
+    }
+}
+
+pub(crate) fn update_review_minimum(
+    base: &Utf8Path,
+    minimum: crate::workflows::types::ReviewImpact,
+) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    root["review"] = serde_json::json!({"minimum_impact": minimum});
+    write_config_root(&path, &root)
 }
 
 pub fn update_role_profile(

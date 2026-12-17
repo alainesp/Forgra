@@ -216,7 +216,10 @@ impl TuiApp {
             bail!("passive TUI cannot enqueue prepared tasks");
         }
         let task_id = outcome.task_id;
-        write_tui_launch_manifest(&outcome.task_dir, manifest)?;
+        let manifest = manifest
+            .clone()
+            .with_prepared_minimum(&self.state_dir, task_id)?;
+        write_tui_launch_manifest(&outcome.task_dir, &manifest)?;
         self.refresh_tasks();
         self.hydrate_queued_task_window_with_overrides(QueuedTaskHydrationOverrides {
             task_id,

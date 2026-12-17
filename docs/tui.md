@@ -401,13 +401,15 @@ If a workflow resolver needs additional files, the dialog shows the resolution s
 
 ### Review checkpoint
 
-Every finding blocks approval. The checklist starts fully checked and shows the selection count. It lists `HIGH`, `MEDIUM`, then `LOW`, preserving reviewer order within each level.
+In **Settings → General**, click **Minimum review impact** or select it and press Enter. Choose Low, Medium (default) or High with the arrow keys and Enter, or click an option. This edits the workspace project. New tasks use the target repository’s setting when launched or queued.
+
+The Review dialog and completed-step preview show the verdict and saved minimum. Manual Review always pauses. Only findings at or above the minimum start checked. You can include optional findings in rework. The checklist shows the selection count. It lists `HIGH`, `MEDIUM`, then `LOW`, preserving reviewer order within each level.
 
 - Use Up/Down to move the highlight and Space to toggle a finding, or click its checkbox. Page Up/Page Down and the mouse wheel scroll wrapped text. Drag to select text and use Ctrl+C to copy. Ctrl+A selects text for copying. Moving the highlight or toggling a finding clears the text selection.
-- The buttons are **Continue**, **Rework**, and **Block**. **Rework** starts focused. Left/Right moves button focus independently of the checklist. Enter activates the focused button.
+- The buttons are **Continue**, **Rework**, and **Block**. **Rework** starts focused for a blocking review. Otherwise **Continue** starts focused. An empty review offers **Retry**. Left/Right moves button focus independently of the checklist. Enter activates the focused button.
 - Press `R` or click **Rework** to open the optional feedback field. The title shows how many findings are selected. Press Enter to send the checked findings and your note to Implement. With no findings selected, enter a nonblank note.
 - Esc hides the dialog. Choose **Resume** to restore the checklist, then **Rework** to continue editing your note. If the task is busy, the editor keeps your draft so you can retry with Enter. Unsubmitted drafts expire when the TUI restarts or a new Review arrives.
-- **Continue** (`C` or `A`) overrides the entire blocking review immediately, including unchecked findings. Its warning follows the task into queue delivery. **Block** (`S`) leaves the task blocked.
+- **Continue** (`C` or `A`) accepts a passing review without a warning. For a blocking review it records a delivery warning with every qualifying finding, regardless of checkbox selection. **Block** (`S`) leaves the task blocked.
 
 The same choices appear when automatic Review reaches its rework limit. The dashboard shows the new work, time, and cost under **Implement**. Click **Implement** for its latest output. The artifact browser keeps earlier attempts and reviews in their numbered folders.
 

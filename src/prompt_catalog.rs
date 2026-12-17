@@ -1678,7 +1678,7 @@ Inspect the isolated worktree and git diff against the approved plan. Report onl
 {{plan}}
 
 ## Output Contract
-Return exactly one JSON object with a `blockers` array. Use an empty array when the review passes. Otherwise, return at most 20 distinct blockers, each an object like {"impact":"high","issue":"src/example.rs:42 loses pending changes when recovery fails."}. Each nonblank issue must describe the failure, triggering conditions, consequences, and repository-relative path and line when known. Exclude stylistic preferences and optional improvements. Every finding blocks approval.
+Return exactly one JSON object with a `blockers` array. Report all concrete findings across all impact levels. Use an empty array when there are none. Return at most 20 distinct findings, each an object like {"impact":"high","issue":"src/example.rs:42 loses pending changes when recovery fails."}. Each nonblank issue must describe the failure, triggering conditions, consequences, and repository-relative path and line when known. Exclude stylistic preferences and optional improvements. Forgra determines which findings block approval using the task’s minimum impact.
 
 Choose impact from these three values.
 - high for data loss, security exposure, or broken core functionality

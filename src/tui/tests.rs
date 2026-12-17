@@ -6937,6 +6937,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
     let expected = vec![
         SettingsAction::MaxActiveTasks,
         SettingsAction::DashboardTaskAge,
+        SettingsAction::MinimumReviewImpact,
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
     ];
@@ -11947,6 +11948,134 @@ fn blocking_review_continue_fails_closed_when_blocker_is_blank() {
 }
 
 #[test]
+fn review_minimum_completed_preview_uses_saved_threshold() {
+    let (_temp, root) = temp_root();
+    let mut run = reworkable_review_blocked_task(&root);
+    run.metadata
+        .runtime_options
+        .get_or_insert_default()
+        .review_minimum = crate::workflows::types::ReviewImpact::High;
+    let execution = run.metadata.latest_step_execution("review").unwrap();
+    write_json(
+        run.task_dir
+            .join(&execution.execution_dir)
+            .join("output.json"),
+        &json!({"blockers":[{"impact":"medium","issue":"optional issue"}]}),
+    )
+    .unwrap();
+    let preview = CompletionResultDialog::for_step(&run, "review", Some(execution), None);
+    let mut app = test_app(root);
+    app.show_step_preview(preview);
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 120, 32);
+        assert!(
+            text.contains("Review passed · Minimum High") && text.contains("optional issue"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn review_minimum_optional_checklist_keeps_continue_focus() {
+    let (_temp, root) = temp_root();
+    let mut run = seed_review_approval_run(
+        &root,
+        json!({"blockers":[{"impact":"low","issue":"optional"}]}),
+    );
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    run.metadata.runtime_options = Some(TaskOptions::default());
+    store.replace_metadata(&run.metadata).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let _guard = super::guarded_fs::forbid_io();
+    for count in [0, 1] {
+        let buffer = render_to_buffer(&mut app, 120, 32);
+        assert_button_focused(
+            &buffer,
+            &app,
+            approval_button_hit(&app, ApprovalButton::Continue).area,
+        );
+        let text = render_to_text(&mut app, 120, 32);
+        assert!(text.contains("Review passed · Minimum Medium"), "{text}");
+        assert!(text.contains(&format!("{count} of 1 selected")));
+        if count == 1 {
+            break;
+        }
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    drop(_guard);
+    app.max_active_tasks = 0;
+    for code in [KeyCode::Char('r'), KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    let record = store.latest_review_rework("implement").unwrap().unwrap();
+    assert_eq!(record.feedback, "[LOW] optional");
+    assert_eq!(record.selected_indices, Some(vec![0]));
+}
+
+#[test]
+fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.project_refresh_pending = Some(ProjectRefreshPending {
+        request_id: 1,
+        started_at: Instant::now(),
+        warned_stale: false,
+        invalidated: false,
+    });
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReviewImpact);
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        app.handle_settings_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert!(app.project_refresh_pending.as_ref().unwrap().invalidated);
+    assert_eq!(
+        crate::harness_config::load_validated_forgra_config(&root)
+            .unwrap()
+            .review
+            .minimum_impact,
+        crate::workflows::types::ReviewImpact::High
+    );
+    render_to_text(&mut app, 140, 42);
+    let row = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MinimumReviewImpact)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        row.area.x,
+        row.area.y,
+    ));
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            assert!(render_to_text(&mut app, 140, 42).contains("Minimum review impact"));
+        }
+    }
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ReviewImpactOption(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(
+        test_app(root).forgra_config.review.minimum_impact,
+        crate::workflows::types::ReviewImpact::Low
+    );
+}
+
+#[test]
 fn passing_review_approval_defaults_continue_and_enter_continues() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(&root, json!({"blockers": []}));
@@ -11955,6 +12084,13 @@ fn passing_review_approval_defaults_continue_and_enter_continues() {
     app.max_active_tasks = 0;
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
 
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 26, 20);
+            assert!(text.contains("Passed · Minimum Low"), "{text}");
+        }
+    }
     let buffer = render_to_buffer(&mut app, 100, 30);
     assert_button_focused(
         &buffer,
@@ -39870,6 +40006,11 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
     )
     .unwrap();
     let backlog_attachment_path = item.image_attachments[0].path.clone();
+    crate::harness_config::update_review_minimum(
+        &root,
+        crate::workflows::types::ReviewImpact::High,
+    )
+    .unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.max_active_tasks = 0;
     app.reveal_side_panel(SidePanel::Backlog);
@@ -39895,6 +40036,10 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
     assert_eq!(metadata.workflow_id, "ask");
     assert_eq!(metadata.depends_on, [dependency]);
     let input = metadata.input.as_ref().unwrap();
+    assert_eq!(
+        crate::task_options::review_minimum(&metadata),
+        crate::workflows::types::ReviewImpact::High
+    );
     assert_eq!(input.user_prompt, "Queued backlog task");
     assert_same_path(&input.target, &root);
     assert_eq!(input.image_attachments.len(), 1);
@@ -50569,6 +50714,10 @@ fn seed_plan_approval_run(root: &Utf8Path, plan: &str) -> TaskMetadata {
 
 fn seed_review_approval_run(root: &Utf8Path, review_artifact: serde_json::Value) -> RecentTask {
     let mut run = reworkable_review_blocked_task(root);
+    run.metadata
+        .runtime_options
+        .get_or_insert_default()
+        .review_minimum = crate::workflows::types::ReviewImpact::Low;
     run.metadata.set_status(TaskStatus::WaitingForUser);
     run.metadata
         .step_mut("review")

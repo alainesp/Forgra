@@ -328,6 +328,8 @@ mod tests {
     #[test]
     fn prepares_ordinary_launch_manifest_metadata_and_common_fire_state() {
         let (_temp, root) = crate::test_support::temp_git_repo();
+        let minimum = crate::workflows::types::ReviewImpact::High;
+        crate::harness_config::update_review_minimum(&root, minimum).unwrap();
         crate::runtime_config::tui_document::update_workflow_git_delivery(
             &root,
             Some(json!({
@@ -353,6 +355,18 @@ mod tests {
         let tasks = load_task_metadata(&root).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].metadata.id, launch.task_id);
+        assert_eq!(
+            crate::task_options::review_minimum(&tasks[0].metadata),
+            minimum
+        );
+        assert_eq!(
+            read_tui_launch_manifest(&tasks[0].task_dir)
+                .unwrap()
+                .workflow_options()
+                .unwrap()
+                .review_minimum,
+            minimum
+        );
         let expected = Some(crate::artifacts::TaskDeliveryOptions::current_branch(false));
         assert_eq!(tasks[0].metadata.git_delivery, expected);
         assert_eq!(

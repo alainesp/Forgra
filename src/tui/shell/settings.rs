@@ -1,5 +1,10 @@
 use super::*;
 
+use crate::workflows::types::ReviewImpact;
+
+const REVIEW_IMPACTS: [ReviewImpact; 3] =
+    [ReviewImpact::Low, ReviewImpact::Medium, ReviewImpact::High];
+
 mod catalog;
 mod github_page;
 mod input;

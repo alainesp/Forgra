@@ -1665,6 +1665,10 @@ impl TuiApp {
                     }
                 }
             }
+            PopoverHitKind::ReviewImpactOption(index) => {
+                self.settings.popover = Some(SettingsPopover::ReviewImpact { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             PopoverHitKind::GitHubOption(index) => {
                 if let Some(SettingsPopover::GitHubPicker { selected, .. }) =
                     &mut self.settings.popover

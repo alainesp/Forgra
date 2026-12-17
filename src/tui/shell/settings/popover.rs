@@ -6,6 +6,19 @@ impl TuiApp {
             return;
         };
         match &popover {
+            SettingsPopover::ReviewImpact { selected } => {
+                let entries = REVIEW_IMPACTS.map(|impact| format!("{impact:?}"));
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Minimum review impact",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ReviewImpactOption,
+                    },
+                );
+            }
             SettingsPopover::GitHubPicker { action, selected } => {
                 let entries = self.github_picker_labels(*action);
                 self.render_settings_list_popover(

@@ -199,16 +199,24 @@ The default `workflow.plan_implement_review.implement` template inserts the acce
 For newly prepared tasks, the default implementation rework prompt keeps the original plan text and its existing output contract first. A single `## Rework feedback` section follows when there is feedback. The latest test or review request for that implementation step supplies its content.
 
 - Failed tests include the operator's feedback, the test summary, and each failed command with its exit status and nonempty stdout and stderr. The `{{test_commands}}` placeholder is empty during this rework. The numbered test artifact retains every command and its captured output, including passing commands.
-- Review rework includes the checked findings in dialog order followed by the operator note. Rated findings have an impact label. Automatic rework and CLI rejection include all findings.
+- Review rework includes the checked findings in dialog order followed by the operator note. Rated findings have an impact label. Automatic rework and CLI rejection include only findings at or above the saved minimum impact.
 - Process retries include the available error and operator retry note within the 1,200-character diagnostic limit. A process failure during test or review rework appends its diagnostic to that request's feedback. The execution saves retry input in `implementation-retry.json` so resume can recover it after an interruption or rate-limit stop. Resumed repairs include any subsequent clarification answers. Retrying a completed implementation starts with its resolved diagnostics cleared.
 
 Project overrides can include `{{tests_result}}` in `callsite.task.tests_rework`. In `callsite.task.review_rework`, `{{review_result}}` contains the review JSON filtered to the checked findings. `{{review_rework_feedback}}` contains the selected text and any note. If any finding is unchecked, `{{review_history}}` is empty so earlier rounds cannot reintroduce skipped issues. With a note alone, the filtered JSON contains an empty `blockers` array. Forgra respects omitted variables and adds no fallback text. Prepared tasks retain their frozen templates.
 
-Numbered rework history keeps the complete original review and, for checklist submissions, the selected zero-based indices in the original array. Resume and retry use the recorded selection. A later Review examines the work afresh and can report skipped issues again.
+Numbered rework history keeps the complete original review and, for filtered rework, the selected zero-based indices in the original array. Resume and retry use the recorded selection. A later Review examines the work afresh and can report skipped issues again.
 
 Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Implement runs with its configured harness, permissions, and approval rules. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review.
 
-The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. Every finding blocks approval, regardless of impact.
+The default review prompt `workflow.plan_implement_review.review_v3` receives the same approved plan as Implement. Its `ReviewResultV3` output contains one array of up to 20 distinct, nonblank issues. An empty array passes. The reviewer reports concrete findings at every impact level. The target repository’s `review.minimum_impact` determines which findings block progression.
+
+| Minimum | Blocking findings | Optional findings |
+| --- | --- | --- |
+| Low | High, Medium, Low | None |
+| Medium (default) | High, Medium | Low |
+| High | High | Medium, Low |
+
+The TUI, CLI and unattended automation save the minimum in task options at launch or queue time, including when queueing from Backlog. Checkpoint answers, restarts, retries and resumes keep that value. Older tasks without a saved minimum use Low. Automatic Review advances without spending its rework attempt when every finding is optional. Manual Review always pauses.
 
 ```json
 {"blockers":[{"impact":"high","issue":"src/storage.rs:42 discards pending changes when recovery fails."}]}

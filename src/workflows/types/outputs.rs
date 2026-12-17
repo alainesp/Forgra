@@ -84,17 +84,23 @@ pub struct ImplementationFileLineStats {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
 #[serde(deny_unknown_fields)]
 pub enum ReviewImpact {
     High,
+    #[default]
     Medium,
     Low,
 }
 
 impl ReviewImpact {
+    pub(crate) fn qualifies(self, minimum: Self) -> bool {
+        // Declaration order is highest impact first.
+        self <= minimum
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::High => "HIGH",
@@ -148,8 +154,10 @@ impl ReviewResultV3 {
         rows
     }
 
-    pub(crate) fn is_blocking(&self) -> bool {
-        !self.blockers.is_empty()
+    pub(crate) fn is_blocking(&self, minimum: ReviewImpact) -> bool {
+        self.blockers
+            .iter()
+            .any(|finding| finding.impact.qualifies(minimum))
     }
 
     pub(crate) fn blocker_texts(&self) -> Vec<&str> {

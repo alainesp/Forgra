@@ -58,6 +58,8 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
+    #[serde(default = "legacy_review_minimum")]
+    pub(crate) review_minimum: crate::workflows::types::ReviewImpact,
     #[serde(deserialize_with = "step_map")]
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
     #[serde(deserialize_with = "step_map")]
@@ -79,6 +81,17 @@ pub struct TaskOptions {
     automation_source: Option<AutomationTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_delivery: Option<TaskDeliveryOptions>,
+}
+
+fn legacy_review_minimum() -> crate::workflows::types::ReviewImpact {
+    crate::workflows::types::ReviewImpact::Low
+}
+
+pub(crate) fn review_minimum(metadata: &TaskMetadata) -> crate::workflows::types::ReviewImpact {
+    metadata
+        .runtime_options
+        .as_ref()
+        .map_or_else(legacy_review_minimum, |options| options.review_minimum)
 }
 
 impl TaskOptions {

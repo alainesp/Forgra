@@ -104,6 +104,13 @@ impl TuiApp {
                     self.reset_dashboard_max_age_hours();
                 }
             }
+            SettingsAction::MinimumReviewImpact => {
+                let selected = REVIEW_IMPACTS
+                    .iter()
+                    .position(|&value| value == self.forgra_config.review.minimum_impact)
+                    .unwrap_or(1);
+                self.settings.popover = Some(SettingsPopover::ReviewImpact { selected });
+            }
             SettingsAction::RerunOnboarding => self.start_onboarding_from_settings(),
             SettingsAction::LabelDefinitions => self.open_label_definitions_popover(),
             SettingsAction::GitRemotePushAfterTaskDelivery => {
@@ -196,6 +203,32 @@ impl TuiApp {
             return;
         };
         match popover {
+            SettingsPopover::ReviewImpact { mut selected } => {
+                let count = REVIEW_IMPACTS.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        let minimum = REVIEW_IMPACTS[selected];
+                        if self.ensure_workspace_owner("update review settings") {
+                            match crate::harness_config::update_review_minimum(
+                                &self.state_dir,
+                                minimum,
+                            ) {
+                                Ok(()) => {
+                                    self.invalidate_pending_project_refresh();
+                                    self.forgra_config.review.minimum_impact = minimum;
+                                }
+                                Err(error) => self.error_message = Some(format!("{error:#}")),
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::ReviewImpact { selected });
+            }
             SettingsPopover::GitHubPicker { action, selected } => {
                 self.github_picker_key(action, selected, key.code)
             }
@@ -503,7 +536,9 @@ fn settings_owner_action(
     trigger: SettingsActionTrigger,
 ) -> Option<&'static str> {
     match action {
-        SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),
+        SettingsAction::MinimumReviewImpact | SettingsAction::GitRemotePushAfterTaskDelivery => {
+            Some("update TUI settings")
+        }
         SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge
             if trigger == SettingsActionTrigger::Keyboard =>
         {

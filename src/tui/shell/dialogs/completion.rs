@@ -70,11 +70,21 @@ impl CompletionResult {
         if markdown {
             return Ok(Self::Markdown(text));
         }
-        Self::parse_json(&text, step, id)
-            .with_context(|| format!("Invalid result artifact '{relative}'"))
+        Self::parse_json(
+            &text,
+            step,
+            id,
+            crate::task_options::review_minimum(&run.metadata),
+        )
+        .with_context(|| format!("Invalid result artifact '{relative}'"))
     }
 
-    fn parse_json(text: &str, step: Option<&Step>, id: &str) -> Result<Self> {
+    fn parse_json(
+        text: &str,
+        step: Option<&Step>,
+        id: &str,
+        minimum: ReviewImpact,
+    ) -> Result<Self> {
         let value = serde_json::from_str(text)?;
         if let Some(step) = step
             && !step.output_schema.is_null()
@@ -101,10 +111,13 @@ impl CompletionResult {
                 Self::Implementation(result)
             }
             Some("RunTestsResult") => Self::Tests(serde_json::from_value(value)?),
-            Some("ReviewResultV3") => Self::Review(match step {
-                Some(step) => parse_review_artifact(step, value)?,
-                None => serde_json::from_value(value)?,
-            }),
+            Some("ReviewResultV3") => Self::Review(
+                match step {
+                    Some(step) => parse_review_artifact(step, value)?,
+                    None => serde_json::from_value(value)?,
+                },
+                minimum,
+            ),
             Some("CommitMessage") => {
                 let message = serde_json::from_value(value)?;
                 validate_commit_message_contract(&message).map_err(anyhow::Error::msg)?;
@@ -148,10 +161,13 @@ impl CompletionResult {
                 }
                 text
             }
-            Self::Review(review) => {
+            Self::Review(review, minimum) => {
                 let (verdict, icon, style) =
-                    review_checkpoint_verdict_parts(review, palette, icon_mode);
-                let mut text = Text::from(Line::styled(format!("{icon} {verdict}"), style));
+                    review_checkpoint_verdict_parts(review, *minimum, palette, icon_mode);
+                let mut text = Text::from(Line::styled(
+                    format!("{icon} {verdict} · Minimum {minimum:?}"),
+                    style,
+                ));
                 for row in review.checklist() {
                     text.push_line(Line::default());
                     text.extend(Text::from(row.feedback()));

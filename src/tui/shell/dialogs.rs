@@ -3853,10 +3853,10 @@ fn implementation_changed_files(result: &ImplementationResult) -> Vec<String> {
     paths
 }
 
-fn blocking_review(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> {
+fn review_checklist(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> {
     match (&question.presentation, question.checkpoint_body.as_ref()) {
         (UserQuestionPresentation::ReviewApproval { .. }, Some(CheckpointBody::Review(review)))
-            if review.artifact.is_blocking() =>
+            if !review.artifact.blockers.is_empty() =>
         {
             Some(review)
         }
@@ -3876,8 +3876,8 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         }
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
-        ApprovalButton::Retry if blocking_review(question).is_some() => "[ Rework ]",
-        ApprovalButton::Block if blocking_review(question).is_some() => "[ Block ]",
+        ApprovalButton::Retry if review_checklist(question).is_some() => "[ Rework ]",
+        ApprovalButton::Block if review_checklist(question).is_some() => "[ Block ]",
         ApprovalButton::Retry => APPROVAL_RETRY_LABEL,
         ApprovalButton::Block => APPROVAL_BLOCK_LABEL,
     }
@@ -4015,7 +4015,7 @@ pub(in crate::tui) fn render_approval_dialog(
     let (body, review_checkbox_rows) =
         approval_dialog_body(question, content_width, palette, state.as_deref());
     let show_question = approval_dialog_shows_footer_question(question);
-    let checklist = blocking_review(question);
+    let checklist = review_checklist(question);
     let button_rows = if checklist.is_some() && feedback.is_none() {
         wrapped_approval_buttons(question, content_width)
     } else {
@@ -4063,21 +4063,22 @@ pub(in crate::tui) fn render_approval_dialog(
     } else {
         0
     };
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(approval_dialog_title_line(
-                question,
-                has_active_tasks,
-                body_layout,
-                scroll,
-                state.as_deref().and_then(|state| state.review.as_ref()),
-                palette,
-                icon_mode,
-            ))
-            .border_style(palette.border_style()),
-        popup,
+    let (title, bottom) = approval_dialog_title_line(
+        question,
+        has_active_tasks,
+        body_layout,
+        scroll,
+        state.as_deref().and_then(|state| state.review.as_ref()),
+        palette,
+        icon_mode,
     );
+    let mut border = Block::default()
+        .borders(Borders::ALL)
+        .border_style(palette.border_style());
+    if let Some(bottom) = bottom {
+        border = border.title_bottom(bottom);
+    }
+    frame.render_widget(border.title(title), popup);
     render_selectable_body(frame, chunks[0], &body, scroll, selection, palette);
     let approval_body_hit_area = Rect {
         x: inner.x,
@@ -4263,17 +4264,22 @@ fn approval_dialog_title_line(
     draft: Option<&ReviewDraft>,
     palette: ThemePalette,
     icon_mode: IconMode,
-) -> Line<'static> {
+) -> (Line<'static>, Option<Line<'static>>) {
+    let mut bottom = None;
     let mut title = match question.checkpoint_body.as_ref() {
         Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
-            let (label, icon, style) =
-                review_checkpoint_verdict_parts(&review.artifact, palette, icon_mode);
+            let (label, icon, style) = review_checkpoint_verdict_parts(
+                &review.artifact,
+                review.minimum,
+                palette,
+                icon_mode,
+            );
             Line::from(vec![
                 Span::styled(icon.to_owned(), style),
                 Span::raw(" "),
-                Span::styled(label.to_owned(), style),
+                Span::styled(format!("{label} · Minimum {:?}", review.minimum), style),
             ])
         }
         Some(CheckpointBody::Text(_) | CheckpointBody::ConflictScope(..)) | None => {
@@ -4281,18 +4287,39 @@ fn approval_dialog_title_line(
             Line::from(title)
         }
     };
-    if let Some(review) = blocking_review(question) {
-        let total = review.artifact.blocker_texts().len();
-        let count = draft.map_or(total, |d| d.checked.iter().filter(|&&v| v).count());
-        let selection = format!("{count} of {total} selected");
-        let width = usize::from(body_layout.body_area.width);
-        if title.width() + 3 + selection.len() > width {
-            title = Line::styled("Review blocked", palette.error);
-        }
-        if title.width() + 3 + selection.len() <= width {
+    let selection = review_checklist(question).map(|review| {
+        let total = review.artifact.blockers.len();
+        let count = draft.map_or_else(
+            || {
+                review
+                    .artifact
+                    .blockers
+                    .iter()
+                    .filter(|b| b.impact.qualifies(review.minimum))
+                    .count()
+            },
+            |d| d.checked.iter().filter(|&&v| v).count(),
+        );
+        format!("{count} of {total} selected")
+    });
+    let width = usize::from(body_layout.body_area.width);
+    let selection_width = selection.as_ref().map_or(0, |text| 3 + text.len());
+    if let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref()
+        && title.width() + selection_width > width
+    {
+        let verdict = if review.artifact.is_blocking(review.minimum) {
+            "Blocked"
+        } else {
+            "Passed"
+        };
+        title = Line::from(format!("{verdict} · Minimum {:?}", review.minimum));
+    }
+    if let Some(selection) = selection {
+        if title.width() + selection_width <= width {
             title.spans.push(Span::raw(format!("   {selection}")));
         } else {
-            title = Line::styled(selection, palette.error);
+            bottom = Some(title);
+            title = Line::from(selection);
         }
     }
     if body_layout.max_scroll > 0 {
@@ -4305,7 +4332,7 @@ fn approval_dialog_title_line(
             palette.muted_style(),
         ));
     }
-    title
+    (title, bottom)
 }
 
 fn approval_dialog_body(
@@ -4623,7 +4650,7 @@ fn review_dialog_body(
         let checked = draft
             .and_then(|d| d.checked.get(position))
             .copied()
-            .unwrap_or(true);
+            .unwrap_or_else(|| row.impact.qualifies(review.minimum));
         let focused = position == draft.map_or(0, |d| d.cursor);
         let severity = match (row.impact, focused) {
             (ReviewImpact::High, true) => colors.high,
@@ -4661,10 +4688,11 @@ fn review_dialog_body(
 
 fn review_checkpoint_verdict_parts(
     review: &ReviewResultV3,
+    minimum: ReviewImpact,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> (&'static str, &'static str, Style) {
-    if review.is_blocking() {
+    if review.is_blocking(minimum) {
         (
             "Review found blocking issues",
             review_block_icon(icon_mode),
@@ -4887,7 +4915,9 @@ fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButt
         UserQuestionPresentation::ReviewApproval { .. }
     ) {
         return match question.checkpoint_body.as_ref() {
-            Some(CheckpointBody::Review(review)) if !review.artifact.is_blocking() => {
+            Some(CheckpointBody::Review(review))
+                if !review.artifact.is_blocking(review.minimum) =>
+            {
                 ApprovalButton::Continue
             }
             _ => ApprovalButton::Retry,
@@ -7020,7 +7050,7 @@ impl TuiApp {
         question: &UserQuestionDialog,
     ) -> &mut UserQuestionUiState {
         let key = user_question_key(question);
-        let review = blocking_review(question);
+        let review = review_checklist(question);
         let reset = !matches!(
             self.user_question_state.as_ref(),
             Some(state) if state.key == key
@@ -7055,7 +7085,12 @@ impl TuiApp {
             if saved.is_none() {
                 draft.review = review.map(|checkpoint| ReviewDraft {
                     checkpoint: checkpoint.clone(),
-                    checked: vec![true; checkpoint.artifact.blocker_texts().len()],
+                    checked: checkpoint
+                        .artifact
+                        .checklist()
+                        .iter()
+                        .map(|row| row.impact.qualifies(checkpoint.minimum))
+                        .collect(),
                     cursor: 0,
                     reveal_cursor: false,
                     error: None,
@@ -8753,7 +8788,8 @@ impl TuiApp {
         let key_id = user_question_key(question);
         match button {
             ApprovalButton::Continue => {
-                let blocking_override = blocking_review(question).is_some();
+                let blocking_override = review_checklist(question)
+                    .is_some_and(|review| review.artifact.is_blocking(review.minimum));
                 let result = if blocking_override {
                     override_blocking_review_approval(
                         &self.state_dir,

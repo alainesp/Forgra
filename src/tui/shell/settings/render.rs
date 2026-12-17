@@ -391,6 +391,13 @@ impl TuiApp {
                 Span::styled("  ", style),
                 Span::styled(dashboard_max_age_label(self), style),
             ]),
+            SettingsAction::MinimumReviewImpact => Line::styled(
+                format!(
+                    "Minimum review impact  {:?}  Findings below the minimum are optional.",
+                    self.forgra_config.review.minimum_impact
+                ),
+                style,
+            ),
             SettingsAction::RerunOnboarding => Line::from(vec![
                 Span::styled("First-use onboarding", style),
                 Span::styled("  ", style),

@@ -138,6 +138,16 @@ impl TuiLaunchManifest {
         recovered
     }
 
+    // Preparation resolves project preferences against the target, which may
+    // differ from the workspace that built the launch request.
+    pub(crate) fn with_prepared_minimum(mut self, base: &Utf8Path, task_id: Uuid) -> Result<Self> {
+        if let TuiLaunchOperation::Start { options, .. } = &mut self.operation {
+            let metadata = ArtifactStore::find_from(base, task_id)?.read_metadata()?;
+            options.review_minimum = crate::task_options::review_minimum(&metadata);
+        }
+        Ok(self)
+    }
+
     pub fn workflow_options(&self) -> Option<&TaskOptions> {
         match &self.operation {
             TuiLaunchOperation::Start { options, .. } | TuiLaunchOperation::Resume { options } => {
@@ -186,7 +196,9 @@ pub(crate) fn prepare_triggered_workflow_launch(
             Some(base),
         )
         .map_err(LaunchStorageError::classify)?;
-    let manifest = TuiLaunchManifest::start_workflow(workflow_id.to_owned(), input, jobs, options);
+    let manifest = TuiLaunchManifest::start_workflow(workflow_id.to_owned(), input, jobs, options)
+        .with_prepared_minimum(base, outcome.task_id)
+        .context(LaunchStorageError)?;
     write_tui_launch_manifest(&outcome.task_dir, &manifest).context(LaunchStorageError)?;
     Ok((outcome, manifest))
 }

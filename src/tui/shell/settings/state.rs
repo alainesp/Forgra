@@ -16,6 +16,7 @@ fn cycle_value<T: Copy + Eq>(values: &[T], current: T, delta: isize) -> T {
 pub(in crate::tui) enum SettingsAction {
     MaxActiveTasks,
     DashboardTaskAge,
+    MinimumReviewImpact,
     RerunOnboarding,
     LabelDefinitions,
     GitRemotePushAfterTaskDelivery,
@@ -283,6 +284,9 @@ pub(in crate::tui) enum SettingsPopover {
     },
     LabelDefinitions {
         edit: DialogTextEditState,
+    },
+    ReviewImpact {
+        selected: usize,
     },
     GitHubPicker {
         action: SettingsAction,

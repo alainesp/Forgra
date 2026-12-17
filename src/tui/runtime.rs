@@ -14,7 +14,7 @@ const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 impl TuiApp {
     pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
         let mut deadline = self.agy_limits.next_reset_redraw(now);
-        if self.has_running_dashboard_animation() {
+        if self.dashboard_composer_busy() || self.has_running_dashboard_animation() {
             merge_deadline(
                 &mut deadline,
                 now.checked_add(RUNNING_ANIMATION_REDRAW_INTERVAL)
@@ -143,6 +143,7 @@ impl TuiApp {
 
     fn composer_caret_animation_visible(&self) -> bool {
         self.terminal_focused
+            && !self.dashboard_composer_busy()
             && self.focus_pane == FocusPane::Composer
             && self.composer.focus == ComposerFocus::Prompt
             && self.composer.popover.is_none()
@@ -321,6 +322,23 @@ impl ComposerPlainEnterPasteGuard {
 }
 
 fn composer_plain_enter_guard_scope(app: &TuiApp) -> bool {
+    !app.dashboard_composer_busy() && composer_prompt_has_input(app)
+}
+
+#[cfg(any(windows, all(test, feature = "tui-harness-tests")))]
+pub(super) fn prepare_commit_completion(app: &TuiApp, converter: &mut WindowsVtInputConverter) {
+    if app.dashboard_composer_busy()
+        && composer_prompt_has_input(app)
+        && app
+            .commit_generation
+            .as_ref()
+            .is_some_and(|r| r.result.is_some())
+    {
+        converter.discard_partial_composer_input();
+    }
+}
+
+fn composer_prompt_has_input(app: &TuiApp) -> bool {
     app.pending_quit.is_none()
         && app.focus_pane == FocusPane::Composer
         && app.composer_visible()
@@ -699,6 +717,7 @@ fn terminal_event_is_transient_composer_prompt(app: &TuiApp, event: &Event) -> b
 fn transient_composer_prompt_scope(app: &TuiApp) -> bool {
     app.pending_quit.is_none()
         && app.focus_pane == FocusPane::Composer
+        && !app.dashboard_composer_busy()
         && app.composer_visible()
         && app.composer.focus == ComposerFocus::Prompt
         && app.composer.popover.is_none()
@@ -1187,6 +1206,8 @@ async fn run_loop(
             }
         };
         if !skip_terminal_io && redraw.take_request() {
+            #[cfg(windows)]
+            prepare_commit_completion(app, terminal_events.converter());
             #[cfg(windows)]
             if let Err(error) = draw_windows_frame(terminal, app, false) {
                 let outcome = redraw_recovery::recover(

@@ -694,3 +694,10 @@ pub(in crate::tui) fn dedupe_paths(paths: Vec<String>) -> Vec<String> {
         .into_iter()
         .collect()
 }
+
+#[derive(Debug)]
+pub(in crate::tui) struct CommitGeneration {
+    pub(in crate::tui) id: Uuid,
+    pub(in crate::tui) token: CancellationToken,
+    pub(in crate::tui) result: Option<Result<GeneratedGitCommitPrefill, String>>,
+}

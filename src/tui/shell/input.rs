@@ -1715,6 +1715,8 @@ impl TuiApp {
             PopoverHitKind::ChartsPickerEntry(index) => {
                 self.toggle_chart_picker_row(index);
             }
+            // Only composer hits remain. These may belong to a chat from the previous frame.
+            _ if self.dashboard_composer_busy() => return PopoverMouseResult::Consumed,
             PopoverHitKind::ComposerModeEntry(index) => {
                 self.composer.popover = Some(ComposerPopover::Mode { selected: index });
                 self.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

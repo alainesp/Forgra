@@ -477,7 +477,7 @@ impl TuiApp {
         if self.live_process_count() > 0 {
             return Some("live process tab is running".to_owned());
         }
-        if self.generated_commit_message_pending {
+        if self.commit_generation.is_some() {
             return Some("generated commit message work is running".to_owned());
         }
         None

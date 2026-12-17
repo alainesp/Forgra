@@ -421,6 +421,8 @@ Source-backed rows preserve original and sanitized labels. Deletion records the 
 
 Explorer excludes runtime/heavy directories such as `.git`, `.forgra`, `target`, and `node_modules`. Expanding and collapsing directories filters the repository projection without filesystem access. File tabs remain read-only.
 
+In the Git panel, click **Generate Commit** or press `m` to focus the dashboard composer. A spinner and **Cancel** replace the prompt while generation runs. Click **Cancel** or press `Esc` with the composer focused to stop. Cancellation and failure leave the draft and attachments intact. Success replaces them with an editable `/git commit` command. Review it and press `Enter` to submit it to the queue. You can switch to chats, Ask sessions, or terminals while you wait. Their input stays available, and completion leaves focus where you moved it.
+
 The Git panel groups staged, unstaged, untracked, renamed, deleted, and conflict state. Staging, unstaging, stash operations, and untracked deletion act directly on the current target; destructive untracked deletion uses `d` and requires a confirmation listing affected paths, while `x` never deletes untracked files. Conflicts remain visible but unsupported for diff action. Commit/amend/selected-path operations go through the queue.
 
 Diff baselines are context-aware:

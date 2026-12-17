@@ -20,6 +20,7 @@ pub(super) enum TuiMessage {
     Projection(TuiProjectionMessage),
     Backlog(TuiBacklogMessage),
     GeneratedCommitMessage {
+        id: Uuid,
         result: Result<GeneratedGitCommitPrefill, String>,
     },
     WorktreePruneFinished {
@@ -321,14 +322,12 @@ impl TuiApp {
                 self.handle_projection_message(message, app_tx);
             }
             TuiMessage::Backlog(message) => self.handle_backlog_message(message),
-            TuiMessage::GeneratedCommitMessage { result } => {
-                self.generated_commit_message_pending = false;
-                match result {
-                    Ok(prefill) => self.apply_generated_commit_prefill(prefill),
-                    Err(error) => {
-                        self.status_message = None;
-                        self.error_message = Some(error);
-                    }
+            TuiMessage::GeneratedCommitMessage { id, result } => {
+                // The loop still drains input for the spinner before the next draw.
+                if let Some(request) = &mut self.commit_generation
+                    && request.id == id
+                {
+                    request.result = Some(result);
                 }
             }
             TuiMessage::WorktreePruneFinished { result } => {

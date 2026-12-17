@@ -135,6 +135,7 @@ pub(in crate::tui) fn push_doctor_status(
 
 impl TuiApp {
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.finish_commit_generation_for_frame();
         self.reset_cursor_target();
         let root = frame.area();
         self.sync_modal_dialog_reveal_override();

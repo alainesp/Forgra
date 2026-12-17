@@ -294,6 +294,7 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     #[cfg(windows)]
     pending_win32_surrogate: Option<u16>,
     pending_vt_report: Vec<u8>,
+    discard_partial_input: bool,
     bracketed_paste_active: bool,
     bracketed_paste_marker_match: usize,
     discarding_paste: bool,
@@ -315,6 +316,7 @@ impl WindowsVtInputConverter {
             #[cfg(windows)]
             pending_win32_surrogate: None,
             pending_vt_report: Vec::new(),
+            discard_partial_input: false,
             bracketed_paste_active: false,
             bracketed_paste_marker_match: 0,
             discarding_paste: false,
@@ -324,6 +326,18 @@ impl WindowsVtInputConverter {
     pub(in crate::tui) fn parse_bytes(&mut self, bytes: &[u8], maybe_more: bool) -> Vec<Event> {
         if !bytes.is_empty() {
             self.pending_utf16_surrogate = None;
+        }
+        if self.discard_partial_input && bytes.len() > 1 {
+            let mut events = Vec::new();
+            for (index, byte) in bytes.iter().enumerate() {
+                let more = maybe_more || index + 1 < bytes.len();
+                events.extend(self.parse_bytes_with_key_modifiers(
+                    std::slice::from_ref(byte),
+                    more,
+                    KeyModifiers::NONE,
+                ));
+            }
+            return events;
         }
         self.parse_bytes_with_key_modifiers(bytes, maybe_more, KeyModifiers::NONE)
     }
@@ -380,6 +394,16 @@ impl WindowsVtInputConverter {
     fn clear_pending_utf16_surrogate(&mut self) {
         self.pending_utf16_surrogate = None;
         self.pending_win32_surrogate = None;
+    }
+
+    pub(in crate::tui) fn discard_partial_composer_input(&mut self) {
+        self.discard_partial_input = !self.pending_vt_report.is_empty()
+            || self.bracketed_paste_active
+            || self.pending_utf16_surrogate.is_some();
+        #[cfg(windows)]
+        {
+            self.discard_partial_input |= self.pending_win32_surrogate.is_some();
+        }
     }
 
     fn parse_bytes_with_key_modifiers(
@@ -483,6 +507,12 @@ impl WindowsVtInputConverter {
         events.extend(self.parse_termwiz_bytes(&termwiz_bytes, maybe_more, modifiers));
         if !maybe_more {
             self.reset_inactive_bracketed_paste_marker();
+        }
+        // Finish the report that began while editing was locked. Resetting
+        // the parser would expose its suffix as text, especially inside paste.
+        if self.discard_partial_input {
+            events.retain(|event| !matches!(event, Event::Key(_) | Event::Paste(_)));
+            self.discard_partial_composer_input();
         }
         events
     }
@@ -928,6 +958,10 @@ impl TerminalEventReader {
         })
     }
 
+    pub(super) fn converter(&mut self) -> &mut WindowsVtInputConverter {
+        &mut self.inner.converter
+    }
+
     pub(super) fn discard_unseen_input(&mut self) -> Result<()> {
         self.inner.discard_unseen_input()
     }
@@ -1019,7 +1053,7 @@ mod windows_terminal_events {
     pub(super) struct WindowsTerminalEventReader {
         input: HANDLE,
         output: HANDLE,
-        converter: WindowsVtInputConverter,
+        pub(super) converter: WindowsVtInputConverter,
         flush_deadline: Option<Instant>,
         native_mouse: NativeMouseButtons,
         pending: VecDeque<Event>,

@@ -4,11 +4,23 @@ const GENERATED_COMMIT_DIFF_LIMIT: usize = 16_000;
 const UNTRACKED_PREVIEW_LIMIT: u64 = 4_000;
 
 impl TuiApp {
+    pub(in crate::tui) fn dashboard_composer_busy(&self) -> bool {
+        self.commit_generation.is_some() && self.chat_composer.is_none()
+    }
+
+    pub(in crate::tui) fn cancel_commit_generation(&mut self) {
+        if let Some(request) = self.commit_generation.take() {
+            request.token.cancel();
+            self.status_message = Some("commit message generation cancelled".into());
+            self.composer.reset_caret_blink();
+        }
+    }
+
     pub(in crate::tui) fn start_generated_commit_message(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
-        if self.generated_commit_message_pending {
+        if self.commit_generation.is_some() {
             self.status_message = Some("commit message generation already in progress".to_owned());
             return;
         }
@@ -18,7 +30,24 @@ impl TuiApp {
                 Some("commit-message generation requires the TUI async runtime".to_owned());
             return;
         }
-        self.generated_commit_message_pending = true;
+        if self.chat_composer.is_some() {
+            self.open_existing_dashboard_or_create();
+        }
+        self.focus_pane = FocusPane::Composer;
+        self.composer.focus = ComposerFocus::Prompt;
+        self.composer.popover = None;
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.clear_selection();
+        self.clear_composer_layout_hits();
+        self.layout.popover_hits.clear();
+        let id = Uuid::new_v4();
+        let token = CancellationToken::new();
+        self.commit_generation = Some(CommitGeneration {
+            id,
+            token: token.clone(),
+            result: None,
+        });
         self.status_message = Some("generating commit message".to_owned());
         let base = self.git_base_dir().to_path_buf();
         let adapters = self
@@ -27,11 +56,29 @@ impl TuiApp {
             .unwrap_or_else(HarnessAdapterMap::real);
         let tx = app_tx.clone();
         tokio::spawn(async move {
-            let result = generate_git_commit_prefill(&base, adapters)
+            let result = generate_git_commit_prefill(&base, adapters, token)
                 .await
                 .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(TuiMessage::GeneratedCommitMessage { result });
+            let _ = tx.send(TuiMessage::GeneratedCommitMessage { id, result });
         });
+    }
+
+    pub(in crate::tui) fn finish_commit_generation_for_frame(&mut self) {
+        let Some(result) = self
+            .commit_generation
+            .as_mut()
+            .and_then(|r| r.result.take())
+        else {
+            return;
+        };
+        self.commit_generation = None;
+        match result {
+            Ok(prefill) => self.apply_generated_commit_prefill(prefill),
+            Err(error) => {
+                self.status_message = None;
+                self.error_message = Some(error);
+            }
+        }
     }
 
     pub(in crate::tui) fn apply_generated_commit_prefill(
@@ -41,9 +88,9 @@ impl TuiApp {
         let composer = if let Some((_, dashboard)) = &mut self.chat_composer {
             dashboard
         } else {
-            self.focus_pane = FocusPane::Composer;
             &mut self.composer
         };
+        composer.image_attachments.clear();
         composer.set_prompt(prefill.command);
         composer.slash_completion = None;
         composer.file_completion = None;
@@ -64,6 +111,7 @@ impl TuiApp {
 pub(in crate::tui) async fn generate_git_commit_prefill(
     base: &Utf8Path,
     adapters: HarnessAdapterMap,
+    cancellation_token: CancellationToken,
 ) -> Result<GeneratedGitCommitPrefill> {
     let repo = GitRepo::require(base)?;
     crate::runtime_config::check_repo_launch_harness_settings(&repo.root, &repo.root)?;
@@ -117,7 +165,10 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
         permission: PermissionPosture::ReadOnly,
         options: profile.harness_options(),
         execution: HarnessExecution::new(
-            HarnessExecutionControl::default(),
+            HarnessExecutionControl {
+                cancellation_token,
+                ..Default::default()
+            },
             HarnessExecutionOutput {
                 effort_warnings: Some(warnings_tx),
                 ..Default::default()
@@ -125,6 +176,9 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
             HarnessExecutionWorkspace::new(None, None, project_environment),
         ),
     };
+    if request.execution.control.cancellation_token.is_cancelled() {
+        anyhow::bail!("commit message generation cancelled");
+    }
     let message =
         crate::structured_output::execute_direct_v2::<crate::queue::QueueCommitMessage, _>(
             &adapters,

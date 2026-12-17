@@ -1083,6 +1083,7 @@ impl TuiApp {
     pub(super) fn clear_composer_layout_hits(&mut self) {
         self.layout.composer = None;
         self.layout.composer_prompt = None;
+        self.layout.commit_cancel = None;
         self.layout.composer_control_hits.clear();
         self.layout.codex_composer_control_hits.clear();
         self.layout.composer_dialog_notice_hit = None;
@@ -1120,6 +1121,10 @@ impl TuiApp {
             Constraint::Min(0),
         ])
         .areas(area);
+        if self.dashboard_composer_busy() && prompt.is_empty() {
+            self.render_commit_generation(frame, area);
+            return area;
+        }
         if !header.is_empty() {
             let line = self.composer_header_line(header, header.y);
             frame.render_widget(Paragraph::new(line), header);
@@ -1143,9 +1148,58 @@ impl TuiApp {
             width: prompt.width.saturating_sub(prompt_right_gutter),
             ..prompt
         };
+        if self.dashboard_composer_busy() {
+            self.layout.composer_control_hits.clear();
+            self.layout.composer_workflow_field_hits.clear();
+            self.layout.composer_workflow_title_hits.clear();
+            self.layout.composer_workflow_preview_area = None;
+            self.render_commit_generation(frame, editable);
+            return prompt;
+        }
         self.layout.composer_prompt = Some(editable);
         self.render_composer_prompt(frame, editable);
         prompt
+    }
+
+    fn render_commit_generation(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        let icon = tui_running_status_icon(self.icon_mode, tui_running_status_frame());
+        let status = match self.icon_mode {
+            IconMode::Ascii => "Generating commit message...",
+            _ => "Generating commit message…",
+        };
+        let width = usize::from(area.width);
+        let cancel = match width {
+            9.. => "[Cancel]",
+            4.. => "[x]",
+            _ => "x",
+        };
+        let prefix = if width >= display_width(status) + cancel.len() + 5 {
+            format!(" {icon} {status}  ")
+        } else if width >= 23 {
+            format!(" {icon} Generating  ")
+        } else if width >= cancel.len() + 3 {
+            format!(" {icon} ")
+        } else {
+            icon.to_owned()
+        };
+        let x = area.x + display_width(&prefix) as u16;
+        let y = area.y + area.height / 2;
+        self.layout.commit_cancel = Some(Rect::new(x, y, cancel.len() as u16, 1));
+        let line = Line::from(vec![
+            Span::raw(prefix),
+            Span::styled(cancel, self.palette.composer_accent_style()),
+        ]);
+        frame.render_widget(
+            Paragraph::new("").style(self.palette.composer_style()),
+            area,
+        );
+        frame.render_widget(
+            Paragraph::new(line).style(self.palette.composer_style()),
+            Rect::new(area.x, y, area.width, 1),
+        );
     }
 
     fn render_composer_prompt(&mut self, frame: &mut Frame<'_>, prompt_area: Rect) {
@@ -2843,6 +2897,12 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        if self.dashboard_composer_busy() {
+            if key.code == KeyCode::Esc {
+                self.cancel_commit_generation();
+            }
+            return Ok(false);
+        }
         if self.composer.popover.is_some() {
             self.handle_composer_popover_key(key);
             return Ok(false);
@@ -3044,6 +3104,9 @@ impl TuiApp {
     }
 
     pub(super) fn handle_composer_paste_text(&mut self, text: &str) {
+        if self.dashboard_composer_busy() {
+            return;
+        }
         if self.focus_pane != FocusPane::Composer {
             return;
         }
@@ -3069,6 +3132,9 @@ impl TuiApp {
     }
 
     pub(super) fn paste_composer_clipboard(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if self.dashboard_composer_busy() {
+            return;
+        }
         self.error_message = None;
         if let Err(error) = self.handle_composer_clipboard_paste() {
             self.error_message = Some(format!("paste failed: {error:#}"));
@@ -3121,6 +3187,9 @@ impl TuiApp {
     }
 
     fn ensure_composer_image_attachment_slot(&mut self) -> bool {
+        if self.dashboard_composer_busy() {
+            return false;
+        }
         if self.composer.image_attachments.len() < COMPOSER_IMAGE_ATTACHMENT_LIMIT {
             return true;
         }
@@ -3362,6 +3431,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn refresh_slash_completion(&mut self, preserve_selection: bool) {
+        if self.dashboard_composer_busy() {
+            return;
+        }
         let selected = if preserve_selection {
             self.composer
                 .slash_completion
@@ -3382,6 +3454,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn refresh_file_completion(&mut self, preserve_selection: bool) {
+        if self.dashboard_composer_busy() {
+            return;
+        }
         let selected = if preserve_selection {
             self.composer
                 .file_completion
@@ -3411,6 +3486,9 @@ impl TuiApp {
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
+        if self.dashboard_composer_busy() {
+            return;
+        }
         let Some(token) = file_mention_token_at(&self.composer.prompt, self.composer.cursor) else {
             self.reset_file_mention_candidate_refresh_session();
             return;
@@ -4927,6 +5005,14 @@ impl TuiApp {
     }
 
     pub(super) fn handle_composer_mouse_down(&mut self, column: u16, row: u16) {
+        if self.dashboard_composer_busy() {
+            if point_in_area(self.layout.commit_cancel, column, row) {
+                self.cancel_commit_generation();
+            } else {
+                self.focus_pane = FocusPane::Composer;
+            }
+            return;
+        }
         self.focus_pane = FocusPane::Composer;
         self.composer.popover = None;
         if let Some(hit) = self
@@ -7409,6 +7495,9 @@ impl TuiApp {
     }
 
     pub(super) fn scroll_composer_workflow_preview(&mut self, delta: isize) {
+        if self.dashboard_composer_busy() {
+            return;
+        }
         const STEP: usize = 8;
         if delta > 0 {
             self.composer.workflow_preview_scroll_x = self

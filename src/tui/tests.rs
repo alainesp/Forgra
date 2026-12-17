@@ -50442,7 +50442,7 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
         r#"{"composer":{"interactive_harness":"claude"}}"#,
     ] {
         fs::write(&path, stale).unwrap();
-        let error = generate_git_commit_prefill(&root, adapters.clone())
+        let error = generate_git_commit_prefill(&root, adapters.clone(), CancellationToken::new())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("composer.interactive_harness"));
@@ -50450,7 +50450,9 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
         assert_eq!(fs::read_to_string(&path).unwrap(), stale);
     }
     fs::write(path, "{}").unwrap();
-    let prefill = generate_git_commit_prefill(&root, adapters).await.unwrap();
+    let prefill = generate_git_commit_prefill(&root, adapters, CancellationToken::new())
+        .await
+        .unwrap();
 
     assert_eq!(prefill.scope, GeneratedCommitScope::Staged);
     assert_eq!(prefill.message.subject, "Fix \"tracked\"");
@@ -50503,7 +50505,9 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     let mut adapters = HarnessAdapterMap::new();
     adapters.insert(HarnessKind::Codex, fake.clone());
 
-    let prefill = generate_git_commit_prefill(&root, adapters).await.unwrap();
+    let prefill = generate_git_commit_prefill(&root, adapters, CancellationToken::new())
+        .await
+        .unwrap();
 
     assert_eq!(prefill.scope, GeneratedCommitScope::AllChanges);
     let args = parse_git_args(prefill.command.strip_prefix("/git ").unwrap()).unwrap();
@@ -54412,6 +54416,8 @@ async fn git_panel_mouse_generate_commit_clears_stale_error_and_applies_prefill(
     app.generated_commit_message_adapters = Some(adapters);
     app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Unicode;
+    app.add_composer_png_attachment(composer_png_attachment("old.png", 2, 1, 8))
+        .unwrap();
     app.error_message = Some("stale failure".to_owned());
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (log_tx, _) = mpsc::unbounded_channel();
@@ -54425,20 +54431,70 @@ async fn git_panel_mouse_generate_commit_clears_stale_error_and_applies_prefill(
     )
     .unwrap();
 
+    assert_eq!(app.focus_pane, FocusPane::Composer);
     assert!(app.error_message.is_none());
     assert_eq!(
         app.status_message.as_deref(),
         Some("generating commit message")
     );
-    assert!(app.generated_commit_message_pending);
+    assert!(app.commit_generation.is_some());
 
+    render_to_text(&mut app, 100, 20);
     let message = tokio::time::timeout(Duration::from_secs(2), app_rx.recv())
         .await
         .unwrap()
         .unwrap();
     app.handle_tui_message(message);
 
-    assert!(!app.generated_commit_message_pending);
+    {
+        let _io = super::guarded_fs::forbid_io();
+        let mut guard = ComposerPlainEnterPasteGuard::default();
+        handle_guarded_terminal_events_at(
+            &mut app,
+            &app_tx,
+            &log_tx,
+            vec![
+                Event::Paste("discard".into()),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ],
+            &mut guard,
+            Instant::now(),
+        );
+        assert!(guard.pending_deadline().is_none());
+        assert!(app.active_tasks.is_empty());
+        assert!(app.composer.prompt.is_empty());
+        let mut partial = Vec::new();
+        for report in [
+            "\x1b[13u",
+            "\x1b[57414;129u",
+            "\x1b[200~before\r\n\x1b[13uafter\x1b[201~",
+            #[cfg(windows)]
+            "\x1b[13;28;13;1;0;1_",
+            #[cfg(windows)]
+            "\x1b[13;28;13;0;0;1_",
+        ] {
+            for split in 1..report.len() {
+                let mut converter = WindowsVtInputConverter::new();
+                let (prefix, suffix) = report.split_at(split);
+                assert!(converter.parse_bytes(prefix.as_bytes(), true).is_empty());
+                super::runtime::prepare_commit_completion(&app, &mut converter);
+                partial.push((converter, suffix));
+            }
+        }
+        render_to_text(&mut app, 100, 20);
+        for (mut converter, suffix) in partial {
+            let events = converter.parse_bytes(format!("{suffix}x").as_bytes(), false);
+            assert_eq!(
+                events,
+                [Event::Key(KeyEvent::new(
+                    KeyCode::Char('x'),
+                    KeyModifiers::NONE
+                ))],
+                "{suffix:?}"
+            );
+        }
+    }
+    assert!(app.commit_generation.is_none());
     assert_eq!(
         app.status_message.as_deref(),
         Some("generated commit message for staged changes")
@@ -54446,6 +54502,10 @@ async fn git_panel_mouse_generate_commit_clears_stale_error_and_applies_prefill(
     assert_eq!(app.focus_pane, FocusPane::Composer);
     assert_eq!(app.composer.focus, ComposerFocus::Prompt);
     assert_eq!(app.composer.prompt, "/git commit -m 'Summarize staged'");
+    assert!(app.composer.image_attachments.is_empty());
+    assert_eq!(app.composer.cursor, app.composer.prompt.len());
+    app.handle_paste("!").unwrap();
+    assert!(app.composer.prompt.ends_with('!'));
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].timeout.is_zero());
@@ -54483,7 +54543,7 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
         .unwrap();
     }
 
-    assert!(app.generated_commit_message_pending);
+    assert!(app.commit_generation.is_some());
     assert_eq!(
         app.status_message.as_deref(),
         Some("commit message generation already in progress")
@@ -54495,7 +54555,8 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
         .unwrap();
     app.handle_tui_message(message);
 
-    assert!(!app.generated_commit_message_pending);
+    render_to_text(&mut app, 100, 20);
+    assert!(app.commit_generation.is_none());
     assert_eq!(app.composer.prompt, "/git commit -m 'Summarize once'");
     assert_eq!(fake.requests().len(), 1);
     assert!(
@@ -54503,6 +54564,231 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn git_panel_generate_commit_cancel_before_dispatch_skips_provider() {
+    let (_temp, root) = temp_git_root();
+    fs::write(root.join("tracked.txt"), "change").unwrap();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "tui_commit_message".into(),
+        vec![FakeAction::fail("unexpected dispatch".into())],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake.clone());
+    let mut app = test_app(root);
+    app.generated_commit_message_adapters = Some(adapters);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.start_generated_commit_message(&tx);
+    app.cancel_commit_generation();
+    let message = rx.recv().await.unwrap();
+    assert!(
+        matches!(message, TuiMessage::GeneratedCommitMessage { result: Err(ref error), .. }
+        if error.contains("cancelled"))
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn git_panel_generate_commit_freezes_only_dashboard_input() {
+    let (_temp, root) = temp_git_root();
+    fs::write(root.join("tracked.txt"), "change").unwrap();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "tui_commit_message".into(),
+        vec![FakeAction::wait_until_cancelled()],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake.clone());
+    let mut app = test_app(root);
+    app.generated_commit_message_adapters = Some(adapters);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.add_composer_png_attachment(composer_png_attachment("old.png", 2, 1, 8))
+        .unwrap();
+    app.composer.set_prompt("/git status".into());
+    app.composer.prompt_history.push("history".into());
+    app.reveal_side_panel(SidePanel::Git);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Char('m')), &tx, &logs).unwrap();
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    let token = app.commit_generation.as_ref().unwrap().token.clone();
+    let mut guard = ComposerPlainEnterPasteGuard::default();
+    {
+        let _io = super::guarded_fs::forbid_io();
+        for kind in [
+            PopoverHitKind::ComposerSlashCommand(0),
+            PopoverHitKind::ComposerModeEntry(0),
+            PopoverHitKind::ComposerSpeedEntry(0),
+        ] {
+            app.layout.popover_hits = vec![PopoverHit {
+                area: Rect::new(5, 5, 10, 1),
+                kind,
+            }];
+            app.handle_mouse_event_with_channels(
+                mouse(MouseEventKind::Down(MouseButton::Left), 5, 5),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            assert_eq!(app.composer.prompt, "/git status");
+            assert!(app.composer.popover.is_none());
+        }
+        let now = Instant::now();
+        assert_eq!(
+            app.next_animation_redraw_at(now),
+            Some(now + Duration::from_millis(250))
+        );
+        for mode in [IconMode::Unicode, IconMode::Ascii] {
+            app.icon_mode = mode;
+            for width in [120, 120, 20] {
+                let text = render_to_text(&mut app, width, 25);
+                let line = text.lines().find(|l| l.contains("[Cancel]")).unwrap();
+                assert!((0..4).any(|i| line.contains(super::tui_running_status_icon(mode, i))));
+                assert!(!text.contains("/git status"));
+                if width == 120 {
+                    assert!(line.contains("Generating commit message"));
+                }
+                assert!(app.cursor_target().is_none());
+                assert!(app.layout.composer_prompt.is_none());
+                assert!(app.layout.composer_control_hits.is_empty());
+                let area = app.layout.composer.unwrap();
+                for kind in [
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Drag(MouseButton::Left),
+                    MouseEventKind::Down(MouseButton::Right),
+                ] {
+                    app.handle_mouse_event_with_channels(mouse(kind, area.x, area.y), &tx, &logs)
+                        .unwrap();
+                }
+                handle_guarded_terminal_events_at(
+                    &mut app,
+                    &tx,
+                    &logs,
+                    vec![
+                        Event::Key(ctrl_key('a')),
+                        Event::Key(ctrl_key('v')),
+                        Event::Key(key(KeyCode::Up)),
+                        Event::Key(key(KeyCode::Tab)),
+                        Event::Key(key(KeyCode::Backspace)),
+                        Event::Paste("paste".into()),
+                        Event::Key(key(KeyCode::Char('x'))),
+                        Event::Key(key(KeyCode::Enter)),
+                    ],
+                    &mut guard,
+                    now,
+                );
+                assert!(guard.pending_deadline().is_none());
+                assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+                assert_eq!(app.composer.prompt, "/git status");
+                assert_eq!(app.composer.image_attachments.len(), 1);
+                assert!(app.composer.popover.is_none());
+                assert!(app.composer.selection.is_none());
+                assert!(app.active_tasks.is_empty());
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    app.focus_pane = FocusPane::Side;
+    app.handle_key(key(KeyCode::Esc), &tx, &logs).unwrap();
+    assert!(!token.is_cancelled());
+    let cancel = app.layout.commit_cancel.unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), cancel.x, cancel.y),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(token.is_cancelled());
+    assert!(app.commit_generation.is_none());
+    let late = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_tui_message(late);
+    assert!(app.error_message.is_none());
+    assert_eq!(app.composer.prompt, "/git status");
+    assert_eq!(app.composer.image_attachments.len(), 1);
+}
+
+#[tokio::test]
+async fn git_panel_generate_commit_retry_ignores_late_success_and_keeps_chat_focus() {
+    let (_temp, root) = temp_git_root();
+    fs::write(root.join("tracked.txt"), "change").unwrap();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "tui_commit_message".into(),
+        vec![
+            FakeAction::json(serde_json::json!({"subject":"late","body":null})),
+            FakeAction::fail("provider failed".into()),
+            FakeAction::json(serde_json::json!({"subject":"current","body":null})),
+        ],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake);
+    let mut app = test_app(root.clone());
+    app.generated_commit_message_adapters = Some(adapters);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let dashboard = app.active_pane_tab_id().unwrap();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let chat = app.active_pane_tab_id().unwrap();
+    app.composer.set_prompt("chat".into());
+    app.activate_tab_by_id(dashboard);
+    app.composer.set_prompt("original".into());
+    app.add_composer_png_attachment(composer_png_attachment("old.png", 2, 1, 8))
+        .unwrap();
+    app.activate_tab_by_id(chat);
+    app.start_generated_commit_message(&tx);
+    assert_eq!(app.active_pane_tab_id(), Some(dashboard));
+    let late = rx.recv().await.unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(!app.dashboard_composer_busy());
+    app.start_generated_commit_message(&tx);
+    app.handle_tui_message(late);
+    render_to_text(&mut app, 120, 25);
+    assert!(app.dashboard_composer_busy());
+    app.focus_pane = FocusPane::Main;
+    app.handle_tui_message(rx.recv().await.unwrap());
+    render_to_text(&mut app, 120, 25);
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("provider failed")
+    );
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.composer.prompt, "original");
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    app.start_generated_commit_message(&tx);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = process_stub(&root, "terminal");
+    terminal.writer = Some(recording_writer(written.clone()));
+    app.push_tab(MainTabKind::Process(Box::new(terminal)));
+    app.focus_pane = FocusPane::Main;
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert_eq!(&*written.lock().unwrap(), b"x");
+    app.activate_tab_by_id(chat);
+    app.focus_pane = FocusPane::Composer;
+    app.handle_paste(" edit").unwrap();
+    app.focus_pane = FocusPane::Main;
+    app.handle_tui_message(rx.recv().await.unwrap());
+    render_to_text(&mut app, 120, 25);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.composer.prompt, "chat edit");
+    app.activate_tab_by_id(dashboard);
+    assert!(app.composer.prompt.contains("current"));
+    assert!(app.composer.image_attachments.is_empty());
 }
 
 #[test]

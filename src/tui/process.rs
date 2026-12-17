@@ -484,6 +484,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cmd_uses_execute_and_exit_only_for_explicit_commands() {
+        assert!(shell_args_for(ShellKind::Cmd, None).is_empty());
+        let command = "echo first && echo second";
+        assert_eq!(
+            shell_args_for(ShellKind::Cmd, Some(command)),
+            ["/C", command]
+        );
+    }
+
+    #[test]
     fn unix_shell_kind_distinguishes_pwsh_from_posix_shells() {
         assert_eq!(
             shell_kind_for_unix_shell(Path::new("/usr/bin/pwsh")),

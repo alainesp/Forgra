@@ -44,7 +44,7 @@ pub(in crate::tui) fn read_transcript_aware_tail(
         .len();
     let tail_start = total_size.saturating_sub(size_limit);
     let mut header_probe = Vec::new();
-    let mut preceding = [b'\n'];
+    let mut preceding = *b"\n";
     if tail_start > 0 {
         (&mut file)
             .take(header_probe_limit.min(total_size))

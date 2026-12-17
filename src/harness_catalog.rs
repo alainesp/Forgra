@@ -2348,14 +2348,31 @@ mod tests {
         fs::create_dir_all(&shim_dir).unwrap();
         write_catalog_shim(&shim_dir, "codex", true);
         write_catalog_shim(&shim_dir, "agy", true);
-        fs::write(root.join(".forgra"), "not a directory").unwrap();
+        let catalog_path = tui_model_catalog_path(&root);
+        let _fault = set_before_persist_fault_hook(move |path| {
+            anyhow::ensure!(
+                path != catalog_path.as_std_path(),
+                "injected catalog persist failure"
+            );
+            Ok(())
+        });
         let _env = PathEnvGuard::prepend(&shim_dir);
 
         let refresh =
             refresh_tui_model_catalog(root, HarnessCatalog::with_static_fallbacks()).await;
 
-        assert_eq!(refresh.warnings.len(), 1);
-        assert!(refresh.warnings[0].contains("cache save failed"));
+        assert_eq!(refresh.warnings.len(), 1, "{:?}", refresh.warnings);
+        let warning = &refresh.warnings[0];
+        assert!(
+            warning.contains("TUI model catalog cache save failed"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("injected catalog persist failure"),
+            "{warning}"
+        );
+        assert!(refresh.fresh.is_empty());
+        assert_eq!(refresh.catalog, HarnessCatalog::with_static_fallbacks());
     }
 
     #[cfg(windows)]

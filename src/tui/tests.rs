@@ -55887,6 +55887,9 @@ fn codex_session_folded_output_keeps_agent_text_on_resize_and_copy() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     clear_startup_tab(&mut app);
     let mut session = codex_session_stub("Codex session");
+    // Compare the finished transcript without a ticking tab spinner between renders.
+    session.status = CodexSessionStatus::Idle;
+    session.active_turn_generation = None;
     let command = |method: &str| {
         TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), "")
             .with_item_id(Some("run".into()))

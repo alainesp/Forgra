@@ -1270,6 +1270,7 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
     let completed = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::Completed
     });
+    let completion = completion_assertion(completed.as_ref().ok().map(|metadata| metadata.id));
     let completed_metadata = completed.as_ref().ok().cloned();
     scenario.push_result("matching run completed", true, completed);
     if let Some(metadata) = completed_metadata {
@@ -1285,15 +1286,15 @@ fn run_automatic_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -> Re
             assert_fake_harness_records(&records, &["codex", "agy"]),
         );
     }
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "terminal pairs completed run",
-        &["Completed"],
+        &[completion],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(5)),
     )?;
     request_tui_quit_and_wait_step(&mut session, &mut scenario, "quit workflow session", true);
 
@@ -1507,6 +1508,7 @@ fn run_manual_reject_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -
     let completed = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::Completed
     });
+    let completion = completion_assertion(completed.as_ref().ok().map(|metadata| metadata.id));
     let completed_metadata = completed.as_ref().ok().cloned();
     scenario.push_result("matching run completed", true, completed);
     if let Some(metadata) = completed_metadata {
@@ -1522,15 +1524,15 @@ fn run_manual_reject_workflow_scenario(ctx: &ProbeContext, state: &mut Report) -
             ),
         );
     }
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "terminal pairs manual completion",
-        &["Completed"],
+        &[completion],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(5)),
     )?;
     request_tui_quit_and_wait_step(
         &mut session,
@@ -1658,20 +1660,21 @@ fn run_manual_continue_workflow_scenario(ctx: &ProbeContext, state: &mut Report)
     let completed = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::Completed
     });
+    let completion = completion_assertion(completed.as_ref().ok().map(|metadata| metadata.id));
     scenario.push_result(
         "matching resumed run completed after review",
         true,
         completed,
     );
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "terminal pairs continue completion",
-        &["Completed"],
+        &[completion],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(5)),
     )?;
     request_tui_quit_and_wait_step(
         &mut session,
@@ -1861,6 +1864,7 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
     let completed = wait_for_prompt_run(ctx, &prompt, |metadata| {
         metadata.status == TaskStatus::Completed
     });
+    let completion = completion_assertion(completed.as_ref().ok().map(|metadata| metadata.id));
     let completed_metadata = completed.as_ref().ok().cloned();
     scenario.push_result("matching run completed after answer", true, completed);
     if let Some(metadata) = completed_metadata {
@@ -1887,15 +1891,15 @@ fn run_codex_plan_question_workflow_scenario(ctx: &ProbeContext, state: &mut Rep
             assert_fake_harness_records(&records, &["codex", "agy"]),
         );
     }
-    capture_step(
+    wait_for_capture_step(
         ctx,
         state,
         &mut scenario,
         &session,
         "terminal pairs question completion",
-        &["Completed"],
+        &[completion],
         false,
-        Duration::from_millis(900),
+        ctx.timeout.min(Duration::from_secs(5)),
     )?;
     request_tui_quit_and_wait_step(
         &mut session,
@@ -3911,7 +3915,37 @@ fn wait_for_prompt_run(
     prompt: &str,
     predicate: impl Fn(&TaskMetadata) -> bool,
 ) -> Result<TaskMetadata> {
-    wait_for_prompt_run_with_timeout(ctx, prompt, ctx.timeout, predicate)
+    let deadline = Instant::now() + ctx.timeout;
+    let metadata = wait_for_prompt_run_with_timeout(ctx, prompt, ctx.timeout, predicate)?;
+    if metadata.status == TaskStatus::WaitingForUser {
+        // A checkpoint can render before the runner releases ownership. Sending
+        // Continue then fails, and blindly repeating it could skip the next step.
+        let store = ArtifactStore::open(&metadata.target, metadata.id)?;
+        wait_for_checkpoint_release(store.root().as_std_path(), deadline)?;
+    }
+    Ok(metadata)
+}
+
+fn wait_for_checkpoint_release(task_dir: &Path, deadline: Instant) -> Result<()> {
+    let path = task_dir.join("execution.lock");
+    let file = fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!(
+                    "timed out waiting for checkpoint release at {}",
+                    path.display()
+                );
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("checking {}", path.display()));
+            }
+        }
+    }
 }
 
 fn wait_for_prompt_run_with_timeout(
@@ -4479,14 +4513,41 @@ impl AssertionMatch {
     }
 }
 
+const COMPLETION_PREFIX: &str = "completed task: ";
+
+fn completion_assertion(id: Option<Uuid>) -> String {
+    let id = id.map_or_else(|| "missing task ID".to_owned(), |id| id.to_string());
+    format!("{COMPLETION_PREFIX}{id}")
+}
+
+fn task_completion_visible(text: &str, id: Uuid) -> bool {
+    let footer = format!("task {id} Completed");
+    let id = id.to_string();
+    let short = &id[..8];
+    text.lines().any(|line| {
+        line.contains(&footer)
+            || line.split(['│', '┃', '|']).any(|card| {
+                let mut fields = card.split_whitespace();
+                fields.next() == Some(short)
+                    && matches!(
+                        fields.next_back(),
+                        Some("COMPLETED" | "GIT-QUEUED" | "QUEUED")
+                    )
+            })
+    })
+}
+
 fn match_assertions(text: &str, assertions: &[&str]) -> AssertionMatch {
     let lower = text.to_ascii_lowercase();
     let mut matched = Vec::new();
     let mut missing = Vec::new();
     for assertion in assertions {
-        let matches = match assertion.strip_prefix("absent: ") {
-            Some(marker) => !lower.contains(&marker.to_ascii_lowercase()),
-            None => lower.contains(&assertion.to_ascii_lowercase()),
+        let matches = if let Some(id) = assertion.strip_prefix(COMPLETION_PREFIX) {
+            Uuid::parse_str(id).is_ok_and(|id| task_completion_visible(text, id))
+        } else if let Some(marker) = assertion.strip_prefix("absent: ") {
+            !lower.contains(&marker.to_ascii_lowercase())
+        } else {
+            lower.contains(&assertion.to_ascii_lowercase())
         };
         if matches {
             matched.push((*assertion).to_owned());
@@ -5494,6 +5555,58 @@ mod tests {
         assert_eq!(optional.status, ProbeStatus::FlakyRisk);
         assert_eq!(optional.steps[0].status, ProbeStatus::FlakyRisk);
         assert!(!optional.steps[0].required);
+    }
+
+    #[test]
+    fn checkpoint_requires_execution_owner_release_before_continue() {
+        let dir = tempdir().unwrap();
+        let owner = fs::File::create(dir.path().join("execution.lock")).unwrap();
+        owner.lock().unwrap();
+        let error = wait_for_checkpoint_release(dir.path(), Instant::now()).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        drop(owner);
+        wait_for_checkpoint_release(dir.path(), Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn task_completion_matches_footer_and_dashboard_delivery_for_the_same_task() {
+        let id = Uuid::parse_str("abcd1234-0000-4000-8000-000000000001").unwrap();
+        let assertion = completion_assertion(Some(id));
+        for screen in [
+            format!("│ task {id} Completed │"),
+            "│ abcd1234  25s  COMPLETED │".to_owned(),
+            "│ abcd1234  25s  GIT-QUEUED │".to_owned(),
+            "│ abcd1234  QUEUED │".to_owned(),
+        ] {
+            assert!(
+                match_assertions(&screen, &[&assertion]).all_matched(),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_completion_reports_missing_or_unrelated_evidence() {
+        let id = Uuid::nil();
+        let assertion = completion_assertion(Some(id));
+        for screen in [
+            "",
+            "task 00000000-0000-4000-8000-000000000001 Completed",
+            "│ 00000000 RUNNING │ 12345678 COMPLETED │",
+            "│ 00000000 RUNNING │\n│ 12345678 GIT-QUEUED │",
+            "│ 00000000 QUEUE-BLOCKED │",
+        ] {
+            let result = match_assertions(screen, &[&assertion]);
+            assert_eq!(result.missing, [assertion.as_str()], "{screen}");
+            assert_eq!(result.status(false), ProbeStatus::FlakyRisk);
+        }
+        assert!(
+            !match_assertions(
+                &format!("task {id} Completed"),
+                &[&completion_assertion(None)]
+            )
+            .all_matched()
+        );
     }
 
     #[test]

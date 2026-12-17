@@ -2,6 +2,8 @@ use super::*;
 use crate::artifacts::TranscriptEvent;
 use Delivery::*;
 
+pub(in crate::tui) const ACCEPTED_CORRECTION: &str = "AcceptedCorrection";
+
 pub(super) fn codex_delivery(
     turn: &str,
     result: Option<&Value>,
@@ -65,12 +67,17 @@ impl SteeringSubmission {
         )
     }
     pub(in crate::tui) fn event(&self) -> TranscriptEvent {
-        TranscriptEvent::tool_output(
-            Some("forgra/steer".into()),
-            Some("Correction".into()),
-            self.label(),
-        )
-        .with_item_id(Some(self.id.to_string()))
+        let (name, body) = if self.status == Accepted {
+            let prompt = crate::log_redaction::redact_secrets(&self.original);
+            (
+                ACCEPTED_CORRECTION,
+                prompt_with_images(&prompt, self.launch.image_attachments.len()),
+            )
+        } else {
+            ("Correction", self.label())
+        };
+        TranscriptEvent::tool_output(Some("forgra/steer".into()), Some(name.into()), body)
+            .with_item_id(Some(self.id.to_string()))
     }
 }
 

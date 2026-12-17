@@ -262,7 +262,9 @@ In a running Codex or Antigravity chat, press **Enter** to correct the current t
 | Alt+Enter | Steer a standalone Antigravity chat or use the usual newline shortcut elsewhere |
 | Ctrl+R | Pick an unconfirmed or unsent message to restore |
 
-Corrections wait for open questions and permissions. Forgra sends them in submission order and can send several before the provider acknowledges the first. Corrections can reach the model ahead of queued work. An **Accepted** correction stays in the original turn with its model, effort, speed and usage. Plan and Review receive the correction directly. Composer edits remain available for later turns.
+Corrections wait for open questions and permissions. Forgra sends them in submission order and can send several before the provider acknowledges the first. Corrections can reach the model ahead of queued work. An accepted correction stays in the original turn with its model, effort, speed and usage. Plan and Review receive the correction directly. Composer edits remain available for later turns.
+
+When the provider accepts a correction, the transcript replaces `> Steering - ` with `↪ ` (`-> ` in ASCII mode). The arrow appears on each line you entered and stays visible when you copy the text or reopen the chat. Image counts follow the correction, as in `↪ Fix this [2 image(s)]`.
 
 Skills, provider commands and changes to preset or permissions use separate turns. Local commands keep their usual behavior. If the provider definitively rejects steering or the turn ends before dispatch, Forgra changes **Steering** to **Queued** and uses the settings saved at submission. Follow-ups use normal image validation and the saved preset template. They start in submission order after the preceding turn succeeds and its completion is saved.
 

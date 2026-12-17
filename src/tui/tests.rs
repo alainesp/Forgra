@@ -45174,16 +45174,51 @@ fn chat_draft_pending_and_recovery() {
 }
 
 #[test]
-fn chat_draft_wrapped_background_and_copy() {
+fn steering_wrapped_background_and_copy() {
     use super::{SelectableTextBody, SelectableTextRange, render_selectable_text_body};
+    use crate::acp::Delivery::*;
+    let mut item = SteeringSubmission {
+        id: uuid::Uuid::new_v4(),
+        status: Pending,
+        launch: codex_launch_options("provider prompt"),
+        original: "edit".into(),
+        fallback_turn: None,
+        queued_before: 0,
+        position: 0,
+    };
+    for (status, label) in [
+        (Pending, "Steering"),
+        (Dispatched, "Steering"),
+        (Queued, "Queued"),
+        (Unconfirmed, "Unconfirmed"),
+        (NotSent, "Not sent"),
+    ] {
+        item.status = status;
+        assert_eq!(item.event().body(), format!("{label} - edit"));
+    }
+    item.status = Accepted;
+    item.launch.image_attachments = vec![
+        HarnessImageAttachment {
+            name: "one.png".into(),
+            path: "one.png".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 4,
+        };
+        2
+    ];
+    item.original.clear();
+    assert_eq!(item.event().body(), "[2 image(s)]");
+    item.original = "edit\n--api-key=abcdefghijk".into();
+    assert_eq!(
+        item.event().body(),
+        "edit\n--api-key=[REDACTED] [2 image(s)]"
+    );
     let events = [
         codex_session_prompt_marker_event(1, "abcdefghijk").unwrap(),
         codex_session_answer_marker_event(1, "yes").unwrap(),
-        TranscriptEvent::tool_output(
-            Some("forgra/steer".into()),
-            Some("Correction".into()),
-            "edit",
-        ),
+        item.event(),
         TranscriptEvent::agent("reply"),
     ];
     let _guard = super::guarded_fs::forbid_io();
@@ -45198,52 +45233,69 @@ fn chat_draft_wrapped_background_and_copy() {
             ..Default::default()
         },
     ] {
-        for width in [8, 20] {
-            let text =
-                render_semantic_transcript(&events, &TranscriptFoldState::default(), palette).text;
-            let body = SelectableTextBody::from_exact_text(text, width);
-            let (anchor, focus) = body.select_all_positions().unwrap();
-            let range = SelectableTextRange { anchor, focus };
-            assert_eq!(
-                body.selected_text(range).unwrap().trim_end(),
-                "> abcdefghijk\n\n> yes\n\n> edit\n\nreply"
-            );
-            let mut terminal = Terminal::new(TestBackend::new(width as u16, 16)).unwrap();
-            let bg = blend_colors(palette.accent, palette.composer_bg, 1, 10).unwrap();
-            for selection in [None, Some(range)] {
-                terminal
-                    .draw(|frame| {
-                        render_selectable_text_body(
-                            frame,
-                            frame.area(),
-                            &body,
-                            0,
-                            selection,
-                            palette,
-                        )
-                    })
-                    .unwrap();
-                let buffer = terminal.backend().buffer();
-                for (y, row) in body.rows.iter().enumerate() {
-                    if row.text == "reply" || row.text.is_empty() {
-                        assert_ne!(buffer[(width as u16 - 1, y as u16)].bg, bg);
-                    } else {
-                        assert_eq!(
-                            buffer[(0, y as u16)].bg,
-                            if selection.is_some() {
-                                palette.selection_bg
-                            } else {
-                                bg
-                            }
-                        );
-                        assert_eq!(
-                            buffer[(width as u16 - 1, y as u16)].bg,
-                            if selection.is_some() && row.display_width == width {
-                                palette.selection_bg
-                            } else {
-                                bg
-                            }
-                        );
+        for (icon_mode, marker) in [
+            (IconMode::Ascii, "->"),
+            (IconMode::Unicode, "↪"),
+            (IconMode::Nerd, "↪"),
+        ] {
+            for width in [8, 40] {
+                let text = render_semantic_transcript_with_options(
+                    &events,
+                    &TranscriptFoldState::default(),
+                    palette,
+                    SemanticTranscriptRenderOptions {
+                        icon_mode,
+                        ..Default::default()
+                    },
+                )
+                .text;
+                assert_eq!(text.lines[4].spans[0].style.fg, Some(palette.accent));
+                let body = SelectableTextBody::from_exact_text(text, width);
+                let (anchor, focus) = body.select_all_positions().unwrap();
+                let range = SelectableTextRange { anchor, focus };
+                assert_eq!(
+                    body.selected_text(range).unwrap().trim_end(),
+                    format!(
+                        "> abcdefghijk\n\n> yes\n\n{marker} edit\n{marker} --api-key=[REDACTED] [2 image(s)]\n\nreply"
+                    )
+                );
+                let mut terminal = Terminal::new(TestBackend::new(width as u16, 24)).unwrap();
+                let bg = blend_colors(palette.accent, palette.composer_bg, 1, 10).unwrap();
+                for selection in [None, Some(range)] {
+                    terminal
+                        .draw(|frame| {
+                            render_selectable_text_body(
+                                frame,
+                                frame.area(),
+                                &body,
+                                0,
+                                selection,
+                                palette,
+                            )
+                        })
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    for (y, row) in body.rows.iter().enumerate() {
+                        if row.text == "reply" || row.text.is_empty() {
+                            assert_ne!(buffer[(width as u16 - 1, y as u16)].bg, bg);
+                        } else {
+                            assert_eq!(
+                                buffer[(0, y as u16)].bg,
+                                if selection.is_some() {
+                                    palette.selection_bg
+                                } else {
+                                    bg
+                                }
+                            );
+                            assert_eq!(
+                                buffer[(width as u16 - 1, y as u16)].bg,
+                                if selection.is_some() && row.display_width == width {
+                                    palette.selection_bg
+                                } else {
+                                    bg
+                                }
+                            );
+                        }
                     }
                 }
             }
@@ -56580,6 +56632,32 @@ async fn steering_correlates_reversed_replies_and_orders_the_fallback() {
     assert_eq!(turns.len(), 4);
     assert_eq!(turns[0].steering[0].status, crate::acp::Delivery::Queued);
     assert_eq!(turns[0].steering[1].status, crate::acp::Delivery::Accepted);
+    let restored = load_interactive_sessions(&root).unwrap();
+    let mut replay = Vec::new();
+    restored[0].turns[0].insert_steering(&mut replay, 0);
+    let live = app
+        .focused_chat()
+        .unwrap()
+        .semantic_transcript
+        .iter()
+        .filter(|event| is_steering_event(event))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(live, replay);
+    let rendered = fully_expanded_semantic_transcript_text(&live);
+    assert!(rendered.contains("> Queued - hold-first"), "{rendered}");
+    assert!(rendered.contains("↪ second\n↪ line"), "{rendered}");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for (mode, marker) in [(IconMode::Ascii, "->"), (IconMode::Unicode, "↪")] {
+            app.icon_mode = mode;
+            for _ in 0..2 {
+                let screen = buffer_to_text(&render_to_buffer(&mut app, 120, 60));
+                assert!(screen.contains(&format!("{marker} second")), "{screen}");
+                assert!(screen.contains(&format!("{marker} line")), "{screen}");
+            }
+        }
+    }
     let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
     let requests = log
         .lines()

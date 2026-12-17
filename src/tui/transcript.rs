@@ -374,8 +374,8 @@ fn render_blocks(
         if !lines.is_empty() {
             lines.push(Line::raw(""));
         }
-        if let Some(body) = codex_session_user_marker_body(event) {
-            push_codex_session_user_marker_lines(&mut lines, body, palette);
+        if let Some((marker, body)) = codex_session_user_marker(event, options.icon_mode) {
+            push_codex_session_user_marker_lines(&mut lines, marker, body, palette);
             continue;
         }
         if let Some(body) = harness_answer_quote_body(event) {
@@ -478,7 +478,10 @@ fn render_blocks(
     }
 }
 
-fn codex_session_user_marker_body(event: &TranscriptEvent) -> Option<&str> {
+fn codex_session_user_marker(
+    event: &TranscriptEvent,
+    mode: IconMode,
+) -> Option<(&'static str, &str)> {
     match event {
         TranscriptEvent::ToolOutput {
             method: Some(method),
@@ -489,7 +492,17 @@ fn codex_session_user_marker_body(event: &TranscriptEvent) -> Option<&str> {
             || (method == CODEX_SESSION_PROMPT_METHOD && name == CODEX_SESSION_PROMPT_NAME)
             || (method == CODEX_SESSION_ANSWER_METHOD && name == CODEX_SESSION_ANSWER_NAME) =>
         {
-            Some(body)
+            let marker = if method == "forgra/steer"
+                && name == super::codex_session::steering::ACCEPTED_CORRECTION
+            {
+                match mode {
+                    IconMode::Ascii => "-> ",
+                    IconMode::Unicode | IconMode::Nerd => "↪ ",
+                }
+            } else {
+                "> "
+            };
+            Some((marker, body))
         }
         _ => None,
     }
@@ -497,6 +510,7 @@ fn codex_session_user_marker_body(event: &TranscriptEvent) -> Option<&str> {
 
 fn push_codex_session_user_marker_lines(
     lines: &mut Vec<Line<'static>>,
+    marker: &'static str,
     body: &str,
     palette: ThemePalette,
 ) {
@@ -505,7 +519,7 @@ fn push_codex_session_user_marker_lines(
     for line in body.lines() {
         lines.push(
             Line::from(vec![
-                Span::styled("> ", marker_style),
+                Span::styled(marker, marker_style),
                 Span::styled(line.to_owned(), text_style),
             ])
             .style(user_row_style(palette)),

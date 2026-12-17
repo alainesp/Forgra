@@ -1081,12 +1081,14 @@ pub(super) fn save_tui_onboarding_apply_config(
     onboarding: OnboardingConfig,
     overrides: &WorkflowOverrides,
     git: GitConfig,
+    max_active: Option<usize>,
 ) -> Result<()> {
     tui_document::update_onboarding_apply(
         base,
         onboarding_config_value(onboarding),
         (!overrides.is_empty()).then(|| workflow_overrides_config_value(overrides)),
         git_config_value(git),
+        max_active,
     )
 }
 

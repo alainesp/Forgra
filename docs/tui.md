@@ -122,7 +122,7 @@ Contract-defining TUI defaults:
 
 | Setting | Default and bounds |
 | --- | --- |
-| `tasks.max_active` | Omitted means available process parallelism (minimum fallback `1`); explicit values must be `1..=available_parallelism`. |
+| `tasks.max_active` | The scheduler and tracker auto-starts use `max(1, available_parallelism / 2)` rounded down when omitted, with fallback `1`. Explicit values must be `1..=available_parallelism`. |
 | `tasks.dashboard_max_age_hours` | `1`; valid `0..=168`; `0` disables automatic archiving. |
 | `panes.max_auto_open` | `6`; valid `1..=12`. |
 | `git.remote_push_after_task_delivery` | Omitted defaults to `true`. Set to `false` to keep current-branch deliveries local. An explicit `null` for this preference or the `git` section keeps push off. Malformed or unreadable Git settings also disable automatic push. |
@@ -543,6 +543,12 @@ The task-cost histogram uses positive known-cost filtered tasks only, reports ex
 ## Onboarding and validation
 
 On first launch and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. Codex starts as primary when available. Otherwise, Antigravity starts as primary if available. Missing harnesses stay disabled.
+
+Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Max active tasks and Minimum review impact. The last two start at the current project values. Arrows adjust the count or cycle Low, Medium and High. **Space** restores automatic concurrency or Medium. Selecting a number fixes `tasks.max_active` in `.forgra/tui.json`, even when it equals today's default. Automatic mode omits the key so the limit follows available CPUs. Apply updates the live scheduler and `review.minimum_impact` in `.forgra/config.json`. Background automation keeps its own limit.
+
+Press **Enter** or **N** for Project Tests and **Backspace** to return. Edits stay in the wizard through detection and failed tests. **Esc** cancels a command edit first, otherwise it discards drafts. Passive windows dismiss the wizard for this session without saving a marker. Saving requires workspace ownership. Existing version 1 completion markers remain valid.
+
+Each opening checks Git and the launch directory in the background. Both steps warn if Git needs installing or adding to PATH (restart Forgra afterward), or if you need to open Forgra inside a usable repository. These warnings are advisory. While Git is pending or unusable, Forgra withholds a sole suggested `git status --short` from either detector and preserves existing workflow and delivery tests on Apply. Mixed lists and manual commands still run. Deliberately clearing the list clears both saved lists.
 
 In the harness list, press **Space** to toggle a harness or **P** to make it primary. Disabling the primary promotes the next enabled harness. You need an enabled primary to continue.
 

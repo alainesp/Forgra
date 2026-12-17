@@ -16,8 +16,6 @@ use crate::skills::validate_skill_name;
 use crate::task_options::StepSkillOverride;
 use crate::workflows::types::{HarnessKind, StepAutomationMode};
 
-use super::default_max_active_tasks;
-
 pub(crate) const TUI_CONFIG_FILE: &str = "tui.json";
 const DEFAULT_MAX_AUTO_OPEN_PANES: usize = 6;
 const MIN_MAX_AUTO_OPEN_PANES: usize = 1;
@@ -643,9 +641,9 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
     }
     let tasks = raw.tasks.unwrap_or_default();
     if let Some(max_active) = tasks.max_active {
-        let cpu_default = default_max_active_tasks();
-        if !(MIN_MAX_ACTIVE_TASKS..=cpu_default).contains(&max_active) {
-            bail!("tasks.max_active must be between {MIN_MAX_ACTIVE_TASKS} and {cpu_default}");
+        let cpu_limit = crate::runtime_config::available_cpus();
+        if !(MIN_MAX_ACTIVE_TASKS..=cpu_limit).contains(&max_active) {
+            bail!("tasks.max_active must be between {MIN_MAX_ACTIVE_TASKS} and {cpu_limit}");
         }
     }
     if let Some(max_age) = tasks.dashboard_max_age_hours
@@ -1104,8 +1102,14 @@ pub(crate) fn update_onboarding_apply(
     onboarding: Value,
     workflow_overrides: Option<Value>,
     git: Value,
+    max_active: Option<usize>,
 ) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
+        set_optional_value(
+            section_object(root, "tasks"),
+            "max_active",
+            max_active.map(Value::from),
+        );
         root.insert("onboarding".to_owned(), onboarding);
         set_optional_value(root, "workflow_overrides", workflow_overrides);
         root.insert("git".to_owned(), git);
@@ -1142,9 +1146,10 @@ fn section_object<'a>(
     root: &'a mut Map<String, Value>,
     section: &str,
 ) -> &'a mut Map<String, Value> {
-    let value = root
-        .entry(section.to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
+    let value = root.entry(section.to_owned()).or_insert(Value::Null);
+    if value.is_null() {
+        *value = Value::Object(Map::new());
+    }
     value
         .as_object_mut()
         .expect("strict document section has an object shape")
@@ -1195,6 +1200,19 @@ mod tests {
             .to_string(),
         );
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn onboarding_accepts_null_optional_sections() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for limit in [Some(1), None] {
+            fs::write(&path, r#"{"tasks":null,"onboarding":null}"#).unwrap();
+            update_onboarding_marker(&root, 1, true, "2026-01-01T00:00:00Z").unwrap();
+            update_onboarding_apply(&root, json!({}), None, json!({}), limit).unwrap();
+            assert_eq!(read_tui_max_active_tasks(&root).unwrap(), limit);
+        }
     }
 
     #[test]

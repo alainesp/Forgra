@@ -4,6 +4,7 @@ use crate::harness_config::ForgraConfig;
 use crate::task_tests::{
     DEFAULT_TEST_TIMEOUT, TestCommandProgress, TestFailurePolicy, TestRunOptions, run_test_commands,
 };
+use crate::workflows::types::ReviewImpact;
 use crate::workflows::types::TestCommandResult;
 use time::format_description::well_known::Rfc3339;
 
@@ -66,13 +67,32 @@ pub(super) enum OnboardingSetupFocus {
     #[default]
     Automation,
     Harnesses,
+    MaxActive,
+    Review,
 }
 
-impl OnboardingSetupFocus {
-    fn toggle(self) -> Self {
-        match self {
-            Self::Automation => Self::Harnesses,
-            Self::Harnesses => Self::Automation,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnboardingGit {
+    Pending,
+    Unavailable,
+    NoRepository,
+    Ready,
+}
+
+impl OnboardingGit {
+    fn check(base: &Utf8Path) -> Self {
+        Self::from_checks(crate::doctor::git_available(), || {
+            matches!(crate::git::GitRepo::discover(base), Ok(Some(_)))
+        })
+    }
+
+    fn from_checks(available: bool, repository: impl FnOnce() -> bool) -> Self {
+        if !available {
+            Self::Unavailable
+        } else if repository() {
+            Self::Ready
+        } else {
+            Self::NoRepository
         }
     }
 }
@@ -248,8 +268,24 @@ struct OnboardingTestRunContext {
     cancellation_token: CancellationToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandSource {
+    Suggested,
+    Omitted,
+    Edited,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct OnboardingWizard {
+    pub(super) max_active: Option<usize>,
+    pub(super) minimum: ReviewImpact,
+    cpu_limit: usize,
+    git_request: Option<u64>,
+    git: OnboardingGit,
+    local: ProjectDetectionResult,
+    command_source: CommandSource,
+    reveal_focus: bool,
+    notice_rows: usize,
     pub(super) step: OnboardingStep,
     pub(super) setup_focus: OnboardingSetupFocus,
     pub(super) automation: OnboardingAutomationChoice,
@@ -297,6 +333,15 @@ impl OnboardingWizard {
     pub(super) fn new(base: &Utf8Path, doctor_report: Option<&DoctorReport>) -> Self {
         let fallback = detect_project_locally(base);
         let mut wizard = Self {
+            max_active: None,
+            minimum: ReviewImpact::default(),
+            cpu_limit: crate::runtime_config::available_cpus(),
+            git_request: None,
+            git: OnboardingGit::Pending,
+            local: fallback.clone(),
+            command_source: CommandSource::Suggested,
+            reveal_focus: false,
+            notice_rows: 0,
             step: OnboardingStep::Setup,
             setup_focus: OnboardingSetupFocus::default(),
             automation: OnboardingAutomationChoice::default(),
@@ -317,7 +362,7 @@ impl OnboardingWizard {
             detection_started: false,
             detection_request_id: 0,
             detection_cancellation_token: None,
-            test_commands: fallback.commands.clone(),
+            test_commands: Vec::new(),
             detection_result: fallback,
             detection_warning: None,
             selected_command: 0,
@@ -331,6 +376,7 @@ impl OnboardingWizard {
             last_test_result: None,
             test_run_error: None,
         };
+        wizard.refresh_suggestion();
         if let Some(report) = doctor_report {
             wizard.apply_doctor_report(report);
         }
@@ -402,8 +448,50 @@ impl OnboardingWizard {
         })
     }
 
-    fn toggle_setup_focus(&mut self) {
-        self.setup_focus = self.setup_focus.toggle();
+    pub(super) fn with_settings(
+        mut self,
+        max_active: Option<usize>,
+        minimum: ReviewImpact,
+    ) -> Self {
+        self.max_active = max_active;
+        self.minimum = minimum;
+        self
+    }
+
+    fn active_count(&self) -> usize {
+        self.max_active
+            .unwrap_or_else(|| crate::runtime_config::default_for_cpus(self.cpu_limit))
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        use OnboardingSetupFocus::*;
+        let order = [Automation, Harnesses, MaxActive, Review];
+        self.setup_focus = order[offset_index(self.setup_focus as usize, order.len(), delta)];
+    }
+
+    fn adjust(&mut self, delta: isize) {
+        match self.setup_focus {
+            OnboardingSetupFocus::Automation => {
+                self.automation = if delta < 0 {
+                    self.automation.previous()
+                } else {
+                    self.automation.next()
+                }
+            }
+            OnboardingSetupFocus::Harnesses => self.move_selected_harness(delta),
+            OnboardingSetupFocus::MaxActive => {
+                self.max_active = Some(
+                    self.active_count()
+                        .saturating_add_signed(delta)
+                        .clamp(1, self.cpu_limit),
+                )
+            }
+            OnboardingSetupFocus::Review => {
+                let values = [ReviewImpact::Low, ReviewImpact::Medium, ReviewImpact::High];
+                let index = values.iter().position(|v| *v == self.minimum).unwrap();
+                self.minimum = values[offset_index(index, values.len(), delta)];
+            }
+        }
     }
 
     fn set_step(&mut self, step: OnboardingStep) {
@@ -447,23 +535,34 @@ impl OnboardingWizard {
     }
 
     fn set_detection_result(&mut self, result: ProjectDetectionResult) {
-        self.replace_test_commands(result.commands.clone());
         self.detection_result = result;
+        self.refresh_suggestion();
     }
 
-    fn reset_detection(
-        &mut self,
-        fallback: ProjectDetectionResult,
-        detection_request_id: u64,
-        test_run_request_id: u64,
-    ) {
+    fn refresh_suggestion(&mut self) {
+        if self.command_source == CommandSource::Edited {
+            return;
+        }
+        let commands = &self.detection_result.commands;
+        if self.git != OnboardingGit::Ready
+            && matches!(commands.as_slice(), [only] if only == &["git", "status", "--short"])
+        {
+            self.command_source = CommandSource::Omitted;
+            self.replace_test_commands(Vec::new());
+        } else {
+            self.command_source = CommandSource::Suggested;
+            self.replace_test_commands(commands.clone());
+        }
+    }
+
+    fn reset_detection(&mut self, detection_request_id: u64, test_run_request_id: u64) {
         self.cancel_detection_token();
         self.cancel_test_run_token();
         self.detection_request_id = detection_request_id;
         self.detection_pending = false;
         self.detection_started = false;
         self.detection_warning = None;
-        self.set_detection_result(fallback);
+        self.set_detection_result(self.local.clone());
         self.test_run_request_id = test_run_request_id;
         self.test_run_pending = false;
         self.test_run_phase = None;
@@ -471,14 +570,14 @@ impl OnboardingWizard {
         self.reset_body_scroll();
     }
 
-    fn stop_defaults_detection(&mut self, fallback: ProjectDetectionResult, request_id: u64) {
+    fn stop_defaults_detection(&mut self, request_id: u64) {
         self.cancel_detection_token();
         self.detection_request_id = request_id;
         self.detection_pending = false;
         self.detection_started = true;
         self.detection_warning =
             Some("Defaults detection stopped; using local commands.".to_owned());
-        self.set_detection_result(fallback);
+        self.set_detection_result(self.local.clone());
         self.clear_test_run_feedback();
         self.reset_body_scroll();
     }
@@ -501,13 +600,8 @@ impl OnboardingWizard {
         self.detection_started = true;
     }
 
-    fn start_detection(
-        &mut self,
-        fallback: ProjectDetectionResult,
-        request_id: u64,
-        cancellation_token: CancellationToken,
-    ) {
-        self.set_detection_result(fallback);
+    fn start_detection(&mut self, request_id: u64, cancellation_token: CancellationToken) {
+        self.set_detection_result(self.local.clone());
         self.reset_body_scroll();
         self.clear_test_run_feedback();
         self.detection_request_id = request_id;
@@ -655,6 +749,7 @@ impl OnboardingWizard {
 
     fn delete_selected_command(&mut self) {
         if self.selected_command < self.test_commands.len() {
+            self.command_source = CommandSource::Edited;
             self.test_commands.remove(self.selected_command);
             self.clear_test_run_feedback();
             self.clamp_selected_command();
@@ -667,6 +762,7 @@ impl OnboardingWizard {
         };
         let command = parse_command_line(&value)?;
         if !command.is_empty() {
+            self.command_source = CommandSource::Edited;
             if self.selected_command < self.test_commands.len() {
                 self.test_commands[self.selected_command] = command;
             } else {
@@ -675,6 +771,7 @@ impl OnboardingWizard {
             }
             self.clear_test_run_feedback();
         } else if self.selected_command < self.test_commands.len() {
+            self.command_source = CommandSource::Edited;
             self.test_commands.remove(self.selected_command);
             self.clear_test_run_feedback();
             self.clamp_selected_command();
@@ -684,6 +781,9 @@ impl OnboardingWizard {
 
     fn cancel_command_edit(&mut self) {
         self.editing_command = None;
+        if self.command_source == CommandSource::Omitted && self.git == OnboardingGit::Ready {
+            self.refresh_suggestion();
+        }
         self.clamp_selected_command();
     }
 
@@ -837,19 +937,58 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn start_onboarding_git_check(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if self.onboarding.is_none() {
+            return;
+        }
+        let request_id = self.next_onboarding_request_id();
+        if let Some(wizard) = &mut self.onboarding {
+            wizard.git_request = Some(request_id);
+        }
+        let base = self.base_dir.clone();
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let status = OnboardingGit::check(&base);
+            let _ = tx.send(TuiMessage::Onboarding(TuiOnboardingMessage::GitChecked {
+                request_id,
+                status,
+            }));
+        });
+    }
+
+    pub(super) fn finish_onboarding_git_check(&mut self, request_id: u64, status: OnboardingGit) {
+        if let Some(wizard) = &mut self.onboarding
+            && wizard.git_request == Some(request_id)
+        {
+            wizard.git_request = None;
+            wizard.git = status;
+            if wizard.command_source == CommandSource::Omitted
+                && status == OnboardingGit::Ready
+                && !wizard.test_run_pending
+                && wizard.editing_command.is_none()
+            {
+                wizard.refresh_suggestion();
+            }
+            wizard.reveal_focus = wizard.setup_focus != OnboardingSetupFocus::Automation;
+        }
+    }
+
     pub(super) fn start_onboarding_from_settings(&mut self) {
         self.settings.popover = None;
         self.command_palette = None;
         if let Some(onboarding) = &mut self.onboarding {
             onboarding.cancel_pending_tokens();
         }
-        self.onboarding = Some(OnboardingWizard::new(
-            &self.base_dir,
-            self.doctor_report.as_ref(),
-        ));
+        self.onboarding = Some(
+            OnboardingWizard::new(&self.base_dir, self.doctor_report.as_ref()).with_settings(
+                self.max_active_tasks_config,
+                self.forgra_config.review.minimum_impact,
+            ),
+        );
         if let Some(tx) = self.runtime_tx.clone()
             && tokio::runtime::Handle::try_current().is_ok()
         {
+            self.start_onboarding_git_check(&tx);
             self.refresh_provider_account(&tx, &CancellationToken::new());
         }
         self.status_message = Some("onboarding opened".to_owned());
@@ -898,7 +1037,13 @@ impl TuiApp {
             }
 
             if key.code == KeyCode::Esc && key.modifiers.is_empty() {
-                self.skip_onboarding();
+                if self.workspace_owner.is_some() {
+                    self.skip_onboarding();
+                } else {
+                    onboarding.cancel_pending_tokens();
+                    self.onboarding = None;
+                    self.status_message = Some("Onboarding dismissed for this session".into());
+                }
                 return Ok(());
             }
 
@@ -908,24 +1053,26 @@ impl TuiApp {
 
             match onboarding.step {
                 OnboardingStep::Setup => match key.code {
-                    KeyCode::Tab => onboarding.toggle_setup_focus(),
-                    KeyCode::Left | KeyCode::Up => match onboarding.setup_focus {
-                        OnboardingSetupFocus::Automation => {
-                            onboarding.automation = onboarding.automation.previous();
-                        }
-                        OnboardingSetupFocus::Harnesses => onboarding.move_selected_harness(-1),
-                    },
-                    KeyCode::Right | KeyCode::Down => match onboarding.setup_focus {
-                        OnboardingSetupFocus::Automation => {
-                            onboarding.automation = onboarding.automation.next();
-                        }
-                        OnboardingSetupFocus::Harnesses => onboarding.move_selected_harness(1),
-                    },
-                    KeyCode::Char(' ')
-                        if onboarding.setup_focus == OnboardingSetupFocus::Harnesses =>
-                    {
-                        reset_detection = onboarding.toggle_selected_harness();
+                    KeyCode::BackTab => onboarding.move_focus(-1),
+                    KeyCode::Tab => {
+                        onboarding.move_focus(if key.modifiers.contains(KeyModifiers::SHIFT) {
+                            -1
+                        } else {
+                            1
+                        })
                     }
+                    KeyCode::Left | KeyCode::Up => onboarding.adjust(-1),
+                    KeyCode::Right | KeyCode::Down => onboarding.adjust(1),
+                    KeyCode::Char(' ') => match onboarding.setup_focus {
+                        OnboardingSetupFocus::Harnesses => {
+                            reset_detection = onboarding.toggle_selected_harness()
+                        }
+                        OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
+                        OnboardingSetupFocus::Review => {
+                            onboarding.minimum = ReviewImpact::default()
+                        }
+                        OnboardingSetupFocus::Automation => {}
+                    },
                     KeyCode::Char('p') | KeyCode::Char('P')
                         if onboarding.setup_focus == OnboardingSetupFocus::Harnesses =>
                     {
@@ -982,6 +1129,9 @@ impl TuiApp {
         if reset_detection {
             self.reset_onboarding_detection();
         }
+        if let Some(wizard) = &mut self.onboarding {
+            wizard.reveal_focus = wizard.step == OnboardingStep::Setup;
+        }
         if let Some(message) = error_message {
             self.error_message = Some(message);
         }
@@ -1001,12 +1151,11 @@ impl TuiApp {
         let mut stopped = false;
         let detection_request_id = stop_detection.then(|| self.next_onboarding_request_id());
         let test_run_request_id = stop_test_run.then(|| self.next_onboarding_request_id());
-        let fallback = stop_detection.then(|| detect_project_locally(&self.base_dir));
         let Some(onboarding) = &mut self.onboarding else {
             return false;
         };
-        if let (Some(request_id), Some(fallback)) = (detection_request_id, fallback) {
-            onboarding.stop_defaults_detection(fallback, request_id);
+        if let Some(request_id) = detection_request_id {
+            onboarding.stop_defaults_detection(request_id);
             stopped = true;
         }
         if let Some(request_id) = test_run_request_id {
@@ -1061,11 +1210,10 @@ impl TuiApp {
         if self.onboarding.is_none() {
             return;
         }
-        let fallback = detect_project_locally(&self.base_dir);
         let detection_request_id = self.next_onboarding_request_id();
         let test_run_request_id = self.next_onboarding_request_id();
         if let Some(onboarding) = &mut self.onboarding {
-            onboarding.reset_detection(fallback, detection_request_id, test_run_request_id);
+            onboarding.reset_detection(detection_request_id, test_run_request_id);
         }
     }
 
@@ -1101,13 +1249,12 @@ impl TuiApp {
         };
         let plan_harness = plan_profile.harness;
         let harness_options = plan_profile.harness_options();
-        let fallback = detect_project_locally(&self.base_dir);
         let request_id = self.next_onboarding_request_id();
         let Some(onboarding) = &mut self.onboarding else {
             return;
         };
         let cancellation_token = CancellationToken::new();
-        onboarding.start_detection(fallback, request_id, cancellation_token.clone());
+        onboarding.start_detection(request_id, cancellation_token.clone());
         let tx = app_tx.clone();
         let base = self.base_dir.clone();
         tokio::spawn(async move {
@@ -1299,38 +1446,69 @@ impl TuiApp {
             .expect("apply_enabled checked primary harness");
         let automation = onboarding.automation;
         let approval_policy = automation.approval_policy();
-        update_onboarding_forgra_config(
+        let max_active = onboarding.max_active;
+        let commands = (onboarding.command_source != CommandSource::Omitted
+            || !commands.is_empty())
+        .then_some(commands);
+        let minimum = onboarding.minimum;
+        let previous_review = apply_onboarding_config(
             &self.state_dir,
             &enabled_harnesses,
             primary_harness,
             approval_policy,
             commands,
             onboarding.detection_result.environment_setup.as_ref(),
+            Some(minimum),
         )
         .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
         self.invalidate_pending_project_refresh();
-        let config = load_validated_forgra_config(&self.state_dir)
-            .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
-        if primary_harness == HarnessKind::Codex && approval_policy == ApprovalPolicy::FullAccess {
-            trust_onboarding_codex_profiles(&self.state_dir, &config)
-                .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
-        }
-
-        let mut overrides = self.workflow_overrides.clone();
-        apply_onboarding_workflow_overrides(&mut overrides, &self.base_dir, automation, commands)
-            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
-        let marker = OnboardingConfig {
-            completed_version: Some(ONBOARDING_VERSION),
-            completed_at: Some(onboarding_completed_at()),
-            skipped: false,
-        };
         let git = GitConfig {
             remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
         };
-        save_tui_onboarding_apply_config(&self.state_dir, marker, &overrides, git)
+        let (config, overrides) = (|| {
+            let config = load_validated_forgra_config(&self.state_dir)
+                .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
+            if primary_harness == HarnessKind::Codex
+                && approval_policy == ApprovalPolicy::FullAccess
+            {
+                trust_onboarding_codex_profiles(&self.state_dir, &config)
+                    .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
+            }
+            let (current, warning) = load_tui_config(&self.state_dir);
+            if let Some(error) = warning {
+                return Err(format!("TUI config save failed: {error}"));
+            }
+            let mut overrides = current.workflow_overrides;
+            apply_onboarding_workflow_overrides(
+                &mut overrides,
+                &self.base_dir,
+                automation,
+                commands,
+            )
             .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+            let marker = OnboardingConfig {
+                completed_version: Some(ONBOARDING_VERSION),
+                completed_at: Some(onboarding_completed_at()),
+                skipped: false,
+            };
+            save_tui_onboarding_apply_config(&self.state_dir, marker, &overrides, git, max_active)
+                .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+            Ok::<_, String>((config, overrides))
+        })()
+        .map_err(|error| {
+            match crate::harness_config::restore_onboarding_review(
+                &self.state_dir,
+                minimum,
+                previous_review,
+            ) {
+                Ok(()) => error,
+                Err(restore) => format!("{error}. Restoring review settings failed: {restore:#}"),
+            }
+        })?;
 
         self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
+        self.max_active_tasks_config = max_active;
+        self.max_active_tasks = effective_max_active_tasks(max_active);
         self.forgra_config = config;
         self.workflow_overrides = overrides;
         self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
@@ -1346,10 +1524,52 @@ impl TuiApp {
             return;
         };
         let header_line = onboarding_header_line(onboarding, self.palette);
-        let body_lines = self.onboarding_body_lines(onboarding);
+        let mut body_lines = self.onboarding_body_lines(onboarding);
+        let mut notices = Vec::new();
+        match onboarding.git {
+            OnboardingGit::Unavailable => notices.push("Git is unavailable. Install Git or add it to PATH, then restart Forgra."),
+            OnboardingGit::NoRepository => notices.push("No usable Git repository detected. Open Forgra inside a Git repository to run workflows."),
+            _ => {}
+        }
+        if !self.owns_workspace() {
+            notices.push(
+                "Saving requires workspace ownership. Esc dismisses onboarding for this session.",
+            );
+        }
+        let width = usize::from(
+            onboarding_available_extent(area.width)
+                .saturating_sub(2 + 2 * ONBOARDING_CONTENT_HORIZONTAL_INSET)
+                .max(1),
+        );
+        let warnings: Vec<_> = notices
+            .into_iter()
+            .flat_map(|text| wrap_display_columns(text, width))
+            .map(|line| Line::styled(line, Style::default().fg(self.palette.warning)))
+            .collect();
+        let notice_rows = warnings.len();
+        body_lines.splice(0..0, warnings);
         let footer_line = self.onboarding_footer_line(onboarding, None);
         let layout = onboarding_dialog_layout(area, &header_line, &body_lines, &footer_line);
         let scroll = if let Some(onboarding) = &mut self.onboarding {
+            onboarding.notice_rows = notice_rows;
+            if onboarding.step == OnboardingStep::Setup && onboarding.reveal_focus {
+                let row = match onboarding.setup_focus {
+                    OnboardingSetupFocus::Automation => {
+                        notice_rows + 1 + 2 * onboarding.automation as usize
+                    }
+                    OnboardingSetupFocus::Harnesses => {
+                        body_lines.len() - 2 - onboarding.harnesses.len()
+                            + onboarding.selected_harness
+                    }
+                    OnboardingSetupFocus::MaxActive => body_lines.len() - 2,
+                    OnboardingSetupFocus::Review => body_lines.len() - 1,
+                };
+                onboarding.body_scroll = onboarding.body_scroll.clamp(
+                    (row + 1).saturating_sub(usize::from(layout.body_viewport_height.max(1))),
+                    row,
+                );
+                onboarding.reveal_focus = false;
+            }
             onboarding.clamp_body_scroll(layout.max_scroll);
             onboarding.body_scroll
         } else {
@@ -1399,9 +1619,13 @@ impl TuiApp {
         match onboarding.step {
             OnboardingStep::Setup => {
                 spans.push(Span::styled("[Tab Focus] ", muted));
-                spans.push(Span::styled("[Arrows] ", muted));
-                spans.push(Span::styled("[Space Toggle] ", muted));
-                spans.push(Span::styled("[P Primary] ", muted));
+                let hint = match onboarding.setup_focus {
+                    OnboardingSetupFocus::Automation => "[Arrows Mode] ",
+                    OnboardingSetupFocus::Harnesses => "[Arrows] [Space Toggle] [P Primary] ",
+                    OnboardingSetupFocus::MaxActive => "[Arrows Count] [Space Default] ",
+                    OnboardingSetupFocus::Review => "[Arrows Impact] [Space Default] ",
+                };
+                spans.push(Span::styled(hint, muted));
                 spans.push(Span::styled("[Enter/N Next]", muted));
             }
             OnboardingStep::Tests => {
@@ -1584,6 +1808,34 @@ impl TuiApp {
                 style,
             )));
         }
+        let suffix = if onboarding.max_active.is_none() {
+            "  default"
+        } else {
+            ""
+        };
+        for (focus, label, value) in [
+            (
+                OnboardingSetupFocus::MaxActive,
+                "Max active tasks",
+                format!("{}{suffix}", onboarding.active_count()),
+            ),
+            (
+                OnboardingSetupFocus::Review,
+                "Minimum review impact",
+                format!("{:?}", onboarding.minimum),
+            ),
+        ] {
+            let selected = focus == onboarding.setup_focus;
+            let marker = if selected { ">" } else { " " };
+            lines.push(Line::styled(
+                format!("{marker} {label:<25}{value}"),
+                if selected {
+                    self.palette.selection_style()
+                } else {
+                    self.palette.text_style()
+                },
+            ));
+        }
         lines
     }
 
@@ -1673,7 +1925,11 @@ impl TuiApp {
         }
         if onboarding.test_commands.is_empty() {
             lines.push(Line::from(Span::styled(
-                "No commands configured",
+                if onboarding.command_source == CommandSource::Omitted {
+                    "Existing tests will be preserved unless you edit this list."
+                } else {
+                    "No commands configured"
+                },
                 self.palette.muted_style(),
             )));
         }
@@ -1924,7 +2180,7 @@ fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String
 }
 
 fn onboarding_command_body_offset(onboarding: &OnboardingWizard) -> usize {
-    onboarding_project_detection_line_count(onboarding).saturating_add(2)
+    onboarding.notice_rows + onboarding_project_detection_line_count(onboarding).saturating_add(2)
 }
 
 fn onboarding_project_detection_line_count(onboarding: &OnboardingWizard) -> usize {
@@ -3208,7 +3464,7 @@ fn apply_onboarding_workflow_overrides(
     overrides: &mut WorkflowOverrides,
     base_dir: &Utf8Path,
     automation: OnboardingAutomationChoice,
-    commands: &[Vec<String>],
+    commands: Option<&[Vec<String>]>,
 ) -> Result<()> {
     let registry = built_in_registry()?;
     let input = WorkflowInput {
@@ -3225,6 +3481,9 @@ fn apply_onboarding_workflow_overrides(
             });
         }
     }
+    let Some(commands) = commands else {
+        return Ok(());
+    };
     update_workflow_override_node(
         overrides,
         PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
@@ -3284,6 +3543,39 @@ mod tests {
     use crate::test_support::temp_utf8_dir;
 
     use super::*;
+
+    #[test]
+    fn onboarding_git_availability_precedes_repository_and_only_filters_suggestions() {
+        assert_eq!(
+            OnboardingGit::from_checks(false, || panic!("unexpected discovery")),
+            OnboardingGit::Unavailable
+        );
+        assert_eq!(
+            OnboardingGit::from_checks(true, || false),
+            OnboardingGit::NoRepository
+        );
+        assert_eq!(
+            OnboardingGit::from_checks(true, || true),
+            OnboardingGit::Ready
+        );
+        let (_temp, root) = temp_utf8_dir();
+        let mut wizard = OnboardingWizard::new(&root, None);
+        assert_eq!(wizard.command_source, CommandSource::Omitted);
+        let mut result = wizard.local.clone();
+        result.source = "harness".into();
+        wizard.finish_detection(result.clone());
+        assert!(wizard.test_commands.is_empty());
+        wizard.start_adding_command();
+        wizard.editing_command = Some("git status --short".into());
+        wizard.commit_command_edit().unwrap();
+        wizard.finish_detection(result.clone());
+        assert_eq!(wizard.test_commands, result.commands);
+        wizard.delete_selected_command();
+        wizard.git = OnboardingGit::Ready;
+        wizard.finish_detection(result);
+        assert!(wizard.test_commands.is_empty());
+        assert_eq!(wizard.command_source, CommandSource::Edited);
+    }
 
     #[test]
     fn onboarding_prompts_render_portable_json_contracts() {
@@ -3766,7 +4058,7 @@ mod tests {
             &mut overrides,
             &root,
             OnboardingAutomationChoice::Auto,
-            &[command(["cargo", "test"])],
+            Some(&[command(["cargo", "test"])]),
         )
         .unwrap();
 
@@ -3810,7 +4102,7 @@ mod tests {
                 &mut overrides,
                 &root,
                 OnboardingAutomationChoice::SemiAuto,
-                &[],
+                Some(&[]),
             )
             .unwrap();
             assert_eq!(

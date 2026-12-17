@@ -43,7 +43,7 @@ Automation lives in `.forgra/config.json`:
 }
 ```
 
-Automation defaults to disabled. `poll_interval_seconds` defaults to `900`. `max_active_tasks` defaults to the process's available parallelism, falling back to `1`. Both must be positive. Rule IDs must be unique and contain only ASCII letters, numbers, dots, hyphens, and underscores. The IDs `.` and `..` are reserved. Rules default to enabled. Action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
+Automation defaults to disabled. `poll_interval_seconds` defaults to `900`. `max_active_tasks` defaults to `max(1, available_parallelism / 2)` using integer division, with fallback `1`. The TUI scheduler and tracker auto-starts share this default. Onboarding changes only their `tasks.max_active` override. An explicit `automation.max_active_tasks` remains independent and can exceed the CPU count. Both the polling interval and the automation limit must be positive. Rule IDs must be unique and contain only ASCII letters, numbers, dots, hyphens, and underscores. The IDs `.` and `..` are reserved. Rules default to enabled. Action `jobs` defaults to `1`, `serial` to `false`, and checkpoint automation to its task default.
 
 An action selects `workflow_id`, optional target, prompt template, labels, serial behavior, task checkpoint automation, and jobs. Relative targets resolve from the automation workspace. Actions prepare ordinary `TaskOptions`, including generic tracker source for tracker triggers. The action's `automation` value can inherit the graph's checkpoints (`default`), require them (`manual`) or advance automatically (`auto`). Launches snapshot delivery preferences and skip the TUI's [workflow Tests override](workflows.md#built-in-workflows).
 

@@ -326,6 +326,28 @@ pub(crate) fn sync_tracker_issues(
     finalize_tracker_sync(base, connector_id, settings.provider, result)
 }
 
+fn tracker_start_limit(base: &Utf8Path) -> Result<usize> {
+    Ok(effective_max_active_tasks(
+        crate::github::read_tui_max_active_tasks(base)?,
+    ))
+}
+
+#[test]
+fn tracker_max_active_tasks_uses_scheduler_setting() {
+    let (_temp, base) = crate::test_support::temp_utf8_dir();
+    assert_eq!(
+        tracker_start_limit(&base).unwrap(),
+        crate::runtime_config::default_max_active_tasks()
+    );
+    let limit = crate::runtime_config::available_cpus();
+    crate::runtime_config::tui_document::update_tasks(
+        &base,
+        serde_json::json!({"max_active":limit}),
+    )
+    .unwrap();
+    assert_eq!(tracker_start_limit(&base).unwrap(), limit);
+}
+
 fn auto_start_tracker_issues(
     base: &Utf8Path,
     connector_id: &str,
@@ -335,7 +357,7 @@ fn auto_start_tracker_issues(
     let Some(auto_start_label) = settings.auto_start_label.as_deref() else {
         return Ok((Vec::new(), 0));
     };
-    let max_starts = effective_max_active_tasks(crate::github::read_tui_max_active_tasks(base)?);
+    let max_starts = tracker_start_limit(base)?;
     let mut started_tasks = Vec::new();
     let mut failed = 0;
     let state = load_connector_state(base, connector_id)?;

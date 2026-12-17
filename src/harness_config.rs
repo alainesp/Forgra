@@ -511,6 +511,27 @@ pub fn update_onboarding_forgra_config(
     queue_tests: &[Vec<String>],
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
 ) -> Result<()> {
+    apply_onboarding_config(
+        base,
+        enabled_harnesses,
+        primary_harness,
+        approval_policy,
+        Some(queue_tests),
+        project_environment_setup,
+        None,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn apply_onboarding_config(
+    base: &Utf8Path,
+    enabled_harnesses: &[HarnessKind],
+    primary_harness: HarnessKind,
+    approval_policy: ApprovalPolicy,
+    queue_tests: Option<&[Vec<String>]>,
+    project_environment_setup: Option<&ProjectEnvironmentSetup>,
+    minimum: Option<crate::workflows::types::ReviewImpact>,
+) -> Result<Option<serde_json::Value>> {
     if !HarnessKind::REAL_HARNESSES.contains(&primary_harness) {
         bail!(
             "primary onboarding harness must be real, got {}",
@@ -525,12 +546,17 @@ pub fn update_onboarding_forgra_config(
             );
         }
     }
-    validate_queue_test_commands(queue_tests)?;
-
     let path = config_path(base);
     let (mut root, config) = read_mutable_config_root(&path)?;
     write_enabled_harnesses_to_root(&mut root, enabled_harnesses)?;
-    write_queue_tests_to_root(&mut root, queue_tests)?;
+    if let Some(commands) = queue_tests {
+        validate_queue_test_commands(commands)?;
+        write_queue_tests_to_root(&mut root, commands)?;
+    }
+    let previous_review = root.get("review").cloned();
+    if let Some(minimum) = minimum {
+        root["review"] = serde_json::json!({"minimum_impact": minimum});
+    }
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
     for info in HARNESS_ROLE_INFOS {
         let profile_name = profile_name_for_role_or_default(&config, info.role);
@@ -549,7 +575,26 @@ pub fn update_onboarding_forgra_config(
         write_role_profile_to_root(&mut root, info.role, &profile_name, &profile)?;
     }
     write_config_root(&path, &root)?;
-    Ok(())
+    Ok(previous_review)
+}
+
+pub(crate) fn restore_onboarding_review(
+    base: &Utf8Path,
+    applied: crate::workflows::types::ReviewImpact,
+    previous: Option<serde_json::Value>,
+) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    if root.get("review") != Some(&serde_json::json!({"minimum_impact": applied})) {
+        // Preserve a newer edit made while onboarding was finishing.
+        return Ok(());
+    }
+    if let Some(review) = previous {
+        root["review"] = review;
+    } else {
+        remove_config_object_field(&mut root, "review", "minimum_impact")?;
+    }
+    write_config_root(&path, &root)
 }
 
 fn write_project_environment_setup_to_root(

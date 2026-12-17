@@ -24,7 +24,19 @@ pub(crate) fn check_launch_harness_settings(base: &camino::Utf8Path) -> anyhow::
 }
 
 pub fn default_max_active_tasks() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    default_for_cpus(available_cpus())
+}
+
+pub(crate) fn default_for_cpus(count: usize) -> usize {
+    (count / 2).max(1)
+}
+
+pub(crate) fn available_cpus() -> usize {
+    cpu_count(std::thread::available_parallelism().ok())
+}
+
+fn cpu_count(detected: Option<std::num::NonZeroUsize>) -> usize {
+    detected.map_or(1, std::num::NonZeroUsize::get)
 }
 
 pub fn effective_max_active_tasks(configured: Option<usize>) -> usize {
@@ -37,6 +49,10 @@ mod tests {
 
     #[test]
     fn effective_max_active_tasks_uses_configured_or_default() {
+        assert_eq!(default_for_cpus(cpu_count(None)), 1);
+        for (count, expected) in [(1, 1), (2, 1), (5, 2), (8, 4)] {
+            assert_eq!(default_for_cpus(count), expected);
+        }
         assert_eq!(effective_max_active_tasks(Some(3)), 3);
         assert_eq!(effective_max_active_tasks(None), default_max_active_tasks());
         assert!(effective_max_active_tasks(None) > 0);

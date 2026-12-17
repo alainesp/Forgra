@@ -1145,6 +1145,7 @@ async fn run_loop(
         });
     }
     app.runtime_tx = Some(app_tx.clone());
+    app.start_onboarding_git_check(&app_tx);
     if app.owns_workspace() {
         app.writer = Some(WorkspaceWriter::start(app.state_dir.clone()));
     }

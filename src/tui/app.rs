@@ -324,8 +324,10 @@ impl TuiApp {
         };
         let crash_warning = crate::crash::tui_recent_crash_warning(&state_dir);
         let worktree_snapshot = WorktreeSnapshot::default();
-        let onboarding =
-            (!config.onboarding.completed_v1()).then(|| OnboardingWizard::new(&base_dir, None));
+        let onboarding = (!config.onboarding.completed_v1()).then(|| {
+            OnboardingWizard::new(&base_dir, None)
+                .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact)
+        });
         let restored_workspace = restore_workspace_state(
             &ui_state,
             &base_dir,

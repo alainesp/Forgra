@@ -26570,19 +26570,20 @@ fn retired_task_config_keys_are_rejected() {
 
 #[test]
 fn run_max_active_config_defaults_parses_and_validates() {
-    let cpu_default = default_max_active_tasks();
+    let limit = crate::runtime_config::available_cpus();
+    assert_eq!(
+        parse_tui_config(&json!({"tasks":{"max_active":limit}}).to_string())
+            .unwrap()
+            .tasks
+            .max_active,
+        Some(limit)
+    );
     let valid = parse_tui_config(r#"{"tasks":{"max_active":1}}"#).unwrap();
 
     assert_eq!(parse_tui_config("{}").unwrap().tasks.max_active, None);
     assert_eq!(valid.tasks.max_active, Some(1));
     assert!(parse_tui_config(r#"{"tasks":{"max_active":0}}"#).is_err());
-    assert!(
-        parse_tui_config(&format!(
-            r#"{{"tasks":{{"max_active":{}}}}}"#,
-            cpu_default + 1
-        ))
-        .is_err()
-    );
+    assert!(parse_tui_config(&format!(r#"{{"tasks":{{"max_active":{}}}}}"#, limit + 1)).is_err());
 }
 
 #[test]
@@ -29949,6 +29950,201 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
 }
 
 #[test]
+fn onboarding_controls_scroll_reset_and_navigate_without_io() {
+    use crate::workflows::types::ReviewImpact;
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+        true, false,
+    )));
+    app.onboarding.as_mut().unwrap().detection_started = true;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        render_to_text(&mut app, 72, 15);
+        for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Right] {
+            app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+                .unwrap();
+        }
+        assert!(app.onboarding.as_ref().unwrap().max_active.is_some());
+        assert!(render_to_text(&mut app, 72, 15).contains("> Max active tasks"));
+        for key in [
+            KeyCode::Char(' '),
+            KeyCode::Tab,
+            KeyCode::Left,
+            KeyCode::Enter,
+            KeyCode::Backspace,
+        ] {
+            app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+                .unwrap();
+        }
+        assert!(render_to_text(&mut app, 72, 15).contains("> Minimum review impact"));
+        let wizard = app.onboarding.as_ref().unwrap();
+        assert_eq!(wizard.max_active, None);
+        assert_eq!(wizard.minimum, ReviewImpact::Low);
+        for key in [
+            KeyCode::Char(' '),
+            KeyCode::BackTab,
+            KeyCode::Tab,
+            KeyCode::Tab,
+        ] {
+            app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+                .unwrap();
+        }
+        let wizard = app.onboarding.as_ref().unwrap();
+        assert_eq!(wizard.setup_focus, OnboardingSetupFocus::Automation);
+        assert_eq!(wizard.minimum, ReviewImpact::Medium);
+    }
+}
+
+#[tokio::test]
+async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.start_onboarding_git_check(&tx);
+    let stale = app.onboarding_request_id;
+    app.start_onboarding_from_settings();
+    app.start_onboarding_git_check(&tx);
+    app.finish_onboarding_git_check(stale, OnboardingGit::Ready);
+    assert!(app.onboarding.as_ref().unwrap().test_commands.is_empty());
+    app.finish_onboarding_git_check(app.onboarding_request_id, OnboardingGit::NoRepository);
+    assert!(render_to_text(&mut app, 120, 36).contains("No usable Git repository detected"));
+    let mut result = detect_project_locally(&root);
+    result.source = "harness".into();
+    app.handle_onboarding_detection_finished(0, result.clone());
+    assert!(app.onboarding.as_ref().unwrap().test_commands.is_empty());
+    result.commands.push(vec!["test".into()]);
+    app.handle_onboarding_detection_finished(0, result);
+    assert_eq!(app.onboarding.as_ref().unwrap().test_commands.len(), 2);
+    app.start_onboarding_from_settings();
+    app.start_onboarding_git_check(&tx);
+    app.finish_onboarding_git_check(app.onboarding_request_id, OnboardingGit::Ready);
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().test_commands,
+        detect_project_locally(&root).commands
+    );
+    app.start_onboarding_from_settings();
+    app.start_onboarding_git_check(&tx);
+    app.finish_onboarding_git_check(app.onboarding_request_id, OnboardingGit::Unavailable);
+    app.workspace_owner = None;
+    let wizard = app.onboarding.as_mut().unwrap();
+    wizard.step = OnboardingStep::Tests;
+    wizard.editing_command = Some("draft".into());
+    let text = render_to_text(&mut app, 120, 36);
+    assert!(
+        text.contains("Git is unavailable")
+            && text.contains("workspace ownership")
+            && text.contains("Existing tests will be preserved"),
+        "{text}"
+    );
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    app.handle_onboarding_key(esc, &tx).unwrap();
+    assert!(app.onboarding.is_some());
+    app.handle_onboarding_key(esc, &tx).unwrap();
+    assert!(app.onboarding.is_none());
+    assert!(!tui_config_path(&root).exists());
+    assert!(!crate::harness_config::config_path(&root).exists());
+}
+
+#[tokio::test]
+async fn onboarding_failed_apply_restores_review_before_skip() {
+    use crate::workflows::types::ReviewImpact;
+    for fail_trust in [true, false] {
+        let (_temp, root) = temp_root();
+        init_git_repo(&root);
+        let path = crate::harness_config::config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if fail_trust {
+            fs::write(&path, r#"{"review":{"minimum_impact":"high"}}"#).unwrap();
+        }
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+            true, false,
+        )));
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.automation = OnboardingAutomationChoice::Auto;
+        wizard.minimum = ReviewImpact::Low;
+        let target = if fail_trust {
+            crate::codex_trust::trust_path_for_repo(&root).unwrap()
+        } else {
+            tui_config_path(&root)
+        };
+        let fault = set_before_persist_fault_hook(move |path| {
+            if path == target.as_std_path() {
+                anyhow::bail!("injected onboarding failure");
+            }
+            Ok(())
+        });
+        app.apply_onboarding_with_adapters(&tx, HarnessAdapterMap::new());
+        receive_and_handle_onboarding_test_run_finished(&mut app, &mut rx).await;
+        drop(fault);
+        assert_eq!(app.onboarding.as_ref().unwrap().minimum, ReviewImpact::Low);
+        let error = app.error_message.as_deref().unwrap();
+        assert!(error.contains("injected onboarding failure"), "{error}");
+        app.skip_onboarding();
+        assert!(app.onboarding.is_none());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if fail_trust {
+            assert_eq!(saved["review"]["minimum_impact"], "high");
+        } else {
+            assert!(saved.get("review").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferences() {
+    use crate::workflows::types::ReviewImpact;
+    let (_temp, root) = temp_root();
+    let path = crate::harness_config::config_path(&root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path,r#"{"automation":{"max_active_tasks":123},"review":{"minimum_impact":"high"},"queue":{"tests":[["delivery"]]}}"#).unwrap();
+    let tui = tui_config_path(&root);
+    fs::write(&tui,r#"{"tasks":{"max_active":1,"dashboard_max_age_hours":12},"workflow_overrides":{"plan_implement_review":{"tests":{"commands":[["workflow"]]}}}}"#).unwrap();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+        true, false,
+    )));
+    let wizard = app.onboarding.as_mut().unwrap();
+    assert_eq!(wizard.max_active, Some(1));
+    assert_eq!(wizard.minimum, ReviewImpact::High);
+    wizard.max_active = None;
+    wizard.minimum = ReviewImpact::Low;
+    let mut newer: serde_json::Value = serde_json::from_slice(&fs::read(&tui).unwrap()).unwrap();
+    newer["workflow_overrides"]["plan_implement_review"]["tests"]["commands"] = json!([["newer"]]);
+    fs::write(&tui, newer.to_string()).unwrap();
+    app.apply_onboarding_with_adapters(&tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.max_active_tasks, default_max_active_tasks());
+    assert_eq!(app.forgra_config.review.minimum_impact, ReviewImpact::Low);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&tui).unwrap()).unwrap();
+    assert_eq!(saved["tasks"], json!({"dashboard_max_age_hours":12}));
+    assert_eq!(
+        saved["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
+        json!([["newer"]])
+    );
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(config["queue"]["tests"], json!([["delivery"]]));
+    assert_eq!(config["automation"]["max_active_tasks"], 123);
+    drop(app);
+    let mut app = TuiApp::new(root).unwrap();
+    assert!(app.onboarding.is_none());
+    app.start_onboarding_from_settings();
+    let wizard = app.onboarding.as_mut().unwrap();
+    assert_eq!(wizard.minimum, ReviewImpact::Low);
+    assert_eq!(wizard.max_active, None);
+    wizard.max_active = Some(1);
+    wizard.minimum = ReviewImpact::High;
+    app.skip_onboarding();
+    assert_eq!(app.max_active_tasks_config, None);
+    assert_eq!(app.forgra_config.review.minimum_impact, ReviewImpact::Low);
+}
+
+#[test]
 fn onboarding_setup_page_renders_versions_and_states() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
@@ -31145,8 +31341,13 @@ async fn onboarding_apply_persists_explicit_empty_tests() {
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.test_commands = Vec::new();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.detection_started = true;
+        onboarding.test_commands = vec![vec!["test".into()]];
+        onboarding.max_active = Some(1);
     }
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), &app_tx)
+        .unwrap();
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
     assert!(app.onboarding.as_ref().unwrap().test_run_pending);
@@ -31158,6 +31359,11 @@ async fn onboarding_apply_persists_explicit_empty_tests() {
     )
     .unwrap();
     assert_eq!(forgra_config["queue"]["tests"], json!([]));
+    assert_eq!(app.max_active_tasks_config, Some(1));
+    assert_eq!(
+        crate::github::read_tui_max_active_tasks(&root).unwrap(),
+        Some(1)
+    );
 
     let tui_config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
@@ -31647,6 +31853,7 @@ async fn onboarding_failed_retry_keeps_dialog_open_without_completed_config() {
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let initial = failing_onboarding_test_command(&root, "onboarding-initial-fail");
     let repaired = failing_onboarding_test_command(&root, "onboarding-repaired-fail");
+    app.onboarding.as_mut().unwrap().max_active = Some(1);
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::Codex,
         true,
@@ -31670,6 +31877,8 @@ async fn onboarding_failed_retry_keeps_dialog_open_without_completed_config() {
     assert_eq!(onboarding.step, OnboardingStep::Tests);
     assert!(!onboarding.test_run_pending);
     assert_eq!(onboarding.test_commands, vec![repaired]);
+    assert_eq!(onboarding.max_active, Some(1));
+    assert_eq!(app.max_active_tasks_config, None);
     assert!(
         onboarding
             .test_run_error

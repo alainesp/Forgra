@@ -105,11 +105,17 @@ const TOOL_SPECS: &[CommandSpec<'_>] = &[
         name: "cargo",
         args: CARGO_CLIPPY_VERSION_ARGS,
     },
-    CommandSpec {
-        name: "git",
-        args: VERSION_ARGS,
-    },
+    GIT_SPEC,
 ];
+
+const GIT_SPEC: CommandSpec<'static> = CommandSpec {
+    name: "git",
+    args: VERSION_ARGS,
+};
+
+pub(crate) fn git_available() -> bool {
+    check_tool(&GIT_SPEC).available
+}
 
 pub fn run_doctor() -> DoctorReport {
     run_doctor_with_options(DoctorOptions::default())

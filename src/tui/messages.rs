@@ -109,6 +109,10 @@ pub(super) enum TuiBacklogMessage {
 }
 
 pub(super) enum TuiOnboardingMessage {
+    GitChecked {
+        request_id: u64,
+        status: OnboardingGit,
+    },
     DetectionFinished {
         request_id: u64,
         result: ProjectDetectionResult,
@@ -821,6 +825,9 @@ impl TuiApp {
 
     fn handle_onboarding_message(&mut self, message: TuiOnboardingMessage) {
         match message {
+            TuiOnboardingMessage::GitChecked { request_id, status } => {
+                self.finish_onboarding_git_check(request_id, status)
+            }
             TuiOnboardingMessage::DetectionFinished { request_id, result } => {
                 self.handle_onboarding_detection_finished(request_id, result);
             }

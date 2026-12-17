@@ -167,11 +167,11 @@ impl TuiApp {
         if !self.ensure_workspace_owner("update TUI settings") {
             return;
         }
-        let cpu_default = default_max_active_tasks();
+        let cpu_limit = crate::runtime_config::available_cpus();
         let current = self.max_active_tasks as isize;
         let next = current
             .saturating_add(delta)
-            .clamp(MIN_MAX_ACTIVE_TASKS as isize, cpu_default as isize) as usize;
+            .clamp(MIN_MAX_ACTIVE_TASKS as isize, cpu_limit as isize) as usize;
         self.max_active_tasks = next;
         self.max_active_tasks_config = Some(next);
         self.persist_max_active_tasks();

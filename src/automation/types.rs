@@ -453,6 +453,14 @@ mod tests {
 
     #[test]
     fn automation_config_accepts_max_active_tasks() {
+        assert_eq!(
+            AutomationConfig::default().max_active_tasks,
+            default_max_active_tasks()
+        );
+        let above = crate::runtime_config::available_cpus() + 1;
+        let explicit: AutomationConfig =
+            serde_json::from_value(serde_json::json!({"max_active_tasks":above})).unwrap();
+        assert_eq!(explicit.max_active_tasks, above);
         let config: AutomationConfig = serde_json::from_value(serde_json::json!({
             "enabled": true,
             "max_active_tasks": 2,

@@ -1129,11 +1129,7 @@ impl TuiApp {
                     self.start_repository_index_projection_worker(app_tx);
                 }
             }
-            TuiProjectionMessage::RepositoryTabs {
-                generation,
-                files,
-                diffs,
-            } => {
+            TuiProjectionMessage::RepositoryTabs { generation, files } => {
                 if self.repository_index_projection.requested_generation() != generation {
                     return;
                 }
@@ -1145,15 +1141,6 @@ impl TuiApp {
                     {
                         file.content = content;
                         file.markdown_preview_cache = None;
-                    }
-                }
-                for (tab_id, reloaded) in diffs {
-                    if let Some(MainTab {
-                        kind: MainTabKind::GitDiff(diff),
-                        ..
-                    }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                    {
-                        apply_reloaded_git_diff_tab(diff, reloaded);
                     }
                 }
             }

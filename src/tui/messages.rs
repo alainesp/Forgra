@@ -54,7 +54,6 @@ pub(super) enum TuiProjectionMessage {
     RepositoryTabs {
         generation: u64,
         files: Vec<(u64, FileContent)>,
-        diffs: Vec<(u64, GitDiffTab)>,
     },
 }
 

@@ -2,7 +2,7 @@ use super::*;
 
 mod actions;
 mod commit_message;
-mod git_command;
+pub(super) mod git_command;
 mod history;
 mod model;
 mod render;

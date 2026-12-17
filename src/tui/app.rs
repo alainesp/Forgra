@@ -80,6 +80,7 @@ pub struct TuiApp {
     pub(super) git_history_selected_line: usize,
     pub(super) git_history_scroll: usize,
     pub(super) git_history_expanded_commit: Option<String>,
+    pub(super) pending_history: Option<(String, PendingHistory)>,
     pub(super) git_history_file_cache: BTreeMap<String, Vec<GitCommitFile>>,
     pub(super) git_history_height_percent: u16,
     pub(super) backlog_items: Vec<BacklogItem>,
@@ -421,6 +422,7 @@ impl TuiApp {
             git_history_selected_line: ui_state.git_history_selected_line.unwrap_or(0),
             git_history_scroll: ui_state.git_history_scroll.unwrap_or(0),
             git_history_expanded_commit: ui_state.git_history_expanded_commit.clone(),
+            pending_history: None,
             git_history_file_cache: BTreeMap::new(),
             git_history_height_percent: sanitize_git_history_height_percent(
                 ui_state.git_history_height_percent,

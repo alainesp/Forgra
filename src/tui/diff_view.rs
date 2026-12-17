@@ -1,4 +1,6 @@
+use super::git_panel::git_command::{run_tui_git_bytes_at, run_tui_git_raw_at};
 use super::*;
+use std::sync::{Arc, OnceLock};
 
 use crate::line_diff::{LineDiffRowKind, align_line_diff};
 use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};
@@ -21,6 +23,18 @@ const DIFF_ROW_BACKGROUND_BLEND_DENOMINATOR: u16 = 2;
 #[derive(Debug, Clone)]
 pub(super) struct GitDiffTab {
     pub(super) target: GitDiffTarget,
+    pending: Option<Arc<OnceLock<GitDiffTab>>>,
+    queued: bool,
+    active: bool,
+    warning: Option<String>,
+    syntax: Option<Arc<DiffSyntax>>,
+    recolor: Option<Arc<OnceLock<Arc<DiffSyntax>>>>,
+    continuation: usize,
+    reading_position: Option<(usize, usize)>,
+    height: usize,
+    wrapped: Option<Arc<CachedWrap>>,
+    ensure_visible: bool,
+    filter: String,
     pub(super) title: String,
     pub(super) content: GitDiffContent,
     pub(super) scroll: usize,
@@ -149,6 +163,10 @@ impl GitDiffTarget {
 pub(super) struct AgentWorktreeDiffTarget {
     pub(super) task_id: Uuid,
     pub(super) step_id: String,
+    pub(super) execution: u32,
+    question_step: String,
+    pending_question: String,
+    changed_paths: Arc<BTreeSet<String>>,
     pub(super) worktree_path: Utf8PathBuf,
     pub(super) path: String,
     pub(super) old_path: Option<String>,
@@ -156,7 +174,9 @@ pub(super) struct AgentWorktreeDiffTarget {
 
 #[derive(Debug, Clone)]
 pub(super) enum GitDiffContent {
-    Diff(GitDiffDocument),
+    Diff(Arc<GitDiffDocument>),
+    Picker(Arc<Vec<String>>),
+    RenameSource,
     Unsupported(String),
     Binary,
     TooLarge(u64),
@@ -165,6 +185,8 @@ pub(super) enum GitDiffContent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GitDiffDocument {
+    pub(super) clean: bool,
+    pub(super) newline_note: String,
     pub(super) left_title: String,
     pub(super) right_title: String,
     pub(super) left_path: Option<Utf8PathBuf>,
@@ -207,6 +229,7 @@ struct WrappedGitDiffRows {
 
 #[derive(Debug, Clone)]
 struct WrappedDiffRow {
+    starts: [Vec<usize>; 2],
     left: Vec<Line<'static>>,
     right: Vec<Line<'static>>,
     unified: Vec<Line<'static>>,
@@ -236,9 +259,6 @@ enum GitContentSource {
         missing_is_empty: bool,
     },
     IndexOrHead {
-        path: String,
-    },
-    IndexOrWorktree {
         path: String,
     },
     Worktree {
@@ -272,7 +292,9 @@ pub(super) fn git_diff_fallback_message(content: &GitDiffContent) -> String {
             format!("File is too large to preview ({size} bytes, limit {FILE_SIZE_LIMIT} bytes).")
         }
         GitDiffContent::Unreadable(error) => format!("Could not read git change: {error}"),
-        GitDiffContent::Diff(_) => String::new(),
+        GitDiffContent::Diff(_) | GitDiffContent::Picker(_) | GitDiffContent::RenameSource => {
+            String::new()
+        }
     }
 }
 
@@ -285,17 +307,76 @@ impl TuiApp {
         diff: &GitDiffTab,
         pane_focused: bool,
     ) {
+        let mut area = area;
+        if let Some(message) = diff.warning.as_deref().or_else(|| {
+            (diff.pending.is_some() && matches!(diff.content, GitDiffContent::Diff(_)))
+                .then_some("Refreshing…")
+        }) {
+            frame.render_widget(
+                Paragraph::new(message),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+            area.y = area.y.saturating_add(1);
+            area.height = area.height.saturating_sub(1);
+        }
         match &diff.content {
+            GitDiffContent::Picker(files) => {
+                let block = focused_panel_block(
+                    format!("Find: {}  Enter open · Esc close", diff.filter),
+                    pane_focused,
+                    self.palette,
+                );
+                let inner = block.inner(area);
+                frame.render_widget(block, area);
+                let start = diff
+                    .cursor
+                    .saturating_add(1)
+                    .saturating_sub(inner.height as usize);
+                if filtered_files(files, &diff.filter).next().is_none() {
+                    frame.render_widget(Paragraph::new("No matching files"), inner);
+                }
+                for (i, path) in filtered_files(files, &diff.filter)
+                    .enumerate()
+                    .skip(start)
+                    .take(inner.height as usize)
+                {
+                    let row = Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1);
+                    let style = if i == diff.cursor {
+                        Style::default()
+                            .fg(self.palette.selection_fg)
+                            .bg(self.palette.selection_bg)
+                    } else {
+                        Style::default()
+                    };
+                    frame.render_widget(Paragraph::new(git_path_label(path)).style(style), row);
+                    self.layout.git_diff_row_hits.push(GitDiffRowHit {
+                        tab_id,
+                        display_index: i,
+                        area: row,
+                    });
+                }
+            }
             GitDiffContent::Diff(document) => {
+                let height = document.note_height(area.width).min(area.height);
+                if height > 0 {
+                    frame.render_widget(
+                        Paragraph::new(document.note_lines(area.width)),
+                        Rect { height, ..area },
+                    );
+                    area.y += height;
+                    area.height -= height;
+                }
                 self.render_git_diff_document(frame, area, tab_id, diff, document, pane_focused);
             }
             content => {
                 frame.render_widget(
-                    Paragraph::new(git_diff_fallback_message(content)).block(focused_panel_block(
-                        "git change",
-                        pane_focused,
-                        self.palette,
-                    )),
+                    Paragraph::new(git_diff_fallback_message(content))
+                        .wrap(ratatui::widgets::Wrap { trim: false })
+                        .block(focused_panel_block(
+                            "git change",
+                            pane_focused,
+                            self.palette,
+                        )),
                     area,
                 );
             }
@@ -318,7 +399,10 @@ impl TuiApp {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(area);
-        let presentation = GitDiffPresentation::new(document, diff, area.width);
+        let Some(cache) = &diff.wrapped else { return };
+        let presentation = &cache.presentation;
+        let wrapped = &cache.rows;
+        let visual = wrapped.visual_map.visual_start(diff.scroll) + diff.continuation;
         self.render_git_diff_toolbar(frame, sections[0], tab_id, diff, document);
         let content = sections[1];
 
@@ -336,27 +420,21 @@ impl TuiApp {
                 let right_inner = right_block.inner(panes[1]);
                 frame.render_widget(left_block, panes[0]);
                 frame.render_widget(right_block, panes[1]);
-                let wrapped = WrappedGitDiffRows::new(
-                    document,
-                    &presentation,
-                    left_inner.width,
-                    right_inner.width,
-                    diff.cursor,
-                    self.palette,
-                );
                 self.render_git_diff_lines(
                     frame,
                     left_inner,
-                    &wrapped,
-                    DiffSide::Left,
-                    diff.scroll,
+                    wrapped,
+                    Some(DiffSide::Left),
+                    visual,
+                    diff.cursor,
                 );
                 self.render_git_diff_lines(
                     frame,
                     right_inner,
-                    &wrapped,
-                    DiffSide::Right,
-                    diff.scroll,
+                    wrapped,
+                    Some(DiffSide::Right),
+                    visual,
+                    diff.cursor,
                 );
                 self.register_git_diff_row_hits(
                     tab_id,
@@ -369,9 +447,9 @@ impl TuiApp {
                             .saturating_sub(left_inner.x),
                         left_inner.height.min(right_inner.height),
                     ),
-                    &presentation,
+                    presentation,
                     &wrapped.visual_map,
-                    diff.scroll,
+                    visual,
                     Some((right_inner.x, right_inner.width)),
                 );
             }
@@ -380,21 +458,13 @@ impl TuiApp {
                 let block = focused_panel_block(title, pane_focused, self.palette);
                 let inner = block.inner(content);
                 frame.render_widget(block, content);
-                let wrapped = WrappedGitDiffRows::new(
-                    document,
-                    &presentation,
-                    inner.width,
-                    inner.width,
-                    diff.cursor,
-                    self.palette,
-                );
-                self.render_git_diff_unified_lines(frame, inner, &wrapped, diff.scroll);
+                self.render_git_diff_lines(frame, inner, wrapped, None, visual, diff.cursor);
                 self.register_git_diff_row_hits(
                     tab_id,
                     inner,
-                    &presentation,
+                    presentation,
                     &wrapped.visual_map,
-                    diff.scroll,
+                    visual,
                     None,
                 );
             }
@@ -442,11 +512,15 @@ impl TuiApp {
             );
         }
         let fold_label = if compact {
-            if diff.collapse_unchanged { "C" } else { "E" }
+            if diff.collapse_unchanged {
+                "Exp"
+            } else {
+                "Col"
+            }
         } else if diff.collapse_unchanged {
-            "Collapse"
-        } else {
             "Expand"
+        } else {
+            "Collapse"
         };
         x = self.render_git_diff_toolbar_control(
             frame,
@@ -482,8 +556,9 @@ impl TuiApp {
             );
         }
         if x < nav_x {
-            let prev_enabled = current.is_some_and(|index| index > 0);
-            let next_enabled = current.is_some_and(|index| index + 1 < total);
+            let prev_enabled =
+                current.is_some_and(|index| index > 0 || selection_after_hunk(diff, document));
+            let next_enabled = current.map_or(total > 0, |index| index + 1 < total);
             self.render_git_diff_toolbar_control(
                 frame,
                 area,
@@ -552,45 +627,34 @@ impl TuiApp {
         frame: &mut Frame<'_>,
         inner: Rect,
         wrapped: &WrappedGitDiffRows,
-        side: DiffSide,
-        scroll: usize,
+        side: Option<DiffSide>,
+        top: usize,
+        cursor: usize,
     ) {
-        let visual_scroll = wrapped.visual_map.visual_start(scroll);
+        let selected =
+            wrapped.visual_map.visual_start(cursor)..wrapped.visual_map.visual_start(cursor + 1);
         for screen_row in 0..inner.height {
-            let visual_row = visual_scroll.saturating_add(screen_row as usize);
-            let line = wrapped
-                .visual_line(side, visual_row)
-                .cloned()
-                .unwrap_or_else(|| blank_line(inner.width));
-            frame.buffer_mut().set_line(
-                inner.x,
-                inner.y.saturating_add(screen_row),
-                &line,
-                inner.width,
-            );
-        }
-    }
-
-    fn render_git_diff_unified_lines(
-        &self,
-        frame: &mut Frame<'_>,
-        inner: Rect,
-        wrapped: &WrappedGitDiffRows,
-        scroll: usize,
-    ) {
-        let visual_scroll = wrapped.visual_map.visual_start(scroll);
-        for screen_row in 0..inner.height {
-            let visual_row = visual_scroll.saturating_add(screen_row as usize);
-            let line = wrapped
-                .unified_visual_line(visual_row)
-                .cloned()
-                .unwrap_or_else(|| blank_line(inner.width));
-            frame.buffer_mut().set_line(
-                inner.x,
-                inner.y.saturating_add(screen_row),
-                &line,
-                inner.width,
-            );
+            let visual_row = top + usize::from(screen_row);
+            let line = match side {
+                Some(side) => wrapped.visual_line(side, visual_row),
+                None => wrapped.unified_visual_line(visual_row),
+            };
+            let Some(line) = line else { break };
+            let mut highlighted;
+            let line = if selected.contains(&visual_row) {
+                highlighted = line.clone();
+                if let Some(gutter) = highlighted.spans.first_mut() {
+                    gutter.style = Style::default()
+                        .fg(self.palette.selection_fg)
+                        .bg(self.palette.selection_bg);
+                }
+                &highlighted
+            } else {
+                line
+            };
+            frame
+                .buffer_mut()
+                .set_line(inner.x, inner.y + screen_row, line, inner.width);
         }
     }
 
@@ -603,7 +667,10 @@ impl TuiApp {
         scroll: usize,
         secondary_fold: Option<(u16, u16)>,
     ) {
-        let visual_scroll = visual_map.visual_start(scroll);
+        let visual_scroll = scroll;
+        let Some((scroll, _)) = visual_map.visual_row(visual_scroll) else {
+            return;
+        };
         for (display_index, row) in presentation.rows.iter().enumerate().skip(scroll) {
             let start = visual_map
                 .visual_start(display_index)
@@ -669,6 +736,18 @@ impl TuiApp {
     }
 
     pub(super) fn select_git_diff_tab_row(&mut self, tab_id: u64, display_index: usize) {
+        if let Some(diff) = self.git_diff_tab_mut(tab_id)
+            && let GitDiffContent::Picker(files) = &diff.content
+        {
+            let selected = filtered_files(files, &diff.filter)
+                .nth(display_index)
+                .cloned();
+            if let Some(path) = selected {
+                self.close_tab_by_id(tab_id);
+                self.open_git_diff_tab(GitChangeEntry::new(GitFileStatus::Untracked, path));
+            }
+            return;
+        }
         let width = self.git_diff_area_width_for_tab(tab_id);
         let viewport_height = self
             .layout
@@ -711,10 +790,76 @@ impl TuiApp {
     }
 
     pub(super) fn prepare_git_diff_tab_for_render(&mut self, tab_id: u64, area: Rect) {
+        let palette = self.palette;
         let Some(diff) = self.git_diff_tab_mut(tab_id) else {
             return;
         };
-        remap_git_diff_anchors(diff, area.width);
+        diff.height = usize::from(area.height.saturating_sub(
+            if diff.warning.is_some() || diff.pending.is_some() {
+                4
+            } else {
+                3
+            },
+        ))
+        .max(1);
+        let GitDiffContent::Diff(doc) = &diff.content else {
+            return;
+        };
+        diff.height = diff
+            .height
+            .saturating_sub(usize::from(doc.note_height(area.width)))
+            .max(1);
+        if !diff.wrapped.as_ref().is_some_and(|c| {
+            c.width == area.width
+                && c.palette == palette
+                && c.mode == diff.layout_mode
+                && c.collapsed == diff.collapse_unchanged
+                && c.reveals == diff.revealed_ranges
+        }) {
+            remap_git_diff_anchors(diff, area.width);
+            let GitDiffContent::Diff(doc) = &diff.content else {
+                return;
+            };
+            let presentation = GitDiffPresentation::new(doc, diff, area.width);
+            let (left, right) = match presentation.layout {
+                EffectiveGitDiffLayout::Split => (area.width.div_ceil(2), area.width / 2),
+                EffectiveGitDiffLayout::Unified => (area.width, area.width),
+            };
+            let rows = WrappedGitDiffRows::new(
+                doc,
+                &presentation,
+                left.saturating_sub(2),
+                right.saturating_sub(2),
+                palette,
+                diff.syntax.as_deref(),
+            );
+            if let Some((side, offset)) = diff.reading_position
+                && let Some(row) = rows.rows.get(diff.scroll)
+            {
+                diff.continuation = row.starts[side].partition_point(|&start| start <= offset);
+            }
+            diff.wrapped = Some(Arc::new(CachedWrap {
+                width: area.width,
+                palette,
+                mode: diff.layout_mode,
+                collapsed: diff.collapse_unchanged,
+                reveals: diff.revealed_ranges.clone(),
+                presentation,
+                rows,
+            }));
+        }
+        let cache = diff.wrapped.clone().unwrap();
+        let map = &cache.rows.visual_map;
+        let mut top = (map.visual_start(diff.scroll) + diff.continuation)
+            .min(map.visual_start(diff.scroll + 1).saturating_sub(1));
+        if diff.ensure_visible {
+            let cursor = map.visual_start(diff.cursor);
+            top = top
+                .min(cursor)
+                .max((cursor + 1).saturating_sub(diff.height));
+            diff.ensure_visible = false;
+        }
+        set_visual_top(diff, &cache, top);
     }
 
     fn git_diff_tab_mut(&mut self, tab_id: u64) -> Option<&mut GitDiffTab> {
@@ -731,9 +876,14 @@ impl TuiApp {
             |tab| matches!(&tab.kind, MainTabKind::GitDiff(diff) if diff.target == target),
         ) {
             self.activate_tab_by_id(tab_id);
+            if let Some(diff) = self.git_diff_tab_mut(tab_id)
+                && matches!(diff.target, GitDiffTarget::Worktree(_))
+            {
+                diff.queued = true;
+            }
             return;
         }
-        let tab = build_git_diff_tab(self.git_base_dir(), target);
+        let tab = build_git_diff_tab(target);
         self.push_tab(MainTabKind::GitDiff(tab));
         self.refresh_git_diff_tab_titles();
         self.focus_pane = FocusPane::Main;
@@ -747,7 +897,7 @@ impl TuiApp {
             self.activate_tab_by_id(tab_id);
             return;
         }
-        let tab = build_git_diff_tab(self.git_base_dir(), target);
+        let tab = build_git_diff_tab(target);
         self.push_tab(MainTabKind::GitDiff(tab));
         self.refresh_git_diff_tab_titles();
         self.focus_pane = FocusPane::Main;
@@ -761,12 +911,12 @@ impl TuiApp {
         let run = self
             .recent_task(task_id)
             .ok_or_else(|| anyhow!("task {task_id} is unavailable"))?;
-        let question_path = run
+        let pending_question = run
             .metadata
             .step(question_step_id)
             .and_then(|step| step.pending_question.as_deref())
-            .map(|path| run.task_dir.join(path))
             .ok_or_else(|| anyhow!("checkpoint question is not pending"))?;
+        let question_path = run.task_dir.join(pending_question);
         let question_value: serde_json::Value = read_json(&question_path)
             .with_context(|| format!("reading checkpoint question {}", question_path))?;
         let presentation = question_value
@@ -779,10 +929,13 @@ impl TuiApp {
         let UserQuestionPresentation::Checkpoint { step } = presentation else {
             bail!("checkpoint is not an implementation result checkpoint");
         };
-        let artifact_path = run
+        let implementation = run
             .metadata
             .step(&step)
-            .and_then(|step| step.artifact.as_deref())
+            .context("implementation step unavailable")?;
+        let artifact_path = implementation
+            .artifact
+            .as_deref()
             .map(|path| run.task_dir.join(path))
             .ok_or_else(|| anyhow!("implementation result artifact is unavailable"))?;
         let result: ImplementationResult = read_json(&artifact_path)
@@ -791,10 +944,9 @@ impl TuiApp {
         if changed_files.is_empty() {
             bail!("implementation result does not list changed files");
         }
-        let worktree = run
-            .metadata
-            .step(&step)
-            .and_then(|step| step.worktree.clone())
+        let worktree = implementation
+            .worktree
+            .clone()
             .or_else(|| {
                 run.metadata
                     .step(question_step_id)
@@ -804,19 +956,19 @@ impl TuiApp {
         if !worktree.exists() {
             bail!("task worktree for step '{step}' is unavailable: {worktree}");
         }
-        let old_paths = agent_worktree_old_paths(&worktree)
-            .with_context(|| format!("reading changed paths from task worktree {worktree}"))?;
+        let changed_paths = Arc::new(changed_files.iter().cloned().collect::<BTreeSet<_>>());
         let targets = changed_files
             .iter()
-            .map(|path| {
-                let old_path = old_paths.get(path).cloned();
-                AgentWorktreeDiffTarget {
-                    task_id,
-                    step_id: step.clone(),
-                    worktree_path: worktree.clone(),
-                    path: path.clone(),
-                    old_path,
-                }
+            .map(|path| AgentWorktreeDiffTarget {
+                task_id,
+                changed_paths: changed_paths.clone(),
+                step_id: step.clone(),
+                execution: implementation.attempts,
+                question_step: question_step_id.to_owned(),
+                pending_question: pending_question.to_owned(),
+                worktree_path: worktree.clone(),
+                path: path.clone(),
+                old_path: None,
             })
             .collect::<Vec<_>>();
         self.open_agent_worktree_diff_tab_targets(targets)
@@ -838,7 +990,7 @@ impl TuiApp {
             ) {
                 tab_id
             } else {
-                let tab = build_git_diff_tab(self.git_base_dir(), target);
+                let tab = build_git_diff_tab(target);
                 self.push_tab(MainTabKind::GitDiff(tab))
             };
             first_tab_id.get_or_insert(tab_id);
@@ -894,15 +1046,50 @@ impl TuiApp {
         else {
             return;
         };
+        if diff.target.path().ends_with('/') {
+            match key.code {
+                KeyCode::Esc => self.close_tab_by_id(active_tab),
+                KeyCode::Enter => {
+                    let cursor = diff.cursor;
+                    self.select_git_diff_tab_row(active_tab, cursor);
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    diff.filter.push(c);
+                    diff.cursor = 0;
+                }
+                KeyCode::Backspace => {
+                    diff.filter.pop();
+                    diff.cursor = 0;
+                }
+                KeyCode::Up => diff.cursor = diff.cursor.saturating_sub(1),
+                KeyCode::Down => {
+                    if let GitDiffContent::Picker(files) = &diff.content {
+                        diff.cursor = (diff.cursor + 1).min(
+                            filtered_files(files, &diff.filter)
+                                .count()
+                                .saturating_sub(1),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
+            KeyCode::Char('r')
+                if matches!(diff.target, GitDiffTarget::Worktree(_))
+                    && key.modifiers.is_empty() =>
+            {
+                diff.queued = true
+            }
             KeyCode::Down => move_git_diff_cursor(diff, 1, 1, viewport_height, width),
             KeyCode::Up => move_git_diff_cursor(diff, -1, 1, viewport_height, width),
-            KeyCode::PageDown => {
-                move_git_diff_cursor(diff, 1, viewport_height, viewport_height, width)
-            }
-            KeyCode::PageUp => {
-                move_git_diff_cursor(diff, -1, viewport_height, viewport_height, width)
-            }
+            KeyCode::PageDown => scroll_git_diff_tab(diff, 1, diff.height, width),
+            KeyCode::PageUp => scroll_git_diff_tab(diff, -1, diff.height, width),
             KeyCode::Home => set_git_diff_cursor_edge(diff, false, viewport_height, width),
             KeyCode::End => set_git_diff_cursor_edge(diff, true, viewport_height, width),
             KeyCode::F(7) => navigate_git_diff_hunk(
@@ -967,15 +1154,228 @@ pub(super) fn load_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> 
     load_git_diff_target_content(base, &GitDiffTarget::Worktree(entry.clone()))
 }
 
-pub(super) fn build_git_diff_tab(base: &Utf8Path, target: GitDiffTarget) -> GitDiffTab {
-    let content = load_git_diff_target_content(base, &target);
-    GitDiffTab::new(target, content)
+#[derive(Debug)]
+struct DiffSyntax {
+    palette: ThemePalette,
+    left: Vec<Vec<Span<'static>>>,
+    right: Vec<Vec<Span<'static>>>,
 }
 
+#[derive(Debug)]
+struct CachedWrap {
+    width: u16,
+    palette: ThemePalette,
+    mode: GitDiffLayoutMode,
+    collapsed: bool,
+    reveals: Vec<Range<usize>>,
+    presentation: GitDiffPresentation,
+    rows: WrappedGitDiffRows,
+}
+
+pub(super) fn build_git_diff_tab(target: GitDiffTarget) -> GitDiffTab {
+    let mut tab = GitDiffTab::new(target, GitDiffContent::Unsupported("Loading diff…".into()));
+    tab.queued = true;
+    tab
+}
+
+pub(super) type PendingHistory = Arc<OnceLock<Result<Vec<GitCommitFile>, String>>>;
+type DiffJob = Box<dyn FnOnce() + Send>;
+fn submit_diff(job: DiffJob) {
+    static WORKERS: OnceLock<std::sync::mpsc::Sender<DiffJob>> = OnceLock::new();
+    let pool = WORKERS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DiffJob>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..3 {
+            let queue = rx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let Ok(job) = queue.lock().unwrap().recv() else {
+                        break;
+                    };
+                    job();
+                }
+            });
+        }
+        tx
+    });
+    let _ = pool.send(job);
+}
+
+impl TuiApp {
+    pub(super) fn request_history_files(&mut self, sha: String, short: String) {
+        let base = self.git_base_dir().to_owned();
+        let slot = Arc::new(OnceLock::new());
+        self.pending_history = Some((sha.clone(), slot.clone()));
+        submit_diff(Box::new(move || {
+            let _ =
+                slot.set(load_git_commit_files(&base, &sha, &short).map_err(|e| format!("{e:#}")));
+        }));
+    }
+    pub(super) fn loading_diffs(&self) -> bool {
+        self.pending_history.is_some()
+            || self.tabs.iter().any(
+                |t| matches!(&t.kind,MainTabKind::GitDiff(d) if d.pending.is_some() || d.queued || d.recolor.is_some()),
+            )
+    }
+
+    pub(super) fn service_diffs(&mut self) -> bool {
+        let active = self.active_tab_id();
+        let base = self.git_base_dir().to_owned();
+        let palette = self.palette;
+        let mut changed = false;
+        if let Some((sha, slot)) = &self.pending_history
+            && let Some(result) = slot.get()
+        {
+            if self.git_history_expanded_commit.as_ref() == Some(sha) {
+                if let Some(index) = self.git_history.commits.iter().position(|c| &c.sha == sha) {
+                    let placeholder = index + 1;
+                    if self.git_history_selected_line > placeholder {
+                        let count = result.as_ref().map_or(0, |files| files.len().max(1));
+                        self.git_history_selected_line = self.git_history_selected_line - 1 + count;
+                    } else if self.git_history_selected_line == placeholder && result.is_err() {
+                        self.git_history_selected_line = index;
+                    }
+                }
+                match result {
+                    Ok(files) => {
+                        self.git_history_file_cache
+                            .insert(sha.clone(), files.clone());
+                    }
+                    Err(error) => {
+                        self.error_message = Some(error.clone());
+                        self.git_history_expanded_commit = None;
+                    }
+                }
+            }
+            self.pending_history = None;
+            changed = true;
+        }
+        let mut redundant = Vec::new();
+        for tab in &mut self.tabs {
+            let MainTabKind::GitDiff(diff) = &mut tab.kind else {
+                continue;
+            };
+            let focused = self.focus_pane == FocusPane::Main && Some(tab.id) == active;
+            if focused && !diff.active && matches!(diff.target, GitDiffTarget::Worktree(_)) {
+                diff.queued = true;
+            }
+            diff.active = focused;
+            // Keep one in-flight load and one trailing refresh. Never publish
+            // a generation superseded while its worker was running.
+            if diff.queued {
+                if diff
+                    .pending
+                    .as_ref()
+                    .is_some_and(|slot| slot.get().is_none())
+                {
+                    continue;
+                }
+                diff.queued = false;
+                let target = diff.target.clone();
+                let base = if matches!(target, GitDiffTarget::AgentWorktree(_)) {
+                    self.state_dir.clone()
+                } else {
+                    base.clone()
+                };
+                // Each request owns a fresh publication slot. Replacing or dropping
+                // it disconnects stale workers, even when a tab id is reused.
+                let slot = Arc::new(OnceLock::new());
+                let weak = Arc::downgrade(&slot);
+                diff.pending = Some(slot);
+                submit_diff(Box::new(move || {
+                    if weak.strong_count() == 0 {
+                        return;
+                    }
+                    let content = load_git_diff_target_content(&base, &target);
+                    let mut loaded = GitDiffTab::new(target, content);
+                    loaded.prepare_syntax(palette);
+                    if let Some(slot) = weak.upgrade() {
+                        let _ = slot.set(loaded);
+                    }
+                }));
+                changed = true;
+            }
+            if let Some(result) = diff.pending.as_ref().and_then(|slot| slot.get()).cloned() {
+                diff.pending = None;
+                if matches!(result.content, GitDiffContent::RenameSource) {
+                    redundant.push(tab.id);
+                } else {
+                    apply_reloaded_git_diff_tab(diff, result);
+                }
+                changed = true;
+            }
+            if let Some(syntax) = diff.recolor.as_ref().and_then(|slot| slot.get()).cloned() {
+                diff.recolor = None;
+                diff.syntax = Some(syntax);
+                diff.wrapped = None;
+                changed = true;
+            }
+            if diff.recolor.is_none()
+                && diff.pending.is_none()
+                && diff.syntax.as_ref().is_none_or(|s| s.palette != palette)
+                && let GitDiffContent::Diff(doc) = &diff.content
+            {
+                let doc = doc.clone();
+                let slot = Arc::new(OnceLock::new());
+                let weak = Arc::downgrade(&slot);
+                diff.recolor = Some(slot);
+                submit_diff(Box::new(move || {
+                    if let Some(slot) = weak.upgrade() {
+                        let _ = slot.set(DiffSyntax::prepare(&doc, palette));
+                    }
+                }));
+                changed = true;
+            }
+        }
+        for id in redundant {
+            self.close_tab_by_id(id);
+        }
+        changed
+    }
+}
+
+impl GitDiffDocument {
+    fn note_lines(&self, width: u16) -> Vec<Line<'static>> {
+        soft_wrap_line(&Line::from(self.newline_note.clone()), width)
+    }
+    fn note_height(&self, width: u16) -> u16 {
+        if self.newline_note.is_empty() || width == 0 {
+            return 0;
+        }
+        self.note_lines(width).len() as u16
+    }
+}
+
+impl DiffSyntax {
+    fn prepare(doc: &GitDiffDocument, palette: ThemePalette) -> Arc<Self> {
+        Arc::new(Self {
+            palette,
+            left: highlighted_diff_side_lines(doc, DiffSide::Left, palette),
+            right: highlighted_diff_side_lines(doc, DiffSide::Right, palette),
+        })
+    }
+}
 impl GitDiffTab {
+    pub(super) fn prepare_syntax(&mut self, palette: ThemePalette) {
+        if let GitDiffContent::Diff(doc) = &self.content {
+            self.syntax = Some(DiffSyntax::prepare(doc, palette));
+        }
+    }
     pub(super) fn new(target: GitDiffTarget, content: GitDiffContent) -> Self {
         let mut tab = Self {
             target,
+            pending: None,
+            queued: false,
+            active: false,
+            warning: None,
+            syntax: None,
+            recolor: None,
+            continuation: 0,
+            reading_position: None,
+            height: 1,
+            wrapped: None,
+            ensure_visible: false,
+            filter: String::new(),
             title: String::new(),
             content,
             scroll: 0,
@@ -998,7 +1398,34 @@ impl GitDiffTab {
 }
 
 pub(super) fn apply_reloaded_git_diff_tab(diff: &mut GitDiffTab, reloaded: GitDiffTab) {
+    diff.warning = match (&diff.target, &reloaded.content) {
+        (GitDiffTarget::Worktree(entry), GitDiffContent::Diff(doc)) if doc.clean => {
+            Some(format!("No {} changes", entry.status.diff_label()))
+        }
+        _ => None,
+    };
+    if let GitDiffContent::Unreadable(message) = &reloaded.content
+        && matches!(
+            diff.content,
+            GitDiffContent::Diff(_) | GitDiffContent::Picker(_)
+        )
+    {
+        diff.warning = Some(format!("Refresh failed: {message}"));
+        return;
+    }
+    if let (GitDiffContent::Diff(old), GitDiffContent::Diff(new)) =
+        (&diff.content, &reloaded.content)
+        && old == new
+    {
+        return;
+    }
+    diff.wrapped = None;
+    diff.continuation = 0;
+    diff.reading_position = None;
+    diff.recolor = None;
+    diff.syntax = reloaded.syntax;
     diff.content = reloaded.content;
+    diff.ensure_visible = diff.viewport_anchor.is_none();
     diff.scroll = reloaded.scroll;
     diff.hunk_index = reloaded.hunk_index;
     diff.cursor = reloaded.cursor;
@@ -1033,11 +1460,47 @@ pub(super) fn load_git_diff_target_content(
     match target {
         GitDiffTarget::Worktree(entry) => load_worktree_git_diff_content(base, entry),
         GitDiffTarget::CommitFile(file) => load_committed_git_diff_content(base, file),
-        GitDiffTarget::AgentWorktree(target) => load_agent_worktree_git_diff_content(target),
+        GitDiffTarget::AgentWorktree(target) => load_agent_worktree_git_diff_content(base, target),
     }
 }
 
+fn filtered_files<'a>(files: &'a [String], filter: &str) -> impl Iterator<Item = &'a String> {
+    let needle = filter.to_lowercase();
+    files
+        .iter()
+        .filter(move |path| path.to_lowercase().contains(&needle))
+}
+
 fn load_worktree_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> GitDiffContent {
+    if entry.status == GitFileStatus::Untracked
+        && let Some(dir) = entry.path.strip_suffix('/')
+    {
+        let files = normalized_git_object_path(dir).and_then(|path| {
+            run_tui_git_bytes_at(
+                base,
+                [
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    &path,
+                ],
+            )
+        });
+        return match files {
+            Ok(bytes) => GitDiffContent::Picker(Arc::new(
+                bytes
+                    .split(|b| *b == 0)
+                    .filter_map(|b| std::str::from_utf8(b).ok())
+                    .filter(|p| p.starts_with(&entry.path))
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            Err(e) => GitDiffContent::Unreadable(format!("{e:#}")),
+        };
+    }
     if entry.status == GitFileStatus::Conflict {
         return GitDiffContent::Unsupported(format!(
             "Conflicted file '{}' cannot be opened in the change viewer yet.",
@@ -1045,64 +1508,278 @@ fn load_worktree_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> Gi
         ));
     }
 
-    let (left, right) = git_diff_sides(entry);
-    load_git_diff_document(base, left, right)
-        .map(GitDiffContent::Diff)
-        .unwrap_or_else(GitDiffContent::from)
+    let resolve = || -> Result<GitDiffContent> {
+        let path = normalized_git_object_path(&entry.path)?;
+        if let Some(old) = &entry.old_path {
+            normalized_git_object_path(old)?;
+        }
+        // A destination-only pathspec turns a rename into an addition.
+        let mut args = vec![
+            "--literal-pathspecs",
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+        ];
+        if entry.status == GitFileStatus::Untracked {
+            args.extend(["--untracked-files=all", "--", &path]);
+        } else {
+            args.push(if entry.status == GitFileStatus::Unstaged {
+                "--untracked-files=all"
+            } else {
+                "--untracked-files=no"
+            });
+        }
+        let bytes = run_tui_git_bytes_at(base, args)?;
+        let records = crate::git::parse_git_status_porcelain_z(&bytes);
+        let mut matching = records.iter().filter(|r| r.paths.first() == Some(&path));
+        let untracked = matching.clone().any(|r| r.status == "??");
+        let tracked = matching.find(|r| r.status != "??");
+        let status = tracked.map_or("  ", |r| r.status.as_str()).as_bytes();
+        let old = tracked.and_then(|r| r.paths.get(1));
+        let mut current = entry.clone();
+        current.old_path = old.cloned();
+        let (mut left, mut right) = git_diff_sides(&current);
+        let clean =
+            || GitDiffContent::Unsupported(format!("No {} changes", entry.status.diff_label()));
+        match entry.status {
+            GitFileStatus::Untracked if !untracked => return Ok(clean()),
+            GitFileStatus::Unstaged if status == b"D " || (tracked.is_none() && untracked) => {
+                return Ok(clean());
+            }
+            GitFileStatus::Deleted if status[0] == b'D' => {
+                left = git_diff_sides(&GitChangeEntry::new(GitFileStatus::Staged, &path)).0;
+            }
+            GitFileStatus::Deleted if status[1] != b'D' => return Ok(clean()),
+            GitFileStatus::Renamed if entry.old_path.is_some() && !status.contains(&b'R') => {
+                return Ok(clean());
+            }
+            GitFileStatus::Staged if status == b" R" => return Ok(clean()),
+            GitFileStatus::Renamed | GitFileStatus::Unstaged if status[1] == b'R' => {
+                let original = old.context("Missing original rename path")?;
+                left = git_diff_sides(&GitChangeEntry::new(GitFileStatus::Unstaged, original)).0;
+                right = git_diff_sides(&GitChangeEntry::new(GitFileStatus::Unstaged, &path)).1;
+            }
+            _ => {}
+        }
+        let unchanged = match entry.status {
+            GitFileStatus::Staged => status[0] == b' ',
+            GitFileStatus::Unstaged => status[1] == b' ',
+            _ => false,
+        };
+        Ok(match load_git_diff_document(base, left, right) {
+            Ok(mut doc) => {
+                // Equal text alone cannot establish cleanliness (mode changes, empty additions).
+                doc.clean = unchanged && diff_hunk_starts(&doc.rows).next().is_none();
+                if doc.clean {
+                    doc.newline_note.clear();
+                }
+                GitDiffContent::Diff(Arc::new(doc))
+            }
+            Err(err) => err.into(),
+        })
+    };
+    resolve().unwrap_or_else(|e| GitDiffContent::Unreadable(format!("{e:#}")))
 }
 
 fn load_committed_git_diff_content(base: &Utf8Path, file: &GitCommitFile) -> GitDiffContent {
     let (left, right) = git_committed_diff_sides(file);
     load_git_diff_document(base, left, right)
-        .map(GitDiffContent::Diff)
+        .map(|doc| GitDiffContent::Diff(Arc::new(doc)))
         .unwrap_or_else(GitDiffContent::from)
 }
 
-fn load_agent_worktree_git_diff_content(target: &AgentWorktreeDiffTarget) -> GitDiffContent {
+fn load_agent_worktree_git_diff_content(
+    base: &Utf8Path,
+    target: &AgentWorktreeDiffTarget,
+) -> GitDiffContent {
     if !target.worktree_path.exists() {
         return GitDiffContent::Unreadable(format!(
             "task worktree is unavailable: {}",
             target.worktree_path
         ));
     }
-    let left_path = target
-        .old_path
-        .clone()
-        .unwrap_or_else(|| target.path.clone());
-    let left = GitDiffSide {
-        title: format!("HEAD:{}", git_path_label(&left_path)),
-        path: Some(Utf8PathBuf::from(left_path.clone())),
-        source: GitContentSource::Head {
-            path: left_path,
-            missing_is_empty: true,
-        },
+    let verify = || -> Result<()> {
+        let path = &target.worktree_path;
+        let repo = crate::git::GitRepo::require(base)?;
+        let recovered = path.file_name().filter(|name| {
+            name.strip_prefix("run-")
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        });
+        if !repo.owns_task_worktree(path, target.task_id, "run")?
+            && !repo.owns_task_worktree(
+                path,
+                target.task_id,
+                recovered.unwrap_or(&target.step_id),
+            )?
+        {
+            bail!("Cannot verify ownership of task worktree {path}")
+        }
+        let metadata = ArtifactStore::find_from(base, target.task_id)?.read_metadata()?;
+        if metadata
+            .step(&target.step_id)
+            .is_none_or(|step| step.attempts != target.execution)
+            || metadata
+                .step(&target.question_step)
+                .and_then(|s| s.pending_question.as_ref())
+                != Some(&target.pending_question)
+            || metadata
+                .step(&target.step_id)
+                .and_then(|s| s.worktree.as_ref())
+                .or_else(|| {
+                    metadata
+                        .step(&target.question_step)
+                        .and_then(|s| s.worktree.as_ref())
+                })
+                != Some(path)
+        {
+            bail!("Checkpoint execution has changed")
+        }
+        Ok(())
     };
-    let right = GitDiffSide {
-        title: format!("worktree:{}", git_path_label(&target.path)),
-        path: Some(Utf8PathBuf::from(target.path.clone())),
-        source: GitContentSource::Worktree {
-            path: target.path.clone(),
-            missing_is_empty: true,
-        },
+    let capture = || -> Result<GitDiffContent> {
+        verify()?;
+        let paths = agent_worktree_old_paths(&target.worktree_path)?;
+        if paths
+            .iter()
+            .any(|(new, old)| old == &target.path && target.changed_paths.contains(new))
+        {
+            verify()?;
+            return Ok(GitDiffContent::RenameSource);
+        }
+        let left_path = paths
+            .get(&target.path)
+            .cloned()
+            .or_else(|| target.old_path.clone())
+            .unwrap_or_else(|| target.path.clone());
+        let left = GitDiffSide {
+            title: format!("HEAD:{}", git_path_label(&left_path)),
+            path: Some(Utf8PathBuf::from(left_path.clone())),
+            source: GitContentSource::Head {
+                path: left_path,
+                missing_is_empty: true,
+            },
+        };
+        let right = GitDiffSide {
+            title: format!(
+                "snapshot {} #{}:{}",
+                target.step_id,
+                target.execution,
+                git_path_label(&target.path)
+            ),
+            path: Some(Utf8PathBuf::from(target.path.clone())),
+            source: GitContentSource::Worktree {
+                path: target.path.clone(),
+                missing_is_empty: true,
+            },
+        };
+        let result = load_git_diff_document(&target.worktree_path, left, right);
+        verify()?;
+        Ok(result
+            .map(|doc| GitDiffContent::Diff(doc.into()))
+            .unwrap_or_else(GitDiffContent::from))
     };
-    load_git_diff_document(&target.worktree_path, left, right)
-        .map(GitDiffContent::Diff)
-        .unwrap_or_else(GitDiffContent::from)
+    match capture() {
+        Ok(content) => content,
+        Err(e) => GitDiffContent::Unreadable(format!("Checkpoint capture failed: {e:#}")),
+    }
 }
 
 fn load_git_diff_document(
     base: &Utf8Path,
-    left: GitDiffSide,
-    right: GitDiffSide,
+    mut left: GitDiffSide,
+    mut right: GitDiffSide,
 ) -> std::result::Result<GitDiffDocument, GitSideContentError> {
-    let left_lines = git_side_lines(load_git_diff_side(base, &left))?;
-    let right_lines = git_side_lines(load_git_diff_side(base, &right))?;
+    let read = |side: &mut GitDiffSide| {
+        let content = load_git_diff_side(base, side)
+            .map_err(|e| GitSideContentError::Unreadable(format!("{}: {e:#}", side.title)))?;
+        git_side_lines(content)
+    };
+    let mut left_lines = read(&mut left)?;
+    let mut right_lines = read(&mut right)?;
+    let normalize = |lines: &mut Vec<String>| {
+        let mut endings = Vec::new();
+        let mut crlf = 0;
+        let mut lf = 0;
+        let missing = lines.last().is_some_and(|line| !line.ends_with('\n'));
+        for line in lines {
+            if line.ends_with('\n') {
+                line.pop();
+                endings.push(line.ends_with('\r'));
+                if line.ends_with('\r') {
+                    line.pop();
+                    crlf += 1;
+                } else {
+                    lf += 1;
+                }
+            }
+        }
+        (
+            missing,
+            endings,
+            match (crlf, lf) {
+                (0, 0) => "",
+                (0, _) => "LF",
+                (_, 0) => "CRLF",
+                _ => "mixed",
+            },
+        )
+    };
+    let (left_missing, left_types, left_ending) = normalize(&mut left_lines);
+    let (right_missing, right_types, right_ending) = normalize(&mut right_lines);
+    let mut notes = Vec::new();
+    if left_missing || right_missing {
+        let side = match (left_missing, right_missing) {
+            (true, true) => "Both sides",
+            (true, false) => "Baseline",
+            _ => "Result",
+        };
+        notes.push(format!("{side} · no final newline"));
+    }
+    if left_ending != right_ending && !left_ending.is_empty() && !right_ending.is_empty() {
+        notes.push(format!("{left_ending} → {right_ending}"))
+    }
+    let mut rows = align_diff_lines(&left_lines, &right_lines);
+    if left_ending == "mixed"
+        && right_ending == "mixed"
+        && rows.iter().any(|row| {
+            if let (Some(l), Some(r)) = (&row.left, &row.right) {
+                return left_types
+                    .get(l.number - 1)
+                    .zip(right_types.get(r.number - 1))
+                    .is_some_and(|(a, b)| a != b);
+            }
+            false
+        })
+    {
+        notes.push("mixed LF → CRLF or CRLF → LF".into());
+    }
+    for row in &mut rows {
+        if row.kind == DiffRowKind::Unchanged
+            && (left_missing
+                && row
+                    .left
+                    .as_ref()
+                    .is_some_and(|l| l.number == left_lines.len()))
+                != (right_missing
+                    && row
+                        .right
+                        .as_ref()
+                        .is_some_and(|l| l.number == right_lines.len()))
+        {
+            row.kind = DiffRowKind::Modified;
+        }
+    }
     Ok(GitDiffDocument {
+        newline_note: notes.join(" · "),
+        clean: left_types == right_types
+            && left_missing == right_missing
+            && diff_hunk_starts(&rows).next().is_none(),
         left_title: left.title,
         right_title: right.title,
         left_path: left.path,
         right_path: right.path,
-        rows: align_diff_lines(&left_lines, &right_lines),
+        rows,
     })
 }
 
@@ -1110,7 +1787,7 @@ fn dedupe_changed_file_paths(paths: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut deduped = Vec::new();
     for path in paths {
-        let path = path.trim();
+        let path = path.as_str();
         if path.is_empty() || !seen.insert(path.to_owned()) {
             continue;
         }
@@ -1120,11 +1797,10 @@ fn dedupe_changed_file_paths(paths: &[String]) -> Vec<String> {
 }
 
 fn agent_worktree_old_paths(worktree: &Utf8Path) -> Result<BTreeMap<String, String>> {
-    let bytes =
-        crate::git::run_git_bytes_at(worktree, ["diff", "--name-status", "-z", "HEAD", "--"])?;
+    let bytes = run_tui_git_bytes_at(worktree, ["diff", "--name-status", "-z", "HEAD", "--"])?;
     let mut old_paths = BTreeMap::new();
     for entry in crate::git::parse_git_name_status_z(&bytes) {
-        if entry.status.starts_with('R') || entry.status.starts_with('C') {
+        if entry.status.starts_with('R') {
             let Some(old_path) = entry.paths.first() else {
                 continue;
             };
@@ -1218,36 +1894,21 @@ impl WrappedGitDiffRows {
         presentation: &GitDiffPresentation,
         left_width: u16,
         right_width: u16,
-        selected: usize,
         palette: ThemePalette,
+        syntax: Option<&DiffSyntax>,
     ) -> Self {
         let left_number_width = diff_line_number_width(document, DiffSide::Left);
         let right_number_width = diff_line_number_width(document, DiffSide::Right);
-        let left_highlighted = highlighted_diff_side_lines(document, DiffSide::Left, palette);
-        let right_highlighted = highlighted_diff_side_lines(document, DiffSide::Right, palette);
+        let syntax = syntax.filter(|s| s.palette == palette);
+        let left_highlighted = syntax.map_or(&[][..], |s| s.left.as_slice());
+        let right_highlighted = syntax.map_or(&[][..], |s| s.right.as_slice());
         let mut rows = Vec::with_capacity(presentation.rows.len());
         let mut row_heights = Vec::with_capacity(presentation.rows.len());
-        for (display_index, display_row) in presentation.rows.iter().enumerate() {
-            let is_selected = display_index == selected;
-            let left_padding = diff_padding_line(
-                document,
-                display_row,
-                DiffSide::Left,
-                left_number_width,
-                left_width,
-                is_selected,
-                palette,
-            );
-            let right_padding = diff_padding_line(
-                document,
-                display_row,
-                DiffSide::Right,
-                right_number_width,
-                right_width,
-                is_selected,
-                palette,
-            );
-            let (mut left, mut right, mut unified) = match display_row {
+        for display_row in &presentation.rows {
+            // Apply selection only to visible gutters, so moving it reuses the wrapped rows.
+            let is_selected = false;
+            let mut starts = [Vec::new(), Vec::new()];
+            let (mut left, mut right, unified) = match display_row {
                 GitDiffDisplayRow::Placeholder { start, end } => {
                     let placeholder =
                         diff_placeholder_line(*start, *end, left_width, is_selected, palette);
@@ -1261,74 +1922,99 @@ impl WrappedGitDiffRows {
                 }
                 GitDiffDisplayRow::Source { source_index, side } => {
                     let row = &document.rows[*source_index];
-                    let left = diff_render_wrapped_side_lines(
-                        row,
-                        DiffSide::Left,
-                        left_highlighted
-                            .get(*source_index)
-                            .cloned()
-                            .unwrap_or_default(),
-                        left_number_width,
-                        left_width,
-                        is_selected,
-                        palette,
-                    );
-                    let right = diff_render_wrapped_side_lines(
-                        row,
-                        DiffSide::Right,
-                        right_highlighted
-                            .get(*source_index)
-                            .cloned()
-                            .unwrap_or_default(),
-                        right_number_width,
-                        right_width,
-                        is_selected,
-                        palette,
-                    );
-                    let unified_side = match side {
-                        GitDiffAnchorSide::Old => DiffSide::Left,
-                        GitDiffAnchorSide::New
-                        | GitDiffAnchorSide::Both
-                        | GitDiffAnchorSide::Placeholder => DiffSide::Right,
-                    };
-                    let highlighted = match unified_side {
-                        DiffSide::Left => left_highlighted
-                            .get(*source_index)
-                            .cloned()
-                            .unwrap_or_default(),
-                        DiffSide::Right => right_highlighted
-                            .get(*source_index)
-                            .cloned()
-                            .unwrap_or_default(),
-                    };
-                    let unified = diff_render_unified_lines(
-                        row,
-                        *side,
-                        highlighted,
-                        left_number_width,
-                        right_number_width,
-                        left_width,
-                        is_selected,
-                        palette,
-                    );
-                    (left, right, unified)
+                    if presentation.layout == EffectiveGitDiffLayout::Split {
+                        let left = diff_render_wrapped_side_lines(
+                            row,
+                            DiffSide::Left,
+                            left_highlighted
+                                .get(*source_index)
+                                .cloned()
+                                .unwrap_or_default(),
+                            left_number_width,
+                            left_width,
+                            is_selected,
+                            palette,
+                            &mut starts[0],
+                        );
+                        let right = diff_render_wrapped_side_lines(
+                            row,
+                            DiffSide::Right,
+                            right_highlighted
+                                .get(*source_index)
+                                .cloned()
+                                .unwrap_or_default(),
+                            right_number_width,
+                            right_width,
+                            is_selected,
+                            palette,
+                            &mut starts[1],
+                        );
+                        (left, right, Vec::new())
+                    } else {
+                        let unified_side = match side {
+                            GitDiffAnchorSide::Old => DiffSide::Left,
+                            GitDiffAnchorSide::New
+                            | GitDiffAnchorSide::Both
+                            | GitDiffAnchorSide::Placeholder => DiffSide::Right,
+                        };
+                        let highlighted = match unified_side {
+                            DiffSide::Left => left_highlighted
+                                .get(*source_index)
+                                .cloned()
+                                .unwrap_or_default(),
+                            DiffSide::Right => right_highlighted
+                                .get(*source_index)
+                                .cloned()
+                                .unwrap_or_default(),
+                        };
+                        let unified = diff_render_unified_lines(
+                            row,
+                            *side,
+                            highlighted,
+                            left_number_width,
+                            right_number_width,
+                            left_width,
+                            is_selected,
+                            palette,
+                            &mut starts[usize::from(unified_side == DiffSide::Right)],
+                        );
+                        (Vec::new(), Vec::new(), unified)
+                    }
                 }
             };
             let row_height = match presentation.layout {
                 EffectiveGitDiffLayout::Split => left.len().max(right.len()).max(1),
                 EffectiveGitDiffLayout::Unified => unified.len().max(1),
             };
-            while left.len() < row_height {
-                left.push(left_padding.clone());
-            }
-            while right.len() < row_height {
-                right.push(right_padding.clone());
-            }
-            while unified.len() < row_height {
-                unified.push(blank_line(left_width));
+            if presentation.layout == EffectiveGitDiffLayout::Split {
+                let left_padding = diff_padding_line(
+                    document,
+                    display_row,
+                    DiffSide::Left,
+                    left_number_width,
+                    left_width,
+                    is_selected,
+                    palette,
+                );
+                let right_padding = diff_padding_line(
+                    document,
+                    display_row,
+                    DiffSide::Right,
+                    right_number_width,
+                    right_width,
+                    is_selected,
+                    palette,
+                );
+                while left.len() < row_height {
+                    left.push(left_padding.clone());
+                }
+                while right.len() < row_height {
+                    right.push(right_padding.clone());
+                }
             }
             row_heights.push(row_height);
             rows.push(WrappedDiffRow {
+                starts,
                 left,
                 right,
                 unified,
@@ -1508,7 +2194,7 @@ fn git_diff_folded_source_rows(
     rows
 }
 
-fn diff_line_totals(document: &GitDiffDocument) -> (usize, usize) {
+pub(super) fn diff_line_totals(document: &GitDiffDocument) -> (usize, usize) {
     document
         .rows
         .iter()
@@ -1582,6 +2268,9 @@ fn position_git_diff_at_source(
     presentation: &GitDiffPresentation,
     source: usize,
 ) {
+    diff.ensure_visible = true;
+    diff.continuation = 0;
+    diff.reading_position = None;
     diff.cursor = presentation.display_index_for_source(source).unwrap_or(0);
     diff.scroll = presentation
         .display_index_for_source(source.saturating_sub(DIFF_HUNK_CONTEXT))
@@ -1643,6 +2332,9 @@ fn select_git_diff_display_row(
     if presentation.rows.is_empty() {
         return;
     }
+    diff.ensure_visible = true;
+    diff.continuation = 0;
+    diff.reading_position = None;
     diff.cursor = index.min(presentation.rows.len() - 1);
     if diff.cursor < diff.scroll {
         diff.scroll = diff.cursor;
@@ -1662,8 +2354,7 @@ fn update_git_diff_hunk_index(diff: &mut GitDiffTab, source: usize) {
         diff.hunk_index = diff_hunk_starts(&document.rows)
             .take_while(|&start| start <= source)
             .count()
-            .checked_sub(1)
-            .or(diff.hunk_index);
+            .checked_sub(1);
     }
 }
 
@@ -1768,14 +2459,31 @@ fn reveal_selected_placeholder(diff: &mut GitDiffTab, direction: FoldRevealDirec
     select_git_diff_display_row(diff, &next, index, 1);
 }
 
+fn selection_after_hunk(diff: &GitDiffTab, document: &GitDiffDocument) -> bool {
+    let Some(anchor) = &diff.cursor_anchor else {
+        return false;
+    };
+    document.rows.iter().any(|row| {
+        row.kind == DiffRowKind::Unchanged
+            && row.left.as_ref().map(|line| line.number) == anchor.old_line
+            && row.right.as_ref().map(|line| line.number) == anchor.new_line
+    })
+}
+
 pub(super) fn navigate_git_diff_hunk(diff: &mut GitDiffTab, delta: isize, width: u16) {
     let GitDiffContent::Diff(document) = &diff.content else {
         return;
     };
-    let Some(target) = diff
-        .hunk_index
-        .and_then(|index| index.checked_add_signed(delta))
-    else {
+    let Some(target) = diff.hunk_index.map_or_else(
+        || (delta > 0).then_some(0),
+        |index| {
+            if delta < 0 && selection_after_hunk(diff, document) {
+                Some(index)
+            } else {
+                index.checked_add_signed(delta)
+            }
+        },
+    ) else {
         return;
     };
     let Some(source) = diff_hunk_starts(&document.rows).nth(target) else {
@@ -1810,6 +2518,16 @@ fn highlighted_diff_side_lines(
         .map(|row| diff_row_background(row.kind, side, palette))
         .collect::<Vec<_>>();
     highlight_lines_with_backgrounds(syntax_path, &line_text, palette, &backgrounds)
+        .into_iter()
+        .zip(&document.rows)
+        .map(|(spans, row)| {
+            apply_diff_emphasis(
+                spans,
+                &diff_emphasis_ranges(row, side),
+                diff_emphasis_background(row.kind, side, palette),
+            )
+        })
+        .collect()
 }
 
 fn diff_row_kind(kind: LineDiffRowKind) -> DiffRowKind {
@@ -1821,10 +2539,67 @@ fn diff_row_kind(kind: LineDiffRowKind) -> DiffRowKind {
     }
 }
 
+fn set_visual_top(diff: &mut GitDiffTab, cache: &CachedWrap, top: usize) {
+    let map = &cache.rows.visual_map;
+    if let Some((row, offset)) = map.visual_row(top.min(map.total_rows.saturating_sub(diff.height)))
+    {
+        diff.scroll = row;
+        diff.continuation = offset;
+        update_git_diff_anchors(diff, &cache.presentation);
+        // Continuation starts exclude the implicit first row at character zero.
+        let starts = &cache.rows.rows[row].starts;
+        let preferred = diff.reading_position.map_or(0, |(side, _)| side);
+        let side = if starts[preferred].len() >= offset {
+            preferred
+        } else {
+            1 - preferred
+        };
+        diff.reading_position = offset
+            .checked_sub(1)
+            .and_then(|i| starts[side].get(i))
+            .map(|&pos| (side, pos));
+        if offset > 0
+            && cache.presentation.layout == EffectiveGitDiffLayout::Split
+            && let Some(anchor) = &mut diff.viewport_anchor
+        {
+            anchor.side = if side == 0 {
+                GitDiffAnchorSide::Old
+            } else {
+                GitDiffAnchorSide::New
+            };
+        }
+    }
+}
+
 pub(super) fn scroll_git_diff_tab(diff: &mut GitDiffTab, delta: isize, amount: usize, width: u16) {
+    if let GitDiffContent::Picker(files) = &diff.content {
+        let last = filtered_files(files, &diff.filter)
+            .count()
+            .saturating_sub(1);
+        diff.cursor = if delta > 0 {
+            (diff.cursor + amount).min(last)
+        } else {
+            diff.cursor.saturating_sub(amount)
+        };
+        return;
+    }
     let GitDiffContent::Diff(document) = &diff.content else {
         return;
     };
+    if let Some(cache) = diff.wrapped.clone() {
+        let top = cache.rows.visual_map.visual_start(diff.scroll) + diff.continuation;
+        diff.ensure_visible = false;
+        set_visual_top(
+            diff,
+            &cache,
+            if delta > 0 {
+                top.saturating_add(amount)
+            } else {
+                top.saturating_sub(amount)
+            },
+        );
+        return;
+    }
     let presentation = GitDiffPresentation::new(document, diff, width);
     let max_scroll = presentation.rows.len().saturating_sub(1);
     let scroll = if delta > 0 {
@@ -1906,7 +2681,7 @@ fn git_diff_label_with_parent_depth(target: &GitDiffTarget, depth: usize) -> Str
 }
 
 fn git_diff_filename_label(target: &GitDiffTarget) -> String {
-    let new_name = git_path_label(&git_path_basename(target.path()));
+    let new_name = git_path_label(&git_path_basename(target.path().trim_end_matches('/')));
     match target.old_path() {
         Some(old_path) => {
             let old_name = git_path_label(&git_path_basename(old_path));
@@ -1926,7 +2701,13 @@ fn git_diff_collision_label(target: &GitDiffTarget, max_depth: usize) -> String 
         GitDiffTarget::Worktree(entry) => format!("{} ({})", base, entry.status.diff_label()),
         GitDiffTarget::CommitFile(file) => format!("{} ({})", base, file.short_commit),
         GitDiffTarget::AgentWorktree(target) => {
-            format!("{} ({} agent)", base, &target.task_id.to_string()[..8])
+            format!(
+                "{} ({} #{} {})",
+                base,
+                target.step_id,
+                target.execution,
+                &target.task_id.to_string()[..8]
+            )
         }
     }
 }
@@ -1984,7 +2765,7 @@ fn git_diff_sides(entry: &GitChangeEntry) -> (GitDiffSide, GitDiffSide) {
                 },
             },
             GitDiffSide {
-                title: format!(":{}", git_path_label(&path)),
+                title: format!("index:{}", git_path_label(&path)),
                 path: Some(Utf8PathBuf::from(path.clone())),
                 source: GitContentSource::Index {
                     path,
@@ -1994,7 +2775,7 @@ fn git_diff_sides(entry: &GitChangeEntry) -> (GitDiffSide, GitDiffSide) {
         ),
         GitFileStatus::Unstaged => (
             GitDiffSide {
-                title: format!("index/HEAD:{}", git_path_label(&path)),
+                title: format!("index:{}", git_path_label(&path)),
                 path: Some(Utf8PathBuf::from(path.clone())),
                 source: GitContentSource::IndexOrHead { path: path.clone() },
             },
@@ -2024,9 +2805,9 @@ fn git_diff_sides(entry: &GitChangeEntry) -> (GitDiffSide, GitDiffSide) {
         ),
         GitFileStatus::Deleted => (
             GitDiffSide {
-                title: format!("index/HEAD:{}", git_path_label(&old_path)),
-                path: Some(Utf8PathBuf::from(old_path.clone())),
-                source: GitContentSource::IndexOrHead { path: old_path },
+                title: format!("index:{}", git_path_label(&path)),
+                path: Some(Utf8PathBuf::from(path.clone())),
+                source: GitContentSource::IndexOrHead { path },
             },
             GitDiffSide {
                 title: "empty".to_owned(),
@@ -2044,9 +2825,12 @@ fn git_diff_sides(entry: &GitChangeEntry) -> (GitDiffSide, GitDiffSide) {
                 },
             },
             GitDiffSide {
-                title: format!("index/worktree:{}", git_path_label(&path)),
+                title: format!("index:{}", git_path_label(&path)),
                 path: Some(Utf8PathBuf::from(path.clone())),
-                source: GitContentSource::IndexOrWorktree { path },
+                source: GitContentSource::Index {
+                    path,
+                    missing_is_empty: true,
+                },
             },
         ),
         GitFileStatus::Conflict => (
@@ -2073,7 +2857,7 @@ fn git_committed_diff_sides(file: &GitCommitFile) -> (GitDiffSide, GitDiffSide) 
         source: GitContentSource::Revision {
             revision: file.commit.clone(),
             path: path.clone(),
-            missing_is_empty: true,
+            missing_is_empty: false,
         },
     };
     let parent_label = file.parent_short.as_deref().unwrap_or("empty");
@@ -2097,7 +2881,7 @@ fn git_committed_diff_sides(file: &GitCommitFile) -> (GitDiffSide, GitDiffSide) 
                         GitContentSource::Revision {
                             revision: parent.clone(),
                             path: old_path,
-                            missing_is_empty: true,
+                            missing_is_empty: false,
                         }
                     }),
             },
@@ -2118,7 +2902,7 @@ fn git_committed_diff_sides(file: &GitCommitFile) -> (GitDiffSide, GitDiffSide) 
                         GitContentSource::Revision {
                             revision: parent.clone(),
                             path: old_path,
-                            missing_is_empty: true,
+                            missing_is_empty: false,
                         }
                     }),
             },
@@ -2127,100 +2911,167 @@ fn git_committed_diff_sides(file: &GitCommitFile) -> (GitDiffSide, GitDiffSide) 
     }
 }
 
-fn load_git_diff_side(base: &Utf8Path, side: &GitDiffSide) -> FileContent {
-    match &side.source {
-        GitContentSource::Empty => FileContent::Text(Vec::new()),
+fn load_git_diff_side(base: &Utf8Path, side: &mut GitDiffSide) -> Result<FileContent> {
+    let (data, optional) = match &side.source {
+        GitContentSource::Empty => (None, true),
         GitContentSource::Revision {
             revision,
             path,
             missing_is_empty,
-        } => load_git_blob(base, revision, path, *missing_is_empty),
+        } => (git_blob(base, revision, path)?, *missing_is_empty),
         GitContentSource::Head {
             path,
             missing_is_empty,
-        } => load_git_blob(base, "HEAD", path, *missing_is_empty),
+        } => (git_blob(base, "HEAD", path)?, *missing_is_empty),
         GitContentSource::Index {
             path,
             missing_is_empty,
-        } => load_git_blob(base, "", path, *missing_is_empty),
-        GitContentSource::IndexOrHead { path } => match try_load_git_blob(base, "", path) {
-            Ok(content) => content,
-            Err(_) => load_git_blob(base, "HEAD", path, true),
-        },
-        GitContentSource::IndexOrWorktree { path } => match try_load_git_blob(base, "", path) {
-            Ok(content) => content,
-            Err(_) => load_worktree_file(base, path, true),
-        },
+        } => (git_blob(base, "", path)?, *missing_is_empty),
+        GitContentSource::IndexOrHead { path } => {
+            if let Some(content) = git_blob(base, "", path)? {
+                return Ok(content);
+            }
+            side.title = format!("HEAD:{}", git_path_label(path));
+            (git_blob(base, "HEAD", path)?, true)
+        }
         GitContentSource::Worktree {
             path,
             missing_is_empty,
-        } => load_worktree_file(base, path, *missing_is_empty),
-    }
-}
-
-fn load_git_blob(
-    base: &Utf8Path,
-    revision: &str,
-    path: &str,
-    missing_is_empty: bool,
-) -> FileContent {
-    let path = match normalized_git_object_path(path) {
-        Ok(path) => path,
-        Err(error) => return FileContent::Unreadable(format!("{error:#}")),
-    };
-    match try_load_git_blob_normalized(base, revision, path.as_str()) {
-        Ok(content) => content,
-        Err(_) if missing_is_empty => FileContent::Text(Vec::new()),
-        Err(error) => FileContent::Unreadable(format!("{error:#}")),
-    }
-}
-
-fn try_load_git_blob(base: &Utf8Path, revision: &str, path: &str) -> Result<FileContent> {
-    let path = normalized_git_object_path(path)?;
-    try_load_git_blob_normalized(base, revision, path.as_str())
-}
-
-fn try_load_git_blob_normalized(
-    base: &Utf8Path,
-    revision: &str,
-    path: &str,
-) -> Result<FileContent> {
-    let spec = if revision.is_empty() {
-        format!(":{path}")
-    } else {
-        format!("{revision}:{path}")
-    };
-    let bytes = crate::git::run_git_bytes_at(base, ["show", spec.as_str()])?;
-    Ok(file_content_from_bytes(bytes))
-}
-
-fn normalized_git_object_path(path: &str) -> Result<String> {
-    normalize_untrusted_relative_path(Utf8Path::new(path))
-        .with_context(|| format!("invalid git object path: {path}"))
-        .map(|path| path.as_str().to_owned())
-}
-
-fn load_worktree_file(base: &Utf8Path, path: &str, missing_is_empty: bool) -> FileContent {
-    let path = match resolve_git_worktree_file_path(base, path) {
-        Ok(path) => path,
-        Err(error) => return FileContent::Unreadable(format!("{error:#}")),
-    };
-    match fs::metadata(&path) {
-        Ok(metadata) if metadata.len() > FILE_SIZE_LIMIT => FileContent::TooLarge(metadata.len()),
-        Ok(_) => match fs::read(&path) {
-            Ok(bytes) => file_content_from_bytes(bytes),
-            Err(error) => FileContent::Unreadable(error.to_string()),
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound && missing_is_empty => {
-            FileContent::Text(Vec::new())
+        } => {
+            let path = resolve_git_worktree_file_path(base, path)?;
+            let content = match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.is_file() => bail!("Unsupported file type: {path}"),
+                Ok(meta) if meta.len() > FILE_SIZE_LIMIT => Some(FileContent::TooLarge(meta.len())),
+                Ok(_) => Some(diff_bytes(fs::read(&path)?)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            (content, *missing_is_empty)
         }
-        Err(error) => FileContent::Unreadable(error.to_string()),
+    };
+    if let Some(content) = data {
+        return Ok(content);
     }
+    if !optional {
+        bail!("Missing Git object {}", side.title)
+    }
+    side.title = "empty".into();
+    side.path = None;
+    Ok(FileContent::Text(Vec::new()))
+}
+
+fn diff_bytes(bytes: Vec<u8>) -> FileContent {
+    if bytes.len() as u64 > FILE_SIZE_LIMIT {
+        return FileContent::TooLarge(bytes.len() as u64);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => {
+            FileContent::Text(text.split_inclusive('\n').map(str::to_owned).collect())
+        }
+        _ => FileContent::Binary,
+    }
+}
+
+fn git_blob(base: &Utf8Path, revision: &str, path: &str) -> Result<Option<FileContent>> {
+    let path = normalized_git_object_path(path)?;
+    let listing = if revision.is_empty() {
+        run_tui_git_bytes_at(
+            base,
+            [
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                &path,
+            ],
+        )?
+    } else {
+        if revision == "HEAD" {
+            let head = run_tui_git_raw_at(base, ["rev-parse", "--verify", "--quiet", "HEAD"])?;
+            if head.status_code == Some(1) {
+                let name = run_tui_git_bytes_at(base, ["symbolic-ref", "HEAD"])?;
+                if run_tui_git_raw_at(
+                    base,
+                    [
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        std::str::from_utf8(&name)?.trim(),
+                    ],
+                )?
+                .status_code
+                    == Some(1)
+                {
+                    return Ok(None);
+                }
+            }
+        } else if !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("Invalid commit {revision}")
+        }
+        run_tui_git_bytes_at(
+            base,
+            [
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                revision,
+                "--",
+                &path,
+            ],
+        )?
+    };
+    if listing.is_empty() {
+        return Ok(None);
+    }
+    let record = std::str::from_utf8(&listing)?.trim_end_matches('\0');
+    let (fields, name) = record.split_once('\t').context("invalid Git listing")?;
+    if name != path || !fields.starts_with("100") {
+        bail!("Unsupported or conflicted Git entry: {path}")
+    }
+    let oid = if revision.is_empty() {
+        if !fields.ends_with(" 0") {
+            bail!("Conflicted file: {path}")
+        }
+        fields.split_whitespace().nth(1)
+    } else {
+        fields.split_whitespace().nth(2)
+    }
+    .context("missing Git object ID")?;
+    let size = run_tui_git_bytes_at(base, ["cat-file", "-s", oid])?;
+    let size = std::str::from_utf8(&size)?.trim().parse::<u64>()?;
+    if size > FILE_SIZE_LIMIT {
+        return Ok(Some(FileContent::TooLarge(size)));
+    }
+    Ok(Some(diff_bytes(run_tui_git_bytes_at(
+        base,
+        ["cat-file", "blob", oid],
+    )?)))
+}
+
+pub(super) fn normalized_git_object_path(path: &str) -> Result<String> {
+    normalize_untrusted_relative_path(Utf8Path::new(path))
+        .with_context(|| format!("invalid git object path: {path}"))?;
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    if path.contains('\0')
+        || (cfg!(windows) && path.contains(':'))
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+    {
+        bail!("invalid git object path: {path}")
+    }
+    Ok(path)
 }
 
 fn resolve_git_worktree_file_path(base: &Utf8Path, path: &str) -> Result<Utf8PathBuf> {
     let roots = ContainmentRoots::from_existing_dirs([(base, "git repository")])?;
-    roots.resolve_relative_or_missing(base, Utf8Path::new(path), "git worktree file")
+    let path = normalized_git_object_path(path)?;
+    roots.resolve_exact_relative_or_missing(base, Utf8Path::new(&path), "git worktree file")
 }
 
 fn git_side_lines(content: FileContent) -> std::result::Result<Vec<String>, GitSideContentError> {
@@ -2251,6 +3102,7 @@ fn diff_line_number_width(document: &GitDiffDocument, side: DiffSide) -> usize {
         .len()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_render_wrapped_side_lines(
     row: &DiffRow,
     side: DiffSide,
@@ -2259,14 +3111,19 @@ fn diff_render_wrapped_side_lines(
     width: u16,
     selected: bool,
     palette: ThemePalette,
+    starts: &mut Vec<usize>,
 ) -> Vec<Line<'static>> {
     let background = diff_row_background(row.kind, side, palette);
-    let emphasis_ranges = diff_emphasis_ranges(row, side);
-    let highlighted = apply_diff_emphasis(
-        highlighted,
-        &emphasis_ranges,
-        diff_emphasis_background(row.kind, side, palette),
-    );
+    let highlighted = if highlighted.is_empty()
+        && let Some(line) = diff_row_side(row, side)
+    {
+        vec![Span::styled(
+            line.text.clone(),
+            style_with_bg(palette.text_style(), background),
+        )]
+    } else {
+        highlighted
+    };
     let content_spans = if highlighted.is_empty() {
         vec![Span::styled(
             String::new(),
@@ -2277,9 +3134,14 @@ fn diff_render_wrapped_side_lines(
     };
     let content_width = usize::from(width).saturating_sub(number_width.saturating_add(3));
     let content_line = Line::from(content_spans);
-    let wrapped_content = soft_wrap_line(
+    let wrapped_content = soft_wrap_with_offsets(
         &content_line,
         content_width.min(usize::from(u16::MAX)) as u16,
+        |i| {
+            if i > 0 {
+                starts.push(i)
+            }
+        },
     );
     wrapped_content
         .into_iter()
@@ -2302,6 +3164,7 @@ fn diff_render_unified_lines(
     width: u16,
     selected: bool,
     palette: ThemePalette,
+    starts: &mut Vec<usize>,
 ) -> Vec<Line<'static>> {
     let side = if anchor_side == GitDiffAnchorSide::Old {
         DiffSide::Left
@@ -2309,63 +3172,66 @@ fn diff_render_unified_lines(
         DiffSide::Right
     };
     let background = diff_row_background(row.kind, side, palette);
-    let highlighted = apply_diff_emphasis(
-        highlighted,
-        &diff_emphasis_ranges(row, side),
-        diff_emphasis_background(row.kind, side, palette),
-    );
     let gutter_width = old_number_width
         .saturating_add(new_number_width)
         .saturating_add(4);
     let content_width = usize::from(width).saturating_sub(gutter_width);
     let content = Line::from(if highlighted.is_empty() {
         vec![Span::styled(
-            String::new(),
+            diff_row_side(row, side).map_or_else(String::new, |line| line.text.clone()),
             style_with_bg(palette.text_style(), background),
         )]
     } else {
         highlighted
     });
-    soft_wrap_line(&content, content_width.min(usize::from(u16::MAX)) as u16)
-        .into_iter()
-        .enumerate()
-        .map(|(continuation, content)| {
-            let style = if selected {
-                Style::default()
-                    .fg(palette.selection_fg)
-                    .bg(palette.selection_bg)
-            } else {
-                style_with_bg(Style::default().fg(palette.muted), background)
-            };
-            let (old, new) = if continuation > 0 {
-                (None, None)
-            } else {
-                match anchor_side {
-                    GitDiffAnchorSide::Old => (row.left.as_ref().map(|line| line.number), None),
-                    GitDiffAnchorSide::New => (None, row.right.as_ref().map(|line| line.number)),
-                    GitDiffAnchorSide::Both => (
-                        row.left.as_ref().map(|line| line.number),
-                        row.right.as_ref().map(|line| line.number),
-                    ),
-                    GitDiffAnchorSide::Placeholder => (None, None),
-                }
-            };
-            let marker = if continuation > 0 {
-                ' '
-            } else {
-                diff_semantic_marker(row.kind, side)
-            };
-            let gutter = Span::styled(
-                format!(
-                    "{marker} {:>old_number_width$} {:>new_number_width$} ",
-                    old.map_or_else(String::new, |value| value.to_string()),
-                    new.map_or_else(String::new, |value| value.to_string())
+    soft_wrap_with_offsets(
+        &content,
+        content_width.min(usize::from(u16::MAX)) as u16,
+        |i| {
+            if i > 0 {
+                starts.push(i)
+            }
+        },
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(continuation, content)| {
+        let style = if selected {
+            Style::default()
+                .fg(palette.selection_fg)
+                .bg(palette.selection_bg)
+        } else {
+            style_with_bg(Style::default().fg(palette.muted), background)
+        };
+        let (old, new) = if continuation > 0 {
+            (None, None)
+        } else {
+            match anchor_side {
+                GitDiffAnchorSide::Old => (row.left.as_ref().map(|line| line.number), None),
+                GitDiffAnchorSide::New => (None, row.right.as_ref().map(|line| line.number)),
+                GitDiffAnchorSide::Both => (
+                    row.left.as_ref().map(|line| line.number),
+                    row.right.as_ref().map(|line| line.number),
                 ),
-                style,
-            );
-            diff_line_with_gutter(gutter, content, width, background)
-        })
-        .collect()
+                GitDiffAnchorSide::Placeholder => (None, None),
+            }
+        };
+        let marker = if continuation > 0 {
+            ' '
+        } else {
+            diff_semantic_marker(row.kind, side)
+        };
+        let gutter = Span::styled(
+            format!(
+                "{marker} {:>old_number_width$} {:>new_number_width$} ",
+                old.map_or_else(String::new, |value| value.to_string()),
+                new.map_or_else(String::new, |value| value.to_string())
+            ),
+            style,
+        );
+        diff_line_with_gutter(gutter, content, width, background)
+    })
+    .collect()
 }
 
 fn diff_placeholder_line(
@@ -3040,7 +3906,9 @@ fn highlight_lines_with_backgrounds(
     palette: ThemePalette,
     backgrounds: &[Option<Color>],
 ) -> Vec<Vec<Span<'static>>> {
-    let Some(syntax) = syntax_for_path(path) else {
+    let Some(syntax) =
+        syntax_for_path(path).or_else(|| syntax_set().find_syntax_by_first_line(lines.first()?))
+    else {
         return lines
             .iter()
             .zip(backgrounds)
@@ -3137,9 +4005,8 @@ fn syntax_theme() -> &'static Theme {
 fn syntax_for_path(path: Option<&Utf8Path>) -> Option<&'static syntect::parsing::SyntaxReference> {
     let path = path?;
     syntax_set()
-        .find_syntax_for_file(path.as_str())
-        .ok()
-        .flatten()
+        .find_syntax_by_extension(path.file_name()?)
+        .or_else(|| syntax_set().find_syntax_by_extension(path.extension()?))
 }
 
 fn syntax_for_language(
@@ -3188,6 +4055,8 @@ mod presentation_tests {
 
     fn document(rows: Vec<DiffRow>) -> GitDiffDocument {
         GitDiffDocument {
+            clean: false,
+            newline_note: String::new(),
             left_title: "base:file.rs".to_owned(),
             right_title: "result:file.rs".to_owned(),
             left_path: Some(Utf8PathBuf::from("file.rs")),
@@ -3203,7 +4072,7 @@ mod presentation_tests {
                 old_path: None,
                 status: GitFileStatus::Unstaged,
             }),
-            GitDiffContent::Diff(document),
+            GitDiffContent::Diff(document.into()),
         )
     }
 

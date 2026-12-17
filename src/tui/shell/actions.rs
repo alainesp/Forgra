@@ -684,7 +684,12 @@ impl TuiApp {
             Err(error) => warnings.push(format!("Explorer refresh failed: {error}")),
         }
         match snapshot.git_status {
-            Ok(status) => self.git_status = status,
+            Ok(status) => {
+                if self.git_status.branch.is_some() && self.git_status.branch != status.branch {
+                    self.invalidate_worktree_diffs();
+                }
+                self.git_status = status;
+            }
             Err(error) => {
                 if self.git_status == GitStatusSnapshot::default() {
                     self.git_status = GitStatusSnapshot::unavailable(error.clone());
@@ -761,6 +766,16 @@ impl TuiApp {
             .is_some_and(|sha| !visible_commits.contains(sha))
         {
             self.git_history_expanded_commit = None;
+        }
+        if let Some(sha) = &self.git_history_expanded_commit
+            && !self.git_history_file_cache.contains_key(sha)
+            && self
+                .pending_history
+                .as_ref()
+                .is_none_or(|(pending, _)| pending != sha)
+            && let Some(commit) = refreshed_history.commits.iter().find(|c| &c.sha == sha)
+        {
+            self.request_history_files(sha.clone(), commit.short_sha.clone());
         }
         self.git_history = refreshed_history;
     }

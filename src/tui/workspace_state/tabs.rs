@@ -6,7 +6,7 @@ use super::ids::{
 use super::paths::{path_for_state, restored_file_path_from_state};
 use super::*;
 
-use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};
+use crate::path_containment::ContainmentRoots;
 use camino::Utf8Path;
 
 pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<WorkspaceTabState> {
@@ -25,7 +25,9 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
             scroll: detail.scroll,
         },
         MainTabKind::GitDiff(diff) => {
-            if matches!(diff.target, GitDiffTarget::AgentWorktree(_)) {
+            if matches!(diff.target, GitDiffTarget::AgentWorktree(_))
+                || matches!(&diff.target,GitDiffTarget::Worktree(e) if e.path.ends_with('/'))
+            {
                 return None;
             }
             WorkspaceTabKindState::GitDiff {
@@ -120,7 +122,7 @@ pub(super) fn main_tab_from_state(
             viewport_anchor,
         } => {
             let target = git_diff_target_from_state(target, context.git_base_dir)?;
-            let mut diff = build_git_diff_tab(context.git_base_dir, target);
+            let mut diff = build_git_diff_tab(target);
             restore_git_diff_tab_position(
                 &mut diff,
                 GitDiffLayoutMode::from_id(layout_mode)?,
@@ -276,11 +278,11 @@ fn restored_git_diff_path_from_state(
     path: &str,
     label: &str,
 ) -> Option<String> {
-    let normalized = normalize_untrusted_relative_path(Utf8Path::new(path)).ok()?;
+    let normalized = normalized_git_object_path(path).ok()?;
     roots
-        .resolve_relative_or_missing(git_base_dir, normalized.as_path(), label)
+        .resolve_exact_relative_or_missing(git_base_dir, Utf8Path::new(&normalized), label)
         .ok()?;
-    Some(normalized.as_str().to_owned())
+    Some(normalized)
 }
 
 fn workspace_task_output_selection_key(entry: &TaskOutputEntry) -> WorkspaceTaskOutputSelectionKey {

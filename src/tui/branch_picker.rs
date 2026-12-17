@@ -483,24 +483,34 @@ impl TuiApp {
         None
     }
 
+    pub(in crate::tui) fn invalidate_worktree_diffs(&mut self) {
+        for tab in &mut self.tabs {
+            if let MainTabKind::GitDiff(diff) = &mut tab.kind
+                && matches!(diff.target, GitDiffTarget::Worktree(_))
+            {
+                let mut fresh = build_git_diff_tab(diff.target.clone());
+                fresh.title = diff.title.clone();
+                restore_git_diff_tab_position(
+                    &mut fresh,
+                    diff.layout_mode,
+                    diff.collapse_unchanged,
+                    diff.cursor_anchor.clone(),
+                    diff.viewport_anchor.clone(),
+                );
+                *diff = fresh;
+            }
+        }
+    }
     fn refresh_after_branch_switch(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
+        self.invalidate_worktree_diffs();
         #[cfg(test)]
         if tokio::runtime::Handle::try_current().is_err() {
             self.refresh_project_state();
-            let git_base = self.git_base_dir().to_path_buf();
+
             for tab in &mut self.tabs {
-                match &mut tab.kind {
-                    MainTabKind::File(file) => {
-                        file.content = load_file_content(&file.path);
-                        file.markdown_preview_cache = None;
-                    }
-                    MainTabKind::GitDiff(diff)
-                        if matches!(diff.target, GitDiffTarget::Worktree(_)) =>
-                    {
-                        let reloaded = build_git_diff_tab(&git_base, diff.target.clone());
-                        apply_reloaded_git_diff_tab(diff, reloaded);
-                    }
-                    _ => {}
+                if let MainTabKind::File(file) = &mut tab.kind {
+                    file.content = load_file_content(&file.path);
+                    file.markdown_preview_cache = None;
                 }
             }
             let repository = load_repository_index_projection(
@@ -528,7 +538,6 @@ impl TuiApp {
             return;
         }
         let generation = self.repository_index_projection.requested_generation();
-        let git_base = self.git_base_dir().to_path_buf();
         let files = self
             .tabs
             .iter()
@@ -537,37 +546,18 @@ impl TuiApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let diffs = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match &tab.kind {
-                MainTabKind::GitDiff(diff) if matches!(diff.target, GitDiffTarget::Worktree(_)) => {
-                    Some((tab.id, diff.target.clone()))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let loaded = tokio::task::spawn_blocking(move || {
-                let files = files
+                files
                     .into_iter()
                     .map(|(tab_id, path)| (tab_id, load_file_content(&path)))
-                    .collect();
-                let diffs = diffs
-                    .into_iter()
-                    .map(|(tab_id, target)| (tab_id, build_git_diff_tab(&git_base, target)))
-                    .collect();
-                (files, diffs)
+                    .collect()
             })
             .await;
-            if let Ok((files, diffs)) = loaded {
+            if let Ok(files) = loaded {
                 let _ = tx.send(TuiMessage::Projection(
-                    TuiProjectionMessage::RepositoryTabs {
-                        generation,
-                        files,
-                        diffs,
-                    },
+                    TuiProjectionMessage::RepositoryTabs { generation, files },
                 ));
             }
         });

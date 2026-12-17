@@ -91,18 +91,7 @@ impl TuiApp {
                 if self.git_history_expanded_commit.as_deref() == Some(commit.sha.as_str())
                     && !self.git_history_file_cache.contains_key(&commit.sha)
                 {
-                    let files = match load_git_commit_files(
-                        self.git_base_dir(),
-                        &commit.sha,
-                        &commit.short_sha,
-                    ) {
-                        Ok(files) => files,
-                        Err(error) => {
-                            self.error_message = Some(format!("{error:#}"));
-                            Vec::new()
-                        }
-                    };
-                    self.git_history_file_cache.insert(commit.sha, files);
+                    self.request_history_files(commit.sha, commit.short_sha);
                 }
             }
             GitHistoryRowKind::File(file) if open_file => {

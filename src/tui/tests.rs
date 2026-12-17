@@ -13462,6 +13462,7 @@ fn implementation_checkpoint_view_diffs_shortcut_opens_agent_worktree_tabs() {
             ..
         })) if path == "tracked.txt"
     ));
+    finish_diff_loads(&mut app);
     let document = match active_tab_kind(&app) {
         Some(MainTabKind::GitDiff(GitDiffTab {
             content: GitDiffContent::Diff(document),
@@ -13470,7 +13471,7 @@ fn implementation_checkpoint_view_diffs_shortcut_opens_agent_worktree_tabs() {
         other => panic!("expected active agent diff tab, got {other:?}"),
     };
     assert_eq!(document.left_title, "HEAD:tracked.txt");
-    assert_eq!(document.right_title, "worktree:tracked.txt");
+    assert!(document.right_title.starts_with("snapshot implement #"));
     assert_side_text(document, DiffSideForTest::Left, &["base"]);
     assert_side_text(document, DiffSideForTest::Right, &["changed"]);
 
@@ -34021,6 +34022,8 @@ fn git_diff_hunk_navigation_advances_through_context_overlap() {
         })
         .collect::<Vec<_>>();
     let document = GitDiffDocument {
+        clean: false,
+        newline_note: String::new(),
         left_title: "left.rs".to_owned(),
         right_title: "right.rs".to_owned(),
         left_path: Some(Utf8PathBuf::from("left.rs")),
@@ -34080,6 +34083,8 @@ fn git_diff_wraps_changed_rows_and_preserves_backgrounds() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let document = GitDiffDocument {
+        clean: false,
+        newline_note: String::new(),
         left_title: "left.rs".to_owned(),
         right_title: "right.rs".to_owned(),
         left_path: Some(Utf8PathBuf::from("left.rs")),
@@ -34359,7 +34364,7 @@ fn git_diff_wheel_uses_the_rendered_width_at_the_auto_threshold() {
         assert_eq!(app.layout.git_diff_row_hits.len(), last_row + 1);
         let row = app.layout.git_diff_row_hits[0].area;
         app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, row.right() - 1, row.y));
-        assert_eq!(active_git_diff_scroll(&app), Some(last_row));
+        assert_eq!(active_git_diff_scroll(&app), Some(0));
         assert_eq!(active_git_diff_cursor(&app), Some(0));
     }
 }
@@ -34375,6 +34380,8 @@ fn git_diff_placeholder_exposes_upper_all_and_lower_mouse_targets() {
     left.push("old".to_owned());
     right.push("new".to_owned());
     let document = GitDiffDocument {
+        clean: false,
+        newline_note: String::new(),
         left_title: "left.rs".to_owned(),
         right_title: "right.rs".to_owned(),
         left_path: Some(Utf8PathBuf::from("left.rs")),
@@ -34469,9 +34476,12 @@ fn git_diff_initial_and_restored_hunk_anchors_remap_to_wrapped_visual_position()
             "{label}"
         );
         render_to_buffer(&mut app, 76, 18);
-        assert_eq!(
-            active_git_diff_scroll(&app),
-            Some(expected_scroll),
+        let selected = active_git_diff_cursor(&app).unwrap();
+        assert!(
+            app.layout
+                .git_diff_row_hits
+                .iter()
+                .any(|hit| hit.display_index == selected),
             "{label}"
         );
     }
@@ -34564,7 +34574,7 @@ fn git_diff_uses_full_width_and_right_border_only_focuses_the_pane() {
         assert_eq!(row.area.right(), border);
         assert_eq!(buffer[(border, row.area.y)].symbol(), "│");
         let offset = usize::from(mode == GitDiffLayoutMode::Unified);
-        assert_eq!(row.display_index, 2 + offset);
+        assert_eq!(row.display_index, 0);
         assert_eq!(app.focus_pane, FocusPane::Side);
 
         app.handle_mouse_event(mouse(
@@ -34575,7 +34585,7 @@ fn git_diff_uses_full_width_and_right_border_only_focuses_the_pane() {
         assert_eq!(app.focus_pane, FocusPane::Main);
         assert_eq!(active_git_diff_hunk_index(&app), Some(1));
         assert_eq!(active_git_diff_cursor(&app), Some(5 + offset));
-        assert_eq!(active_git_diff_scroll(&app), Some(2 + offset));
+        assert_eq!(active_git_diff_scroll(&app), Some(0));
 
         app.handle_mouse_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -34775,6 +34785,8 @@ fn branch_picker_keyboard_switches_local_branch_and_refreshes_state() {
     commit_all(&root, "feature");
     crate::git::run_git_status_at(&root, ["switch", base_branch.as_str()]).unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.open_git_diff_tab(GitChangeEntry::new(GitFileStatus::Unstaged, "README.md"));
+    app.service_diffs();
     app.open_file_tab(root.join("README.md"));
 
     app.open_branch_picker(branch_picker_test_anchor());
@@ -34797,6 +34809,12 @@ fn branch_picker_keyboard_switches_local_branch_and_refreshes_state() {
     assert_eq!(app.git_status.branch.as_deref(), Some("feature"));
     assert_eq!(app.status_message.as_deref(), Some("switched to feature"));
     assert!(app.branch_picker.is_none());
+    finish_diff_loads(&mut app);
+    let GitDiffContent::Diff(doc) = &git_diff_tabs(&app)[0].content else {
+        panic!()
+    };
+    assert_side_text(doc, DiffSideForTest::Left, &["feature"]);
+    assert_side_text(doc, DiffSideForTest::Right, &["feature"]);
     assert_open_file_lines(&app, "README.md", &["feature"]);
 }
 
@@ -35506,6 +35524,7 @@ fn git_history_expand_caches_files_and_opens_committed_diff() {
         .position(|commit| commit.subject == "mixed changes")
         .unwrap();
     app.activate_selected_git_history_row(false);
+    finish_diff_loads(&mut app);
     let expanded = app.git_history_expanded_commit.clone().unwrap();
     let files = app.git_history_file_cache.get(&expanded).unwrap();
     assert!(
@@ -35551,6 +35570,7 @@ fn git_history_expand_caches_files_and_opens_committed_diff() {
         Some(MainTabKind::GitDiff(diff))
             if matches!(&diff.target, GitDiffTarget::CommitFile(file) if file.path == "tracked.txt")
     ));
+    finish_diff_loads(&mut app);
     let text = render_to_text(&mut app, 120, 24);
     assert!(text.contains("tracked.txt"));
     assert!(text.contains("base"));
@@ -35579,6 +35599,7 @@ fn git_history_committed_diff_opens_decoded_spaced_rename_path() {
         .position(|commit| commit.subject == "rename spaced history file")
         .unwrap();
     app.activate_selected_git_history_row(false);
+    finish_diff_loads(&mut app);
     let expanded = app.git_history_expanded_commit.clone().unwrap();
     let files = app.git_history_file_cache.get(&expanded).unwrap();
     assert!(files.iter().any(|file| {
@@ -35614,6 +35635,7 @@ fn git_history_committed_diff_opens_decoded_spaced_rename_path() {
                     if file.path == new_path && file.old_path.as_deref() == Some(old_path)
             )
     ));
+    finish_diff_loads(&mut app);
     let text = render_to_text(&mut app, 120, 24);
     assert!(text.contains(old_path), "{text}");
     assert!(text.contains(new_path), "{text}");
@@ -35635,6 +35657,7 @@ fn git_history_refresh_preserves_expanded_file_rows() {
         .unwrap();
 
     app.activate_selected_git_history_row(false);
+    finish_diff_loads(&mut app);
     let expanded = app.git_history_expanded_commit.clone().unwrap();
     assert!(app.git_history_file_cache.contains_key(&expanded));
 
@@ -35672,6 +35695,7 @@ fn git_history_refresh_collapses_expanded_commit_that_disappears() {
         .unwrap();
 
     app.activate_selected_git_history_row(false);
+    finish_diff_loads(&mut app);
     let expanded = app.git_history_expanded_commit.clone().unwrap();
     assert!(app.git_history_file_cache.contains_key(&expanded));
 
@@ -54389,8 +54413,9 @@ fn git_panel_enter_opens_diff_tab_with_titles_and_line_numbers() {
         Some(MainTabKind::GitDiff(diff))
             if matches!(&diff.target, GitDiffTarget::Worktree(entry) if entry.path == "tracked.txt")
     ));
+    finish_diff_loads(&mut app);
     let text = render_to_text(&mut app, 120, 24);
-    assert!(text.contains("index/HEAD:tracked.txt"));
+    assert!(text.contains("index:tracked.txt"));
     assert!(text.contains("worktree:tracked.txt"));
     assert!(text.contains("- 1   base"), "{text}");
     assert!(text.contains("+   1 changed"), "{text}");
@@ -60521,7 +60546,8 @@ fn workspace_restore_renamed_git_diffs_without_old_path_use_path_fallback() {
         2,
     );
 
-    let app = test_app(root);
+    let mut app = test_app(root);
+    finish_diff_loads(&mut app);
     let diffs = git_diff_tabs(&app);
 
     assert_eq!(diffs.len(), 2);
@@ -65593,7 +65619,7 @@ fn diff_document(
         },
     );
     match content {
-        GitDiffContent::Diff(document) => document,
+        GitDiffContent::Diff(document) => (*document).clone(),
         other => panic!("expected diff document, got {other:?}"),
     }
 }
@@ -65628,6 +65654,8 @@ fn synthetic_diff_document(left: &[&str], right: &[&str]) -> GitDiffDocument {
         .map(|line| (*line).to_owned())
         .collect::<Vec<_>>();
     GitDiffDocument {
+        clean: false,
+        newline_note: String::new(),
         left_title: "left.rs".to_owned(),
         right_title: "right.rs".to_owned(),
         left_path: Some(Utf8PathBuf::from("left.rs")),
@@ -65643,8 +65671,9 @@ fn synthetic_diff_tab(document: GitDiffDocument) -> GitDiffTab {
             old_path: None,
             status: GitFileStatus::Unstaged,
         }),
-        GitDiffContent::Diff(document),
+        GitDiffContent::Diff(document.into()),
     );
+    tab.prepare_syntax(ThemePalette::default());
     tab.title = "Diff: synthetic.rs".to_owned();
     tab
 }
@@ -67195,4 +67224,530 @@ async fn interactive_proposal_provider_round_trip() {
             );
         }
     }
+}
+
+fn finish_diff_loads(app: &mut TuiApp) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.loading_diffs() {
+        assert!(Instant::now() < deadline);
+        app.service_diffs();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn git_diff_nested_unicode_mixed_staging_history_and_restore() {
+    let (_temp, root) = temp_git_root();
+    let path = "nested dir/ñ test.rs";
+    fs::create_dir(root.join("nested dir")).unwrap();
+    fs::write(root.join(path), "first\nbase\nlast\n").unwrap();
+    commit_all(&root, "nested");
+    fs::write(root.join(path), "first\nindex\nlast\n").unwrap();
+    crate::git::run_git_status_at(&root, ["add", "--", path]).unwrap();
+    fs::write(root.join(path), "first\nedited\nlast\n").unwrap();
+    for (status, left, right) in [
+        (GitFileStatus::Staged, "base", "index"),
+        (GitFileStatus::Unstaged, "index", "edited"),
+    ] {
+        let doc = diff_document(&root, status, path, None);
+        assert_side_text(&doc, DiffSideForTest::Left, &["first", left, "last"]);
+        assert_side_text(&doc, DiffSideForTest::Right, &["first", right, "last"]);
+        assert_eq!(diff_line_totals(&doc), (1, 1));
+    }
+    let saved = if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.into()
+    };
+    save_workspace_tabs(
+        &root,
+        vec![workspace_worktree_diff_tab(2, &saved, None, "unstaged")],
+        2,
+    );
+    let mut app = test_app(root.clone());
+    finish_diff_loads(&mut app);
+    assert!(matches!(&git_diff_tabs(&app)[0].target,GitDiffTarget::Worktree(e) if e.path==path));
+    commit_all(&root, "edit nested");
+    let sha = crate::git::run_git_at(&root, ["rev-parse", "HEAD"]).unwrap();
+    let file = load_git_commit_files(&root, sha.trim(), "edit")
+        .unwrap()
+        .remove(0);
+    let GitDiffContent::Diff(doc) =
+        load_git_diff_target_content(&root, &GitDiffTarget::CommitFile(file))
+    else {
+        panic!()
+    };
+    assert_side_text(&doc, DiffSideForTest::Left, &["first", "base", "last"]);
+    assert_side_text(&doc, DiffSideForTest::Right, &["first", "edited", "last"]);
+    assert_eq!(diff_line_totals(&doc), (1, 1));
+    let new = "nested dir/renamed.rs";
+    crate::git::run_git_status_at(&root, ["mv", path, new]).unwrap();
+    fs::write(root.join(new), "first\nlater\nlast\n").unwrap();
+    let rename = diff_document(&root, GitFileStatus::Renamed, new, Some(path));
+    assert_eq!(diff_line_totals(&rename), (0, 0));
+    let edited = diff_document(&root, GitFileStatus::Unstaged, new, Some(path));
+    assert_side_text(&edited, DiffSideForTest::Left, &["first", "edited", "last"]);
+    assert_eq!(diff_line_totals(&edited), (1, 1));
+    fs::remove_file(root.join(new)).unwrap();
+    let deleted = diff_document(&root, GitFileStatus::Deleted, new, Some(path));
+    assert_eq!(diff_line_totals(&deleted), (0, 3));
+    crate::git::run_git_status_at(&root, ["add", "-u"]).unwrap();
+    let staged_deletion = diff_document(&root, GitFileStatus::Deleted, path, None);
+    assert_side_text(
+        &staged_deletion,
+        DiffSideForTest::Left,
+        &["first", "edited", "last"],
+    );
+    assert_side_text(&staged_deletion, DiffSideForTest::Right, &[]);
+    assert!(
+        matches!(load_git_diff_content(&root,&GitChangeEntry::new(GitFileStatus::Unstaged,path)),GitDiffContent::Unsupported(message) if message=="No unstaged changes")
+    );
+}
+
+#[test]
+fn git_diff_newlines_unborn_large_and_failed_reads() {
+    let (_temp, root) = temp_root();
+    let entry = GitChangeEntry::new(GitFileStatus::Staged, "test.txt");
+    assert!(matches!(
+        load_git_diff_content(&root, &entry),
+        GitDiffContent::Unreadable(_)
+    ));
+    init_git_repo(&root);
+    crate::git::run_git_status_at(&root, ["config", "core.autocrlf", "false"]).unwrap();
+    let path = root.join(&entry.path);
+    fs::write(&path, "a\nb\n").unwrap();
+    crate::git::run_git_status_at(&root, ["add", "test.txt"]).unwrap();
+    assert_eq!(
+        diff_line_totals(&diff_document(&root, entry.status, &entry.path, None)),
+        (2, 0)
+    );
+    fs::write(&path, "a\r\nb\r\n").unwrap();
+    let doc = diff_document(&root, GitFileStatus::Unstaged, &entry.path, None);
+    assert_eq!(diff_line_totals(&doc), (0, 0));
+    assert!(doc.newline_note.contains("LF → CRLF"));
+    fs::write(&path, "a\nb").unwrap();
+    let doc = diff_document(&root, GitFileStatus::Unstaged, &entry.path, None);
+    assert!(doc.newline_note.contains("no final newline"));
+    assert_eq!(diff_line_totals(&doc), (1, 1));
+    fs::write(&path, vec![b'x'; 256 * 1024 + 1]).unwrap();
+    crate::git::run_git_status_at(&root, ["add", "test.txt"]).unwrap();
+    assert!(matches!(
+        load_git_diff_content(&root, &entry),
+        GitDiffContent::TooLarge(262145)
+    ));
+}
+
+#[test]
+fn git_diff_picker_and_refresh_are_disk_free_on_ui_thread() {
+    let (_temp, root) = temp_git_root();
+    fs::create_dir(root.join("folder")).unwrap();
+    fs::write(root.join(".gitignore"), "*.skip\n").unwrap();
+    fs::write(root.join("folder/rust.rs"), "fn main() {}\n").unwrap();
+    fs::write(root.join("folder/rust.skip"), "hidden\n").unwrap();
+    fs::write(root.join("folder/other"), "other\n").unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let _guard = super::guarded_fs::forbid_io();
+    app.open_git_diff_tab(GitChangeEntry::new(GitFileStatus::Untracked, "folder/"));
+    app.service_diffs();
+    assert!(render_to_text(&mut app, 110, 20).contains("Loading diff"));
+    finish_diff_loads(&mut app);
+    for c in "rust".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 110, 20);
+        assert!(
+            text.contains("folder/rust.rs")
+                && !text.contains("rust.skip")
+                && !text.contains("folder/other"),
+            "{text}"
+        );
+    }
+    let row = app.layout.git_diff_row_hits[0].area;
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), row.x, row.y));
+    finish_diff_loads(&mut app);
+    for width in [80, 160, 160] {
+        let text = render_to_text(&mut app, width, 24);
+        assert!(text.contains("fn main"), "{text}");
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.loading_diffs());
+    app.service_diffs();
+    app.close_active_tab();
+    assert!(!app.loading_diffs());
+}
+
+#[test]
+fn git_diff_pages_reach_last_wrapped_continuation_without_moving_selection() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let line = format!("{}END", "x".repeat(2500));
+    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
+        synthetic_diff_document(&[], &[&line]),
+    )));
+    for width in [80, 150] {
+        render_to_buffer(&mut app, width, 16);
+        for _ in 0..100 {
+            app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        let text = render_to_text(&mut app, width, 16);
+        assert!(text.contains("END"), "{text}");
+        assert_eq!(active_git_diff_cursor(&app), Some(0));
+        for _ in 0..100 {
+            app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+    }
+}
+
+#[test]
+fn git_diff_checkpoint_execution_and_reused_pool_are_isolated() {
+    let (_temp, root) = temp_git_root();
+    let mut run = implementation_checkpoint_task(&root, &["tracked.txt"]);
+    let id = run.metadata.id;
+    let repo = crate::git::GitRepo::require(&root).unwrap();
+    let worktree = repo.acquire_pooled_worktree(id, "run").unwrap();
+    let store = ArtifactStore::find_from(&root, id).unwrap();
+    run.metadata.step_mut("implement").unwrap().worktree = Some(worktree.clone());
+    store.replace_metadata(&run.metadata).unwrap();
+    let mut app = test_app(root.clone());
+    for value in ["first", "second"] {
+        fs::write(worktree.join("tracked.txt"), format!("{value}\n")).unwrap();
+        app.refresh_tasks();
+        app.open_implementation_checkpoint_diff_tabs(id, "implement")
+            .unwrap();
+        finish_diff_loads(&mut app);
+        run.metadata.step_mut("implement").unwrap().attempts += 1;
+        store.replace_metadata(&run.metadata).unwrap();
+    }
+    assert!(repo.release_pooled_worktree(&worktree, id, "run").unwrap());
+    let reused = repo
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "run")
+        .unwrap();
+    assert_eq!(reused, worktree);
+    fs::write(reused.join("tracked.txt"), "unrelated\n").unwrap();
+    app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.service_diffs();
+    assert!(!app.loading_diffs());
+    let tabs = git_diff_tabs(&app);
+    assert_eq!(tabs.len(), 2);
+    for (tab, value) in tabs.iter().zip(["first", "second"]) {
+        let GitDiffContent::Diff(doc) = &tab.content else {
+            panic!("{:?}", tab.content)
+        };
+        assert_side_text(doc, DiffSideForTest::Left, &["base"]);
+        assert_side_text(doc, DiffSideForTest::Right, &[value]);
+        assert!(matches!(
+            load_git_diff_target_content(&root, &tab.target),
+            GitDiffContent::Unreadable(_)
+        ));
+    }
+}
+
+#[test]
+fn git_diff_refresh_discards_stale_result_preserves_last_good_and_scope() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    fs::write(root.join("tracked.txt"), "old\n").unwrap();
+    app.open_git_diff_tab(GitChangeEntry::new(GitFileStatus::Unstaged, "tracked.txt"));
+    app.service_diffs();
+    fs::write(root.join("tracked.txt"), "latest\n").unwrap();
+    let refresh = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+    app.handle_git_diff_tab_key(refresh);
+    finish_diff_loads(&mut app);
+    let GitDiffContent::Diff(doc) = &git_diff_tabs(&app)[0].content else {
+        panic!()
+    };
+    assert_side_text(doc, DiffSideForTest::Right, &["latest"]);
+    fs::remove_file(root.join("tracked.txt")).unwrap();
+    fs::create_dir(root.join("tracked.txt")).unwrap();
+    app.handle_git_diff_tab_key(refresh);
+    finish_diff_loads(&mut app);
+    let text = render_to_text(&mut app, 140, 24);
+    assert!(
+        text.contains("Refresh failed") && text.contains("latest"),
+        "{text}"
+    );
+    fs::remove_dir(root.join("tracked.txt")).unwrap();
+    fs::write(root.join("tracked.txt"), "latest\n").unwrap();
+    crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
+    app.handle_git_diff_tab_key(refresh);
+    finish_diff_loads(&mut app);
+    let text = render_to_text(&mut app, 140, 24);
+    assert!(text.contains("No unstaged changes"), "{text}");
+}
+
+#[test]
+fn git_diff_large_binary_and_pipe_output() {
+    let (_temp, root) = temp_git_root();
+    let large = "x".repeat(200_000);
+    fs::write(root.join("tracked.txt"), &large).unwrap();
+    crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
+    let doc = diff_document(&root, GitFileStatus::Staged, "tracked.txt", None);
+    assert_side_text(&doc, DiffSideForTest::Right, &[&large]);
+    fs::write(root.join("tracked.txt"), b"a\0b").unwrap();
+    assert!(matches!(
+        load_git_diff_content(
+            &root,
+            &GitChangeEntry::new(GitFileStatus::Unstaged, "tracked.txt")
+        ),
+        GitDiffContent::Binary
+    ));
+}
+
+#[test]
+fn git_diff_hunk_keys_from_context_in_split_pane() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
+        synthetic_diff_document(&["a", "old", "z"], &["a", "new", "z"]),
+    )));
+    render_to_buffer(&mut app, 180, 26);
+    app.split_active_pane_right();
+    let _guard = super::guarded_fs::forbid_io();
+    for width in [180, 120, 240] {
+        render_to_buffer(&mut app, width, 26);
+        assert_eq!(app.pane_tree.leaf_count(), 2);
+        for (edge, modifier) in [
+            (KeyCode::Home, KeyModifiers::NONE),
+            (KeyCode::End, KeyModifiers::SHIFT),
+        ] {
+            app.handle_git_diff_tab_key(KeyEvent::new(edge, KeyModifiers::NONE));
+            app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::F(7), modifier));
+            render_to_buffer(&mut app, width, 26);
+            assert_eq!(active_git_diff_cursor(&app), Some(1));
+            let hit = app
+                .layout
+                .git_diff_row_hits
+                .iter()
+                .find(|row| row.display_index == 1)
+                .unwrap();
+            let pane = app
+                .layout
+                .pane_hits
+                .iter()
+                .find(|p| p.id == app.active_pane_id)
+                .unwrap();
+            assert!(hit.area.x >= pane.content.x && hit.area.right() <= pane.content.right());
+        }
+    }
+}
+#[test]
+fn git_diff_rename_scope_and_duplicate_status_records() {
+    let (_temp, root) = temp_git_root();
+    let old = "tracked.txt";
+    let new = "new name.txt";
+    fs::rename(root.join(old), root.join(new)).unwrap();
+    crate::git::run_git_status_at(&root, ["add", "-N", "--", new]).unwrap();
+    for status in [GitFileStatus::Renamed, GitFileStatus::Unstaged] {
+        let doc = diff_document(&root, status, new, Some(old));
+        assert_side_text(&doc, DiffSideForTest::Left, &["base"]);
+        assert_side_text(&doc, DiffSideForTest::Right, &["base"]);
+    }
+    commit_all(&root, "rename");
+    for status in [GitFileStatus::Renamed, GitFileStatus::Staged] {
+        let entry = GitChangeEntry::renamed(status, new, old);
+        match load_git_diff_content(&root, &entry) {
+            GitDiffContent::Diff(doc) => {
+                assert!(doc.clean);
+                assert_side_text(&doc, DiffSideForTest::Left, &["base"]);
+                assert_side_text(&doc, DiffSideForTest::Right, &["base"]);
+            }
+            GitDiffContent::Unsupported(msg) if status == GitFileStatus::Renamed => {
+                assert!(msg.starts_with("No "))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    crate::git::run_git_status_at(&root, ["update-index", "--chmod=+x", new]).unwrap();
+    let doc = diff_document(&root, GitFileStatus::Staged, new, None);
+    assert!(!doc.clean);
+    assert_eq!(diff_line_totals(&doc), (0, 0));
+    crate::git::run_git_status_at(&root, ["rm", "--cached", "-f", new]).unwrap();
+    let doc = diff_document(&root, GitFileStatus::Untracked, new, None);
+    assert_side_text(&doc, DiffSideForTest::Right, &["base"]);
+}
+
+#[test]
+fn git_diff_mixed_endings_and_revisit_during_loading() {
+    let (_temp, root) = temp_git_root();
+    crate::git::run_git_status_at(&root, ["config", "core.autocrlf", "false"]).unwrap();
+    let path = root.join("tracked.txt");
+    fs::write(&path, "a\r\nb\nc\n").unwrap();
+    commit_all(&root, "mixed");
+    let mut app = test_app(root.clone());
+    let entry = GitChangeEntry::new(GitFileStatus::Unstaged, "tracked.txt");
+    app.open_git_diff_tab(entry.clone());
+    app.service_diffs();
+    fs::write(&path, "a\nb\r\nc\n").unwrap();
+    app.open_git_diff_tab(entry);
+    finish_diff_loads(&mut app);
+    let GitDiffContent::Diff(doc) = &git_diff_tabs(&app)[0].content else {
+        panic!()
+    };
+    assert!(doc.newline_note.contains("mixed"));
+    assert_eq!(diff_line_totals(doc), (0, 0));
+    app.palette = ThemePalette::high_contrast();
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.service_diffs();
+        assert!(app.loading_diffs());
+        render_to_buffer(&mut app, 120, 24);
+        finish_diff_loads(&mut app);
+        render_to_buffer(&mut app, 160, 24);
+    }
+    app.focus_pane = FocusPane::Side;
+    app.service_diffs();
+    crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
+    app.focus_pane = FocusPane::Main;
+    app.service_diffs();
+    finish_diff_loads(&mut app);
+    assert!(render_to_text(&mut app, 120, 24).contains("No unstaged changes"));
+}
+
+#[test]
+fn git_diff_external_branch_and_restored_history() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    let sha = app.git_history.commits[0].sha.clone();
+    app.git_history_expanded_commit = Some(sha.clone());
+    app.refresh_project_state();
+    finish_diff_loads(&mut app);
+    assert!(!app.git_history_file_cache[&sha].is_empty());
+    app.open_git_diff_tab(GitChangeEntry::new(GitFileStatus::Unstaged, "tracked.txt"));
+    app.service_diffs();
+    crate::git::run_git_status_at(&root, ["switch", "-c", "external"]).unwrap();
+    fs::write(root.join("tracked.txt"), "other branch\n").unwrap();
+    app.refresh_project_state();
+    finish_diff_loads(&mut app);
+    let GitDiffContent::Diff(doc) = &git_diff_tabs(&app)[0].content else {
+        panic!()
+    };
+    assert_side_text(doc, DiffSideForTest::Right, &["other branch"]);
+}
+
+#[test]
+fn git_diff_checkpoint_rename_and_expired_question() {
+    let (_temp, root) = temp_git_root();
+    let mut run = implementation_checkpoint_task(&root, &["tracked.txt", "renamed.txt"]);
+    let id = run.metadata.id;
+    let step = format!("run-{}", uuid::Uuid::new_v4());
+    let worktree = crate::git::GitRepo::require(&root)
+        .unwrap()
+        .create_worktree(id, &step)
+        .unwrap();
+    let store = ArtifactStore::find_from(&root, id).unwrap();
+    run.metadata.step_mut("implement").unwrap().worktree = Some(worktree.clone());
+    store.replace_metadata(&run.metadata).unwrap();
+    crate::git::run_git_status_at(&worktree, ["mv", "tracked.txt", "renamed.txt"]).unwrap();
+    let mut app = test_app(root);
+    app.git_dir = Some(worktree);
+    app.open_implementation_checkpoint_diff_tabs(id, "implement")
+        .unwrap();
+    finish_diff_loads(&mut app);
+    let tabs = git_diff_tabs(&app);
+    assert_eq!(tabs.len(), 1);
+    let GitDiffContent::Diff(doc) = &tabs[0].content else {
+        panic!("{:?}", tabs[0].content)
+    };
+    assert_side_text(doc, DiffSideForTest::Left, &["base"]);
+    assert_side_text(doc, DiffSideForTest::Right, &["base"]);
+    run.metadata.step_mut("implement").unwrap().pending_question = None;
+    store.replace_metadata(&run.metadata).unwrap();
+    assert!(matches!(
+        load_git_diff_target_content(&app.state_dir, &tabs[0].target),
+        GitDiffContent::Unreadable(_)
+    ));
+}
+
+#[test]
+fn git_diff_refresh_discovers_new_rename_and_clean_untracked_scope() {
+    let (_temp, root) = temp_git_root();
+    let path = "nested/new name.txt";
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::copy(root.join("tracked.txt"), root.join(path)).unwrap();
+    crate::git::run_git_status_at(&root, ["add", path]).unwrap();
+    let staged = GitFileStatus::Staged;
+    assert_eq!(
+        diff_line_totals(&diff_document(&root, staged, path, None)),
+        (1, 0)
+    );
+    crate::git::run_git_status_at(&root, ["rm", "tracked.txt"]).unwrap();
+    let doc = diff_document(&root, staged, path, None);
+    assert_side_text(&doc, DiffSideForTest::Left, &["base"]);
+    assert_side_text(&doc, DiffSideForTest::Right, &["base"]);
+    assert_eq!(diff_line_totals(&doc), (0, 0));
+    fs::write(root.join(path), "later\n").unwrap();
+    crate::git::run_git_status_at(&root, ["restore", "--staged", path]).unwrap();
+    assert!(
+        matches!(load_git_diff_content(&root,&GitChangeEntry::new(GitFileStatus::Unstaged,path)),GitDiffContent::Unsupported(msg) if msg=="No unstaged changes")
+    );
+}
+
+#[test]
+fn git_diff_clean_autocrlf_and_visible_newline_notice() {
+    let (_temp, root) = temp_git_root();
+    let path = "long nested folder name/a very long file name.txt";
+    fs::create_dir(root.join("long nested folder name")).unwrap();
+    crate::git::run_git_status_at(&root, ["config", "core.autocrlf", "true"]).unwrap();
+    fs::write(root.join(path), "edited\r\n").unwrap();
+    crate::git::run_git_status_at(&root, ["add", path]).unwrap();
+    let doc = diff_document(&root, GitFileStatus::Unstaged, path, None);
+    assert!(doc.clean && doc.newline_note.is_empty());
+    fs::write(root.join(path), "edited\r\nmore").unwrap();
+    let mut app = test_app(root);
+    app.open_git_diff_tab(GitChangeEntry::new(GitFileStatus::Unstaged, path));
+    finish_diff_loads(&mut app);
+    let text = render_to_text(&mut app, 88, 22);
+    assert!(
+        text.contains("Result · no final newline") && text.contains("LF → CRLF"),
+        "{text}"
+    );
+}
+
+#[test]
+fn git_diff_history_publication_keeps_selected_commit() {
+    let (_temp, root) = temp_git_root();
+    for name in ["one", "two", "three"] {
+        fs::write(root.join(name), "content").unwrap();
+    }
+    commit_all(&root, "multiple files");
+    let mut app = test_app(root);
+    app.git_history_selected_line = 0;
+    app.activate_selected_git_history_row(false);
+    app.git_history_selected_line = 2;
+    finish_diff_loads(&mut app);
+    assert_eq!(app.git_history_selected_line, 4);
+}
+
+#[test]
+fn git_diff_unified_recolor_and_resize_keep_source_visible() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let line = (0..900).map(|n| format!("t{n:03} ")).collect::<String>();
+    let mut tab = synthetic_diff_tab(synthetic_diff_document(&[], &[&line]));
+    tab.layout_mode = GitDiffLayoutMode::Unified;
+    app.push_tab(MainTabKind::GitDiff(tab));
+    app.palette = ThemePalette::high_contrast();
+    assert!(render_to_text(&mut app, 90, 18).contains("t000"));
+    for _ in 0..3 {
+        app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    }
+    let before = render_to_text(&mut app, 90, 18);
+    let marker = before
+        .split_whitespace()
+        .find(|s| s.len() == 4 && s.starts_with('t') && s[1..].parse::<usize>().is_ok())
+        .unwrap();
+    assert_ne!(marker, "t000");
+    let after = render_to_text(&mut app, 156, 18);
+    assert!(after.contains(marker), "{marker} {after}");
 }

@@ -1,7 +1,6 @@
 use super::*;
 
 const TUI_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const TUI_GIT_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(in crate::tui) fn run_tui_git_at<I, S>(cwd: &Utf8Path, args: I) -> Result<String>
 where
@@ -92,44 +91,22 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect::<Vec<_>>();
-    let mut child = crate::git::git_command(cwd)
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| "running git")?;
-    let started_at = Instant::now();
-    loop {
-        if child
-            .try_wait()
-            .with_context(|| "checking git command status")?
-            .is_some()
-        {
-            let output = child
-                .wait_with_output()
-                .with_context(|| "waiting for git command output")?;
-            return Ok(TuiGitBytesOutput {
-                status_code: output.status.code(),
-                stdout: output.stdout,
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                success: output.status.success(),
-            });
-        }
-        if started_at.elapsed() >= TUI_GIT_COMMAND_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            let args_text = args
-                .iter()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ");
-            bail!(
-                "git command timed out after {}s: git -C {} {}",
-                TUI_GIT_COMMAND_TIMEOUT.as_secs(),
-                cwd,
-                args_text
-            );
-        }
-        std::thread::sleep(TUI_GIT_COMMAND_POLL_INTERVAL);
-    }
+    use crate::bounded_process::{ProcessOptions, ProcessTermination, run_blocking_command};
+    let mut command = crate::git::git_command(cwd);
+    command.args(args);
+    let output = run_blocking_command(
+        command,
+        "git command",
+        ProcessOptions {
+            deadline: Instant::now() + TUI_GIT_COMMAND_TIMEOUT,
+            timeout: TUI_GIT_COMMAND_TIMEOUT,
+            termination: ProcessTermination::ProcessTree,
+        },
+    )?;
+    Ok(TuiGitBytesOutput {
+        status_code: output.status.code(),
+        stdout: output.stdout,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        success: output.status.success(),
+    })
 }

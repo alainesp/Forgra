@@ -118,6 +118,19 @@ impl TuiApp {
             self.handle_settings_key_with_tx(key, app_tx);
             return Ok(false);
         }
+        if self.focus_pane == FocusPane::Main
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let Some(id) = self.active_tab_id()
+            && let Some(index) = self.tab_index_by_id(id)
+            && let MainTabKind::GitDiff(diff) = &self.tabs[index].kind
+            && (key.code == KeyCode::Char('r')
+                || matches!(&diff.target,GitDiffTarget::Worktree(entry) if entry.path.ends_with('/')))
+        {
+            self.handle_git_diff_tab_key(key);
+            return Ok(false);
+        }
         let shortcut_context = if self.active_terminal_tab_is_running() {
             ShellShortcutContext::RunningTerminal
         } else {

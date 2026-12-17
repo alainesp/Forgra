@@ -246,8 +246,7 @@ pub(in crate::tui) fn load_git_commit_files(
 }
 
 fn git_commit_first_parent(base: &Utf8Path, commit: &str) -> Result<Option<String>> {
-    let output =
-        crate::git::run_git_checked_at(base, ["rev-list", "--parents", "-n", "1", commit])?.stdout;
+    let output = run_tui_git_checked_at(base, ["rev-list", "--parents", "-n", "1", commit])?.stdout;
     let mut parts = output.split_whitespace();
     let _commit = parts.next();
     Ok(parts.next().map(str::to_owned))

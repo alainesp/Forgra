@@ -202,12 +202,20 @@ pub(in crate::tui) fn soft_wrap_text_with_gutter(
 }
 
 pub(in crate::tui) fn soft_wrap_line(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+    soft_wrap_with_offsets(line, width, |_| {})
+}
+
+pub(in crate::tui) fn soft_wrap_with_offsets(
+    line: &Line<'static>,
+    width: u16,
+    record: impl FnMut(usize),
+) -> Vec<Line<'static>> {
     let max_width = usize::from(width);
     if max_width == 0 {
         return vec![empty_wrapped_line(line)];
     }
     let chars = styled_wrap_chars(line);
-    soft_wrap_styled_chars(&chars, max_width, line)
+    soft_wrap_styled_chars(&chars, max_width, line, record)
 }
 
 pub(in crate::tui) fn soft_wrap_line_with_gutter(
@@ -255,6 +263,7 @@ fn soft_wrap_styled_chars(
     chars: &[StyledWrapChar],
     max_width: usize,
     source: &Line<'static>,
+    mut record: impl FnMut(usize),
 ) -> Vec<Line<'static>> {
     if chars.is_empty() {
         return vec![empty_wrapped_line(source)];
@@ -293,6 +302,7 @@ fn soft_wrap_styled_chars(
         };
         let mut row_width = prefix_width;
         let row_start = position;
+        record(row_start);
         let mut cursor = position;
         let mut last_break = None;
         while cursor < chars.len() {

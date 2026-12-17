@@ -62,7 +62,23 @@ impl ContainmentRoots {
     ) -> Result<Utf8PathBuf> {
         let normalized = normalize_untrusted_relative_path(input)
             .with_context(|| format!("invalid {label} path: {input}"))?;
-        let candidate = base.join(normalized);
+        self.resolve_exact_relative_or_missing(base, &normalized, label)
+    }
+
+    pub(crate) fn resolve_exact_relative_or_missing(
+        &self,
+        base: &Utf8Path,
+        input: &Utf8Path,
+        label: &str,
+    ) -> Result<Utf8PathBuf> {
+        if input.as_str().is_empty()
+            || !input
+                .components()
+                .all(|part| matches!(part, Utf8Component::Normal(_)))
+        {
+            bail!("invalid {label} path: {input}")
+        }
+        let candidate = base.join(input);
         let contained = canonicalize_existing_candidate_or_parent(&candidate, label)?;
         if !self.contains(&contained) {
             bail!("{label} path escapes allowed root: {input}");

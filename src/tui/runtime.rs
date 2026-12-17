@@ -14,7 +14,10 @@ const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 impl TuiApp {
     pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
         let mut deadline = self.agy_limits.next_reset_redraw(now);
-        if self.dashboard_composer_busy() || self.has_running_dashboard_animation() {
+        if self.loading_diffs()
+            || self.dashboard_composer_busy()
+            || self.has_running_dashboard_animation()
+        {
             merge_deadline(
                 &mut deadline,
                 now.checked_add(RUNNING_ANIMATION_REDRAW_INTERVAL)
@@ -1162,6 +1165,9 @@ async fn run_loop(
     #[cfg(unix)]
     let mut terminal_hung_up = false;
     loop {
+        if app.service_diffs() {
+            redraw.request(RedrawRequest::AnimationTick);
+        }
         app.service_charts(&app_tx);
         app.poll_workspace_writer();
         #[cfg(unix)]

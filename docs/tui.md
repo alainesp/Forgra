@@ -467,14 +467,21 @@ Diff baselines are context-aware:
 
 Git diff tabs are read-only review surfaces. They never stage, discard, edit, or otherwise mutate repository or filesystem state. Worktree, history, and transient agent-worktree diffs navigate only within the open file. Binary, oversized, unreadable, and conflicted files retain explicit non-interactive fallback messages.
 
+Staged changes compare HEAD with the index. Unstaged changes compare the index with the worktree, falling back to HEAD only when the index entry is absent. New files and deletions use an empty side. Renames compare the original and destination paths. History stays pinned to the selected commit and its first parent, with an empty baseline for a root commit. Implementation checkpoints capture a labeled, in-memory snapshot against the task worktree HEAD after checking ownership. Closing a snapshot discards it.
+
+Opening an untracked folder lists non-ignored files in a searchable picker. Type to filter, use Up and Down to select, then press Enter or click a file. Esc closes the picker.
+
+Diffs load in the background. Revisiting or reopening a working copy comparison refreshes it. Ordinary project refreshes leave it in place. A failed refresh shows a warning above the previous preview. Switching branches discards obsolete working copy previews. A separate notice identifies which side lacks a final newline and summarizes line-ending conversions. Refresh requests during a load share one follow-up read. Resizing or switching layouts keeps the current source text in view on wrapped lines. The preview limit is 256 KiB per side.
+
 The toolbar selects `Auto`, `Split`, or `Unified`, toggles unchanged-region folding, reports added/deleted line totals, and navigates the current file's hunks. Auto uses split when both code panes retain at least 40 columns after borders and gutters. A pinned Split preference temporarily renders Unified below 12 code columns per side without changing the saved preference. Split keeps synchronized baseline/result panes; Unified shows unchanged lines once and modified pairs as deletion then addition. Both layouts retain syntax and intraline highlighting, old/new line numbers, and a `-`/`+` semantic gutter.
 
-Changed files open with the first change selected and three surrounding context lines visible. Maximal unchanged runs collapse only when at least four rows remain hidden; unchanged-only files remain fully visible. A placeholder exposes separate upper-20, expand-region, and lower-20 actions. Partial reveals are transient, Collapse All clears them, Expand All disables folding, and reloads recompute folds without persisting reveal ranges.
+Changed files open with the first change selected and three surrounding context lines visible. Maximal unchanged runs collapse only when at least four rows remain hidden; unchanged-only files remain fully visible. A placeholder exposes separate upper-20, expand-region, and lower-20 actions. Partial reveals survive refreshes with unchanged content. Expand shows all lines. Collapse resets partial reveals and folds unchanged regions.
 
 | Diff key | Action |
 | --- | --- |
 | `Up` / `Down` | Select the previous/next logical row; wrapped continuations remain one selection. |
-| `Page Up` / `Page Down` | Move selection by one viewport. |
+| `Page Up` / `Page Down` | Scroll one screen without moving selection. The wheel scrolls three screen rows, including wrapped continuations. |
+| `r` | Refresh the current working copy comparison, keeping its original staging scope. |
 | `Home` / `End` | Select the first/last displayed row. |
 | `F7` / `Shift+F7` | Next/previous hunk, stopping at file boundaries. |
 | `v` | Cycle Auto, Split, and Unified. |

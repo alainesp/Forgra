@@ -8156,6 +8156,42 @@ fn task_refresh_and_active_upsert_update_chart_loc_cache_from_patch_signature() 
 }
 
 #[test]
+fn startup_recovery_redacts_unicode_warning_and_enqueues_delivery_once() {
+    let (_temp, root) = temp_git_root();
+    let mut run = dashboard_recent_task(&root, "review", TaskStatus::CompletedPendingDelivery);
+    run.metadata.steps[0]
+        .warnings
+        .push("Review warning: Authorization: …example".to_owned());
+    write_dashboard_final_patch(&run);
+    // The crash happened after binding a delivery ID but before persisting its queue item.
+    crate::checkout_gate::bind_item(&root, &run.metadata, uuid::Uuid::new_v4()).unwrap();
+
+    let start = || {
+        let app = TuiApp::new(root.clone()).unwrap();
+        assert!(app.owns_workspace());
+        let metadata: TaskMetadata = read_json(task_metadata_path(&run.task_dir)).unwrap();
+        assert_eq!(metadata.status, TaskStatus::Completed);
+
+        let mut deliveries = QueueStore::new(root.clone())
+            .list_items()
+            .unwrap()
+            .into_iter()
+            .filter(|item| crate::task_delivery::delivery_queue_item_matches(item, metadata.id));
+        let delivery = deliveries.next().expect("pending delivery");
+        assert!(deliveries.next().is_none());
+        assert_eq!(delivery.status, QueueItemStatus::Pending);
+        assert_eq!(
+            delivery.warnings,
+            ["Review warning: Authorization: [REDACTED]"]
+        );
+        delivery.id
+    };
+
+    let first_delivery = start();
+    assert_eq!(start(), first_delivery);
+}
+
+#[test]
 fn startup_recovery_marks_orphaned_running_tasks_stopped() {
     let (_temp, root) = temp_root();
     let task_id = uuid::Uuid::new_v4();

@@ -141,11 +141,11 @@ fn redact_authorization_value(value: &str) -> String {
 }
 
 fn quoted_inner(value: &str) -> (&str, &str, &str) {
-    if value.len() >= 2 {
-        let first = &value[..1];
-        let last = &value[value.len() - 1..];
-        if (first == "\"" || first == "'") && first == last {
-            return (first, &value[1..value.len() - 1], last);
+    for quote in ["\"", "'"] {
+        if let Some(rest) = value.strip_prefix(quote)
+            && let Some(inner) = rest.strip_suffix(quote)
+        {
+            return (quote, inner, quote);
         }
     }
     ("", value, "")
@@ -304,6 +304,27 @@ mod tests {
             "Authorization: Bearer abcdefghijk\nAuthorization=Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
         let expected = "Authorization: Bearer [REDACTED]\nAuthorization=Basic [REDACTED]";
         assert_eq!(redact_secrets(input), expected);
+    }
+
+    #[test]
+    fn redact_authorization_values_with_unicode_and_quotes() {
+        for (value, expected) in [
+            ("…", "[REDACTED]"),
+            ("…example", "[REDACTED]"),
+            ("exampleé", "[REDACTED]"),
+            ("Bearer example🔒", "Bearer [REDACTED]"),
+            ("'…example'", "'[REDACTED]'"),
+            ("\"Basic пример\"  ", "\"Basic [REDACTED]\"  "),
+            ("'example…", "[REDACTED]"),
+            ("'example\"", "[REDACTED]"),
+            ("'", "[REDACTED]"),
+            ("plain", "[REDACTED]"),
+        ] {
+            assert_eq!(
+                redact_secrets(&format!("Authorization: {value}")),
+                format!("Authorization: {expected}")
+            );
+        }
     }
 
     #[test]

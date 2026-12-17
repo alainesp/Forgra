@@ -466,7 +466,7 @@ pub(in crate::tui) fn format_usd_estimate(usd: f64) -> String {
     format!("${usd:.2}")
 }
 
-fn step_request_usage(step: &StepTaskMetadata) -> &[RequestUsageRecord] {
+pub(super) fn step_request_usage(step: &StepTaskMetadata) -> &[RequestUsageRecord] {
     if step.request_usage.is_empty() {
         return step
             .latest_harness_invocation
@@ -494,7 +494,7 @@ pub(super) fn turn_tokens(turn: &super::InteractiveSessionTurnRecord) -> StepUsa
     usage
 }
 
-fn main_step_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
+pub(super) fn main_step_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
     if token_usage_present(step.usage) {
         return Some(step.usage);
     }

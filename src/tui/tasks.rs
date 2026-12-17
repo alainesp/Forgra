@@ -65,6 +65,7 @@ enum TaskOutputTabSnapshot {
         task_id: Uuid,
         expanded_steps: BTreeSet<String>,
         selected_output: usize,
+        selected_output_key: Option<TaskOutputSelectionKey>,
     },
     Active {
         task_key: Option<TaskKey>,
@@ -221,6 +222,7 @@ impl TuiApp {
                 task_id: run.task_id,
                 expanded_steps: run.output.expanded_folders.clone(),
                 selected_output: run.output.selected,
+                selected_output_key: run.output.selected_key.clone(),
             }),
             MainTabKind::ActiveTask(run) => Some(TaskOutputTabSnapshot::Active {
                 task_key: run.task_key,
@@ -238,12 +240,18 @@ impl TuiApp {
                 task_id,
                 expanded_steps,
                 selected_output,
+                selected_output_key,
             } => {
                 let entries = self
                     .recent_task(task_id)
                     .cloned()
                     .map(|run| self.cached_task_output_entries(tab_id, &run, &expanded_steps))
                     .unwrap_or_default();
+                let selected_output = selected_output_key
+                    .as_ref()
+                    .filter(|_| self.runtime_tx.is_some())
+                    .and_then(|key| selected_output_for_key(&entries, key))
+                    .unwrap_or(selected_output);
                 Some(TaskOutputTabState {
                     task_id: Some(task_id),
                     active_task_key: None,
@@ -983,7 +991,6 @@ impl TuiApp {
         if !items.is_empty() {
             state.select(Some(selected));
         }
-        self.push_task_output_entry_hits(area, pane_id, tab_id, entries.len());
         frame.render_stateful_widget(
             List::new(if items.is_empty() {
                 vec![ListItem::new("No artifacts")]
@@ -995,6 +1002,7 @@ impl TuiApp {
             area,
             &mut state,
         );
+        self.push_task_output_entry_hits(area, pane_id, tab_id, state.offset()..entries.len());
         self.push_task_output_header_action_hit(
             frame,
             area,
@@ -1025,6 +1033,7 @@ impl TuiApp {
         let title = entry
             .map(TaskOutputEntry::title)
             .unwrap_or_else(|| "Task content".to_owned());
+        let title_width = display_width(&title);
         let block = focused_panel_block(title, focused, self.palette);
         let inner = inner_panel_rect(area);
         frame.render_widget(block, area);
@@ -1040,7 +1049,7 @@ impl TuiApp {
                 enabled: copy_enabled,
             },
         );
-        if run
+        let can_continue = run
             .and_then(|r| {
                 Self::output_ask_execution(
                     r,
@@ -1052,8 +1061,36 @@ impl TuiApp {
                     }),
                 )
             })
-            .is_some()
+            .is_some();
+        let mut gutter = TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER + 4;
+        let path = match entry {
+            Some(
+                TaskOutputEntry::File { path, .. }
+                | TaskOutputEntry::LiveTranscript {
+                    path: Some(path), ..
+                },
+            ) => Some(path),
+            _ => None,
+        };
+        if let (Some(run), Some(path)) = (run, path)
+            && let Some(usage) = self
+                .dashboard_task_projections
+                .get(&run.metadata.id)
+                .and_then(|p| p.transcripts.get(path))
         {
+            let reserved = title_width + 4 + if can_continue { 10 } else { 0 };
+            let available = usize::from(area.width.saturating_sub(gutter)).saturating_sub(reserved);
+            if let Some(text) = transcript_usage_text(usage, available) {
+                let width = display_width(&text) as u16;
+                let rect = Rect::new(area.right() - gutter - width, area.y, width, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(text, self.palette.muted_style())),
+                    rect,
+                );
+                gutter += width + 2;
+            }
+        }
+        if can_continue {
             self.push_task_output_header_action_hit(
                 frame,
                 area,
@@ -1061,7 +1098,7 @@ impl TuiApp {
                 TaskOutputHeaderActionRender {
                     action: TaskOutputAction::Continue,
                     icon: "Continue",
-                    right_gutter: TASK_OUTPUT_CONTENT_COPY_ACTION_RIGHT_GUTTER + 4,
+                    right_gutter: gutter,
                     enabled: true,
                 },
             );
@@ -1119,9 +1156,25 @@ impl TuiApp {
                     frame.render_widget(Paragraph::new(ACTIVE_TASK_STARTING_PLACEHOLDER), inner);
                     return;
                 }
-                if let (Some(run), TaskOutputEntry::File { step_id, .. }) = (run, entry)
+                if let (
+                    Some(run),
+                    TaskOutputEntry::File {
+                        step_id,
+                        path: relative,
+                        ..
+                    },
+                ) = (run, entry)
                     && artifact_name_is_transcript(path.as_str())
                 {
+                    let auxiliary = relative.split_once('/').and_then(|(directory, name)| {
+                        run.metadata
+                            .step_executions
+                            .iter()
+                            .find(|e| e.execution_dir == directory)?
+                            .transcripts
+                            .iter()
+                            .find(|t| t.request.filename() == name)
+                    });
                     let interrupted = run.metadata.step(step_id).is_some_and(|step| {
                         matches!(
                             step.status,
@@ -1133,13 +1186,16 @@ impl TuiApp {
                                 TaskStatus::Stopped | TaskStatus::Failed
                             ))
                     });
+                    let ended = auxiliary.map_or(interrupted, |t| {
+                        t.status != crate::artifacts::TranscriptStatus::Running
+                    });
                     self.task_artifact_views
                         .entry(tab_id)
                         .or_default()
                         .entry(path.clone())
                         .or_default()
                         .folds
-                        .turn_ended = interrupted;
+                        .turn_ended = ended;
                 }
                 let preview = self.task_artifact_preview(tab_id, &path, inner);
                 if live && preview.terminal_stream {
@@ -3422,13 +3478,15 @@ impl TuiApp {
         }
     }
 
-    fn push_task_output_entry_hits(&mut self, area: Rect, pane_id: u64, tab_id: u64, len: usize) {
+    fn push_task_output_entry_hits(
+        &mut self,
+        area: Rect,
+        pane_id: u64,
+        tab_id: u64,
+        entries: std::ops::Range<usize>,
+    ) {
         let inner = inner_panel_rect(area);
-        for index in 0..len {
-            let y = inner.y.saturating_add(index as u16);
-            if y >= inner.y.saturating_add(inner.height) {
-                break;
-            }
+        for (y, index) in (inner.y..inner.bottom()).zip(entries) {
             self.layout.main_content_hits.push(MainContentHit {
                 pane_id,
                 tab_id,
@@ -3804,6 +3862,51 @@ fn set_task_output_content_scroll_for_kind(kind: &mut MainTabKind, scroll: usize
         MainTabKind::ActiveTask(run) => run.output.content_scroll = scroll,
         _ => {}
     }
+}
+
+fn transcript_usage_text(usage: &projections::TranscriptUsage, available: usize) -> Option<String> {
+    use super::charts::format_tokens;
+    let tokens = usage.tokens;
+    let cost = usage.cost.text();
+    let mut parts: Vec<_> = cost.iter().cloned().collect();
+    if tokens.tokens_read > 0 {
+        parts.push(format!("{} in", format_tokens(tokens.tokens_read)));
+    }
+    if tokens.tokens_written > 0 {
+        parts.push(format!("{} out", format_tokens(tokens.tokens_written)));
+    }
+    let counts = parts.join(" · ");
+    if tokens.tokens_cached > 0 {
+        parts.push(format!("{} cached", format_tokens(tokens.tokens_cached)));
+    }
+    let full = parts.join(" · ");
+    let mut compact: Vec<_> = cost.iter().cloned().collect();
+    let total = tokens.tokens_read.saturating_add(tokens.tokens_written);
+    if total > 0 {
+        compact.push(format!("{} tokens", format_tokens(total)));
+    }
+    [full, counts, compact.join(" · "), cost.unwrap_or_default()]
+        .into_iter()
+        .find(|text| !text.is_empty() && display_width(text) <= available)
+}
+
+#[test]
+fn transcript_usage_widths_keep_known_counts_and_cost_separate() {
+    let mut usage = projections::TranscriptUsage::default();
+    assert_eq!(transcript_usage_text(&usage, 100), None);
+    usage.tokens.tokens_read = 10200;
+    usage.tokens.tokens_written = 2300;
+    usage.tokens.tokens_cached = 8000;
+    assert_eq!(
+        transcript_usage_text(&usage, 100).unwrap(),
+        "10.2k in · 2.3k out · 8.0k cached"
+    );
+    assert_eq!(
+        transcript_usage_text(&usage, 20).unwrap(),
+        "10.2k in · 2.3k out"
+    );
+    assert_eq!(transcript_usage_text(&usage, 12).unwrap(), "12.5k tokens");
+    assert_eq!(transcript_usage_text(&usage, 5), None);
 }
 
 pub(super) fn artifact_name_is_transcript(value: &str) -> bool {

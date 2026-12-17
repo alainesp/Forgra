@@ -1,5 +1,8 @@
 use super::*;
-use crate::artifacts::{ExplanationUsage, RequestUsageRecord, StepUsageMetrics, TranscriptEvent};
+use crate::artifacts::{
+    AuxiliaryTranscript, ExplanationUsage, RequestUsageRecord, StepUsageMetrics, TranscriptEvent,
+    TranscriptRequest, TranscriptStatus,
+};
 use crate::harness_adapters::HarnessStreamEvent;
 use crate::log_redaction::redact_secrets;
 use crate::user_questions::{self, ExplainIdentity};
@@ -11,6 +14,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 pub(super) enum Outcome {
     Text(String),
     Error(&'static str),
+    TimedOut,
     Unavailable,
 }
 
@@ -64,7 +68,7 @@ impl Panel {
         match self.result {
             None => "Cancel",
             Some(Outcome::Text(_)) => "Hide",
-            Some(Outcome::Error(_)) => "Retry",
+            Some(Outcome::Error(_) | Outcome::TimedOut) => "Retry",
             Some(Outcome::Unavailable) => "Retry with provider defaults",
         }
     }
@@ -73,6 +77,7 @@ impl Panel {
         match &self.result {
             None => "Generating explanation…",
             Some(Outcome::Error(e)) => e,
+            Some(Outcome::TimedOut) => "Explanation timed out.",
             Some(Outcome::Unavailable) => "The model or effort is unavailable.",
             Some(Outcome::Text(text)) => text,
         }
@@ -250,8 +255,19 @@ impl TuiApp {
         let base = self.state_dir.clone();
         let q = q.clone();
         let (updates, receiver) = mpsc::unbounded_channel();
+        let (activity, mut events) = mpsc::unbounded_channel();
+        let notify = tx.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            record_activity(
+                || events.blocking_recv(),
+                || {
+                    let _ = notify.send(TuiMessage::ExplanationTranscript);
+                },
+            )
+        });
         self.explanation_jobs.push(Job {
             receiver,
+            writer: Some(writer),
             pending: None,
             saving: None,
             retry_at: None,
@@ -261,17 +277,56 @@ impl TuiApp {
         });
         tokio::spawn(async move {
             let cancel = token.clone();
+            let stream = activity.clone();
             let job = async move {
+                let events = chat.is_none().then(|| stream.clone());
                 let prepared = tokio::task::spawn_blocking(move || {
-                    prepare(&base, q, chat, assistant, defaults, cancel)
+                    let workflow = chat.is_none();
+                    let prepared = prepare(&base, q.clone(), chat, assistant, defaults, cancel)?;
+                    if workflow {
+                        let mut question = redact_secrets(question_text(&q.question));
+                        for (label, option) in prepared.1.iter().zip(&q.options) {
+                            question.push_str(&format!(
+                                "\n- {label}: {}",
+                                redact_secrets(
+                                    &user_questions::sanitized_user_question_option_description(
+                                        &option.description
+                                    )
+                                )
+                            ));
+                        }
+                        let recording = ArtifactStore::open(&base, q.task_id)
+                            .and_then(|store| {
+                                Recording::start(store, &q.step_id, prepared.2, request, question)
+                            })
+                            .inspect_err(|error| {
+                                let _ = stream.send(Activity::StartFailed(format!("{error:#}")));
+                            })?;
+                        let _ = stream.send(Activity::Start(Box::new(recording)));
+                    }
+                    Ok::<_, anyhow::Error>(prepared)
                 })
                 .await??;
-                generate(HarnessAdapterMap::real(), prepared, request, updates).await
+                generate(
+                    HarnessAdapterMap::real(),
+                    prepared,
+                    request,
+                    updates,
+                    events,
+                )
+                .await
             };
+            let mut outcome = (TranscriptStatus::Cancelled, None);
             bounded(&token, job, |result| {
+                outcome = match &result {
+                    Outcome::Text(text) => (TranscriptStatus::Completed, Some(text.clone())),
+                    Outcome::TimedOut => (TranscriptStatus::TimedOut, None),
+                    _ => (TranscriptStatus::Failed, None),
+                };
                 let _ = tx.send(TuiMessage::Explanation(id, request, result));
             })
             .await;
+            let _ = activity.send(Activity::Finish(outcome.0, outcome.1));
         });
     }
 }
@@ -290,7 +345,7 @@ async fn bounded(
         _ = token.cancelled() => {}
         _ = tokio::time::sleep(LIMIT) => {
             token.cancel();
-            publish(Outcome::Error("Explanation timed out."));
+            publish(Outcome::TimedOut);
         }
         result = &mut job => {
             publish(match result {
@@ -382,7 +437,8 @@ fn workflow(
     if !identity.batch
         && assistant.is_empty()
         && q.question_path.is_some()
-        && let Ok(execution) = store.step_execution(&q.step_id, step.attempts)
+        && let Some(destination) = question_execution(&metadata, &q.step_id, step.attempts)
+        && let Ok(execution) = store.step_execution(&destination.step_id, destination.attempt)
         && let Ok(read) =
             tasks::read_transcript_aware_tail(&execution.transcript_path(), 64 * 1024, 4096)
         && let tasks::TranscriptAwareContent::Semantic(source) = read.content
@@ -418,6 +474,13 @@ struct Choice {
 
 fn excerpt(s: &str) -> String {
     redact_secrets(s).chars().take(4000).collect()
+}
+
+fn question_text(question: &str) -> &str {
+    crate::acp::strip_question_request_token(question)
+        .split("\nForm validation failed:")
+        .next()
+        .unwrap_or_default()
 }
 
 fn prepare(
@@ -470,10 +533,7 @@ fn prepare(
         }));
         labels.push(label);
     }
-    let question = crate::acp::strip_question_request_token(&q.question)
-        .split("\nForm validation failed:")
-        .next()
-        .unwrap_or_default();
+    let question = question_text(&q.question);
     let mut context = json!({
         "mode": mode,
         "question": redact_secrets(question),
@@ -548,7 +608,152 @@ fn prepare(
     ))
 }
 
+enum Activity {
+    Start(Box<Recording>),
+    StartFailed(String),
+    Event(TranscriptEvent),
+    Finish(TranscriptStatus, Option<String>),
+}
+
+struct Recording {
+    store: ArtifactStore,
+    execution: crate::artifacts::StepExecutionRecord,
+    request: TranscriptRequest,
+}
+
+fn question_execution<'a>(
+    metadata: &'a crate::artifacts::TaskMetadata,
+    step: &str,
+    attempt: u32,
+) -> Option<&'a crate::artifacts::StepExecutionRecord> {
+    let owner = metadata.step_execution(step, attempt)?;
+    let invocation = metadata.step(step)?.latest_harness_invocation.as_ref();
+    Some(match invocation.filter(|i| i.attempt == attempt) {
+        Some(i) => metadata.transcript_destination(owner, i.invocation_index, i.role, i.started_at),
+        None => owner,
+    })
+}
+
+impl Recording {
+    fn start(
+        store: ArtifactStore,
+        step: &str,
+        attempt: u32,
+        request_id: Uuid,
+        question: String,
+    ) -> Result<Self> {
+        let mut recording = None;
+        store.mutate_current_metadata(|metadata| {
+            let sequence = question_execution(metadata, step, attempt)
+                .context("missing question execution")?
+                .sequence;
+            let execution = metadata
+                .step_executions
+                .iter_mut()
+                .find(|e| e.sequence == sequence)
+                .context("missing question execution")?;
+            let mut number = execution
+                .transcripts
+                .iter()
+                .filter_map(|t| match t.request {
+                    TranscriptRequest::Explain { number, .. } => Some(number),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .context("too many explanations")?;
+            // An interrupted metadata commit can leave an unreferenced file.
+            while store
+                .root()
+                .join(&execution.execution_dir)
+                .join(TranscriptRequest::Explain { number, request_id }.filename())
+                .try_exists()?
+            {
+                number = number.checked_add(1).context("too many explanations")?;
+            }
+            let request = TranscriptRequest::Explain { number, request_id };
+            store.append_auxiliary_event(
+                execution,
+                request,
+                &TranscriptEvent::agent(format!("{question}\n")),
+            )?;
+            execution.transcripts.push(AuxiliaryTranscript {
+                request,
+                status: TranscriptStatus::Running,
+            });
+            recording = Some((execution.clone(), request));
+            Ok(true)
+        })?;
+        let (execution, request) = recording.context("missing explanation")?;
+        Ok(Self {
+            store,
+            execution,
+            request,
+        })
+    }
+}
+
+fn record_activity(mut next: impl FnMut() -> Option<Activity>, notify: impl Fn()) -> Result<()> {
+    let mut recording = None;
+    let mut capture = crate::artifacts::TranscriptStreamCapture::default();
+    let mut outcome = (TranscriptStatus::Interrupted, None);
+    let mut saved = Ok(());
+    while let Some(activity) = next() {
+        match activity {
+            Activity::StartFailed(error) => anyhow::bail!("starting transcript: {error}"),
+            Activity::Start(start) => {
+                recording = Some(*start);
+                notify();
+            }
+            Activity::Event(event) => {
+                if let Some(Recording {
+                    store,
+                    execution,
+                    request,
+                }) = &recording
+                {
+                    // Keep the first failure, but still process later activity and the outcome.
+                    saved =
+                        saved.and(capture.auxiliary_activity(store, execution, *request, event));
+                }
+            }
+            Activity::Finish(status, result) => outcome = (status, result),
+        }
+    }
+    let Some(Recording {
+        store,
+        execution,
+        request,
+    }) = recording
+    else {
+        return Ok(());
+    };
+    saved = saved.and(capture.flush_auxiliary(&store, &execution, request));
+    let (status, result) = outcome;
+    let text =
+        result.unwrap_or_else(|| format!("Explanation {}.", status.notice().unwrap_or("failed")));
+    let terminal = store.append_auxiliary_event(
+        &execution,
+        request,
+        &TranscriptEvent::agent(format!("\n{text}\n")),
+    );
+    store.mutate_current_metadata(|metadata| {
+        let record = metadata
+            .step_executions
+            .iter_mut()
+            .find(|e| e.sequence == execution.sequence)
+            .and_then(|e| e.transcripts.iter_mut().find(|t| t.request == request))
+            .context("missing explanation transcript")?;
+        record.status = status;
+        Ok(true)
+    })?;
+    notify();
+    saved.and(terminal)
+}
+
 struct Tracker {
+    activity: Option<mpsc::UnboundedSender<Activity>>,
     events: mpsc::UnboundedReceiver<HarnessStreamEvent>,
     updates: mpsc::UnboundedSender<ExplanationUsage>,
     snapshot: ExplanationUsage,
@@ -563,6 +768,10 @@ impl Tracker {
         } = event
         {
             self.report(usage, request_usage);
+        } else if let HarnessStreamEvent::SemanticTranscript { event, .. } = event
+            && let Some(activity) = &self.activity
+        {
+            let _ = activity.send(Activity::Event(event));
         }
     }
 
@@ -606,6 +815,7 @@ impl Drop for Tracker {
 
 pub(super) struct Job {
     receiver: mpsc::UnboundedReceiver<ExplanationUsage>,
+    writer: Option<tokio::task::JoinHandle<Result<()>>>,
     pending: Option<ExplanationUsage>,
     saving: Option<tokio::task::JoinHandle<Result<()>>>,
     retry_at: Option<Instant>,
@@ -615,6 +825,16 @@ pub(super) struct Job {
 }
 
 impl Job {
+    async fn finish_recording(&mut self) -> Result<()> {
+        if let Some(writer) = self.writer.take() {
+            writer
+                .await
+                .context("joining explanation transcript writer")?
+                .context("saving explanation transcript")?;
+        }
+        Ok(())
+    }
+
     fn start_save(&mut self, app: &mut TuiApp, snapshot: ExplanationUsage) -> Result<()> {
         let base = app.state_dir.clone();
         let task = self.task;
@@ -688,6 +908,15 @@ impl TuiApp {
     pub(super) async fn service_explanations(&mut self, shutdown: bool) -> bool {
         let mut changed = false;
         for mut job in std::mem::take(&mut self.explanation_jobs) {
+            if job
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.is_finished())
+                && let Err(error) = job.finish_recording().await
+            {
+                self.error_message = Some(format!("{error:#}"));
+                changed = true;
+            }
             match job.service(self, shutdown).await {
                 Ok(update) => changed |= update,
                 Err(error) => {
@@ -698,7 +927,11 @@ impl TuiApp {
                     job.retry_at = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
-            if job.pending.is_some() || !job.receiver.is_closed() || !job.receiver.is_empty() {
+            if job.writer.is_some()
+                || job.pending.is_some()
+                || !job.receiver.is_closed()
+                || !job.receiver.is_empty()
+            {
                 self.explanation_jobs.push(job);
             }
         }
@@ -707,13 +940,17 @@ impl TuiApp {
 
     pub(super) async fn drain_explanations(&mut self) -> Result<()> {
         self.explanations.clear();
+        let mut recorded = Ok(());
+        for job in &mut self.explanation_jobs {
+            recorded = recorded.and(job.finish_recording().await);
+        }
         self.service_explanations(true).await;
         self.service_explanations(true).await;
         anyhow::ensure!(
             self.explanation_jobs.is_empty(),
             "could not save explanation usage"
         );
-        Ok(())
+        recorded
     }
 }
 
@@ -722,6 +959,7 @@ async fn generate(
     (mut request, labels, origin_index): (HarnessRequest, Vec<String>, u32),
     request_id: Uuid,
     updates: mpsc::UnboundedSender<ExplanationUsage>,
+    activity: Option<mpsc::UnboundedSender<Activity>>,
 ) -> Result<String> {
     let schema = request.output_schema.clone();
     anyhow::ensure!(
@@ -732,6 +970,7 @@ async fn generate(
     request.execution.output.event_sender = Some(sender);
     let started_at = OffsetDateTime::now_utc();
     let mut tracker = Tracker {
+        activity,
         events,
         updates,
         snapshot: ExplanationUsage {
@@ -801,6 +1040,9 @@ async fn generate(
 
 fn failure(error: &anyhow::Error) -> Outcome {
     let message = format!("{error:#}").to_lowercase();
+    if message.contains("timed out") || message.contains("timeout") {
+        return Outcome::TimedOut;
+    }
     if ["model", "effort", "thought_level"]
         .iter()
         .any(|s| message.contains(s))
@@ -1019,7 +1261,7 @@ mod tests {
                 }
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let id = Uuid::new_v4();
-                let result = generate(adapters.clone(), prepared, id, tx).await;
+                let result = generate(adapters.clone(), prepared, id, tx, None).await;
                 let mut records = Vec::new();
                 while let Some(snapshot) = rx.recv().await {
                     assert_eq!(snapshot.request_id, id);
@@ -1052,6 +1294,98 @@ mod tests {
 
     #[cfg(feature = "tui-harness-tests")]
     #[test]
+    fn explain_resolver_uses_routed_execution_and_historical_audits_keep_their_usage() {
+        use crate::artifacts::HarnessInvocationStatus;
+        use crate::tui::tests::{
+            dashboard_harness_invocation_audit, test_app, waiting_question_task_with_id,
+        };
+        use crate::workflows::types::HarnessRole;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = OffsetDateTime::now_utc();
+        let mut metadata = waiting_question_task_with_id(
+            &root,
+            None,
+            "ask",
+            "review",
+            "Choose",
+            UserQuestionPresentation::Question,
+            now,
+        )
+        .metadata;
+        let store = ArtifactStore::open(&root, metadata.id).unwrap();
+        let parent = metadata.latest_step_execution("review").unwrap().clone();
+        let mut audits = vec![];
+        for index in 1..=3 {
+            let mut audit = dashboard_harness_invocation_audit(
+                "review",
+                index,
+                HarnessInvocationStatus::Completed,
+                "gpt-5.3-codex",
+                StepUsageMetrics {
+                    tokens_read: u64::from(index),
+                    ..Default::default()
+                },
+            );
+            audit.started_at = now + time::Duration::seconds(i64::from(index));
+            if index > 1 {
+                audit.role = Some(HarnessRole::ConflictResolution);
+                audit.step_id = "review_worktree_refresh_conflict_resolution".into();
+                let sequence = metadata.record_artifact_execution_start(
+                    "review_conflict_resolution",
+                    index - 1,
+                    audit.role,
+                    None,
+                    vec![],
+                    audit.started_at,
+                );
+                if index == 3 {
+                    metadata.step_executions[0]
+                        .transcript_routes
+                        .push((index, sequence));
+                }
+            }
+            audits.push(audit);
+        }
+        let usage = sample_usage(parent.attempt, now);
+        let step = metadata.step_mut("review").unwrap();
+        step.latest_harness_invocation = Some((&audits[2]).into());
+        step.explanation_usage.push(usage.clone());
+        store.replace_metadata(&metadata).unwrap();
+        store.write_harness_invocations("review", &audits).unwrap();
+        let recording = Recording::start(
+            store,
+            "review",
+            parent.attempt,
+            usage.request_id,
+            "Choose".into(),
+        )
+        .unwrap();
+        assert_eq!(recording.execution.attempt, 2);
+        assert_eq!(recording.request.filename(), "explain-01-transcript.md");
+        let mut app = test_app(root);
+        app.refresh_tasks();
+        let headers = &app.dashboard_task_projections[&metadata.id].transcripts;
+        assert_eq!(headers["01-review/transcript.md"].tokens.tokens_read, 1);
+        assert_eq!(
+            headers["02-review-conflict-resolution/transcript.md"]
+                .tokens
+                .tokens_read,
+            2
+        );
+        assert_eq!(
+            headers["03-review-conflict-resolution/transcript.md"]
+                .tokens
+                .tokens_read,
+            3
+        );
+        assert_eq!(
+            headers["03-review-conflict-resolution/explain-01-transcript.md"].tokens,
+            usage.usage
+        );
+    }
+
+    #[cfg(feature = "tui-harness-tests")]
+    #[test]
     fn explain_workflow_requires_owned_mapped_directory_and_current_question() {
         let (_temp, root) = crate::test_support::temp_git_repo();
         let run = crate::tui::tests::waiting_question_task_with_id(
@@ -1071,6 +1405,55 @@ mod tests {
         store.replace_metadata(&metadata).unwrap();
         let mut stale = metadata.clone();
         let snapshot = sample_usage(1, OffsetDateTime::now_utc());
+        let attempt = metadata.latest_step_execution("confirm").unwrap().attempt;
+        for (index, status) in [TranscriptStatus::Cancelled, TranscriptStatus::TimedOut]
+            .into_iter()
+            .enumerate()
+        {
+            let id = if index == 0 {
+                snapshot.request_id
+            } else {
+                Uuid::new_v4()
+            };
+            let recording = Recording::start(
+                ArtifactStore::open(&root, run.metadata.id).unwrap(),
+                "confirm",
+                attempt,
+                id,
+                "Choose password=secretvalue".into(),
+            )
+            .unwrap();
+            let path = store
+                .root()
+                .join(&recording.execution.execution_dir)
+                .join(format!("explain-{:02}-transcript.md", index + 1));
+            let (activity, mut rx) = mpsc::unbounded_channel();
+            activity.send(Activity::Start(Box::new(recording))).unwrap();
+            activity
+                .send(Activity::Event(TranscriptEvent::tool_call(
+                    "inspect",
+                    None,
+                    json!({"password":"secretvalue","headers":{"Authorization":"secretvalue"}}),
+                    "password=secretvalue",
+                )))
+                .unwrap();
+            activity
+                .send(Activity::Event(TranscriptEvent::agent("{\"overview\":")))
+                .unwrap();
+            activity
+                .send(Activity::Event(TranscriptEvent::agent("\"internal\"}")))
+                .unwrap();
+            activity.send(Activity::Finish(status, None)).unwrap();
+            drop(activity);
+            record_activity(|| rx.blocking_recv(), || {}).unwrap();
+            let copied = tasks::read_copyable_artifact_text(&path).unwrap();
+            assert!(copied.contains("Authorization") && copied.contains("[REDACTED]"));
+            assert!(!copied.contains("secretvalue"));
+            let source = std::fs::read_to_string(path).unwrap();
+            assert!(!source.contains("secretvalue"));
+            assert!(!source.contains("internal"));
+            assert!(source.contains(status.notice().unwrap()));
+        }
         let mut app = crate::tui::tests::test_app(root.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1078,6 +1461,7 @@ mod tests {
         let (tx, receiver) = mpsc::unbounded_channel();
         app.explanation_jobs.push(Job {
             receiver,
+            writer: None,
             pending: None,
             saving: None,
             retry_at: None,
@@ -1100,6 +1484,35 @@ mod tests {
             .write_runtime_metadata_preserving_user_fields(&mut stale)
             .unwrap();
         let mut saved = store.read_metadata().unwrap();
+        assert_eq!(
+            saved
+                .latest_step_execution("confirm")
+                .unwrap()
+                .transcripts
+                .len(),
+            2
+        );
+        let interrupted = Recording::start(
+            ArtifactStore::open(&root, run.metadata.id).unwrap(),
+            "confirm",
+            attempt,
+            Uuid::new_v4(),
+            "Pending".into(),
+        )
+        .unwrap();
+        let pending = store
+            .root()
+            .join(&interrupted.execution.execution_dir)
+            .join(interrupted.request.filename());
+        tasks::recover_running_tasks_on_startup(&root).unwrap();
+        tasks::recover_running_tasks_on_startup(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(pending)
+                .unwrap()
+                .matches("Explanation interrupted.")
+                .count(),
+            1
+        );
         let step = saved.step_mut("confirm").unwrap();
         step.reset_for_resume();
         assert_eq!(step.usage.tokens_written, 123);
@@ -1132,6 +1545,104 @@ mod tests {
         }
     }
 
+    fn start_test_recording(root: &Utf8Path) -> (Recording, Utf8PathBuf) {
+        use crate::artifacts::StepTaskMetadata;
+        use crate::workflows::types::GateResult;
+
+        let mut task = TaskMetadata::new("plan", root.to_owned(), None, TaskKind::Workflow, 1);
+        let step = Step::ask_user::<GateResult>("plan", "Question", vec![]).unwrap();
+        task.steps.push(StepTaskMetadata::pending(&step));
+        task.record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+        let store = ArtifactStore::create(root, &task).unwrap();
+        let recording =
+            Recording::start(store, "plan", 1, Uuid::new_v4(), "Question".into()).unwrap();
+        let path = recording
+            .store
+            .root()
+            .join(&recording.execution.execution_dir)
+            .join(recording.request.filename());
+        (recording, path)
+    }
+
+    #[test]
+    fn explain_records_later_activity_and_outcome_after_a_write_error() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (recording, path) = start_test_recording(&root);
+        let store = recording.store.clone();
+        let original = std::fs::read(&path).unwrap();
+        let mut events = [
+            Activity::Start(Box::new(recording)),
+            Activity::Event(TranscriptEvent::agent("first\n")),
+            Activity::Event(TranscriptEvent::agent("recovered\n")),
+            Activity::Finish(TranscriptStatus::Completed, Some("Answer".into())),
+        ]
+        .into_iter()
+        .enumerate();
+        let error = record_activity(
+            || {
+                let (index, event) = events.next()?;
+                match index {
+                    1 => std::fs::write(&path, "<!-- forgra:transcript-v2 00 -->").unwrap(),
+                    2 => std::fs::write(&path, &original).unwrap(),
+                    _ => {}
+                }
+                Some(event)
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(error.is::<crate::artifacts::UnsupportedRecord>());
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("recovered"));
+        assert_eq!(saved.matches("Answer").count(), 1);
+        assert_eq!(
+            store.read_metadata().unwrap().step_executions[0].transcripts[0].status,
+            TranscriptStatus::Completed
+        );
+    }
+
+    #[cfg(feature = "tui-harness-tests")]
+    #[tokio::test]
+    async fn explain_shutdown_reports_failed_final_write_without_a_ui_receiver() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = crate::tui::tests::test_app(root.clone());
+        let (recording, path) = start_test_recording(&root);
+        let store = recording.store.clone();
+        std::fs::write(path, "<!-- forgra:transcript-v2 00 -->").unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut events = [
+                Activity::Start(Box::new(recording)),
+                Activity::Finish(TranscriptStatus::Cancelled, None),
+            ]
+            .into_iter();
+            record_activity(
+                || events.next(),
+                || {
+                    let _ = tx.send(TuiMessage::ExplanationTranscript);
+                },
+            )
+        });
+        app.explanation_jobs.push(Job {
+            receiver: mpsc::unbounded_channel().1,
+            writer: Some(writer),
+            pending: None,
+            saving: None,
+            retry_at: None,
+            session: None,
+            task: store.task_id(),
+            step: "plan".into(),
+        });
+        let error = app.drain_explanations().await.unwrap_err();
+        assert!(error.is::<crate::artifacts::UnsupportedRecord>());
+        assert!(app.explanation_jobs.is_empty());
+        assert_eq!(
+            store.read_metadata().unwrap().step_executions[0].transcripts[0].status,
+            TranscriptStatus::Cancelled
+        );
+    }
+
     #[cfg(feature = "tui-harness-tests")]
     #[tokio::test]
     async fn explain_shutdown_retries_pending_snapshots_after_chat_completion() {
@@ -1153,6 +1664,7 @@ mod tests {
         tx.send(snapshot.clone()).unwrap();
         app.explanation_jobs.push(Job {
             receiver,
+            writer: None,
             pending: None,
             saving: None,
             retry_at: None,
@@ -1209,6 +1721,7 @@ mod tests {
         })
         .unwrap();
         drop(Tracker {
+            activity: None,
             events,
             updates,
             snapshot,
@@ -1246,7 +1759,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let mut published = false;
         bounded(&token, std::future::pending(), |outcome| {
-            assert!(matches!(outcome, Outcome::Error(_)));
+            assert!(matches!(outcome, Outcome::TimedOut));
             assert_eq!(start.elapsed(), LIMIT);
             published = true;
         })
@@ -1266,6 +1779,7 @@ mod tests {
             let token = CancellationToken::new();
             let (updates, mut rx) = mpsc::unbounded_channel();
             let mut tracker = Tracker {
+                activity: None,
                 events: mpsc::unbounded_channel().1,
                 updates,
                 snapshot: sample_usage(1, OffsetDateTime::UNIX_EPOCH),
@@ -1294,7 +1808,7 @@ mod tests {
             };
             let mut published = false;
             bounded(&token, job, |outcome| {
-                assert!(matches!(outcome, Outcome::Error("Explanation timed out.")));
+                assert!(matches!(outcome, Outcome::TimedOut));
                 published = true;
             })
             .await;
@@ -1304,6 +1818,22 @@ mod tests {
                 Some(1.into())
             );
         }
+    }
+
+    #[test]
+    fn explain_recognizes_provider_timeouts_before_the_outer_deadline() {
+        for message in [
+            "Codex app-server turn timed out after 5s",
+            "Antigravity ACP step timed out",
+            "provider timeout",
+        ] {
+            let error = anyhow!("{message}").context("request failed");
+            assert!(matches!(failure(&error), Outcome::TimedOut));
+        }
+        assert!(matches!(
+            failure(&anyhow!("invalid response")),
+            Outcome::Error(_)
+        ));
     }
 
     #[test]

@@ -84,6 +84,62 @@ pub struct TranscriptEventMetadata {
 }
 
 impl TranscriptEvent {
+    pub(crate) fn redacted(&self) -> Self {
+        use crate::log_redaction::{
+            is_secret_key_name, redact_command_args, redact_command_text, redact_secrets,
+            redact_transcript_text,
+        };
+        fn scrub(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    for (key, item) in map {
+                        if is_secret_key_name(key) {
+                            *item = Value::String("[REDACTED]".into());
+                        } else {
+                            scrub(item);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for group in items.chunk_by_mut(|a, b| a.is_string() == b.is_string()) {
+                        if group[0].is_string() {
+                            let args: Vec<_> = group
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            for (item, arg) in group.iter_mut().zip(redact_command_args(&args)) {
+                                *item = Value::String(arg);
+                            }
+                        } else {
+                            group.iter_mut().for_each(scrub);
+                        }
+                    }
+                }
+                Value::String(text) => *text = redact_command_text(text),
+                _ => {}
+            }
+        }
+        let mut meta = self.metadata();
+        for text in [&mut meta.method, &mut meta.item_id, &mut meta.status]
+            .into_iter()
+            .flatten()
+        {
+            *text = redact_secrets(text);
+        }
+        for text in [&mut meta.name, &mut meta.command].into_iter().flatten() {
+            *text = redact_command_text(text);
+        }
+        if let Some(params) = &mut meta.params {
+            scrub(params);
+        }
+        let body = match self {
+            Self::ToolCall { body, .. } => redact_command_text(body),
+            _ => redact_transcript_text(self.body()),
+        };
+        meta.into_event(body)
+    }
+
     pub(crate) fn context_compaction() -> Self {
         Self::tool_output(
             Some(TRANSCRIPT_CONTEXT_COMPACTION_METHOD.to_owned()),
@@ -326,6 +382,10 @@ impl TranscriptEventMetadata {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TranscriptStreamCapture {
+    auxiliary_agent: String,
+    auxiliary_envelope: bool,
+    auxiliary_in_fence: bool,
+    auxiliary_outputs: Vec<TranscriptEvent>,
     stdout: BoundedTextTail,
     stderr: BoundedTextTail,
     semantic_seen: bool,
@@ -333,6 +393,128 @@ pub(crate) struct TranscriptStreamCapture {
 }
 
 impl TranscriptStreamCapture {
+    pub(crate) fn auxiliary_activity(
+        &mut self,
+        store: &super::ArtifactStore,
+        execution: &super::StepExecutionRecord,
+        request: super::TranscriptRequest,
+        mut event: TranscriptEvent,
+    ) -> Result<()> {
+        if let TranscriptEvent::Agent { body } = event {
+            if self.auxiliary_envelope {
+                return Ok(());
+            }
+            self.auxiliary_agent.push_str(&body);
+            // Warnings and tools can interrupt a line between a secret's key and value.
+            if self.auxiliary_agent.ends_with('\n') {
+                self.flush_agent(store, execution, request, false)?;
+            }
+            return Ok(());
+        }
+        if let TranscriptEvent::ToolCall { method, params, .. } = &event
+            && (method.contains("requestUserInput") || params.get("questions").is_some())
+        {
+            return Ok(());
+        }
+        if let TranscriptEvent::ToolOutput {
+            method: Some(method),
+            ..
+        } = &event
+        {
+            if method.ends_with("/outputDelta") {
+                // Different commands and warnings can interleave before a line is complete.
+                if let Some(index) = self.auxiliary_outputs.iter().position(|pending| {
+                    pending.item_id() == event.item_id()
+                        && matches!(pending, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == method)
+                }) {
+                    let mut pending = self.auxiliary_outputs.remove(index);
+                    pending.push_body(event.body());
+                    event = pending;
+                }
+                let Some(end) = event.body().rfind('\n') else {
+                    self.auxiliary_outputs.push(event);
+                    return Ok(());
+                };
+                if end + 1 < event.body().len() {
+                    let tail = event.body_mut().split_off(end + 1);
+                    self.auxiliary_outputs
+                        .push(event.metadata().into_event(tail));
+                }
+            } else if method.ends_with("/completed") {
+                while let Some(index) = self
+                    .auxiliary_outputs
+                    .iter()
+                    .position(|pending| pending.item_id() == event.item_id())
+                {
+                    store.append_auxiliary_event(
+                        execution,
+                        request,
+                        &self.auxiliary_outputs.remove(index),
+                    )?;
+                }
+            }
+        }
+        store.append_auxiliary_event(execution, request, &event)
+    }
+
+    pub(crate) fn flush_auxiliary(
+        &mut self,
+        store: &super::ArtifactStore,
+        execution: &super::StepExecutionRecord,
+        request: super::TranscriptRequest,
+    ) -> Result<()> {
+        for output in self.auxiliary_outputs.drain(..) {
+            store.append_auxiliary_event(execution, request, &output)?;
+        }
+        self.flush_agent(store, execution, request, true)
+    }
+
+    fn flush_agent(
+        &mut self,
+        store: &super::ArtifactStore,
+        execution: &super::StepExecutionRecord,
+        request: super::TranscriptRequest,
+        finished: bool,
+    ) -> Result<()> {
+        let opening_fence = |prefix: &str| {
+            let prefix = prefix.trim_end();
+            let before = prefix
+                .strip_suffix("```json")
+                .or_else(|| prefix.strip_suffix("```"))?;
+            let inside = self.auxiliary_in_fence ^ (before.matches("```").count() % 2 == 1);
+            (!inside).then_some(before.len())
+        };
+        let text = &self.auxiliary_agent;
+        for (start, _) in text.match_indices('{') {
+            let rest = text[start + 1..].trim_start();
+            if !finished && rest.is_empty() {
+                return Ok(());
+            }
+            // The first key can be unexpected or only partially delivered.
+            // Keep ordinary braces in examples such as {name} or fn main() {}.
+            let empty_object = (rest.is_empty() || rest.starts_with('}'))
+                && text[..start]
+                    .rsplit('\n')
+                    .next()
+                    .is_none_or(|line| line.trim().is_empty());
+            if rest.starts_with('"') || empty_object {
+                let start = opening_fence(&text[..start]).unwrap_or(start);
+                self.auxiliary_agent.truncate(start);
+                self.auxiliary_envelope = true;
+                break;
+            }
+        }
+        if !finished && !self.auxiliary_envelope && opening_fence(&self.auxiliary_agent).is_some() {
+            return Ok(());
+        }
+        let body = std::mem::take(&mut self.auxiliary_agent);
+        self.auxiliary_in_fence ^= body.matches("```").count() % 2 == 1;
+        if !body.trim().is_empty() {
+            store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(body))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_semantic_seen(&mut self) {
         self.semantic_seen = true;
         self.semantic_stream_seen = true;
@@ -872,6 +1054,165 @@ mod tests {
     use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
 
     use super::*;
+
+    #[test]
+    fn auxiliary_transcript_redacts_nested_credentials_and_command_lines() {
+        let event = TranscriptEvent::tool_call(
+            "fetch",
+            None,
+            json!({
+                "headers": [{"Authorization": "private-header", "Accept": "text/plain"}],
+                "apiKey": "private-key",
+                "accessToken": "private-token",
+                "tokenCount": 10,
+                "args": ["--apiKey", "private-arg", "--verbose"]
+            }),
+            "fetch",
+        );
+        let saved = encode_transcript_event(&event.redacted()).unwrap();
+        assert!(!saved.contains("private"));
+        let events = decode_transcript_events(&saved).unwrap().unwrap();
+        let params = events[0].metadata().params.unwrap();
+        assert_eq!(params["headers"][0]["Authorization"], "[REDACTED]");
+        assert_eq!(params["headers"][0]["Accept"], "text/plain");
+        assert_eq!(params["tokenCount"], 10);
+        assert_eq!(params["args"][2], "--verbose");
+
+        let lines = "run --password private-value\nsafe output\n";
+        for event in [
+            TranscriptEvent::agent(lines),
+            TranscriptEvent::tool_output(None, None, lines),
+        ] {
+            assert_eq!(
+                event.redacted().body(),
+                "run --password [REDACTED]\nsafe output\n"
+            );
+        }
+    }
+
+    #[test]
+    fn auxiliary_transcript_omits_unexpected_and_interrupted_response_objects() {
+        use crate::artifacts::{ArtifactStore, TaskKind, TaskMetadata, TranscriptRequest};
+        let (_dir, root) = crate::test_support::temp_utf8_dir();
+        let mut task = TaskMetadata::new("plan", root.clone(), None, TaskKind::Workflow, 1);
+        task.record_step_execution_start("plan", 1, time::OffsetDateTime::UNIX_EPOCH);
+        let store = ArtifactStore::create(&root, &task).unwrap();
+        let execution = &task.step_executions[0];
+        for (request, response) in [
+            (
+                TranscriptRequest::Explain {
+                    number: 1,
+                    request_id: uuid::Uuid::new_v4(),
+                },
+                "{\"unexpected\":1,\"overview\":\"raw\"}\n",
+            ),
+            (
+                TranscriptRequest::Classification { invocation: 1 },
+                "```json\n{\n  \"diff",
+            ),
+        ] {
+            let mut capture = TranscriptStreamCapture::default();
+            for body in ["Checking {name}. ", response] {
+                capture
+                    .auxiliary_activity(&store, execution, request, TranscriptEvent::agent(body))
+                    .unwrap();
+            }
+            capture.flush_auxiliary(&store, execution, request).unwrap();
+            let path = store
+                .root()
+                .join(&execution.execution_dir)
+                .join(request.filename());
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert_eq!(visible_transcript_text(&saved).trim(), "Checking {name}.");
+        }
+    }
+
+    #[test]
+    fn auxiliary_transcript_redacts_split_output_and_arguments_and_keeps_commentary() {
+        use crate::artifacts::{ArtifactStore, TaskKind, TaskMetadata, TranscriptRequest};
+        let (_dir, root) = crate::test_support::temp_utf8_dir();
+        let mut task = TaskMetadata::new("plan", root.clone(), None, TaskKind::Workflow, 1);
+        task.record_step_execution_start("plan", 1, time::OffsetDateTime::UNIX_EPOCH);
+        let store = ArtifactStore::create(&root, &task).unwrap();
+        let execution = &task.step_executions[0];
+        let request = TranscriptRequest::Classification { invocation: 1 };
+        let path = store
+            .root()
+            .join(&execution.execution_dir)
+            .join(request.filename());
+        let mut capture = TranscriptStreamCapture::default();
+        let mut send = |event| {
+            capture
+                .auxiliary_activity(&store, execution, request, event)
+                .unwrap()
+        };
+        let delta = |id: &str, text: &str| {
+            TranscriptEvent::tool_output(
+                Some("item/commandExecution/outputDelta".into()),
+                None,
+                text,
+            )
+            .with_item_id(Some(id.into()))
+        };
+        send(
+            TranscriptEvent::tool_call(
+                "requestApproval",
+                None,
+                json!({"item":{"command":["run","--password","private argument","--verbose"]}}),
+                "",
+            )
+            .with_command(Some("run --password 'private argument' --verbose".into())),
+        );
+        send(delta("a", "visible line\npass"));
+        send(delta("b", "API_KEY="));
+        send(delta("a", "word=private"));
+        let live = std::fs::read_to_string(&path).unwrap();
+        assert!(live.contains("visible line") && live.contains("verbose"));
+        assert!(!live.contains("private"));
+        send(delta("a", "value_end\n"));
+        send(delta("b", "private_tail"));
+        send(TranscriptEvent::agent("Checking password="));
+        send(TranscriptEvent::tool_output(None, None, "warning\n"));
+        send(TranscriptEvent::agent("private-agent\n"));
+        send(TranscriptEvent::agent("run --pass"));
+        send(TranscriptEvent::tool_call("inspect", None, json!({}), ""));
+        send(TranscriptEvent::agent("word private-command\n"));
+        let live = std::fs::read_to_string(&path).unwrap();
+        assert!(live.contains("Checking password=[REDACTED]"));
+        assert!(live.contains("run --password [REDACTED]"));
+        assert!(!live.contains("private"));
+        send(TranscriptEvent::agent(
+            "Use {name} in this example:\n```rust\nfn main() {",
+        ));
+        send(TranscriptEvent::agent("}\n```\n"));
+        send(TranscriptEvent::agent("Still working.\n```json\n{\n"));
+        send(TranscriptEvent::agent("\"rea"));
+        send(TranscriptEvent::tool_output(
+            Some("warning".into()),
+            None,
+            "notice",
+        ));
+        send(TranscriptEvent::agent("son\":\"raw"));
+        send(TranscriptEvent::tool_output(
+            Some("warning".into()),
+            None,
+            "notice",
+        ));
+        send(TranscriptEvent::agent(" envelope\"}\n```"));
+        capture.flush_auxiliary(&store, execution, request).unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(!saved.contains("private") && !saved.contains("value_end"));
+        assert!(
+            !saved.contains("raw") && !saved.contains("envelope") && !saved.contains("```json")
+        );
+        let events = decode_transcript_events(&saved).unwrap().unwrap();
+        let text: String = events.iter().map(TranscriptEvent::body).collect();
+        assert!(text.contains("password=[REDACTED]") && text.contains("API_KEY=[REDACTED]"));
+        assert!(text.contains("Use {name} in this example:\n```rust\nfn main() {}\n```\n"));
+        assert!(text.contains("Still working."));
+        assert_eq!(text.matches("notice").count(), 2);
+    }
+
     #[test]
     fn transcript_v3_marker_round_trips_readable_semantic_events() {
         let event = TranscriptEvent::tool_call(

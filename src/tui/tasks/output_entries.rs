@@ -288,6 +288,32 @@ fn execution_visible_files(
     else {
         return files;
     };
+    let mut auxiliary = Vec::new();
+    for record in &execution.transcripts {
+        let mut label = match record.request {
+            crate::artifacts::TranscriptRequest::Explain { number, .. } => {
+                format!("Explain {number:02}")
+            }
+            crate::artifacts::TranscriptRequest::Classification { .. } => "Classification".into(),
+        };
+        if let Some(notice) = record.status.notice() {
+            label.push_str(&format!(" ({notice})"));
+        }
+        let relative = format!("{}/{}", execution.execution_dir, record.request.filename());
+        if containment
+            .resolve_existing_relative_file(&run.task_dir, Utf8Path::new(&relative), "transcript")
+            .is_ok()
+            && seen.insert(relative.clone())
+        {
+            auxiliary.push((label, relative));
+        }
+    }
+    auxiliary.sort_by_key(|(label, _)| label.starts_with("Classification"));
+    let index = files
+        .iter()
+        .take_while(|(name, _)| matches!(name.as_str(), "prompt.md" | "transcript.md"))
+        .count();
+    files.splice(index..index, auxiliary);
     for relative in &execution.artifact_paths {
         let normalized = relative.replace('\\', "/");
         let Some(file_name) = normalized.rsplit('/').next() else {

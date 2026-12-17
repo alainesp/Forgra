@@ -1011,6 +1011,45 @@ fn earlier_execution_outputs_and_recovery_records_block_mixed_history() {
 }
 
 #[test]
+fn relative_store_validates_main_and_auxiliary_transcripts() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let base = Utf8Path::from_path(temp.path()).unwrap();
+    let relative = Utf8Path::new(base.file_name().unwrap());
+    let mut task = TaskMetadata::new("plan", base.to_owned(), None, TaskKind::Workflow, 1);
+    task.record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+    let request = TranscriptRequest::Classification { invocation: 1 };
+    task.step_executions[0]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request,
+            status: TranscriptStatus::Completed,
+        });
+    let store = ArtifactStore::create(base, &task).unwrap();
+    let execution = &task.step_executions[0];
+    let event = TranscriptEvent::agent("activity");
+    store
+        .append_auxiliary_event(execution, request, &event)
+        .unwrap();
+    ArtifactStore::open(relative, task.id).unwrap();
+    store
+        .append_attempt_transcript_event("plan", 1, &event)
+        .unwrap();
+    ArtifactStore::open(relative, task.id).unwrap();
+    ArtifactStore::open(base, task.id).unwrap();
+
+    let path = store
+        .root()
+        .join(&execution.execution_dir)
+        .join(request.filename());
+    fs::write(path, "<!-- forgra:transcript-v2 00 -->").unwrap();
+    assert!(
+        ArtifactStore::open(relative, task.id)
+            .unwrap_err()
+            .is::<UnsupportedRecord>()
+    );
+}
+
+#[test]
 fn unsupported_transcript_is_preserved_but_quoted_markers_are_text() {
     let (_temp, store) = temp_store();
     let marker = "<!-- forgra:transcript-v2 00 -->";

@@ -2270,7 +2270,7 @@ fn token_mix_values(usage: StepUsageMetrics) -> (u64, u64, u64) {
     )
 }
 
-fn format_tokens(tokens: u64) -> String {
+pub(super) fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {

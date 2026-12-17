@@ -529,7 +529,7 @@ async fn explain_header_fallback_and_retry_restore_the_original_popup() {
     }
     for outcome in [
         super::super::explain::Outcome::Unavailable,
-        super::super::explain::Outcome::Error("Explanation timed out."),
+        super::super::explain::Outcome::TimedOut,
     ] {
         press(&mut app, KeyCode::Char('E'));
         let request = app.explanations[&id].request_id();

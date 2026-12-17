@@ -3791,6 +3791,175 @@ fn task_output_and_cost_views_price_saved_gpt_63_astra_usage() {
 }
 
 #[test]
+fn transcript_usage_is_partitioned_by_execution_request_and_destination() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("plan", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    let mut step = dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::Codex),
+        "gpt-5.3-codex",
+        StepUsageMetrics::default(),
+    );
+    let mut transcripts = Vec::new();
+    for number in 1..=2 {
+        let mut record = super::explain::sample_usage(1, now);
+        record.usage.tokens_written = 100 * u64::from(number);
+        transcripts.push(AuxiliaryTranscript {
+            request: TranscriptRequest::Explain {
+                number,
+                request_id: record.request_id,
+            },
+            status: if number == 1 {
+                TranscriptStatus::Cancelled
+            } else {
+                TranscriptStatus::Running
+            },
+        });
+        step.explanation_usage.push(record);
+    }
+    transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::Classification { invocation: 2 },
+        status: TranscriptStatus::Completed,
+    });
+    metadata.steps = vec![step];
+    metadata.record_step_execution_start("plan", 1, now);
+    let destination = metadata.record_step_execution_start("resolver", 1, now);
+    metadata.step_executions[0].transcripts = transcripts;
+    metadata.step_executions[0]
+        .transcript_routes
+        .push((3, destination));
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let mut audits = Vec::new();
+    for (index, name) in ["plan", "plan_difficulty", "resolver", "plan"]
+        .into_iter()
+        .enumerate()
+    {
+        let usage = StepUsageMetrics {
+            tokens_read: (index as u64 + 1) * 1000,
+            ..Default::default()
+        };
+        let mut audit = dashboard_harness_invocation_audit(
+            name,
+            1,
+            HarnessInvocationStatus::Completed,
+            "gpt-5.3-codex",
+            usage,
+        );
+        audit.invocation_index = index as u32 + 1;
+        audits.push(audit);
+    }
+    audits.push(dashboard_harness_invocation_audit(
+        "plan",
+        5,
+        HarnessInvocationStatus::Failed,
+        "gpt-5.3-codex",
+        StepUsageMetrics::default(),
+    ));
+    store.write_harness_invocations("plan", &audits).unwrap();
+    let execution = &metadata.step_executions[0];
+    store
+        .append_attempt_transcript_event("plan", 1, &TranscriptEvent::agent("Plan activity"))
+        .unwrap();
+    for transcript in &execution.transcripts {
+        store
+            .append_auxiliary_event(
+                execution,
+                transcript.request,
+                &TranscriptEvent::agent("Saved activity"),
+            )
+            .unwrap();
+        store
+            .append_auxiliary_event(
+                execution,
+                transcript.request,
+                &TranscriptEvent::tool_output(
+                    Some("item/started".into()),
+                    Some("command".into()),
+                    "",
+                )
+                .with_item_id(Some("inspect".into()))
+                .with_command(Some("cargo metadata".into()))
+                .with_status(Some("started".into())),
+            )
+            .unwrap();
+    }
+    app.refresh_tasks();
+    let headers = &app.dashboard_task_projections[&metadata.id].transcripts;
+    assert_eq!(headers["01-plan/transcript.md"].tokens.tokens_read, 5000);
+    assert!(
+        headers["01-plan/transcript.md"]
+            .cost
+            .text()
+            .unwrap()
+            .ends_with('+')
+    );
+    assert!(
+        !headers["01-plan/classification-transcript.md"]
+            .cost
+            .is_partial()
+    );
+    assert_eq!(
+        headers["01-plan/classification-transcript.md"]
+            .tokens
+            .tokens_read,
+        2000
+    );
+    assert_eq!(
+        headers["02-resolver/transcript.md"].tokens.tokens_read,
+        3000
+    );
+    assert_eq!(
+        headers["01-plan/explain-01-transcript.md"]
+            .tokens
+            .tokens_written,
+        100
+    );
+    assert_eq!(
+        headers["01-plan/explain-02-transcript.md"]
+            .tokens
+            .tokens_written,
+        200
+    );
+    app.open_task_tab(metadata.id);
+    let tab = app.active_tab_id().unwrap();
+    let entries = app.task_output_state_for_tab(tab).unwrap().entries;
+    let files = task_output_file_labels_and_paths(&entries);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "transcript.md",
+            "Explain 01 (cancelled)",
+            "Explain 02",
+            "Classification"
+        ]
+    );
+    app.activate_task_output_index(tab, 2);
+    let text = render_to_text(&mut app, 200, 28);
+    assert!(
+        text.contains("Explain 01") && text.contains("100 out") && text.contains("Saved activity"),
+        "{text}"
+    );
+    assert!(!app.task_artifact_preview_cache[&tab].has_running_commands);
+    app.activate_task_output_index(tab, 3);
+    let _ = render_to_buffer(&mut app, 200, 28);
+    assert!(app.task_artifact_preview_cache[&tab].has_running_commands);
+    app.activate_task_output_index(tab, 2);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = super::guarded_fs::forbid_io();
+    for width in [200, 120, 200] {
+        let _ = render_to_buffer(&mut app, width, 28);
+    }
+}
+
+#[test]
 fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();
@@ -3831,6 +4000,9 @@ fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     app.refresh_chart_cache();
     let totals = &app.charts.cached_aggregation().unwrap().totals;
     assert_eq!(totals.known_cost_usd, 0.12);
+    let header = &app.dashboard_task_projections[&metadata.id].transcripts["01-ask/transcript.md"];
+    assert_eq!(header.tokens.tokens_read, 80_000);
+    assert_eq!(header.cost.text().as_deref(), Some("~$0.12+"));
     let projected = &app.dashboard_task_projections[&metadata.id].cost;
     assert_eq!(projected.known_usd, 0.12);
     assert_eq!(projected.unpriced_usage.tokens_read, 40_000);
@@ -18959,6 +19131,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -18973,6 +19147,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -18987,6 +19163,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -19001,6 +19179,8 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -19160,6 +19340,8 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     }];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -19174,6 +19356,8 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -21258,6 +21442,58 @@ fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
     assert!(text.find("visible stdout").unwrap() < text.find("visible stderr").unwrap());
     assert!(!text.contains("raw stdout"));
     assert!(!text.contains("raw stderr"));
+}
+
+#[test]
+fn scrolled_artifact_hits_follow_visible_explanations_after_resize() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let (mut run, path) = single_artifact_recent_task(&root, "plan", "plan.md", "Plan");
+    for number in 1..=20 {
+        let request = TranscriptRequest::Explain {
+            number,
+            request_id: uuid::Uuid::new_v4(),
+        };
+        fs::write(path.with_file_name(request.filename()), "").unwrap();
+        run.metadata.step_executions[0]
+            .transcripts
+            .push(AuxiliaryTranscript {
+                request,
+                status: TranscriptStatus::Completed,
+            });
+    }
+    let mut app = test_app(root);
+    let id = run.metadata.id;
+    app.recent_tasks = vec![run];
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    app.activate_task_output_index(tab, 21);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = super::guarded_fs::forbid_io();
+    for height in [16, 40, 16] {
+        let buffer = render_to_buffer(&mut app, 130, height);
+        let hit = app
+            .layout
+            .main_content_hits
+            .iter()
+            .find(|hit| {
+                matches!(hit.kind, MainContentHitKind::TaskOutputArtifact(_))
+                    && buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width)
+                        .contains("Explain 20")
+            })
+            .unwrap();
+        let area = hit.area;
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            area.x,
+            area.y,
+        ));
+        assert_eq!(
+            app.task_output_state_for_tab(tab).unwrap().selected_output,
+            20
+        );
+    }
 }
 
 #[test]
@@ -65928,7 +66164,7 @@ fn cached_codex_limit_snapshot(
     )
 }
 
-fn dashboard_harness_invocation_audit(
+pub(super) fn dashboard_harness_invocation_audit(
     step_id: &str,
     invocation_index: u32,
     status: HarnessInvocationStatus,

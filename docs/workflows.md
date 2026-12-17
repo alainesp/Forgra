@@ -104,6 +104,12 @@ Unregistered workflow IDs and retired planner metadata are unsupported. Hidden a
 
 Structured schemas are normalized once when a structured step or direct contract is built: local references are inlined, unsupported annotations/defaults are removed, every object is closed, every property is required, and optional values are represented by required nullable keys. Every adapter receives that identical schema, and Forgra validates the response with it before typed parsing and semantic validation. One repair attempt is allowed; it repeats the authoritative objective and includes a bounded head/tail excerpt of the rejected output as untrusted evidence. Markdown output must be non-empty.
 
+### Execution transcripts
+
+Each eligible workflow Explain request gets a readable v3 file such as `explain-01-transcript.md` alongside the execution’s `transcript.md`. Numbering starts again for each execution. Plan classification writes `classification-transcript.md`. The files retain redacted activity, validated results and failure notices. A cancelled or timed-out request can still report usage during shutdown.
+
+Execution metadata links explanations by request UUID and classification by invocation index. Separately routed conflict resolution records the destination execution. Remaining invocations belong to the main transcript. These assignments only affect the Artifacts header. Step totals still include all requests. Older tasks retain their original files and show usage where it can be attributed without reconstructing conversations.
+
 ### Plan difficulty
 
 After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. The advisory rating leaves Implement and Review routing unchanged.

@@ -1,6 +1,67 @@
 use super::*;
 use crate::artifacts::{Difficulty, PlanClassification as Progress};
 
+use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+
+pub(super) fn start(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    invocation: u32,
+) -> Result<()> {
+    set_progress(metadata, Progress::Submitted)?;
+    let execution = metadata
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|e| e.step_id == "plan")
+        .context("missing Plan execution")?;
+    let request = TranscriptRequest::Classification { invocation };
+    execution.transcripts.push(AuxiliaryTranscript {
+        request,
+        status: TranscriptStatus::Running,
+    });
+    store.append_auxiliary_event(
+        execution,
+        request,
+        &TranscriptEvent::agent("Classify plan.md\n"),
+    )
+}
+
+fn finish_transcript(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    capture: &mut TranscriptStreamCapture,
+    status: TranscriptStatus,
+    result: Option<&Progress>,
+) -> Result<()> {
+    let execution = metadata
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|e| e.step_id == "plan")
+        .context("missing Plan execution")?;
+    let Some(record) = execution.transcripts.iter_mut().find(|t| {
+        matches!(t.request, TranscriptRequest::Classification { .. })
+            && t.status == TranscriptStatus::Running
+    }) else {
+        return Ok(());
+    };
+    record.status = status;
+    let request = record.request;
+    capture.flush_auxiliary(store, execution, request)?;
+    let text = match result {
+        Some(Progress::Classified { difficulty, reason }) => {
+            format!("\n{difficulty:?} difficulty\n\n{reason}\n")
+        }
+        _ => format!(
+            "\nClassification {}.\n",
+            status.notice().unwrap_or("failed")
+        ),
+    };
+    store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(text))?;
+    store.write_runtime_metadata_preserving_user_fields(metadata)
+}
+
 const PROMPT: &str = "workflow.plan_implement_review.difficulty";
 pub(super) use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as INVOCATION;
 
@@ -154,9 +215,18 @@ impl TaskRunner {
         let progress = execution.difficulty.clone().unwrap_or(Progress::Pending);
         let result = match progress {
             Progress::Classified { .. } | Progress::Skipped { .. } => progress,
-            Progress::Submitted => Progress::Skipped {
-                warning: "Difficulty unavailable because submission was interrupted.".into(),
-            },
+            Progress::Submitted => {
+                finish_transcript(
+                    store,
+                    metadata,
+                    &mut Default::default(),
+                    TranscriptStatus::Interrupted,
+                    None,
+                )?;
+                Progress::Skipped {
+                    warning: "Difficulty unavailable because submission was interrupted.".into(),
+                }
+            }
             Progress::Pending => {
                 if control.cancellation_token.is_cancelled() {
                     bail!("cancelled before difficulty classification");
@@ -205,7 +275,7 @@ impl TaskRunner {
                     options: profile,
                     execution,
                 };
-                let mut capture = transcript_stream_capture_for_attempt(store, "plan", attempt)?;
+                let mut capture = TranscriptStreamCapture::default();
                 let guard = read_only_worktree_snapshot(step, worktree)?;
                 let response = self
                     .execute_audited_harness_request(
@@ -229,6 +299,13 @@ impl TaskRunner {
                     "Plan difficulty",
                     &capture,
                 )? {
+                    finish_transcript(
+                        store,
+                        metadata,
+                        &mut capture,
+                        TranscriptStatus::Failed,
+                        None,
+                    )?;
                     // A safety violation requires a fresh execution.
                     metadata
                         .step_executions
@@ -241,17 +318,40 @@ impl TaskRunner {
                     return Ok(disposition);
                 }
                 if control.cancellation_token.is_cancelled() {
+                    finish_transcript(
+                        store,
+                        metadata,
+                        &mut capture,
+                        TranscriptStatus::Cancelled,
+                        None,
+                    )?;
                     bail!("cancelled during difficulty classification");
                 }
-                match response {
+                let timed_out = response.as_ref().is_err_and(|error| {
+                    let text = format!("{error:#}").to_lowercase();
+                    text.contains("timed out") || text.contains("timeout")
+                });
+                let result = match response {
                     Ok(response) => classify_response(response).unwrap_or_else(|_| Progress::Skipped {
                         warning: "Difficulty unavailable because the classifier returned an invalid response.".into(),
                     }),
                     Err(error) if error.is::<ProviderError>() && !is_user_abort_error(&error.to_string()) => Progress::Skipped {
                         warning: "Difficulty unavailable because the classifier request failed.".into(),
                     },
-                    Err(error) => return Err(error),
-                }
+                    Err(error) => {
+                        finish_transcript(store, metadata, &mut capture, TranscriptStatus::Failed, None)?;
+                        return Err(error);
+                    }
+                };
+                let status = if matches!(result, Progress::Classified { .. }) {
+                    TranscriptStatus::Completed
+                } else if timed_out {
+                    TranscriptStatus::TimedOut
+                } else {
+                    TranscriptStatus::Failed
+                };
+                finish_transcript(store, metadata, &mut capture, status, Some(&result))?;
+                result
             }
         };
         if let Progress::Skipped { warning } = &result {

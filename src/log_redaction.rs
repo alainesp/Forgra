@@ -5,15 +5,6 @@ use regex::{Captures, Regex};
 const REDACTED: &str = "[REDACTED]";
 const SENSITIVE_KEY_PATTERN: &str =
     r"(?:AUTH[-_]?TOKEN|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|API[-_]?KEY|PASSWORD|SECRET|TOKEN)";
-const SECRET_NAME_SUFFIXES: &[&str] = &[
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "API_KEY",
-    "ACCESS_KEY",
-    "PRIVATE_KEY",
-    "AUTH_TOKEN",
-];
 
 pub(crate) fn initialize_redaction_patterns() {
     let _ = url_userinfo_regex();
@@ -21,6 +12,8 @@ pub(crate) fn initialize_redaction_patterns() {
     let _ = bearer_basic_regex();
     let _ = secret_option_value_regex();
     let _ = command_secret_option_prefix_regex();
+    let _ = secret_key_name_regex();
+    let _ = transcript_secret_option_regex();
     let _ = secret_key_quoted_value_regex();
     let _ = secret_key_unquoted_value_regex();
     let _ = provider_token_regex();
@@ -53,16 +46,29 @@ pub(crate) fn redact_command_args(args: &[String]) -> Vec<String> {
         }
 
         redact_next = is_secret_option_name(arg);
-        let mut display = redact_secrets(arg);
-        if let Some(prefix) = command_secret_option_prefix_regex().find(&display) {
-            // A value can contain spaces or embedded shell syntax, so redact
-            // through the end of this argument before quoting it for display.
-            display.replace_range(prefix.end().., REDACTED);
-        }
-        redacted.push(display);
+        redacted.push(redact_command_text(arg));
     }
 
     redacted
+}
+
+pub(crate) fn redact_command_text(text: &str) -> String {
+    let mut display = redact_secrets(text);
+    if let Some(prefix) = command_secret_option_prefix_regex().find(&display) {
+        // A value can contain spaces or embedded shell syntax, so redact
+        // through the end of this argument before quoting it for display.
+        display.replace_range(prefix.end().., REDACTED);
+    }
+    display
+}
+
+pub(crate) fn redact_transcript_text(text: &str) -> String {
+    // A transcript body may contain many unrelated lines after the command.
+    transcript_secret_option_regex()
+        .replace_all(&redact_secrets(text), |captures: &Captures<'_>| {
+            format!("{}{}", &captures[1], REDACTED)
+        })
+        .into_owned()
 }
 
 fn replace_url_userinfo(text: &str) -> String {
@@ -183,21 +189,15 @@ fn is_secret_option_name(arg: &str) -> bool {
     is_secret_key_name(arg.trim_start_matches('-'))
 }
 
-fn is_secret_key_name(name: &str) -> bool {
-    let normalized = name
-        .trim_matches(|ch| ch == '"' || ch == '\'')
-        .replace('-', "_")
-        .to_ascii_uppercase();
-    SECRET_NAME_SUFFIXES
-        .iter()
-        .any(|suffix| matches_secret_name_suffix(&normalized, suffix))
+pub(crate) fn is_secret_key_name(name: &str) -> bool {
+    secret_key_name_regex().is_match(name.trim_matches(['"', '\'']))
 }
 
-fn matches_secret_name_suffix(normalized: &str, suffix: &str) -> bool {
-    normalized == suffix
-        || normalized
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| prefix.ends_with('_'))
+fn secret_key_name_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(&format!("(?i)(?:{SENSITIVE_KEY_PATTERN}|AUTHORIZATION)$")).expect("valid regex")
+    })
 }
 
 fn url_userinfo_regex() -> &'static Regex {
@@ -236,6 +236,17 @@ fn command_secret_option_prefix_regex() -> &'static Regex {
         Regex::new(&format!(
             r#"(?i)(?:^|[^A-Za-z0-9_.-])-{{1,2}}[A-Za-z0-9_.-]*{}["']?(?:[:=]|\s+)"#,
             SENSITIVE_KEY_PATTERN
+        ))
+        .expect("valid regex")
+    })
+}
+
+fn transcript_secret_option_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(&format!(
+            r"({})[^\r\n]*",
+            command_secret_option_prefix_regex().as_str()
         ))
         .expect("valid regex")
     })

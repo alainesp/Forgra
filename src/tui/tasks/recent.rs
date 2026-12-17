@@ -155,12 +155,51 @@ fn recover_orphaned_running_tasks(
                 Err(error) => tracing::warn!("Cannot recover Ask chat for {task_dir}: {error:#}"),
             }
         }
-        if metadata.status == TaskStatus::Running && !active_task_ids.contains(&metadata.id) {
+        let unfinished = metadata.step_executions.iter().any(|execution| {
+            execution
+                .transcripts
+                .iter()
+                .any(|record| record.status == crate::artifacts::TranscriptStatus::Running)
+        });
+        if (metadata.status == TaskStatus::Running || unfinished)
+            && !active_task_ids.contains(&metadata.id)
+        {
             let store = ArtifactStore::open(base, metadata.id)?;
             let Some(_owner) = store.try_acquire_execution_lock()? else {
                 continue;
             };
+            if unfinished {
+                store.mutate_current_metadata(|metadata| {
+                    use crate::artifacts::{TranscriptRequest, TranscriptStatus};
+                    let mut changed = false;
+                    for execution in &mut metadata.step_executions {
+                        for index in 0..execution.transcripts.len() {
+                            let record = &execution.transcripts[index];
+                            if record.status != TranscriptStatus::Running {
+                                continue;
+                            }
+                            let name = match record.request {
+                                TranscriptRequest::Explain { .. } => "Explanation",
+                                TranscriptRequest::Classification { .. } => "Classification",
+                            };
+                            store.append_auxiliary_event(
+                                execution,
+                                record.request,
+                                &crate::artifacts::TranscriptEvent::agent(format!(
+                                    "\n{name} interrupted.\n"
+                                )),
+                            )?;
+                            execution.transcripts[index].status = TranscriptStatus::Interrupted;
+                            changed = true;
+                        }
+                    }
+                    Ok(changed)
+                })?;
+            }
             let mut metadata = store.read_metadata()?;
+            if metadata.status != TaskStatus::Running {
+                continue;
+            }
             crate::user_questions::reconcile_queued_user_question(&store, &mut metadata)?;
             if metadata.status != TaskStatus::Running {
                 continue;

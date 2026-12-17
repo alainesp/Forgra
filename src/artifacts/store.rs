@@ -908,7 +908,6 @@ impl ArtifactStore {
         attempt: u32,
         events: impl IntoIterator<Item = impl std::borrow::Borrow<TranscriptEvent>>,
     ) -> Result<u64> {
-        use std::io::Write;
         let mut batch = String::new();
         for event in events {
             batch.push_str(&encode_transcript_event(event.borrow())?);
@@ -919,6 +918,31 @@ impl ArtifactStore {
         let path = self
             .acquire_execution_for_write(step_id, Some(attempt))?
             .transcript_path();
+        self.append_encoded(path, &batch)
+    }
+
+    pub(crate) fn append_auxiliary_event(
+        &self,
+        execution: &StepExecutionRecord,
+        request: TranscriptRequest,
+        event: &TranscriptEvent,
+    ) -> Result<()> {
+        let relative = Utf8Path::new(&execution.execution_dir).join(request.filename());
+        let path = crate::path_containment::ContainmentRoots::from_existing_dirs([(
+            self.root(),
+            "task directory",
+        )])?
+        .resolve_exact_relative_or_missing(
+            self.root(),
+            &relative,
+            "auxiliary transcript",
+        )?;
+        self.append_encoded(path, &encode_transcript_event(&event.redacted())?)?;
+        Ok(())
+    }
+
+    fn append_encoded(&self, path: Utf8PathBuf, batch: &str) -> Result<u64> {
+        use std::io::Write;
         ensure_parent_dir(path.as_std_path())?;
         let mut writes = self
             .transcript_writes
@@ -1742,8 +1766,20 @@ impl ArtifactStore {
                         read_json::<crate::workflows::types::RunTestsResult>(path)?;
                         continue;
                     }
-                    "transcript.md" => {
-                        super::transcript::validate_transcript_file(&File::open(path)?, path)?;
+                    name if name == "transcript.md"
+                        || execution.is_some_and(|e| {
+                            e.transcripts.iter().any(|t| t.request.filename() == name)
+                        }) =>
+                    {
+                        let file = crate::path_containment::ContainmentRoots::from_existing_dirs(
+                            [(self.root(), "task directory")],
+                        )?
+                        .resolve_existing_relative_file(
+                            &dir,
+                            Utf8Path::new(name),
+                            "transcript",
+                        )?;
+                        super::transcript::validate_transcript_file(&File::open(file)?, path)?;
                         continue;
                     }
                     "output.json" => {
@@ -1941,6 +1977,20 @@ fn update_step_pointer(
 }
 
 fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: TaskMetadata) {
+    for execution in &mut metadata.step_executions {
+        if let Some(previous) = current.execution(execution.sequence) {
+            execution
+                .transcripts
+                .retain(|t| !matches!(t.request, TranscriptRequest::Explain { .. }));
+            execution.transcripts.extend(
+                previous
+                    .transcripts
+                    .iter()
+                    .filter(|t| matches!(t.request, TranscriptRequest::Explain { .. }))
+                    .cloned(),
+            );
+        }
+    }
     for previous in current.steps {
         if let Ok(step) = metadata.step_mut(&previous.id) {
             step.explanation_usage = previous.explanation_usage;

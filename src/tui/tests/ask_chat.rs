@@ -332,7 +332,34 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     assert!(matches!(active_tab_kind(&app), Some(MainTabKind::Task(_))));
     assert_eq!(app.composer.prompt, "unsent draft");
     assert_eq!(app.composer.image_attachments.len(), 1);
-    render_to_buffer(&mut app, 100, 24);
+    let output = app.active_tab_id().unwrap();
+    let state = app.task_output_state_for_tab(output).unwrap();
+    let index = state.entries.iter().position(|entry| matches!(entry, crate::tui::TaskOutputEntry::File { label, .. } if label == "transcript.md")).unwrap();
+    app.activate_task_output_index(output, index);
+    let usage = app
+        .dashboard_task_projections
+        .get_mut(&id)
+        .unwrap()
+        .transcripts
+        .entry("01-ask/transcript.md".into())
+        .or_default();
+    usage.tokens.tokens_read = 10200;
+    usage.tokens.tokens_written = 2300;
+    usage.tokens.tokens_cached = 8000;
+    for mode in [IconMode::Ascii, IconMode::Unicode] {
+        app.icon_mode = mode;
+        for width in [320, 150, 320] {
+            let text = render_to_text(&mut app, width, 24);
+            let copy = task_output_action_hit(&app, TaskOutputAction::CopySelectedArtifactFile);
+            let action = task_output_action_hit(&app, TaskOutputAction::Continue);
+            assert!(action.area.right() < copy.area.x);
+            if width == 150 {
+                assert!(text.contains("12.5k tokens"), "{text}");
+            } else {
+                assert!(text.contains("10.2k in · 2.3k out · 8.0k cached"), "{text}");
+            }
+        }
+    }
     let hit = task_output_action_hit(&app, TaskOutputAction::Continue);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),

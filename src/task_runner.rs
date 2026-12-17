@@ -1415,7 +1415,7 @@ fn begin_harness_invocation_audit(
         idle_recovery_notes: Vec::new(),
     };
     if request.step_id == difficulty::INVOCATION {
-        difficulty::set_progress(metadata, crate::artifacts::PlanClassification::Submitted)?;
+        difficulty::start(store, metadata, invocation_index)?;
     }
     invocations.push(audit.clone());
     persist_harness_invocation_audit(store, metadata, parent_step_id, &invocations, &audit)?;
@@ -1593,6 +1593,26 @@ fn record_harness_invocation_event(
         usage_persisted,
     )? {
         return Ok(());
+    }
+    if invocation_step_id == difficulty::INVOCATION {
+        match event {
+            HarnessStreamEvent::SemanticTranscript { event, .. } => {
+                let execution = metadata
+                    .latest_step_execution("plan")
+                    .context("missing Plan")?;
+                stream_capture.auxiliary_activity(
+                    store,
+                    execution,
+                    crate::artifacts::TranscriptRequest::Classification {
+                        invocation: invocation_index,
+                    },
+                    event,
+                )?;
+                return Ok(());
+            }
+            HarnessStreamEvent::Stdout { .. } | HarnessStreamEvent::Stderr { .. } => return Ok(()),
+            _ => {}
+        }
     }
     record_and_forward_harness_event(
         store,
@@ -5248,6 +5268,21 @@ impl TaskRunner {
         let worktree = request.execution.workspace.workspace_writable_root.clone();
         let invocation_index =
             begin_harness_invocation_audit(store, metadata, parent_step_id, &request)?;
+        if transcript_step_id != parent_step_id {
+            let destination = metadata
+                .step_execution(transcript_step_id, transcript_attempt)
+                .context("missing transcript destination")?
+                .sequence;
+            metadata
+                .step_executions
+                .iter_mut()
+                .rev()
+                .find(|e| e.step_id == parent_step_id)
+                .context("missing invocation owner")?
+                .transcript_routes
+                .push((invocation_index, destination));
+            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        }
         let _live_usage = register_live_acp_usage(
             control,
             metadata,
@@ -16286,6 +16321,22 @@ mod tests {
         assert!(plan.total_elapsed_ms(OffsetDateTime::now_utc()) < 3_600_000);
         assert_eq!(plan.started_at, Some(execution.started_at));
         assert_eq!(plan.completed_at, execution.completed_at);
+        let source = fs::read_to_string(
+            store
+                .root()
+                .join(&execution.execution_dir)
+                .join("classification-transcript.md"),
+        )
+        .unwrap();
+        let text = decoded_transcript_text(&source);
+        assert!(text.contains("Classify plan.md"));
+        assert_eq!(text.matches("Preserving the plan").count(), 1);
+        assert!(!text.contains("\"difficulty\""));
+        assert!(
+            !fs::read_to_string(store.step_transcript_path("plan"))
+                .unwrap()
+                .contains("Preserving the plan")
+        );
         let original = execution.difficulty.clone().unwrap();
         for state in [original, PlanClassification::Submitted] {
             store.remove_question("plan").unwrap();
@@ -16386,6 +16437,17 @@ mod tests {
             let audits = store.read_harness_invocations("plan").unwrap();
             assert_eq!(audits.len() as u64, revision * 2);
             for (execution, pair) in metadata.step_executions.iter().zip(audits.chunks_exact(2)) {
+                assert_eq!(execution.transcripts.len(), 1);
+                assert_eq!(
+                    execution.transcripts[0].request,
+                    crate::artifacts::TranscriptRequest::Classification {
+                        invocation: pair[1].invocation_index
+                    }
+                );
+                assert_eq!(
+                    execution.transcripts[0].status,
+                    crate::artifacts::TranscriptStatus::Failed
+                );
                 assert!(execution.started_at <= pair[0].started_at);
                 assert!(pair[0].completed_at.unwrap() <= pair[1].started_at);
                 assert!(pair[1].completed_at.unwrap() <= execution.completed_at.unwrap());

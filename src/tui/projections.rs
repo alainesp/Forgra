@@ -233,7 +233,37 @@ struct DashboardInvocationCost {
 }
 
 #[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct TranscriptUsage {
+    pub(super) tokens: crate::artifacts::StepUsageMetrics,
+    pub(super) cost: task_cost::UsageCostResult,
+}
+
+impl TranscriptUsage {
+    fn add(
+        &mut self,
+        mut usage: crate::artifacts::StepUsageMetrics,
+        records: &[crate::artifacts::RequestUsageRecord],
+        cost: Option<task_cost::UsageCostResult>,
+    ) {
+        if !task_cost::token_usage_present(usage) {
+            for record in records {
+                usage.saturating_add_assign(record.usage());
+            }
+        }
+        if task_cost::token_usage_present(usage)
+            || records.iter().any(|r| r.reported_turn_usd.is_some())
+        {
+            self.tokens.saturating_add_assign(usage);
+            self.cost.merge_invocation(cost);
+        } else {
+            self.cost.merge_invocation(None);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
+    pub(super) transcripts: BTreeMap<String, TranscriptUsage>,
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
     pub(in crate::tui) step_quota_models: BTreeMap<String, QuotaModel>,
     pub(in crate::tui) live_quota_keys: BTreeMap<String, InvocationKey>,
@@ -526,6 +556,28 @@ fn load_dashboard_task_projection(
     {
         #[cfg(all(test, feature = "tui-harness-tests"))]
         DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        for transcript in &execution.transcripts {
+            if let crate::artifacts::TranscriptRequest::Explain { request_id, .. } =
+                transcript.request
+                && let Some(record) = task
+                    .metadata
+                    .steps
+                    .iter()
+                    .flat_map(|step| &step.explanation_usage)
+                    .find(|r| r.request_id == request_id)
+            {
+                let path = format!(
+                    "{}/{}",
+                    execution.execution_dir,
+                    transcript.request.filename()
+                );
+                projection.transcripts.entry(path).or_default().add(
+                    record.usage,
+                    &record.request_usage,
+                    explanation_cost(record, period),
+                );
+            }
+        }
         // A new execution supersedes the prior attempt even before its audit exists.
         projection.step_quota_models.remove(&execution.step_id);
         projection.live_quota_keys.remove(&execution.step_id);
@@ -586,6 +638,21 @@ fn load_dashboard_task_projection(
             }
             let cost =
                 estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);
+            let destination = task.metadata.transcript_destination(
+                execution,
+                invocation.invocation_index,
+                invocation.role,
+                invocation.started_at,
+            );
+            let filename = execution.transcripts.iter()
+                .find(|t| matches!(t.request, crate::artifacts::TranscriptRequest::Classification { invocation: index } if index == invocation.invocation_index))
+                .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename());
+            let path = format!("{}/{filename}", destination.execution_dir);
+            projection.transcripts.entry(path).or_default().add(
+                invocation.usage,
+                &invocation.request_usage,
+                cost.clone(),
+            );
             step.cost.add_invocation(cost.as_ref());
             if active {
                 step.invocations
@@ -626,6 +693,29 @@ fn load_dashboard_task_projection(
                     .add_invocation(explanation_cost(record, period).as_ref());
             }
         } else {
+            // A historical step aggregate is attributable only when there is one destination.
+            let mut executions = task
+                .metadata
+                .step_executions
+                .iter()
+                .filter(|e| e.step_id == step_metadata.id);
+            if let Some(execution) = executions.next()
+                && executions.next().is_none()
+                && execution.transcript_routes.is_empty()
+                && !execution.transcripts.iter().any(|t| {
+                    matches!(
+                        t.request,
+                        crate::artifacts::TranscriptRequest::Classification { .. }
+                    )
+                })
+            {
+                let path = format!("{}/transcript.md", execution.execution_dir);
+                projection.transcripts.entry(path).or_default().add(
+                    task_cost::main_step_usage(step_metadata).unwrap_or_default(),
+                    task_cost::step_request_usage(step_metadata),
+                    task_cost::main_step_cost(step_metadata, period),
+                );
+            }
             step.context_window_compactions = step_metadata.usage.context_window_compactions;
             if (step_metadata.attempts > 0 && step_metadata.harness.is_some())
                 || step_metadata.latest_harness_invocation.is_some()

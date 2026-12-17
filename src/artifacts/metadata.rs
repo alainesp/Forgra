@@ -697,7 +697,58 @@ pub struct AutomationTaskSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AuxiliaryTranscript {
+    pub request: TranscriptRequest,
+    pub status: TranscriptStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptRequest {
+    Explain { number: u32, request_id: Uuid },
+    Classification { invocation: u32 },
+}
+
+impl TranscriptRequest {
+    pub fn filename(self) -> String {
+        match self {
+            Self::Explain { number, .. } => format!("explain-{number:02}-transcript.md"),
+            Self::Classification { .. } => "classification-transcript.md".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Interrupted,
+}
+
+impl TranscriptStatus {
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Running | Self::Completed => None,
+            Self::Failed => Some("failed"),
+            Self::Cancelled => Some("cancelled"),
+            Self::TimedOut => Some("timed out"),
+            Self::Interrupted => Some("interrupted"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcripts: Vec<AuxiliaryTranscript>,
+    /// Invocation index in this execution's audit and destination execution sequence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_routes: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<Box<StepHarnessInvocationSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1106,6 +1157,8 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
+            transcripts: Default::default(),
+            transcript_routes: Default::default(),
             review_effort: None,
             invocation: None,
             difficulty: None,
@@ -1126,7 +1179,34 @@ impl TaskMetadata {
     pub(super) fn validate_execution_identities(&self) -> Result<()> {
         let mut sequences = std::collections::HashSet::new();
         let mut directories = std::collections::HashSet::new();
+        let mut explanations = std::collections::HashSet::new();
         for record in &self.step_executions {
+            let mut filenames = std::collections::HashSet::new();
+            let mut invocations = std::collections::HashSet::new();
+            for transcript in &record.transcripts {
+                let valid = match transcript.request {
+                    TranscriptRequest::Explain { number, request_id } => {
+                        number > 0 && explanations.insert(request_id)
+                    }
+                    TranscriptRequest::Classification { invocation } => {
+                        record.step_id == "plan" && invocation > 0 && invocations.insert(invocation)
+                    }
+                };
+                if !valid || !filenames.insert(transcript.request.filename()) {
+                    bail!("invalid transcript in execution {}", record.sequence);
+                }
+            }
+            for &(invocation, destination) in &record.transcript_routes {
+                if invocation == 0
+                    || !invocations.insert(invocation)
+                    || self.execution(destination).is_none()
+                {
+                    bail!(
+                        "invalid transcript destination in execution {}",
+                        record.sequence
+                    );
+                }
+            }
             if record.sequence == 0 {
                 bail!("execution sequence exhausted");
             }
@@ -1166,6 +1246,36 @@ impl TaskMetadata {
             .iter()
             .rev()
             .find(|record| record.step_id == step_id && record.attempt == attempt)
+    }
+
+    pub(crate) fn transcript_destination<'a>(
+        &'a self,
+        owner: &'a StepExecutionRecord,
+        invocation: u32,
+        role: Option<HarnessRole>,
+        started_at: OffsetDateTime,
+    ) -> &'a StepExecutionRecord {
+        if let Some(destination) = owner
+            .transcript_routes
+            .iter()
+            .find(|(index, _)| *index == invocation)
+            .and_then(|(_, sequence)| self.execution(*sequence))
+        {
+            return destination;
+        }
+        if role != Some(HarnessRole::ConflictResolution) {
+            return owner;
+        }
+        // Before explicit routes, resolver attempts were numbered independently.
+        // A repair can issue multiple invocations within one resolver execution.
+        let resolver = format!("{}_conflict_resolution", owner.step_id);
+        self.step_executions
+            .iter()
+            .filter(|e| e.sequence > owner.sequence)
+            .take_while(|e| e.step_id != owner.step_id)
+            .filter(|e| e.role == role && e.step_id == resolver && e.started_at <= started_at)
+            .max_by_key(|e| e.sequence)
+            .unwrap_or(owner)
     }
 
     pub fn add_step_execution_artifact_path(&mut self, sequence: u32, path: impl Into<String>) {
@@ -1472,6 +1582,8 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
+                    transcripts: Default::default(),
+                    transcript_routes: Default::default(),
                     review_effort: None,
                     invocation: None,
                     difficulty: None,
@@ -1486,6 +1598,8 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
+                    transcripts: Default::default(),
+                    transcript_routes: Default::default(),
                     review_effort: None,
                     invocation: None,
                     difficulty: None,

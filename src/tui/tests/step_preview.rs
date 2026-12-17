@@ -296,7 +296,10 @@ fn narrow_preview_scrolls_and_keeps_both_buttons_inside_popup() {
 #[test]
 fn difficulty_badge_and_dialog_use_cached_metadata() {
     use crate::artifacts::{Difficulty, PlanClassification};
-    for rating in [Difficulty::Low, Difficulty::Medium, Difficulty::High] {
+    for (rating, archived) in [Difficulty::Low, Difficulty::Medium, Difficulty::High]
+        .into_iter()
+        .flat_map(|rating| [(rating, false), (rating, true)])
+    {
         let (_temp, root) = temp_root();
         let (mut app, tx, logs) = test_app_with_channels(root.clone());
         let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Edit");
@@ -304,7 +307,6 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             difficulty: rating,
             reason: "Verify the cache. Exercise restart.".into(),
         });
-        let archived = rating == Difficulty::High;
         let scope = if archived {
             app.dashboard_max_age_hours = 1;
             app.dashboard_max_age_hours_config = Some(1);
@@ -317,10 +319,27 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
         };
         app.recent_tasks = vec![run];
         let stale = seed_modal_dismissal_composer_draft(&mut app, "keep draft");
+        let color = match rating {
+            Difficulty::High => app.palette.error,
+            Difficulty::Medium => app.palette.warning,
+            Difficulty::Low => app.palette.success,
+        };
+        let expected = format!("Difficulty: {rating:?}");
         let _guard = crate::tui::guarded_fs::forbid_io();
         for _ in 0..2 {
-            let text = render_to_text(&mut app, 160, 44);
-            assert!(text.contains(&format!("Difficulty: {rating:?}")), "{text}");
+            let buffer = render_to_buffer(&mut app, 160, 44);
+            let area = main_hit_with_scope(&app, scope, |kind| {
+                matches!(kind, MainContentHitKind::Difficulty(..))
+            })
+            .area;
+            assert_eq!(usize::from(area.width), expected.len());
+            for (i, ch) in expected.chars().enumerate() {
+                let cell = &buffer[(area.x + i as u16, area.y)];
+                let bold = i >= "Difficulty: ".len();
+                assert_eq!(cell.symbol(), ch.to_string());
+                assert_eq!(cell.fg, if bold { color } else { app.palette.text });
+                assert_eq!(cell.modifier.contains(Modifier::BOLD), bold);
+            }
         }
         let hit = main_hit_with_scope(&app, scope, |kind| {
             matches!(kind, MainContentHitKind::Difficulty(..))

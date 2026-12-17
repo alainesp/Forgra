@@ -3869,31 +3869,35 @@ fn difficulty_badge(
     card: Rect,
     rating: crate::artifacts::Difficulty,
     palette: ThemePalette,
-) -> Option<(Rect, Span<'static>)> {
+) -> Option<(Rect, Line<'static>)> {
     use crate::artifacts::Difficulty;
-    let color = match rating {
-        Difficulty::High => palette.error,
-        Difficulty::Medium => palette.warning,
-        Difficulty::Low => palette.success,
+    let (name, color) = match rating {
+        Difficulty::High => ("High", palette.error),
+        Difficulty::Medium => ("Medium", palette.warning),
+        Difficulty::Low => ("Low", palette.success),
     };
     let available = card.width.saturating_sub(2) as usize;
-    let label = [format!("Difficulty: {rating:?}"), format!("{rating:?}")]
-        .into_iter()
-        .find(|text| text.len() <= available && card.height >= 2)?;
-    let width = label.len() as u16;
+    if card.height < 2 || name.len() > available {
+        return None;
+    }
+    let prefix = Span::styled("Difficulty: ", palette.text_style());
+    let value = Span::styled(
+        name,
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    );
+    let label = if prefix.width() + value.width() <= available {
+        Line::from(vec![prefix, value])
+    } else {
+        Line::from(value)
+    };
+    let width = label.width() as u16;
     let area = Rect::new(
         card.x + (card.width - width) / 2,
         card.bottom() - 1,
         width,
         1,
     );
-    Some((
-        area,
-        Span::styled(
-            label,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-    ))
+    Some((area, label))
 }
 
 fn dashboard_progress_label(
@@ -5607,26 +5611,41 @@ mod tests {
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
         let mut card = app.dashboard_cards().remove(0);
         card.aggregate_metadata.agents = 5;
-        for width in 7..100 {
-            let area = Rect::new(1, 0, width, 10);
-            let Some((badge, label)) = difficulty_badge(area, Difficulty::Medium, app.palette)
-            else {
-                assert!(width < 8);
-                continue;
-            };
-            assert_eq!(
-                label.content,
-                if width >= 20 {
-                    "Difficulty: Medium"
-                } else {
-                    "Medium"
+        for theme in crate::tui::config::THEME_INFOS {
+            let palette = (theme.palette)();
+            for (rating, name, color) in [
+                (Difficulty::High, "High", palette.error),
+                (Difficulty::Medium, "Medium", palette.warning),
+                (Difficulty::Low, "Low", palette.success),
+            ] {
+                let prefix = Span::styled("Difficulty: ", palette.text_style());
+                let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+                let value = Span::styled(name, style);
+                let full = Line::from(vec![prefix, value.clone()]);
+                let compact = Line::from(value);
+                let mut saw_progress = false;
+                for width in 0..100 {
+                    let area = Rect::new(1, 0, width, 10);
+                    if usize::from(width) < compact.width() + 2 {
+                        assert!(difficulty_badge(area, rating, palette).is_none());
+                        continue;
+                    }
+                    let (badge, label) = difficulty_badge(area, rating, palette).unwrap();
+                    let expected = if usize::from(width) >= full.width() + 2 {
+                        &full
+                    } else {
+                        &compact
+                    };
+                    assert_eq!(&label, expected);
+                    let w = expected.width() as u16;
+                    assert_eq!(badge, Rect::new(area.x + (width - w) / 2, 9, w, 1));
+                    let space = area.right() - badge.right();
+                    if let Some(progress) = dashboard_progress_label(&card, space + 2, palette) {
+                        assert!(progress.width() < usize::from(space));
+                        saw_progress = true;
+                    }
                 }
-            );
-            assert_eq!(label.style.fg, Some(app.palette.warning));
-            assert!(label.style.add_modifier.contains(Modifier::BOLD));
-            let space = area.right() - badge.right();
-            if let Some(progress) = dashboard_progress_label(&card, space + 2, app.palette) {
-                assert!(progress.width() < usize::from(space));
+                assert!(saw_progress);
             }
         }
     }

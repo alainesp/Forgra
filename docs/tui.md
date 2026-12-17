@@ -335,6 +335,16 @@ Use `/model` in any standalone chat mode or draft to open Model with the current
 
 Start a message with an exact lowercase mode command to switch and send in one step. For example, `/plan inspect routing` sends or queues `inspect routing`. Type `/` after the mode to complete a discovered skill, as in `/review /my-skill inspect routing`. Only an exact skill in that position is invoked. Other trailing text, including slash commands, is sent literally. History keeps the entire successful submission together. Changing mode leaves running and previously queued turns alone.
 
+### Reviewing an interactive plan
+
+After a standalone Plan turn is saved, Forgra offers **Implement this plan?** when you return to the chat. Codex must supply a native plan item or plan stream. Forgra asks Antigravity to wrap its final proposal in `<proposed_plan>...</proposed_plan>` after applying your prompt overrides. Questions, checklists and unmarked replies stay in chat.
+
+Use Up and Down to select an action and Enter to confirm, or click an action. Page Up, Page Down, Home, End and the mouse wheel scroll the Markdown preview. **Add additional details** is selected initially. It focuses the Plan composer without sending anything. Esc dismisses the dialog. Use **Review Proposed Plan** in the command palette to reopen it until you start another turn, switch modes or close the tab. A queued turn replaces the previous proposal when it starts.
+
+With a draft, collapsed paste or attachment, **Plan ready** appears in the composer. You can review the plan, but must empty the composer before implementing. Both implementation actions immediately submit in Default mode with the displayed model, effort and applicable speed. The current session receives `Implement the plan you just proposed.` A clear session uses `/clear` in the same directory with the same provider and sends `Implement the following plan` followed by the complete proposal. The planning session remains on the Dashboard.
+
+A failed startup before sending leaves the implementation prompt editable in Default mode. If you already started another draft, empty the composer and use Ctrl+R to recover the prompt. Check the transcript before retrying uncertain submissions. Forgra never resends them automatically.
+
 Standalone Codex chats use the effort displayed in the composer. Custom workflow effort profiles do not change preset defaults. Each queued reply retains its selection. Plan activates native Plan mode, while Default and Review explicitly leave Plan mode, including on resume. New Ask continuations use the original requested effort or the Ask role default when absent. Existing chats keep their saved settings.
 
 Codex turn records and terminal recovery checkpoints can include `requested_effort` and `effective_effort`. Older records remain readable. A missing or conflicting turn report leaves the effective effort unknown without a warning. A selection outside a known model's advertised list produces a warning and is sent unchanged. A confirmed mismatch produces a warning and keeps the successful response. See the [Codex harness guide](codex-workflow-harness.md) for the turn request and evidence rules.

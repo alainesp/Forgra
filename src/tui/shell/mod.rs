@@ -4,6 +4,8 @@ use super::*;
 mod actions;
 mod input;
 mod progress;
+mod proposal;
+pub(in crate::tui) use proposal::PlanProposal;
 mod render;
 mod tabs;
 

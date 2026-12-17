@@ -85,6 +85,7 @@ pub(super) struct CodexSessionTab {
     pub(super) markdown_log_path: Utf8PathBuf,
     pub(super) jsonl_log_path: Utf8PathBuf,
     pub(super) status: CodexSessionStatus,
+    pub(super) proposal: Option<super::shell::PlanProposal>,
     pub(super) turn_generation: u64,
     pub(super) active_turn_generation: Option<u64>,
     pub(super) active_turn_index: Option<u32>,
@@ -152,6 +153,7 @@ impl CodexSessionTab {
             jsonl_log_path,
             status: CodexSessionStatus::Idle,
             progress: Default::default(),
+            proposal: None,
             turn_generation: 0,
             active_turn_generation: None,
             active_turn_index: None,
@@ -315,6 +317,7 @@ pub(super) enum CodexSessionEvent {
         answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
     },
     Finished {
+        proposal: Option<String>,
         effective_effort: Option<String>,
         turn_index: u32,
         requested_model: Option<String>,
@@ -777,6 +780,7 @@ impl TuiApp {
             tab.markdown_log_path.clone(),
             app_tx.clone(),
         );
+        tab.proposal = None;
         if !options.compact {
             tab.pending_first_send = Some(PendingFirstSend::capture(
                 tab.as_ref().clone(),
@@ -1130,6 +1134,7 @@ impl TuiApp {
                 self.status_message = Some(format!("{harness} session is waiting for input"));
             }
             CodexSessionEvent::Finished {
+                proposal,
                 effective_effort,
                 turn_index,
                 requested_model,
@@ -1203,6 +1208,15 @@ impl TuiApp {
                     }
                 }
                 let next_turn = self.codex_session_tab_mut_by_id(tab_id).and_then(|tab| {
+                    if tab.ask.is_none()
+                        && !tab.detached_by_clear
+                        && !tab.cancellation_token.is_cancelled()
+                        && tab.active_options.as_ref().is_some_and(is_plan_request)
+                    {
+                        tab.proposal = proposal
+                            .filter(|p| !p.trim().is_empty())
+                            .map(|p| super::shell::PlanProposal::new(turn_generation, p));
+                    }
                     finish_active_codex_session_turn(tab);
                     app_tx.and_then(|_| prepare_next_queued_codex_session_turn(tab_id, tab))
                 });
@@ -2352,6 +2366,7 @@ fn begin_codex_session_turn(
     turn_index: Option<u32>,
 ) -> CodexSessionTurnLaunch {
     tab.progress = Default::default();
+    tab.proposal = None;
     tab.turn_generation = tab.turn_generation.saturating_add(1);
     tab.active_turn_generation = Some(tab.turn_generation);
     tab.active_turn_index = turn_index;
@@ -3020,11 +3035,16 @@ impl CodexSessionLogWriter {
     }
 }
 
+fn is_plan_request(options: &InteractiveLaunchOptions) -> bool {
+    options.preset == InteractivePreset::Plan && !options.compact && options.review.is_none()
+}
+
 fn persist_codex_session_terminal_success(
     context: &CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
     usage: StepUsageMetrics,
     request_usage: Vec<RequestUsageRecord>,
+    proposal: Option<String>,
 ) -> Result<CodexSessionEvent> {
     if context.options.compact && usage.context_window_compactions == 0 {
         let event = crate::artifacts::TranscriptEvent::agent("\n\nCompaction unconfirmed\n\n");
@@ -3075,6 +3095,7 @@ fn persist_codex_session_terminal_success(
         )
     })?;
     Ok(CodexSessionEvent::Finished {
+        proposal,
         effective_effort: terminal_result.effective_effort,
         turn_index: context.identity.turn_index,
         requested_model,
@@ -3167,6 +3188,9 @@ async fn wait_for_codex_session_turn(
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let mut answer = context.ask.map(|_| AskAnswer::default());
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
+    let mut plan = (context.ask.is_none() && is_plan_request(context.options))
+        .then(crate::harness_adapters::CodexFinalMessageTracker::default);
+    let mut proposal = None;
     let mut turn_complete = false;
     let mut interrupt = None;
     loop {
@@ -3193,6 +3217,7 @@ async fn wait_for_codex_session_turn(
                 log_writer,
                 usage_tracker.snapshot(),
                 usage_tracker.request_usage(),
+                proposal,
             )?;
             let _ = context.app_tx.send(codex_session_event_message(
                 context.identity,
@@ -3247,10 +3272,17 @@ async fn wait_for_codex_session_turn(
         }
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
-                if params.get("threadId").is_some_and(|id| id != thread_id)
-                    || params.get("turnId").is_some_and(|id| id != turn_id)
+                if ["threadId", "thread_id"]
+                    .iter()
+                    .any(|key| params.get(*key).is_some_and(|id| id != thread_id))
+                    || ["turnId", "turn_id"]
+                        .iter()
+                        .any(|key| params.get(*key).is_some_and(|id| id != turn_id))
                 {
                     continue;
+                }
+                if let Some(plan) = &mut plan {
+                    plan.observe_plan(&method, &params);
                 }
                 if let Some(evidence) = &mut context.evidence {
                     evidence.observe(&method, &params, thread_id, turn_id);
@@ -3345,6 +3377,10 @@ async fn wait_for_codex_session_turn(
                         if let Some(turn) = params.get("turn") {
                             let model = context.options.harness_options.model.as_deref();
                             let requested = codex_session_effort(context.options);
+                            proposal = plan
+                                .take()
+                                .map(|p| p.finish(turn, true))
+                                .filter(|s| !s.is_empty());
                             ensure_codex_session_turn_succeeded(turn)
                                 .map_err(|error| effort::failure(error, model, requested))?;
                             if let Some(note) = context
@@ -4457,7 +4493,7 @@ mod tests {
         };
 
         let event =
-            persist_codex_session_terminal_success(&context, &mut writer, usage, Vec::new())
+            persist_codex_session_terminal_success(&context, &mut writer, usage, Vec::new(), None)
                 .unwrap();
 
         assert!(matches!(
@@ -4540,6 +4576,7 @@ mod tests {
             &mut writer,
             StepUsageMetrics::default(),
             Vec::new(),
+            None,
         )
         .unwrap_err();
 

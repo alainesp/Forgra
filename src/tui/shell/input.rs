@@ -67,6 +67,10 @@ impl TuiApp {
                 }
             }
         }
+        if self.plan_visible() {
+            self.plan_key(key, app_tx)?;
+            return Ok(false);
+        }
         if self.onboarding.is_some() {
             self.clear_transient_overlays();
             self.handle_onboarding_key(key, app_tx)?;
@@ -183,6 +187,9 @@ impl TuiApp {
                     return Ok(());
                 }
             }
+        }
+        if self.plan_visible() {
+            return Ok(());
         }
         if let Some(p) = &mut self.review_picker {
             p.filter(text);
@@ -627,6 +634,10 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if self.plan_visible() && self.select_visible_modal_dialog().is_none() {
+            self.plan_mouse(mouse, app_tx)?;
             return Ok(false);
         }
         if self.review_picker.is_some() && self.select_visible_modal_dialog().is_none() {

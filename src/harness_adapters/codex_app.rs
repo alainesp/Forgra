@@ -4,6 +4,7 @@ use crate::artifacts::StepUsageMetrics;
 use crate::harness_output::BoundedTextTail;
 
 mod messages;
+pub(crate) use messages::CodexFinalMessageTracker;
 mod params;
 mod requests;
 mod turn;

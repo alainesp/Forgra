@@ -235,6 +235,7 @@ pub(super) struct FailedChatInput {
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
     pub(super) queued_review_reset: bool,
+    pub(super) implementation_target: Option<(InteractiveHarness, ComposerTargetConfig)>,
     pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
     pub(super) cursor: usize,
@@ -289,6 +290,7 @@ impl ComposerState {
             cursor: 0,
             selection: None,
             queued_review_reset: false,
+            implementation_target: None,
             failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
             prompt_render_cache: None,
@@ -1421,6 +1423,14 @@ impl TuiApp {
                 );
             }
             ComposerMode::Interactive => {
+                if self.plan_ready() {
+                    push_styled(
+                        &mut spans,
+                        &mut x,
+                        "Plan ready | ",
+                        self.palette.composer_accent_style(),
+                    );
+                }
                 let target_config = self.effective_composer_target_config(
                     self.composer.interactive_harness,
                     self.composer.interactive_preset,
@@ -5464,6 +5474,12 @@ impl TuiApp {
 
     pub(super) fn set_chat_preset(&mut self, preset: InteractivePreset) {
         self.composer.queued_review_reset = false;
+        if self.composer.interactive_preset != preset
+            && let Some(id) = self.active_pane_tab_id()
+            && let Some(tab) = self.codex_session_tab_mut_by_id(id)
+        {
+            tab.proposal = None;
+        }
         self.composer.interactive_preset = preset;
         if let Some((_, dashboard)) = &mut self.chat_composer {
             dashboard.interactive_preset = preset;
@@ -7545,7 +7561,7 @@ impl TuiApp {
         )
     }
 
-    fn composer_role_speed(&self) -> CodexServiceTier {
+    pub(super) fn composer_role_speed(&self) -> CodexServiceTier {
         let role = if self.focused_ask().is_some() {
             HarnessRole::WorkflowAsk
         } else {
@@ -7624,7 +7640,28 @@ impl TuiApp {
             dashboard.interactive_harness = self.composer.interactive_harness;
             let harness = self.composer.interactive_harness;
             if let Some(target) = self.composer.targets.get(&harness) {
-                dashboard.targets.insert(harness, target.clone());
+                let mut saved = target.clone();
+                // Resolved Plan defaults belong only to the implementation chat.
+                if let Some((provider, pinned)) = &mut self.composer.implementation_target
+                    && *provider == harness
+                {
+                    let previous = dashboard.targets.get(&harness).cloned().unwrap_or_default();
+                    if saved.model == pinned.model {
+                        saved.model = previous.model.clone();
+                    }
+                    if saved.effort == pinned.effort {
+                        saved.effort = previous.effort.clone();
+                    }
+                    if saved.codex_service_tier == pinned.codex_service_tier {
+                        saved.codex_service_tier = previous.codex_service_tier;
+                    }
+                    pinned.clone_from(target);
+                    if saved != previous {
+                        dashboard.targets.insert(harness, saved);
+                    }
+                } else {
+                    dashboard.targets.insert(harness, saved);
+                }
             } else {
                 dashboard.targets.remove(&harness);
             }

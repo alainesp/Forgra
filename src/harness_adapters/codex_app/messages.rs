@@ -353,7 +353,7 @@ fn final_turn_text(turn: &Value) -> Option<String> {
 }
 
 #[derive(Default)]
-pub(super) struct CodexFinalMessageTracker {
+pub(crate) struct CodexFinalMessageTracker {
     last_output: StreamedItem,
     plan: StreamedItem,
     completed_plan: Option<String>,
@@ -389,6 +389,22 @@ fn native_plan_text(item: &Value) -> Option<&str> {
 }
 
 impl CodexFinalMessageTracker {
+    pub(crate) fn observe_plan(&mut self, method: &str, params: &Value) {
+        match method {
+            "item/plan/delta" => {
+                if let Some(delta) = params["delta"].as_str() {
+                    self.push_delta(method, params, delta);
+                }
+            }
+            "item/completed" => {
+                if let Some(item) = codex_notification_item(params) {
+                    self.set_completed_item(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn push_delta(&mut self, method: &str, params: &Value, delta: &str) {
         if method == "item/plan/delta" {
             self.plan.push_delta(method, params, delta);
@@ -396,7 +412,7 @@ impl CodexFinalMessageTracker {
         self.last_output.push_delta(method, params, delta);
     }
 
-    pub(super) fn finish(&self, turn: &Value, native_plan: bool) -> String {
+    pub(crate) fn finish(&self, turn: &Value, native_plan: bool) -> String {
         if native_plan {
             // The summary may contain only the last assistant message, even
             // when a complete native plan was delivered earlier in the turn.
@@ -626,4 +642,46 @@ mod tests {
             codex_notification_staleness("turn/completed", &completed_params, "thread-1", "turn-2");
         assert_eq!(stale_completed.stale_turn_id, Some("turn-1"));
     }
+}
+
+#[test]
+fn interactive_proposal_native_items() {
+    let mut tracker = CodexFinalMessageTracker::default();
+    let empty = serde_json::json!({});
+    tracker.observe_plan(
+        "turn/plan/updated",
+        &serde_json::json!({"plan":[{"step":"inspect"}]}),
+    );
+    tracker.observe_plan(
+        "item/completed",
+        &serde_json::json!({"type":"agentMessage","text":"Which option?"}),
+    );
+    assert_eq!(tracker.finish(&empty, true), "");
+    let mut completed = CodexFinalMessageTracker::default();
+    completed.observe_plan(
+        "item/completed",
+        &serde_json::json!({"type":"plan","text":"only"}),
+    );
+    assert_eq!(completed.finish(&empty, true), "only");
+    for delta in ["# P", "lan"] {
+        tracker.observe_plan(
+            "item/plan/delta",
+            &serde_json::json!({"itemId":"a","delta":delta}),
+        );
+    }
+    assert_eq!(tracker.finish(&empty, true), "# Plan");
+    for _ in 0..2 {
+        tracker.observe_plan(
+            "item/completed",
+            &serde_json::json!({"item":{"type":"plan","text":"full"}}),
+        );
+    }
+    assert_eq!(tracker.finish(&empty, true), "full");
+    assert_eq!(
+        tracker.finish(
+            &serde_json::json!({"items":[{"type":"plan","text":"final"}]}),
+            true
+        ),
+        "final"
+    );
 }

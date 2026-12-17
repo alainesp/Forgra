@@ -474,6 +474,7 @@ impl TuiApp {
         {
             self.harness_limits_overlay = None;
         }
+        self.render_plan(frame, root);
         self.render_progress_dialog(frame, root);
         if self.command_palette.is_some() {
             self.set_cursor_target(None);

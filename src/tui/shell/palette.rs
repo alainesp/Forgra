@@ -18,6 +18,7 @@ pub(in crate::tui) struct PaletteEntry {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum PaletteEntryKind {
+    ReviewPlan,
     RefreshProviders,
     Core(MainView),
     HarnessLimits(LimitsView),
@@ -120,6 +121,12 @@ impl TuiApp {
     pub(in crate::tui) fn palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
         let query = normalize_palette_query(query);
         let mut entries = self.default_palette_entries();
+        if self.plan_ready() {
+            entries.push(PaletteEntry::new(
+                "Review Proposed Plan",
+                PaletteEntryKind::ReviewPlan,
+            ));
+        }
         if self
             .active_tab_id()
             .and_then(|id| self.tab_progress(id))
@@ -338,6 +345,11 @@ impl TuiApp {
                 self.dismissed_user_questions.remove(&key);
                 self.modal_dialog_reveal_override = true;
                 self.activate_tab_by_id(tab_id);
+            }
+            PaletteEntryKind::ReviewPlan => {
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.open_plan();
             }
             PaletteEntryKind::AgentProgress => {
                 self.progress_dialog = self.active_tab_id().map(|id| (id, 0));

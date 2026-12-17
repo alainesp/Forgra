@@ -222,7 +222,8 @@ pub(super) async fn run_acp_chat(
     } else {
         launch.thread_id.is_some() || path.try_exists()?
     };
-    let prompt = if options.compact {
+    let proposing = launch.ask.is_none() && is_plan_request(&options);
+    let mut prompt = if options.compact {
         "/compact".to_owned()
     } else {
         crate::skills::apply_skill_prompt(
@@ -231,6 +232,9 @@ pub(super) async fn run_acp_chat(
             &options.prompt,
         )
     };
+    if proposing {
+        prompt.push_str("\n\nEnclose the complete final proposed plan in <proposed_plan>...</proposed_plan>. Never use these tags for questions, progress updates or ordinary replies.");
+    }
     let turn = acp::Turn {
         prompt: &prompt,
         images: &options.image_attachments,
@@ -250,6 +254,7 @@ pub(super) async fn run_acp_chat(
         &mut host.writer,
         outcome.usage,
         outcome.request_usage,
+        proposing.then(|| proposed_plan(&outcome.text)).flatten(),
     )?;
     app_tx
         .send(codex_session_event_message(launch.identity, event))
@@ -507,5 +512,34 @@ impl TuiApp {
             target.effort = None;
         }
         Ok(())
+    }
+}
+
+fn proposed_plan(text: &str) -> Option<String> {
+    let (before, rest) = text.split_once("<proposed_plan>")?;
+    let (plan, after) = rest.split_once("</proposed_plan>")?;
+    let plan = plan.trim();
+    (!plan.is_empty()
+        && !before.contains("</proposed_plan>")
+        && !plan.contains("<proposed_plan>")
+        && !after.contains("<proposed_plan>")
+        && !after.contains("</proposed_plan>"))
+    .then(|| plan.to_owned())
+}
+
+#[test]
+fn interactive_proposal_explicit_markers() {
+    assert_eq!(
+        proposed_plan("intro <proposed_plan>\n# Plan\n</proposed_plan>").as_deref(),
+        Some("# Plan")
+    );
+    for invalid in [
+        "question?",
+        "<proposed_plan>partial",
+        "</proposed_plan>",
+        "<proposed_plan> </proposed_plan>",
+        "<proposed_plan><proposed_plan>x</proposed_plan>",
+    ] {
+        assert_eq!(proposed_plan(invalid), None);
     }
 }

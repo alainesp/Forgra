@@ -56402,6 +56402,7 @@ fn stale_codex_turn_events_do_not_mutate_restarted_session() {
         tab_id,
         stale_generation,
         CodexSessionEvent::Finished {
+            proposal: None,
             effective_effort: None,
             turn_index: 1,
             requested_model: None,
@@ -56574,6 +56575,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         tab_id,
         turn_generation.saturating_add(1),
         CodexSessionEvent::Finished {
+            proposal: None,
             effective_effort: None,
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
@@ -56607,6 +56609,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         tab_id,
         turn_generation,
         CodexSessionEvent::Finished {
+            proposal: None,
             effective_effort: None,
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
@@ -56699,6 +56702,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
         tab_id,
         turn_generation,
         CodexSessionEvent::Finished {
+            proposal: None,
             effective_effort: None,
             turn_index,
             requested_model: Some("gpt-5.3-codex".to_owned()),
@@ -57088,6 +57092,7 @@ fn failed_prompt_save_stops_late_completion_and_queue() {
         id,
         generation,
         CodexSessionEvent::Finished {
+            proposal: None,
             effective_effort: None,
             turn_index,
             requested_model: None,
@@ -57131,6 +57136,7 @@ fn steering_resolution_failure_persists_recoverable_input() {
     app.handle_codex_session_event(
         id,
         CodexSessionEvent::Finished {
+            proposal: None,
             effective_effort: None,
             turn_index,
             requested_model: None,
@@ -57911,6 +57917,10 @@ fn codex_queued_turns_start_fifo_after_success_and_clear_on_failure_or_stop() {
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
     let mut session = codex_session_stub("Codex session");
+    session.proposal = Some(super::shell::PlanProposal::new(
+        session.turn_generation,
+        "old".into(),
+    ));
     session
         .queued_turns
         .push_back(codex_launch_options("first"));
@@ -57927,6 +57937,7 @@ fn codex_queued_turns_start_fifo_after_success_and_clear_on_failure_or_stop() {
     };
     assert_eq!(turn.options.prompt, "first");
     let session = codex_session_tab_ref(&app, tab_id);
+    assert!(session.proposal.is_none());
     assert_eq!(session.queued_turns.len(), 1);
     assert_eq!(session.queued_turns[0].prompt, "second");
     assert!(session.status.is_running());
@@ -61697,6 +61708,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         .join("stub-codex-session.jsonl");
     let (tx, _rx) = mpsc::unbounded_channel();
     CodexSessionTab {
+        proposal: None,
         progress: Default::default(),
         is_draft: false,
         detached_by_clear: false,
@@ -66732,6 +66744,7 @@ fn review_once_then_fix_in_same_chat() {
         app.handle_codex_session_event(
             id,
             CodexSessionEvent::Finished {
+                proposal: None,
                 effective_effort: None,
                 turn_index: index,
                 requested_model: None,
@@ -66878,6 +66891,308 @@ async fn review_provider_replay_and_default_permissions() {
         assert!(turns[1].contains("Fix findings 1 and 2"));
         if harness == InteractiveHarness::Codex {
             assert!(turns[1].contains("workspaceWrite"));
+        }
+    }
+}
+
+#[test]
+fn interactive_proposal_dialog_and_dispatch() {
+    for harness in InteractiveHarness::all() {
+        for (clear, failure) in [
+            (true, None),
+            (false, None),
+            (true, Some(false)),
+            (false, Some(false)),
+            (false, Some(true)),
+        ] {
+            let (_tmp, root) = temp_git_root();
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            app.captured_chat_launches = Some(vec![]);
+            app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+            let id = app.active_pane_tab_id().unwrap();
+            let key = |a: &mut TuiApp, k| {
+                a.handle_key(KeyEvent::new(k, KeyModifiers::NONE), &tx, &logs)
+                    .unwrap()
+            };
+            app.composer.set_prompt("original".into());
+            key(&mut app, KeyCode::Enter);
+            if harness == InteractiveHarness::Codex {
+                app.handle_codex_session_event(
+                    id,
+                    CodexSessionEvent::Started {
+                        persisted: tokio::sync::oneshot::channel().0,
+                        thread_id: "plan-thread".into(),
+                        requested_service_tier: "standard".into(),
+                        effective_service_tier: None,
+                    },
+                );
+            } else {
+                app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+            }
+            app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+            let session = app.focused_chat().unwrap().session_id;
+            let plan = format!(
+                "{}\n\n```\n{} wrapped-tail\n```",
+                numbered_plan_lines(100),
+                "wide ".repeat(65)
+            );
+            let index = app.focused_chat().unwrap().active_turn_index.unwrap();
+            let displayed = app.effective_composer_target_config(harness, InteractivePreset::Plan);
+            let defaults = app.interactive_harness_options(harness, InteractivePreset::Default);
+            let preferences = app.chat_composer.as_ref().unwrap().1.config();
+            let cwd = app.focused_chat().unwrap().cwd.clone();
+            if clear {
+                app.open_core_tab(MainView::Dashboard);
+            }
+            app.handle_codex_session_event(
+                id,
+                CodexSessionEvent::Finished {
+                    proposal: Some(plan.clone()),
+                    effective_effort: None,
+                    turn_index: index,
+                    requested_model: None,
+                    usage: StepUsageMetrics::default(),
+                    request_usage: vec![],
+                    completed_at: OffsetDateTime::now_utc(),
+                },
+            );
+            if clear {
+                assert!(!render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
+                app.activate_tab_by_id(id);
+            }
+            let reopen = |a: &mut TuiApp| {
+                let entry = a.palette_entries("Review Proposed Plan").remove(0);
+                a.execute_palette_entry(entry, &tx);
+            };
+            {
+                let _guard = super::guarded_fs::forbid_io();
+                for _ in 0..2 {
+                    let text = render_to_text(&mut app, 110, 32);
+                    assert!(text.contains("Implement this plan?"), "{text}");
+                }
+                let top = render_to_text(&mut app, 110, 32);
+                app.handle_mouse_event_with_channels(
+                    mouse(MouseEventKind::ScrollDown, 30, 10),
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+                assert_ne!(render_to_text(&mut app, 110, 32), top);
+                key(&mut app, KeyCode::PageDown);
+                key(&mut app, KeyCode::Home);
+                key(&mut app, KeyCode::End);
+                let end = render_to_text(&mut app, 110, 32);
+                assert!(end.contains("plan body line 100") && end.contains("wrapped-tail"));
+                let text = render_to_text(&mut app, 70, 16);
+                assert!(
+                    text.contains("Implement in a clear session")
+                        && text.contains("Add additional details"),
+                    "{text}"
+                );
+                key(&mut app, KeyCode::Enter);
+                assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+                app.composer.set_prompt("/pl".into());
+                app.refresh_slash_completion(false);
+                assert!(app.composer.slash_completion.is_some());
+                reopen(&mut app);
+                assert!(render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
+                key(&mut app, KeyCode::Esc);
+                app.composer.set_prompt("keep".into());
+                for _ in 0..2 {
+                    assert!(render_to_text(&mut app, 110, 32).contains("Plan ready"));
+                }
+                reopen(&mut app);
+                key(&mut app, KeyCode::Up);
+                key(&mut app, KeyCode::Enter);
+                assert_eq!(app.composer.prompt, "keep");
+                app.composer.clear_prompt();
+                app.composer
+                    .image_attachments
+                    .push(composer_png_attachment("keep.png", 1, 1, 4));
+                reopen(&mut app);
+                key(&mut app, KeyCode::Down);
+                key(&mut app, KeyCode::Enter);
+                assert_eq!(app.composer.image_attachments.len(), 1);
+                app.composer.image_attachments.clear();
+                reopen(&mut app);
+                key(&mut app, KeyCode::Esc);
+                assert!(!render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
+                reopen(&mut app);
+                key(&mut app, KeyCode::Up);
+                if !clear {
+                    key(&mut app, KeyCode::Up);
+                }
+            }
+            if clear {
+                let text = render_to_text(&mut app, 110, 32);
+                let row = text
+                    .lines()
+                    .position(|line| line.contains("Implement in a clear session"))
+                    .unwrap();
+                app.handle_mouse_event_with_channels(
+                    MouseEvent {
+                        column: 30,
+                        row: row as u16,
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+            } else {
+                key(&mut app, KeyCode::Enter);
+            }
+            let prompt = if clear {
+                format!("Implement the following plan\n\n{plan}")
+            } else {
+                "Implement the plan you just proposed.".to_owned()
+            };
+            assert_eq!(app.focused_chat().unwrap().session_id != session, clear);
+            let launch = &app.captured_chat_launches.as_ref().unwrap()[1];
+            assert_eq!(launch.prompt, prompt);
+            assert_eq!(app.focused_chat().unwrap().cwd, cwd);
+            assert_eq!(app.focused_chat().unwrap().harness, harness);
+            assert_eq!(launch.harness_options.model, displayed.model);
+            assert_eq!(launch.harness_options.effort, displayed.effort);
+            assert_eq!(launch.harness_options.codex_sandbox, defaults.codex_sandbox);
+            assert_eq!(
+                launch.harness_options.approval_policy,
+                defaults.approval_policy
+            );
+            assert_eq!(
+                app.chat_composer
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .config()
+                    .interactive_preset,
+                preferences.interactive_preset
+            );
+            assert!(app.interactive_sessions.iter().any(|r| r.id == session));
+            assert_eq!(launch.preset, InteractivePreset::Default);
+            assert!(launch.image_attachments.is_empty());
+            assert!(!app.composer.prompt_history.contains(&prompt));
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 2);
+            if let Some(uncertain) = failure {
+                let tab = app.focused_chat().unwrap();
+                tab.pending_first_send
+                    .as_ref()
+                    .unwrap()
+                    .dispatch_claimed
+                    .store(uncertain, std::sync::atomic::Ordering::Release);
+                if clear {
+                    app.composer.set_prompt("new draft".into());
+                }
+                app.handle_codex_session_event(
+                    app.active_pane_tab_id().unwrap(),
+                    CodexSessionEvent::Failed {
+                        error: "startup".into(),
+                    },
+                );
+                assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+                assert!(!app.plan_ready());
+                assert!(!app.composer.prompt_history.contains(&prompt));
+                if uncertain {
+                    assert!(app.composer.prompt.is_empty());
+                    assert!(app.composer.failed_inputs.is_empty());
+                } else {
+                    if clear {
+                        assert_eq!(app.composer.prompt, "new draft");
+                        app.composer.clear_prompt();
+                        app.handle_key(ctrl_key('r'), &tx, &logs).unwrap();
+                        key(&mut app, KeyCode::Enter);
+                    }
+                    assert_eq!(app.composer.prompt, prompt);
+                }
+                continue;
+            }
+            app.handle_codex_session_event(
+                app.active_pane_tab_id().unwrap(),
+                CodexSessionEvent::PromptSent,
+            );
+            assert_eq!(app.composer.prompt_history.last(), Some(&prompt));
+        }
+    }
+}
+
+#[tokio::test]
+async fn interactive_proposal_provider_round_trip() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for harness in InteractiveHarness::all() {
+        for clear in [false, true] {
+            let (_tmp, root) = temp_git_root();
+            fs::write(root.join("proposal-test"), "").unwrap();
+            let mut app = test_app(root.clone());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (logs, _) = mpsc::unbounded_channel();
+            app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+            let key = |app: &mut TuiApp, code| {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                    .unwrap()
+            };
+            let prefs = app.chat_composer.as_ref().unwrap().1.config().targets;
+            for input in ["probe-plan-question", "probe-plan", ""] {
+                if input.is_empty() {
+                    assert!(render_to_text(&mut app, 110, 32).contains("Implement this plan?"));
+                    key(&mut app, if clear { KeyCode::Up } else { KeyCode::Down });
+                } else {
+                    assert!(!app.plan_ready());
+                    app.composer.set_prompt(input.into());
+                }
+                key(&mut app, KeyCode::Enter);
+                while app.focused_chat().unwrap().status.is_running() {
+                    app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+                }
+                assert!(
+                    app.error_message.is_none(),
+                    "{harness:?} {input} {:?}",
+                    app.error_message
+                );
+                assert_eq!(app.plan_ready(), input == "probe-plan");
+            }
+            let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+            let turns: Vec<serde_json::Value> = requests
+                .lines()
+                .filter(|l| l.contains("turn/start") || l.contains("session/prompt"))
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(turns.len(), 3);
+            let start = if harness == InteractiveHarness::Codex {
+                "thread/start"
+            } else {
+                "session/new"
+            };
+            assert_eq!(requests.matches(start).count(), if clear { 2 } else { 1 });
+            let implementation = &turns[2]["params"];
+            let expected = if clear {
+                "Implement the following plan\n\nShip it"
+            } else {
+                "Implement the plan you just proposed."
+            };
+            if harness == InteractiveHarness::Codex {
+                assert_eq!(implementation["input"][0]["text"], expected);
+                assert_eq!(implementation["sandboxPolicy"]["type"], "workspaceWrite");
+                assert_eq!(implementation["collaborationMode"]["mode"], "default");
+                for field in ["model", "effort", "serviceTier"] {
+                    assert_eq!(implementation[field], turns[1]["params"][field]);
+                }
+            } else {
+                assert!(
+                    requests
+                        .lines()
+                        .any(|line| line.contains("session/set_mode") && line.contains("default"))
+                );
+                assert_eq!(implementation["prompt"][0]["text"], expected);
+            }
+            assert_eq!(app.composer.prompt_history.last().unwrap(), expected);
+            app.composer.set_prompt("/plan".into());
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(
+                app.chat_composer.as_ref().unwrap().1.config().targets,
+                prefs
+            );
         }
     }
 }

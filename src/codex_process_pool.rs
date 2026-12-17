@@ -1232,7 +1232,8 @@ fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let ask = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").as_deref()==Ok("ask-chat");
     let review_test = ask && std::path::Path::new("review-test").exists();
-    let acp = ask && (args==["acp","--sandbox"] || (review_test && args==["acp"]));
+    let proposal_test = ask && std::path::Path::new("proposal-test").exists();
+    let acp = ask && (args==["acp","--sandbox"] || ((review_test || proposal_test) && args==["acp"]));
     if !acp && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
@@ -1318,6 +1319,8 @@ fn main() {
                     stdout.flush().unwrap();
                     continue;
                 }
+                "session/resume" | "session/new" if proposal_test=>"{\"sessionId\":\"saved\",\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}}",
+                "session/set_mode" if proposal_test=>"{}",
                 "session/resume" | "session/new" if std::path::Path::new("plan-mode").exists()=>"{\"sessionId\":\"saved\",\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"}]}}",
                 "session/resume" | "session/new"=>"{\"sessionId\":\"saved\"}",
                 "thread/resume" if line.contains("ultrafast")=>"{\"thread\":{\"id\":\"saved\"},\"serviceTier\":\"priority\"}",
@@ -1366,13 +1369,25 @@ fn main() {
                     stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":120,\"outputTokens\":8,\"cachedInputTokens\":0}}}}\n").unwrap();
                     "{}"
                 }
+                "session/prompt" if proposal_test && line.contains("probe-plan")=>{
+                    assert_eq!(args, ["acp","--sandbox"]);
+                    assert!(line.contains("<proposed_plan>"));
+                    if line.contains("probe-plan-question") {
+                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Which option?\"}}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"promptId\":99999,\"content\":{\"type\":\"text\",\"text\":\"<proposed_plan>old</proposed_plan>\"}}}}\n").unwrap();
+                    } else {
+                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"<proposed_\"}}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"plan>Ship it</proposed_plan>\"}}}}\n").unwrap();
+                    }
+                    "{\"stopReason\":\"end_turn\"}"
+                }
                 "session/prompt" if review_test && line.contains("Inspect all staged")=>{
                     assert_eq!(args, ["acp","--sandbox"]);
                     stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"1. First finding\\n2. Second finding\"}}}}\n").unwrap();
                     "{\"stopReason\":\"end_turn\"}"
                 }
                 "session/prompt"=>{
-                    if review_test { assert_eq!(args, ["acp"]); }
+                    if review_test || proposal_test { assert_eq!(args, ["acp"]); }
                     if let Ok(status) = std::fs::read_to_string("compact-status") {
                         writeln!(stdout,"{{\"method\":\"session/update\",\"params\":{{\"sessionId\":\"saved\",\"update\":{{\"sessionUpdate\":\"compaction_update\",\"status\":{},\"compactionId\":\"maintenance\"}}}}}}",json_string(&status)).unwrap();
                     }
@@ -1381,7 +1396,18 @@ fn main() {
                 }
                 "turn/start"=>{
                     write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"reply\"}}");
-                    if review_test && line.contains("Inspect all staged") {
+                    if proposal_test && line.contains("probe-plan") {
+                        if line.contains("probe-plan-question") {
+                            stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"thread_id\":\"old\",\"item\":{\"type\":\"plan\",\"text\":\"stale\"}}}\n").unwrap();
+                            stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"turn_id\":\"old\",\"item\":{\"type\":\"plan\",\"text\":\"stale\"}}}\n").unwrap();
+                            stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Which option?\"}}\n").unwrap();
+                        } else {
+                            stdout.write_all(b"{\"method\":\"item/plan/delta\",\"params\":{\"delta\":\"Ship \"}}\n").unwrap();
+                            stdout.write_all(b"{\"method\":\"item/plan/delta\",\"params\":{\"delta\":\"it\"}}\n").unwrap();
+                            stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"plan\",\"text\":\"Ship it\"}}}\n").unwrap();
+                        }
+                        stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
+                    } else if review_test && line.contains("Inspect all staged") {
                         stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"1. First finding\\n2. Second finding\"}}\n").unwrap();
                         stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"1. First finding\\n2. Second finding\"}]}}}\n").unwrap();
                     } else if line.contains("cleanup-test") {

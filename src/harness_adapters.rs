@@ -24,6 +24,7 @@ mod deps {
 
 mod acp_workflow;
 mod codex_app;
+pub(crate) use codex_app::CodexFinalMessageTracker;
 mod codex_approval;
 mod codex_questions;
 mod common;

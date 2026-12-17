@@ -1336,7 +1336,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         }
                     }
                     match u["sessionUpdate"].as_str() {
-                        Some("agent_message_chunk") => {
+                        Some("agent_message_chunk") if current => {
                             if let Some(s) = u
                                 .pointer("/content/text")
                                 .and_then(Value::as_str)

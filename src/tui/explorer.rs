@@ -351,6 +351,39 @@ impl TuiApp {
             .map(|pane| pane.content.width.saturating_sub(2) as usize)
             .unwrap_or_default();
         if file.transcript_max_scroll.is_some() {
+            if matches!(key.code, KeyCode::Home | KeyCode::End)
+                && let Some(view) = self
+                    .task_artifact_views
+                    .get_mut(&active_tab)
+                    .and_then(|v| v.get_mut(&file.path))
+            {
+                view.folds.section = (key.code == KeyCode::Home).then_some(0);
+                view.folds.page_jump = None;
+            }
+            let delta = match key.code {
+                KeyCode::Up => -1,
+                KeyCode::Down => 1,
+                KeyCode::PageUp => -10,
+                KeyCode::PageDown => 10,
+                _ => 0,
+            };
+            if delta != 0
+                && let Some(cache) = self.task_artifact_preview_cache.get(&active_tab)
+                && let Some(view) = self
+                    .task_artifact_views
+                    .get_mut(&active_tab)
+                    .and_then(|v| v.get_mut(&file.path))
+                && view.change_page(
+                    cache,
+                    file.scroll.min(file.transcript_max_scroll.unwrap_or(0)),
+                    cache
+                        .line_count
+                        .saturating_sub(file.transcript_max_scroll.unwrap_or(0)),
+                    delta,
+                )
+            {
+                return;
+            }
             let direction = match key.code {
                 KeyCode::Left => Some(-1),
                 KeyCode::Right => Some(1),
@@ -359,6 +392,7 @@ impl TuiApp {
                 _ => None,
             };
             if let Some(direction) = direction {
+                file.scroll = file.scroll.min(file.transcript_max_scroll.unwrap_or(0));
                 let Some(cache) = self.task_artifact_preview_cache.get(&active_tab) else {
                     return;
                 };
@@ -372,14 +406,24 @@ impl TuiApp {
                     .entry(file.path.clone())
                     .or_default();
                 if let Some((top, id)) = view.folds.navigate(
-                    &cache.semantic_header_lines,
+                    &visible_call_headers(
+                        &cache.semantic_header_lines,
+                        &cache.call_rows,
+                        file.scroll,
+                    ),
                     file.scroll,
                     height,
                     direction,
                 ) {
                     file.scroll = top;
                     if direction == 0 {
-                        view.folds.toggle(id);
+                        if let Some(range) =
+                            cache.call_rows.iter().find(|r| r.contains(&file.scroll))
+                            && cache.semantic_header_lines.contains(&(range.start, id))
+                        {
+                            file.scroll = range.start;
+                        }
+                        view.toggle(id);
                     }
                 }
                 return;
@@ -393,7 +437,13 @@ impl TuiApp {
             KeyCode::PageUp => scroll_file_tab(file, -1, 10, self.palette, options, visible_width),
             KeyCode::Right | KeyCode::Left => file.horizontal_scroll = 0,
             KeyCode::Home => file.scroll = 0,
-            KeyCode::End => file.scroll = max_scroll,
+            KeyCode::End => {
+                file.scroll = if file.transcript_max_scroll.is_some() {
+                    usize::MAX
+                } else {
+                    max_scroll
+                }
+            }
             KeyCode::Char('v' | 'V') => toggle_file_preview(file),
             _ => {}
         }
@@ -426,11 +476,23 @@ pub(super) fn read_only_file_tab(
     scroll: usize,
     horizontal_scroll: usize,
 ) -> FileTab {
+    let indexed = tasks::artifact_name_is_transcript(path.as_str()) && {
+        use std::io::Read;
+        let mut prefix = [0; b"<!-- forgra:transcript-".len()];
+        fs::File::open(&path)
+            .and_then(|mut f| f.read_exact(&mut prefix))
+            .is_ok()
+            && &prefix == b"<!-- forgra:transcript-"
+    };
     FileTab {
         title: relative_path_label(base, &path),
-        content: load_file_content(&path),
+        content: if indexed {
+            FileContent::Text(Vec::new())
+        } else {
+            load_file_content(&path)
+        },
         session_preview: None,
-        transcript_max_scroll: None,
+        transcript_max_scroll: indexed.then_some(0),
         view_mode: initial_file_view_mode(&path),
         path,
         scroll,
@@ -763,7 +825,7 @@ pub(super) fn scroll_file_tab(
     visible_width: usize,
 ) {
     let max_scroll = file_tab_max_scroll(file, palette, options, visible_width);
-    file.scroll = shifted_scroll(file.scroll, delta, amount, max_scroll);
+    file.scroll = shifted_scroll(file.scroll.min(max_scroll), delta, amount, max_scroll);
     file.horizontal_scroll = 0;
 }
 

@@ -808,9 +808,12 @@ impl TuiApp {
         let recent_cache = self.recent_task_cache.clone();
         let audit_cache = self.dashboard_audit_cache.clone();
         let output_requests = self.task_output_projection_requests();
+        // In the runtime each file view requests its own indexed snapshot
+        // with the current folds. Avoid a second, eager tail read here.
         let previews = self
             .tabs
             .iter()
+            .filter(|_| self.runtime_tx.is_none())
             .filter_map(|tab| match &tab.kind {
                 MainTabKind::File(file) => Some((tab.id, file.path.clone())),
                 _ => None,
@@ -1007,6 +1010,14 @@ impl TuiApp {
                     self.recent_tasks = snapshot.tasks.clone();
                     let session_records = snapshot.interactive_sessions.clone();
                     for tab in &mut self.tabs {
+                        if let MainTabKind::File(file) = &mut tab.kind
+                            && self.runtime_tx.is_some()
+                            && session_records
+                                .iter()
+                                .any(|r| r.transcript_path.as_ref() == Some(&file.path))
+                        {
+                            file.transcript_max_scroll.get_or_insert(0);
+                        }
                         if let MainTabKind::File(file) = &mut tab.kind
                             && let Some(source) = snapshot.session_previews.get(&tab.id)
                             && let Some(record) = session_records

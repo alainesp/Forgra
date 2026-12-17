@@ -110,11 +110,12 @@ pub(in crate::tui::tasks) struct TaskOutputStepFileSignature {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tui::tasks) struct TaskOutputEntriesCacheKey {
+pub(in crate::tui) struct TaskOutputEntriesCacheKey {
     task_id: Uuid,
     task_dir: Utf8PathBuf,
     metadata_hash: u64,
     expanded_steps: BTreeSet<String>,
+    generation: Option<u64>,
     step_files: Vec<TaskOutputStepFileSignature>,
 }
 
@@ -136,6 +137,26 @@ pub(in crate::tui::tasks) fn live_task_output_entries() -> Vec<TaskOutputEntry> 
             path: None,
         },
     ]
+}
+
+impl TaskOutputEntriesCacheKey {
+    pub(super) fn projected(
+        run: &RecentTask,
+        expanded_steps: &BTreeSet<String>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            task_id: run.metadata.id,
+            task_dir: run.task_dir.clone(),
+            metadata_hash: metadata_hash(&run.metadata),
+            expanded_steps: expanded_steps.clone(),
+            generation: Some(generation),
+            step_files: Vec::new(),
+        }
+    }
+    pub(super) fn same_task(&self, other: &Self) -> bool {
+        self.task_id == other.task_id && self.task_dir == other.task_dir
+    }
 }
 
 pub(in crate::tui::tasks) fn task_output_entries_cache_key(
@@ -162,6 +183,7 @@ pub(in crate::tui::tasks) fn task_output_entries_cache_key(
         task_dir: run.task_dir.clone(),
         metadata_hash: metadata_hash(&run.metadata),
         expanded_steps: expanded_steps.clone(),
+        generation: None,
         step_files,
     }
 }

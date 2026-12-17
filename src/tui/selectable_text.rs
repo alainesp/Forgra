@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthChar;
 pub(in crate::tui) struct SelectableTextBody {
     pub(in crate::tui) rows: Vec<SelectableTextRow>,
     copy_source: SelectableTextCopySource,
+    pub(in crate::tui) call_rows: Vec<Range<usize>>,
     pub(in crate::tui) focus: Option<(Range<usize>, Style)>,
 }
 
@@ -106,12 +107,40 @@ impl ExactTextBuilder {
         SelectableTextBody {
             rows: self.rows,
             copy_source: SelectableTextCopySource::Exact(self.source_lines),
+            call_rows: Vec::new(),
             focus: None,
         }
     }
 }
 
 impl SelectableTextBody {
+    pub(super) fn animate_headers(
+        &mut self,
+        headers: &[(usize, FoldId)],
+        mode: IconMode,
+        frame: usize,
+    ) {
+        for &(row, _) in headers {
+            let Some(row) = self.rows.get_mut(row) else {
+                continue;
+            };
+            if animate_status(&mut row.spans, mode, frame) {
+                row.text = row.spans.iter().map(|s| s.content.as_ref()).collect();
+                if let SelectableTextRowSource::Exact {
+                    line,
+                    start_column: 0,
+                    ..
+                } = row.source
+                    && let SelectableTextCopySource::Exact(lines) = &mut self.copy_source
+                    && let Some(source) = lines.get_mut(line)
+                    && source.len() == row.text.len()
+                {
+                    source.clone_from(&row.text);
+                }
+            }
+        }
+    }
+
     pub(in crate::tui) fn from_exact_text(text: Text<'static>, width: usize) -> Self {
         let mut builder = ExactTextBuilder::new(width);
         builder.push_block(text.lines, None);
@@ -145,6 +174,7 @@ impl SelectableTextBody {
         Self {
             rows,
             copy_source: SelectableTextCopySource::Markdown(preview.source_lines),
+            call_rows: Vec::new(),
             focus: None,
         }
     }
@@ -272,14 +302,17 @@ impl SelectableTextBody {
     }
 
     pub(in crate::tui) fn rows_for_exact_line(&self, line_index: usize) -> Vec<usize> {
-        self.rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                matches!(row.source, SelectableTextRowSource::Exact { line, .. } if line == line_index)
-                    .then_some(index)
-            })
-            .collect()
+        let start = self.rows.partition_point(|row|matches!(row.source, SelectableTextRowSource::Exact {line,..} if line < line_index));
+        let end = self.rows.partition_point(|row|matches!(row.source, SelectableTextRowSource::Exact {line,..} if line <= line_index));
+        (start..end).collect()
+    }
+
+    pub(in crate::tui) fn pinned_call_row(&self, top: usize) -> Option<usize> {
+        let i = self.call_rows.partition_point(|range| range.end <= top);
+        self.call_rows
+            .get(i)
+            .filter(|range| range.start < top)
+            .map(|range| range.start)
     }
 
     fn selected_exact_text(

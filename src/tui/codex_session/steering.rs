@@ -433,6 +433,7 @@ impl TuiApp {
 }
 
 impl InteractiveSessionTurnRecord {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(in crate::tui) fn insert_steering(&self, events: &mut Vec<TranscriptEvent>, start: usize) {
         self.insert_steering_with(events, start, |item| Some(item.event()));
     }
@@ -445,6 +446,34 @@ impl InteractiveSessionTurnRecord {
         start: usize,
         render: impl Fn(&SteeringSubmission) -> Option<TranscriptEvent>,
     ) {
+        self.insert_indexed_steering(events, start, &[], render);
+    }
+
+    pub(in crate::tui) fn section_steering(
+        &self,
+        before: usize,
+        lengths: &[usize],
+        continues: bool,
+    ) -> Self {
+        let end = before + lengths.iter().sum::<usize>();
+        let mut turn = self.clone();
+        turn.steering.retain_mut(|item| {
+            if item.position < before || (continues && item.position >= end) {
+                return false;
+            }
+            item.position -= before;
+            true
+        });
+        turn
+    }
+
+    pub(in crate::tui) fn insert_indexed_steering(
+        &self,
+        events: &mut Vec<TranscriptEvent>,
+        start: usize,
+        lengths: &[usize],
+        render: impl Fn(&SteeringSubmission) -> Option<TranscriptEvent>,
+    ) {
         for item in self.steering.iter().rev() {
             let Some(event) = render(item) else {
                 continue;
@@ -452,9 +481,14 @@ impl InteractiveSessionTurnRecord {
             let mut at = start;
             let mut remaining = item.position;
             while remaining > 0 && at < events.len() && native_prompt_text(&events[at]).is_none() {
-                let len = events[at].body().len().max(1);
+                let len = lengths
+                    .get(at)
+                    .copied()
+                    .unwrap_or_else(|| events[at].body().len().max(1));
                 if remaining < len {
-                    if events[at].body().is_char_boundary(remaining) {
+                    if len != events[at].body().len().max(1) {
+                        at += 1;
+                    } else if events[at].body().is_char_boundary(remaining) {
                         let mut tail = events[at].clone();
                         *tail.body_mut() = events[at].body_mut().split_off(remaining);
                         events.insert(at + 1, tail);
@@ -472,6 +506,17 @@ impl InteractiveSessionTurnRecord {
 
 impl InteractiveSessionRecord {
     pub(in crate::tui) fn replay_steering(&self, events: &mut Vec<TranscriptEvent>) {
+        self.replay_indexed_steering(events, &[], None, 0, false);
+    }
+
+    pub(in crate::tui) fn replay_indexed_steering(
+        &self,
+        events: &mut Vec<TranscriptEvent>,
+        lengths: &[usize],
+        preceding_prompt: Option<&str>,
+        preceding_bytes: usize,
+        continues: bool,
+    ) {
         // Legacy markers may include generated prompts or omit images. New logs already contain the display text.
         for turn in self.turns.iter().rev() {
             let legacy = turn
@@ -494,7 +539,17 @@ impl InteractiveSessionRecord {
                 {
                     events[prompt] = marker;
                 }
-                turn.insert_steering(events, prompt + 1);
+                let start = prompt + 1;
+                let more = continues
+                    && !events[start..]
+                        .iter()
+                        .any(|e| native_prompt_text(e).is_some());
+                turn.section_steering(0, lengths.get(start..).unwrap_or_default(), more)
+                    .insert_indexed_steering(events, start, lengths, |item| Some(item.event()));
+            } else if preceding_prompt == Some(key.as_str()) {
+                let more = continues && !events.iter().any(|e| native_prompt_text(e).is_some());
+                turn.section_steering(preceding_bytes, lengths, more)
+                    .insert_indexed_steering(events, 0, lengths, |item| Some(item.event()));
             }
         }
     }

@@ -29,6 +29,9 @@ impl FoldId {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct TranscriptFoldState {
     expanded: BTreeSet<FoldId>,
+    pub(super) section: Option<usize>,
+    pub(super) page_jump: Option<(usize, bool)>,
+    pub(super) pages: BTreeMap<usize, usize>,
     pub(super) selected: Option<FoldId>,
     pub(super) turn_ended: bool,
     paused_version: Option<u64>,
@@ -38,10 +41,174 @@ pub(super) struct TranscriptFoldState {
     pub(super) paused_top: Option<usize>,
 }
 
+// All frames have equal width. Change only the status span, never a
+// matching glyph inside a command or its output.
+pub(super) fn animate_status(spans: &mut [Span<'static>], mode: IconMode, frame: usize) -> bool {
+    for span in spans.iter_mut().take(2) {
+        if span.style.add_modifier.contains(Modifier::BOLD) {
+            let icon = tui_running_status_icon(mode, frame);
+            if !span.content.starts_with(icon)
+                && (0..4).any(|f| span.content.starts_with(tui_running_status_icon(mode, f)))
+            {
+                span.content.to_mut().replace_range(..icon.len(), icon);
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+pub(super) fn animate_headers(
+    text: &mut Text<'static>,
+    headers: &[(usize, FoldId)],
+    mode: IconMode,
+    frame: usize,
+) {
+    for &(row, _) in headers {
+        if let Some(line) = text.lines.get_mut(row) {
+            animate_status(&mut line.spans, mode, frame);
+        }
+    }
+}
+
+pub(super) fn visible_call_headers(
+    headers: &[(usize, FoldId)],
+    calls: &[std::ops::Range<usize>],
+    top: usize,
+) -> Vec<(usize, FoldId)> {
+    let mut rows = headers.to_vec();
+    if let Some(range) = calls.iter().find(|range| range.contains(&top))
+        && let Some(header) = rows.iter_mut().find(|h| h.0 == range.start)
+    {
+        header.0 = top;
+    }
+    rows
+}
+
+pub(super) const DEFERRED_BEFORE: usize = usize::MAX;
+pub(super) const DEFERRED_AFTER: usize = usize::MAX - 1;
+
 impl TranscriptFoldState {
+    pub(super) fn at_tail(&self, counts: &BTreeMap<usize, usize>) -> bool {
+        self.section
+            .is_none_or(|s| s + 1 >= counts.get(&usize::MAX).copied().unwrap_or(1))
+    }
+
+    pub(super) fn pin_section(&mut self, counts: &BTreeMap<usize, usize>) {
+        self.section
+            .get_or_insert(counts.get(&usize::MAX).copied().unwrap_or(1) - 1);
+    }
+
+    pub(super) fn change_page(
+        &mut self,
+        headers: &[(usize, FoldId)],
+        calls: &[std::ops::Range<usize>],
+        counts: &BTreeMap<usize, usize>,
+        rows: usize,
+        viewport: std::ops::Range<usize>,
+        delta: isize,
+    ) -> bool {
+        let top = viewport.start;
+        let height = viewport.len();
+        if delta < 0 {
+            self.pin_section(counts);
+        }
+        if counts.is_empty() || delta == isize::MIN || delta == 0 {
+            return false;
+        }
+        let mut ranges = calls.iter().collect::<Vec<_>>();
+        if delta < 0 {
+            ranges.reverse();
+        }
+        for range in ranges {
+            let Some(&(_, FoldId::Call(id))) = headers.iter().find(|h| h.0 == range.start) else {
+                continue;
+            };
+            let Some(&count) = counts.get(&id) else {
+                continue;
+            };
+            if matches!(count, DEFERRED_BEFORE | DEFERRED_AFTER) {
+                if (count == DEFERRED_AFTER
+                    && delta > 0
+                    && top < range.end
+                    && top.saturating_add(height) >= range.start)
+                    || (count == DEFERRED_BEFORE
+                        && delta < 0
+                        && top <= range.end
+                        && top.saturating_add(height) > range.start)
+                {
+                    self.pages.insert(usize::MAX, id);
+                    self.page_jump = Some((id, delta > 0));
+                    return true;
+                }
+                continue;
+            }
+            let current = self.pages.get(&id).copied().unwrap_or_default();
+            let next = if delta > 0
+                && current + 1 < count
+                && top < range.end
+                && top.saturating_add(height) >= range.end
+            {
+                current + 1
+            } else if delta < 0
+                && current > 0
+                && top <= range.start
+                && top.saturating_add(height) > range.start
+            {
+                current - 1
+            } else {
+                continue;
+            };
+            self.pages.insert(usize::MAX, id);
+            self.pages.insert(id, next);
+            self.page_jump = Some((id, delta > 0));
+            return true;
+        }
+        // No record can begin at usize::MAX. Reserve it for history sections.
+        let Some(&count) = counts.get(&usize::MAX) else {
+            return false;
+        };
+        let current = self.section.unwrap_or(count - 1);
+        let next = if delta < 0 && top == 0 && current > 0 {
+            current - 1
+        } else if delta > 0 && top.saturating_add(height) >= rows && current + 1 < count {
+            current + 1
+        } else {
+            return false;
+        };
+        self.section = Some(next);
+        self.page_jump = Some((usize::MAX, delta > 0));
+        true
+    }
+
+    pub(super) fn page_top(
+        &mut self,
+        headers: &[(usize, FoldId)],
+        calls: &[std::ops::Range<usize>],
+        height: usize,
+    ) -> Option<usize> {
+        let (id, forward) = self.page_jump.take()?;
+        if id == usize::MAX {
+            return Some(if forward { 0 } else { usize::MAX - 1 });
+        }
+        let row = headers.iter().find(|h| h.1 == FoldId::Call(id))?.0;
+        let range = calls.iter().find(|r| r.start == row)?;
+        Some(if forward {
+            row
+        } else {
+            range.end.saturating_sub(height).max(row)
+        })
+    }
+
     pub(super) fn toggle(&mut self, event_index: FoldId) {
         self.below_signature = None;
+        self.page_jump = None;
         self.selected = Some(event_index);
+        if let FoldId::Call(id) = event_index {
+            self.pages.insert(usize::MAX, id);
+            self.pages.remove(&id);
+        }
         if !self.expanded.remove(&event_index) {
             self.expanded.insert(event_index);
         }
@@ -159,6 +326,8 @@ impl TranscriptFoldState {
         self.turn_ended.hash(&mut hasher);
         self.selected.hash(&mut hasher);
         self.expanded.hash(&mut hasher);
+        self.section.hash(&mut hasher);
+        self.pages.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -212,6 +381,7 @@ fn render_new_output(
 }
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
+    pub(super) call_lines: Vec<std::ops::Range<usize>>,
     pub(super) messages: Vec<UserMessage>,
     pub(super) text: Text<'static>,
     pub(super) header_lines: Vec<(usize, FoldId)>,
@@ -238,7 +408,15 @@ impl SemanticTranscriptRender {
             start = message.lines.end;
         }
         builder.push_block(lines, None);
-        builder.finish()
+        let mut body = builder.finish();
+        for range in self.call_lines {
+            if let Some(&start) = body.rows_for_exact_line(range.start).first()
+                && let Some(&end) = body.rows_for_exact_line(range.end - 1).last()
+            {
+                body.call_rows.push(start..end + 1);
+            }
+        }
+        body
     }
 }
 
@@ -368,6 +546,7 @@ fn render_blocks(
 ) -> SemanticTranscriptRender {
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
+    let mut call_lines = Vec::new();
     let mut messages = Vec::new();
     let mut has_running_commands = false;
     // Export retains every raw event, including intermediate lifecycle records.
@@ -384,6 +563,7 @@ fn render_blocks(
                 if fold_state.turn_ended {
                     interrupt_unfinished(&mut calls);
                 }
+                let first = header_lines.len();
                 has_running_commands |= render_activity(
                     &mut lines,
                     &mut header_lines,
@@ -393,6 +573,13 @@ fn render_blocks(
                     palette,
                     options,
                 );
+                for i in first..header_lines.len() {
+                    let (start, id) = header_lines[i];
+                    if matches!(id, FoldId::Call(_)) && fold_state.is_expanded(id) {
+                        let end = header_lines.get(i + 1).map_or(lines.len(), |h| h.0);
+                        call_lines.push(start..end);
+                    }
+                }
                 continue;
             }
             ConversationBlock::Message(i) => &events[i],
@@ -508,6 +695,7 @@ fn render_blocks(
         lines.push(Line::raw(""));
     }
     SemanticTranscriptRender {
+        call_lines,
         text: Text::from(lines),
         messages,
         header_lines,
@@ -730,8 +918,10 @@ fn parse_command_exit_code(status: &str) -> Option<i64> {
 }
 
 mod activity;
-pub(super) use activity::folded_tool_updates;
 use activity::*;
+pub(super) use activity::{
+    expanded_records, folded_tool_updates, is_message as transcript_message, record_owners,
+};
 
 fn command_failure_icon(mode: IconMode) -> &'static str {
     match mode {

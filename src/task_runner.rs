@@ -26,12 +26,11 @@ use crate::artifacts::{
     HarnessInvocationStatus, StepAuxiliaryArtifactKind, StepStatus, StepTaskMetadata,
     StepUsageMetrics, StepUserAnswerKind, TRANSCRIPT_HARNESS_ANSWER_METHOD,
     TRANSCRIPT_HARNESS_ANSWER_NAME, TaskExecutionLock, TaskKind, TaskMetadata, TaskStatus,
-    TranscriptEvent, TranscriptStreamCapture, TranscriptStreamKind, decode_transcript_events_lossy,
-    forgra_root, insert_patch_output_fields, normalize_existing_dir,
-    read_execution_task_metadata_or_quarantine, read_json, reset_rework_descendants,
-    task_metadata_path, tasks_root, transcript_source_has_semantic_markers,
-    transcript_stderr_for_harness_response, transcript_stdout_for_harness_response, utf8_path_buf,
-    validate_json,
+    TranscriptEvent, TranscriptStreamCapture, TranscriptStreamKind, forgra_root,
+    insert_patch_output_fields, normalize_existing_dir, read_execution_task_metadata_or_quarantine,
+    read_json, reset_rework_descendants, task_metadata_path, tasks_root,
+    transcript_source_has_semantic_markers, transcript_stderr_for_harness_response,
+    transcript_stdout_for_harness_response, utf8_path_buf, validate_json,
 };
 #[cfg(test)]
 use crate::artifacts::{TaskParentSubtask, TaskSubtaskRef, TaskSubtasks};
@@ -168,7 +167,6 @@ const READONLY_WORKTREE_VIOLATION_FILE_PREFIX: &str = "readonly-worktree-violati
 const WORKFLOW_CONFLICT_STALE_HEAD_RETRIES: u32 = 3;
 const IMPLEMENTATION_RETRY_INPUT: &str = "implementation-retry.json";
 const IMPLEMENTATION_RETRY_ERROR_NOTE_CHAR_LIMIT: usize = 1200;
-const STEP_STARTED_TRANSCRIPT_SNAPSHOT_SIZE_LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1006,17 +1004,19 @@ impl StepLogBuffer {
         step_id: &str,
         attempt: u32,
     ) -> Result<()> {
-        for segment in &self.segments[self.flushed_segments..] {
-            store.append_attempt_transcript_event(
-                step_id,
-                attempt,
-                &TranscriptEvent::tool_output(
-                    Some(format!("workflow/{}", segment.kind.label())),
-                    Some("workflow".to_owned()),
-                    segment.text.clone(),
-                ),
-            )?;
-        }
+        store.append_attempt_transcript_events(
+            step_id,
+            attempt,
+            self.segments[self.flushed_segments..]
+                .iter()
+                .map(|segment| {
+                    TranscriptEvent::tool_output(
+                        Some(format!("workflow/{}", segment.kind.label())),
+                        Some("workflow".to_owned()),
+                        segment.text.clone(),
+                    )
+                }),
+        )?;
         self.flushed_segments = self.segments.len();
         Ok(())
     }
@@ -6334,8 +6334,10 @@ fn append_harness_answer_quote_transcript(
     }
     if attempt_transcript_has_semantic(store, step_id, attempt, stream_capture)? {
         let event = harness_answer_transcript_event(quote.to_owned());
-        store.append_attempt_transcript_event(step_id, attempt, &event)?;
-        if let Some(control) = control {
+        let boundary = store.append_attempt_transcript_events(step_id, attempt, [&event])?;
+        if let Some(control) = control
+            && !send_transcript_boundary(control, step_id, boundary)
+        {
             forward_harness_event(
                 control,
                 HarnessStreamEvent::SemanticTranscript {
@@ -6860,55 +6862,15 @@ fn send_step_started(
             .step(&step.id)
             .map(|step| step.attempts)
             .unwrap_or(1);
-        let (transcript_events, transcript_had_omissions) =
-            step_started_transcript_snapshot(store, &step.id, attempt);
+        let path = store.attempt_transcript_artifact_path(&step.id, attempt);
         let _ = sender.send(TaskEvent::StepStarted {
             task_id: metadata.id,
             step_id: step.id.clone(),
             worktree: Some(cwd.to_path_buf()),
-            transcript_path: Some(store.attempt_transcript_artifact_path(&step.id, attempt)),
-            transcript_events,
-            transcript_had_omissions,
+            transcript_boundary: fs::metadata(&path).map_or(0, |meta| meta.len()),
+            transcript_path: Some(path),
         });
     }
-}
-
-fn step_started_transcript_snapshot(
-    store: &ArtifactStore,
-    step_id: &str,
-    attempt: u32,
-) -> (Vec<TranscriptEvent>, bool) {
-    let path = store.attempt_transcript_artifact_path(step_id, attempt);
-    let Ok(metadata) = fs::metadata(&path) else {
-        return (Vec::new(), false);
-    };
-    let total_size = metadata.len();
-    let tail_start = total_size.saturating_sub(STEP_STARTED_TRANSCRIPT_SNAPSHOT_SIZE_LIMIT);
-    let Ok(mut file) = fs::File::open(&path) else {
-        return (Vec::new(), true);
-    };
-    if tail_start > 0 && io::Seek::seek(&mut file, io::SeekFrom::Start(tail_start)).is_err() {
-        return (Vec::new(), true);
-    }
-    let mut bytes =
-        Vec::with_capacity(total_size.min(STEP_STARTED_TRANSCRIPT_SNAPSHOT_SIZE_LIMIT) as usize);
-    let mut limited = io::Read::take(file, STEP_STARTED_TRANSCRIPT_SNAPSHOT_SIZE_LIMIT);
-    if io::Read::read_to_end(&mut limited, &mut bytes).is_err() {
-        return (Vec::new(), true);
-    }
-    if tail_start > 0
-        && let Some(first_newline) = bytes.iter().position(|byte| *byte == b'\n')
-    {
-        bytes.drain(..=first_newline);
-    }
-    let Ok(source) = String::from_utf8(bytes) else {
-        return (Vec::new(), true);
-    };
-    let Some(mut decoded) = decode_transcript_events_lossy(&source) else {
-        return (Vec::new(), tail_start > 0);
-    };
-    decoded.had_omissions |= tail_start > 0;
-    (decoded.events, decoded.had_omissions)
 }
 
 fn run_outcome_from_base(base: &Utf8Path, metadata: &TaskMetadata) -> Result<TaskOutcome> {
@@ -8414,6 +8376,21 @@ fn update_completed_step_task_title(
     }
 }
 
+// The workspace can read the exact persisted prefix. Other consumers
+// still receive the original event stream.
+fn send_transcript_boundary(control: &TaskControl, step_id: &str, boundary: u64) -> bool {
+    if control.tui_owned
+        && let Some(sender) = &control.event_sender
+    {
+        let _ = sender.send(TaskEvent::TranscriptAdvanced {
+            step_id: step_id.to_owned(),
+            boundary,
+        });
+        return true;
+    }
+    false
+}
+
 fn forward_harness_event(control: &TaskControl, event: HarnessStreamEvent) {
     if let Some(sender) = &control.event_sender {
         let _ = sender.send(TaskEvent::Harness(event));
@@ -8528,6 +8505,7 @@ impl HarnessStreamBatcher {
         if let Some(pending) = &mut self.pending_semantic
             && pending.step_id == step_id
             && pending.event.coalesces_with(&event)
+            && !matches!(&event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == "acp/tool")
         {
             pending.event.push_body(event.body());
             if pending.event.body().len() >= HARNESS_STREAM_BATCH_BYTE_CAP {
@@ -8615,7 +8593,11 @@ fn record_and_forward_batched_harness_events(
         match &event {
             HarnessStreamEvent::SemanticTranscript { event, .. } => {
                 stream_capture.mark_semantic_seen();
-                store.append_attempt_transcript_event(transcript_step_id, attempt, event)?;
+                let boundary =
+                    store.append_attempt_transcript_events(transcript_step_id, attempt, [event])?;
+                if send_transcript_boundary(control, transcript_step_id, boundary) {
+                    continue;
+                }
             }
             HarnessStreamEvent::Stdout { chunk, .. } => {
                 stream_capture.push(TranscriptStreamKind::Stdout, chunk);
@@ -8813,6 +8795,15 @@ fn test_progress_recorder<'a>(
     Ok(move |progress| {
         let event = test_command_transcript_event(batch_id, progress);
         execution.append_complete_transcript_event(&event)?;
+        if control.tui_owned
+            && send_transcript_boundary(
+                control,
+                &execution.record().step_id,
+                fs::metadata(execution.transcript_path())?.len(),
+            )
+        {
+            return Ok(());
+        }
         forward_harness_event(
             control,
             HarnessStreamEvent::SemanticTranscript {
@@ -11681,7 +11672,7 @@ mod tests {
     }
 
     #[test]
-    fn step_started_transcript_snapshot_is_stable_across_later_coalescing() {
+    fn step_started_transcript_boundary_is_stable_across_later_appends() {
         let (_temp, root) = temp_utf8_dir();
         let metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
         let store = ArtifactStore::create(&root, &metadata).unwrap();
@@ -11689,14 +11680,18 @@ mod tests {
             .append_attempt_transcript_event("plan", 1, &TranscriptEvent::agent("persisted "))
             .unwrap();
 
-        let snapshot = step_started_transcript_snapshot(&store, "plan", 1);
+        let path = store.attempt_transcript_artifact_path("plan", 1);
+        let boundary = fs::metadata(&path).unwrap().len() as usize;
         store
             .append_attempt_transcript_event("plan", 1, &TranscriptEvent::agent("live"))
             .unwrap();
 
         assert_eq!(
-            snapshot,
-            (vec![TranscriptEvent::agent("persisted ")], false)
+            crate::artifacts::decode_transcript_events(
+                &fs::read_to_string(&path).unwrap()[..boundary]
+            )
+            .unwrap(),
+            Some(vec![TranscriptEvent::agent("persisted ")])
         );
         let source = fs::read_to_string(store.attempt_transcript_artifact_path("plan", 1)).unwrap();
         assert_eq!(
@@ -12236,6 +12231,18 @@ mod tests {
             }]
         );
         assert!(!batcher.has_pending());
+    }
+
+    #[test]
+    fn harness_stream_batcher_preserves_acp_snapshots() {
+        let mut batcher = HarnessStreamBatcher::default();
+        let event = |body: &str| {
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("read_file".into()), body)
+                .with_item_id(Some("same".into()))
+        };
+        assert!(batcher.push_semantic("plan".into(), event("a")).is_empty());
+        assert_eq!(batcher.push_semantic("plan".into(), event("ab")).len(), 1);
+        assert_eq!(batcher.pending_semantic.unwrap().event.body(), "ab");
     }
 
     #[test]

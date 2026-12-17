@@ -2022,6 +2022,21 @@ impl TuiApp {
         match self.tabs.get_mut(index).map(|tab| &mut tab.kind) {
             Some(MainTabKind::File(file)) => {
                 let visible_width = usize::from(pane_width.saturating_sub(2));
+                if let Some(max) = file.transcript_max_scroll
+                    && let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)
+                    && let Some(view) = self
+                        .task_artifact_views
+                        .get_mut(&tab_id)
+                        .and_then(|views| views.get_mut(&file.path))
+                    && view.change_page(
+                        cache,
+                        file.scroll.min(max),
+                        cache.line_count.saturating_sub(max),
+                        delta.signum() * 3,
+                    )
+                {
+                    return;
+                }
                 scroll_file_tab(file, delta, 3, self.palette, options, visible_width);
             }
             Some(MainTabKind::GitDiff(diff)) => {

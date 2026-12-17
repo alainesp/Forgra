@@ -2,6 +2,25 @@ use super::app::PendingFinish;
 use super::*;
 
 pub(super) enum TuiMessage {
+    ArtifactEntries(u64, Box<tasks::TaskOutputEntriesCache>),
+    StepHistory(
+        u64,
+        Uuid,
+        TaskKey,
+        Box<Result<tasks::SemanticTranscriptSource, String>>,
+    ),
+    ChatHistory(
+        Uuid,
+        u64,
+        Box<Result<(u64, tasks::SemanticTranscriptSource), String>>,
+    ),
+    TranscriptLoaded(
+        Uuid,
+        u64,
+        Utf8PathBuf,
+        Box<Result<tasks::ArtifactPreviewSource, String>>,
+    ),
+    TranscriptCopy(Uuid, u64, Result<String, String>),
     ReviewRows(Uuid, Result<Vec<ReviewRow>, String>),
     DoctorFinished(DoctorReport),
     Task(TuiTaskMessage),
@@ -187,6 +206,11 @@ impl TuiMessage {
             | Self::Projection(_)
             | Self::GeneratedCommitMessage { .. }
             | Self::WorktreePruneFinished { .. }
+            | Self::ArtifactEntries(..)
+            | Self::StepHistory(..)
+            | Self::ChatHistory(..)
+            | Self::TranscriptLoaded(..)
+            | Self::TranscriptCopy(..)
             | Self::ReviewRows(..)
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
         }
@@ -236,7 +260,8 @@ fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
             | crate::harness_adapters::HarnessStreamEvent::Stderr { .. }
             | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
             | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
-        ) => TuiMessageEffects::deferred_redraw(),
+        )
+        | TaskEvent::TranscriptAdvanced { .. } => TuiMessageEffects::deferred_redraw(),
         TaskEvent::Harness(
             crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
             | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
@@ -327,6 +352,45 @@ impl TuiApp {
             }
             TuiMessage::ProcessPtyReaderFinished { tab_id, result } => {
                 self.handle_process_pty_reader_finished(tab_id, result);
+            }
+            TuiMessage::ArtifactEntries(tab, cache) => self.publish_entries(tab, *cache),
+            TuiMessage::StepHistory(boundary, request, key, result) => {
+                if let Some(active) = self.active_tasks.get_mut(&key)
+                    && active.semantic_transcript.request == Some(request)
+                {
+                    active.semantic_transcript.request = None;
+                    match *result {
+                        Ok(history) => {
+                            if let Some(warning) = &history.warning {
+                                self.error_message = Some(warning.clone());
+                            }
+                            active.semantic_transcript.publish_history(history);
+                        }
+                        Err(error) => self.error_message = Some(error),
+                    }
+                    if active.semantic_transcript.boundary > boundary {
+                        let folds = active
+                            .tab_id
+                            .and_then(|id| self.transcript_fold_states.get(&id))
+                            .cloned()
+                            .unwrap_or_default();
+                        self.request_step_history(key, folds);
+                    }
+                }
+            }
+            TuiMessage::ChatHistory(request, tab, result) => {
+                self.publish_chat_history(request, tab, *result)
+            }
+            TuiMessage::TranscriptLoaded(request, tab, path, result) => {
+                self.publish_transcript(request, tab, path, *result)
+            }
+            TuiMessage::TranscriptCopy(request, tab, result) => {
+                if self.pending_transcript_copy == Some(request) {
+                    self.pending_transcript_copy = None;
+                    if self.tab_by_id(tab).is_some() {
+                        self.publish_artifact_copy(result);
+                    }
+                }
             }
             TuiMessage::ReviewRows(id, rows) => self.publish_review_rows(id, rows),
             TuiMessage::Refresh(message) => self.handle_refresh_message(message),

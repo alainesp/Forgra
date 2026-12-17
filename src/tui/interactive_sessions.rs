@@ -1455,6 +1455,17 @@ impl TuiApp {
         else {
             return;
         };
+        if self.runtime_tx.is_some() && record.transcript_path.as_ref() == Some(&path) {
+            tab.transcript_max_scroll.get_or_insert(0);
+            self.task_artifact_views
+                .entry(id)
+                .or_default()
+                .entry(path)
+                .or_default()
+                .folds
+                .turn_ended = record.status.is_terminal();
+            return;
+        }
         if record.transcript_path.as_ref() == Some(&path) && record.needs_transcript_replay() {
             Self::restore_file_steering(record, tab);
         }

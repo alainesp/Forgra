@@ -2,9 +2,70 @@ use super::*;
 
 #[derive(Debug, Default)]
 pub(in crate::tui) struct TaskArtifactView {
+    pub(super) retry_after: Option<std::time::Instant>,
+    pub(super) loaded: bool,
+    pub(super) request: Option<Uuid>,
+    pub(super) requested: Option<(u64, u64)>,
+    pub(super) source: Option<ArtifactPreviewSource>,
     // None follows the tail. A paused view remembers its top wrapped row.
     pub(in crate::tui::tasks) scroll: Option<usize>,
     pub(in crate::tui) folds: TranscriptFoldState,
+}
+
+impl TaskArtifactView {
+    pub(in crate::tui) fn toggle(&mut self, id: FoldId) {
+        if let Some(ArtifactPreviewSource {
+            content: TranscriptAwareContent::Semantic(source),
+            ..
+        }) = &self.source
+        {
+            self.folds.pin_section(&source.page_counts);
+        }
+        self.retry_after = None;
+        self.folds.toggle(id);
+    }
+
+    pub(in crate::tui) fn change_page(
+        &mut self,
+        cache: &TaskArtifactPreviewCache,
+        top: usize,
+        height: usize,
+        delta: isize,
+    ) -> bool {
+        let Some(ArtifactPreviewSource {
+            content: TranscriptAwareContent::Semantic(source),
+            ..
+        }) = &self.source
+        else {
+            return false;
+        };
+        if self.request.is_some() {
+            if delta < 0 {
+                self.folds.pin_section(&source.page_counts);
+            }
+            return false;
+        }
+        self.folds.change_page(
+            &cache.semantic_header_lines,
+            &cache.call_rows,
+            &source.page_counts,
+            cache.line_count,
+            top..top.saturating_add(height),
+            delta,
+        )
+    }
+
+    pub(in crate::tui) fn page_top(
+        &mut self,
+        cache: &TaskArtifactPreviewCache,
+        height: usize,
+    ) -> Option<usize> {
+        if self.request.is_some() {
+            return None;
+        }
+        self.folds
+            .page_top(&cache.semantic_header_lines, &cache.call_rows, height)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +82,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct TaskArtifactPreviewCache {
+    pub(in crate::tui) call_rows: Vec<std::ops::Range<usize>>,
     pub(in crate::tui) key: TaskArtifactPreviewCacheKey,
     pub(in crate::tui) text: Text<'static>,
     pub(in crate::tui) line_count: usize,
@@ -30,6 +92,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
+    pub(super) calls: Vec<std::ops::Range<usize>>,
     pub(super) messages: Vec<UserMessage>,
     pub(in crate::tui::tasks) text: Text<'static>,
     pub(in crate::tui::tasks) semantic_header_lines: Vec<(usize, FoldId)>,
@@ -40,17 +103,55 @@ pub(in crate::tui::tasks) struct ArtifactPreviewRender {
 #[derive(Debug)]
 pub(in crate::tui) struct ArtifactPreviewSource {
     pub(in crate::tui::tasks) content: TranscriptAwareContent,
-    total_size: u64,
+    pub(super) replay: Option<Vec<u8>>,
+    pub(super) total_size: u64,
     tail_bytes: Option<u64>,
 }
 
 impl ArtifactPreviewSource {
+    pub(super) fn notice(message: String) -> Self {
+        Self {
+            content: TranscriptAwareContent::Plain(message.into_bytes()),
+            replay: None,
+            total_size: 0,
+            tail_bytes: None,
+        }
+    }
+
+    pub(super) fn load(
+        path: &Utf8Path,
+        folds: &TranscriptFoldState,
+        session: Option<&InteractiveSessionRecord>,
+    ) -> Result<Self, String> {
+        let total_size = fs::metadata(path).map_err(|error| error.to_string())?.len();
+        if let Some(history) = indexed_session_history(path, folds, false, None, 0, session)
+            .map_err(|error| format!("{error:#}"))?
+        {
+            return Ok(Self {
+                content: TranscriptAwareContent::Semantic(history),
+                replay: None,
+                total_size,
+                tail_bytes: None,
+            });
+        }
+        let mut source = read_artifact_preview_source(path, FILE_SIZE_LIMIT)?;
+        if artifact_name_is_transcript(path.as_str()) {
+            source.replay = Some(task_transcript_replay_render(path, IconMode::default(), 0).bytes);
+        }
+        Ok(source)
+    }
+
     pub(in crate::tui) fn session(
         path: &Utf8Path,
         record: &InteractiveSessionRecord,
     ) -> Option<std::sync::Arc<Self>> {
         let mut source = read_artifact_preview_source(path, FILE_SIZE_LIMIT).ok()?;
-        let TranscriptAwareContent::Semantic(history) = &mut source.content else {
+        source.project_session(record)?;
+        Some(std::sync::Arc::new(source))
+    }
+
+    pub(super) fn project_session(&mut self, record: &InteractiveSessionRecord) -> Option<()> {
+        let TranscriptAwareContent::Semantic(history) = &mut self.content else {
             return None;
         };
         if record.needs_transcript_replay() {
@@ -62,7 +163,7 @@ impl ArtifactPreviewSource {
         {
             history.events = events;
         }
-        Some(std::sync::Arc::new(source))
+        Some(())
     }
 
     pub(in crate::tui::tasks) fn tail_banner(&self) -> Option<String> {
@@ -86,6 +187,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     fn plain(text: Text<'static>) -> ArtifactPreviewRender {
         ArtifactPreviewRender {
             text,
+            calls: Vec::new(),
             messages: Vec::new(),
             semantic_header_lines: Vec::new(),
             has_running_commands: false,
@@ -109,7 +211,9 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
     let mut warning = None;
     let mut render = match &source.content {
         TranscriptAwareContent::Semantic(semantic) => {
-            if let Some(&start) = semantic.event_offsets.first() {
+            if semantic.indexes.is_empty()
+                && let Some(&start) = semantic.event_offsets.first()
+            {
                 fold_state.retain_from(start, previous);
             }
             warning = semantic.warning.clone();
@@ -126,6 +230,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {
+                calls: rendered.call_lines,
                 messages: rendered.messages,
                 text: rendered.text,
                 semantic_header_lines: rendered.header_lines,
@@ -206,6 +311,12 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     });
     assert!(record.needs_transcript_replay());
     let mut source = SemanticTranscriptSource {
+        preceding_prompt: None,
+        preceding_bytes: 0,
+        continues: false,
+        body_lengths: Vec::new(),
+        page_counts: Default::default(),
+        indexes: Vec::new(),
         events: vec![
             codex_session_prompt_marker_event(1, "generated instructions and original").unwrap(),
             crate::artifacts::TranscriptEvent::agent("reply"),
@@ -219,7 +330,7 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     assert_eq!(source.event_offsets, [20, 200]);
 }
 
-fn restore_preview_steering(
+pub(in crate::tui) fn restore_preview_steering(
     source: &mut SemanticTranscriptSource,
     record: &InteractiveSessionRecord,
 ) {
@@ -233,8 +344,20 @@ fn restore_preview_steering(
         .map(|(event, &offset)| (offset, event.body().len().max(1)))
         .collect::<Vec<_>>()
         .into_iter();
+    let lengths = source
+        .events
+        .iter()
+        .zip(&source.body_lengths)
+        .filter_map(|(e, &n)| (!is_steering_event(e)).then_some(n))
+        .collect::<Vec<_>>();
     source.events.retain(|event| !is_steering_event(event));
-    record.replay_steering(&mut source.events);
+    record.replay_indexed_steering(
+        &mut source.events,
+        &lengths,
+        source.preceding_prompt.as_deref(),
+        source.preceding_bytes,
+        source.continues,
+    );
     source.event_offsets.clear();
     let (mut offset, mut remaining) = (0, 0);
     for event in &mut source.events {
@@ -267,6 +390,7 @@ pub(in crate::tui::tasks) fn read_artifact_preview_source(
         read_transcript_aware_tail(path, size_limit, SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT)?;
     Ok(ArtifactPreviewSource {
         content: source.content,
+        replay: None,
         total_size: source.total_size,
         tail_bytes: source.truncated.then_some(source.read_size),
     })
@@ -281,6 +405,10 @@ fn prepend_artifact_preview_banner(
         0,
         Line::from(Span::styled(banner, Style::default().fg(color))),
     );
+    for call in &mut render.calls {
+        call.start += 1;
+        call.end += 1;
+    }
     for message in &mut render.messages {
         message.lines.start += 1;
         message.lines.end += 1;
@@ -292,12 +420,25 @@ fn prepend_artifact_preview_banner(
         .collect();
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn wrap_artifact_preview(
     text: &Text<'static>,
     headers: &[(usize, FoldId)],
     messages: &[UserMessage],
     width: u16,
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
+    wrap_calls(text, headers, messages, width, &mut [])
+}
+
+pub(in crate::tui) fn wrap_calls(
+    text: &Text<'static>,
+    headers: &[(usize, FoldId)],
+    messages: &[UserMessage],
+    width: u16,
+    calls: &mut [std::ops::Range<usize>],
+) -> (Text<'static>, Vec<(usize, FoldId)>) {
+    let mut calls = calls.iter_mut().peekable();
+    let mut inside = false;
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
     let mut headers = headers.iter().peekable();
@@ -330,13 +471,43 @@ pub(in crate::tui) fn wrap_artifact_preview(
                 );
             }
         }
+        if !inside
+            && let Some(call) = calls.peek_mut()
+            && call.start == source_line
+        {
+            inside = true;
+            call.start = visual_line;
+        }
         visual_line = visual_line.saturating_add(wrapped.len());
+        if calls.peek().is_some_and(|call| call.end == source_line + 1) {
+            calls.next().unwrap().end = visual_line;
+            inside = false;
+        }
         lines.extend(wrapped);
     }
     if lines.is_empty() {
         (Text::from(""), header_lines)
     } else {
         (Text::from(lines), header_lines)
+    }
+}
+
+pub(in crate::tui) fn pin_call_header(
+    text: &mut Text<'static>,
+    headers: &mut Vec<(usize, FoldId)>,
+    full: &Text<'static>,
+    all: &[(usize, FoldId)],
+    ranges: &[std::ops::Range<usize>],
+    scroll: usize,
+) {
+    if text.lines.len() > 1
+        && let Some(range) = ranges
+            .iter()
+            .find(|r| r.start < scroll && r.contains(&scroll))
+        && let Some(&(_, id)) = all.iter().find(|(line, _)| *line == range.start)
+    {
+        text.lines[0] = full.lines[range.start].clone();
+        headers.insert(0, (scroll, id));
     }
 }
 

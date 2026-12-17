@@ -6,7 +6,7 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::artifacts::{ArtifactStore, TaskMetadata, TaskStatus, TranscriptEvent};
+use crate::artifacts::{ArtifactStore, TaskMetadata, TaskStatus};
 use crate::harness_adapters::{HarnessLiveAnswer, HarnessStreamEvent};
 #[cfg(test)]
 use crate::task_options::TaskOptions;
@@ -84,13 +84,16 @@ pub enum TaskEvent {
         task_id: Uuid,
         task_dir: Utf8PathBuf,
     },
+    TranscriptAdvanced {
+        step_id: String,
+        boundary: u64,
+    },
     StepStarted {
         task_id: Uuid,
         step_id: String,
         worktree: Option<Utf8PathBuf>,
         transcript_path: Option<Utf8PathBuf>,
-        transcript_events: Vec<TranscriptEvent>,
-        transcript_had_omissions: bool,
+        transcript_boundary: u64,
     },
     Harness(HarnessStreamEvent),
 }

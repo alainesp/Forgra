@@ -10,12 +10,35 @@ use super::*;
 pub(in crate::tui) const TRANSCRIPT_RECORD_OMISSION_WARNING: &str =
     "Forgra omitted malformed or incomplete semantic transcript content.";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::tui) struct SemanticTranscriptSource {
+    pub(in crate::tui) preceding_prompt: Option<String>,
+    pub(in crate::tui) preceding_bytes: usize,
+    pub(in crate::tui) continues: bool,
+    pub(in crate::tui) body_lengths: Vec<usize>,
+    pub(in crate::tui) page_counts: BTreeMap<usize, usize>,
+    pub(in crate::tui) indexes: Vec<std::sync::Arc<IndexedFile>>,
     pub(in crate::tui) events: Vec<TranscriptEvent>,
     pub(in crate::tui) warning: Option<String>,
-    pub(in crate::tui::tasks) event_offsets: Vec<usize>,
+    pub(in crate::tui) event_offsets: Vec<usize>,
     pub(in crate::tui::tasks) terminal_bytes: Option<Vec<u8>>,
+}
+
+impl SemanticTranscriptSource {
+    pub(in crate::tui) fn from_replay(events: Vec<TranscriptEvent>) -> Self {
+        Self {
+            preceding_prompt: None,
+            preceding_bytes: 0,
+            continues: false,
+            body_lengths: Vec::new(),
+            page_counts: Default::default(),
+            indexes: Vec::new(),
+            event_offsets: (0..events.len()).collect(),
+            events,
+            warning: None,
+            terminal_bytes: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -79,6 +102,871 @@ pub(in crate::tui) fn read_transcript_aware_tail(
         tail_start,
         preceding[0] != b'\n',
     ))
+}
+
+const COPY_LIMIT: usize = 16 * 1024 * 1024;
+
+const CHUNK_BYTES: usize = 64 * 1024;
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct IndexKey {
+    path: Utf8PathBuf,
+    boundary: u64,
+    length: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+#[derive(Debug)]
+pub(in crate::tui) struct IndexedFile {
+    id: std::sync::Arc<ChunkOwner>,
+    #[cfg(test)]
+    detail_reads: std::sync::atomic::AtomicUsize,
+    index: TranscriptIndex,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChunkOwner(Uuid);
+
+struct Chunk {
+    owner: Uuid,
+    start: u64,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+static CHUNKS: std::sync::Mutex<std::collections::VecDeque<Chunk>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+impl Drop for ChunkOwner {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = CHUNKS.lock() {
+            cache.retain(|chunk| chunk.owner != self.0);
+        }
+    }
+}
+
+impl IndexedFile {
+    // Compare the saved answer against the streamed suffix across section
+    // boundaries, without retaining earlier messages or opening tool bodies.
+    pub(in crate::tui) fn streamed_answer(
+        &self,
+        path: &Utf8Path,
+        answer: &str,
+    ) -> anyhow::Result<bool> {
+        let mut remaining = answer.trim().as_bytes();
+        let mut reader = BufReader::new(fs::File::open(path)?);
+        let mut trailing = true;
+        for (i, event) in self.index.events.iter().enumerate().rev() {
+            if !matches!(event, TranscriptEvent::Agent { .. }) {
+                if self.index.owners[i] != i
+                    || context_compaction_notice_body(event).is_some()
+                    || trailing
+                {
+                    continue;
+                }
+                break;
+            }
+            let range = &self.index.bodies[i];
+            let mut end = range.end;
+            while end > range.start {
+                let start = end.saturating_sub(CHUNK_BYTES as u64).max(range.start);
+                let mut bytes = vec![0; (end - start) as usize];
+                self.read(&mut reader, start, &mut bytes, false)?;
+                let bytes = if trailing {
+                    bytes.trim_ascii_end()
+                } else {
+                    &bytes
+                };
+                if !bytes.is_empty() {
+                    trailing = false;
+                }
+                let n = remaining.len().min(bytes.len());
+                if !remaining.ends_with(&bytes[bytes.len() - n..]) {
+                    return Ok(false);
+                }
+                remaining = &remaining[..remaining.len() - n];
+                if remaining.is_empty() {
+                    return Ok(true);
+                }
+                end = start;
+            }
+        }
+        Ok(false)
+    }
+
+    pub(in crate::tui) fn section_count(&self) -> usize {
+        self.index.sections.len().max(1)
+    }
+
+    pub(in crate::tui) fn open(
+        file: &fs::File,
+        path: &Utf8Path,
+        boundary: u64,
+    ) -> anyhow::Result<std::sync::Arc<Self>> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
+        static FILES: LazyLock<Mutex<HashMap<IndexKey, Weak<IndexedFile>>>> =
+            LazyLock::new(Default::default);
+        let metadata = file.metadata()?;
+        let key = IndexKey {
+            path: path.to_owned(),
+            boundary,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+        };
+        if let Some(existing) = FILES.lock().unwrap().get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        // Check both ends of the indexed header sequence on growth. No
+        // folded output is needed to distinguish a replaced prefix.
+        let previous = FILES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(old, _)| {
+                old.path == key.path
+                    && old.boundary < key.boundary
+                    && old.created.is_some()
+                    && old.created == key.created
+                    && (old.length < key.length
+                        || (old.length == key.length && old.modified == key.modified))
+            })
+            .filter_map(|(old, weak)| Some((old.boundary, weak.upgrade()?)))
+            .filter(|(end, source)| {
+                !source.index.damaged
+                    && source
+                        .index
+                        .bodies
+                        .last()
+                        .is_some_and(|body| body.end <= *end && *end - body.end <= 1)
+            })
+            .max_by_key(|(end, _)| *end);
+        let previous = previous.filter(|(_, source)| {
+            source.index.samples.iter().all(|(offset, sample)| {
+                let mut bytes = vec![0; sample.len()];
+                let mut reader = file;
+                reader
+                    .seek(SeekFrom::Start(*offset))
+                    .and_then(|_| reader.read_exact(&mut bytes))
+                    .is_ok()
+                    && &bytes == sample
+            })
+        });
+        let id = previous.as_ref().map_or_else(
+            || Arc::new(ChunkOwner(Uuid::new_v4())),
+            |(_, source)| source.id.clone(),
+        );
+        let (start, mut index) = previous.map_or_else(
+            || (0, TranscriptIndex::default()),
+            |(end, source)| (end, source.index.clone()),
+        );
+        index.extend(file, path, start..boundary)?;
+        let mut files = FILES.lock().unwrap();
+        files.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = files.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let source = Arc::new(Self {
+            id,
+            #[cfg(test)]
+            detail_reads: Default::default(),
+            index,
+        });
+        files.insert(key, Arc::downgrade(&source));
+        Ok(source)
+    }
+
+    // Adjacent windows choose the same split. Prefer a newline in the
+    // preceding 1 KiB and fall back to a character boundary on long lines.
+    fn read_window(
+        &self,
+        reader: &mut BufReader<fs::File>,
+        body: std::ops::Range<u64>,
+        start: u64,
+        end: u64,
+    ) -> anyhow::Result<String> {
+        Ok(self.read_window_at(reader, body, start, end)?.0)
+    }
+
+    fn read_window_at(
+        &self,
+        reader: &mut BufReader<fs::File>,
+        body: std::ops::Range<u64>,
+        start: u64,
+        end: u64,
+    ) -> anyhow::Result<(String, usize)> {
+        let base = start.saturating_sub(1024).max(body.start);
+        let mut bytes = vec![0; usize::try_from(end - base)?];
+        self.read(reader, base, &mut bytes, true)?;
+        let split = |pos: u64| {
+            let n = (pos - base) as usize;
+            if pos == body.start || pos == body.end {
+                return n;
+            }
+            let min = n.saturating_sub(1024);
+            if let Some(last) = bytes[min..n].iter().rposition(|&c| c == b'\n') {
+                return min + last + 1;
+            }
+            let mut i = n;
+            while i > min && bytes[i - 1] & 0xc0 == 0x80 {
+                i -= 1;
+            }
+            if i == min {
+                return n;
+            }
+            let width = bytes[i - 1].leading_ones() as usize;
+            if width > n - i + 1 { i - 1 } else { n }
+        };
+        Ok((
+            std::str::from_utf8(&bytes[split(start)..split(end)])?.to_owned(),
+            (base - body.start) as usize + split(start),
+        ))
+    }
+
+    fn read(
+        &self,
+        reader: &mut BufReader<fs::File>,
+        start: u64,
+        output: &mut [u8],
+        cacheable: bool,
+    ) -> anyhow::Result<()> {
+        for (i, chunk) in output.chunks_mut(CHUNK_BYTES).enumerate() {
+            let offset = start + (i * CHUNK_BYTES) as u64;
+            if cacheable {
+                let mut cache = CHUNKS.lock().unwrap();
+                if let Some(at) = cache.iter().position(|c| {
+                    c.owner == self.id.0 && c.start == offset && c.bytes.len() == chunk.len()
+                }) {
+                    let hit = cache.remove(at).unwrap();
+                    chunk.copy_from_slice(&hit.bytes);
+                    cache.push_front(hit);
+                    continue;
+                }
+            }
+            let pos = reader.stream_position()?;
+            reader.seek_relative(i64::try_from(offset)? - i64::try_from(pos)?)?;
+            reader.read_exact(chunk)?;
+            #[cfg(test)]
+            if cacheable {
+                self.detail_reads
+                    .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            if cacheable {
+                let mut cache = CHUNKS.lock().unwrap();
+                if cache.len() >= CACHE_BYTES / CHUNK_BYTES {
+                    cache.pop_back();
+                }
+                cache.push_front(Chunk {
+                    owner: self.id.0,
+                    start: offset,
+                    bytes: std::sync::Arc::from(&*chunk),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct TranscriptIndex {
+    samples: Vec<(u64, Vec<u8>)>,
+    owners: Vec<usize>,
+    secret_answers: usize,
+    redacted: BTreeSet<usize>,
+    long_commands: BTreeMap<usize, usize>,
+    parameters: BTreeMap<usize, Vec<std::ops::Range<u64>>>,
+    sections: Vec<usize>,
+    message_bytes: usize,
+    damaged: bool,
+    offsets: Vec<usize>,
+    bodies: Vec<std::ops::Range<u64>>,
+    events: Vec<TranscriptEvent>,
+}
+
+// Index the original JSON values, excluding unrelated header metadata.
+// StreamDeserializer reports byte offsets even for escaped strings.
+fn parameter_ranges(header: &str, start: u64) -> Vec<std::ops::Range<u64>> {
+    let mut ranges = Vec::new();
+    let Some(mut rest) = header
+        .strip_prefix(TRANSCRIPT_V3_MARKER_PREFIX)
+        .and_then(|s| s.trim_start().strip_prefix('{'))
+    else {
+        return ranges;
+    };
+    loop {
+        rest = rest.trim_start();
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = keys.next() else { break };
+        let Some(value) = rest[keys.byte_offset()..].trim_start().strip_prefix(':') else {
+            break;
+        };
+        let value = value.trim_start();
+        let mut values =
+            serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
+        if !matches!(values.next(), Some(Ok(_))) {
+            break;
+        }
+        let len = values.byte_offset();
+        if matches!(key.as_str(), "params" | "command") {
+            let at = start + (header.len() - value.len()) as u64;
+            ranges.push(at..at + len as u64);
+        }
+        let Some(next) = value[len..].trim_start().strip_prefix(',') else {
+            break;
+        };
+        rest = next;
+    }
+    ranges
+}
+
+impl TranscriptIndex {
+    fn extend(
+        &mut self,
+        file: &fs::File,
+        path: &Utf8Path,
+        bounds: std::ops::Range<u64>,
+    ) -> anyhow::Result<()> {
+        let end = bounds.end;
+        crate::artifacts::scan_transcript_headers(
+            BufReader::new(file),
+            path,
+            bounds,
+            |start, body, mut meta, header| {
+                self.samples.truncate(1);
+                self.samples
+                    .push((start, header.as_bytes()[..header.len().min(512)].to_vec()));
+                self.damaged |= meta.body_bytes != Some((body.end - body.start) as usize);
+                match meta.method.as_deref() {
+                    Some("item/tool/requestUserInput") => {
+                        self.secret_answers = meta
+                            .params
+                            .as_ref()
+                            .and_then(|p| p["questions"].as_array())
+                            .filter(|qs| qs.iter().any(crate::tui::codex_session::secret_question))
+                            .map_or(0, Vec::len);
+                    }
+                    Some(CODEX_SESSION_ANSWER_METHOD) if self.secret_answers > 0 => {
+                        self.redacted.insert(start as usize);
+                        self.secret_answers -= 1;
+                    }
+                    Some("forgra/codex-session-prompt") => self.secret_answers = 0,
+                    _ => {}
+                }
+                if header.len() > CHUNK_BYTES && (meta.params.is_some() || meta.command.is_some()) {
+                    let ranges = parameter_ranges(header, start);
+                    if ranges.iter().any(|r| r.end - r.start > CHUNK_BYTES as u64) {
+                        self.parameters.insert(start as usize, ranges);
+                    }
+                }
+                if body.end > end || body.start > end {
+                    self.damaged = true;
+                    return;
+                }
+                let prev = self.bodies.last().map_or(0, |r| r.end);
+                self.damaged |= start > prev + u64::from(prev != 0);
+                self.offsets.push(start as usize);
+                self.bodies.push(body);
+                meta.params = None;
+                if let Some(command) = &mut meta.command
+                    && command.len() > 4096
+                {
+                    self.long_commands.insert(start as usize, command.len());
+                    *command = command[..command.floor_char_boundary(4096)].to_owned();
+                }
+                let event = meta.into_event(String::new());
+                let bytes = if transcript_message(&event) {
+                    let r = self.bodies.last().unwrap();
+                    (r.end - r.start) as usize
+                } else {
+                    0
+                };
+                if self.sections.last().is_none_or(|&start| {
+                    self.events.len() - start >= 256 || self.message_bytes + bytes > 128 * 1024
+                }) {
+                    self.sections.push(self.events.len());
+                    self.message_bytes = 0;
+                }
+                if matches!(event, TranscriptEvent::Agent { .. }) && bytes > 128 * 1024 {
+                    for _ in 1..bytes.div_ceil(CHUNK_BYTES) {
+                        self.sections.push(self.events.len());
+                    }
+                }
+                self.message_bytes += bytes;
+                self.events.push(event);
+            },
+        )?;
+        self.owners = record_owners(&self.events);
+        // Sections containing only continuations have no rows of their own.
+        let mut next = self.events.len();
+        self.sections.reverse();
+        self.sections.retain(|&start| {
+            let keep = next == start || (start..next).any(|i| self.owners[i] == i);
+            next = start;
+            keep
+        });
+        self.sections.reverse();
+        Ok(())
+    }
+
+    fn load(
+        &mut self,
+        shared: &IndexedFile,
+        i: usize,
+        reader: &mut BufReader<fs::File>,
+        copying: bool,
+    ) -> anyhow::Result<bool> {
+        let body = &self.bodies[i];
+        let params = matches!(self.events[i], TranscriptEvent::ToolCall { .. })
+            || self.events[i].command().is_some()
+                && shared.index.long_commands.contains_key(&self.offsets[i]);
+        let start = if params {
+            self.offsets[i] as u64
+        } else {
+            body.start
+        };
+        let size = usize::try_from(body.end - start)?;
+        if copying {
+            anyhow::ensure!(size <= COPY_LIMIT + 4096, "transcript copy exceeds 16 MiB");
+        }
+        let mut bytes = vec![0; size];
+        shared.read(
+            reader,
+            start,
+            &mut bytes,
+            !transcript_message(&self.events[i]),
+        )?;
+        let text = String::from_utf8(bytes)?;
+        if params {
+            let header = text
+                .lines()
+                .next()
+                .context("missing transcript header")?
+                .strip_prefix(TRANSCRIPT_V3_MARKER_PREFIX)
+                .and_then(|s| s.strip_suffix(" -->"))
+                .context("invalid transcript header")?;
+            let meta: crate::artifacts::TranscriptEventMetadata = serde_json::from_str(header)?;
+            self.events[i] = meta.into_event(String::new());
+        }
+        let body = &text[usize::try_from(body.start - start)?..];
+        *self.events[i].body_mut() = sanitize_plain_text(body);
+        Ok(contains_terminal_controls(body.as_bytes()))
+    }
+}
+
+pub(super) fn copy_folded_transcript(
+    path: &Utf8Path,
+    folds: &TranscriptFoldState,
+) -> Result<String, String> {
+    indexed_copy(path, folds).map_err(|error| format!("{error:#}"))
+}
+
+fn indexed_copy(path: &Utf8Path, folds: &TranscriptFoldState) -> anyhow::Result<String> {
+    let Some(source) = indexed_history(path, folds, true, None)? else {
+        return match read_copyable_transcript_aware(path, FILE_SIZE_LIMIT)
+            .map_err(anyhow::Error::msg)?
+            .content
+        {
+            TranscriptAwareContent::Semantic(source) => {
+                copy_history(&source, folds, InteractiveHarness::Codex)
+            }
+            TranscriptAwareContent::Plain(bytes) => Ok(String::from_utf8(bytes)?),
+        };
+    };
+    copy_history(&source, folds, InteractiveHarness::Codex)
+}
+
+pub(in crate::tui) fn copy_history(
+    source: &SemanticTranscriptSource,
+    folds: &TranscriptFoldState,
+    harness: InteractiveHarness,
+) -> anyhow::Result<String> {
+    let projected = crate::tui::codex_session::conversation_events(&source.events, harness);
+    let rendered = render_semantic_at(
+        &projected,
+        folds,
+        ThemePalette::default(),
+        SemanticTranscriptRenderOptions::default(),
+        |i| source.event_offsets[i],
+    );
+    let mut output = source
+        .warning
+        .as_ref()
+        .map(|w| format!("{w}\n\n"))
+        .unwrap_or_default();
+    for (i, line) in rendered.text.lines.iter().enumerate() {
+        if i != 0 {
+            anyhow::ensure!(output.len() < COPY_LIMIT, "transcript copy exceeds 16 MiB");
+            output.push('\n');
+        }
+        for span in &line.spans {
+            anyhow::ensure!(
+                output.len() + span.content.len() <= COPY_LIMIT,
+                "transcript copy exceeds 16 MiB"
+            );
+            output.push_str(&span.content);
+        }
+    }
+    Ok(output)
+}
+
+pub(super) fn read_step_history(
+    path: &Utf8Path,
+    boundary: u64,
+    folds: &TranscriptFoldState,
+) -> Result<SemanticTranscriptSource, String> {
+    if let Some(history) =
+        indexed_history(path, folds, false, Some(boundary)).map_err(|e| format!("{e:#}"))?
+    {
+        return Ok(history);
+    }
+    recover_step_history(path, boundary)
+}
+
+pub(super) fn recover_step_history(
+    path: &Utf8Path,
+    boundary: u64,
+) -> Result<SemanticTranscriptSource, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(boundary).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    let mut source = semantic_transcript_content(&bytes, "", 0, 0)
+        .ok_or_else(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned())?;
+    if bytes.len() as u64 != boundary {
+        source.warning = Some(TRANSCRIPT_RECORD_OMISSION_WARNING.into());
+    }
+    Ok(source)
+}
+
+pub(in crate::tui) fn indexed_history(
+    path: &Utf8Path,
+    folds: &TranscriptFoldState,
+    copying: bool,
+    boundary: Option<u64>,
+) -> anyhow::Result<Option<SemanticTranscriptSource>> {
+    indexed_history_at(path, folds, copying, boundary, 0)
+}
+
+pub(in crate::tui) fn indexed_history_at(
+    path: &Utf8Path,
+    folds: &TranscriptFoldState,
+    copying: bool,
+    boundary: Option<u64>,
+    base: usize,
+) -> anyhow::Result<Option<SemanticTranscriptSource>> {
+    indexed_session_history(path, folds, copying, boundary, base, None)
+}
+
+pub(in crate::tui) fn indexed_session_history(
+    path: &Utf8Path,
+    folds: &TranscriptFoldState,
+    copying: bool,
+    boundary: Option<u64>,
+    base: usize,
+    session: Option<&InteractiveSessionRecord>,
+) -> anyhow::Result<Option<SemanticTranscriptSource>> {
+    let file = fs::File::open(path)?;
+    let size = boundary.unwrap_or(file.metadata()?.len());
+    // Ordinary artifacts can be arbitrarily large single lines. Only
+    // attempt a header scan for a transcript starting at offset zero.
+    const PREFIX: &[u8] = b"<!-- forgra:transcript-";
+    let mut prefix = [0; PREFIX.len()];
+    if size < PREFIX.len() as u64 {
+        return Ok(None);
+    }
+    (&file).read_exact(&mut prefix)?;
+    if prefix != PREFIX {
+        return Ok(None);
+    }
+    let shared = IndexedFile::open(&file, path, size)?;
+    let full = &shared.index;
+    if full.events.is_empty() {
+        return Ok(None);
+    }
+    let damaged = full.damaged
+        || full
+            .bodies
+            .last()
+            .is_some_and(|b| size.saturating_sub(b.end) > 1);
+    let warning = damaged.then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned());
+    let mut reader = BufReader::new(file);
+    let mut page_counts = BTreeMap::new();
+    let mut message_page = None;
+    let range = if copying || full.sections.len() <= 1 {
+        0..full.events.len()
+    } else {
+        let last = full.sections.len() - 1;
+        let section = folds.section.unwrap_or(last).min(last);
+        page_counts.insert(usize::MAX, last + 1);
+        let first = full.sections[section];
+        let end = full
+            .sections
+            .get(section + 1)
+            .copied()
+            .unwrap_or(full.events.len());
+        let page = section - full.sections.partition_point(|&start| start < first);
+        if page > 0 || end == first {
+            message_page = Some(page);
+        }
+        first..end.max(first + 1)
+    };
+    let previous_prompt = full.events[..range.start]
+        .iter()
+        .rposition(|e| native_prompt_text(e).is_some());
+    let preceding_prompt = previous_prompt
+        .and_then(|i| full.events[i].item_id())
+        .map(str::to_owned);
+    let mut preceding_bytes = (previous_prompt.map_or(0, |i| i + 1)..range.start)
+        .filter(|&i| !is_steering_event(&full.events[i]))
+        .map(|i| ((full.bodies[i].end - full.bodies[i].start) as usize).max(1))
+        .sum::<usize>();
+    let mut continues =
+        range.end < full.events.len() && native_prompt_text(&full.events[range.end]).is_none();
+    let mut index = TranscriptIndex::default();
+    for (i, &owner) in full.owners.iter().enumerate() {
+        if range.contains(&owner) {
+            index.events.push(full.events[i].clone());
+            index.offsets.push(full.offsets[i]);
+            index.bodies.push(full.bodies[i].clone());
+        }
+    }
+    let mut remaining = COPY_LIMIT;
+    let mut charge = |bytes: u64| -> anyhow::Result<()> {
+        if copying {
+            remaining = remaining
+                .checked_sub(usize::try_from(bytes)?)
+                .context("transcript copy exceeds 16 MiB")?;
+        }
+        Ok(())
+    };
+    let terminal_candidate =
+        boundary.is_none() && !copying && index.events.iter().all(is_terminal_record);
+    for i in 0..index.events.len() {
+        if transcript_message(&index.events[i]) {
+            if full.redacted.contains(&index.offsets[i]) {
+                *index.events[i].body_mut() = "[REDACTED]".into();
+                continue;
+            }
+            let body = &index.bodies[i];
+            charge(body.end - body.start)?;
+            if matches!(index.events[i], TranscriptEvent::ToolCall { .. }) {
+                charge(body.start - index.offsets[i] as u64)?;
+            }
+            let controls = if let Some(page) = message_page {
+                let body = index.bodies[i].clone();
+                let start = body.start + (page * CHUNK_BYTES) as u64;
+                let end = (start + CHUNK_BYTES as u64).min(body.end);
+                let (text, skipped) =
+                    shared.read_window_at(&mut reader, body.clone(), start, end)?;
+                preceding_bytes += skipped;
+                continues |= end < body.end;
+                index.bodies[i] = start..start + text.len() as u64;
+                *index.events[i].body_mut() = sanitize_plain_text(&text);
+                contains_terminal_controls(text.as_bytes())
+            } else {
+                index.load(&shared, i, &mut reader, copying)?
+            };
+            if terminal_candidate && controls {
+                // Preserve the bounded raw bytes for the terminal emulator.
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(record) = session {
+        crate::tui::codex_session::project_saved_commands(record, &mut index.events);
+    }
+    let offsets = index
+        .offsets
+        .iter()
+        .map(|offset| base + offset)
+        .collect::<Vec<_>>();
+    let expanded = expanded_records(&index.events, &offsets, folds);
+    // Bound the combined working set, even with every call expanded.
+    // Deferred calls keep their headers and load as scrolling reaches them.
+    let focus = folds
+        .pages
+        .get(&usize::MAX)
+        .copied()
+        .or(match folds.selected {
+            Some(FoldId::Call(id)) => Some(id),
+            _ => None,
+        });
+    let mut window = 0;
+    let mut used = 0;
+    let mut selected_window = 0;
+    let mut windows = Vec::new();
+    for (call, records) in &expanded {
+        let bytes = records
+            .iter()
+            .map(|&i| {
+                let body = &index.bodies[i];
+                (body.end - index.offsets[i] as u64).min(CHUNK_BYTES as u64) as usize
+            })
+            .sum::<usize>()
+            .min(CHUNK_BYTES);
+        if used + bytes > CHUNK_BYTES {
+            window += 1;
+            used = 0;
+        }
+        used += bytes;
+        if Some(*call) == focus {
+            selected_window = window;
+        }
+        windows.push(window);
+    }
+    for ((call, records), window) in expanded.into_iter().zip(windows) {
+        if !copying && window != selected_window {
+            page_counts.insert(
+                call,
+                if window < selected_window {
+                    DEFERRED_BEFORE
+                } else {
+                    DEFERRED_AFTER
+                },
+            );
+            continue;
+        }
+        // Load parameter headers independently of result bodies. Oversized
+        // parameters occupy their own pages before the first output page.
+        let mut charged_command = false;
+        let mut parameters = Vec::new();
+        for &i in &records {
+            if copying {
+                break;
+            }
+            if transcript_message(&index.events[i])
+                || matches!(&index.events[i], TranscriptEvent::ToolOutput {method: Some(m),..} if m=="item/commandExecution/approved")
+            {
+                continue;
+            }
+            if let Some(ranges) = full.parameters.get(&index.offsets[i]) {
+                parameters.extend(ranges.iter().map(|range| (i, range.clone())));
+            } else if matches!(index.events[i], TranscriptEvent::ToolCall { .. })
+                || full.long_commands.contains_key(&index.offsets[i])
+            {
+                let body = index.bodies[i].clone();
+                index.bodies[i].end = body.start;
+                index.load(&shared, i, &mut reader, false)?;
+                index.bodies[i] = body;
+            }
+        }
+        let length = records
+            .iter()
+            .map(|&i| index.bodies[i].end - index.bodies[i].start)
+            .sum::<u64>();
+        let parameter_pages = parameters
+            .iter()
+            .map(|(_, range)| ((range.end - range.start) as usize).div_ceil(CHUNK_BYTES))
+            .sum::<usize>();
+        let pages = parameter_pages + usize::try_from(length.div_ceil(CHUNK_BYTES as u64))?;
+        let mut page = 0;
+        if !copying && pages > 1 {
+            page_counts.insert(call, pages);
+            page = folds.pages.get(&call).copied().unwrap_or(0).min(pages - 1);
+        }
+        if page < parameter_pages {
+            for (i, range) in parameters {
+                let count = ((range.end - range.start) as usize).div_ceil(CHUNK_BYTES);
+                if page < count {
+                    let start = range.start + (page * CHUNK_BYTES) as u64;
+                    let end = (start + CHUNK_BYTES as u64).min(range.end);
+                    let text = shared.read_window(&mut reader, range, start, end)?;
+                    *index.events[i].body_mut() = sanitize_plain_text(&text);
+                    break;
+                }
+                page -= count;
+            }
+            continue;
+        }
+        let mut skip = (page - parameter_pages) as u64 * CHUNK_BYTES as u64;
+        let mut wanted = CHUNK_BYTES as u64;
+        for i in records {
+            let body = index.bodies[i].clone();
+            let len = body.end - body.start;
+            if copying {
+                if matches!(&index.events[i], TranscriptEvent::ToolOutput {method:Some(m),..} if m=="item/commandExecution/approved")
+                {
+                    continue;
+                }
+                charge(len)?;
+                if matches!(index.events[i], TranscriptEvent::ToolCall { .. }) {
+                    charge(body.start - index.offsets[i] as u64)?;
+                } else if let Some(command) = index.events[i].command() {
+                    if charged_command {
+                        if let TranscriptEvent::ToolOutput { command, .. } = &mut index.events[i] {
+                            *command = None;
+                        }
+                    } else {
+                        charge(
+                            full.long_commands
+                                .get(&index.offsets[i])
+                                .copied()
+                                .unwrap_or(command.len()) as u64,
+                        )?;
+                        charged_command = true;
+                    }
+                }
+                index.load(&shared, i, &mut reader, true)?;
+                // Each output line is indented by nine bytes in Copy.
+                let lines = index.events[i]
+                    .body()
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                charge(9 * lines as u64)?;
+                continue;
+            }
+            if len <= skip {
+                skip -= len;
+                continue;
+            }
+            let start = body.start + skip;
+            let end = (start + wanted).min(body.end);
+            let text = shared.read_window(&mut reader, body, start, end)?;
+            *index.events[i].body_mut() = sanitize_plain_text(&text);
+            wanted -= end - start;
+            skip = 0;
+            if wanted == 0 {
+                break;
+            }
+        }
+    }
+    anyhow::ensure!(
+        boundary.is_some() || reader.get_ref().metadata()?.len() == size,
+        "transcript changed during load, retry"
+    );
+    let mut events: Vec<TranscriptEvent> = Vec::new();
+    let mut event_offsets = Vec::new();
+    let mut body_lengths: Vec<usize> = Vec::new();
+    for ((event, offset), range) in index.events.into_iter().zip(offsets).zip(index.bodies) {
+        let length = ((range.end - range.start) as usize).max(1);
+        if let Some(last) = events.last_mut()
+            && !damaged
+            && last.coalesces_with(&event)
+            && !matches!(&event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == "acp/tool" || m=="acp/tool/edit")
+        {
+            *body_lengths.last_mut().unwrap() += length;
+            last.push_body(event.body());
+        } else {
+            body_lengths.push(length);
+            events.push(event);
+            event_offsets.push(offset);
+        }
+    }
+    Ok(Some(SemanticTranscriptSource {
+        preceding_prompt,
+        preceding_bytes,
+        continues,
+        body_lengths,
+        page_counts,
+        indexes: vec![shared],
+        events,
+        event_offsets,
+        terminal_bytes: None,
+        warning,
+    }))
 }
 
 pub(in crate::tui) fn read_copyable_transcript_aware(
@@ -150,6 +1038,14 @@ fn transcript_aware_read(
     }
 }
 
+fn is_terminal_record(event: &TranscriptEvent) -> bool {
+    match event {
+        TranscriptEvent::Agent { .. } => true,
+        TranscriptEvent::ToolOutput { method, .. } => method.as_deref() == Some("harness/stderr"),
+        TranscriptEvent::ToolCall { .. } => false,
+    }
+}
+
 fn semantic_transcript_content(
     bytes: &[u8],
     header: &str,
@@ -194,13 +1090,7 @@ fn semantic_transcript_content(
     // the original payload for the terminal parser only, before sanitizing
     // the semantic events used for copying and Markdown previews.
     let terminal_bytes = (!decoded.had_omissions
-        && decoded.events.iter().all(|event| match event {
-            TranscriptEvent::Agent { .. } => true,
-            TranscriptEvent::ToolOutput { method, .. } => {
-                method.as_deref() == Some("harness/stderr")
-            }
-            TranscriptEvent::ToolCall { .. } => false,
-        })
+        && decoded.events.iter().all(is_terminal_record)
         && decoded
             .events
             .iter()
@@ -217,6 +1107,12 @@ fn semantic_transcript_content(
         *event.body_mut() = sanitize_plain_text(event.body());
     }
     Some(SemanticTranscriptSource {
+        preceding_prompt: None,
+        preceding_bytes: 0,
+        continues: false,
+        body_lengths: Vec::new(),
+        page_counts: Default::default(),
+        indexes: Vec::new(),
         events: decoded.events,
         event_offsets: decoded.event_offsets,
         terminal_bytes,
@@ -244,6 +1140,474 @@ mod tests {
     use crate::test_support::temp_utf8_dir;
 
     use super::*;
+
+    #[test]
+    fn indexed_transcript_cross_section_command_and_append_share_details() {
+        use std::io::Write;
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let call = |method: &str, body: &str, status: &str| {
+            encode_transcript_event(
+                &TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), body)
+                    .with_item_id(Some("cmd".into()))
+                    .with_status(Some(status.into()))
+                    .with_command(Some("cargo test".into())),
+            )
+            .unwrap()
+        };
+        let first = call("item/started", "initial", "running");
+        let filler = encode_transcript_event(&TranscriptEvent::agent("x")).unwrap();
+        fs::write(&path, format!("{first}{}", filler.repeat(255))).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+        let old = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        folds.pin_section(&old.page_counts);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(
+            file,
+            "{}{}",
+            call("item/completed", "final", "failed"),
+            filler
+        )
+        .unwrap();
+        let new = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.indexes[0].id, new.indexes[0].id);
+        assert_eq!(new.events.last().unwrap().status(), Some("failed"));
+        assert_eq!(new.events.last().unwrap().body(), "final");
+        assert_eq!(
+            new.indexes[0]
+                .detail_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5
+        );
+        assert!(
+            copy_folded_transcript(&path, &folds)
+                .unwrap()
+                .contains("initialfinal")
+        );
+        folds.section = Some(1);
+        let tail = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail.events, [TranscriptEvent::agent("x")]);
+    }
+
+    #[test]
+    fn indexed_transcript_redacts_at_boundary_and_recovers_torn_body() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let request = TranscriptEvent::tool_call(
+            "item/tool/requestUserInput",
+            None,
+            serde_json::json!({"questions":[{"isSecret":true}]}),
+            "",
+        );
+        let answer =
+            TranscriptEvent::tool_output(Some(CODEX_SESSION_ANSWER_METHOD.into()), None, "private");
+        let row = encode_transcript_event(&TranscriptEvent::agent("x")).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}{}{}",
+                row.repeat(255),
+                encode_transcript_event(&request).unwrap(),
+                encode_transcript_event(&answer).unwrap()
+            ),
+        )
+        .unwrap();
+        let load = || {
+            indexed_history(&path, &Default::default(), false, None)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(load().events[0].body(), "[REDACTED]");
+        for declared in [9, 999] {
+            let partial = row.replace("\"body_bytes\":1", &format!("\"body_bytes\":{declared}"));
+            let mut bytes = partial.trim_end().as_bytes().to_vec();
+            bytes.push(0xf0);
+            bytes.extend(
+                encode_transcript_event(&TranscriptEvent::agent("fresh"))
+                    .unwrap()
+                    .as_bytes(),
+            );
+            fs::write(&path, bytes).unwrap();
+            let source = load();
+            assert!(source.warning.is_some());
+            assert_eq!(
+                source.events,
+                [TranscriptEvent::agent("x"), TranscriptEvent::agent("fresh")]
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_transcript_caps_combined_details_and_command_capacity() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(0));
+        let mut log = String::new();
+        for i in 0..8 {
+            folds.toggle(FoldId::Call(log.len()));
+            let event = TranscriptEvent::tool_output(
+                Some("item/completed".into()),
+                Some("command".into()),
+                "a\n".repeat(CHUNK_BYTES / 2),
+            )
+            .with_item_id(Some(i.to_string()))
+            .with_command(Some("c".repeat(32768)));
+            log.push_str(&encode_transcript_event(&event).unwrap());
+        }
+        fs::write(&path, log).unwrap();
+        let source = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            source.events.iter().map(|e| e.body().len()).sum::<usize>(),
+            CHUNK_BYTES
+        );
+        assert_eq!(
+            source
+                .page_counts
+                .values()
+                .filter(|&&v| v == DEFERRED_BEFORE)
+                .count(),
+            7
+        );
+        for event in &source.indexes[0].index.events {
+            let TranscriptEvent::ToolOutput {
+                command: Some(command),
+                ..
+            } = event
+            else {
+                panic!()
+            };
+            assert!(command.capacity() <= 4096);
+        }
+    }
+
+    #[test]
+    fn indexed_transcript_copy_rejects_aggregate_overflow() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let row =
+            encode_transcript_event(&TranscriptEvent::agent("x".repeat(1024 * 1024))).unwrap();
+        fs::write(&path, row.repeat(17)).unwrap();
+        assert!(
+            copy_folded_transcript(&path, &Default::default())
+                .unwrap_err()
+                .contains("16 MiB")
+        );
+    }
+
+    #[test]
+    fn indexed_transcript_recovers_gaps_and_larger_in_place_rewrites() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let message = |s: &str| encode_transcript_event(&TranscriptEvent::agent(s)).unwrap();
+        let folds = TranscriptFoldState::default();
+        let load = || {
+            indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap()
+        };
+        fs::write(&path, message("old")).unwrap();
+        let previous = load();
+        fs::write(
+            &path,
+            format!(
+                "{}<!-- forgra:transcript-v3 invalid -->\n{}{}",
+                message("first"),
+                message("last"),
+                "<!-- forgra:transcript-v3 incomplete"
+            ),
+        )
+        .unwrap();
+        let source = load();
+        assert!(source.warning.is_some());
+        assert_eq!(
+            source.events,
+            [
+                TranscriptEvent::agent("first"),
+                TranscriptEvent::agent("last")
+            ]
+        );
+        assert_ne!(source.indexes[0].id, previous.indexes[0].id);
+    }
+
+    #[test]
+    fn indexed_transcript_copy_does_not_charge_repeated_command_headers() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let event = TranscriptEvent::tool_output(
+            Some("item/commandExecution/outputDelta".into()),
+            Some("command".into()),
+            "x",
+        )
+        .with_item_id(Some("run".into()))
+        .with_command(Some("c".repeat(4096)));
+        let row = encode_transcript_event(&event).unwrap();
+        fs::write(&path, row.repeat(4096)).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+        let text = copy_folded_transcript(&path, &folds).unwrap();
+        assert!(text.contains(&"x".repeat(4096)));
+    }
+
+    #[test]
+    fn indexed_transcript_copy_includes_later_expanded_group() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut data = String::new();
+        let mut folds = TranscriptFoldState::default();
+        for i in 0..257 {
+            if i == 256 {
+                folds.toggle(FoldId::Group(data.len()));
+                folds.toggle(FoldId::Call(data.len()));
+            }
+            let event = TranscriptEvent::tool_output(
+                Some("acp/tool".into()),
+                Some("read_file".into()),
+                format!("output-{i}"),
+            )
+            .with_item_id(Some(i.to_string()));
+            data.push_str(&encode_transcript_event(&event).unwrap());
+        }
+        fs::write(&path, data).unwrap();
+        let text = copy_folded_transcript(&path, &folds).unwrap();
+        assert!(text.contains("output-256") && !text.contains("output-255"));
+    }
+
+    #[test]
+    fn indexed_transcript_pages_a_single_long_message() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let message = format!(
+            "{}{}end",
+            "a".repeat(CHUNK_BYTES - 1),
+            "large".repeat(CHUNK_BYTES)
+        );
+        fs::write(
+            &path,
+            encode_transcript_event(&TranscriptEvent::agent(&message)).unwrap(),
+        )
+        .unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let mut reconstructed = String::new();
+        for page in 0..message.len().div_ceil(CHUNK_BYTES) {
+            folds.section = Some(page);
+            let source = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            reconstructed.push_str(source.events[0].body());
+        }
+        assert_eq!(reconstructed, message);
+    }
+
+    #[test]
+    fn indexed_transcript_sections_and_large_parameters_are_reachable() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let call = TranscriptEvent::tool_call(
+            "test",
+            Some("read_file".into()),
+            serde_json::json!({"key":format!("{}finish","p".repeat(CHUNK_BYTES))}),
+            "result",
+        );
+        let first = encode_transcript_event(&call).unwrap();
+        let row = encode_transcript_event(&TranscriptEvent::agent("line")).unwrap();
+        fs::write(&path, format!("{first}{}", row.repeat(512))).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let load = |folds: &TranscriptFoldState| {
+            indexed_history(&path, folds, false, None).unwrap().unwrap()
+        };
+        let newest = load(&folds);
+        assert_eq!(newest.page_counts[&usize::MAX], 3);
+        assert_eq!(newest.events[0].body(), "line");
+        folds.section = Some(0);
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+        let page = load(&folds);
+        assert_eq!(page.page_counts[&0], 3);
+        assert_eq!(page.events[0].body().len(), CHUNK_BYTES);
+        folds.pages.insert(0, 1);
+        assert!(load(&folds).events[0].body().contains("finish"));
+        folds.pages.insert(0, 2);
+        assert_eq!(load(&folds).events[0].body(), "result");
+        assert!(
+            copy_folded_transcript(&path, &folds)
+                .unwrap()
+                .contains("finish")
+        );
+    }
+
+    #[test]
+    fn indexed_transcript_acp_diff_is_an_edit_before_and_after_expansion() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let event = TranscriptEvent::tool_output(
+            Some("acp/tool".into()),
+            Some("Update config".into()),
+            "--- old\n+++ new\n+enabled",
+        );
+        fs::write(&path, encode_transcript_event(&event).unwrap()).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        for expanded in [false, true] {
+            if expanded {
+                folds.toggle(FoldId::Group(0));
+                folds.toggle(FoldId::Call(0));
+            }
+            let source = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.events[0].body().is_empty(), !expanded);
+            assert!(
+                copy_history(
+                    &source,
+                    &TranscriptFoldState::default(),
+                    InteractiveHarness::Codex
+                )
+                .unwrap()
+                .contains("edit")
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_transcript_copy_loads_only_the_expanded_call() {
+        use std::io::Write;
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        let first = encode_transcript_event(&TranscriptEvent::agent("first message")).unwrap();
+        let call = |id: &str, body: &str| {
+            encode_transcript_event(
+                &TranscriptEvent::tool_output(
+                    Some("item/completed".into()),
+                    Some("command".into()),
+                    body,
+                )
+                .with_item_id(Some(id.into()))
+                .with_command(Some("cargo test".into())),
+            )
+            .unwrap()
+        };
+        let small = call(
+            "small",
+            &format!("{}{}", "x".repeat(65535), "\u{1f980}details"),
+        );
+        file.write_all(first.as_bytes()).unwrap();
+        file.write_all(small.as_bytes()).unwrap();
+        let header = call("large", "").replace("\"body_bytes\":0", "\"body_bytes\":104857600");
+        file.write_all(header.as_bytes()).unwrap();
+        let block = vec![b'x'; 1024 * 1024];
+        for _ in 0..100 {
+            file.write_all(&block).unwrap();
+        }
+        writeln!(file).unwrap();
+        let empty = encode_transcript_event(&TranscriptEvent::agent("")).unwrap();
+        for _ in 0..99996 {
+            file.write_all(empty.as_bytes()).unwrap();
+        }
+        file.write_all(
+            encode_transcript_event(&TranscriptEvent::agent("last message"))
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        file.flush().unwrap();
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(first.len()));
+        let shared = IndexedFile::open(
+            &fs::File::open(&path).unwrap(),
+            &path,
+            file.get_ref().metadata().unwrap().len(),
+        )
+        .unwrap();
+        let compact = copy_folded_transcript(&path, &folds).unwrap();
+        assert!(compact.contains("first message") && compact.contains("last message"));
+        assert!(!compact.contains("details"));
+        let reads = || {
+            shared
+                .detail_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(reads(), 0);
+        assert_eq!(shared.index.events.len(), 100_000);
+        folds.toggle(FoldId::Call(first.len()));
+        assert!(
+            copy_folded_transcript(&path, &folds)
+                .unwrap()
+                .contains("\u{1f980}details")
+        );
+        let initial = reads();
+        assert!(initial > 65536 && initial <= small.len());
+        copy_folded_transcript(&path, &folds).unwrap();
+        assert_eq!(reads(), initial);
+        folds.toggle(FoldId::Call(first.len() + small.len()));
+        assert!(
+            copy_folded_transcript(&path, &folds)
+                .unwrap_err()
+                .contains("16 MiB")
+        );
+    }
+
+    #[test]
+    fn indexed_transcript_pages_join_across_unicode_and_newlines() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let body = format!(
+            "{}\u{1f980}{}\n{}",
+            "a".repeat(65535),
+            "b".repeat(65000),
+            "c".repeat(4096)
+        );
+        let command =
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("read_file".into()), &body);
+        fs::write(&path, encode_transcript_event(&command).unwrap()).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+        let mut output = String::new();
+        for page in 0..3 {
+            folds.pages.insert(0, page);
+            let source = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.page_counts[&0], 3);
+            output.push_str(source.events[0].body());
+        }
+        assert_eq!(output, body);
+    }
+
+    #[test]
+    fn indexed_transcript_boundary_excludes_later_events_and_rebuilds_after_truncation() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let first = encode_transcript_event(&TranscriptEvent::agent("one")).unwrap();
+        let last = encode_transcript_event(&TranscriptEvent::agent("two")).unwrap();
+        fs::write(&path, format!("{first}{last}")).unwrap();
+        let folds = TranscriptFoldState::default();
+        let initial = read_step_history(&path, first.len() as u64, &folds).unwrap();
+        assert_eq!(initial.events[0].body(), "one");
+        let all = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.events[0].body(), "onetwo");
+        fs::write(&path, &last).unwrap();
+        let replaced = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.events[0].body(), "two");
+        fs::write(&path, "<!-- forgra:transcript-v2 bad -->").unwrap();
+        assert!(indexed_history(&path, &folds, false, None).is_err());
+    }
 
     fn semantic(read: TranscriptAwareRead) -> SemanticTranscriptSource {
         let TranscriptAwareContent::Semantic(source) = read.content else {

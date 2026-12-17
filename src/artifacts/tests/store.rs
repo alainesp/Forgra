@@ -228,19 +228,21 @@ fn attempt_transcript_preserves_adjacent_stream_chunks() {
 }
 
 #[test]
-fn attempt_transcript_coalesces_adjacent_agent_and_tool_output_events() {
+fn attempt_transcript_joins_appended_fragments_only_on_read() {
     let (_temp, store) = temp_store();
 
     store
         .append_attempt_transcript_event("implement", 1, &TranscriptEvent::agent("hello"))
         .unwrap();
+    let prefix = fs::read(store.attempt_transcript_artifact_path("implement", 1)).unwrap();
     store
         .append_attempt_transcript_event("implement", 1, &TranscriptEvent::agent(" world"))
         .unwrap();
 
     let source =
         fs::read_to_string(store.attempt_transcript_artifact_path("implement", 1)).unwrap();
-    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 1);
+    assert!(source.as_bytes().starts_with(&prefix));
+    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 2);
     assert_eq!(
         decode_transcript_events(&source).unwrap(),
         Some(vec![TranscriptEvent::agent("hello world")])
@@ -265,7 +267,7 @@ fn attempt_transcript_coalesces_adjacent_agent_and_tool_output_events() {
 
     let source =
         fs::read_to_string(store.attempt_transcript_artifact_path("implement", 2)).unwrap();
-    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 1);
+    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 2);
     assert_eq!(
         decode_transcript_events(&source).unwrap(),
         Some(vec![TranscriptEvent::tool_output(
@@ -300,7 +302,7 @@ fn attempt_transcript_coalesces_adjacent_agent_and_tool_output_events() {
 
     let source =
         fs::read_to_string(store.attempt_transcript_artifact_path("implement", 3)).unwrap();
-    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 1);
+    assert_eq!(source.matches(TRANSCRIPT_V3_MARKER_PREFIX).count(), 2);
     assert_eq!(
         decode_transcript_events(&source).unwrap(),
         Some(vec![TranscriptEvent::tool_output(

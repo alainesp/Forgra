@@ -7359,8 +7359,7 @@ fn step_started_event_refreshes_tasks_and_footer_without_log_text() {
             step_id: "implement".to_owned(),
             worktree: Some(worktree),
             transcript_path: None,
-            transcript_events: Vec::new(),
-            transcript_had_omissions: false,
+            transcript_boundary: 0,
         },
     }));
 
@@ -7504,8 +7503,7 @@ fn lifecycle_run_events_seed_active_task_activity() {
             step_id: "implement".to_owned(),
             worktree: None,
             transcript_path: None,
-            transcript_events: Vec::new(),
-            transcript_had_omissions: false,
+            transcript_boundary: 0,
         },
     }));
 
@@ -19118,6 +19116,58 @@ fn active_task_v3_transcript_renders_context_compaction_notice_inline() {
 }
 
 #[test]
+fn indexed_transcript_live_step_advances_during_history_load() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let first = encoded_transcript(&TranscriptEvent::agent("persisted "));
+    let both = format!(
+        "{first}{}",
+        encoded_transcript(&TranscriptEvent::agent("live"))
+    );
+    fs::write(&path, &both).unwrap();
+    let mut app = test_app(root);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let state = &mut app.active_tasks.get_mut(&key).unwrap().semantic_transcript;
+    state.bind("plan".into(), Some(path), None);
+    state.boundary = first.len() as u64;
+    app.request_step_history(key, TranscriptFoldState::default());
+    app.handle_task_event(
+        key,
+        TaskEvent::TranscriptAdvanced {
+            step_id: "plan".into(),
+            boundary: both.len() as u64,
+        },
+    );
+    for expected in ["persisted ", "persisted live"] {
+        app.handle_tui_message(rx.blocking_recv().unwrap());
+        let source = app.active_tasks[&key]
+            .semantic_transcript
+            .history
+            .as_ref()
+            .unwrap();
+        assert_eq!(source.events.len(), 1);
+        assert_eq!(source.events[0].body(), expected);
+    }
+    let _guard = super::guarded_fs::forbid_io();
+    app.copy_selected_artifact_file(tab);
+    assert!(
+        app.pending_transcript_copy.is_some(),
+        "{:?}",
+        app.error_message
+    );
+    let TuiMessage::TranscriptCopy(_, _, result) = rx.blocking_recv().unwrap() else {
+        panic!()
+    };
+    assert!(result.unwrap().contains("persisted live"));
+    for width in [110, 110, 90] {
+        let text = render_to_text(&mut app, width, 22);
+        assert_eq!(text.matches("persisted live").count(), 1, "{text}");
+    }
+}
+
+#[test]
 fn resumed_v3_step_hydrates_before_new_semantic_events_without_hex_or_duplication() {
     let (_temp, root) = temp_root();
     let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
@@ -19130,10 +19180,7 @@ fn resumed_v3_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
     let resumed_event = TranscriptEvent::agent("new resumed answer");
     fs::write(
         &transcript_path,
-        encoded_transcript(&TranscriptEvent::agent(format!(
-            "{persisted}{}",
-            resumed_event.body()
-        ))),
+        format!("{transcript}{}", encoded_transcript(&resumed_event)),
     )
     .unwrap();
     let replay_run = run.clone();
@@ -19148,9 +19195,8 @@ fn resumed_v3_step_hydrates_before_new_semantic_events_without_hex_or_duplicatio
             task_id: replay_run.metadata.id,
             step_id: "plan".to_owned(),
             worktree: None,
-            transcript_path: None,
-            transcript_events: vec![TranscriptEvent::agent(persisted)],
-            transcript_had_omissions: false,
+            transcript_path: Some(transcript_path.clone()),
+            transcript_boundary: transcript.len() as u64,
         },
     );
     app.handle_task_event(
@@ -19514,8 +19560,7 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
             step_id: step_id.clone(),
             worktree: None,
             transcript_path: None,
-            transcript_events: Vec::new(),
-            transcript_had_omissions: false,
+            transcript_boundary: 0,
         },
     );
     render_to_buffer(&mut app, 160, 36);
@@ -19769,7 +19814,7 @@ fn running_command_cache_tracks_frames_and_stabilizes_when_terminal() {
         .update_render_cache(stale_frame_cache);
     guarded_render(&mut app);
     let next_frame = active_task_semantic_cache_snapshot(&app, task_key);
-    assert_eq!(next_frame.1, running.1 + 1);
+    assert_eq!(next_frame.1, running.1);
     assert_ne!(next_frame.0.animation_frame, Some(usize::MAX));
 
     app.handle_task_event(
@@ -19842,6 +19887,232 @@ fn codex_session_uses_semantic_transcript_renderer_and_fold_state() {
     );
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("process"));
+}
+
+#[test]
+fn indexed_transcript_live_command_loads_before_overflow() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let mut session = codex_session_stub("Chat");
+    session.markdown_log_path = path.clone();
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Chat".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.id = session.session_id;
+    app.interactive_sessions.push(record);
+    let buffer = session.output_buffer.clone();
+    let tab = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    let mut writer = BatchedTranscriptWriter::new(fs::File::create(&path).unwrap());
+    for event in [
+        TranscriptEvent::tool_output(
+            Some("acp/tool".into()),
+            Some("read_file".into()),
+            "line\n".repeat(25000),
+        ),
+        TranscriptEvent::tool_output(Some("item/started".into()), Some("command".into()), "")
+            .with_command(Some("c".repeat(1100000))),
+    ] {
+        writer
+            .write_all(encoded_transcript(&event).as_bytes())
+            .unwrap();
+        push_persisted_event(&writer, &buffer, 1, event);
+        {
+            let _guard = super::guarded_fs::forbid_io();
+            app.drain_codex_session_output_buffer(tab);
+            let session = codex_session_tab_ref(&app, tab);
+            assert!(session.semantic_transcript.is_empty());
+            assert!(session.history_request.is_some());
+        }
+        app.handle_tui_message(rx.blocking_recv().unwrap());
+        let (_, history) = codex_session_tab_ref(&app, tab).history.as_ref().unwrap();
+        assert!(
+            history
+                .events
+                .iter()
+                .all(|e| e.body().is_empty() && e.command().is_none_or(|s| s.len() <= 4096))
+        );
+    }
+}
+
+#[test]
+fn indexed_transcript_steering_uses_turn_relative_positions() {
+    use super::tasks;
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "test".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.push_running_turn(None, None);
+    record.turns[0].turn_generation = Some(1);
+    record.turns[0].steering.push(SteeringSubmission {
+        id: uuid::Uuid::new_v4(),
+        status: crate::acp::Delivery::Accepted,
+        launch: codex_launch_options("edit"),
+        original: "edit".into(),
+        fallback_turn: None,
+        queued_before: 0,
+        position: 256,
+    });
+    let prompt = codex_session_prompt_marker_event(1, "start").unwrap();
+    let filler = encoded_transcript(&TranscriptEvent::agent("x"));
+    fs::write(
+        &path,
+        format!(
+            "{}{}{}",
+            encoded_transcript(&prompt),
+            filler.repeat(255),
+            encoded_transcript(&TranscriptEvent::agent("ab"))
+        ),
+    )
+    .unwrap();
+    let mut folds = TranscriptFoldState::default();
+    for section in 0..2 {
+        folds.section = Some(section);
+        let mut source = tasks::indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        tasks::restore_preview_steering(&mut source, &record);
+        if section == 0 {
+            assert!(!source.events.iter().any(is_steering_event));
+        } else {
+            assert_eq!(source.events[0].body(), "a");
+            assert!(is_steering_event(&source.events[1]));
+            assert_eq!(source.events[2].body(), "b");
+        }
+    }
+}
+
+#[test]
+fn indexed_transcript_page_changes_wait_for_visible_edges() {
+    let mut folds = TranscriptFoldState::default();
+    let headers = [(3, FoldId::Call(8))];
+    let counts = BTreeMap::from([(8, 2), (usize::MAX, 3)]);
+    let scroll = |state: &mut TranscriptFoldState, top, delta| {
+        state.change_page(
+            &headers,
+            std::slice::from_ref(&(3..40)),
+            &counts,
+            60,
+            top..top + 10,
+            delta,
+        )
+    };
+    assert!(!scroll(&mut folds, 25, 10));
+    assert!(scroll(&mut folds, 30, 10));
+    assert!(!scroll(&mut folds, 8, -10));
+    assert!(scroll(&mut folds, 3, -10));
+    assert_eq!(folds.section, Some(2));
+}
+
+#[test]
+fn indexed_transcript_background_preview_rejects_stale_details_without_ui_io() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let text = encoded_transcript(&TranscriptEvent::tool_output(
+        Some("acp/tool".into()),
+        Some("read_file".into()),
+        "saved result\n".repeat(25_000),
+    ));
+    fs::write(&path, &text).unwrap();
+    let file = read_only_file_tab(&root, path.clone(), 0, 0);
+    assert_eq!(file.transcript_max_scroll, Some(0));
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let tab = 42;
+    let area = Rect::new(0, 0, 100, 20);
+    let preview = |app: &mut TuiApp, width| {
+        let _guard = super::guarded_fs::forbid_io();
+        app.task_artifact_preview(tab, &path, Rect { width, ..area })
+            .text
+            .to_string()
+    };
+    assert!(preview(&mut app, 100).contains("Loading"));
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert!(!preview(&mut app, 90).contains("saved result"));
+    let toggle = |app: &mut TuiApp, fold| {
+        let _guard = super::guarded_fs::forbid_io();
+        app.task_artifact_views
+            .get_mut(&tab)
+            .unwrap()
+            .get_mut(&path)
+            .unwrap()
+            .folds
+            .toggle(fold);
+    };
+    toggle(&mut app, FoldId::Group(0));
+    assert!(preview(&mut app, 90).contains("read_file"));
+    toggle(&mut app, FoldId::Call(0));
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert!(!preview(&mut app, 90).contains("saved result"));
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert!(preview(&mut app, 90).contains("saved result"));
+    assert!(preview(&mut app, 70).contains("saved result"));
+    assert!(rx.try_recv().is_err());
+    fs::remove_file(&path).unwrap();
+    toggle(&mut app, FoldId::Call(0));
+    preview(&mut app, 70);
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert!(preview(&mut app, 70).contains("retrying"));
+    fs::write(&path, text).unwrap();
+    let view = app
+        .task_artifact_views
+        .get_mut(&tab)
+        .unwrap()
+        .get_mut(&path)
+        .unwrap();
+    view.toggle(FoldId::Call(0));
+    view.toggle(FoldId::Call(0));
+    preview(&mut app, 70);
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert!(!preview(&mut app, 70).contains("retrying"));
+}
+
+#[test]
+fn chat_transcript_pins_call_above_u16_and_collapses_with_keyboard() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    let mut session = codex_session_stub("Chat activity");
+    session
+        .semantic_transcript
+        .push(TranscriptEvent::tool_output(
+            Some("acp/tool".into()),
+            Some("read_file".into()),
+            "line\n".repeat(66_000),
+        ));
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    app.activate_tab_by_id(id);
+    app.focus_pane = FocusPane::Main;
+    let _guard = super::guarded_fs::forbid_io();
+    app.toggle_transcript_fold(id, FoldId::Group(0));
+    app.toggle_transcript_fold(id, FoldId::Call(0));
+    app.codex_session_tab_mut_by_id(id).unwrap().scroll = 65540;
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(
+        text.contains("read_file") && text.contains("line"),
+        "{text}"
+    );
+    assert!(app.toggle_first_visible_codex_session_fold(id));
+    assert!(!app.transcript_fold_states[&id].is_expanded(FoldId::Call(0)));
+    assert!(codex_session_tab_ref(&app, id).scroll < 3);
+    assert!(!render_to_text(&mut app, 90, 20).contains("      line"));
 }
 
 #[test]
@@ -22045,7 +22316,7 @@ fn pinned_transcript_keeps_nested_details_across_step_change() {
             ("implement", StepStatus::Pending),
         ],
     );
-    let events = vec![
+    let events = [
         TranscriptEvent::agent("Plan activity"),
         TranscriptEvent::tool_output(
             Some("item/completed".into()),
@@ -22065,15 +22336,14 @@ fn pinned_transcript_keeps_nested_details_across_step_change() {
     let (key, tab) = seed_active_task_tab(&mut app, "test");
     let task_id = run.metadata.id;
     attach_active_task_tab_to_recent_task(&mut app, key, run.clone());
-    let started = |step: &str, transcript_events| TaskEvent::StepStarted {
+    let started = |step: &str, transcript_boundary| TaskEvent::StepStarted {
         task_id,
         step_id: step.into(),
         worktree: None,
         transcript_path: Some(store.transcript_artifact_path(step)),
-        transcript_events,
-        transcript_had_omissions: false,
+        transcript_boundary,
     };
-    app.handle_task_event(key, started("plan", events));
+    app.handle_task_event(key, started("plan", saved.len() as u64));
     // Publish the matching dashboard snapshot after each step-start refresh.
     app.recent_tasks = vec![run.clone()];
     render_to_text(&mut app, 120, 30);
@@ -22085,7 +22355,7 @@ fn pinned_transcript_keeps_nested_details_across_step_change() {
         live.contains("Plan activity") && live.contains("pinned detail"),
         "{live}"
     );
-    app.handle_task_event(key, started("implement", vec![]));
+    app.handle_task_event(key, started("implement", 0));
     app.recent_tasks = vec![run];
     app.recent_tasks[0].metadata.steps[0].status = StepStatus::Completed;
     app.recent_tasks[0].metadata.steps[1].status = StepStatus::Running;
@@ -23718,8 +23988,7 @@ fn dashboard_context_survives_live_questions() {
                     step_id: step.into(),
                     worktree: None,
                     transcript_path: None,
-                    transcript_events: Vec::new(),
-                    transcript_had_omissions: false,
+                    transcript_boundary: 0,
                 },
             );
             assert!(app.active_tasks[&key].progress.context.is_none());
@@ -63165,6 +63434,12 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         raw_transcript_version: 0,
         transcript_overflow_bytes: 0,
         transcript_overflow_chunks: 0,
+        history: None,
+        ask_boundary: None,
+        saved_ask_turns: 0,
+        pending_history: None,
+        history_request: None,
+        history_error: None,
         semantic_transcript: Vec::new(),
         semantic_transcript_version: 0,
         turn_body_bytes: 0,
@@ -66001,8 +66276,7 @@ fn send_step_started(app: &mut TuiApp, task_key: TaskKey, task_id: uuid::Uuid) {
             step_id: "step".to_owned(),
             worktree: None,
             transcript_path: None,
-            transcript_events: Vec::new(),
-            transcript_had_omissions: false,
+            transcript_boundary: 0,
         },
     }));
 }

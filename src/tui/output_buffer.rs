@@ -317,6 +317,10 @@ impl BatchedTranscriptWriter {
         }
     }
 
+    pub(super) fn boundary(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
     pub(super) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.file.write_all(bytes)?;
         self.pending_bytes = self.pending_bytes.saturating_add(bytes.len());
@@ -338,6 +342,7 @@ impl BatchedTranscriptWriter {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionOutputBatch {
+    pub(super) boundary: Option<u64>,
     pub(super) turn_generation: u64,
     pub(super) output: Vec<u8>,
     pub(super) semantic_body_bytes: usize,
@@ -460,6 +465,7 @@ impl CodexSessionOutputBuffer {
             return self.batches.len().saturating_sub(1);
         }
         self.batches.push(CodexSessionOutputBatch {
+            boundary: None,
             turn_generation,
             output: Vec::new(),
             semantic_body_bytes: 0,
@@ -534,6 +540,21 @@ pub(super) fn push_codex_session_output(
     });
 }
 
+pub(super) fn push_persisted_event(
+    writer: &BatchedTranscriptWriter,
+    buffer: &SharedCodexSessionOutputBuffer,
+    turn_generation: u64,
+    event: crate::artifacts::TranscriptEvent,
+) {
+    // Capture the durable prefix on the producer thread before waking the UI.
+    let boundary = writer.boundary().ok();
+    push_codex_session_buffered(buffer, |buffer| {
+        buffer.push_semantic_event(turn_generation, event);
+        buffer.batch_mut(turn_generation).boundary = boundary;
+    });
+}
+
+#[cfg(test)]
 pub(super) fn push_codex_session_semantic_event(
     buffer: &SharedCodexSessionOutputBuffer,
     turn_generation: u64,

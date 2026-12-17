@@ -932,6 +932,7 @@ impl DashboardCardTextSelectionState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct CodexSessionTranscriptSelectionState {
+    pub(in crate::tui) off_page: Option<String>,
     pub(in crate::tui) tab_id: u64,
     pub(in crate::tui) anchor: SelectableTextPosition,
     pub(in crate::tui) focus: SelectableTextPosition,

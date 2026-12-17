@@ -104,7 +104,8 @@ impl Host for ChatHost<'_> {
     fn event(&mut self, event: crate::artifacts::TranscriptEvent) -> Result<()> {
         self.writer.write_semantic_event(&event)?;
         self.writer.flush()?;
-        push_codex_session_semantic_event(
+        push_persisted_event(
+            &self.writer.markdown,
             self.context.output_buffer,
             self.context.identity.turn_generation,
             event,
@@ -313,6 +314,12 @@ impl TuiApp {
         Utf8PathBuf,
         Vec<crate::artifacts::TranscriptEvent>,
     )> {
+        let (markdown, jsonl) = self.chat_paths(record)?;
+        let events = Self::read_chat_events(record, &markdown)?;
+        Ok((markdown, jsonl, events))
+    }
+
+    fn chat_paths(&self, record: &InteractiveSessionRecord) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
         let log_dir = forgra_root(&self.state_dir).join(CODEX_SESSION_LOG_DIR);
         let checkout = crate::path_containment::ContainmentRoots::from_existing_dirs([(
             self.state_dir.as_path(),
@@ -353,19 +360,23 @@ impl TuiApp {
                 .context("ACP session has no log path")?,
             "jsonl",
         )?;
+        Ok((markdown, jsonl))
+    }
+
+    fn read_chat_events(
+        record: &InteractiveSessionRecord,
+        markdown: &Utf8Path,
+    ) -> Result<Vec<crate::artifacts::TranscriptEvent>> {
         let events = if markdown.try_exists()? {
             use crate::tui::tasks::{
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT,
                 TranscriptAwareContent, read_transcript_aware_tail,
             };
             if record.harness == InteractiveHarness::Codex {
-                crate::artifacts::validate_transcript_format(
-                    &fs::read_to_string(&markdown)?,
-                    &markdown,
-                )?;
+                crate::artifacts::validate_transcript_file(&fs::File::open(markdown)?, markdown)?;
             }
             let tail = read_transcript_aware_tail(
-                &markdown,
+                markdown,
                 SAVED_TASK_REPLAY_SIZE_LIMIT,
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT,
             )
@@ -411,7 +422,184 @@ impl TuiApp {
         } else {
             Vec::new()
         };
-        Ok((markdown, jsonl, events))
+        Ok(events)
+    }
+
+    fn load_chat_history(
+        record: &InteractiveSessionRecord,
+        path: &Utf8Path,
+        folds: &TranscriptFoldState,
+        boundary: Option<u64>,
+    ) -> Result<(u64, tasks::SemanticTranscriptSource)> {
+        let len = match fs::metadata(path) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && boundary.is_none() => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let size = boundary.unwrap_or(len);
+        anyhow::ensure!(len >= size, "Saved transcript was truncated");
+        if size > 0
+            && let Some(mut source) =
+                tasks::indexed_session_history(path, folds, false, Some(size), 0, Some(record))?
+        {
+            super::project_saved_commands(record, &mut source.events);
+            tasks::restore_preview_steering(&mut source, record);
+            return Ok((size, source));
+        }
+        anyhow::ensure!(
+            boundary.is_none(),
+            "Saved transcript changed, reopen this tab"
+        );
+        let mut events = Self::read_chat_events(record, path)?;
+        super::project_saved_commands(record, &mut events);
+        record.replay_steering(&mut events);
+        Ok((0, tasks::SemanticTranscriptSource::from_replay(events)))
+    }
+
+    pub(in crate::tui) fn request_chat_history(&mut self, id: u64, initial: bool) {
+        let Some(tx) = self.runtime_tx.clone() else {
+            return;
+        };
+        let folds = self
+            .transcript_fold_states
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let Some(tab) = self.codex_session_tab_mut_by_id(id) else {
+            return;
+        };
+        let boundary = tab
+            .pending_history
+            .map(|v| v.0)
+            .or_else(|| tab.history.as_ref().map(|(size, _)| *size));
+        if !initial && boundary.unwrap_or_default() == 0 {
+            return;
+        }
+        let path = tab.markdown_log_path.clone();
+        let session = tab.session_id;
+        let base = tab.state_dir.clone();
+        let ask_boundary = tab.ask_boundary;
+        let turns = tab
+            .pending_history
+            .map_or(tab.saved_ask_turns, |(count, _)| count as usize);
+        let version = tab.semantic_transcript_version;
+        let persist_new = initial && self.owns_workspace();
+        let request = Uuid::new_v4();
+        let Some(mut record) = self
+            .interactive_sessions
+            .iter()
+            .find(|r| r.id == session)
+            .cloned()
+        else {
+            return;
+        };
+        self.codex_session_tab_mut_by_id(id)
+            .unwrap()
+            .history_request = Some((request, version));
+        std::thread::spawn(move || {
+            let result = if record.ask.is_some() {
+                record.turns.truncate(turns);
+                crate::tui::ask_chat::bounded_ask_history(
+                    &base,
+                    &record,
+                    &folds,
+                    false,
+                    ask_boundary,
+                )
+                .and_then(|history| {
+                    if persist_new
+                        && let Some(ask) = &record.ask
+                        && record.turns.is_empty()
+                    {
+                        let store = ask.key.store(&base)?;
+                        let _lock = store.acquire_execution_lock()?;
+                        if ask.key.load(&base)?.is_none() {
+                            save_interactive_session(&base, &record)?;
+                        }
+                    }
+                    Ok(history)
+                })
+            } else {
+                Self::load_chat_history(&record, &path, &folds, boundary)
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(TuiMessage::ChatHistory(request, id, Box::new(result)));
+        });
+    }
+
+    pub(in crate::tui) fn publish_chat_history(
+        &mut self,
+        request: Uuid,
+        id: u64,
+        result: Result<(u64, tasks::SemanticTranscriptSource), String>,
+    ) {
+        let folds = self.transcript_fold_states.get(&id).cloned();
+        let Some(tab) = self.codex_session_tab_mut_by_id(id) else {
+            return;
+        };
+        let Some((active, requested_version)) = tab.history_request else {
+            return;
+        };
+        if active != request {
+            return;
+        }
+        tab.history_request = None;
+        let mut translated = None;
+        if let Some((end, version)) = tab.pending_history {
+            if tab.ask.is_some() && version != requested_version {
+                self.request_chat_history(id, false);
+                return;
+            }
+            if version != tab.semantic_transcript_version {
+                tab.pending_history = None;
+                return;
+            }
+            if let Ok((boundary, source)) = &result {
+                if tab.ask.is_some() {
+                    tab.saved_ask_turns = end as usize;
+                } else if *boundary != end {
+                    self.request_chat_history(id, false);
+                    return;
+                }
+                let base = tab.history.as_ref().map_or(0, |(size, _)| *size as usize);
+                if let Some(state) = folds
+                    && !tab.semantic_transcript.is_empty()
+                {
+                    let before = state.signature();
+                    let saved = state.into_saved(
+                        &tab.semantic_transcript,
+                        base + tab.semantic_overflow.dropped_events,
+                        &source.events,
+                        &source.event_offsets,
+                    );
+                    if saved.signature() != before {
+                        translated = Some(saved);
+                    }
+                }
+                tab.semantic_transcript.clear();
+                tab.semantic_overflow = Default::default();
+                tab.pending_history = None;
+            }
+        }
+        tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
+        match result {
+            Ok(history) => {
+                tab.history_error = None;
+                let warning = history.1.warning.clone();
+                tab.history = Some(history);
+                if warning.is_some() {
+                    self.error_message = warning;
+                }
+            }
+            Err(error) => {
+                tab.history_error = Some(error.clone());
+                self.error_message = Some(error);
+            }
+        }
+        if let Some(state) = translated {
+            self.transcript_fold_states.insert(id, state);
+            self.request_chat_history(id, false);
+        }
     }
 
     pub(in crate::tui) fn reopen_acp_session(
@@ -419,7 +607,13 @@ impl TuiApp {
         record: &InteractiveSessionRecord,
     ) -> Result<()> {
         let id = self.next_tab_id;
-        let (markdown, jsonl, mut events) = self.read_chat_replay(record)?;
+        let background = self.runtime_tx.is_some();
+        let (markdown, jsonl, mut events) = if background {
+            let (markdown, jsonl) = self.chat_paths(record)?;
+            (markdown, jsonl, Vec::new())
+        } else {
+            self.read_chat_replay(record)?
+        };
         super::project_saved_commands(record, &mut events);
         let codex = record.harness == InteractiveHarness::Codex;
         let (thread_id, reopen_error, acp_settings) = if codex {
@@ -499,6 +693,9 @@ impl TuiApp {
             *r = record;
         }
         self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        if background {
+            self.request_chat_history(id, true);
+        }
         if let Some((preset, settings)) = settings {
             self.composer.interactive_preset = preset.persistent();
             let target = self.composer.active_target_config_mut();

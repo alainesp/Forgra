@@ -300,7 +300,7 @@ impl TranscriptEvent {
 }
 
 impl TranscriptEventMetadata {
-    fn into_event(self, body: String) -> TranscriptEvent {
+    pub(crate) fn into_event(self, body: String) -> TranscriptEvent {
         match self.kind {
             TranscriptEventKind::Agent => TranscriptEvent::Agent { body },
             TranscriptEventKind::ToolCall => TranscriptEvent::ToolCall {
@@ -442,8 +442,14 @@ pub fn encode_transcript_event(event: &TranscriptEvent) -> Result<String> {
 }
 
 pub fn decode_transcript_events(source: &str) -> Result<Option<Vec<TranscriptEvent>>> {
-    Ok(decode_transcript_event_blocks(source)?
-        .map(|blocks| blocks.into_iter().map(|block| block.event).collect()))
+    let mut decoded = LossyDecodedTranscript::default();
+    let mut position = 0;
+    while let Some(marker) = next_semantic_transcript_marker(source, position) {
+        let block = marker.decode_block(source)?;
+        position = block.range.end;
+        decoded.append(block.event, marker.start, true);
+    }
+    Ok((!decoded.events.is_empty()).then_some(decoded.events))
 }
 
 #[derive(Debug, Clone)]
@@ -474,36 +480,105 @@ impl TranscriptRecordMarker {
     }
 }
 
-// Skip complete v3 bodies, which may quote markers verbatim. Damaged v3
-// records remain readable through the lossy decoder.
-pub(crate) fn validate_transcript_format(source: &str, path: &camino::Utf8Path) -> Result<()> {
-    let mut position = 0;
-    while let Some(marker) = next_semantic_transcript_marker(source, position) {
-        let header = &source[marker.start..];
-        if !header.starts_with(TRANSCRIPT_V3_MARKER_PREFIX)
-            && !TRANSCRIPT_V3_MARKER_PREFIX.starts_with(header)
-        {
-            return Err(
-                super::UnsupportedRecord(format!("{path}: unsupported transcript format")).into(),
-            );
-        }
-        position = decode_v3_body_range(source, marker.start)
-            .map_or(marker.start + 1, |(_, body)| body.end);
-    }
-    Ok(())
+/// Validate the version without allocating recorded output. A declared body
+/// may include literal markers, so only search for headers outside its range.
+pub(crate) fn validate_transcript_file(
+    file: &std::fs::File,
+    path: &camino::Utf8Path,
+) -> Result<()> {
+    scan_transcript_headers(
+        std::io::BufReader::new(file),
+        path,
+        0..file.metadata()?.len(),
+        |_, _, _, _| {},
+    )
 }
 
-pub(crate) fn decode_transcript_event_blocks(
-    source: &str,
-) -> Result<Option<Vec<DecodedTranscriptEventBlock>>> {
-    let mut blocks = Vec::new();
-    let mut position = 0;
-    while let Some(marker) = next_semantic_transcript_marker(source, position) {
-        let block = marker.decode_block(source)?;
-        position = block.range.end;
-        blocks.push(block);
+pub(crate) fn scan_transcript_headers(
+    mut reader: std::io::BufReader<impl std::io::Read + std::io::Seek>,
+    path: &camino::Utf8Path,
+    bounds: std::ops::Range<u64>,
+    mut visit: impl FnMut(u64, std::ops::Range<u64>, TranscriptEventMetadata, &str),
+) -> Result<()> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut offset = reader.seek(SeekFrom::Start(bounds.start))?;
+    let mut line = Vec::new();
+    loop {
+        if offset >= bounds.end {
+            return Ok(());
+        }
+        line.clear();
+        let len =
+            std::io::Read::take(&mut reader, bounds.end - offset).read_until(b'\n', &mut line)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let start = offset;
+        offset += len as u64;
+        let text = String::from_utf8_lossy(&line);
+        let mut position = 0;
+        while let Some(marker) = next_semantic_transcript_marker(&text, position) {
+            let header = &text[marker.start..];
+            if !header.starts_with(TRANSCRIPT_V3_MARKER_PREFIX)
+                && !TRANSCRIPT_V3_MARKER_PREFIX.starts_with(header)
+            {
+                return Err(super::UnsupportedRecord(format!(
+                    "{path}: unsupported transcript format"
+                ))
+                .into());
+            }
+            if let Ok((metadata, range)) = decode_v3_body_range(header, 0) {
+                let end = offset
+                    .checked_add(range.len() as u64)
+                    .context("transcript body offset overflow")?;
+                // Search inside a body only when its declared end is invalid.
+                reader.seek_relative(i64::try_from(end.min(bounds.end) - offset)?)?;
+                let mut actual = end;
+                if end > bounds.end
+                    || (end < bounds.end
+                        && !matches!(reader.fill_buf()?.first(), Some(b'\n' | b'<')))
+                {
+                    actual = offset;
+                    let mut fragment = vec![0; 65536];
+                    while actual < bounds.end {
+                        reader.seek(SeekFrom::Start(actual))?;
+                        let n = (bounds.end - actual).min(fragment.len() as u64) as usize;
+                        std::io::Read::read_exact(&mut reader, &mut fragment[..n])?;
+                        let prefix = b"<!-- forgra:transcript-";
+                        if let Some(at) = fragment[..n]
+                            .windows(prefix.len())
+                            .position(|w| w == prefix)
+                        {
+                            actual += at as u64;
+                            break;
+                        }
+                        actual += n as u64;
+                        if actual < bounds.end {
+                            actual -= prefix.len() as u64;
+                        }
+                    }
+                    let n = (actual - offset).min(4) as usize;
+                    reader.seek(SeekFrom::Start(actual - n as u64))?;
+                    std::io::Read::read_exact(&mut reader, &mut fragment[..n])?;
+                    if let Some(i) = fragment[..n].iter().rposition(|b| b & 0xc0 != 0x80)
+                        && std::str::from_utf8(&fragment[i..n]).is_err()
+                    {
+                        actual -= (n - i) as u64;
+                    }
+                    reader.seek(SeekFrom::Start(actual))?;
+                }
+                visit(
+                    start + marker.start as u64,
+                    offset..actual,
+                    metadata,
+                    header,
+                );
+                offset = actual;
+                break;
+            }
+            position = marker.start + 1;
+        }
     }
-    Ok((!blocks.is_empty()).then_some(blocks))
 }
 
 pub(crate) fn decode_transcript_events_lossy(source: &str) -> Option<LossyDecodedTranscript> {

@@ -22,7 +22,10 @@ pub(super) fn labels(event: &TranscriptEvent) -> (&str, &str) {
             (method, name.as_deref().unwrap_or_default())
         }
         TranscriptEvent::ToolOutput { method, name, .. } => (
-            method.as_deref().unwrap_or_default(),
+            match method.as_deref() {
+                Some("acp/tool/edit") => "acp/tool",
+                other => other.unwrap_or_default(),
+            },
             name.as_deref().unwrap_or_default(),
         ),
     }
@@ -33,7 +36,9 @@ fn category(event: &TranscriptEvent) -> &'static str {
     if is_command_transcript_event(event) {
         return "command";
     }
-    if method.contains("fileChange")
+    if matches!(event,TranscriptEvent::ToolOutput {method:Some(m),..} if m=="acp/tool/edit")
+        || method == "acp/tool" && name.to_ascii_lowercase().starts_with("update ")
+        || method.contains("fileChange")
         || (method == "acp/tool"
             && event.body().starts_with("--- ")
             && event.body().contains("\n+++ "))
@@ -50,7 +55,7 @@ fn category(event: &TranscriptEvent) -> &'static str {
     }
 }
 
-fn is_message(event: &TranscriptEvent) -> bool {
+pub(in crate::tui) fn is_message(event: &TranscriptEvent) -> bool {
     let (method, name) = labels(event);
     matches!(event, TranscriptEvent::Agent { .. })
         || context_compaction_notice_body(event).is_some()
@@ -157,7 +162,9 @@ impl<'a> Call<'a> {
             .into_iter()
             .chain(self.records.iter().copied())
         {
-            if let TranscriptEvent::ToolCall { params, .. } = event {
+            if let TranscriptEvent::ToolCall { params, .. } = event
+                && !params.is_null()
+            {
                 push_json_params(lines, params, palette);
             }
             output.push_str(event.body());
@@ -263,23 +270,66 @@ pub(super) fn interrupt_unfinished(calls: &mut [Call<'_>]) {
     }
 }
 
+/// Select the exact records used by open calls, including interleaved deltas
+/// and only the last cumulative ACP snapshot.
+pub(in crate::tui) fn expanded_records(
+    events: &[TranscriptEvent],
+    offsets: &[usize],
+    folds: &TranscriptFoldState,
+) -> Vec<(usize, Vec<usize>)> {
+    let indices: std::collections::HashMap<_, _> = events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (std::ptr::from_ref(e), i))
+        .collect();
+    let mut selected = Vec::new();
+    for block in conversation_blocks(events, &|i| offsets[i]) {
+        if let ConversationBlock::Activity(calls) = block {
+            // Copy sees the whole group, including calls whose headers were
+            // expanded in a later display section.
+            let mut open = false;
+            for call in calls {
+                open |= folds.is_expanded(FoldId::Group(call.offset));
+                if open && folds.is_expanded(FoldId::Call(call.offset)) {
+                    selected.push((
+                        call.offset,
+                        call.records
+                            .into_iter()
+                            .map(|e| indices[&std::ptr::from_ref(e)])
+                            .collect(),
+                    ));
+                }
+            }
+        }
+    }
+    selected
+}
+
 pub(super) fn conversation_blocks<'a>(
     events: &'a [TranscriptEvent],
     offset: &dyn Fn(usize) -> usize,
 ) -> Vec<ConversationBlock<'a>> {
-    group_events(events, offset, |_| {})
+    group_events(events, offset, |_, _| {})
 }
 
 pub(in crate::tui) fn folded_tool_updates(events: &[TranscriptEvent]) -> Vec<bool> {
     let mut folded = vec![false; events.len()];
-    group_events(events, &|i| i, |i| folded[i] = true);
+    group_events(events, &|i| i, |i, _| {
+        folded[i] = matches!(events[i], TranscriptEvent::ToolOutput { .. })
+    });
     folded
+}
+
+pub(in crate::tui) fn record_owners(events: &[TranscriptEvent]) -> Vec<usize> {
+    let mut owners: Vec<_> = (0..events.len()).collect();
+    group_events(events, &|i| i, |i, owner| owners[i] = owner);
+    owners
 }
 
 fn group_events<'a>(
     events: &'a [TranscriptEvent],
     offset: &dyn Fn(usize) -> usize,
-    mut on_folded_update: impl FnMut(usize),
+    mut on_folded_update: impl FnMut(usize, usize),
 ) -> Vec<ConversationBlock<'a>> {
     let mut blocks: Vec<ConversationBlock> = Vec::new();
     let mut by_id: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
@@ -357,9 +407,7 @@ fn group_events<'a>(
         {
             calls[index].merge(event);
             folded_update = matches!(event, TranscriptEvent::ToolOutput { .. });
-            if folded_update {
-                on_folded_update(i);
-            }
+            on_folded_update(i, calls[index].offset);
             continue;
         }
         if !matches!(blocks.last(), Some(ConversationBlock::Activity(_))) {
@@ -416,7 +464,10 @@ impl TranscriptFoldState {
         );
         let live = calls(live, |i| dropped + i.saturating_sub(marker));
         let saved = calls(saved, |i| offsets[i]);
-        let mut state = Self::default();
+        let mut state = self.clone();
+        state.expanded.retain(|id| id.offset() < dropped);
+        state.selected = state.selected.filter(|id| id.offset() < dropped);
+        state.pages.retain(|&id, _| id < dropped);
         for ((group, call), (target_group, target)) in live.iter().rev().zip(saved.iter().rev()) {
             if call.records[0].item_id() != target.records[0].item_id()
                 || labels(call.records[0]) != labels(target.records[0])
@@ -428,6 +479,11 @@ impl TranscriptFoldState {
                 (FoldId::Group(*group), FoldId::Group(*target_group)),
                 (FoldId::Call(call.offset), FoldId::Call(target.offset)),
             ] {
+                if let FoldId::Call(id) = old
+                    && let Some(page) = self.pages.get(&id)
+                {
+                    state.pages.insert(new.offset(), *page);
+                }
                 if self.is_expanded(old) {
                     state.expanded.insert(new);
                 }
@@ -766,7 +822,9 @@ pub(super) fn render_activity(
         " · "
     };
     let group = FoldId::Group(calls[0].offset);
-    let open = state.is_expanded(group);
+    let open = calls
+        .iter()
+        .any(|call| state.is_expanded(FoldId::Group(call.offset)));
     let running = calls
         .iter()
         .filter(|call| call.lifecycle() == CommandLifecycle::Running)

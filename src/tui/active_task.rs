@@ -52,6 +52,7 @@ pub(super) struct LiveSemanticTranscriptRenderCacheKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveSemanticTranscriptRenderCache {
+    pub(super) call_rows: Vec<std::ops::Range<usize>>,
     pub(super) key: LiveSemanticTranscriptRenderCacheKey,
     pub(super) text: Text<'static>,
     pub(super) line_count: usize,
@@ -175,6 +176,9 @@ impl ActiveTaskTerminalState {
 }
 
 pub(super) struct ActiveTaskSemanticTranscriptState {
+    pub(super) boundary: u64,
+    pub(super) request: Option<Uuid>,
+    pub(super) history: Option<SemanticTranscriptSource>,
     events: Vec<crate::artifacts::TranscriptEvent>,
     overflow: SemanticOverflowStats,
     version: u64,
@@ -186,6 +190,9 @@ pub(super) struct ActiveTaskSemanticTranscriptState {
 impl ActiveTaskSemanticTranscriptState {
     pub(super) fn new() -> Self {
         Self {
+            boundary: 0,
+            request: None,
+            history: None,
             events: Vec::new(),
             overflow: SemanticOverflowStats::default(),
             version: 0,
@@ -201,6 +208,9 @@ impl ActiveTaskSemanticTranscriptState {
         transcript_path: Option<Utf8PathBuf>,
         source: Option<SemanticTranscriptSource>,
     ) {
+        self.boundary = 0;
+        self.request = None;
+        self.history = None;
         self.events.clear();
         self.overflow = SemanticOverflowStats::default();
         self.render_cache = None;
@@ -252,8 +262,13 @@ impl ActiveTaskSemanticTranscriptState {
         self.version = self.version.wrapping_add(1);
     }
 
+    pub(super) fn publish_history(&mut self, history: SemanticTranscriptSource) {
+        self.history = Some(history);
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.history.is_none() && self.events.is_empty()
     }
 
     pub(super) fn events(&self) -> &[crate::artifacts::TranscriptEvent] {
@@ -272,7 +287,18 @@ impl ActiveTaskSemanticTranscriptState {
         self.render_cache.as_ref()
     }
 
-    pub(super) fn render_cache_matches(&self, key: &LiveSemanticTranscriptRenderCacheKey) -> bool {
+    pub(super) fn render_cache_matches(
+        &mut self,
+        key: &LiveSemanticTranscriptRenderCacheKey,
+    ) -> bool {
+        if let Some(cache) = self.render_cache.as_mut()
+            && let Some(frame) = key.animation_frame
+            && cache.key.animation_frame != Some(frame)
+            && cache.key.icon_mode == key.icon_mode
+        {
+            animate_headers(&mut cache.text, &cache.header_lines, key.icon_mode, frame);
+            cache.key.animation_frame = Some(frame);
+        }
         self.render_cache
             .as_ref()
             .is_some_and(|cache| cache.key == *key)

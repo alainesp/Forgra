@@ -76,6 +76,12 @@ pub(super) struct CodexSessionTab {
     pub(super) raw_transcript_version: u64,
     pub(super) transcript_overflow_bytes: usize,
     pub(super) transcript_overflow_chunks: usize,
+    pub(super) ask_boundary: Option<(u32, u64)>,
+    pub(super) saved_ask_turns: usize,
+    pub(super) pending_history: Option<(u64, u64)>,
+    pub(super) history_request: Option<(Uuid, u64)>,
+    pub(super) history_error: Option<String>,
+    pub(super) history: Option<(u64, tasks::SemanticTranscriptSource)>,
     pub(super) semantic_transcript: Vec<crate::artifacts::TranscriptEvent>,
     pub(super) semantic_transcript_version: u64,
     pub(super) turn_body_bytes: usize,
@@ -143,6 +149,12 @@ impl CodexSessionTab {
             raw_transcript_version: 0,
             transcript_overflow_bytes: 0,
             transcript_overflow_chunks: 0,
+            ask_boundary: None,
+            saved_ask_turns: 0,
+            pending_history: None,
+            history_request: None,
+            history_error: None,
+            history: None,
             semantic_transcript: Vec::new(),
             semantic_transcript_version: 0,
             turn_body_bytes: 0,
@@ -202,7 +214,7 @@ pub(super) struct CodexSessionRenderCacheKey {
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionRenderCache {
     pub(super) key: CodexSessionRenderCacheKey,
-    pub(super) body: SelectableTextBody,
+    pub(super) body: Arc<SelectableTextBody>,
     pub(super) header_lines: Vec<(usize, FoldId)>,
     pub(super) rebuild_count: u64,
     pub(super) has_running_commands: bool,
@@ -689,6 +701,17 @@ impl TuiApp {
         let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
             return false;
         };
+        if tab.history.is_none()
+            && tab.pending_history.is_none()
+            && (tab.history_request.is_some() || tab.history_error.is_some())
+        {
+            self.error_message = Some(
+                tab.history_error
+                    .clone()
+                    .unwrap_or_else(|| "Waiting for transcript validation".into()),
+            );
+            return true;
+        }
         if tab.is_draft {
             return false;
         }
@@ -1130,7 +1153,8 @@ impl TuiApp {
             CodexSessionEvent::Output { chunk } => {
                 let before = codex_session_retention_marker(tab);
                 append_codex_session_chunk(tab, &chunk);
-                clear_transcript_selection = codex_session_retention_marker(tab) != before;
+                clear_transcript_selection =
+                    tab.history.is_none() && codex_session_retention_marker(tab) != before;
             }
             CodexSessionEvent::UserQuestion {
                 question,
@@ -1304,6 +1328,24 @@ impl TuiApp {
             }
         }
         if terminal {
+            if self.runtime_tx.is_some()
+                && let Some(MainTabKind::CodexSession(tab)) =
+                    self.tab_by_id(tab_id).map(|t| &t.kind)
+                && tab.ask.is_some()
+                && !tab.detached_by_clear
+                && tab.active_turn_generation.is_none()
+                && let Some(turns) = self
+                    .interactive_sessions
+                    .iter()
+                    .find(|r| r.id == tab.session_id)
+                    .map(|r| r.turns.len())
+                && turns > 0
+                && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+            {
+                tab.ask_boundary = None;
+                tab.pending_history = Some((turns as u64, tab.semantic_transcript_version));
+                self.request_chat_history(tab_id, false);
+            }
             self.release_saved_chat(tab_id);
         }
         if clear_transcript_selection {
@@ -1449,6 +1491,8 @@ impl TuiApp {
             return;
         };
         for batch in drain_codex_session_output(&buffer).batches {
+            let persisted = batch.boundary.filter(|_| self.runtime_tx.is_some());
+            let mut refresh_history = false;
             let mut clear_transcript_selection = false;
             {
                 let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
@@ -1465,10 +1509,31 @@ impl TuiApp {
                 }
                 tab.turn_body_bytes += batch.semantic_body_bytes;
                 for event in batch.semantic_events {
+                    if persisted.is_some() && !transcript_message(&event) {
+                        // The durable record is the only copy of tool details.
+                        tab.semantic_transcript_version =
+                            tab.semantic_transcript_version.wrapping_add(1);
+                        continue;
+                    }
                     let before = codex_session_retention_marker(tab);
                     append_codex_session_semantic_event(tab, event);
                     clear_transcript_selection |= codex_session_retention_marker(tab) != before;
                 }
+                clear_transcript_selection &= tab.history.is_none() && persisted.is_none();
+                if let Some(boundary) = persisted {
+                    let boundary = if tab.ask.is_some() {
+                        let turn = tab.active_turn_index.unwrap_or_default();
+                        tab.ask_boundary = Some((turn, boundary));
+                        u64::from(turn)
+                    } else {
+                        boundary
+                    };
+                    tab.pending_history = Some((boundary, tab.semantic_transcript_version));
+                    refresh_history = tab.history_request.is_none();
+                }
+            }
+            if refresh_history {
+                self.request_chat_history(tab_id, false);
             }
             if clear_transcript_selection {
                 self.clear_codex_session_transcript_selection_for_tab(tab_id);
@@ -1527,6 +1592,7 @@ impl TuiApp {
             (area, None)
         };
         if let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind)
+            && tab.history.is_none()
             && tab.semantic_overflow.dropped_events > 0
         {
             let start = tab.semantic_overflow.dropped_events;
@@ -1560,7 +1626,7 @@ impl TuiApp {
         let mut selection = self
             .codex_session_transcript_selection
             .as_ref()
-            .filter(|selection| selection.tab_id == tab_id)
+            .filter(|selection| selection.tab_id == tab_id && selection.off_page.is_none())
             .map(|selection| selection.range());
         let Some((title, body, header_lines, scroll, row_count, version, paused)) =
             self.codex_session_tab_mut_by_id(tab_id).map(|tab| {
@@ -1591,9 +1657,27 @@ impl TuiApp {
                         tab.scroll = top.row;
                     }
                     if let Some(range) = &mut selection {
-                        range.anchor = remap(range.anchor).unwrap_or(range.anchor);
-                        range.focus = remap(range.focus).unwrap_or(range.focus);
+                        if old.select_all_positions() == Some((range.anchor, range.focus))
+                            && let Some((anchor, focus)) =
+                                transcript_body.body.select_all_positions()
+                        {
+                            range.anchor = anchor;
+                            range.focus = focus;
+                        } else {
+                            range.anchor = remap(range.anchor).unwrap_or(range.anchor);
+                            range.focus = remap(range.focus).unwrap_or(range.focus);
+                        }
                     }
+                }
+                if tab.history_request.is_none()
+                    && let Some(top) = fold_state.clone().page_top(
+                        &transcript_body.header_lines,
+                        &transcript_body.body.call_rows,
+                        inner.height.into(),
+                    )
+                {
+                    tab.scroll = top.min(transcript_body.body.max_scroll(inner.height));
+                    tab.follow_tail = false;
                 }
                 let max_scroll = transcript_body.body.max_scroll(inner.height);
                 if tab.follow_tail {
@@ -1619,6 +1703,16 @@ impl TuiApp {
         else {
             return;
         };
+        if fold_state.page_jump.is_some()
+            && self
+                .codex_session_tab_mut_by_id(tab_id)
+                .is_some_and(|t| t.history_request.is_none())
+        {
+            self.transcript_fold_states
+                .entry(tab_id)
+                .or_default()
+                .page_jump = None;
+        }
         if let (Some(range), Some(selection)) =
             (selection, &mut self.codex_session_transcript_selection)
         {
@@ -1629,7 +1723,11 @@ impl TuiApp {
         let selection_range = self
             .codex_session_transcript_selection
             .as_ref()
-            .filter(|selection| selection.tab_id == tab_id && selection.has_selection())
+            .filter(|selection| {
+                selection.tab_id == tab_id
+                    && selection.has_selection()
+                    && selection.off_page.is_none()
+            })
             .map(|selection| selection.range());
         let block = focused_panel_block(
             title,
@@ -1641,6 +1739,15 @@ impl TuiApp {
             session_area,
         );
         render_selectable_text_body(frame, inner, &body, scroll, selection_range, palette);
+        if inner.height > 1
+            && let Some(row) = body.pinned_call_row(scroll)
+            && let Some(&(_, id)) = header_lines.iter().find(|(line, _)| *line == row)
+        {
+            let pinned = Rect { height: 1, ..inner };
+            frame.render_widget(Clear, pinned);
+            render_selectable_text_body(frame, pinned, &body, row, None, palette);
+            self.push_transcript_fold_hits(pinned, tab_id, scroll, &[(scroll, id)]);
+        }
         if self
             .transcript_fold_states
             .entry(tab_id)
@@ -1745,6 +1852,9 @@ impl TuiApp {
         if selection.tab_id != tab_id {
             return;
         }
+        if selection.off_page.is_some() {
+            return;
+        }
         if row_count == 0 {
             self.codex_session_transcript_selection = None;
             return;
@@ -1758,7 +1868,61 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn pin_chat_section(&mut self, tab_id: u64) {
+        if let Some(MainTabKind::CodexSession(tab)) =
+            self.tabs.iter().find(|t| t.id == tab_id).map(|t| &t.kind)
+            && let Some((_, history)) = &tab.history
+        {
+            self.transcript_fold_states
+                .entry(tab_id)
+                .or_default()
+                .pin_section(&history.page_counts);
+        }
+    }
+
     pub(super) fn scroll_codex_session_by_id(&mut self, tab_id: u64, delta: isize) {
+        if delta == isize::MIN {
+            let state = self.transcript_fold_states.entry(tab_id).or_default();
+            state.section = Some(0);
+            state.page_jump = Some((usize::MAX, true));
+            self.request_chat_history(tab_id, false);
+        } else if delta < 0 {
+            self.pin_chat_section(tab_id);
+        }
+        if let Some(hit) = self
+            .layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .find(|h| h.tab_id == tab_id)
+            && let Some(MainTabKind::CodexSession(tab)) =
+                self.tabs.iter().find(|t| t.id == tab_id).map(|t| &t.kind)
+            && let Some((_, history)) = &tab.history
+            && let Some(cache) = &tab.render_cache
+            && tab.history_request.is_none()
+            && self
+                .transcript_fold_states
+                .entry(tab_id)
+                .or_default()
+                .change_page(
+                    &cache.header_lines,
+                    &cache.body.call_rows,
+                    &history.page_counts,
+                    hit.row_count,
+                    tab.scroll..tab.scroll.saturating_add(hit.area.height.into()),
+                    delta,
+                )
+        {
+            if let Some(selection) = self
+                .codex_session_transcript_selection
+                .as_mut()
+                .filter(|s| s.tab_id == tab_id && s.off_page.is_none() && s.has_selection())
+                && cache.body.select_all_positions() != Some((selection.anchor, selection.focus))
+            {
+                selection.off_page = cache.body.selected_text(selection.range());
+            }
+            self.request_chat_history(tab_id, false);
+            return;
+        }
         let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
             return;
         };
@@ -1800,7 +1964,13 @@ impl TuiApp {
         let Some(cache) = &tab.render_cache else {
             return false;
         };
-        let rows = cache.header_lines.clone();
+        let mut rows = cache.header_lines.clone();
+        if hit.area.height > 1
+            && let Some(header) = cache.body.pinned_call_row(hit.scroll)
+            && let Some(row) = rows.iter_mut().find(|(line, _)| *line == header)
+        {
+            row.0 = hit.scroll;
+        }
         let Some((top, id)) = self
             .transcript_fold_states
             .entry(tab_id)
@@ -1853,12 +2023,25 @@ impl TuiApp {
     }
 
     pub(super) fn follow_chat_tail(&mut self, tab_id: u64) {
+        if let Some(state) = self.transcript_fold_states.get_mut(&tab_id)
+            && state.section.take().is_some()
+        {
+            state.page_jump = None;
+            self.request_chat_history(tab_id, false);
+        }
         if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
             tab.follow_tail = true;
         }
     }
 
     fn select_all_codex_session_transcript(&mut self, tab_id: u64) {
+        if self
+            .codex_session_tab_mut_by_id(tab_id)
+            .is_some_and(|tab| tab.history_request.is_some() || tab.history_error.is_some())
+        {
+            self.error_message = Some("Transcript unavailable for copying".into());
+            return;
+        }
         let Some((body, body_area, scroll, row_count)) =
             self.codex_session_transcript_model_for_tab(tab_id)
         else {
@@ -1872,7 +2055,9 @@ impl TuiApp {
         if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
             tab.follow_tail = false;
         }
+        self.pin_chat_section(tab_id);
         self.codex_session_transcript_selection = Some(CodexSessionTranscriptSelectionState {
+            off_page: None,
             tab_id,
             anchor,
             focus,
@@ -1884,6 +2069,13 @@ impl TuiApp {
     }
 
     fn copy_codex_session_transcript_selection(&mut self, tab_id: u64) {
+        if self
+            .codex_session_tab_mut_by_id(tab_id)
+            .is_some_and(|tab| tab.history_request.is_some() || tab.history_error.is_some())
+        {
+            self.error_message = Some("Transcript unavailable for copying".into());
+            return;
+        }
         let Some((body, _, _, _)) = self.codex_session_transcript_model_for_tab(tab_id) else {
             self.status_message = Some("select transcript text first".to_owned());
             return;
@@ -1896,13 +2088,86 @@ impl TuiApp {
             self.status_message = Some("select transcript text first".to_owned());
             return;
         };
-        let Some(text) = body
-            .selected_text(selection.range())
+        self.pending_transcript_copy = None;
+        if selection.off_page.is_none()
+            && body.select_all_positions() == Some((selection.anchor, selection.focus))
+            && let Some(tx) = self.runtime_tx.clone()
+            && let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind)
+            && let Some((boundary, _)) = tab.history.as_ref().filter(|(size, _)| *size > 0)
+            && let Some(record) = self
+                .interactive_sessions
+                .iter()
+                .find(|r| r.id == tab.session_id)
+                .cloned()
+        {
+            let path = tab.markdown_log_path.clone();
+            let base = tab.state_dir.clone();
+            let mut record = record;
+            if tab.ask.is_some() {
+                record.turns.truncate(tab.saved_ask_turns);
+            }
+            let ask_boundary = tab.ask_boundary;
+            let boundary = *boundary;
+            let live = tab.semantic_transcript.clone();
+            let overflow = tab.semantic_overflow;
+            let folds = self
+                .transcript_fold_states
+                .get(&tab_id)
+                .cloned()
+                .unwrap_or_default();
+            let request = Uuid::new_v4();
+            self.pending_transcript_copy = Some(request);
+            std::thread::spawn(move || {
+                let result = (|| -> Result<String> {
+                    let mut source = if record.ask.is_some() {
+                        crate::tui::ask_chat::bounded_ask_history(
+                            &base,
+                            &record,
+                            &folds,
+                            true,
+                            ask_boundary,
+                        )?
+                        .1
+                    } else {
+                        let mut source = tasks::indexed_session_history(
+                            &path,
+                            &folds,
+                            true,
+                            Some(boundary),
+                            0,
+                            Some(&record),
+                        )?
+                        .context("Transcript changed during copy")?;
+                        project_saved_commands(&record, &mut source.events);
+                        tasks::restore_preview_steering(&mut source, &record);
+                        source
+                    };
+                    let marker =
+                        usize::from(overflow.dropped_events > 0 || overflow.dropped_bytes > 0);
+                    source.event_offsets.extend((0..live.len()).map(|i| {
+                        boundary as usize + overflow.dropped_events + i.saturating_sub(marker)
+                    }));
+                    source.events.extend(live);
+                    tasks::copy_history(&source, &folds, record.harness)
+                })()
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiMessage::TranscriptCopy(request, tab_id, result));
+            });
+            return;
+        }
+        let Some(text) = selection
+            .off_page
+            .clone()
+            .or_else(|| body.selected_text(selection.range()))
             .filter(|text| !text.is_empty())
         else {
             self.status_message = Some("select transcript text first".to_owned());
             return;
         };
+        if text.len() > 16 * 1024 * 1024 {
+            self.error_message = Some("Transcript copy exceeds 16 MiB".into());
+            return;
+        }
         match set_clipboard_text(&text) {
             Ok(()) => {
                 self.error_message = None;
@@ -1917,7 +2182,7 @@ impl TuiApp {
     fn codex_session_transcript_model_for_tab(
         &self,
         tab_id: u64,
-    ) -> Option<(SelectableTextBody, Rect, usize, usize)> {
+    ) -> Option<(Arc<SelectableTextBody>, Rect, usize, usize)> {
         let hit = self
             .layout
             .codex_session_transcript_body_hits
@@ -2007,7 +2272,9 @@ impl TuiApp {
         if let Some(tab) = self.codex_session_tab_mut_by_id(hit.tab_id) {
             tab.follow_tail = false;
         }
+        self.pin_chat_section(hit.tab_id);
         self.codex_session_transcript_selection = Some(CodexSessionTranscriptSelectionState {
+            off_page: None,
             tab_id: hit.tab_id,
             anchor: position,
             focus: position,
@@ -2858,7 +3125,12 @@ async fn run_codex_session_turn(
         let event =
             crate::artifacts::TranscriptEvent::tool_output(None, Some("codex".into()), note);
         log_writer.write_semantic_event(&event)?;
-        push_codex_session_semantic_event(&output_buffer, identity.turn_generation, event);
+        push_persisted_event(
+            &log_writer.markdown,
+            &output_buffer,
+            identity.turn_generation,
+            event,
+        );
     }
     let turn =
         turn.map_err(|error| effort::failure(error, model, codex_session_effort(&options)))?;
@@ -3080,7 +3352,8 @@ fn persist_codex_session_terminal_success(
     if context.options.compact && usage.context_window_compactions == 0 {
         let event = crate::artifacts::TranscriptEvent::agent("\n\nCompaction unconfirmed\n\n");
         log_writer.write_semantic_event(&event)?;
-        push_codex_session_semantic_event(
+        push_persisted_event(
+            &log_writer.markdown,
             context.output_buffer,
             context.identity.turn_generation,
             event,
@@ -3317,7 +3590,8 @@ async fn wait_for_codex_session_turn(
                     && let Some(event) = stream.observe(plan, &method, &params, turn_id)
                 {
                     log_writer.write_semantic_event(&event)?;
-                    push_codex_session_semantic_event(
+                    push_persisted_event(
+                        &log_writer.markdown,
                         context.output_buffer,
                         context.identity.turn_generation,
                         event,
@@ -3376,7 +3650,8 @@ async fn wait_for_codex_session_turn(
                     progress(crate::agent_progress::Update::Context(None));
                     let event = key.into_transcript_notice();
                     log_writer.write_semantic_event(&event)?;
-                    push_codex_session_semantic_event(
+                    push_persisted_event(
+                        &log_writer.markdown,
                         context.output_buffer,
                         context.identity.turn_generation,
                         event,
@@ -3390,7 +3665,8 @@ async fn wait_for_codex_session_turn(
                         .or_else(|| codex_notification_transcript_event(&method, &params, ""))
                 {
                     log_writer.write_semantic_event(&event)?;
-                    push_codex_session_semantic_event(
+                    push_persisted_event(
+                        &log_writer.markdown,
                         context.output_buffer,
                         context.identity.turn_generation,
                         event,
@@ -3434,7 +3710,8 @@ async fn wait_for_codex_session_turn(
                                     note,
                                 );
                                 log_writer.write_semantic_event(&event)?;
-                                push_codex_session_semantic_event(
+                                push_persisted_event(
+                                    &log_writer.markdown,
                                     context.output_buffer,
                                     context.identity.turn_generation,
                                     event,
@@ -3464,7 +3741,8 @@ async fn wait_for_codex_session_turn(
                     {
                         project_approved_command(&mut event);
                     }
-                    push_codex_session_semantic_event(
+                    push_persisted_event(
+                        &log_writer.markdown,
                         context.output_buffer,
                         context.identity.turn_generation,
                         event,
@@ -3645,7 +3923,7 @@ impl PlanStream {
     }
 }
 
-fn secret_question(question: &Value) -> bool {
+pub(super) fn secret_question(question: &Value) -> bool {
     question["isSecret"] == true || question["is_secret"] == true
 }
 
@@ -3664,7 +3942,12 @@ async fn answer_codex_session_user_input_questions(
     let mut emit = |event: crate::artifacts::TranscriptEvent| -> Result<()> {
         log_writer.write_semantic_event(&event)?;
         log_writer.flush()?;
-        push_codex_session_semantic_event(context.output_buffer, identity.turn_generation, event);
+        push_persisted_event(
+            &log_writer.markdown,
+            context.output_buffer,
+            identity.turn_generation,
+            event,
+        );
         Ok(())
     };
     let questions = codex_user_input_questions(params)?;
@@ -4204,7 +4487,7 @@ fn append_codex_session_failure(tab: &mut CodexSessionTab, error: &str) {
 }
 
 struct CodexSessionTranscriptBody {
-    body: SelectableTextBody,
+    body: Arc<SelectableTextBody>,
     header_lines: Vec<(usize, FoldId)>,
     has_running_commands: bool,
 }
@@ -4245,6 +4528,18 @@ fn codex_session_transcript_body(
         icon_mode,
         animation_frame,
     );
+    if let Some(cache) = tab.render_cache.as_mut()
+        && cache.has_running_commands
+        && cache.key.animation_frame != Some(animation_frame)
+        && cache.key.icon_mode == icon_mode
+    {
+        Arc::make_mut(&mut cache.body).animate_headers(
+            &cache.header_lines,
+            icon_mode,
+            animation_frame,
+        );
+        cache.key.animation_frame = Some(animation_frame);
+    }
     if !tab
         .render_cache
         .as_ref()
@@ -4343,7 +4638,7 @@ fn build_codex_session_transcript_body(
     );
     let headers = std::mem::take(&mut transcript.header_lines);
     let has_running_commands = transcript.has_running_commands;
-    let body = transcript.selectable_body(usize::from(viewport_width));
+    let body = Arc::new(transcript.selectable_body(usize::from(viewport_width)));
     let header_lines = headers
         .into_iter()
         .flat_map(|(line, event)| {
@@ -4478,11 +4773,28 @@ fn codex_session_transcript_text(
         return SemanticTranscriptRender {
             messages: Vec::new(),
             text: Text::from(format!("Target: {}", tab.cwd)),
+            call_lines: Vec::new(),
             header_lines: Vec::new(),
             has_running_commands: false,
         };
     }
-    if tab.semantic_transcript.is_empty() {
+    if tab.history.is_none()
+        && tab.pending_history.is_none()
+        && (tab.history_request.is_some() || tab.history_error.is_some())
+    {
+        return SemanticTranscriptRender {
+            messages: Vec::new(),
+            text: Text::from(
+                tab.history_error
+                    .clone()
+                    .unwrap_or_else(|| "Loading transcript...".into()),
+            ),
+            call_lines: Vec::new(),
+            header_lines: Vec::new(),
+            has_running_commands: false,
+        };
+    }
+    if tab.semantic_transcript.is_empty() && tab.history.is_none() {
         return SemanticTranscriptRender {
             messages: Vec::new(),
             text: Text::from(
@@ -4491,12 +4803,28 @@ fn codex_session_transcript_text(
                     .map(|line| Line::raw(normalize_codex_shell_wrapper_lines(line)))
                     .collect::<Vec<_>>(),
             ),
+            call_lines: Vec::new(),
             header_lines: Vec::new(),
             has_running_commands: false,
         };
     }
     let overflow = tab.semantic_overflow;
-    let events = conversation_events(&tab.semantic_transcript, tab.harness);
+    let joined;
+    let events = if let Some((_, history)) = &tab.history {
+        if tab.semantic_transcript.is_empty() || !fold_state.at_tail(&history.page_counts) {
+            &history.events
+        } else {
+            joined = [
+                history.events.as_slice(),
+                tab.semantic_transcript.as_slice(),
+            ]
+            .concat();
+            &joined
+        }
+    } else {
+        &tab.semantic_transcript
+    };
+    let events = conversation_events(events, tab.harness);
     render_semantic_at(
         &events,
         fold_state,
@@ -4508,7 +4836,15 @@ fn codex_session_transcript_text(
             animation_frame,
         },
         |i| {
-            overflow.dropped_events
+            let (base, i) = if let Some((boundary, history)) = &tab.history {
+                if let Some(offset) = history.event_offsets.get(i) {
+                    return *offset;
+                }
+                (*boundary as usize, i - history.events.len())
+            } else {
+                (0, i)
+            };
+            base + overflow.dropped_events
                 + i.saturating_sub(usize::from(
                     overflow.dropped_events > 0 || overflow.dropped_bytes > 0,
                 ))

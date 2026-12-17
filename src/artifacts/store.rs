@@ -42,6 +42,25 @@ impl Drop for TaskExecutionLock {
 pub struct ArtifactStore {
     root: Utf8PathBuf,
     task_id: Uuid,
+    transcript_writes: std::sync::Arc<std::sync::Mutex<HashMap<Utf8PathBuf, TranscriptStamp>>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct TranscriptStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+impl TranscriptStamp {
+    fn read(file: &File) -> Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +137,11 @@ impl ExecutionArtifactStore {
 
 impl ArtifactStore {
     fn load_execution_v1(root: Utf8PathBuf, task_id: Uuid) -> Result<Self> {
-        let store = Self { root, task_id };
+        let store = Self {
+            root,
+            task_id,
+            transcript_writes: Default::default(),
+        };
         let metadata = store.ensure_execution_layout_task()?;
         store.validate_history(&metadata)?;
         Ok(store)
@@ -136,6 +159,7 @@ impl ArtifactStore {
         let store = Self {
             root,
             task_id: metadata.id,
+            transcript_writes: Default::default(),
         };
         let _lock = store.acquire_metadata_write_lock()?;
         store.ensure_metadata_matches_store(metadata)?;
@@ -148,6 +172,18 @@ impl ArtifactStore {
                 store.metadata_path()
             );
         }
+        Ok(store)
+    }
+
+    // Read-only Ask tab bootstrap. The history worker validates all executions
+    // before the tab can submit or copy.
+    pub(crate) fn preview_task(base: &Utf8Path, task_id: Uuid) -> Result<Self> {
+        let store = Self {
+            root: task_root(base, task_id),
+            task_id,
+            transcript_writes: Default::default(),
+        };
+        store.ensure_execution_layout_task()?;
         Ok(store)
     }
 
@@ -862,14 +898,51 @@ impl ArtifactStore {
         attempt: u32,
         event: &TranscriptEvent,
     ) -> Result<()> {
+        self.append_attempt_transcript_events(step_id, attempt, std::iter::once(event))
+            .map(|_| ())
+    }
+
+    pub(crate) fn append_attempt_transcript_events(
+        &self,
+        step_id: &str,
+        attempt: u32,
+        events: impl IntoIterator<Item = impl std::borrow::Borrow<TranscriptEvent>>,
+    ) -> Result<u64> {
+        use std::io::Write;
+        let mut batch = String::new();
+        for event in events {
+            batch.push_str(&encode_transcript_event(event.borrow())?);
+        }
+        if batch.is_empty() {
+            return Ok(0);
+        }
         let path = self
             .acquire_execution_for_write(step_id, Some(attempt))?
             .transcript_path();
-        let encoded = encode_transcript_event(event)?;
-        if try_coalesce_attempt_transcript_event(&path, event)? {
-            return Ok(());
+        ensure_parent_dir(path.as_std_path())?;
+        let mut writes = self
+            .transcript_writes
+            .lock()
+            .map_err(|_| anyhow!("transcript writer poisoned"))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        let before = TranscriptStamp::read(&file)?;
+        if before.len != 0 && writes.get(&path) != Some(&before) {
+            super::transcript::validate_transcript_file(&file, &path)?;
         }
-        append_text_file(&path, &encoded)
+        writes.remove(&path);
+        file.write_all(batch.as_bytes())
+            .and_then(|()| file.flush())
+            .with_context(|| format!("appending attempt transcript {path}"))?;
+        let after = TranscriptStamp::read(&file)?;
+        let boundary = after.len;
+        if after.len == before.len + batch.len() as u64 {
+            writes.insert(path, after);
+        }
+        Ok(boundary)
     }
 
     pub fn write_step_auxiliary_text_artifact(
@@ -1623,6 +1696,7 @@ impl ArtifactStore {
         Self {
             root: root.to_owned(),
             task_id: metadata.id,
+            transcript_writes: Default::default(),
         }
         .validate_history(metadata)
     }
@@ -1662,11 +1736,7 @@ impl ArtifactStore {
                         continue;
                     }
                     "transcript.md" => {
-                        let bytes = fs::read(path).with_context(|| format!("reading {path}"))?;
-                        super::transcript::validate_transcript_format(
-                            &String::from_utf8_lossy(&bytes),
-                            path,
-                        )?;
+                        super::transcript::validate_transcript_file(&File::open(path)?, path)?;
                         continue;
                     }
                     "output.json" => {
@@ -1893,62 +1963,6 @@ fn latest_prefixed_file(dir: &Utf8Path, prefix: &str) -> Option<Utf8PathBuf> {
     })
     .ok()?;
     Utf8PathBuf::from_path_buf(latest?.1).ok()
-}
-
-fn try_coalesce_attempt_transcript_event(path: &Utf8Path, event: &TranscriptEvent) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let bytes = fs::read(path).with_context(|| format!("reading attempt transcript {path}"))?;
-    // Never rewrite a torn UTF-8 tail with replacement characters.
-    let Ok(source) = std::str::from_utf8(&bytes) else {
-        super::transcript::validate_transcript_format(&String::from_utf8_lossy(&bytes), path)?;
-        return Ok(false);
-    };
-    let coalesced = match coalesced_attempt_transcript_source(source, event) {
-        Ok(Some(text)) => text,
-        Ok(None) => return Ok(false),
-        Err(_) => {
-            super::transcript::validate_transcript_format(source, path)?;
-            return Ok(false);
-        }
-    };
-    write_atomic_text(path, &coalesced)
-        .with_context(|| format!("replacing coalesced attempt transcript {}", path))?;
-    Ok(true)
-}
-
-fn coalesced_attempt_transcript_source(
-    source: &str,
-    event: &TranscriptEvent,
-) -> Result<Option<String>> {
-    let Some(block) = final_transcript_event_block(source)? else {
-        return Ok(None);
-    };
-    let mut previous = block.event;
-    if !previous.coalesces_with(event) {
-        return Ok(None);
-    }
-    previous.push_body(event.body());
-
-    let mut replaced = String::with_capacity(source.len().saturating_add(event.body().len()));
-    replaced.push_str(&source[..block.range.start]);
-    replaced.push_str(&encode_transcript_event(&previous)?);
-    Ok(Some(replaced))
-}
-
-fn final_transcript_event_block(source: &str) -> Result<Option<DecodedTranscriptEventBlock>> {
-    let Some(mut blocks) = decode_transcript_event_blocks(source)? else {
-        return Ok(None);
-    };
-    let Some(mut block) = blocks.pop() else {
-        return Ok(None);
-    };
-    if !source[block.range.end..].trim().is_empty() {
-        return Ok(None);
-    }
-    block.range = block.range.start..source.len();
-    Ok(Some(block))
 }
 
 fn append_text_file(path: &Utf8Path, text: &str) -> Result<()> {

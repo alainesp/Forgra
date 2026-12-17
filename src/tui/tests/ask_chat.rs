@@ -2,6 +2,90 @@ use super::*;
 use crate::tui::ask_chat::{ask_execution, ask_turn_paths};
 
 #[test]
+fn indexed_transcript_ask_partial_replies_reach_earlier_sections_and_failed_tail() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let key = app.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    let index = record.push_running_turn(None, None);
+    let log = ask_turn_paths(&key.dir(&root), index)
+        .markdown
+        .with_extension("partial");
+    let event = |s: &str| encode_transcript_event(&TranscriptEvent::agent(s)).unwrap();
+    fs::write(
+        &log,
+        format!(
+            "{}{}{}",
+            event("first"),
+            event("middle").repeat(256),
+            event("last")
+        ),
+    )
+    .unwrap();
+    let mut folds = TranscriptFoldState::default();
+    let boundary = event("first").len() as u64;
+    for copying in [false, true] {
+        let (_, source) = crate::tui::ask_chat::bounded_ask_history(
+            &root,
+            &record,
+            &folds,
+            copying,
+            Some((index, boundary)),
+        )
+        .unwrap();
+        let text = source
+            .events
+            .iter()
+            .map(TranscriptEvent::body)
+            .collect::<String>();
+        assert!(text.contains("first") && !text.contains("middle"));
+    }
+    for failed in [false, true] {
+        if failed {
+            record.mark_terminal(InteractiveSessionStatus::Failed);
+        }
+        for (section, expected) in [(None, "last"), (Some(1), "first"), (Some(0), "Answer")] {
+            folds.section = section;
+            let (_, source) =
+                crate::tui::ask_chat::indexed_ask_history(&root, &record, &folds, false).unwrap();
+            let text = source
+                .events
+                .iter()
+                .map(TranscriptEvent::body)
+                .collect::<String>();
+            assert!(text.contains(expected), "{text}");
+            assert_eq!(text.contains("Reply failed"), failed && section.is_none());
+        }
+    }
+}
+
+#[test]
+fn indexed_transcript_ask_streamed_answer_spans_sections() {
+    let (_temp, root) = temp_root();
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", "Unique answer");
+    let row = |s: &str| encode_transcript_event(&TranscriptEvent::agent(s)).unwrap();
+    fs::write(
+        dir.join("01-ask/transcript.md"),
+        format!(
+            "{}{}{}",
+            row("x").repeat(255),
+            row("Unique "),
+            row("answer")
+        ),
+    )
+    .unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let record = app.focused_ask().unwrap().load(&root).unwrap().unwrap();
+    let (_, source) =
+        crate::tui::ask_chat::indexed_ask_history(&root, &record, &Default::default(), false)
+            .unwrap();
+    assert_eq!(source.events, [TranscriptEvent::agent("answer")]);
+}
+
+#[test]
 fn ask_replay_shows_original_images_without_fallback_instructions() {
     let custom = crate::prompt_catalog::IMAGE_ONLY_FALLBACK.replace("Inspect", "Describe");
     for (prompt, expected) in [
@@ -75,6 +159,24 @@ fn ask_replay_keeps_answer_split_by_folded_command_updates_once() {
             .collect::<String>(),
     )
     .unwrap();
+
+    let mut background = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    background.runtime_tx = Some(tx);
+    background.continue_ask(id);
+    let pending = render_to_text(&mut background, 120, 30);
+    assert!(pending.contains("Loading transcript"), "{pending}");
+    loop {
+        let msg = rx.blocking_recv().unwrap();
+        let ready = matches!(msg, TuiMessage::ChatHistory(..));
+        background.handle_tui_message(msg);
+        if ready {
+            break;
+        }
+    }
+    let text = render_to_text(&mut background, 120, 30);
+    assert_eq!(text.matches("Unique answer").count(), 1, "{text}");
+    assert!(!text.contains("tool output"));
 
     for _ in 0..2 {
         let mut app = test_app(root.clone());

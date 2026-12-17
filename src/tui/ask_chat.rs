@@ -213,11 +213,178 @@ fn events(path: &Utf8Path) -> Result<Vec<TranscriptEvent>> {
         .with_context(|| format!("Cannot read transcript {path}"))
 }
 
+// Each execution and reply has its own file. Reserve a disjoint offset
+// range per file before inserting synthetic prompt and answer messages.
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(super) fn indexed_ask_history(
+    base: &Utf8Path,
+    record: &InteractiveSessionRecord,
+    folds: &TranscriptFoldState,
+    copying: bool,
+) -> Result<(u64, tasks::SemanticTranscriptSource)> {
+    bounded_ask_history(base, record, folds, copying, None)
+}
+
+pub(super) fn bounded_ask_history(
+    base: &Utf8Path,
+    record: &InteractiveSessionRecord,
+    folds: &TranscriptFoldState,
+    copying: bool,
+    boundary: Option<(u32, u64)>,
+) -> Result<(u64, tasks::SemanticTranscriptSource)> {
+    let key = record.ask.as_ref().context("Missing Ask link")?.key;
+    let (store, metadata) = key.validated_task(base)?;
+    let mut combined = tasks::SemanticTranscriptSource::from_replay(Vec::new());
+    let mut offset = 1usize;
+    // One coordinate space across the original execution and reply logs.
+    // Keep small conversations together and page larger ones by log section.
+    let mut paths = vec![(None, store.execution(key.sequence)?.transcript_path())];
+    for turn in record.turns.iter().filter(|turn| !turn.status.is_pending()) {
+        let mut path = ask_turn_paths(&key.dir(base), turn.index).markdown;
+        if !path.try_exists()? {
+            path = path.with_extension("partial");
+        }
+        paths.push((Some(turn.index), path));
+    }
+    let mut files = BTreeMap::new();
+    let mut sections = Vec::new();
+    for (turn, path) in paths {
+        let mut count = 1;
+        if path.try_exists()? {
+            let file = fs::File::open(&path)?;
+            let len = file.metadata()?.len();
+            let size = boundary
+                .filter(|(id, _)| Some(*id) == turn)
+                .map_or(len, |(_, end)| end);
+            anyhow::ensure!(size <= len, "Ask transcript was truncated");
+            if !copying && size > 0 {
+                let index = tasks::IndexedFile::open(&file, &path, size)?;
+                count = index.section_count();
+                combined.indexes.push(index);
+            }
+            files.insert(path, (size, offset));
+            offset = offset
+                .checked_add(usize::try_from(size)? + 1)
+                .context("Ask history too large")?;
+        }
+        sections.extend((0..count).map(|section| (turn, section, count)));
+    }
+    let mut local = folds.clone();
+    let selected = if !copying && (sections.len() > 16 || sections.iter().any(|s| s.2 > 1)) {
+        let last = sections.len() - 1;
+        let (turn, section, count) = sections[folds.section.unwrap_or(last).min(last)];
+        local.section = Some(section);
+        combined.page_counts.insert(usize::MAX, sections.len());
+        Some((turn, section, count))
+    } else {
+        None
+    };
+    let first = selected.is_none_or(|(_, section, _)| section == 0);
+    let last = selected.is_none_or(|(_, section, count)| section + 1 == count);
+    let streamed = matches!(selected, Some((None, _, count)) if count > 1)
+        && last
+        && combined.indexes[0].streamed_answer(
+            &store.execution(key.sequence)?.transcript_path(),
+            &key.answer(&store)?,
+        )?;
+    let before = std::cell::Cell::new(0);
+    let mut remaining = 16 * 1024 * 1024usize;
+    let mut tools = Vec::new();
+    let lengths = std::cell::RefCell::new(Vec::new());
+    let mut read = |path: &Utf8Path| -> Result<Vec<TranscriptEvent>> {
+        let Some(&(size, offset)) = files.get(path) else {
+            return Ok(Vec::new());
+        };
+        let mut source = match tasks::indexed_history_at(path, &local, copying, Some(size), offset)?
+        {
+            Some(source) => source,
+            None => {
+                let mut source = tasks::SemanticTranscriptSource::from_replay(events(path)?);
+                for pos in &mut source.event_offsets {
+                    *pos += offset;
+                }
+                source
+            }
+        };
+        if copying {
+            for event in &source.events {
+                remaining = remaining
+                    .checked_sub(event.body().len() + event.command().map_or(0, str::len))
+                    .context("transcript copy exceeds 16 MiB")?;
+            }
+        }
+        before.set(source.preceding_bytes);
+        *lengths.borrow_mut() = source
+            .events
+            .iter()
+            .zip(&source.body_lengths)
+            .filter_map(|(e, &n)| native_prompt_text(e).is_none().then_some(n))
+            .collect();
+        tools.extend(
+            source
+                .events
+                .iter()
+                .zip(&source.event_offsets)
+                .filter_map(|(e, &pos)| (!transcript_message(e)).then_some(pos)),
+        );
+        source.page_counts.remove(&usize::MAX);
+        combined.page_counts.append(&mut source.page_counts);
+        if source.warning.is_some() {
+            combined.warning = source.warning;
+        }
+        Ok(source.events)
+    };
+    let mut original = Vec::new();
+    if selected.is_none_or(|s| s.0.is_none()) {
+        original = replay_original(
+            base,
+            key,
+            &store,
+            &metadata,
+            &mut read,
+            first,
+            last && !streamed,
+        )?;
+    }
+    if let Some((Some(index), _, _)) = selected {
+        let mut selected_record = record.clone();
+        selected_record.turns.retain(|t| t.index == index);
+        original.extend(replay_replies(
+            &selected_record,
+            &key.dir(base),
+            &mut read,
+            &lengths,
+            (first, last, &before),
+        )?);
+    } else if selected.is_none() {
+        original.extend(replay_replies(
+            record,
+            &key.dir(base),
+            &mut read,
+            &lengths,
+            (true, true, &before),
+        )?);
+    }
+    let mut positions = tools.into_iter();
+    for event in &original {
+        combined.event_offsets.push(if transcript_message(event) {
+            0
+        } else {
+            positions.next().context("Missing Ask tool record")?
+        });
+    }
+    combined.events = original;
+    Ok((offset as u64, combined))
+}
+
 fn replay_original(
     base: &Utf8Path,
     key: AskKey,
     store: &ArtifactStore,
     metadata: &TaskMetadata,
+    read: &mut impl FnMut(&Utf8Path) -> Result<Vec<TranscriptEvent>>,
+    include_prompt: bool,
+    include_answer: bool,
 ) -> Result<Vec<TranscriptEvent>> {
     let answer = key.answer(store)?;
     let count = metadata
@@ -245,12 +412,16 @@ fn replay_original(
         codex_session_prompt_marker_event(0, &prompt_with_images(prompt, count))
             .into_iter()
             .collect();
-    let mut activity = events(&store.execution(key.sequence)?.transcript_path())?;
+    if !include_prompt {
+        result.clear();
+    }
+    let mut activity = read(&store.execution(key.sequence)?.transcript_path())?;
     let mut keep_streamed_answer = false;
     // The last agent message can contain both commentary and the streamed answer.
-    if let Some(index) = activity
-        .iter()
-        .rposition(|event| matches!(event, TranscriptEvent::Agent { .. }))
+    if include_answer
+        && let Some(index) = activity
+            .iter()
+            .rposition(|event| matches!(event, TranscriptEvent::Agent { .. }))
     {
         let folded = folded_tool_updates(&activity[..index]);
         let first = activity[..index]
@@ -287,7 +458,7 @@ fn replay_original(
             .into_iter()
             .filter(|e| native_prompt_text(e).is_none()),
     );
-    if !keep_streamed_answer {
+    if include_answer && !keep_streamed_answer {
         result.push(TranscriptEvent::agent(format!("\n\n{answer}")));
     }
     Ok(result)
@@ -303,6 +474,9 @@ pub(super) fn ask_turn_paths(dir: &Utf8Path, index: u32) -> CodexSessionLogPaths
 fn replay_replies(
     record: &InteractiveSessionRecord,
     dir: &Utf8Path,
+    read: &mut impl FnMut(&Utf8Path) -> Result<Vec<TranscriptEvent>>,
+    lengths: &std::cell::RefCell<Vec<usize>>,
+    (first, last, before): (bool, bool, &std::cell::Cell<usize>),
 ) -> Result<Vec<TranscriptEvent>> {
     let ask = record.ask.as_ref().context("Missing Ask link")?;
     let mut result = Vec::new();
@@ -314,11 +488,12 @@ fn replay_replies(
         if !path.try_exists()? {
             path = path.with_extension("partial");
         }
-        let mut reply = events(&path)?;
+        let mut reply = read(&path)?;
         let dispatched = reply
             .iter()
             .any(|event| native_prompt_text(event).is_some());
-        if let Some(options) = ask.launches.get(&turn.index)
+        if first
+            && let Some(options) = ask.launches.get(&turn.index)
             && (turn.status == InteractiveSessionTurnStatus::Completed
                 || dispatched
                 || options.submitted != Some(false))
@@ -328,10 +503,11 @@ fn replay_replies(
                 options,
             ));
         }
-        if let Some(notice) = ask.notices.get(&turn.index) {
+        if first && let Some(notice) = ask.notices.get(&turn.index) {
             result.push(TranscriptEvent::agent(format!("{notice}\n\n")));
         }
-        if dispatched
+        if first
+            && dispatched
             && ask
                 .launches
                 .get(&turn.index)
@@ -342,8 +518,12 @@ fn replay_replies(
             ));
         }
         reply.retain(|e| native_prompt_text(e).is_none());
-        turn.insert_steering(&mut reply, 0);
+        turn.section_steering(before.get(), &lengths.borrow(), !last)
+            .insert_indexed_steering(&mut reply, 0, &lengths.borrow(), |item| Some(item.event()));
         result.extend(reply);
+        if !last {
+            continue;
+        }
         match turn.status {
             InteractiveSessionTurnStatus::Failed => {
                 result.push(TranscriptEvent::agent("\n\nReply failed."))
@@ -502,7 +682,11 @@ impl TuiApp {
 
     fn open_ask(&mut self, id: Uuid, sequence: Option<u32>) -> Result<()> {
         let base = &self.state_dir;
-        let store = ArtifactStore::open(base, id)?;
+        let store = if self.runtime_tx.is_some() {
+            ArtifactStore::preview_task(base, id)?
+        } else {
+            ArtifactStore::open(base, id)?
+        };
         let metadata = store.read_metadata()?;
         let latest = ask_execution(&metadata).context("No completed Ask result")?;
         let key = match sequence {
@@ -526,7 +710,12 @@ impl TuiApp {
             }
             return Ok(());
         }
-        let original = replay_original(base, key, &store, &metadata)?;
+        let background = self.runtime_tx.is_some();
+        let original = if background {
+            Vec::new()
+        } else {
+            replay_original(base, key, &store, &metadata, &mut events, true, true)?
+        };
         let saved = key.load(base)?;
         let summary = key.invocation(&store, &metadata)?;
         let harness = match summary
@@ -570,14 +759,24 @@ impl TuiApp {
             });
             r.status = InteractiveSessionStatus::Completed;
             r.completed_at = Some(r.created_at);
-            if self.owns_workspace() {
+            if !background && self.owns_workspace() {
                 let _lock = key.store(base)?.acquire_execution_lock()?;
                 save_interactive_session(base, &r)?;
             }
             r
         };
         record.attach_live_tab(tab_id);
-        let replies = replay_replies(&record, &dir)?;
+        let replies = if background {
+            Vec::new()
+        } else {
+            replay_replies(
+                &record,
+                &dir,
+                &mut events,
+                &Default::default(),
+                (true, true, &Default::default()),
+            )?
+        };
         let buffer = shared_codex_session_output_buffer(
             tab_id,
             paths.markdown.clone(),
@@ -598,6 +797,7 @@ impl TuiApp {
             None,
         );
         tab.ask = Some(key);
+        tab.saved_ask_turns = record.turns.len();
         tab.thread_id = record.ask.as_ref().and_then(|a| a.thread_id.clone());
         if harness == InteractiveHarness::Antigravity {
             tab.acp_settings = read_json(dir.join("acp.json")).ok();
@@ -616,6 +816,9 @@ impl TuiApp {
         self.interactive_sessions.push(record);
         self.invalidate_task_dashboard_projection(None);
         self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+        if background {
+            self.request_chat_history(tab_id, true);
+        }
         Ok(())
     }
 }

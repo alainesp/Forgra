@@ -528,8 +528,14 @@ impl TuiApp {
         let project_environment = self.project_environment_for_new_session(&cwd);
         let codex_process_owner = match (harness == InteractiveHarness::Codex)
             .then(|| {
-                CodexProcessPool::global()
-                    .acquire_owner_with_environment(&cwd, project_environment.clone())
+                // A same-directory checkout serializes for the entire turn. A
+                // review must be able to run while the source chat is busy.
+                let pool = if options.review.is_some() {
+                    CodexProcessPool::new()
+                } else {
+                    CodexProcessPool::global()
+                };
+                pool.acquire_owner_with_environment(&cwd, project_environment.clone())
             })
             .transpose()
         {
@@ -553,13 +559,23 @@ impl TuiApp {
         replay.submitted = Some(false);
         replay.selections = Some(self.composer.active_target_config().harness_options());
         let acp_launch = Some(replay);
-        let linked_startup = linked.map(|(origin, _, images)| LinkedStartup {
-            origin,
-            prompt: match &options.skill {
+        let linked_startup = linked.map(|(origin, _, images)| {
+            let prompt = match &options.skill {
                 Some(skill) => format!("/{skill} {}", options.prompt),
                 None => options.prompt.clone(),
-            },
-            images,
+            };
+            // Once detached, recovery happens in a standalone draft. A Git
+            // target description alone would submit as a writable prompt.
+            let prompt = match options.review {
+                Some(ReviewTarget::Custom) => format!("/review {prompt}"),
+                Some(_) => "/review".into(),
+                None => prompt,
+            };
+            LinkedStartup {
+                origin,
+                prompt,
+                images,
+            }
         });
         let session_title = interactive_session_title(harness, &options);
         let session_attachments = options.image_attachments.clone();
@@ -1222,12 +1238,6 @@ impl TuiApp {
                 });
                 self.clear_codex_session_question_dialog_state(&key);
                 if let (Some(app_tx), Some(next_turn)) = (app_tx, next_turn) {
-                    if next_turn.options.review.is_some()
-                        && let Some(state) = self.chat_input_mut(session_id)
-                        && std::mem::take(&mut state.queued_review_reset)
-                    {
-                        state.interactive_preset = InteractivePreset::Default;
-                    }
                     self.status_message = Some(format!("started queued {harness} prompt"));
                     spawn_codex_session_turn(next_turn, app_tx.clone());
                 } else {
@@ -1308,7 +1318,6 @@ impl TuiApp {
         let id = tab.session_id;
         let queued = std::mem::take(&mut tab.queued_turns.turns);
         if let Some(state) = self.chat_input_mut(id) {
-            state.queued_review_reset = false;
             let count = state.failed_inputs.len();
             state
                 .failed_inputs
@@ -2676,8 +2685,7 @@ async fn run_codex_session_turn(
             CodexProcessPool::global().acquire_owner_with_environment(&cwd, project_environment)?
         }
     };
-    let pool = codex_process_owner.pool()?;
-    let mut client = pool.checkout_owned(codex_process_owner.clone()).await?;
+    let mut client = codex_process_owner.checkout().await?;
     client.initialize().await?;
     let process_info = client.process_info().await?;
     let mut log_writer = CodexSessionLogWriter::open(&log_paths)?;
@@ -2759,7 +2767,7 @@ async fn run_codex_session_turn(
                 // workspace. Drop the serialization guard before checkout.
                 client.evict();
                 drop(client);
-                client = pool.checkout_owned(codex_process_owner).await?;
+                client = codex_process_owner.checkout().await?;
                 client.initialize().await?;
                 None
             }

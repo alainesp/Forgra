@@ -186,8 +186,7 @@ async fn start_codex_app_server_turn(
             request.execution.workspace.project_environment.clone(),
         )?,
     };
-    let pool = pool_owner.pool()?;
-    let mut client = pool.checkout_owned(pool_owner).await?;
+    let mut client = pool_owner.checkout().await?;
     let initialize = client.initialize().await?;
     let process_info = client.process_info().await?;
     emit_semantic_transcript_event(

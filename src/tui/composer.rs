@@ -234,7 +234,6 @@ pub(super) struct FailedChatInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
-    pub(super) queued_review_reset: bool,
     pub(super) implementation_target: Option<(InteractiveHarness, ComposerTargetConfig)>,
     pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
@@ -289,7 +288,6 @@ impl ComposerState {
             prompt: String::new(),
             cursor: 0,
             selection: None,
-            queued_review_reset: false,
             implementation_target: None,
             failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
@@ -3699,7 +3697,7 @@ impl TuiApp {
                     matches.push(SlashCommandMetadata {
                         name,
                         description: if preset == InteractivePreset::Review {
-                            "Choose a one-time read-only review".into()
+                            "Start a read-only review in a fresh chat".into()
                         } else {
                             format!("Switch to {} mode", preset.label())
                         },
@@ -5480,7 +5478,6 @@ impl TuiApp {
     }
 
     pub(super) fn set_chat_preset(&mut self, preset: InteractivePreset) {
-        self.composer.queued_review_reset = false;
         if self.composer.interactive_preset != preset
             && let Some(id) = self.active_pane_tab_id()
             && let Some(tab) = self.codex_session_tab_mut_by_id(id)
@@ -6998,10 +6995,10 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
     ) -> Result<()> {
-        if self
-            .focused_chat()
-            .is_some_and(|t| t.pending_first_send.is_some())
-        {
+        let chat = self.focused_chat();
+        let clear_for_review = matches!(intent, SubmissionIntent::Review(_))
+            && chat.is_some_and(|t| !t.is_draft && t.ask.is_none());
+        if !clear_for_review && chat.is_some_and(|t| t.pending_first_send.is_some()) {
             self.status_message = Some("Still sending".into());
             return Ok(());
         }
@@ -7010,11 +7007,7 @@ impl TuiApp {
             return Ok(());
         }
         let selected_harness = self.composer.interactive_harness;
-        let preset = if self.composer.queued_review_reset && intent == SubmissionIntent::Queue {
-            InteractivePreset::Default
-        } else {
-            self.composer.interactive_preset.persistent()
-        };
+        let preset = self.composer.interactive_preset.persistent();
         let prompt = self
             .composer_submission_prompt(raw_prompt)?
             .unwrap_or_default();
@@ -7022,10 +7015,16 @@ impl TuiApp {
         {
             return Ok(());
         }
-        let harness_options = self.interactive_harness_options(selected_harness, preset);
+        let mut harness_options = self.interactive_harness_options(selected_harness, preset);
         let image_model = if selected_harness == InteractiveHarness::Antigravity {
-            self.effective_composer_target_config(selected_harness, preset)
-                .model
+            let effective = self.effective_composer_target_config(selected_harness, preset);
+            if clear_for_review && self.focused_acp_settings().is_some() {
+                // Carry native choices across sessions, but leave Automatic
+                // negotiable while the original session is still starting.
+                harness_options.model.clone_from(&effective.model);
+                harness_options.effort = effective.effort;
+            }
+            effective.model
         } else {
             harness_options.model.clone()
         };
@@ -7074,6 +7073,16 @@ impl TuiApp {
         }
         options.image_attachments = self.persist_composer_images_for_interactive_submission()?;
         self.error_message = None;
+        if clear_for_review {
+            // Move only this submission to the new draft for history and first-send recovery.
+            let prompt = std::mem::take(&mut self.composer.prompt);
+            let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
+            let images = std::mem::take(&mut self.composer.image_attachments);
+            self.clear_chat_in_place();
+            self.composer.set_prompt(prompt);
+            self.composer.collapsed_pastes = pastes;
+            self.composer.image_attachments = images;
+        }
         let steering = match intent {
             SubmissionIntent::Queue | SubmissionIntent::Review(_) => false,
             SubmissionIntent::Automatic => match self.try_steering(options.clone()) {
@@ -7097,14 +7106,7 @@ impl TuiApp {
             return Ok(());
         }
         if options_review {
-            if self
-                .focused_chat()
-                .is_some_and(|t| !t.queued_turns.is_empty())
-            {
-                self.composer.queued_review_reset = true;
-            } else {
-                self.composer.interactive_preset = InteractivePreset::Default;
-            }
+            self.composer.interactive_preset = InteractivePreset::Default;
         }
         if self.focused_chat().is_none_or(|tab| {
             tab.pending_first_send.is_none() && (steering || tab.queued_turns.is_empty())

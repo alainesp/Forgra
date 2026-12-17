@@ -186,8 +186,7 @@ pub(crate) async fn read_codex_rate_limits(
             CodexProcessPool::global().acquire_owner_with_environment(&cwd, project_environment)?
         }
     };
-    let pool = owner.pool()?;
-    let mut client = pool.checkout_owned(owner).await?;
+    let mut client = owner.checkout().await?;
     client.initialize().await?;
     client.read_rate_limits(CODEX_LIMITS_TIMEOUT).await
 }

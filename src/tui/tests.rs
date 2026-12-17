@@ -45376,14 +45376,19 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
                 .unwrap();
             assert_eq!(app.composer.prompt, input);
             app.composer.clear_prompt();
-            for mode in InteractivePreset::all() {
+            let queued_modes = [InteractivePreset::Default, InteractivePreset::Plan];
+            for mode in queued_modes {
                 app.composer
                     .set_prompt(format!("/{} /exit literal", mode.id()));
                 app.handle_key(enter, &tx, &logs).unwrap();
             }
             app.composer.set_prompt("/plan".into());
             app.handle_key(enter, &tx, &logs).unwrap();
-            for (index, mode) in InteractivePreset::all().enumerate() {
+            assert_eq!(
+                app.focused_chat().unwrap().queued_turns.len(),
+                queued_modes.len()
+            );
+            for (index, mode) in queued_modes.into_iter().enumerate() {
                 let queued = &app.focused_chat().unwrap().queued_turns[index];
                 assert_eq!(queued.preset, mode);
                 assert!(queued.prompt.contains("/exit literal"));
@@ -67113,7 +67118,7 @@ fn agent_progress_survives_detach_and_artifacts_but_resets_on_retry() {
     assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
 }
 #[test]
-fn review_queue_keeps_plan_steering_and_recovers_target() {
+fn review_detaches_only_on_submission_and_keeps_the_original_queue() {
     for harness in InteractiveHarness::all() {
         let (_tmp, root) = temp_git_root();
         let (mut app, tx, logs) = test_app_with_channels(root);
@@ -67121,56 +67126,238 @@ fn review_queue_keeps_plan_steering_and_recovers_target() {
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
         let id = app.active_pane_tab_id().unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         app.composer.set_prompt("Plan changes".into());
         app.handle_key(enter, &tx, &logs).unwrap();
         app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
-        let target = super::ReviewTarget::Base("refs/heads/develop".into());
-        app.composer.set_prompt("/review".into());
-        app.submit_interactive_launch(
-            None,
-            &target.description(),
-            &tx,
-            super::SubmissionIntent::Review(target.clone()),
-        )
-        .unwrap();
-        assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
-        app.composer.set_prompt("Consider compatibility".into());
-        app.handle_key(enter, &tx, &logs).unwrap();
-        assert_eq!(
-            app.interactive_sessions[0].turns[0].steering[0]
-                .launch
-                .preset,
-            InteractivePreset::Plan
-        );
-        assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
-        app.handle_codex_session_event(id, CodexSessionEvent::Stopped);
-        assert!(
-            app.composer
-                .failed_inputs
-                .iter()
-                .any(|i| i.review.as_ref() == Some(&target))
-        );
+        let original = app.focused_chat().unwrap().session_id;
+        let cwd = app.focused_chat().unwrap().cwd.clone();
+        let pane = app.active_pane_id;
+        app.composer.set_prompt("Next task".into());
         app.handle_key(
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
             &tx,
             &logs,
         )
         .unwrap();
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+        let queued_prompt = app.focused_chat().unwrap().queued_turns[0].prompt.clone();
+        app.add_composer_png_attachment(composer_png_attachment("review.png", 2, 1, 8))
             .unwrap();
+        app.composer.set_prompt("/review".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        app.handle_key(esc, &tx, &logs).unwrap();
+        assert_eq!(app.focused_chat().unwrap().session_id, original);
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert!(app.composer.prompt.is_empty());
+        app.composer.set_prompt(format!("/{}-review", harness.id()));
         app.handle_key(enter, &tx, &logs).unwrap();
         assert!(app.review_picker.is_some());
+        assert_eq!(app.active_pane_tab_id(), Some(id));
         app.handle_key(enter, &tx, &logs).unwrap();
-        assert_eq!(
-            app.captured_chat_launches
-                .as_ref()
-                .unwrap()
-                .last()
-                .unwrap()
-                .review,
-            Some(target)
-        );
+        let review_id = app.active_pane_tab_id().unwrap();
+        assert_ne!(review_id, id);
+        assert_eq!(app.active_pane_id, pane);
+        assert!(app.pane_tree.pane_for_tab(id).is_none());
+        let review = app.focused_chat().unwrap();
+        assert_ne!(review.session_id, original);
+        assert_eq!(review.cwd, cwd);
+        assert_eq!(review.harness, harness);
+        assert!(review.queued_turns.is_empty());
+        assert!(app.interactive_sessions[1].linked_session.is_none());
+        let launch = &app.captured_chat_launches.as_ref().unwrap()[1];
+        assert_eq!(launch.review, Some(super::ReviewTarget::Current));
+        assert_eq!(launch.image_attachments.len(), 1);
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+        assert_eq!(app.composer.prompt_history, ["Plan changes"]);
+        app.handle_codex_session_event(review_id, CodexSessionEvent::PromptSent);
+        assert_eq!(app.composer.prompt_history, ["Plan changes", "/review"]);
+        app.open_interactive_session_card(original);
+        let chat = app.focused_chat().unwrap();
+        assert_eq!(chat.session_id, original);
+        assert!(chat.status.is_running());
+        assert_eq!(chat.queued_turns.len(), 1);
+        assert_eq!(chat.queued_turns[0].prompt, queued_prompt);
+        assert_eq!(chat.queued_turns[0].preset, InteractivePreset::Plan);
+        assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+        assert!(!app.composer.has_chat_input());
     }
+}
+
+#[test]
+fn review_during_startup_recovers_both_inputs_independently() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.captured_chat_launches = Some(vec![]);
+        app.cached_skill_names = vec!["inspect".into()];
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        let old_id = app.active_pane_tab_id().unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.composer.set_prompt("First message".into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let original = app.focused_chat().unwrap().session_id;
+        app.composer.set_prompt("/review ".into());
+        app.handle_composer_paste_text("/inspect one\ntwo\nthree");
+        let input = app.composer.prompt.clone();
+        app.add_composer_png_attachment(composer_png_attachment("new.png", 2, 1, 8))
+            .unwrap();
+        let images = app.composer.image_attachments.clone();
+        app.handle_key(enter, &tx, &logs).unwrap();
+        let review_id = app.active_pane_tab_id().unwrap();
+        assert_ne!(old_id, review_id);
+        let launch = &app.captured_chat_launches.as_ref().unwrap()[1];
+        assert_eq!(launch.review, Some(super::ReviewTarget::Custom));
+        assert_eq!(launch.skill.as_deref(), Some("inspect"));
+        assert!(launch.prompt.contains("one\ntwo\nthree"));
+        assert_eq!(launch.image_attachments.len(), 1);
+        assert_eq!(launch.display_prompt.as_deref(), Some(input.as_str()));
+        if harness == InteractiveHarness::Antigravity {
+            assert_eq!(launch.harness_options.model, None);
+            assert_eq!(launch.harness_options.effort, None);
+        }
+        for id in [old_id, review_id] {
+            app.handle_codex_session_event(
+                id,
+                CodexSessionEvent::Failed {
+                    error: "startup failed".into(),
+                },
+            );
+        }
+        assert!(app.focused_chat().unwrap().is_draft);
+        assert_eq!(app.composer.prompt, input);
+        assert_eq!(app.composer.collapsed_pastes.len(), 1);
+        assert_eq!(app.composer.image_attachments, images);
+        assert!(app.composer.prompt_history.is_empty());
+        app.open_interactive_session_card(original);
+        assert_eq!(app.active_pane_tab_id(), Some(old_id));
+        assert_eq!(app.composer.prompt, "First message");
+        assert!(app.composer.image_attachments.is_empty());
+        assert_eq!(app.captured_chat_launches.unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn review_inherits_negotiated_antigravity_settings() {
+    let (_tmp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(
+        InteractiveHarness::Antigravity,
+        InteractivePreset::Default,
+        0,
+    );
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("First message".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let id = app.active_pane_tab_id().unwrap();
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::AcpOpened {
+            session: crate::acp::Session {
+                session_id: "original".into(),
+                cwd: root,
+                images: None,
+                commands: serde_json::Value::Null,
+                last_session_usd: None,
+                completed_compaction_ids: Default::default(),
+                config: json!([
+                    {"id":"model","currentValue":"carbon","options":[{"value":"carbon","name":"Gemini 4 Carbon"}]},
+                    {"id":"thought_level","currentValue":"low","options":[{"value":"low","name":"Low"}]}
+                ]),
+            },
+        },
+    );
+    app.composer.set_prompt("/review inspect changes".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let options = &app.captured_chat_launches.as_ref().unwrap()[1].harness_options;
+    assert_eq!(options.model.as_deref(), Some("Gemini 4 Carbon"));
+    assert_eq!(options.effort.as_deref(), Some("Low"));
+}
+
+#[test]
+fn review_detached_fresh_failure_restores_read_only_submission() {
+    for harness in InteractiveHarness::all() {
+        for command in ["/review", "/review inspect changes"] {
+            let (_tmp, root) = temp_git_root();
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            app.captured_chat_launches = Some(vec![]);
+            app.open_chat_draft(harness, InteractivePreset::Default, 0);
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            let submit = |app: &mut TuiApp| {
+                app.handle_key(enter, &tx, &logs).unwrap();
+                if app.review_picker.is_some() {
+                    app.handle_key(enter, &tx, &logs).unwrap();
+                }
+            };
+            app.composer.set_prompt(command.into());
+            submit(&mut app);
+            let id = app.active_pane_tab_id().unwrap();
+            app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+            app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+            app.composer.set_prompt("/fresh".into());
+            submit(&mut app);
+            let linked = app.active_pane_tab_id().unwrap();
+            assert_ne!(linked, id);
+            let replay = app.focused_chat().unwrap().session_id;
+            app.composer.set_prompt("/review other scope".into());
+            submit(&mut app);
+            assert_ne!(app.active_pane_tab_id(), Some(linked));
+            app.handle_codex_session_event(
+                linked,
+                CodexSessionEvent::Failed {
+                    error: "startup failed".into(),
+                },
+            );
+            app.open_interactive_session_card(replay);
+            assert_eq!(app.composer.prompt, command);
+            app.focus_pane = FocusPane::Composer;
+            submit(&mut app);
+            let launches = app.captured_chat_launches.unwrap();
+            assert_eq!(launches.len(), 4);
+            assert_eq!(launches[3].review, launches[0].review);
+            assert_eq!(launches[3].preset, InteractivePreset::Review);
+            assert_eq!(
+                launches[3].harness_options.codex_sandbox,
+                Some(CodexSandboxMode::ReadOnly)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_runs_while_original_codex_worker_is_checked_out() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_tmp, root) = temp_git_root();
+    fs::write(root.join("tracked.txt"), "changed").unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.captured_chat_launches = Some(vec![]);
+    app.composer.set_prompt("Original message".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let owner = app
+        .focused_chat()
+        .unwrap()
+        .codex_process_owner
+        .clone()
+        .unwrap();
+    let _busy = owner.checkout().await.unwrap();
+    app.captured_chat_launches = None;
+    app.composer.set_prompt("/review".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.composer.prompt_history, ["/review"]);
+    assert_eq!(
+        app.interactive_sessions[0].status,
+        InteractiveSessionStatus::Running
+    );
 }
 
 #[tokio::test]
@@ -67181,6 +67368,7 @@ async fn review_clean_draft_stays_unsent() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (logs, _) = mpsc::unbounded_channel();
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let draft_id = app.active_pane_tab_id();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         app.composer.set_prompt("/review".into());
         app.handle_key(enter, &tx, &logs).unwrap();
@@ -67195,6 +67383,7 @@ async fn review_clean_draft_stays_unsent() {
             app.error_message
         );
         assert!(app.focused_chat().unwrap().is_draft);
+        assert_eq!(app.active_pane_tab_id(), draft_id);
         assert!(app.composer.prompt.is_empty());
         assert_eq!(app.composer.prompt_history.last().unwrap(), "/review");
         assert!(app.interactive_sessions.is_empty());
@@ -67215,7 +67404,13 @@ fn review_once_then_fix_in_same_chat() {
         app.handle_key(enter, &tx, &logs).unwrap();
         for _ in 0..2 {
             let _guard = super::guarded_fs::forbid_io();
-            assert!(render_to_text(&mut app, 110, 32).contains("Review current changes"));
+            let screen = render_to_text(&mut app, 110, 32);
+            assert!(!screen.contains("Enter to review"));
+            assert!(!screen.contains("Esc to cancel"));
+            let mut lines = screen.lines().skip((32 - 6) / 2);
+            assert!(lines.next().unwrap().contains("Review"));
+            assert!(lines.next().unwrap().contains("Review current changes"));
+            assert!(lines.nth(2).unwrap().contains("Custom review instructions"));
         }
         app.handle_key(enter, &tx, &logs).unwrap();
         let session = app.focused_chat().unwrap().session_id;
@@ -67325,7 +67520,17 @@ async fn review_picker_mouse_and_filter_are_disk_free() {
     for c in ['i', 'n'] {
         let _guard = super::guarded_fs::forbid_io();
         key(&mut app, KeyCode::Char(c));
-        assert!(render_to_text(&mut app, 110, 32).contains("initial"));
+        let screen = render_to_text(&mut app, 110, 32);
+        assert!(screen.contains("initial"));
+        assert!(screen.contains("Filter: i"));
+        assert!(!screen.contains("Esc to go back"));
+    }
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        key(&mut app, KeyCode::Char('z'));
+        let screen = render_to_text(&mut app, 110, 32);
+        assert!(screen.contains("No matches for inz"));
+        assert!(!screen.contains("Esc to go back"));
     }
     key(&mut app, KeyCode::Esc);
     click(&mut app, "Custom review instructions");
@@ -67337,6 +67542,76 @@ async fn review_picker_mouse_and_filter_are_disk_free() {
         app.captured_chat_launches.as_ref().unwrap()[0].review,
         Some(super::ReviewTarget::Current)
     );
+}
+
+#[tokio::test]
+async fn review_git_targets_clear_on_final_selection_and_restore_command_on_failure() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        let branch = format!("refs/heads/{}", current_git_branch(&root));
+        let head = crate::git::run_git_at(&root, ["rev-parse", "HEAD"]).unwrap();
+        let mut app = test_app(root);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        let key = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                .unwrap()
+        };
+        app.composer.set_prompt("Original chat".into());
+        key(&mut app, KeyCode::Enter);
+        for (offset, target) in [
+            (1, super::ReviewTarget::Base(branch)),
+            (2, super::ReviewTarget::Commit(head.trim().into())),
+        ] {
+            let old = app.active_pane_tab_id().unwrap();
+            app.handle_codex_session_event(old, CodexSessionEvent::PromptSent);
+            app.composer.set_prompt("/review".into());
+            key(&mut app, KeyCode::Enter);
+            for _ in 0..offset {
+                key(&mut app, KeyCode::Down);
+            }
+            key(&mut app, KeyCode::Enter);
+            assert!(render_to_text(&mut app, 110, 32).contains("Loading..."));
+            loop {
+                let msg = receive_tui_message(&mut rx).await;
+                let ready = matches!(msg, TuiMessage::ReviewRows(..));
+                app.handle_tui_message(msg);
+                if ready {
+                    break;
+                }
+            }
+            assert_eq!(app.active_pane_tab_id(), Some(old));
+            let screen = render_to_text(&mut app, 110, 32);
+            assert!(screen.contains("Filter:"));
+            assert!(!screen.contains("Esc to go back"));
+            key(&mut app, KeyCode::Enter);
+            assert_ne!(app.active_pane_tab_id(), Some(old));
+            assert_eq!(
+                app.captured_chat_launches
+                    .as_ref()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .review,
+                Some(target)
+            );
+        }
+        let id = app.active_pane_tab_id().unwrap();
+        app.handle_codex_session_event(
+            id,
+            CodexSessionEvent::Failed {
+                error: "revision unavailable".into(),
+            },
+        );
+        assert!(app.focused_chat().unwrap().is_draft);
+        assert_eq!(app.composer.prompt, "/review");
+        assert!(app.review_picker.is_none());
+        key(&mut app, KeyCode::Enter);
+        assert!(app.review_picker.is_some());
+        assert_eq!(app.captured_chat_launches.unwrap().len(), 3);
+    }
 }
 
 #[tokio::test]
@@ -67358,9 +67633,13 @@ async fn review_provider_replay_and_default_permissions() {
                 assert!(reply.contains("Second finding"), "{harness:?}: {reply}");
             }
             if input == "/fresh" {
+                assert_eq!(app.interactive_sessions.len(), 2);
+                assert_eq!(app.interactive_sessions[0].turns.len(), 2);
+                assert_eq!(app.interactive_sessions[1].turns.len(), 1);
+                assert!(app.interactive_sessions[1].linked_session.is_none());
                 assert_eq!(
                     app.focused_chat().unwrap().session_id,
-                    app.interactive_sessions[0].id
+                    app.interactive_sessions[1].id
                 );
             }
             app.composer.set_prompt(input.into());
@@ -67374,6 +67653,14 @@ async fn review_provider_replay_and_default_permissions() {
             assert!(app.error_message.is_none(), "{:?}", app.error_message);
             assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
         }
+        assert_eq!(
+            app.focused_chat().unwrap().session_id,
+            app.interactive_sessions[2].id
+        );
+        assert_eq!(
+            app.interactive_sessions[2].linked_session,
+            Some(app.interactive_sessions[1].id)
+        );
         let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
         let turns: Vec<_> = requests
             .lines()

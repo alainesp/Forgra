@@ -403,7 +403,7 @@ impl TuiApp {
             return;
         };
         p.hits.clear();
-        let outer = centered_rect(74, if p.page == Page::Main { 7 } else { 15 }, area);
+        let outer = centered_rect(74, if p.page == Page::Main { 6 } else { 15 }, area);
         frame.render_widget(Clear, outer);
         frame.render_widget(
             panel_block(
@@ -417,29 +417,31 @@ impl TuiApp {
             ),
             outer,
         );
-        let inner = inner_panel_rect(outer);
+        let mut inner = inner_panel_rect(outer);
         if inner.height == 0 {
             return;
         }
         let rows = p.matches();
-        let hint = if p.page == Page::Main {
-            "Enter to review   Esc to cancel".into()
-        } else if rows.is_empty() {
-            p.notice
-                .clone()
-                .unwrap_or_else(|| format!("No matches for {}   Esc to go back", p.query))
-        } else {
-            format!("Filter: {}   Esc to go back", p.query)
-        };
-        frame.render_widget(
-            Paragraph::new(hint).style(Style::default().fg(self.palette.muted)),
-            Rect { height: 1, ..inner },
-        );
-        let cap = usize::from(inner.height - 1);
+        if p.page != Page::Main {
+            let hint = if rows.is_empty() {
+                p.notice
+                    .clone()
+                    .unwrap_or_else(|| format!("No matches for {}", p.query))
+            } else {
+                format!("Filter: {}", p.query)
+            };
+            frame.render_widget(
+                Paragraph::new(hint).style(Style::default().fg(self.palette.muted)),
+                Rect { height: 1, ..inner },
+            );
+            inner.y += 1;
+            inner.height -= 1;
+        }
+        let cap = usize::from(inner.height);
         let start = (p.selected + 1).saturating_sub(cap);
         for (i, row) in rows.iter().enumerate().skip(start).take(cap) {
             let rect = Rect {
-                y: inner.y + 1 + (i - start) as u16,
+                y: inner.y + (i - start) as u16,
                 height: 1,
                 ..inner
             };

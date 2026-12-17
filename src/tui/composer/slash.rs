@@ -1122,7 +1122,10 @@ fn interactive_slash_commands() -> Vec<SlashCommandMetadata> {
                 commands.push(SlashCommandMetadata {
                     name: format!("/{slash_id}-{}", preset.id()),
                     description: if preset == InteractivePreset::Review {
-                        format!("Start a one-time read-only {} review", harness.label())
+                        format!(
+                            "Start a read-only review in a fresh {} chat",
+                            harness.label()
+                        )
                     } else {
                         format!(
                             "Use {} interactive in {} mode",

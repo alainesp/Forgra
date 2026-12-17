@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -71,14 +71,15 @@ struct CodexProcessPoolEntry {
 
 #[derive(Debug)]
 pub struct CodexProcessOwner {
-    pool: Weak<CodexProcessPool>,
+    // A review chat can own a private pool. Entries only count leases, so
+    // retaining the pool here cannot form a reference cycle.
+    pool: Arc<CodexProcessPool>,
     key: String,
     lease: CodexProcessPoolLease,
 }
 
 pub(crate) struct CodexPooledClient {
     owner: Arc<CodexProcessOwner>,
-    pool: Arc<CodexProcessPool>,
     worker: Arc<CodexWorkerHandle>,
     checkout_kind: CodexProcessCheckoutKind,
     _serialization: OwnedMutexGuard<()>,
@@ -281,20 +282,19 @@ impl CodexProcessPool {
             .or_insert_with(|| CodexProcessPoolEntry::new(normalized, environment))
             .retain(lease);
         Ok(Arc::new(CodexProcessOwner {
-            pool: Arc::downgrade(self),
+            pool: self.clone(),
             key,
             lease,
         }))
     }
 
-    pub(crate) async fn checkout_owned(
+    async fn checkout_owned(
         self: &Arc<Self>,
         owner: Arc<CodexProcessOwner>,
     ) -> Result<CodexPooledClient> {
         let (worker, serialization) = self.checkout_current_worker(&owner.key).await?;
         Ok(CodexPooledClient {
             owner,
-            pool: self.clone(),
             worker: worker.handle,
             checkout_kind: worker.kind,
             _serialization: serialization,
@@ -446,22 +446,18 @@ struct CodexWorkerCheckout {
 }
 
 impl CodexProcessOwner {
-    pub(crate) fn pool(&self) -> Result<Arc<CodexProcessPool>> {
-        self.pool
-            .upgrade()
-            .ok_or_else(|| anyhow!("codex process pool was dropped"))
+    pub(crate) async fn checkout(self: &Arc<Self>) -> Result<CodexPooledClient> {
+        self.pool.checkout_owned(self.clone()).await
     }
 
     pub(crate) fn shutdown_worker(&self) -> Result<()> {
-        self.pool()?.shutdown_owner_worker(&self.key).map(drop)
+        self.pool.shutdown_owner_worker(&self.key).map(drop)
     }
 }
 
 impl Drop for CodexProcessOwner {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            pool.release_entry(&self.key, self.lease);
-        }
+        self.pool.release_entry(&self.key, self.lease);
     }
 }
 
@@ -687,7 +683,7 @@ impl CodexPooledClient {
     }
 
     pub(crate) fn evict(&self) {
-        self.pool.evict_worker(&self.owner.key, &self.worker);
+        self.owner.pool.evict_worker(&self.owner.key, &self.worker);
     }
 
     async fn call<T>(

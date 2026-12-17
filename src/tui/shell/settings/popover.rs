@@ -227,10 +227,41 @@ impl TuiApp {
         height: u16,
         area: Rect,
     ) -> Rect {
-        let Some(anchor) = self.selected_settings_cell_hit() else {
+        let anchor = if matches!(
+            self.settings.popover,
+            Some(SettingsPopover::ReviewImpact { .. })
+        ) {
+            self.review_impact_anchor()
+        } else {
+            self.selected_settings_cell_hit().map(|hit| hit.area)
+        };
+        let Some(anchor) = anchor else {
             return centered_rect(width.min(area.width), height.min(area.height), area);
         };
-        anchored_rect(anchor.area, width, height, area)
+        anchored_rect(anchor, width, height, area)
+    }
+
+    fn review_impact_anchor(&self) -> Option<Rect> {
+        let tab_id = self.active_pane_tab_id()?;
+        let mut row = self
+            .layout
+            .main_content_hits
+            .iter()
+            .find(|hit| {
+                hit.pane_id == self.active_pane_id
+                    && hit.tab_id == tab_id
+                    && matches!(
+                        hit.kind,
+                        MainContentHitKind::SettingsAction(SettingsAction::MinimumReviewImpact)
+                    )
+            })?
+            .area;
+        let offset = display_width(super::render::REVIEW_IMPACT_PREFIX);
+        if offset < usize::from(row.width) {
+            row.x += offset as u16;
+            row.width -= offset as u16;
+        }
+        Some(row)
     }
 
     pub(in crate::tui) fn selected_settings_cell_hit(&self) -> Option<MainContentHit> {

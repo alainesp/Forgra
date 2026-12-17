@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const REVIEW_IMPACT_PREFIX: &str = "Minimum review impact  ";
+
 impl TuiApp {
     fn settings_approval_label_for_role(
         &self,
@@ -393,7 +395,7 @@ impl TuiApp {
             ]),
             SettingsAction::MinimumReviewImpact => Line::styled(
                 format!(
-                    "Minimum review impact  {:?}  Findings below the minimum are optional.",
+                    "{REVIEW_IMPACT_PREFIX}{:?}  Findings below the minimum are optional.",
                     self.forgra_config.review.minimum_impact
                 ),
                 style,

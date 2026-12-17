@@ -12135,6 +12135,64 @@ fn review_minimum_optional_checklist_keeps_continue_focus() {
 }
 
 #[test]
+fn settings_review_impact_tracks_split_pane_and_resize() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    render_to_text(&mut app, 200, 80);
+    app.split_active_pane_right();
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReviewImpact);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let _guard = super::guarded_fs::forbid_io();
+    for (width, height, below) in [(200, 80, true), (160, 32, false)] {
+        for _ in 0..2 {
+            let screen = render_to_text(&mut app, width, height);
+            let row = main_hit(&app, |kind| {
+                matches!(
+                    kind,
+                    MainContentHitKind::SettingsAction(SettingsAction::MinimumReviewImpact)
+                )
+            });
+            assert_eq!(row.pane_id, app.active_pane_id);
+            assert!(row.area.x >= width / 2);
+            assert!(screen.contains("Minimum review impact  Medium"));
+            let low = popover_hit(&app, |kind| {
+                matches!(kind, PopoverHitKind::ReviewImpactOption(0))
+            });
+            assert_eq!(low.area.x, row.area.x + 24);
+            assert_eq!(
+                low.area.y,
+                if below {
+                    row.area.y + 2
+                } else {
+                    row.area.y - 4
+                }
+            );
+        }
+    }
+
+    let area = Rect::new(0, 0, 160, 51);
+    let mut row = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MinimumReviewImpact)
+        )
+    });
+    row.area = Rect::new(10, 25, 23, 1);
+    app.layout.main_content_hits = vec![row.clone()];
+    let popup = |app: &TuiApp| app.settings_popover_rect(24, 5, area);
+    assert_eq!(popup(&app), Rect::new(10, 26, 24, 5));
+    app.layout.main_content_hits[0].area.width += 1;
+    assert_eq!(popup(&app), Rect::new(33, 26, 24, 5));
+    app.layout.main_content_hits[0].area.x = 136;
+    assert_eq!(popup(&app), Rect::new(136, 26, 24, 5));
+    app.layout.main_content_hits[0].pane_id += 1;
+    row.tab_id += 1;
+    app.layout.main_content_hits.push(row);
+    assert_eq!(popup(&app), centered_rect(24, 5, area));
+}
+
+#[test]
 fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -12178,6 +12236,7 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
     let hit = popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ReviewImpactOption(0))
     });
+    assert_eq!(hit.area.x, row.area.x + 24);
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         hit.area.x,

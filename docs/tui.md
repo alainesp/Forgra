@@ -57,6 +57,10 @@ The repository projection owns one file index for the project for the TUI lifeti
 
 Persisted task-detail tabs build their Artifacts tree from recorded execution directories. Fileless executions are omitted; each remaining execution appears once in sequence order with canonical user-facing prompt, transcript, output, patch, and explicit diagnostic files. Raw logs, harness audits, questions, answers, and control records remain hidden, and separate step-metadata folders are not rendered.
 
+The Dashboard shows **Queued**, **Active**, **Favorite**, and **Done** in that order and hides empty sections. Press `f` or click the star on a card in the Dashboard or Archived Tasks. A star applies to the parent of a folded group. Starred tasks stay in Queued or Active until they qualify for Done, including while delivery is pending or an Ask reply is running.
+
+Finished favorites appear only in Favorite, newest started first. They stay on the Dashboard across restarts and leave all 24 regular recent-card slots available. Starring an archived task brings it back immediately. Removing the star reapplies `tasks.dashboard_max_age_hours` using the original activity time. Expired tasks return to Archived Tasks. Recent tasks return to Done, subject to the regular limit. With automatic archiving disabled, the same limit applies regardless of age.
+
 Opening a running task selects its live transcript. Saved tasks select the latest existing execution's primary output, while Dashboard and Archived Tasks transcript actions open the latest existing execution transcript. There is no task-wide merged transcript replay.
 
 Click **Why** or press `w` on a failed or blocked task in **Dashboard**, **Archived Tasks** or the step-failure dialog. In **Queue**, select a failed, blocked, conflicted or interrupted task delivery or automatic push. Grouped cards use the displayed child for workflow failures and the parent for delivery failures. Stopped tasks, pending confirmations, ordinary waits, successful retries and diagnostic Asks have no Why action.
@@ -200,7 +204,7 @@ The task stays queued and the warning stays unchanged while you decide. **Contin
 
 Closing an active-task tab detaches the view only. Stopping queued/running work remains explicit. Restored launches start only when dependency, serial, limit, and capacity gates allow.
 
-Dashboard automatic archiving uses `TaskMetadata.updated_at`. Only completed, delivery-complete tasks age out: either a git commit/publication is recorded or the task has no patch requiring delivery. Patch-ready, undelivered completion stays on Dashboard regardless of age.
+Dashboard automatic archiving uses the later of `TaskMetadata.updated_at` and the latest Ask activity. Only unstarred, completed tasks with no running Ask reply can age out. They must have a recorded Git commit or publication, or have no patch requiring delivery.
 
 ### Task usage warnings
 

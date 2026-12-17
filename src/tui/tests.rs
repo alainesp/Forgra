@@ -2282,6 +2282,13 @@ fn dashboard_task_card_favorite_action_toggles_with_mouse_and_keyboard() {
     let metadata: TaskMetadata = read_json(task_metadata_path(&task_root(&root, task_id))).unwrap();
     assert!(!metadata.favorite);
     assert!(!app.recent_task(task_id).unwrap().metadata.favorite);
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(task_id))
+    );
+    let buffer = render_to_buffer(&mut app, 130, 28);
+    assert!(text_position(&buffer, "Done").is_some());
+    assert!(text_position(&buffer, "Favorite").is_none());
 }
 
 #[test]
@@ -2335,25 +2342,20 @@ fn archived_task_card_favorite_action_toggles_with_mouse_and_keyboard() {
     let metadata: TaskMetadata = read_json(task_metadata_path(&task_root(&root, task_id))).unwrap();
     assert!(metadata.favorite);
     assert_eq!(metadata.updated_at, old);
-    assert!(dashboard_card_recent_ids(&app.archived_task_cards()).contains(&task_id));
-
+    assert!(app.archived_task_cards().is_empty());
+    assert_eq!(app.archived_task_card, None);
+    app.open_core_tab(MainView::Dashboard);
     let buffer = render_to_buffer(&mut app, 130, 28);
-    assert_card_text_omits_favorite_label(&buffer, &card);
-    let favorite = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardAction {
-                selection: TaskCardSelection::Recent(id),
-                action: DashboardCardAction::Favorite(true),
-            } if *id == task_id
-        )
-    });
-    assert_eq!(favorite.area.y, card.area.y.saturating_add(1));
-    assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "*");
+    assert!(text_position(&buffer, "Favorite").is_some());
+    assert!(text_position(&buffer, "Done").is_none());
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(task_id))
+    );
 
     drive_core_tab_key(
         &mut app,
-        MainView::ArchivedTasks,
+        MainView::Dashboard,
         KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
         &app_tx,
     );
@@ -2365,7 +2367,7 @@ fn archived_task_card_favorite_action_toggles_with_mouse_and_keyboard() {
 }
 
 #[test]
-fn archived_tasks_sort_favorites_first_newest_within_each_group() {
+fn dashboard_favorites_sort_newest_first_and_leave_archive() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let base = OffsetDateTime::now_utc() - time::Duration::hours(36);
@@ -2388,13 +2390,158 @@ fn archived_tasks_sort_favorites_first_newest_within_each_group() {
 
     assert_eq!(
         dashboard_card_recent_ids(&app.archived_task_cards()),
-        vec![
-            favorite_new_id,
-            favorite_old_id,
-            ordinary_new_id,
-            ordinary_old_id
-        ]
+        vec![ordinary_new_id, ordinary_old_id]
     );
+    assert_eq!(
+        dashboard_card_recent_ids(&app.dashboard_cards()),
+        vec![favorite_new_id, favorite_old_id]
+    );
+}
+
+#[test]
+fn dashboard_favorite_waits_for_delivery_and_group_completion() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let empty = render_to_text(&mut app, 150, 30);
+    assert!(empty.contains("No workflow tasks yet"));
+    assert!(!empty.contains("Favorite"));
+    let mut pending = dashboard_recent_task(&root, "pending", TaskStatus::Completed);
+    pending.metadata.favorite = true;
+    write_dashboard_final_patch(&pending);
+    let (mut parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    parent.metadata.favorite = true;
+    let parent_id = parent.metadata.id;
+    app.recent_tasks = vec![pending, parent, first, second];
+    project_fixture_tasks(&mut app);
+    let text = render_to_text(&mut app, 150, 48);
+    assert!(
+        text.contains("Active") && !text.contains("Favorite"),
+        "{text}"
+    );
+    assert_eq!(app.dashboard_cards().len(), 2);
+
+    mark_recent_task_committed(&mut app.recent_tasks[0]);
+    app.recent_tasks[1].metadata.status = TaskStatus::Completed;
+    app.recent_tasks[3].metadata.status = TaskStatus::Completed;
+    project_fixture_tasks(&mut app);
+    let text = render_to_text(&mut app, 150, 48);
+    assert!(
+        text.contains("Favorite") && !text.contains("Active"),
+        "{text}"
+    );
+    let ids = dashboard_card_recent_ids(&app.dashboard_cards());
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&parent_id));
+}
+
+#[test]
+fn dashboard_favorite_ask_is_active_only_during_reply() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
+    let mut app = test_app(root);
+    app.continue_ask(id);
+    app.open_core_tab(MainView::Dashboard);
+    app.recent_tasks[0].metadata.favorite = true;
+    app.interactive_sessions[0].push_running_turn(None, None);
+    let text = render_to_text(&mut app, 150, 32);
+    assert!(
+        text.contains("Active") && !text.contains("Favorite"),
+        "{text}"
+    );
+    app.interactive_sessions[0].mark_terminal(InteractiveSessionStatus::Completed);
+    let text = render_to_text(&mut app, 150, 32);
+    assert!(text.contains("Favorite"), "{text}");
+    assert_eq!(dashboard_card_recent_ids(&app.dashboard_cards()), vec![id]);
+}
+
+#[test]
+fn dashboard_favorite_sections_navigation_and_sticky_heading_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let mut queued = dashboard_recent_task(&root, "waiting", TaskStatus::Queued);
+    queued.metadata.favorite = true;
+    let mut active = dashboard_recent_task(&root, "working", TaskStatus::Running);
+    active.metadata.favorite = true;
+    let mut starred = dashboard_recent_task(&root, "pinned", TaskStatus::Completed);
+    starred.metadata.favorite = true;
+    let done = dashboard_recent_task(&root, "ordinary", TaskStatus::Completed);
+    app.recent_tasks = vec![queued, active, starred, done];
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let buffer = render_to_buffer(&mut app, 150, 70);
+        let rows = ["Queued", "Active", "Favorite", "Done"]
+            .map(|label| text_position(&buffer, label).unwrap().1);
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+    for (delta, index) in [(1, 1), (1, 2), (1, 3), (-1, 2)] {
+        app.move_dashboard_selection(delta);
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Recent(
+                app.recent_tasks[index].metadata.id
+            ))
+        );
+    }
+    app.dashboard_scroll = app.dashboard_card_rows[2];
+    let buffer = render_to_buffer(&mut app, 150, 24);
+    assert!(
+        text_position(&buffer, "Favorite").unwrap().1 < text_position(&buffer, "Pinned").unwrap().1
+    );
+}
+
+#[test]
+fn dashboard_favorites_survive_refresh_and_restart_outside_regular_limit() {
+    let (_temp, root) = temp_root();
+    let mut favorites = Vec::new();
+    for index in 0..51 {
+        let mut run = dashboard_recent_task(&root, &format!("task {index}"), TaskStatus::Completed);
+        if index < 26 {
+            run.metadata.favorite = true;
+            run.metadata.updated_at -= time::Duration::days(10);
+            favorites.push(run.metadata.id);
+        }
+        persist_dashboard_recent_task(&root, run);
+    }
+    for _ in 0..2 {
+        let mut app = test_app(root.clone());
+        app.refresh_tasks();
+        let ids = dashboard_card_recent_ids(&app.dashboard_cards());
+        assert_eq!(ids.len(), 50);
+        assert!(favorites.iter().all(|id| ids[..26].contains(id)));
+        assert!(app.archived_task_cards().is_empty());
+    }
+}
+
+#[test]
+fn dashboard_favorite_selection_follows_neighbors_and_disabled_archive() {
+    let (_temp, root) = temp_root();
+    for index in 0..3 {
+        let mut run = dashboard_recent_task(&root, &format!("old {index}"), TaskStatus::Completed);
+        run.metadata.updated_at -= time::Duration::days(10);
+        persist_dashboard_recent_task(&root, run);
+    }
+    let mut app = test_app(root);
+    let cards = app.archived_task_cards();
+    app.archived_task_card = Some(cards[1].selection);
+    app.toggle_selected_archived_task_favorite();
+    assert_eq!(app.archived_task_card, Some(cards[2].selection));
+    app.toggle_selected_archived_task_favorite();
+    assert_eq!(app.archived_task_card, Some(cards[0].selection));
+    let cards = app.dashboard_cards();
+    app.selected_task_card = Some(cards[0].selection);
+    app.toggle_selected_dashboard_favorite();
+    assert_eq!(app.selected_task_card, Some(cards[1].selection));
+    app.dashboard_max_age_hours = 0;
+    app.toggle_selected_dashboard_favorite();
+    assert_eq!(app.selected_task_card, Some(cards[1].selection));
+    assert_eq!(app.dashboard_cards().len(), 3);
+    assert!(app.archived_task_cards().is_empty());
 }
 
 #[test]

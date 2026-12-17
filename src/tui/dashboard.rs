@@ -25,7 +25,6 @@ pub(in crate::tui) struct DashboardCard {
     pub(in crate::tui) status: String,
     status_color: Option<Color>,
     labels: Vec<String>,
-    favorite: bool,
     queue_presentation: Option<TaskDeliveryQueuePresentation>,
     task_id: Option<Uuid>,
     action_selection: TaskCardSelection,
@@ -43,6 +42,7 @@ pub(in crate::tui) struct DashboardCard {
 enum DashboardCardSection {
     Queued,
     Active,
+    Favorite,
     Done,
 }
 
@@ -51,6 +51,7 @@ impl DashboardCardSection {
         match self {
             Self::Queued => "Queued",
             Self::Active => "Active",
+            Self::Favorite => "Favorite",
             Self::Done => "Done",
         }
     }
@@ -102,7 +103,7 @@ impl DashboardTaskFeed {
         }
     }
 
-    fn non_queued_card_cap(self) -> Option<usize> {
+    fn regular_card_cap(self) -> Option<usize> {
         match self {
             Self::Dashboard => Some(24),
             Self::Archived => None,
@@ -1578,13 +1579,7 @@ impl TuiApp {
             DashboardTaskFeed::Archived => {
                 let mut cards = recent_cards;
                 cards.extend(session_cards);
-                let (favorites, ordinary): (Vec<_>, Vec<_>) =
-                    cards.into_iter().partition(|(_, card)| card.favorite);
-                favorites
-                    .into_iter()
-                    .chain(ordinary)
-                    .map(|(_, card)| card)
-                    .collect()
+                cards.into_iter().map(|(_, card)| card).collect()
             }
         }
     }
@@ -1636,7 +1631,6 @@ impl TuiApp {
                 self.palette,
             )),
             labels: Vec::new(),
-            favorite: false,
             queue_presentation: None,
             task_id: Some(record.id),
             action_selection: TaskCardSelection::Session(record.id),
@@ -1702,7 +1696,6 @@ impl TuiApp {
                         labels: recent
                             .map(|run| run.metadata.labels.clone())
                             .unwrap_or_default(),
-                        favorite: recent.is_some_and(|run| run.metadata.favorite),
                         queue_presentation: recent
                             .and_then(|run| self.task_delivery_queue_presentation_for_run(run)),
                         task_id: active.task_id,
@@ -1758,27 +1751,18 @@ impl TuiApp {
             .filter(|snapshot| feed.visible(self, snapshot.basis, now))
             .collect::<Vec<_>>();
         snapshots.sort_by_key(|snapshot| std::cmp::Reverse(self.recent_card_sort_key(*snapshot)));
-        let mut non_queued_recent_cards = 0_usize;
+        let mut remaining = feed.regular_card_cap();
         snapshots
             .into_iter()
             .filter_map(|snapshot| {
-                if let Some(cap) = feed.non_queued_card_cap() {
-                    let queued = dashboard_card_section_for_basis(snapshot.basis, false, indexes)
-                        == DashboardCardSection::Queued;
-                    if !queued {
-                        if non_queued_recent_cards >= cap {
-                            return None;
-                        }
-                        non_queued_recent_cards = non_queued_recent_cards.saturating_add(1);
-                    }
-                }
-                Some(self.recent_task_card_for_feed(
+                self.recent_task_card_for_feed(
                     feed,
                     snapshot,
                     now,
                     indexes,
                     visible_user_question_owner,
-                ))
+                    &mut remaining,
+                )
             })
             .collect()
     }
@@ -1802,19 +1786,36 @@ impl TuiApp {
         now: OffsetDateTime,
         indexes: &DashboardTaskIndexes<'_>,
         visible_user_question_owner: Option<TaskCardSelection>,
-    ) -> (DashboardTaskSortKey, DashboardCard) {
+        remaining: &mut Option<usize>,
+    ) -> Option<(DashboardTaskSortKey, DashboardCard)> {
         let replying = self
             .ask_for_task(snapshot.display.metadata.id)
             .is_some_and(|r| r.status.is_running());
-        let active = indexes
-            .active_for_run(snapshot.display.metadata.id)
-            .map(|(_, active)| active);
-        let done = !replying && feed.done(self, snapshot);
         let section = if replying {
             DashboardCardSection::Active
         } else {
-            dashboard_card_section_for_basis(snapshot.basis, done, indexes)
+            dashboard_card_section_for_basis(snapshot.basis, feed.done(self, snapshot), indexes)
         };
+        let section = match section {
+            DashboardCardSection::Done if snapshot.parent.metadata.favorite => {
+                DashboardCardSection::Favorite
+            }
+            other => other,
+        };
+        let done = matches!(
+            section,
+            DashboardCardSection::Favorite | DashboardCardSection::Done
+        );
+        if matches!(
+            section,
+            DashboardCardSection::Active | DashboardCardSection::Done
+        ) && let Some(slots) = remaining
+        {
+            *slots = slots.checked_sub(1)?;
+        }
+        let active = indexes
+            .active_for_run(snapshot.display.metadata.id)
+            .map(|(_, active)| active);
         let hide_resume = feed.hides_resume(visible_user_question_owner, snapshot.action_selection);
         let mut actions = self.task_card_actions_for_feed(
             feed,
@@ -1834,7 +1835,7 @@ impl TuiApp {
         {
             *action = DashboardCardAction::Favorite(snapshot.parent.metadata.favorite);
         }
-        (
+        Some((
             self.recent_card_sort_key(snapshot),
             DashboardCard {
                 selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
@@ -1852,7 +1853,6 @@ impl TuiApp {
                     self.dashboard_status_color_for_task(snapshot.display)
                 }),
                 labels: snapshot.display.metadata.labels.clone(),
-                favorite: snapshot.parent.metadata.favorite,
                 queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
                 task_id: Some(snapshot.display.metadata.id),
                 action_selection: snapshot.action_selection,
@@ -1882,7 +1882,7 @@ impl TuiApp {
                 steps: self.dashboard_step_summaries_for_task(snapshot.display),
                 synthetic_step_state: None,
             },
-        )
+        ))
     }
 
     fn dashboard_task_for_card(&self, card: &DashboardCard) -> Option<&RecentTask> {
@@ -1951,7 +1951,7 @@ impl TuiApp {
         now: OffsetDateTime,
         dashboard_max_age_hours: usize,
     ) -> bool {
-        if run.metadata.status != TaskStatus::Completed {
+        if run.metadata.favorite || run.metadata.status != TaskStatus::Completed {
             return false;
         }
         let archive_eligible = DeliveryChannel::from_metadata(&run.metadata).is_some()
@@ -2623,7 +2623,7 @@ impl TuiApp {
 
     pub(super) fn toggle_selected_dashboard_favorite(&mut self) {
         if let Some(selection) = self.resolved_task_card_selection() {
-            self.toggle_task_favorite_selection(selection);
+            self.toggle_task_favorite_selection(TaskDetailHitScope::Dashboard, selection);
         } else {
             self.error_message = Some("select a task with loaded metadata".to_owned());
         }
@@ -2631,21 +2631,41 @@ impl TuiApp {
 
     pub(super) fn toggle_selected_archived_task_favorite(&mut self) {
         if let Some(selection) = self.resolved_archived_task_card_selection() {
-            self.toggle_task_favorite_selection(selection);
+            self.toggle_task_favorite_selection(TaskDetailHitScope::ArchivedTasks, selection);
         } else {
             self.error_message = Some("select a task with loaded metadata".to_owned());
         }
     }
 
-    fn toggle_task_favorite_selection(&mut self, selection: TaskCardSelection) {
+    fn toggle_task_favorite_selection(
+        &mut self,
+        scope: TaskDetailHitScope,
+        selection: TaskCardSelection,
+    ) {
         let Some(task_id) = self.task_id_for_task_card_selection(selection) else {
             self.error_message = Some("task metadata is not available yet".to_owned());
             return;
         };
+        let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
+            return;
+        };
+        let before = self.task_cards_for_feed(feed);
         match self.toggle_task_favorite(task_id) {
             Ok(metadata) => {
                 self.refresh_tasks();
                 self.dashboard_frame_cache.clear();
+                let after = self.task_cards_for_feed(feed);
+                let index = before
+                    .iter()
+                    .position(|card| card.selection == selection)
+                    .unwrap_or(0);
+                let selected = after
+                    .iter()
+                    .find(|card| card.selection == selection)
+                    .or_else(|| after.get(index))
+                    .or_else(|| after.last())
+                    .map(|card| card.selection);
+                self.set_selected_task_card_for_scope(scope, selected);
                 let state = if metadata.favorite {
                     "favorited"
                 } else {
@@ -2738,7 +2758,9 @@ impl TuiApp {
             DashboardCardAction::Why(o) => {
                 self.launch_why(Some(o), app_tx);
             }
-            DashboardCardAction::Favorite(_) => self.toggle_task_favorite_selection(selection),
+            DashboardCardAction::Favorite(_) => {
+                self.toggle_task_favorite_selection(TaskDetailHitScope::Dashboard, selection)
+            }
             DashboardCardAction::Abort => match selection {
                 TaskCardSelection::Session(session_id) => {
                     self.confirm_abort_interactive_session(session_id)
@@ -2768,7 +2790,9 @@ impl TuiApp {
             DashboardCardAction::Why(o) => {
                 self.launch_why(Some(o), app_tx);
             }
-            DashboardCardAction::Favorite(_) => self.toggle_task_favorite_selection(selection),
+            DashboardCardAction::Favorite(_) => {
+                self.toggle_task_favorite_selection(TaskDetailHitScope::ArchivedTasks, selection)
+            }
             DashboardCardAction::Abort => match selection {
                 TaskCardSelection::Session(session_id) => {
                     self.confirm_abort_interactive_session(session_id)
@@ -3961,9 +3985,9 @@ fn sort_dashboard_cards(cards: &mut [(DashboardTaskSortKey, DashboardCard)]) {
             .then_with(|| match left_card.section {
                 DashboardCardSection::Queued => dashboard_queued_sort_key(*left_key, left_card)
                     .cmp(&dashboard_queued_sort_key(*right_key, right_card)),
-                DashboardCardSection::Active | DashboardCardSection::Done => {
-                    right_key.cmp(left_key)
-                }
+                DashboardCardSection::Active
+                | DashboardCardSection::Favorite
+                | DashboardCardSection::Done => right_key.cmp(left_key),
             })
     });
 }
@@ -4017,29 +4041,10 @@ fn dashboard_section_headings_before_cards(
     if !group_sections {
         return headings;
     }
-    let has_queued = cards
-        .iter()
-        .any(|card| card.section == DashboardCardSection::Queued);
-    let has_active = cards
-        .iter()
-        .any(|card| card.section == DashboardCardSection::Active);
-    let has_done = cards.iter().any(|card| card.done);
-    if has_queued
-        && let Some(index) = cards
-            .iter()
-            .position(|card| card.section == DashboardCardSection::Queued)
-    {
-        headings[index] = Some(DashboardCardSection::Queued);
-    }
-    if has_active
-        && let Some(index) = cards
-            .iter()
-            .position(|card| card.section == DashboardCardSection::Active)
-    {
-        headings[index] = Some(DashboardCardSection::Active);
-    }
-    if has_done && let Some(index) = cards.iter().position(|card| card.done) {
-        headings[index] = Some(DashboardCardSection::Done);
+    for (index, card) in cards.iter().enumerate() {
+        if index == 0 || cards[index - 1].section != card.section {
+            headings[index] = Some(card.section);
+        }
     }
     headings
 }
@@ -6543,7 +6548,6 @@ mod tests {
             status: "RUNNING".to_owned(),
             status_color: None,
             labels: Vec::new(),
-            favorite: false,
             queue_presentation: None,
             task_id: None,
             action_selection: TaskCardSelection::Recent(Uuid::from_u128(1)),

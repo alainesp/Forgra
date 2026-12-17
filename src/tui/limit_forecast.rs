@@ -274,6 +274,18 @@ impl<'a> LimitTask<'a> {
     ) -> Option<f64> {
         let prior = self.prior_calls.and_then(|calls| calls.0.get(&step.id));
         let mut total = None;
+        for record in &step.explanation_usage {
+            if record.harness.real_kind() == harness
+                && scope.includes(
+                    record.updated_at,
+                    record.origin_index,
+                    HarnessInvocationStatus::Completed,
+                )
+                && let Some(cost) = explanation_cost(record, period).and_then(|cost| cost.amount())
+            {
+                *total.get_or_insert(0.0) += cost;
+            }
+        }
         if let Some(calls) = prior {
             for call in calls {
                 if call.harness.real_kind() == harness
@@ -306,7 +318,7 @@ impl<'a> LimitTask<'a> {
             let cost = if prior.is_some() || matches!(scope, CostScope::Continuing(_)) {
                 estimate_latest_invocation_cost_usd(step, period)
             } else {
-                estimate_step_cost_result_at(step, period).and_then(|cost| cost.amount())
+                main_step_cost(step, period).and_then(|cost| cost.amount())
             };
             if let Some(cost) = cost {
                 *total.get_or_insert(0.0) += cost;
@@ -589,16 +601,24 @@ fn known_interactive_cost_in_limit_window(
         .iter()
         .filter(|session| session.harness.harness_kind() == harness.real_kind())
         .flat_map(|session| {
-            session.turns.iter().filter_map(move |turn| {
-                if turn.status.is_pending() {
-                    return None;
+            session.turns.iter().map(move |turn| {
+                let window = window_start..=window_end;
+                let mut cost = 0.0;
+                if !turn.status.is_pending()
+                    && window.contains(&interactive_turn_cost_timestamp(session, turn))
+                {
+                    cost = main_turn_cost(session, turn, period)
+                        .and_then(|result| result.amount())
+                        .unwrap_or_default();
                 }
-                let timestamp = interactive_turn_cost_timestamp(session, turn);
-                if timestamp < window_start || timestamp > window_end {
-                    return None;
+                for record in &turn.explanation_usage {
+                    if window.contains(&record.updated_at) {
+                        cost += explanation_cost(record, period)
+                            .and_then(|result| result.amount())
+                            .unwrap_or_default();
+                    }
                 }
-                estimate_interactive_turn_cost(session, turn, period)
-                    .and_then(|result| result.amount())
+                cost
             })
         })
         .sum()
@@ -866,6 +886,7 @@ mod tests {
             usage,
             request_usage: Vec::new(),
             eta_threshold_reached: false,
+            explanation_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
@@ -974,6 +995,7 @@ mod tests {
         timestamp: OffsetDateTime,
     ) -> InteractiveSessionTurnRecord {
         InteractiveSessionTurnRecord {
+            explanation_usage: Vec::new(),
             requested_effort: None,
             effective_effort: None,
             steering: Vec::new(),
@@ -1004,6 +1026,43 @@ mod tests {
         assert!(
             (actual - expected).abs() < 0.000_001,
             "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn explain_forecast_counts_retries_once_in_their_window() {
+        let at = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let mut step = dollar_step("plan", 3, StepStatus::Completed);
+        let first = crate::tui::explain::sample_usage(1, at);
+        first.publish(&mut step.explanation_usage);
+        first.publish(&mut step.explanation_usage);
+        crate::tui::explain::sample_usage(1, at).publish(&mut step.explanation_usage);
+        let task = metadata("wf", TaskStatus::Completed, at, vec![step]);
+        let cost = LimitTask::new(&task, None).step_cost(
+            &task.steps[0],
+            HarnessKind::Codex,
+            PricingPeriod::Verified,
+            CostScope::All,
+        );
+        assert_close(cost.unwrap(), 5.0);
+        let mut turn = interactive_turn(
+            0,
+            InteractiveSessionTurnStatus::Completed,
+            Some("different-model"),
+            0,
+            at - time::Duration::hours(2),
+        );
+        first.publish(&mut turn.explanation_usage);
+        let session = interactive_session(InteractiveHarness::Codex, at, vec![turn]);
+        assert_close(
+            known_interactive_cost_in_limit_window(
+                &[session],
+                HarnessKind::Codex,
+                at,
+                at,
+                PricingPeriod::Verified,
+            ),
+            1.0,
         );
     }
 

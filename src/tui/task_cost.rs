@@ -278,6 +278,49 @@ pub(in crate::tui) fn estimate_step_cost_result_at(
     step: &StepTaskMetadata,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
+    with_explanations(
+        main_step_cost(step, period),
+        &step.explanation_usage,
+        period,
+    )
+}
+
+pub(super) fn explanation_cost(
+    record: &crate::artifacts::ExplanationUsage,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    CostLookup {
+        provider: lookup_provider(record.provider.as_deref(), Some(record.harness), None)
+            .unwrap_or(Provider::Unknown),
+        model: record.model.as_deref(),
+        model_requested: record.model_requested,
+        service_tier: record.service_tier.as_deref(),
+        usage: record.usage,
+        request_usage: &record.request_usage,
+    }
+    .estimate(period)
+}
+
+fn with_explanations(
+    mut total: Option<UsageCostResult>,
+    records: &[crate::artifacts::ExplanationUsage],
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    for record in records {
+        if let Some(cost) = explanation_cost(record, period) {
+            let mut combined = UsageCostResult::default();
+            combined.merge_invocation(total);
+            combined.merge_invocation(Some(cost));
+            total = Some(combined);
+        }
+    }
+    total
+}
+
+pub(super) fn main_step_cost(
+    step: &StepTaskMetadata,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
     let lookup = CostLookup::from_step(step)?;
     // Without the audits, only the latest invocation's model survives. Earlier
     // aggregate tokens cannot inherit that model when the step was retried.
@@ -337,6 +380,18 @@ pub(in crate::tui) fn estimate_latest_invocation_cost_usd(
 }
 
 pub(in crate::tui) fn estimate_interactive_turn_cost(
+    record: &super::InteractiveSessionRecord,
+    turn: &super::InteractiveSessionTurnRecord,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    with_explanations(
+        main_turn_cost(record, turn, period),
+        &turn.explanation_usage,
+        period,
+    )
+}
+
+pub(super) fn main_turn_cost(
     record: &super::InteractiveSessionRecord,
     turn: &super::InteractiveSessionTurnRecord,
     period: PricingPeriod,
@@ -422,6 +477,24 @@ fn step_request_usage(step: &StepTaskMetadata) -> &[RequestUsageRecord] {
 }
 
 pub(in crate::tui) fn step_token_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
+    let mut usage = main_step_usage(step);
+    for record in &step.explanation_usage {
+        usage
+            .get_or_insert_default()
+            .saturating_add_assign(record.usage);
+    }
+    usage
+}
+
+pub(super) fn turn_tokens(turn: &super::InteractiveSessionTurnRecord) -> StepUsageMetrics {
+    let mut usage = turn.usage;
+    for record in &turn.explanation_usage {
+        usage.saturating_add_assign(record.usage);
+    }
+    usage
+}
+
+fn main_step_usage(step: &StepTaskMetadata) -> Option<StepUsageMetrics> {
     if token_usage_present(step.usage) {
         return Some(step.usage);
     }
@@ -436,7 +509,7 @@ pub(in crate::tui) fn step_token_usage(step: &StepTaskMetadata) -> Option<StepUs
         .then(|| aggregate_request_usage(&invocation.request_usage))
 }
 
-fn token_usage_present(usage: StepUsageMetrics) -> bool {
+pub(super) fn token_usage_present(usage: StepUsageMetrics) -> bool {
     usage.tokens_read > 0
         || usage.tokens_cached > 0
         || usage.tokens_cache_written > 0
@@ -483,7 +556,7 @@ impl<'a> CostLookup<'a> {
     fn from_step(step: &'a StepTaskMetadata) -> Option<Self> {
         let invocation = step.latest_harness_invocation.as_ref();
         Some(Self {
-            usage: step_token_usage(step)?,
+            usage: main_step_usage(step)?,
             provider: lookup_provider(
                 invocation.and_then(|invocation| invocation.actual_provider.as_deref()),
                 invocation.map(|invocation| invocation.harness),
@@ -1061,12 +1134,29 @@ mod tests {
             usage,
             request_usage: Vec::new(),
             eta_threshold_reached: false,
+            explanation_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: 0,
             started_at: Some(OffsetDateTime::UNIX_EPOCH),
             completed_at: Some(OffsetDateTime::UNIX_EPOCH),
         }
+    }
+
+    #[test]
+    fn explanation_price_keeps_missing_parent_partial() {
+        let record = super::super::explain::sample_usage(1, OffsetDateTime::UNIX_EPOCH);
+        let period = PricingPeriod::Verified;
+        let cost = explanation_cost(&record, period).unwrap();
+        let price = cost.amount().unwrap();
+        let records = &[record];
+        let partial = with_explanations(None, records, period).unwrap();
+        assert!(partial.is_partial());
+        assert_eq!(partial.amount(), Some(price));
+        let complete = with_explanations(Some(cost), records, period).unwrap();
+        assert!(!complete.is_partial());
+        assert_eq!(complete.amount(), Some(2.0 * price));
+        assert!(with_explanations(None, &[], period).is_none());
     }
 
     fn assert_cost(actual: Option<f64>, expected: f64) {

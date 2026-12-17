@@ -3047,6 +3047,7 @@ mod tests {
                     selected: 0,
                     editing: false,
                     compact: false,
+                    header_action: 0,
                     panel_rows: 0,
                 },
                 ThemePalette::default(),
@@ -3525,11 +3526,15 @@ pub(in crate::tui) fn render_user_question_dialog(
     let editing = state.as_deref().is_some_and(|state| state.editing_notes);
     let open = panel.as_ref().is_some_and(|p| p.open);
     if let Some(p) = panel.as_mut() {
-        p.compact = area.height < 16;
+        p.compact = area.height < 16 && !p.loading();
     }
     let compact = panel.as_ref().is_some_and(|p| p.open && p.compact);
-    let extra = if open { (area.height / 3).min(12) } else { 0 };
-    let button_rows = u16::from(panel.is_some() && !editing);
+    let extra = if open && panel.as_ref().is_some_and(|p| !p.loading()) {
+        (area.height / 3).min(12)
+    } else {
+        0
+    };
+
     let layout = ordinary_question_layout(
         area,
         question,
@@ -3537,7 +3542,11 @@ pub(in crate::tui) fn render_user_question_dialog(
             selected,
             editing,
             compact,
-            panel_rows: extra + button_rows,
+            header_action: panel.as_ref().map_or(0, |p| {
+                let label = if p.loading() { "Explain" } else { p.action() };
+                label.len() as u16 + if editing { 12 } else { 8 }
+            }),
+            panel_rows: extra,
         },
         palette,
         icon_mode,
@@ -3569,15 +3578,42 @@ pub(in crate::tui) fn render_user_question_dialog(
         return UserQuestionDialogHits::default();
     }
 
-    let mut action = String::new();
     if let Some(p) = panel.as_mut() {
         let shortcut = if editing { "Alt+E" } else { "E" };
-        action = format!("[ {shortcut} {} ]", p.action());
-        let height = if compact {
-            inner.height.saturating_sub(1)
-        } else {
-            extra
-        };
+        let mut action = format!("[ {shortcut} {} ]", p.action());
+        let right = popup.right().saturating_sub(2);
+        let start = popup
+            .x
+            .saturating_add(2 + UnicodeWidthStr::width(layout.title) as u16);
+        let available = right.saturating_sub(start);
+        if action.len() > usize::from(available) {
+            action = format!("[{shortcut} {}]", p.action());
+        }
+        if action.len() > usize::from(available) {
+            action = p.action().to_owned();
+        }
+        let width = available.min(action.len() as u16);
+        p.button = Rect::new(right - width, popup.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(action).style(palette.composer_accent_style()),
+            p.button,
+        );
+        if p.loading() {
+            let icon = tui_running_status_icon(icon_mode, tui_running_status_frame());
+            let room = p.button.x.saturating_sub(start.saturating_add(1));
+            if let Some(status) = [p.text(), "Generating\u{2026}", icon]
+                .into_iter()
+                .find(|s| UnicodeWidthStr::width(*s) <= usize::from(room))
+            {
+                let width = UnicodeWidthStr::width(status) as u16;
+                frame.render_widget(
+                    Paragraph::new(status)
+                        .style(palette.text_style().add_modifier(Modifier::ITALIC)),
+                    Rect::new(p.button.x - width - 1, popup.y, width, 1),
+                );
+            }
+        }
+        let height = if compact { inner.height } else { extra };
         p.body = Rect {
             y: inner.bottom().saturating_sub(height),
             height,
@@ -3608,19 +3644,6 @@ pub(in crate::tui) fn render_user_question_dialog(
             );
         }
         inner.height = inner.height.saturating_sub(height);
-        if !editing || compact {
-            inner.height = inner.height.saturating_sub(1);
-            p.button = Rect {
-                y: inner.bottom(),
-                height: 1,
-                width: inner.width.min(action.len() as u16),
-                ..inner
-            };
-            frame.render_widget(
-                Paragraph::new(action.as_str()).style(palette.composer_accent_style()),
-                p.button,
-            );
-        }
         if compact {
             return UserQuestionDialogHits::default();
         }
@@ -3762,27 +3785,6 @@ pub(in crate::tui) fn render_user_question_dialog(
             } else {
                 "Details (optional)"
             };
-            let label = if !action.is_empty()
-                && usize::from(inner.width) < label.len() + 2 + action.len()
-            {
-                ""
-            } else {
-                label
-            };
-            let gap = if label.is_empty() || action.is_empty() {
-                ""
-            } else {
-                "  "
-            };
-            if let Some(p) = panel.as_mut() {
-                let x = inner.x + (label.len() + gap.len()) as u16;
-                p.button = Rect {
-                    x,
-                    y,
-                    width: inner.right().saturating_sub(x).min(action.len() as u16),
-                    height: label_height,
-                };
-            }
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
@@ -3791,7 +3793,6 @@ pub(in crate::tui) fn render_user_question_dialog(
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{gap}{action}"), palette.composer_accent_style()),
                     Span::styled(
                         if matches!(
                             question.question_kind,
@@ -3863,6 +3864,7 @@ struct QuestionControls {
     selected: usize,
     editing: bool,
     compact: bool,
+    header_action: u16,
     panel_rows: u16,
 }
 
@@ -3892,6 +3894,7 @@ fn ordinary_question_layout<'a>(
         editing,
         compact,
         panel_rows,
+        header_action,
     } = controls;
     let (title, body) = ordinary_question_title_and_body(question);
     let available_width = area
@@ -3905,7 +3908,8 @@ fn ordinary_question_layout<'a>(
         (title_overflows, lines, row_starts, options, option_rows, editor_rows, content_rows),
     ) = fit_reading(area, width, USER_QUESTION_DIALOG_MIN_WIDTH, card, |width| {
         let content_width = width.saturating_sub(6);
-        let title_overflows = UnicodeWidthStr::width(title) > usize::from(width.saturating_sub(2));
+        let title_overflows =
+            UnicodeWidthStr::width(title) > usize::from(width.saturating_sub(2 + header_action));
         let mut lines = Vec::new();
         let mut row_starts = Vec::new();
         // Reserve source line zero for the title even when it fits in the border.
@@ -3955,7 +3959,7 @@ fn ordinary_question_layout<'a>(
             rows,
             chrome,
             baseline,
-            title: UnicodeWidthStr::width(title)
+            title: (UnicodeWidthStr::width(title) + usize::from(header_action))
                 .max(usize::from(width.saturating_sub(2)) + option_layout.clipped_label),
             model: (
                 title_overflows,
@@ -9033,7 +9037,7 @@ impl TuiApp {
                         panel.close();
                         return Ok(());
                     }
-                    KeyCode::PageUp | KeyCode::PageDown => {
+                    KeyCode::PageUp | KeyCode::PageDown if !panel.loading() => {
                         let page = panel.body.height.max(1) as isize;
                         panel.scroll(if key.code == KeyCode::PageUp {
                             -page

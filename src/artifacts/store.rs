@@ -1934,6 +1934,11 @@ fn update_step_pointer(
 }
 
 fn preserve_user_owned_metadata_fields(metadata: &mut TaskMetadata, current: TaskMetadata) {
+    for previous in current.steps {
+        if let Ok(step) = metadata.step_mut(&previous.id) {
+            step.explanation_usage = previous.explanation_usage;
+        }
+    }
     metadata.labels = current.labels;
     metadata.favorite = current.favorite;
 }

@@ -2041,7 +2041,11 @@ impl TuiApp {
                         .completed_at
                         .or(turn.started_at)
                         .unwrap_or(record.updated_at),
-                    contribution: usage_contribution(turn.usage, result, turn.elapsed_ms(now)),
+                    contribution: usage_contribution(
+                        turn_tokens(turn),
+                        result,
+                        turn.elapsed_ms(now),
+                    ),
                 });
             }
         }
@@ -2504,6 +2508,7 @@ mod tests {
             usage,
             request_usage: Vec::new(),
             eta_threshold_reached: false,
+            explanation_usage: Vec::new(),
             retry_state: Default::default(),
             error: None,
             accumulated_elapsed_ms: elapsed_ms,
@@ -3465,6 +3470,39 @@ diff --git a/a.txt b/a.txt
             ChartsFocusRegion::StepBars.previous(),
             ChartsFocusRegion::CostHistogram
         );
+    }
+
+    #[test]
+    fn explain_charts_keep_parent_model_and_add_independent_cost() {
+        let (_work, root) = crate::test_support::temp_utf8_dir();
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let mut plan = step(
+            "plan",
+            HarnessKind::Codex,
+            "gpt-5.3-codex",
+            StepUsageMetrics {
+                tokens_written: 1000,
+                ..Default::default()
+            },
+            100,
+        );
+        let base = estimate_step_cost_result_at(&plan, PricingPeriod::at(now))
+            .unwrap()
+            .amount()
+            .unwrap();
+        let model = step_model_filter_value(&plan);
+        let record = crate::tui::explain::sample_usage(1, now);
+        record.publish(&mut plan.explanation_usage);
+        record.publish(&mut plan.explanation_usage);
+        let task = recent_task(&root, "plan", TaskStatus::Completed, now, vec![plan]);
+        let filters = ChartsFilterState {
+            time: ChartsTimeFilter::All,
+            models: [model].into(),
+            ..Default::default()
+        };
+        let totals = aggregate_charts_for_test(&[task], &filters, now).totals;
+        assert_cost_close(totals.known_cost_usd, base + 1.0);
+        assert_eq!(totals.usage.tokens_written, 26_000);
     }
 
     #[test]

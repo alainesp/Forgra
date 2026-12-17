@@ -16,6 +16,7 @@ impl TuiApp {
         let mut deadline = self.agy_limits.next_reset_redraw(now);
         if self.loading_diffs()
             || self.dashboard_composer_busy()
+            || self.explanations.values().any(explain::Panel::loading)
             || self.has_running_dashboard_animation()
         {
             merge_deadline(
@@ -1018,7 +1019,9 @@ pub async fn run() -> Result<()> {
     )
     .await;
     let restore_result = terminal_guard.restore();
+    let accounting = app.drain_explanations().await;
     app.flush_workspace_writer()?;
+    accounting?;
     match result {
         #[cfg(unix)]
         Ok(RunLoopExit::Hangup | RunLoopExit::Signal) => {
@@ -1256,6 +1259,10 @@ async fn run_loop(
 
         let message_drain =
             drain_tui_messages(app, &mut app_rx, &app_tx, MAX_APP_MESSAGES_PER_LOOP);
+        if app.service_explanations(false).await {
+            redraw.request(RedrawRequest::TuiMessage);
+            app.invalidate_task_dashboard_projection(Some(&app_tx));
+        }
         if message_drain.received_messages() {
             app.persist_tui_state_if_changed();
             if message_drain.effects.redraw {

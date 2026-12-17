@@ -1,8 +1,10 @@
 use super::*;
-use crate::artifacts::TranscriptEvent;
+use crate::artifacts::{ExplanationUsage, RequestUsageRecord, StepUsageMetrics, TranscriptEvent};
+use crate::harness_adapters::HarnessStreamEvent;
 use crate::log_redaction::redact_secrets;
 use crate::user_questions::{self, ExplainIdentity};
 use serde_json::json;
+use time::OffsetDateTime;
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -38,6 +40,7 @@ impl Panel {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.body = Rect::default();
         if let Some((_, token)) = self.running.take() {
             token.cancel();
         }
@@ -48,6 +51,10 @@ impl Panel {
             self.running = None;
             self.result = Some(result);
         }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.open && self.result.is_none()
     }
 
     pub fn action(&self) -> &'static str {
@@ -159,6 +166,7 @@ impl TuiApp {
             })
         };
         let mut assistant = String::new();
+        let mut session = None;
         let chat = match q.key {
             UserQuestionKey::CodexSession { tab_id, .. } => {
                 let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind)
@@ -189,7 +197,21 @@ impl TuiApp {
                     options.model = model.or(options.model);
                     options.effort = effort.or(options.effort);
                 }
+                session = Some(tab.session_id);
                 Some(Source {
+                    index: match tab.active_turn_index.or_else(|| {
+                        self.interactive_sessions
+                            .iter()
+                            .find(|s| s.id == tab.session_id)?
+                            .turns
+                            .iter()
+                            .rev()
+                            .find(|turn| turn.status.is_running())
+                            .map(|turn| turn.index)
+                    }) {
+                        Some(index) => index,
+                        None => return,
+                    },
                     cwd: tab.cwd.clone(),
                     harness: tab.harness.harness_kind(),
                     options,
@@ -221,10 +243,22 @@ impl TuiApp {
         panel.open = true;
         panel.offset = 0;
         panel.result = None;
+        panel.compact = false;
+        panel.body = Rect::default();
         panel.running = Some((request, token.clone()));
         let tx = tx.clone();
         let base = self.state_dir.clone();
         let q = q.clone();
+        let (updates, receiver) = mpsc::unbounded_channel();
+        self.explanation_jobs.push(Job {
+            receiver,
+            pending: None,
+            saving: None,
+            retry_at: None,
+            session,
+            task: q.task_id,
+            step: q.step_id.clone(),
+        });
         tokio::spawn(async move {
             let cancel = token.clone();
             let job = async move {
@@ -232,11 +266,12 @@ impl TuiApp {
                     prepare(&base, q, chat, assistant, defaults, cancel)
                 })
                 .await??;
-                generate(HarnessAdapterMap::real(), prepared).await
+                generate(HarnessAdapterMap::real(), prepared, request, updates).await
             };
-            if let Some(result) = bounded(&token, job).await {
+            bounded(&token, job, |result| {
                 let _ = tx.send(TuiMessage::Explanation(id, request, result));
-            }
+            })
+            .await;
         });
     }
 }
@@ -244,19 +279,30 @@ impl TuiApp {
 async fn bounded(
     token: &CancellationToken,
     job: impl Future<Output = Result<String>>,
-) -> Option<Outcome> {
+    publish: impl FnOnce(Outcome),
+) {
+    if token.is_cancelled() {
+        return;
+    }
+    tokio::pin!(job);
     tokio::select! {
         biased;
-        _ = token.cancelled() => None,
+        _ = token.cancelled() => {}
         _ = tokio::time::sleep(LIMIT) => {
             token.cancel();
-            Some(Outcome::Error("Explanation timed out."))
+            publish(Outcome::Error("Explanation timed out."));
         }
-        result = job => Some(match result {
-            Ok(text) => Outcome::Text(text),
-            Err(error) => failure(&error),
-        }),
+        result = &mut job => {
+            publish(match result {
+                Ok(text) => Outcome::Text(text),
+                Err(error) => failure(&error),
+            });
+            return;
+        }
     }
+    // ACP can spend one second sending cancel and two collecting final usage.
+    // Keep polling for accounting only, without delaying the timeout panel.
+    let _ = tokio::time::timeout(Duration::from_secs(5), job).await;
 }
 
 fn recent(
@@ -290,6 +336,7 @@ fn recent(
 }
 
 struct Source {
+    index: u32,
     cwd: Utf8PathBuf,
     harness: HarnessKind,
     options: HarnessOptions,
@@ -344,6 +391,7 @@ fn workflow(
         *assistant = recent(None, &source.events, usize::MAX, &q.question);
     }
     Ok(Source {
+        index: step.attempts,
         cwd,
         options,
         mode: q.step_id.clone(),
@@ -379,10 +427,11 @@ fn prepare(
     mut assistant: String,
     defaults: bool,
     token: CancellationToken,
-) -> Result<(HarnessRequest, Vec<String>)> {
+) -> Result<(HarnessRequest, Vec<String>, u32)> {
     anyhow::ensure!(q.explain_id().is_some(), "question is ineligible");
     let identity = q.explain.as_deref().context("missing identity")?;
     let Source {
+        index,
         cwd,
         harness,
         mut options,
@@ -495,19 +544,235 @@ fn prepare(
             execution,
         },
         labels,
+        index,
     ))
+}
+
+struct Tracker {
+    events: mpsc::UnboundedReceiver<HarnessStreamEvent>,
+    updates: mpsc::UnboundedSender<ExplanationUsage>,
+    snapshot: ExplanationUsage,
+}
+
+impl Tracker {
+    fn event(&mut self, event: HarnessStreamEvent) {
+        if let HarnessStreamEvent::Usage {
+            usage,
+            request_usage,
+            ..
+        } = event
+        {
+            self.report(usage, request_usage);
+        }
+    }
+
+    fn report(&mut self, usage: StepUsageMetrics, records: Vec<RequestUsageRecord>) {
+        let has_records = records
+            .iter()
+            .any(|record| !record.usage().is_empty() || record.reported_turn_usd.is_some());
+        if has_records {
+            self.snapshot.request_usage = records;
+        }
+        if task_cost::token_usage_present(usage) {
+            self.snapshot.usage = usage;
+        } else if has_records {
+            let mut total = StepUsageMetrics::default();
+            for record in &self.snapshot.request_usage {
+                total.saturating_add_assign(record.usage());
+            }
+            self.snapshot.usage = total;
+        }
+        if task_cost::token_usage_present(self.snapshot.usage)
+            || !self.snapshot.request_usage.is_empty()
+        {
+            self.snapshot.updated_at = OffsetDateTime::now_utc();
+            let _ = self.updates.send(self.snapshot.clone());
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            self.event(event);
+        }
+    }
+}
+
+// A forced drop after the cancellation grace period can leave events queued.
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
+pub(super) struct Job {
+    receiver: mpsc::UnboundedReceiver<ExplanationUsage>,
+    pending: Option<ExplanationUsage>,
+    saving: Option<tokio::task::JoinHandle<Result<()>>>,
+    retry_at: Option<Instant>,
+    session: Option<Uuid>,
+    task: Uuid,
+    step: String,
+}
+
+impl Job {
+    fn start_save(&mut self, app: &mut TuiApp, snapshot: ExplanationUsage) -> Result<()> {
+        let base = app.state_dir.clone();
+        let task = self.task;
+        let step = self.step.clone();
+        let session = if let Some(id) = self.session {
+            let record = app
+                .interactive_sessions
+                .iter_mut()
+                .find(|r| r.id == id)
+                .context("missing explanation session")?;
+            record.publish_explanation(&snapshot)?;
+            let ask = record.ask.as_ref().map(|a| a.key);
+            if ask.is_some() {
+                app.refresh_ask_chart_cache();
+            }
+            Some((id, ask))
+        } else {
+            None
+        };
+        self.saving = Some(tokio::task::spawn_blocking(move || {
+            if let Some((id, ask)) = session {
+                return interactive_sessions::save_explanation(&base, id, ask, &snapshot);
+            }
+            ArtifactStore::open(&base, task)?.mutate_current_metadata(|metadata| {
+                snapshot.publish(&mut metadata.step_mut(&step)?.explanation_usage);
+                Ok(true)
+            })?;
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    async fn finish_save(&mut self) -> Result<()> {
+        if let Some(save) = self.saving.take() {
+            save.await??;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    async fn service(&mut self, app: &mut TuiApp, shutdown: bool) -> Result<bool> {
+        // Leave newer cumulative snapshots queued until the previous save finishes.
+        let completed = self.saving.is_some();
+        if !shutdown && self.saving.as_ref().is_some_and(|save| !save.is_finished()) {
+            return Ok(false);
+        }
+        self.finish_save().await?;
+        if shutdown {
+            while let Some(snapshot) = self.receiver.recv().await {
+                self.pending = Some(snapshot);
+            }
+        } else {
+            while let Ok(snapshot) = self.receiver.try_recv() {
+                self.pending = Some(snapshot);
+            }
+        }
+        if let Some(snapshot) = &self.pending
+            && (shutdown || self.retry_at.is_none_or(|at| Instant::now() >= at))
+        {
+            self.start_save(app, snapshot.clone())?;
+            if shutdown {
+                self.finish_save().await?;
+            }
+            return Ok(true);
+        }
+        Ok(completed)
+    }
+}
+
+impl TuiApp {
+    pub(super) async fn service_explanations(&mut self, shutdown: bool) -> bool {
+        let mut changed = false;
+        for mut job in std::mem::take(&mut self.explanation_jobs) {
+            match job.service(self, shutdown).await {
+                Ok(update) => changed |= update,
+                Err(error) => {
+                    changed = true;
+                    self.status_message = Some(format!(
+                        "Saving explanation usage failed, retrying: {error:#}"
+                    ));
+                    job.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+            if job.pending.is_some() || !job.receiver.is_closed() || !job.receiver.is_empty() {
+                self.explanation_jobs.push(job);
+            }
+        }
+        changed
+    }
+
+    pub(super) async fn drain_explanations(&mut self) -> Result<()> {
+        self.explanations.clear();
+        self.service_explanations(true).await;
+        self.service_explanations(true).await;
+        anyhow::ensure!(
+            self.explanation_jobs.is_empty(),
+            "could not save explanation usage"
+        );
+        Ok(())
+    }
 }
 
 async fn generate(
     adapters: HarnessAdapterMap,
-    (request, labels): (HarnessRequest, Vec<String>),
+    (mut request, labels, origin_index): (HarnessRequest, Vec<String>, u32),
+    request_id: Uuid,
+    updates: mpsc::UnboundedSender<ExplanationUsage>,
 ) -> Result<String> {
     let schema = request.output_schema.clone();
     anyhow::ensure!(
         !request.execution.control.cancellation_token.is_cancelled(),
         "cancelled"
     );
-    let response = adapters.execute(request).await?;
+    let (sender, events) = mpsc::unbounded_channel();
+    request.execution.output.event_sender = Some(sender);
+    let started_at = OffsetDateTime::now_utc();
+    let mut tracker = Tracker {
+        events,
+        updates,
+        snapshot: ExplanationUsage {
+            request_id,
+            origin_index,
+            started_at,
+            updated_at: started_at,
+            harness: request.harness,
+            provider: None,
+            model_requested: true,
+            model: request.options.model.clone(),
+            service_tier: (request.harness == HarnessKind::Codex)
+                .then(|| request.options.codex_speed().requested_label().to_owned()),
+            usage: Default::default(),
+            request_usage: Vec::new(),
+        },
+    };
+    let execute = adapters.execute(request);
+    tokio::pin!(execute);
+    let response = loop {
+        tokio::select! {
+            response = &mut execute => break response,
+            Some(event) = tracker.events.recv() => tracker.event(event),
+        }
+    };
+    tracker.drain();
+    let response = response?;
+    if let Some(actual) = &response.actual_invocation {
+        tracker.snapshot.provider.clone_from(&actual.provider);
+        if actual.model.is_some() {
+            tracker.snapshot.model_requested = false;
+            tracker.snapshot.model.clone_from(&actual.model);
+        }
+        if actual.service_tier.is_some() {
+            tracker
+                .snapshot
+                .service_tier
+                .clone_from(&actual.service_tier);
+        }
+    }
+    tracker.report(response.usage, response.request_usage.clone());
     anyhow::ensure!(response.user_question.is_none(), "recursive question");
     let result: Explanation = crate::structured_output::validate_direct_response(
         &response,
@@ -556,6 +821,26 @@ fn failure(error: &anyhow::Error) -> Outcome {
         Outcome::Unavailable
     } else {
         Outcome::Error("Could not generate a complete explanation.")
+    }
+}
+
+#[cfg(test)]
+pub(super) fn sample_usage(index: u32, at: OffsetDateTime) -> ExplanationUsage {
+    ExplanationUsage {
+        request_id: Uuid::new_v4(),
+        origin_index: index,
+        started_at: at,
+        updated_at: at,
+        harness: HarnessKind::Codex,
+        provider: None,
+        model: Some("gpt-6.3-astra".into()),
+        model_requested: false,
+        service_tier: Some("standard".into()),
+        usage: StepUsageMetrics {
+            tokens_written: 25_000,
+            ..Default::default()
+        },
+        request_usage: Vec::new(),
     }
 }
 
@@ -631,13 +916,14 @@ mod tests {
             };
             q.options = crate::harness_adapters::codex_user_question_options(&raw);
             let source = Source {
+                index: 1,
                 cwd: base.into(),
                 harness: HarnessKind::Codex,
                 mode: "chat".into(),
                 prompt: "user".into(),
                 options: HarnessOptions::default(),
             };
-            let (request, labels) = prepare(
+            let (request, labels, _) = prepare(
                 base,
                 q,
                 Some(source),
@@ -661,7 +947,7 @@ mod tests {
                 (
                     "tui_question_explain".into(),
                     vec![
-                        FakeAction::json(json!({"overview":"Missing options","options":[]})),
+                        FakeAction::json(json!({"overview":"Missing options","options":[]})).with_usage(3, 5),
                         FakeAction::ask_user(HarnessUserQuestion {
                             explain: None,
                             kind: HarnessQuestionKind::AcpPermission,
@@ -670,7 +956,7 @@ mod tests {
                         }),
                         FakeAction::json(
                             json!({"overview":"Storage","options":[{"label":"SQL","explanation":"Tables"},{"label":"Other","explanation":"Specify another store"}]}),
-                        ),
+                        ).with_usage(7, 9),
                     ],
                 ),
             ]));
@@ -682,6 +968,7 @@ mod tests {
                 let q = question();
                 let acp_token = q.acp_request_token().unwrap().to_owned();
                 let source = Source {
+                    index: 1,
                     cwd: base.into(),
                     harness,
                     mode: "Plan".into(),
@@ -730,7 +1017,30 @@ mod tests {
                         tokio::task::yield_now().await;
                     }
                 }
-                let result = generate(adapters.clone(), prepared).await;
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let id = Uuid::new_v4();
+                let result = generate(adapters.clone(), prepared, id, tx).await;
+                let mut records = Vec::new();
+                while let Some(snapshot) = rx.recv().await {
+                    assert_eq!(snapshot.request_id, id);
+                    assert_eq!(snapshot.harness, harness);
+                    if records.is_empty() {
+                        assert_eq!(
+                            snapshot.usage.tokens_written,
+                            if attempt == 0 { 3 } else { 7 }
+                        );
+                    }
+                    snapshot.publish(&mut records);
+                }
+                if attempt == 1 {
+                    assert!(records.is_empty());
+                } else {
+                    assert_eq!(records.len(), 1);
+                    assert_eq!(
+                        records[0].usage.tokens_written,
+                        if attempt == 0 { 5 } else { 9 }
+                    );
+                }
                 assert!(!original.as_ref().unwrap().is_finished());
                 assert_eq!(fake.calls().len(), attempt + 2);
                 assert_eq!(result.is_ok(), attempt == 2, "{result:?}");
@@ -759,6 +1069,41 @@ mod tests {
         let mut metadata = store.read_metadata().unwrap();
         metadata.step_mut("confirm").unwrap().worktree = Some(worktree.clone());
         store.replace_metadata(&metadata).unwrap();
+        let mut stale = metadata.clone();
+        let snapshot = sample_usage(1, OffsetDateTime::now_utc());
+        let mut app = crate::tui::tests::test_app(root.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (tx, receiver) = mpsc::unbounded_channel();
+        app.explanation_jobs.push(Job {
+            receiver,
+            pending: None,
+            saving: None,
+            retry_at: None,
+            session: None,
+            task: run.metadata.id,
+            step: "confirm".into(),
+        });
+        tx.send(snapshot.clone()).unwrap();
+        store
+            .mutate_current_metadata(|_| {
+                assert!(runtime.block_on(app.service_explanations(false)));
+                assert!(!runtime.block_on(app.service_explanations(false)));
+                Ok(false)
+            })
+            .unwrap();
+        drop(tx);
+        runtime.block_on(app.drain_explanations()).unwrap();
+        stale.step_mut("confirm").unwrap().usage.tokens_written = 123;
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut stale)
+            .unwrap();
+        let mut saved = store.read_metadata().unwrap();
+        let step = saved.step_mut("confirm").unwrap();
+        step.reset_for_resume();
+        assert_eq!(step.usage.tokens_written, 123);
+        assert_eq!(step.explanation_usage[0].request_id, snapshot.request_id);
         let path = store.root().join(
             metadata
                 .step("confirm")
@@ -785,6 +1130,91 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+    }
+
+    #[cfg(feature = "tui-harness-tests")]
+    #[tokio::test]
+    async fn explain_shutdown_retries_pending_snapshots_after_chat_completion() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = crate::tui::tests::test_app(root.clone());
+        let mut session = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Chat".into(),
+            root.clone(),
+            None,
+            vec![],
+            vec![],
+            1,
+        );
+        let index = session.push_pending_turn(Some("gpt-5.3-codex".into()), None);
+        session.mark_turn_running(Some(index), 1);
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let mut snapshot = sample_usage(index, OffsetDateTime::now_utc());
+        tx.send(snapshot.clone()).unwrap();
+        app.explanation_jobs.push(Job {
+            receiver,
+            pending: None,
+            saving: None,
+            retry_at: None,
+            session: Some(session.id),
+            task: Uuid::nil(),
+            step: String::new(),
+        });
+        assert!(app.service_explanations(false).await);
+        assert!(app.status_message.as_deref().unwrap().contains("retrying"));
+        session.update_turn_usage(
+            Some(index),
+            StepUsageMetrics {
+                tokens_written: 51,
+                ..Default::default()
+            },
+            vec![],
+        );
+        session.mark_terminal(InteractiveSessionStatus::Completed);
+        interactive_sessions::save_interactive_session(&root, &session).unwrap();
+        let id = session.id;
+        app.interactive_sessions.push(session);
+        app.explanation_jobs[0].retry_at = None;
+        assert!(app.service_explanations(false).await);
+        assert!(app.explanation_jobs[0].saving.is_some());
+        app.update_interactive_session(id, |record| {
+            record.turns[0].usage.tokens_written = 52;
+        })
+        .unwrap()
+        .persistence
+        .unwrap();
+        snapshot.usage.tokens_written = 77;
+        tx.send(snapshot).unwrap();
+        drop(tx);
+        app.drain_explanations().await.unwrap();
+        let saved = interactive_sessions::load_interactive_sessions(&root).unwrap();
+        let turn = &saved[0].turns[0];
+        assert_eq!(turn.usage.tokens_written, 52);
+        assert_eq!(turn.explanation_usage.len(), 1);
+        assert_eq!(turn_tokens(turn).tokens_written, 129);
+    }
+
+    #[test]
+    fn explain_cancel_drains_reported_usage() {
+        let (tx, events) = mpsc::unbounded_channel();
+        let (updates, mut rx) = mpsc::unbounded_channel();
+        let snapshot = sample_usage(1, OffsetDateTime::UNIX_EPOCH);
+        tx.send(HarnessStreamEvent::Usage {
+            step_id: "explain".into(),
+            usage: StepUsageMetrics {
+                tokens_written: 12,
+                ..Default::default()
+            },
+            request_usage: vec![],
+        })
+        .unwrap();
+        drop(Tracker {
+            events,
+            updates,
+            snapshot,
+        });
+        assert_eq!(rx.try_recv().unwrap().usage.tokens_written, 12);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -814,15 +1244,66 @@ mod tests {
     async fn explain_deadline_cancels_pending_work() {
         let token = CancellationToken::new();
         let start = tokio::time::Instant::now();
-        let outcome = bounded(&token, std::future::pending()).await;
-        assert!(matches!(outcome, Some(Outcome::Error(_))));
-        assert_eq!(start.elapsed(), LIMIT);
-        assert!(token.is_cancelled());
-        assert!(
-            bounded(&token, async { panic!("cancelled generation started") })
-                .await
-                .is_none()
-        );
+        let mut published = false;
+        bounded(&token, std::future::pending(), |outcome| {
+            assert!(matches!(outcome, Outcome::Error(_)));
+            assert_eq!(start.elapsed(), LIMIT);
+            published = true;
+        })
+        .await;
+        assert!(published && token.is_cancelled());
+        bounded(
+            &token,
+            async { panic!("cancelled generation started") },
+            |_| unreachable!(),
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explain_collects_usage_after_cancel_and_timeout() {
+        for timeout in [false, true] {
+            let token = CancellationToken::new();
+            let (updates, mut rx) = mpsc::unbounded_channel();
+            let mut tracker = Tracker {
+                events: mpsc::unbounded_channel().1,
+                updates,
+                snapshot: sample_usage(1, OffsetDateTime::UNIX_EPOCH),
+            };
+            tracker.snapshot.usage = Default::default();
+            let placeholder = RequestUsageRecord {
+                incomplete_reasons: vec!["input_tokens_missing".into()],
+                ..Default::default()
+            };
+            tracker.report(Default::default(), vec![placeholder.clone()]);
+            assert!(rx.try_recv().is_err());
+            let job = async {
+                if !timeout {
+                    token.cancel();
+                }
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                tracker.report(
+                    Default::default(),
+                    vec![RequestUsageRecord {
+                        reported_turn_usd: Some(1.into()),
+                        ..placeholder
+                    }],
+                );
+                anyhow::bail!("cancelled")
+            };
+            let mut published = false;
+            bounded(&token, job, |outcome| {
+                assert!(matches!(outcome, Outcome::Error("Explanation timed out.")));
+                published = true;
+            })
+            .await;
+            assert_eq!(published, timeout);
+            assert_eq!(
+                rx.try_recv().unwrap().request_usage[0].reported_turn_usd,
+                Some(1.into())
+            );
+        }
     }
 
     #[test]

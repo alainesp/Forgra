@@ -223,7 +223,7 @@ pub(super) fn execution_cost_details(
                     turn,
                     PricingPeriod::current(),
                 ));
-                usage.saturating_add_assign(turn.usage);
+                usage.saturating_add_assign(turn_tokens(turn));
             }
         }
         let elapsed = crate::tui::dashboard::ask_elapsed_text(app, run, OffsetDateTime::now_utc());

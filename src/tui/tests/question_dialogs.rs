@@ -383,16 +383,8 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
     let text = render_to_text(&mut app, 100, 26);
     assert!(text.contains("[ E Explain ]"), "{text}");
     let hit = app.explanations[&id].button;
-    assert!(
-        hit.y
-            >= app
-                .layout
-                .user_question_option_hits
-                .last()
-                .unwrap()
-                .area
-                .bottom()
-    );
+    assert!(hit.y < app.layout.user_question_option_hits[0].area.y);
+    assert_eq!(hit.width, 13);
     plain(&mut app, KeyCode::PageDown);
     plain(&mut app, KeyCode::Char('3'));
     for c in ['e', 'E'] {
@@ -406,8 +398,26 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
     );
     let draft = app.user_question_state.as_ref().unwrap().draft.clone();
     assert_eq!(draft.notes.text, "eE");
+    let original = app.explanations[&id].button;
+    let before = app.layout.user_question_option_hits[0].area;
     key(&mut app, KeyCode::Char('e'), KeyModifiers::ALT);
-    assert!(render_to_text(&mut app, 100, 26).contains("Cancel"));
+    let buffer = render_to_buffer(&mut app, 100, 26);
+    let cancel = app.explanations[&id].button;
+    assert_eq!(cancel.right(), original.right());
+    assert_eq!(cancel.y, original.y);
+    assert_eq!(before, app.layout.user_question_option_hits[0].area);
+    assert_eq!(
+        buffer_row_text(&buffer, cancel.y, cancel.x, cancel.width),
+        "[ Alt+E Cancel ]"
+    );
+    assert!(
+        buffer[(cancel.x - 2, cancel.y)]
+            .modifier
+            .contains(Modifier::ITALIC)
+    );
+    assert_eq!(app.explanations[&id].body.height, 0);
+    render_to_text(&mut app, 72, 11);
+    assert!(!app.explanations[&id].compact);
     let request = app.explanations[&id].request_id();
     // Hold publication until a second frame has completed.
     assert!(render_to_text(&mut app, 100, 26).contains("Generating explanation"));
@@ -461,6 +471,78 @@ async fn explain_panel_preserves_editor_and_scroll_without_io() {
     assert!(!app.explanations[&id].open);
     plain(&mut app, KeyCode::Esc);
     assert!(app.pending_user_question_submission.is_none());
+}
+
+#[tokio::test]
+async fn explain_header_fallback_and_retry_restore_the_original_popup() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, log) = test_app_with_channels(root.clone());
+    app.icon_mode = IconMode::Ascii;
+    let task = show_question(
+        &mut app,
+        HarnessQuestionKind::CodexAppServerUserInput,
+        &format!("Plan \u{754c}\n{}", "Details\n".repeat(40)),
+        &["Yes", "No"],
+    );
+    let mut identity = crate::user_questions::ExplainIdentity::new(false);
+    identity.origin = Some((root, Default::default()));
+    let id = identity.id;
+    app.active_tasks
+        .get_mut(&task)
+        .unwrap()
+        .pending_live_question
+        .as_mut()
+        .unwrap()
+        .explain = Some(identity);
+    let press = |app: &mut TuiApp, code| {
+        app.handle_user_question_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap()
+    };
+    let _guard = super::super::guarded_fs::forbid_io();
+    for (width, height) in [(100, 30), (42, 11), (30, 11)] {
+        render_to_text(&mut app, width, height);
+        let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        let button = app.explanations[&id].button;
+        assert_eq!(button.y, popup.y);
+        assert_eq!(button.right(), popup.right() - 2);
+        press(&mut app, KeyCode::Char('E'));
+        let buffer = render_to_buffer(&mut app, width, height);
+        assert_eq!(
+            app.layout.approval_body_hit.as_ref().unwrap().dialog_area,
+            popup
+        );
+        let cancel = app.explanations[&id].button;
+        let status = buffer_row_text(&buffer, popup.y, popup.x, popup.width);
+        match width {
+            100 => assert!(status.contains("Generating explanation"), "{status}"),
+            42 => assert!(status.contains("Generating\u{2026}"), "{status}"),
+            _ => {
+                let icon = &buffer[(cancel.x - 2, popup.y)];
+                assert!(["-", "/", "|", "\\"].contains(&icon.symbol()), "{status}");
+                assert!(icon.modifier.contains(Modifier::ITALIC));
+            }
+        }
+        press(&mut app, KeyCode::PageDown);
+        assert!(app.user_question_state.as_ref().unwrap().question_position > (0, 0));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.explanations[&id].open);
+    }
+    for outcome in [
+        super::super::explain::Outcome::Unavailable,
+        super::super::explain::Outcome::Error("Explanation timed out."),
+    ] {
+        press(&mut app, KeyCode::Char('E'));
+        let request = app.explanations[&id].request_id();
+        app.handle_tui_message(TuiMessage::Explanation(id, request, outcome));
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains("[ E Retry"), "{text}");
+        assert_eq!(app.explanations[&id].body.height, 10);
+        press(&mut app, KeyCode::Char('E'));
+        render_to_text(&mut app, 100, 30);
+        assert!(app.explanations[&id].loading());
+        assert_eq!(app.explanations[&id].body.height, 0);
+        press(&mut app, KeyCode::Esc);
+    }
 }
 
 #[test]

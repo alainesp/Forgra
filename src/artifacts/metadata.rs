@@ -437,7 +437,36 @@ impl From<&HarnessInvocationAudit> for StepHarnessInvocationSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ExplanationUsage {
+    pub request_id: Uuid,
+    /// Step attempt within the containing step, or turn index within the session.
+    pub origin_index: u32,
+    pub provider: Option<String>,
+    pub model_requested: bool,
+    pub started_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub service_tier: Option<String>,
+    pub usage: StepUsageMetrics,
+    pub request_usage: Vec<RequestUsageRecord>,
+}
+
+impl ExplanationUsage {
+    pub fn publish(&self, records: &mut Vec<Self>) {
+        if let Some(old) = records.iter_mut().find(|r| r.request_id == self.request_id) {
+            old.clone_from(self);
+        } else {
+            records.push(self.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepTaskMetadata {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explanation_usage: Vec<ExplanationUsage>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessKind>,
@@ -491,6 +520,7 @@ impl StepTaskMetadata {
             latest_harness_invocation: None,
             usage: StepUsageMetrics::default(),
             request_usage: Vec::new(),
+            explanation_usage: Vec::new(),
             retry_state: StepRetryState::default(),
             error: None,
             accumulated_elapsed_ms: 0,

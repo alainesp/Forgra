@@ -2130,6 +2130,9 @@ impl TuiApp {
                     summary.merge(DashboardCostSummary::from_projection(&step.cost));
                 }
             }
+            for chat in self.asks_for_task(run.metadata.id) {
+                summary.merge(interactive_session_cost_summary(chat));
+            }
             return summary;
         }
         let mut summary = self
@@ -6006,6 +6009,7 @@ mod tests {
         record.turns = [7, 8]
             .into_iter()
             .map(|index| InteractiveSessionTurnRecord {
+                explanation_usage: Vec::new(),
                 requested_effort: None,
                 effective_effort: None,
                 steering: Vec::new(),
@@ -6342,6 +6346,7 @@ mod tests {
                 usage: StepUsageMetrics::default(),
                 request_usage: Vec::new(),
                 eta_threshold_reached: false,
+                explanation_usage: Vec::new(),
                 retry_state: Default::default(),
                 error: None,
                 accumulated_elapsed_ms: 0,

@@ -45,6 +45,8 @@ pub(super) struct SteeringSubmission {
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTurnRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) explanation_usage: Vec<crate::artifacts::ExplanationUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steering: Vec<SteeringSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp_launch: Option<InteractiveLaunchOptions>,
@@ -200,6 +202,7 @@ impl InteractiveSessionTurnRecord {
             started_at: None,
             completed_at: None,
             usage: StepUsageMetrics::default(),
+            explanation_usage: Vec::new(),
             request_usage: Vec::new(),
         }
     }
@@ -781,10 +784,49 @@ pub(super) fn load_interactive_sessions(base: &Utf8Path) -> Result<Vec<Interacti
     Ok(sessions)
 }
 
+// Serialize explanation read-modify-writes with foreground session saves.
+static SESSION_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn save_explanation(
+    base: &Utf8Path,
+    id: Uuid,
+    ask: Option<AskKey>,
+    snapshot: &crate::artifacts::ExplanationUsage,
+) -> Result<()> {
+    let _guard = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut record = match ask {
+        Some(key) => key.load(base)?.context("missing Ask session")?,
+        None => read_interactive_session(&interactive_session_metadata_path(base, id))?,
+    };
+    anyhow::ensure!(record.id == id, "session changed");
+    record.publish_explanation(snapshot)?;
+    write_interactive_session(base, &record)
+}
+
+impl InteractiveSessionRecord {
+    pub(super) fn publish_explanation(
+        &mut self,
+        snapshot: &crate::artifacts::ExplanationUsage,
+    ) -> Result<()> {
+        let turn = self
+            .turns
+            .iter_mut()
+            .find(|t| t.index == snapshot.origin_index)
+            .context("missing explanation turn")?;
+        snapshot.publish(&mut turn.explanation_usage);
+        Ok(())
+    }
+}
+
 pub(super) fn save_interactive_session(
     base: &Utf8Path,
     record: &InteractiveSessionRecord,
 ) -> Result<()> {
+    let _guard = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    write_interactive_session(base, record)
+}
+
+fn write_interactive_session(base: &Utf8Path, record: &InteractiveSessionRecord) -> Result<()> {
     if let Some(ask) = &record.ask {
         ask.key.store(base)?;
         let path = ask.key.dir(base).join(INTERACTIVE_SESSION_METADATA_FILE);
@@ -2033,6 +2075,8 @@ mod tests {
             image_attachments: vec![],
         });
         matching.mark_turn_running(Some(matching_turn), 7);
+        let explanation = crate::tui::explain::sample_usage(matching_turn, completed_at);
+        explanation.publish(&mut matching.turns[0].explanation_usage);
         save_interactive_session(&root, &matching).unwrap();
         let mut checkpoint = InteractiveSessionTerminalResult::successful(
             matching.id,
@@ -2136,6 +2180,9 @@ mod tests {
             Some("high")
         );
         assert_eq!(recovered_matching.turns[0].request_usage, request_usage);
+        let explanations = &recovered_matching.turns[0].explanation_usage;
+        assert_eq!(explanations.len(), 1);
+        assert_eq!(explanations[0].request_id, explanation.request_id);
 
         for session_id in [mismatched.id, interrupted.id] {
             let recovered: InteractiveSessionRecord =

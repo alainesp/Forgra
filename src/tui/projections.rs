@@ -219,6 +219,7 @@ pub(in crate::tui) struct DashboardStepProjection {
     pub(in crate::tui) cost: DashboardCostProjection,
     // Keep the boundaries of active tasks in the audit cache. The sampled
     // overlay is never put into this cache or into task metadata.
+    explanations: UsageCostResult,
     active_execution: Option<u32>,
     invocations: BTreeMap<InvocationKey, DashboardInvocationCost>,
     historical_acp_aggregates: Vec<RequestUsageRecord>,
@@ -599,7 +600,16 @@ fn load_dashboard_task_projection(
                 .latest_step_execution(&step_metadata.id)
                 .map(|execution| execution.sequence);
         }
-        if !loaded_steps.contains(&step_metadata.id) {
+        for record in &step_metadata.explanation_usage {
+            step.explanations
+                .merge_invocation(explanation_cost(record, period));
+        }
+        if loaded_steps.contains(&step_metadata.id) {
+            for record in &step_metadata.explanation_usage {
+                step.cost
+                    .add_invocation(explanation_cost(record, period).as_ref());
+            }
+        } else {
             step.context_window_compactions = step_metadata.usage.context_window_compactions;
             if (step_metadata.attempts > 0 && step_metadata.harness.is_some())
                 || step_metadata.latest_harness_invocation.is_some()
@@ -668,7 +678,7 @@ impl TuiApp {
                 .or_default()
                 .entry(key.step.clone())
                 .or_insert_with(|| {
-                    let mut total = UsageCostResult::default();
+                    let mut total = step.explanations.clone();
                     for (audited, invocation) in &step.invocations {
                         if !invocation.running_acp
                             || audited.execution != key.execution

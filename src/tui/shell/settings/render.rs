@@ -104,7 +104,7 @@ impl TuiApp {
                 Constraint::Length(content.height.saturating_sub(table_height + action_height)),
             ])
             .split(content);
-        let mut rows = settings_roles()
+        let roles = settings_roles()
             .iter()
             .enumerate()
             .map(|(index, info)| {
@@ -116,6 +116,18 @@ impl TuiApp {
                     HarnessKind::OpenCode => "Default",
                     _ => "",
                 };
+                let model = profile
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| unspecified.to_owned());
+                (index, info, profile, unspecified, model)
+            })
+            .collect::<Vec<_>>();
+        let model_labels = model_labels(roles.iter().map(|(_, _, _, _, model)| model.as_str()));
+        let mut rows = roles
+            .into_iter()
+            .zip(model_labels)
+            .map(|((index, info, profile, unspecified, _), model)| {
                 let selected =
                     pane_focused && self.settings.selection == SettingsSelection::Role(index);
                 Row::new(vec![
@@ -126,7 +138,7 @@ impl TuiApp {
                         self.palette,
                     ),
                     settings_cell(
-                        model_label(profile.model.as_deref().unwrap_or(unspecified)),
+                        model,
                         selected && self.settings.selected_column == SettingsColumn::Model,
                         self.palette,
                     ),

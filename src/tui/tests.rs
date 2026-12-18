@@ -33858,6 +33858,660 @@ fn opencode_composer_picker_keeps_provider_qualified_ids_and_clears_effort() {
     assert_eq!(options.codex_sandbox, None);
 }
 
+fn opencode_go_test_catalog_entry() -> HarnessCatalogEntry {
+    let mut claude = HarnessModel::plain("opencode-go/claude-haiku-5-5");
+    claude.efforts = vec!["high".to_owned()];
+    HarnessCatalogEntry {
+        models: vec![
+            HarnessModel::plain("opencode-go/gpt-6-luna"),
+            claude,
+            HarnessModel::plain("opencode-go/glm-5.4"),
+            HarnessModel::plain("opencode/big-pickle"),
+            HarnessModel::plain("acme/other-model"),
+        ],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn opencode_go_composer_picker_shortens_labels_searches_and_keeps_full_ids() {
+    let (_temp, root) = temp_root();
+    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root.clone());
+    app.model_catalog
+        .harnesses
+        .insert(HarnessKind::OpenCode, opencode_go_test_catalog_entry());
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::OpenCode;
+    app.composer.targets.insert(
+        InteractiveHarness::OpenCode,
+        ComposerTargetConfig {
+            model: Some("opencode-go/gpt-6-luna".into()),
+            effort: Some("high".into()),
+            codex_service_tier: None,
+            model_presets: Vec::new(),
+        },
+    );
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 30);
+            assert!(text.contains("gpt-6-luna"), "{text}");
+            assert!(!text.contains("opencode-go/"), "{text}");
+        }
+    }
+    let entries = app.composer_model_entries();
+    for (full, shortened) in [
+        ("opencode-go/gpt-6-luna", "gpt-6-luna"),
+        ("opencode-go/claude-haiku-5-5", "claude-haiku-5-5"),
+        ("opencode-go/glm-5.4", "glm-5.4"),
+        ("opencode/big-pickle", "opencode/big-pickle"),
+        ("acme/other-model", "acme/other-model"),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.value == full)
+            .unwrap_or_else(|| panic!("missing entry {full}"));
+        assert!(entry.label.ends_with(shortened), "{entry:?}");
+        assert!(!entry.label.contains("opencode-go/"), "{entry:?}");
+    }
+    let full_search = filter_picker_entries_for_query(entries.clone(), "opencode-go/claude");
+    assert_eq!(
+        full_search
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/claude-haiku-5-5"]
+    );
+    let short_search = filter_picker_entries_for_query(entries.clone(), "haiku-5-5");
+    assert_eq!(
+        short_search
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/claude-haiku-5-5"]
+    );
+
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: String::new(),
+        selected_preset: None,
+        open_effort_after_selection: false,
+    });
+    for ch in "gpt-6-luna".chars() {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let literal_view = render_to_text(&mut app, 120, 30);
+    assert!(literal_view.contains("gpt-6-luna"), "{literal_view}");
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.composer
+            .targets
+            .get(&InteractiveHarness::OpenCode)
+            .and_then(|target| target.model.as_deref()),
+        Some("gpt-6-luna")
+    );
+    assert_eq!(
+        app.composer
+            .targets
+            .get(&InteractiveHarness::OpenCode)
+            .and_then(|target| target.effort.as_deref()),
+        None
+    );
+
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: String::new(),
+        selected_preset: None,
+        open_effort_after_selection: true,
+    });
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let cold = render_to_text(&mut app, 120, 30);
+        assert!(cold.contains("claude-haiku-5-5"), "{cold}");
+        assert!(!cold.contains("opencode-go/claude-haiku-5-5"), "{cold}");
+        for ch in "haiku".chars() {
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let typed = render_to_text(&mut app, 120, 30);
+        assert!(typed.contains("claude-haiku-5-5"), "{typed}");
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let selected = render_to_text(&mut app, 120, 30);
+        assert!(selected.contains("claude-haiku-5-5"), "{selected}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let target = app
+        .composer
+        .targets
+        .get(&InteractiveHarness::OpenCode)
+        .unwrap();
+    assert_eq!(
+        target.model.as_deref(),
+        Some("opencode-go/claude-haiku-5-5")
+    );
+    assert_eq!(target.effort, None);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Effort { .. })
+    ));
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let effort_view = render_to_text(&mut app, 120, 30);
+        assert!(effort_view.contains("Default"), "{effort_view}");
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let selected_effort = render_to_text(&mut app, 120, 30);
+        assert!(selected_effort.contains("high"), "{selected_effort}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let target = app
+        .composer
+        .targets
+        .get(&InteractiveHarness::OpenCode)
+        .unwrap();
+    assert_eq!(
+        target.model.as_deref(),
+        Some("opencode-go/claude-haiku-5-5")
+    );
+    assert_eq!(target.effort.as_deref(), Some("high"));
+    let tui: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        tui["composer"]["targets"]["opencode"]["model"],
+        "opencode-go/claude-haiku-5-5"
+    );
+    assert_eq!(tui["composer"]["targets"]["opencode"]["effort"], "high");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 30);
+        assert!(text.contains("claude-haiku-5-5"), "{text}");
+        assert!(!text.contains("opencode-go/claude-haiku-5-5"), "{text}");
+    }
+}
+
+#[test]
+fn opencode_go_settings_picker_and_table_shorten_labels_and_preserve_full_ids() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "luna": { "harness": "opencode", "model": "opencode-go/gpt-6-luna" },
+                "glm": { "harness": "opencode", "model": "opencode-go/glm-5.4" }
+            },
+            "roles": { "git": "luna", "ask": "glm" }
+        }"#,
+    );
+    let mut app = test_app(root.clone());
+    app.model_catalog
+        .harnesses
+        .insert(HarnessKind::OpenCode, opencode_go_test_catalog_entry());
+    app.open_core_tab(MainView::Settings);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 220, 44);
+            assert!(text.contains("gpt-6-luna"), "{text}");
+            assert!(text.contains("glm-5.4"), "{text}");
+            assert!(!text.contains("opencode-go/"), "{text}");
+        }
+    }
+    let role = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::Git)
+        .unwrap();
+    app.settings.selection = SettingsSelection::Role(role);
+    app.settings.selected_column = SettingsColumn::Model;
+    app.open_settings_popover_for_column();
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let picker = render_to_text(&mut app, 220, 44);
+        assert!(picker.contains("gpt-6-luna"), "{picker}");
+        assert!(picker.contains("claude-haiku-5-5"), "{picker}");
+        assert!(!picker.contains("opencode-go/"), "{picker}");
+    }
+    let full_search = app.settings_model_entries_for_query(HarnessRole::Git, "opencode-go/claude");
+    assert_eq!(
+        full_search
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/claude-haiku-5-5"]
+    );
+    let short_search = app.settings_model_entries_for_query(HarnessRole::Git, "haiku-5-5");
+    assert_eq!(
+        short_search
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/claude-haiku-5-5"]
+    );
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: "haiku".to_owned(),
+        selected_entry: None,
+    });
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for ch in "-5-5".chars() {
+            app.handle_settings_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let picker = render_to_text(&mut app, 220, 44);
+        assert!(picker.contains("claude-haiku-5-5"), "{picker}");
+    }
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        saved["harness_profiles"]["luna"]["model"],
+        "opencode-go/claude-haiku-5-5"
+    );
+    let text = render_to_text(&mut app, 220, 44);
+    assert!(text.contains("claude-haiku-5-5"), "{text}");
+    assert!(!text.contains("opencode-go/"), "{text}");
+}
+
+#[test]
+fn opencode_go_settings_table_disambiguates_colliding_model_ids() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "luna": { "harness": "opencode", "model": "opencode-go/glm-5.4" },
+                "plain": { "harness": "opencode", "model": "glm-5.4" }
+            },
+            "roles": { "git": "luna", "ask": "plain" }
+        }"#,
+    );
+    let mut app = test_app(root);
+    app.model_catalog
+        .harnesses
+        .insert(HarnessKind::OpenCode, opencode_go_test_catalog_entry());
+    app.open_core_tab(MainView::Settings);
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 220, 44);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("git") && line.contains("opencode-go/glm-5.4")),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| line.contains("ask")
+                && line.contains("glm-5.4")
+                && !line.contains("opencode-go/")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn opencode_go_workflow_nodes_and_picker_shorten_labels_and_preserve_full_ids() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog
+        .harnesses
+        .insert(HarnessKind::OpenCode, opencode_go_test_catalog_entry());
+    app.forgra_config.harness_profiles.insert(
+        "opencode-model".to_owned(),
+        HarnessProfile {
+            harness: HarnessKind::OpenCode,
+            model: Some("opencode-go/gpt-6-luna".to_owned()),
+            effort: Some("high".to_owned()),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        },
+    );
+    for info in crate::harness_config::HARNESS_ROLE_INFOS {
+        app.forgra_config
+            .roles
+            .insert(info.role, "opencode-model".to_owned());
+    }
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    assert!(
+        layout
+            .nodes
+            .iter()
+            .any(|node| node.detail.contains("OpenCode / gpt-6-luna")),
+        "{:?}",
+        layout
+            .nodes
+            .iter()
+            .map(|node| &node.detail)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        layout
+            .nodes
+            .iter()
+            .all(|node| !node.detail.contains("opencode-go/")),
+        "{:?}",
+        layout
+            .nodes
+            .iter()
+            .map(|node| &node.detail)
+            .collect::<Vec<_>>()
+    );
+    let entries = app.workflow_model_entries_for_step(&workflow_id, graph.step("plan").unwrap());
+    let luna = entries
+        .iter()
+        .find(|entry| entry.value == "opencode-go/gpt-6-luna")
+        .unwrap();
+    assert!(luna.label.ends_with("gpt-6-luna"), "{luna:?}");
+    assert!(!luna.label.contains("opencode-go/"), "{luna:?}");
+    let claude = filter_picker_entries_for_query(entries.clone(), "haiku-5-5");
+    assert_eq!(
+        claude
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/claude-haiku-5-5"]
+    );
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 260, 30);
+        assert!(text.contains("gpt-6-luna"), "{text}");
+        assert!(!text.contains("opencode-go/"), "{text}");
+    }
+}
+
+#[test]
+fn opencode_go_charts_labels_select_and_filter_by_original_id() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "wf", TaskStatus::Completed);
+    run.metadata.steps = vec![
+        dashboard_priced_step(
+            "plan",
+            Some(HarnessKind::OpenCode),
+            "opencode-go/gpt-6-luna",
+            StepUsageMetrics {
+                tokens_read: 3,
+                ..Default::default()
+            },
+        ),
+        dashboard_priced_step(
+            "implement",
+            Some(HarnessKind::OpenCode),
+            "opencode-go/glm-5.4",
+            StepUsageMetrics {
+                tokens_read: 5,
+                ..Default::default()
+            },
+        ),
+    ];
+    app.recent_tasks = vec![run];
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    app.activate_charts_filter(ChartsFilterKind::Model);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 110, 40);
+            assert!(text.contains("[x] gpt-6-luna"), "{text}");
+            assert!(text.contains("[x] glm-5.4"), "{text}");
+            assert!(!text.contains("opencode-go/"), "{text}");
+        }
+    }
+    let gpt = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ChartsPickerEntry(1))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        gpt.area.x,
+        gpt.area.y,
+    ));
+    app.charts.picker = None;
+    assert!(render_to_text(&mut app, 110, 40).contains("Model gpt-6-luna"));
+    assert!(
+        load_tui_state(&root)
+            .0
+            .charts
+            .models
+            .contains("opencode-go/gpt-6-luna")
+    );
+}
+
+#[test]
+fn opencode_go_charts_collisions_show_full_identifiers() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "wf", TaskStatus::Completed);
+    run.metadata.steps = vec![
+        dashboard_priced_step(
+            "plan",
+            Some(HarnessKind::OpenCode),
+            "opencode-go/glm-5.4",
+            StepUsageMetrics::default(),
+        ),
+        dashboard_priced_step(
+            "implement",
+            Some(HarnessKind::OpenCode),
+            "glm-5.4",
+            StepUsageMetrics::default(),
+        ),
+    ];
+    app.recent_tasks = vec![run];
+    app.charts.filters.models.insert("glm-5.4".into());
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    app.activate_charts_filter(ChartsFilterKind::Model);
+    let _guard = super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 110, 40);
+    assert!(text.contains("[ ] opencode-go/glm-5.4"), "{text}");
+    assert!(text.contains("[x] glm-5.4"), "{text}");
+}
+
+#[test]
+fn opencode_go_picker_collisions_show_full_identifiers_and_search_both_names() {
+    let entries = picker_entries_for_models(
+        HarnessKind::OpenCode,
+        vec![
+            HarnessModel::plain("opencode-go/glm-5.4"),
+            HarnessModel::plain("glm-5.4"),
+            HarnessModel::plain("opencode-go/gpt-6-luna"),
+        ],
+        [],
+    );
+    assert_eq!(
+        entries,
+        [
+            PickerEntry {
+                label: "opencode-go/glm-5.4".to_owned(),
+                value: "opencode-go/glm-5.4".to_owned(),
+            },
+            PickerEntry {
+                label: "glm-5.4".to_owned(),
+                value: "glm-5.4".to_owned(),
+            },
+            PickerEntry {
+                label: "gpt-6-luna".to_owned(),
+                value: "opencode-go/gpt-6-luna".to_owned(),
+            },
+        ]
+    );
+    let short = filter_picker_entries_for_query(entries.clone(), "glm-5");
+    assert_eq!(
+        short
+            .iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/glm-5.4", "glm-5.4"]
+    );
+    let full = filter_picker_entries_for_query(entries, "opencode-go/glm");
+    assert_eq!(
+        full.iter()
+            .map(|entry| entry.value.as_str())
+            .collect::<Vec<_>>(),
+        ["opencode-go/glm-5.4"]
+    );
+}
+
+#[tokio::test]
+async fn onboarding_opencode_go_picker_shortens_labels_searches_and_preserves_full_ids() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let check = passing_onboarding_test_command(&root, "onboarding-opencode-go");
+    app.model_catalog.harnesses.insert(
+        HarnessKind::OpenCode,
+        HarnessCatalogEntry {
+            models: vec![
+                HarnessModel::plain("opencode-go/gpt-6-luna"),
+                HarnessModel::plain("opencode-go/claude-haiku-5-5"),
+                HarnessModel::plain("opencode-go/glm-5.4"),
+                HarnessModel::plain("glm-5.4"),
+                HarnessModel::plain("opencode/big-pickle"),
+                HarnessModel::plain("acme/other-model"),
+            ],
+            ..Default::default()
+        },
+    );
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::OpenCode,
+        true,
+    )));
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        assert_eq!(onboarding.primary_harness, Some(HarnessKind::OpenCode));
+        onboarding.automation = OnboardingAutomationChoice::Auto;
+        onboarding.test_commands = vec![check];
+        onboarding.setup_focus = OnboardingSetupFocus::OpenCodeModel;
+    }
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.handle_onboarding_key(enter, &app_tx).unwrap();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 40);
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("gpt-6-luna") && !line.contains("opencode-go/")),
+                "{text}"
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("claude-haiku-5-5") && !line.contains("opencode-go/")),
+                "{text}"
+            );
+            assert!(text.contains("opencode-go/glm-5.4"), "{text}");
+        }
+        for ch in "opencode-go/claude".chars() {
+            app.handle_onboarding_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &app_tx,
+            )
+            .unwrap();
+        }
+        let full_search = render_to_text(&mut app, 120, 40);
+        assert!(
+            full_search.lines().any(|line| {
+                line.contains("claude-haiku-5-5") && !line.contains("opencode-go/")
+            }),
+            "{full_search}"
+        );
+        assert!(
+            !full_search.lines().any(|line| line.contains("gpt-6-luna")),
+            "{full_search}"
+        );
+        for _ in "opencode-go/claude".chars() {
+            app.handle_onboarding_key(backspace, &app_tx).unwrap();
+        }
+        for ch in "luna".chars() {
+            app.handle_onboarding_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &app_tx,
+            )
+            .unwrap();
+        }
+        let short_search = render_to_text(&mut app, 120, 40);
+        assert!(
+            short_search
+                .lines()
+                .any(|line| { line.contains("gpt-6-luna") && !line.contains("opencode-go/") }),
+            "{short_search}"
+        );
+        assert!(
+            !short_search
+                .lines()
+                .any(|line| line.contains("claude-haiku-5-5")),
+            "{short_search}"
+        );
+    }
+    app.handle_onboarding_key(enter, &app_tx).unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
+        Some("opencode-go/gpt-6-luna")
+    );
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 40);
+        assert!(text.contains("gpt-6-luna"), "{text}");
+        assert!(!text.contains("opencode-go/gpt-6-luna"), "{text}");
+        app.handle_onboarding_key(enter, &app_tx).unwrap();
+        for ch in "custom/literal-model".chars() {
+            app.handle_onboarding_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &app_tx,
+            )
+            .unwrap();
+        }
+        let literal_view = render_to_text(&mut app, 120, 40);
+        assert!(
+            literal_view.contains("No matching OpenCode models"),
+            "{literal_view}"
+        );
+        app.handle_onboarding_key(enter, &app_tx).unwrap();
+    }
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
+        Some("custom/literal-model")
+    );
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.handle_onboarding_key(enter, &app_tx).unwrap();
+        for ch in "haiku".chars() {
+            app.handle_onboarding_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &app_tx,
+            )
+            .unwrap();
+        }
+        let text = render_to_text(&mut app, 120, 40);
+        assert!(
+            text.lines().any(|line| {
+                line.contains("claude-haiku-5-5") && !line.contains("opencode-go/")
+            }),
+            "{text}"
+        );
+    }
+    app.handle_onboarding_key(enter, &app_tx).unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
+        Some("opencode-go/claude-haiku-5-5")
+    );
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let (config, warning) = crate::harness_config::load_forgra_config(&root);
+    assert_eq!(warning, None);
+    for info in crate::harness_config::HARNESS_ROLE_INFOS {
+        let profile = crate::harness_config::profile_for_role(&config, info.role).unwrap();
+        assert_eq!(
+            profile.model.as_deref(),
+            Some("opencode-go/claude-haiku-5-5")
+        );
+    }
+    let tui: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        tui["composer"]["targets"]["opencode"]["model"],
+        "opencode-go/claude-haiku-5-5"
+    );
+}
+
 #[tokio::test]
 async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_approval() {
     let (_temp, root) = temp_root();

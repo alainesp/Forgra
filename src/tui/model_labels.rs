@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use time::{Date, macros::format_description};
 
 pub(super) fn model_label(value: &str) -> String {
+    if let Some(name) = value.strip_prefix("opencode-go/") {
+        return name.to_owned();
+    }
     short_label(value).unwrap_or_else(|| value.to_owned())
 }
 
@@ -246,6 +249,34 @@ mod tests {
                 "Gemini 3.8 Live Extended Thinking",
                 "Live 3.8 Extended Thinking",
             ),
+            ("opencode-go/gpt-6-luna", "gpt-6-luna"),
+            ("opencode-go/claude-haiku-5-5", "claude-haiku-5-5"),
+            ("opencode-go/glm-5.4", "glm-5.4"),
+            ("opencode/big-pickle", "opencode/big-pickle"),
+            ("acme/other-model", "acme/other-model"),
+        ] {
+            assert_eq!(model_label(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn opencode_go_prefix_is_removed_exactly_once_and_bypasses_formatting() {
+        for (value, expected) in [
+            ("opencode-go/gpt-6-luna", "gpt-6-luna"),
+            ("opencode-go/claude-haiku-5-5", "claude-haiku-5-5"),
+            ("opencode-go/glm-5.4", "glm-5.4"),
+            (
+                "opencode-go/opencode-go/gpt-6-luna",
+                "opencode-go/gpt-6-luna",
+            ),
+            ("opencode-go/", ""),
+            ("opencode-go/ gpt-6.3-astra", " gpt-6.3-astra"),
+            ("opencode-go/gpt-6-luna (Medium)", "gpt-6-luna (Medium)"),
+            ("opencode-go", "opencode-go"),
+            ("opencode-go\\gpt-6-luna", "opencode-go\\gpt-6-luna"),
+            ("OpenCode-Go/gpt-6-luna", "OpenCode-Go/gpt-6-luna"),
+            ("opencode/gpt-6-luna", "opencode/gpt-6-luna"),
+            ("acme/opencode-go/gpt-6-luna", "acme/opencode-go/gpt-6-luna"),
         ] {
             assert_eq!(model_label(value), expected, "{value}");
         }
@@ -281,6 +312,23 @@ mod tests {
                 "5.5"
             ]),
             ["Gemini 4 Neon", "gemini-4-neon", "5", "5", "gpt-5.5", "5.5"]
+        );
+        assert_eq!(
+            model_labels([
+                "opencode-go/gpt-6-luna",
+                "opencode-go/gpt-6-luna",
+                "opencode-go/glm-5.4",
+                "acme/other-model"
+            ]),
+            ["gpt-6-luna", "gpt-6-luna", "glm-5.4", "acme/other-model"]
+        );
+        assert_eq!(
+            model_labels(["opencode-go/glm-5.4", "glm-5.4"]),
+            ["opencode-go/glm-5.4", "glm-5.4"]
+        );
+        assert_eq!(
+            model_labels(["opencode-go/gpt-6-luna", "gpt-6-luna"]),
+            ["gpt-6-luna", "Luna 6"]
         );
     }
 }

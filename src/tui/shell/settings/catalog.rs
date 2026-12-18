@@ -203,19 +203,13 @@ pub(in crate::tui) fn picker_entries_for_models(
         push_picker_value(&mut values, preset);
     }
     let automatic = automatic_acp_model_entry(harness);
-    // OpenCode model IDs are provider-qualified; keep that identity visible in
-    // the picker instead of shortening it to an ambiguous model name.
-    let labels = if harness.real_kind() == HarnessKind::OpenCode {
-        values.clone()
-    } else {
-        // Reserve the action's label while keeping its empty selection value.
-        model_labels(
-            values
-                .iter()
-                .map(String::as_str)
-                .chain(automatic.iter().map(|entry| entry.label.as_str())),
-        )
-    };
+    // Reserve the action's label while keeping its empty selection value.
+    let labels = model_labels(
+        values
+            .iter()
+            .map(String::as_str)
+            .chain(automatic.iter().map(|entry| entry.label.as_str())),
+    );
     automatic
         .into_iter()
         .chain(

@@ -1,5 +1,9 @@
 //! Presentation of recorded workflow requests. Never use billing defaults as provider evidence.
-use super::{IconMode, model_labels::model_label, review_effort_label};
+use super::{
+    IconMode,
+    model_labels::{model_label, model_labels},
+    review_effort_label,
+};
 use crate::artifacts::{
     HarnessInvocationStatus as Status, ModelRequest, ModelSelection, ReviewEffortDecision,
     SelectionOrigin, StepExecutionRecord as Execution, TaskMetadata, TranscriptRequest,
@@ -32,6 +36,29 @@ fn model_name(kind: HarnessKind, value: &str) -> &str {
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
+fn same_model(kind: HarnessKind, left: &str, right: &str) -> bool {
+    let (left, right) = (model_name(kind, left), model_name(kind, right));
+    same(left, right)
+        || (kind.real_kind() != HarnessKind::OpenCode
+            && same(&model_label(left), &model_label(right)))
+}
+fn model_pair_display(
+    kind: HarnessKind,
+    requested: Option<&str>,
+    confirmed: Option<&str>,
+) -> (Option<String>, Option<String>, bool) {
+    let requested_label = requested.map(|value| model(kind, value));
+    let confirmed_label = confirmed.map(|value| model(kind, value));
+    let Some((requested, confirmed)) = requested.zip(confirmed) else {
+        return (requested_label, confirmed_label, false);
+    };
+    let mismatch = !same_model(kind, requested, confirmed);
+    if mismatch && requested_label == confirmed_label {
+        (Some(requested.to_owned()), Some(confirmed.to_owned()), true)
+    } else {
+        (requested_label, confirmed_label, mismatch)
+    }
+}
 fn level(v: Option<&str>) -> &str {
     v.map_or("Automatic", review_effort_label)
 }
@@ -55,7 +82,7 @@ fn confirmed(r: &ModelRequest) -> [Option<String>; 3] {
     };
     [
         e.provider.map(|p| provider(p).into()),
-        e.model.as_deref().map(|m| model(r.selection.harness, m)),
+        actual_model(r).map(|m| model(r.selection.harness, m)),
         e.effort
             .as_deref()
             .or_else(|| {
@@ -77,10 +104,25 @@ fn warning(icons: IconMode) -> &'static str {
 }
 pub(super) fn compact(r: &ModelRequest, running: bool, icons: IconMode) -> String {
     let mut fields = requested(&r.selection);
+    let (_, confirmed_model, model_mismatch) = model_pair_display(
+        r.selection.harness,
+        r.selection.model.as_deref(),
+        actual_model(r),
+    );
     let mut missing = false;
     for (i, actual) in confirmed(r).into_iter().enumerate() {
         if let Some(value) = actual {
-            fields[i] = if mismatch(&fields[i], &value) {
+            let value = if i == 1 {
+                confirmed_model.clone().unwrap_or(value)
+            } else {
+                value
+            };
+            let mismatch = if i == 1 {
+                model_mismatch
+            } else {
+                mismatch(&fields[i], &value)
+            };
+            fields[i] = if mismatch {
                 format!("{value} {}", warning(icons))
             } else {
                 value
@@ -323,6 +365,10 @@ fn comparison(r: &ModelRequest, running: bool, icons: IconMode) -> String {
     let mut lines = vec!["Requested  /  Confirmed".into()];
     let want = requested(s);
     let got = confirmed(r);
+    let model_mismatch = match (s.model.as_deref(), actual_model(r)) {
+        (Some(requested), Some(confirmed)) => !same_model(s.harness, requested, confirmed),
+        _ => false,
+    };
     for (i, label) in ["Provider", "Model", "Effort"].into_iter().enumerate() {
         let request = if i == 1 {
             s.model.as_ref().unwrap_or(&want[i])
@@ -336,7 +382,12 @@ fn comparison(r: &ModelRequest, running: bool, icons: IconMode) -> String {
             } else {
                 value
             };
-            if mismatch(&want[i], value) {
+            let differs = if i == 1 {
+                model_mismatch
+            } else {
+                mismatch(&want[i], value)
+            };
+            if differs {
                 format!("{raw} {}", warning(icons))
             } else {
                 raw.clone()
@@ -530,14 +581,28 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
     let new = requested(&r.selection);
     let mut before = confirmed(prev);
     let mut after = confirmed(r);
-    before[1] = actual_model(prev).map(|v| model(prev.selection.harness, v));
-    after[1] = actual_model(r).map(|v| model(r.selection.harness, v));
+    let prev_actual = actual_model(prev);
+    let next_actual = actual_model(r);
+    before[1] = prev_actual.map(|v| model(prev.selection.harness, v));
+    after[1] = next_actual.map(|v| model(r.selection.harness, v));
+    let model_same = match (prev_actual, next_actual) {
+        (Some(a), Some(b)) => same_model(r.selection.harness, a, b),
+        _ => match (
+            prev.selection.model.as_deref(),
+            r.selection.model.as_deref(),
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_model(r.selection.harness, a, b),
+            _ => false,
+        },
+    };
     for i in 0..3 {
         let (a, b, suffix) = match (&before[i], &after[i]) {
             (Some(a), Some(b)) => (a, b, ""),
             _ => (&old[i], &new[i], " (request only)"),
         };
-        if same(a, b) {
+        let unchanged = if i == 1 { model_same } else { same(a, b) };
+        if unchanged {
             continue;
         }
         let change = match i {
@@ -676,7 +741,7 @@ fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<Hist
                 .map(|id| model_name(r.selection.harness, id))
         })
         .collect();
-    let labels = super::model_labels::model_labels(ids.iter().copied());
+    let labels = model_labels(ids.iter().copied());
     let labels: std::collections::HashMap<_, _> = ids.into_iter().zip(labels).collect();
     attempts(meta)
         .filter(|e| step.is_none_or(|id| e.step_id == id))

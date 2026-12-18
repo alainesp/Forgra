@@ -292,6 +292,7 @@ impl OpenCodePicker {
             .filter(|model| {
                 query.is_empty()
                     || model.value.to_lowercase().contains(&query)
+                    || model_label(&model.value).to_lowercase().contains(&query)
                     || model
                         .display
                         .as_deref()
@@ -307,6 +308,16 @@ fn opencode_models(catalog: &HarnessCatalog) -> &[HarnessModel] {
         .harnesses
         .get(&HarnessKind::OpenCode)
         .map_or(&[], |entry| entry.models.as_slice())
+}
+
+fn opencode_model_labels(models: &[HarnessModel], selected: Option<&str>) -> Vec<String> {
+    let mut values: Vec<&str> = models.iter().map(|model| model.value.as_str()).collect();
+    if let Some(selected) = selected
+        && !values.contains(&selected)
+    {
+        values.push(selected);
+    }
+    model_labels(values)
 }
 
 #[derive(Debug, Clone)]
@@ -1901,8 +1912,21 @@ impl TuiApp {
         lines: &mut Vec<Line<'static>>,
     ) {
         let model_focused = onboarding.setup_focus == OnboardingSetupFocus::OpenCodeModel;
-        let value = onboarding
-            .opencode_model
+        let models = opencode_models(&self.model_catalog);
+        let labels = opencode_model_labels(models, onboarding.opencode_model.as_deref());
+        let selected_label = onboarding.opencode_model.as_deref().map(|selected| {
+            models
+                .iter()
+                .position(|model| model.value == selected)
+                .map(|index| labels[index].clone())
+                .unwrap_or_else(|| {
+                    labels
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| model_label(selected))
+                })
+        });
+        let value = selected_label
             .as_deref()
             .unwrap_or("Select model (required)");
         let marker = if model_focused { ">" } else { " " };
@@ -1930,7 +1954,7 @@ impl TuiApp {
                 ),
                 Span::styled("▌", Style::default().fg(self.palette.accent)),
             ]));
-            let choices = picker.choices(opencode_models(&self.model_catalog));
+            let choices = picker.choices(models);
             if choices.is_empty() {
                 lines.push(Line::styled(
                     "    No matching OpenCode models. Type provider/model and press Enter.",
@@ -1945,11 +1969,16 @@ impl TuiApp {
                     .take(10)
                 {
                     let active = index == selected;
+                    let label = models
+                        .iter()
+                        .position(|candidate| candidate.value == model.value)
+                        .map(|index| labels[index].clone())
+                        .unwrap_or_else(|| model_label(&model.value));
                     let label = match model.display.as_deref() {
-                        Some(display) if display != model.value => {
-                            format!("{} ({display})", model.value)
+                        Some(display) if display != model.value && display != label => {
+                            format!("{label} ({display})")
                         }
-                        _ => model.value.clone(),
+                        _ => label,
                     };
                     lines.push(Line::styled(
                         format!("    {} {label}", if active { ">" } else { " " }),

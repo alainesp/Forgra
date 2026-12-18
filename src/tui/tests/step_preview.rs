@@ -2110,3 +2110,79 @@ fn history_attempt_settings_evidence_and_markdown() {
     assert!(md.contains("a\\|b<br>&lt;c&gt;"));
     assert!(!md.contains("thread-model") && !md.contains("openai"));
 }
+
+#[test]
+fn opencode_go_models_shorten_in_summaries_and_history_while_details_keep_full_ids() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let mut request = recorded_request();
+    request.selection.harness = HarnessKind::OpenCode;
+    request.selection.model = Some("opencode-go/gpt-6-luna".into());
+    request.selection.effort = Some("high".into());
+    request.evidence = Some(crate::artifacts::SelectionEvidence {
+        provider: Some(HarnessKind::OpenCode),
+        model: Some("opencode-go/gpt-6-luna".into()),
+        model_id: Some("opencode-go/gpt-6-luna".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        model_execution::compact(&request, false, IconMode::Unicode),
+        "OpenCode / gpt-6-luna / High"
+    );
+    run.metadata.step_executions[0].requests.push(request);
+    let rows = model_execution::history(&run.metadata, false);
+    assert_eq!(rows[0].settings[0][3], "gpt-6-luna");
+    let details =
+        model_execution::details(&run.metadata, &run.metadata.step_executions[0]).unwrap();
+    assert!(
+        details.summary.contains("gpt-6-luna"),
+        "{}",
+        details.summary
+    );
+    assert!(details.body.contains("gpt-6-luna"), "{}", details.body);
+    assert!(
+        details
+            .body
+            .contains("opencode-go/gpt-6-luna / opencode-go/gpt-6-luna"),
+        "{}",
+        details.body
+    );
+    let md = model_execution::history_markdown(&run.metadata);
+    assert!(md.contains("opencode-go/gpt-6-luna"), "{md}");
+}
+
+#[test]
+fn opencode_go_label_collisions_keep_requested_confirmed_comparisons_accurate() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let mut request = recorded_request();
+    request.selection.harness = HarnessKind::OpenCode;
+    request.selection.model = Some("glm-5.4".into());
+    request.selection.effort = Some("high".into());
+    request.evidence = Some(crate::artifacts::SelectionEvidence {
+        provider: Some(HarnessKind::OpenCode),
+        model: Some("opencode-go/glm-5.4".into()),
+        model_id: Some("opencode-go/glm-5.4".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        model_execution::compact(&request, false, IconMode::Unicode),
+        "OpenCode / opencode-go/glm-5.4 ⚠ / High"
+    );
+    run.metadata.step_executions[0].requests.push(request);
+    let rows = model_execution::history(&run.metadata, false);
+    assert_eq!(rows[0].settings[0][3], "glm-5.4 → opencode-go/glm-5.4");
+    let details =
+        model_execution::details(&run.metadata, &run.metadata.step_executions[0]).unwrap();
+    assert!(
+        details
+            .body
+            .contains("Model  glm-5.4 / opencode-go/glm-5.4 ⚠"),
+        "{}",
+        details.body
+    );
+    let md = model_execution::history_markdown(&run.metadata);
+    assert!(md.contains("glm-5.4 → opencode-go/glm-5.4"), "{md}");
+}

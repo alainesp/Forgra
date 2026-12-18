@@ -54,12 +54,16 @@ impl HarnessCapability {
             Readiness::Unavailable
         } else if self.auth.contains("sign-in")
             || self.auth.contains("codex login")
+            || self.auth.contains("authentication required")
             || self.auth.contains("trust")
         {
             Readiness::Attention
         } else if !self.available {
             Readiness::Unknown
-        } else if self.auth.contains("signed in") || self.auth.contains("not required") {
+        } else if self.auth.contains("signed in")
+            || self.auth.contains("not required")
+            || self.auth.contains("ACP v1 confirmed")
+        {
             Readiness::Ready
         } else {
             Readiness::Unknown
@@ -294,7 +298,10 @@ fn opencode_diagnostics(acp_available: bool, auth: &mut &str) -> String {
             })
             .join();
             details.push_str(match compatible {
-                Ok(Ok(true)) => " · ACP v1 confirmed",
+                Ok(Ok(true)) => {
+                    *auth = "ACP v1 confirmed";
+                    " · ACP v1 confirmed"
+                }
                 Ok(Ok(false)) => " · incompatible ACP protocol",
                 Ok(Err(error))
                     if error
@@ -573,6 +580,30 @@ mod tests {
                     "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn opencode_acp_confirmation_controls_readiness() {
+        let capability = |auth: &str| HarnessCapability {
+            name: "opencode".to_owned(),
+            path: Some("opencode".to_owned()),
+            available: true,
+            version: Some("opencode v2".to_owned()),
+            auth: auth.to_owned(),
+            adapter: "OpenCode ACP command available · ACP v1 confirmed".to_owned(),
+        };
+
+        assert_eq!(capability("ACP v1 confirmed").readiness(), Readiness::Ready);
+        assert_eq!(
+            capability("authentication required · run `opencode auth login` externally")
+                .readiness(),
+            Readiness::Attention
+        );
+        assert_eq!(
+            capability("authentication unknown · run `opencode auth login` externally if needed")
+                .readiness(),
+            Readiness::Unknown
         );
     }
 

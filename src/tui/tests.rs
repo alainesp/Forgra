@@ -32203,6 +32203,22 @@ fn onboarding_renders_initial_harness_states_from_doctor() {
     }
 }
 
+#[test]
+fn onboarding_harness_table_shows_opencode_ready_after_acp_confirmation() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let mut report = onboarding_doctor_report(HarnessKind::OpenCode, true);
+    report.harnesses[0].auth = "ACP v1 confirmed".to_owned();
+    app.handle_tui_message(TuiMessage::DoctorFinished(report));
+    let _guard = super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 120, 30);
+    let row = text
+        .lines()
+        .find(|line| line.contains("OpenCode"))
+        .expect("OpenCode harness row");
+    assert!(row.contains("ready"), "{row}\n{text}");
+}
+
 #[tokio::test]
 async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config() {
     let (_temp, root) = temp_root();
@@ -33615,22 +33631,21 @@ async fn onboarding_apply_leaves_installed_grill_me_unselected() {
 }
 
 #[tokio::test]
-async fn onboarding_opencode_requires_model_and_records_trust_and_composer_target() {
+async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_composer_target() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "custom": { "harness": "opencode", "model": "acme/old-model", "effort": "low" }
+            },
+            "roles": { "plan": "custom" }
+        }"#,
+    );
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let check = passing_onboarding_test_command(&root, "onboarding-opencode-trust");
-    app.model_catalog.harnesses.insert(
-        HarnessKind::OpenCode,
-        HarnessCatalogEntry {
-            models: vec![
-                HarnessModel::plain("opencode/deepseek-v4.1-flash-free"),
-                HarnessModel::plain("acme/other-model"),
-            ],
-            ..Default::default()
-        },
-    );
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::OpenCode,
         true,
@@ -33646,51 +33661,12 @@ async fn onboarding_opencode_requires_model_and_records_trust_and_composer_targe
         );
         onboarding.automation = OnboardingAutomationChoice::Auto;
         onboarding.test_commands = vec![check];
-        onboarding.setup_focus = OnboardingSetupFocus::OpenCodeModel;
     }
-
-    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    assert!(app.onboarding.is_some());
-    assert!(
-        app.error_message
-            .as_deref()
-            .is_some_and(|message| message.contains("OpenCode starting model")),
-        "{:?}",
-        app.error_message
-    );
-    assert!(
-        !crate::opencode_trust::trust_path_for_repo(&root)
-            .unwrap()
-            .exists()
-    );
-
-    app.error_message = None;
     {
         let _guard = super::guarded_fs::forbid_io();
-        app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
-            .unwrap();
-        let cold = render_to_text(&mut app, 120, 40);
-        assert!(cold.contains("opencode/deepseek-v4.1-flash-free"), "{cold}");
-        for ch in "acme".chars() {
-            app.handle_onboarding_key(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &app_tx,
-            )
-            .unwrap();
-        }
-        let picker = render_to_text(&mut app, 120, 40);
-        assert!(picker.contains("acme/other-model"), "{picker}");
-        assert!(
-            !picker.contains("opencode/deepseek-v4.1-flash-free"),
-            "{picker}"
-        );
-        app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
-            .unwrap();
+        let text = render_to_text(&mut app, 120, 40);
+        assert!(!text.contains("OpenCode model"), "{text}");
     }
-    assert_eq!(
-        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
-        Some("acme/other-model")
-    );
 
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
@@ -33700,7 +33676,17 @@ async fn onboarding_opencode_requires_model_and_records_trust_and_composer_targe
     for info in crate::harness_config::HARNESS_ROLE_INFOS {
         let profile = crate::harness_config::profile_for_role(&config, info.role).unwrap();
         assert_eq!(profile.harness, HarnessKind::OpenCode);
-        assert_eq!(profile.model.as_deref(), Some("acme/other-model"));
+        assert_eq!(
+            profile.model.as_deref(),
+            Some(crate::harness_config::DEFAULT_OPENCODE_MODEL)
+        );
+        let expected_effort = match info.role {
+            HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
+            HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
+            HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
+            _ => None,
+        };
+        assert_eq!(profile.effort.as_deref(), expected_effort, "{}", info.id);
         assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
     }
     let trust_path = crate::opencode_trust::trust_path_for_repo(&root).unwrap();
@@ -33718,13 +33704,13 @@ async fn onboarding_opencode_requires_model_and_records_trust_and_composer_targe
             .targets
             .get(&InteractiveHarness::OpenCode)
             .and_then(|target| target.model.as_deref()),
-        Some("acme/other-model")
+        Some(crate::harness_config::DEFAULT_OPENCODE_MODEL)
     );
     let tui: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(
         tui["composer"]["targets"]["opencode"]["model"],
-        "acme/other-model"
+        crate::harness_config::DEFAULT_OPENCODE_MODEL
     );
 
     app.open_core_tab(MainView::Settings);
@@ -34351,26 +34337,11 @@ fn opencode_go_picker_collisions_show_full_identifiers_and_search_both_names() {
 }
 
 #[tokio::test]
-async fn onboarding_opencode_go_picker_shortens_labels_searches_and_preserves_full_ids() {
+async fn onboarding_opencode_skips_model_selection_and_uses_default_for_detection() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
-    let check = passing_onboarding_test_command(&root, "onboarding-opencode-go");
-    app.model_catalog.harnesses.insert(
-        HarnessKind::OpenCode,
-        HarnessCatalogEntry {
-            models: vec![
-                HarnessModel::plain("opencode-go/gpt-6-luna"),
-                HarnessModel::plain("opencode-go/claude-haiku-5-5"),
-                HarnessModel::plain("opencode-go/glm-5.4"),
-                HarnessModel::plain("glm-5.4"),
-                HarnessModel::plain("opencode/big-pickle"),
-                HarnessModel::plain("acme/other-model"),
-            ],
-            ..Default::default()
-        },
-    );
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
         HarnessKind::OpenCode,
         true,
@@ -34378,141 +34349,48 @@ async fn onboarding_opencode_go_picker_shortens_labels_searches_and_preserves_fu
     {
         let onboarding = app.onboarding.as_mut().unwrap();
         assert_eq!(onboarding.primary_harness, Some(HarnessKind::OpenCode));
-        onboarding.automation = OnboardingAutomationChoice::Auto;
-        onboarding.test_commands = vec![check];
-        onboarding.setup_focus = OnboardingSetupFocus::OpenCodeModel;
+        onboarding.setup_focus = OnboardingSetupFocus::Automation;
     }
-    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
-    {
-        let _guard = super::guarded_fs::forbid_io();
-        app.handle_onboarding_key(enter, &app_tx).unwrap();
-        for _ in 0..2 {
-            let text = render_to_text(&mut app, 120, 40);
-            assert!(
-                text.lines()
-                    .any(|line| line.contains("gpt-6-luna") && !line.contains("opencode-go/")),
-                "{text}"
-            );
-            assert!(
-                text.lines()
-                    .any(|line| line.contains("claude-haiku-5-5") && !line.contains("opencode-go/")),
-                "{text}"
-            );
-            assert!(text.contains("opencode-go/glm-5.4"), "{text}");
-        }
-        for ch in "opencode-go/claude".chars() {
-            app.handle_onboarding_key(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &app_tx,
-            )
-            .unwrap();
-        }
-        let full_search = render_to_text(&mut app, 120, 40);
-        assert!(
-            full_search.lines().any(|line| {
-                line.contains("claude-haiku-5-5") && !line.contains("opencode-go/")
-            }),
-            "{full_search}"
-        );
-        assert!(
-            !full_search.lines().any(|line| line.contains("gpt-6-luna")),
-            "{full_search}"
-        );
-        for _ in "opencode-go/claude".chars() {
-            app.handle_onboarding_key(backspace, &app_tx).unwrap();
-        }
-        for ch in "luna".chars() {
-            app.handle_onboarding_key(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &app_tx,
-            )
-            .unwrap();
-        }
-        let short_search = render_to_text(&mut app, 120, 40);
-        assert!(
-            short_search
-                .lines()
-                .any(|line| { line.contains("gpt-6-luna") && !line.contains("opencode-go/") }),
-            "{short_search}"
-        );
-        assert!(
-            !short_search
-                .lines()
-                .any(|line| line.contains("claude-haiku-5-5")),
-            "{short_search}"
-        );
-    }
-    app.handle_onboarding_key(enter, &app_tx).unwrap();
-    assert_eq!(
-        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
-        Some("opencode-go/gpt-6-luna")
-    );
     {
         let _guard = super::guarded_fs::forbid_io();
         let text = render_to_text(&mut app, 120, 40);
-        assert!(text.contains("gpt-6-luna"), "{text}");
-        assert!(!text.contains("opencode-go/gpt-6-luna"), "{text}");
-        app.handle_onboarding_key(enter, &app_tx).unwrap();
-        for ch in "custom/literal-model".chars() {
-            app.handle_onboarding_key(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &app_tx,
-            )
+        assert!(!text.contains("OpenCode model"), "{text}");
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &app_tx)
             .unwrap();
-        }
-        let literal_view = render_to_text(&mut app, 120, 40);
-        assert!(
-            literal_view.contains("No matching OpenCode models"),
-            "{literal_view}"
-        );
-        app.handle_onboarding_key(enter, &app_tx).unwrap();
-    }
-    assert_eq!(
-        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
-        Some("custom/literal-model")
-    );
-    {
-        let _guard = super::guarded_fs::forbid_io();
-        app.handle_onboarding_key(enter, &app_tx).unwrap();
-        for ch in "haiku".chars() {
-            app.handle_onboarding_key(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &app_tx,
-            )
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &app_tx)
             .unwrap();
-        }
-        let text = render_to_text(&mut app, 120, 40);
-        assert!(
-            text.lines().any(|line| {
-                line.contains("claude-haiku-5-5") && !line.contains("opencode-go/")
-            }),
-            "{text}"
-        );
-    }
-    app.handle_onboarding_key(enter, &app_tx).unwrap();
-    assert_eq!(
-        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
-        Some("opencode-go/claude-haiku-5-5")
-    );
-    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
-    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
-    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
-    let (config, warning) = crate::harness_config::load_forgra_config(&root);
-    assert_eq!(warning, None);
-    for info in crate::harness_config::HARNESS_ROLE_INFOS {
-        let profile = crate::harness_config::profile_for_role(&config, info.role).unwrap();
         assert_eq!(
-            profile.model.as_deref(),
-            Some("opencode-go/claude-haiku-5-5")
+            app.onboarding.as_ref().unwrap().setup_focus,
+            OnboardingSetupFocus::MaxActive
         );
+        let text = render_to_text(&mut app, 120, 40);
+        assert!(text.contains("> Max active tasks"), "{text}");
     }
-    let tui: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "onboarding_project_detection".to_owned(),
+        vec![FakeAction::json(json!({
+            "project_type_label": "Rust",
+            "commands": [["cargo", "test"]],
+            "source": "fake harness",
+            "rationale": "detect the default OpenCode onboarding model"
+        }))],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::OpenCode, fake.clone());
+    app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
+    app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters);
+    let message = receive_tui_message(&mut app_rx).await;
+    app.handle_tui_message(message);
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].step_id, "onboarding_project_detection");
     assert_eq!(
-        tui["composer"]["targets"]["opencode"]["model"],
-        "opencode-go/claude-haiku-5-5"
+        requests[0].options.model.as_deref(),
+        Some(crate::harness_config::DEFAULT_OPENCODE_MODEL)
     );
+    assert_eq!(requests[0].options.effort, None);
 }
 
 #[tokio::test]

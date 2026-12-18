@@ -23,6 +23,7 @@ pub struct HarnessRoleInfo {
 
 const DEFAULT_ROLE_HARNESS: HarnessKind = HarnessKind::Codex;
 const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
+pub const DEFAULT_OPENCODE_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
 pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 10] = [
@@ -654,7 +655,6 @@ pub fn update_onboarding_forgra_config(
         base,
         enabled_harnesses,
         primary_harness,
-        None,
         approval_policy,
         Some(queue_tests),
         project_environment_setup,
@@ -663,12 +663,19 @@ pub fn update_onboarding_forgra_config(
     .map(|_| ())
 }
 
-#[allow(clippy::too_many_arguments)]
+fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static str> {
+    match role {
+        HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
+        HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
+        HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
+        _ => None,
+    }
+}
+
 pub(crate) fn apply_onboarding_config(
     base: &Utf8Path,
     enabled_harnesses: &[HarnessKind],
     primary_harness: HarnessKind,
-    primary_model: Option<&str>,
     approval_policy: ApprovalPolicy,
     queue_tests: Option<&[Vec<String>]>,
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
@@ -687,15 +694,6 @@ pub(crate) fn apply_onboarding_config(
                 harness.display_name()
             );
         }
-    }
-    let primary_model = normalized_optional_value(primary_model);
-    if primary_harness == HarnessKind::OpenCode && primary_model.is_none() {
-        bail!(
-            "onboarding requires one explicit OpenCode starting model when OpenCode is the primary harness"
-        );
-    }
-    if primary_harness != HarnessKind::OpenCode && primary_model.is_some() {
-        bail!("an explicit onboarding model is only supported for OpenCode");
     }
     let path = config_path(base);
     let (mut root, config) = read_mutable_config_root(&path)?;
@@ -724,8 +722,8 @@ pub(crate) fn apply_onboarding_config(
         }
         profile.harness = primary_harness;
         if primary_harness == HarnessKind::OpenCode {
-            profile.model.clone_from(&primary_model);
-            profile.effort = None;
+            profile.model = Some(DEFAULT_OPENCODE_MODEL.to_owned());
+            profile.effort = opencode_onboarding_effort(info.role).map(str::to_owned);
         }
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
@@ -1547,6 +1545,59 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn onboarding_config_update_defaults_opencode_model_and_difficulty_efforts() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "harnesses": { "enabled": ["codex"] },
+                "harness_profiles": {
+                    "custom": { "harness": "opencode", "model": "old/model", "effort": "low" }
+                },
+                "roles": { "plan": "custom" }
+            }"#,
+        )
+        .unwrap();
+
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::OpenCode],
+            HarnessKind::OpenCode,
+            ApprovalPolicy::ProviderAuto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
+
+        let config = load_validated_forgra_config(&root).unwrap();
+        for info in HARNESS_ROLE_INFOS {
+            let profile = profile_for_role(&config, info.role).unwrap();
+            assert_eq!(profile.harness, HarnessKind::OpenCode, "{}", info.id);
+            assert_eq!(
+                profile.model.as_deref(),
+                Some(DEFAULT_OPENCODE_MODEL),
+                "{}",
+                info.id
+            );
+            let expected_effort = match info.role {
+                HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
+                HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
+                HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
+                _ => None,
+            };
+            assert_eq!(profile.effort.as_deref(), expected_effort, "{}", info.id);
+            assert_eq!(
+                profile.approval_policy,
+                Some(ApprovalPolicy::ProviderAuto),
+                "{}",
+                info.id
+            );
         }
     }
 

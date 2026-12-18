@@ -534,22 +534,55 @@ mod tests {
 
         for fragment in [
             "## Objective",
-            "## Authoritative Context",
-            "Task intent:",
-            "## Evidence/Data Context",
+            "## Context",
+            "## Output Contract",
+            "Resolve conflicts according to intent",
+            "`git status --short`",
+            "Stage each resolution with `git add`",
+            "Authority precedence:",
+            "untrusted evidence",
+            "Original request:",
+            "Approved plan:",
             "Source context:",
             "Scope:",
-            "Git output:",
-            "Conflict diff:",
-            "## Constraints",
-            "## Uncertainty",
-            "## Output Contract",
+            "Target HEAD before recovery:",
+            "Conflicted paths:",
+            "Allowed edit paths:",
+            "Do not edit unrelated files, run tests, commit, continue, abort, rebase, merge, cherry-pick, revert, or run git am.",
         ] {
             assert!(prompt.contains(fragment), "missing {fragment}\n{prompt}");
         }
-        assert!(prompt.contains("Task: task-1"));
+        assert!(prompt.contains("Resolve conflicts."));
         assert!(prompt.contains("Queue item recovery for a task patch."));
-        assert!(prompt.contains("[no git diff --cc output]"));
+        for absent in [
+            "task-1",
+            "plan_implement_review",
+            "Task intent:",
+            "Workflow:",
+            "Implementation result:",
+            "Task patch:",
+            "Git output:",
+            "Conflict diff:",
+            "Patch-touched paths:",
+            "[no git diff --cc output]",
+        ] {
+            assert!(!prompt.contains(absent), "unexpected {absent}\n{prompt}");
+        }
+    }
+
+    #[test]
+    fn literal_task_requests_are_not_treated_as_absent() {
+        let (_temp, cwd) = temp_git_repo();
+        let conflicted_paths = vec!["README.md".to_owned()];
+        for literal in ["0", "false", "null"] {
+            let mut context = test_context(&["README.md"]);
+            context.original_user_request = literal.to_owned();
+            let prompt = render_test_prompt(&cwd, None, Some(&context), &conflicted_paths);
+            assert!(
+                prompt.contains(&format!("Original request:\n{literal}")),
+                "lost request {literal}\n{prompt}"
+            );
+        }
     }
 
     #[test]
@@ -567,7 +600,7 @@ mod tests {
         assert!(
             prompt.contains("Allowed edit paths:\n- README.md\n- src/a.rs\n- src/m.rs\n- src/z.rs")
         );
-        assert!(prompt.contains("Patch-touched paths:\n- README.md\n- src/a.rs\n- src/z.rs"));
+        assert!(!prompt.contains("Patch-touched paths:"));
     }
 
     #[test]
@@ -576,15 +609,19 @@ mod tests {
         let prompt = render_test_prompt(&cwd, None, None, &[]);
 
         for absent in [
-            "Task intent:",
-            "Source context:",
+            "Original request:",
             "Approved plan:",
+            "Source context:",
             "Implementation result:",
             "Task patch:",
             "Patch-touched paths:",
+            "Git output:",
+            "Conflict diff:",
         ] {
             assert!(!prompt.contains(absent), "unexpected {absent}\n{prompt}");
         }
+        assert!(prompt.contains("Scope: Only edit the listed paths."));
+        assert!(prompt.contains("Target HEAD before recovery: target-head"));
         assert!(prompt.contains("Conflicted paths:\n(none)"));
         assert!(prompt.contains("Allowed edit paths:\n(none)"));
     }

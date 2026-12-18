@@ -419,7 +419,7 @@ pub(in crate::tui::tasks) fn default_active_task_output_step_id(
         .or_else(|| default_task_output_step_id(run))
 }
 
-pub(in crate::tui::tasks) fn default_task_output_selection_from_entries(
+pub(in crate::tui) fn default_task_output_selection_from_entries(
     run: &RecentTask,
     entries: &[TaskOutputEntry],
 ) -> usize {

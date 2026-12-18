@@ -160,10 +160,8 @@ const PENDING_CONFLICT: &str = "pending-conflict.json";
 const GIT_CONFLICT_RESULT_FILE: &str = "conflict_resolution_result.json";
 const GIT_POST_CONFLICT_TESTS_FILE: &str = "post_conflict_tests.json";
 const WORKTREE_REFRESH_GIT_APPLY_LOG: &str = "worktree_refresh_git_apply.log";
-const WORKTREE_REFRESH_CONFLICT_PROMPT_FILE: &str =
-    "worktree_refresh_conflict_resolution_prompt.md";
-const WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE: &str =
-    "worktree_refresh_conflict_resolution_output.json";
+const CONFLICT_RESOLUTION_PROMPT_FILE: &str = "prompt.md";
+const CONFLICT_RESOLUTION_OUTPUT_FILE: &str = "output.json";
 const READONLY_WORKTREE_WARNING_FILE_PREFIX: &str = "readonly-worktree-warning-attempt";
 const READONLY_WORKTREE_VIOLATION_FILE_PREFIX: &str = "readonly-worktree-violation-attempt";
 const WORKFLOW_CONFLICT_STALE_HEAD_RETRIES: u32 = 3;
@@ -1204,11 +1202,6 @@ impl PatchReplay {
     }
 }
 
-struct ConflictResolutionArtifactNames {
-    prompt: &'static str,
-    output: &'static str,
-}
-
 struct ConflictResolutionTextArtifact {
     file_name: &'static str,
     text: String,
@@ -1220,12 +1213,6 @@ struct ConflictResolutionHarnessOutcome {
     resolution: ConflictResolutionResult,
     execution_sequence: u32,
 }
-
-const DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS: ConflictResolutionArtifactNames =
-    ConflictResolutionArtifactNames {
-        prompt: "conflict_resolution_prompt.md",
-        output: "conflict_resolution_output.json",
-    };
 
 #[derive(Debug)]
 enum LifecycleWorktreeRefreshOutcome {
@@ -5555,10 +5542,6 @@ impl TaskRunner {
             control,
             options,
             "running git_conflict_resolution harness for lifecycle worktree refresh",
-            ConflictResolutionArtifactNames {
-                prompt: WORKTREE_REFRESH_CONFLICT_PROMPT_FILE,
-                output: WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE,
-            },
             apply_log,
         )
         .await
@@ -5615,7 +5598,6 @@ impl TaskRunner {
             control,
             options,
             "running git_conflict_resolution harness for implement preflight",
-            DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS,
             apply_log,
         )
         .await
@@ -5667,7 +5649,6 @@ impl TaskRunner {
             control,
             options,
             "running git_conflict_resolution harness for git step",
-            DEFAULT_CONFLICT_RESOLUTION_ARTIFACTS,
             apply_log,
         )
         .await
@@ -5977,7 +5958,6 @@ impl TaskRunner {
         control: &TaskControl,
         options: &GraphExecutionOptions,
         context: &'static str,
-        artifacts: ConflictResolutionArtifactNames,
         apply_log: Option<ConflictResolutionTextArtifact>,
     ) -> Result<ConflictResolutionHarnessOutcome> {
         let catalog = PromptCatalog::load_for_target(&metadata.target)?;
@@ -6002,16 +5982,12 @@ impl TaskRunner {
                 apply_log.kind,
             )?;
         }
-        record_conflict_resolution_text_artifact(
+        record_conflict_resolution_prompt_artifact(
             store,
             metadata,
             parent_step_id,
-            &transcript_step_id,
-            transcript_attempt,
             execution_sequence,
-            artifacts.prompt,
             &prompt,
-            StepAuxiliaryArtifactKind::Prompt,
         )?;
         let profile = resolved_role_profile(
             HarnessRole::ConflictResolution,
@@ -6105,16 +6081,12 @@ impl TaskRunner {
                 &response,
             )?;
             if let Some(final_prompt) = response.final_prompt.as_deref() {
-                record_conflict_resolution_text_artifact(
+                record_conflict_resolution_prompt_artifact(
                     store,
                     metadata,
                     parent_step_id,
-                    &transcript_step_id,
-                    transcript_attempt,
                     execution_sequence,
-                    artifacts.prompt,
                     final_prompt,
-                    StepAuxiliaryArtifactKind::Prompt,
                 )?;
             }
             if let Some(question) = response.user_question {
@@ -6139,14 +6111,12 @@ impl TaskRunner {
             })();
             match validated {
                 Ok((value, parsed)) => {
-                    record_conflict_resolution_json_artifact(
+                    record_conflict_resolution_output_artifact(
                         store,
                         metadata,
                         parent_step_id,
                         execution_sequence,
-                        artifacts.output,
                         &value,
-                        StepAuxiliaryArtifactKind::Output,
                     )?;
                     complete_conflict_resolution_execution(store, metadata, execution_sequence)?;
                     return Ok(ConflictResolutionHarnessOutcome {
@@ -6164,16 +6134,12 @@ impl TaskRunner {
                         &error,
                         rejected_output_for_retry(&response),
                     )?;
-                    record_conflict_resolution_text_artifact(
+                    record_conflict_resolution_prompt_artifact(
                         store,
                         metadata,
                         parent_step_id,
-                        &transcript_step_id,
-                        transcript_attempt,
                         execution_sequence,
-                        artifacts.prompt,
                         &request.prompt,
-                        StepAuxiliaryArtifactKind::Prompt,
                     )?;
                 }
                 Err(error) => {
@@ -7432,7 +7398,7 @@ fn git_conflict_recovery_step(
                 && is_git_tool_step(graph, &step.id)
                 && step.retry_state.conflict_review.is_none()
                 && git_step_original_patch_path_for_metadata(store, step).exists()
-                && git_step_has_conflict_recovery_evidence(step)
+                && git_step_has_conflict_recovery_evidence(metadata, step)
         })
         .map(|step| step.id.clone())
 }
@@ -7491,14 +7457,45 @@ fn latest_step_execution_file(
         .unwrap_or_else(|| store.root().join(format!("missing-{file_name}")))
 }
 
-fn git_step_has_conflict_recovery_evidence(step: &StepTaskMetadata) -> bool {
+fn git_step_has_conflict_recovery_evidence(
+    metadata: &TaskMetadata,
+    step: &StepTaskMetadata,
+) -> bool {
     step.error
         .as_deref()
         .is_some_and(|error| error.to_ascii_lowercase().contains("conflict"))
-        || step.auxiliary_artifacts.iter().any(|artifact| {
-            artifact.path.ends_with("conflict_resolution_output.json")
-                || artifact.path.ends_with("conflict_resolution_prompt.md")
-        })
+        || step
+            .auxiliary_artifacts
+            .iter()
+            .any(|artifact| is_conflict_resolution_artifact(&step.id, metadata, &artifact.path))
+}
+
+fn is_conflict_resolution_artifact(
+    parent_step_id: &str,
+    metadata: &TaskMetadata,
+    path: &str,
+) -> bool {
+    let path = path.replace('\\', "/");
+    if path.ends_with("conflict_resolution_output.json")
+        || path.ends_with("conflict_resolution_prompt.md")
+    {
+        return true;
+    }
+    let Some(file_name) = path.rsplit('/').next() else {
+        return false;
+    };
+    if !matches!(
+        file_name,
+        CONFLICT_RESOLUTION_PROMPT_FILE | CONFLICT_RESOLUTION_OUTPUT_FILE
+    ) {
+        return false;
+    }
+    let expected_step_id = conflict_resolution_transcript_step_id(parent_step_id);
+    metadata.step_executions.iter().any(|execution| {
+        execution.role == Some(HarnessRole::ConflictResolution)
+            && execution.step_id == expected_step_id
+            && path == format!("{}/{file_name}", execution.execution_dir)
+    })
 }
 
 fn reset_descendant_steps_after_checkpoint(
@@ -8311,6 +8308,44 @@ fn conflict_resolution_execution_step_attempt(
         .ok_or_else(|| anyhow!("missing conflict-resolution execution {execution_sequence}"))
 }
 
+fn record_conflict_resolution_prompt_artifact(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    parent_step_id: &str,
+    execution_sequence: u32,
+    prompt: &str,
+) -> Result<String> {
+    let path = store.write_execution_prompt(execution_sequence, prompt)?;
+    record_conflict_resolution_artifact_path(
+        store,
+        metadata,
+        parent_step_id,
+        execution_sequence,
+        CONFLICT_RESOLUTION_PROMPT_FILE,
+        StepAuxiliaryArtifactKind::Prompt,
+        path,
+    )
+}
+
+fn record_conflict_resolution_output_artifact<T: Serialize>(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    parent_step_id: &str,
+    execution_sequence: u32,
+    value: &T,
+) -> Result<String> {
+    let path = store.write_execution_json_output(execution_sequence, value)?;
+    record_conflict_resolution_artifact_path(
+        store,
+        metadata,
+        parent_step_id,
+        execution_sequence,
+        CONFLICT_RESOLUTION_OUTPUT_FILE,
+        StepAuxiliaryArtifactKind::Output,
+        path,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_conflict_resolution_text_artifact(
     store: &ArtifactStore,
@@ -8329,10 +8364,15 @@ fn record_conflict_resolution_text_artifact(
         file_name,
         text,
     )?;
-    metadata.ensure_step_auxiliary_artifact(parent_step_id, file_name, path.clone(), kind)?;
-    metadata.add_step_execution_artifact_path(execution_sequence, path.clone());
-    store.write_runtime_metadata_preserving_user_fields(metadata)?;
-    Ok(path)
+    record_conflict_resolution_artifact_path(
+        store,
+        metadata,
+        parent_step_id,
+        execution_sequence,
+        file_name,
+        kind,
+        path,
+    )
 }
 
 fn record_conflict_resolution_json_artifact<T: Serialize>(
@@ -8352,6 +8392,27 @@ fn record_conflict_resolution_json_artifact<T: Serialize>(
         file_name,
         value,
     )?;
+    record_conflict_resolution_artifact_path(
+        store,
+        metadata,
+        parent_step_id,
+        execution_sequence,
+        file_name,
+        kind,
+        path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_conflict_resolution_artifact_path(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    parent_step_id: &str,
+    execution_sequence: u32,
+    file_name: &str,
+    kind: StepAuxiliaryArtifactKind,
+    path: String,
+) -> Result<String> {
     metadata.ensure_step_auxiliary_artifact(parent_step_id, file_name, path.clone(), kind)?;
     metadata.add_step_execution_artifact_path(execution_sequence, path.clone());
     store.write_runtime_metadata_preserving_user_fields(metadata)?;
@@ -10460,7 +10521,7 @@ fn blocked_checkpoint_step(
     }
     if is_git_tool_step(graph, &step.id)
         && git_step_original_patch_path_for_metadata(store, step_meta).exists()
-        && git_step_has_conflict_recovery_evidence(step_meta)
+        && git_step_has_conflict_recovery_evidence(metadata, step_meta)
     {
         return Ok(None);
     }
@@ -15382,6 +15443,146 @@ mod tests {
         assert_eq!(metadata.step("git").unwrap().status, StepStatus::Blocked);
         assert!(
             !latest_step_execution_file(&store, "git", GIT_CONFLICT_CONTINUATION_FILE).exists()
+        );
+    }
+
+    #[test]
+    fn git_conflict_recovery_recognizes_canonical_and_legacy_resolver_artifacts() {
+        let prepare = |target: &Utf8Path| {
+            let store = create_blocked_git_conflict_checkpoint(target);
+            let mut metadata = store.read_metadata().unwrap();
+            let graph = metadata.graph.clone().unwrap();
+            metadata
+                .update_step("git", |step| {
+                    step.error = Some("resolver stopped before completion".to_owned());
+                    step.auxiliary_artifacts.clear();
+                })
+                .unwrap();
+            (store, metadata, graph)
+        };
+        for canonical in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let (store, mut metadata, graph) = prepare(&target);
+            if canonical {
+                let (_, _, sequence) =
+                    begin_conflict_resolution_execution(&store, &mut metadata, "git").unwrap();
+                record_conflict_resolution_output_artifact(
+                    &store,
+                    &mut metadata,
+                    "git",
+                    sequence,
+                    &json!({"resolved": false}),
+                )
+                .unwrap();
+            } else {
+                metadata
+                    .ensure_step_auxiliary_artifact(
+                        "git",
+                        "conflict_resolution_output.json",
+                        "artifacts/git-conflict_resolution_output.json",
+                        StepAuxiliaryArtifactKind::Output,
+                    )
+                    .unwrap();
+            }
+            store
+                .write_runtime_metadata_preserving_user_fields(&mut metadata)
+                .unwrap();
+            assert_eq!(
+                git_conflict_recovery_step(&store, &metadata, &graph).as_deref(),
+                Some("git"),
+                "canonical={canonical}"
+            );
+        }
+
+        let (_temp, target) = temp_git_repo();
+        let (store, mut metadata, graph) = prepare(&target);
+        let parent = store.latest_execution("git").unwrap();
+        for (file_name, kind) in [
+            (
+                CONFLICT_RESOLUTION_PROMPT_FILE,
+                StepAuxiliaryArtifactKind::Prompt,
+            ),
+            (
+                CONFLICT_RESOLUTION_OUTPUT_FILE,
+                StepAuxiliaryArtifactKind::Output,
+            ),
+        ] {
+            metadata
+                .ensure_step_auxiliary_artifact(
+                    "git",
+                    file_name,
+                    format!("{}/{file_name}", parent.record().execution_dir),
+                    kind,
+                )
+                .unwrap();
+        }
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut metadata)
+            .unwrap();
+        assert_eq!(git_conflict_recovery_step(&store, &metadata, &graph), None);
+    }
+
+    #[test]
+    fn git_conflict_recovery_rejects_unrelated_and_noncanonical_resolver_artifacts() {
+        let prepare = |target: &Utf8Path| {
+            let store = create_blocked_git_conflict_checkpoint(target);
+            let mut metadata = store.read_metadata().unwrap();
+            let graph = metadata.graph.clone().unwrap();
+            metadata
+                .update_step("git", |step| {
+                    step.error = Some("resolver stopped before completion".to_owned());
+                    step.auxiliary_artifacts.clear();
+                })
+                .unwrap();
+            (store, metadata, graph)
+        };
+
+        let (_temp, target) = temp_git_repo();
+        let (store, mut metadata, graph) = prepare(&target);
+        let (_, _, sequence) =
+            begin_conflict_resolution_execution(&store, &mut metadata, "other").unwrap();
+        record_conflict_resolution_output_artifact(
+            &store,
+            &mut metadata,
+            "git",
+            sequence,
+            &json!({"resolved": false}),
+        )
+        .unwrap();
+        assert_eq!(git_conflict_recovery_step(&store, &metadata, &graph), None);
+
+        let (_temp, target) = temp_git_repo();
+        let (store, mut metadata, graph) = prepare(&target);
+        let (_, _, sequence) =
+            begin_conflict_resolution_execution(&store, &mut metadata, "git").unwrap();
+        let execution_dir = metadata.execution(sequence).unwrap().execution_dir.clone();
+        metadata
+            .ensure_step_auxiliary_artifact(
+                "git",
+                CONFLICT_RESOLUTION_OUTPUT_FILE,
+                format!("{execution_dir}/nested/{CONFLICT_RESOLUTION_OUTPUT_FILE}"),
+                StepAuxiliaryArtifactKind::Output,
+            )
+            .unwrap();
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut metadata)
+            .unwrap();
+        assert_eq!(git_conflict_recovery_step(&store, &metadata, &graph), None);
+
+        metadata
+            .ensure_step_auxiliary_artifact(
+                "git",
+                CONFLICT_RESOLUTION_OUTPUT_FILE,
+                format!("{execution_dir}/{CONFLICT_RESOLUTION_OUTPUT_FILE}"),
+                StepAuxiliaryArtifactKind::Output,
+            )
+            .unwrap();
+        store
+            .write_runtime_metadata_preserving_user_fields(&mut metadata)
+            .unwrap();
+        assert_eq!(
+            git_conflict_recovery_step(&store, &metadata, &graph).as_deref(),
+            Some("git")
         );
     }
 
@@ -23541,8 +23742,8 @@ exit 1
         assert_eq!(resolver.step_id, "review_conflict_resolution");
         for file_name in [
             WORKTREE_REFRESH_GIT_APPLY_LOG,
-            WORKTREE_REFRESH_CONFLICT_PROMPT_FILE,
-            WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE,
+            CONFLICT_RESOLUTION_PROMPT_FILE,
+            CONFLICT_RESOLUTION_OUTPUT_FILE,
         ] {
             assert_execution_artifact(&store, resolver, file_name);
         }
@@ -23996,9 +24197,9 @@ exit 1
             (resolver_executions[2], "resolved after stale retries"),
         ] {
             for file_name in [
-                "worktree_refresh_git_apply.log",
-                "worktree_refresh_conflict_resolution_prompt.md",
-                "worktree_refresh_conflict_resolution_output.json",
+                WORKTREE_REFRESH_GIT_APPLY_LOG,
+                CONFLICT_RESOLUTION_PROMPT_FILE,
+                CONFLICT_RESOLUTION_OUTPUT_FILE,
             ] {
                 assert_execution_artifact(&store, execution, file_name);
             }
@@ -24006,7 +24207,7 @@ exit 1
                 store
                     .root()
                     .join(&execution.execution_dir)
-                    .join(WORKTREE_REFRESH_CONFLICT_OUTPUT_FILE),
+                    .join(CONFLICT_RESOLUTION_OUTPUT_FILE),
             )
             .unwrap();
             assert_eq!(output.summary, summary);
@@ -27706,11 +27907,18 @@ exit 1
         assert_eq!(resolver.step_id, "implement_conflict_resolution");
         for file_name in [
             "git_apply.log",
-            "conflict_resolution_prompt.md",
-            "conflict_resolution_output.json",
+            CONFLICT_RESOLUTION_PROMPT_FILE,
+            CONFLICT_RESOLUTION_OUTPUT_FILE,
         ] {
             assert_execution_artifact(&store, resolver, file_name);
         }
+        let resolver_dir = store.root().join(&resolver.execution_dir);
+        assert!(!resolver_dir.join("conflict_resolution_prompt.md").exists());
+        assert!(
+            !resolver_dir
+                .join("conflict_resolution_output.json")
+                .exists()
+        );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -28483,22 +28691,20 @@ exit 1
             .map(|artifact| artifact.label.as_str())
             .collect::<Vec<_>>();
         assert!(aux_labels.contains(&"git_apply.log"));
-        assert!(aux_labels.contains(&"conflict_resolution_prompt.md"));
-        assert!(aux_labels.contains(&"conflict_resolution_output.json"));
+        assert!(aux_labels.contains(&CONFLICT_RESOLUTION_PROMPT_FILE));
+        assert!(aux_labels.contains(&CONFLICT_RESOLUTION_OUTPUT_FILE));
         assert!(aux_labels.contains(&"post_conflict_tests.json"));
         assert!(read_latest_auxiliary_text(&store, "git", "git_apply.log").contains("stderr:"));
-        let prompt = read_latest_auxiliary_text(&store, "git", "conflict_resolution_prompt.md");
+        let prompt = read_latest_auxiliary_text(&store, "git", CONFLICT_RESOLUTION_PROMPT_FILE);
         assert!(prompt.contains("Resolve the git apply conflicts"));
-        assert!(prompt.contains("Task intent:"));
-        assert!(prompt.contains("Workflow: review_approval"));
-        assert!(prompt.contains("Request:\ntest"));
+        assert!(prompt.contains("## Objective"));
+        assert!(prompt.contains("## Context"));
+        assert!(prompt.contains("## Output Contract"));
+        assert!(prompt.contains("Original request:\ntest"));
         assert!(prompt.contains("Approved plan:"));
         assert!(prompt.contains("Plan"));
-        assert!(prompt.contains("Implementation result:"));
-        assert!(prompt.contains("Validation summary: not run"));
-        assert!(prompt.contains("Changed files:\n- README.md"));
         assert!(prompt.contains("Conflicted paths:\n- README.md"));
-        assert!(prompt.contains("Patch-touched paths:\n- README.md"));
+        assert!(prompt.contains("Allowed edit paths:"));
         if mixed {
             assert!(prompt.contains("Conflicted paths:\n- README.md\n- removed"));
             assert!(
@@ -28509,15 +28715,27 @@ exit 1
             assert!(!target.join("removed").exists());
             assert!(!target.join("unrelated").exists());
         }
-        assert!(prompt.contains("partial resolver edit"));
-        assert!(prompt.contains("Conflict diff:"));
-        assert!(prompt.contains("diff --cc README.md"));
         assert!(prompt.contains("never choose ours/theirs blindly"));
         assert!(prompt.contains("`remaining_paths`"));
         assert!(prompt.contains("ambiguity requires a non-empty question"));
-        assert!(!prompt.contains("ConflictResolutionResult V2"));
+        for absent in [
+            "Task intent:",
+            "Workflow:",
+            "Implementation result:",
+            "Validation summary:",
+            "Changed files:",
+            "Task patch:",
+            "Patch-touched paths:",
+            "Git output:",
+            "Conflict diff:",
+            "diff --cc README.md",
+            "partial resolver edit",
+            "ConflictResolutionResult V2",
+        ] {
+            assert!(!prompt.contains(absent), "unexpected {absent}\n{prompt}");
+        }
         let conflict_output: serde_json::Value =
-            read_latest_auxiliary_json(&store, "git", "conflict_resolution_output.json");
+            read_latest_auxiliary_json(&store, "git", CONFLICT_RESOLUTION_OUTPUT_FILE);
         assert_eq!(conflict_output["resolved"], true);
         let post_conflict_tests: RunTestsResult =
             read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
@@ -28534,13 +28752,32 @@ exit 1
         assert_eq!(resolver.step_id, "git_conflict_resolution");
         for file_name in [
             "git_apply.log",
-            "conflict_resolution_prompt.md",
-            "conflict_resolution_output.json",
+            CONFLICT_RESOLUTION_PROMPT_FILE,
+            CONFLICT_RESOLUTION_OUTPUT_FILE,
             "post_conflict_tests.json",
             "transcript.md",
         ] {
             assert_execution_artifact(&store, resolver, file_name);
         }
+        let resolver_prefix = format!("{}/", resolver.execution_dir);
+        let prompt_aux =
+            latest_auxiliary_artifact_path(&store, "git", CONFLICT_RESOLUTION_PROMPT_FILE);
+        let output_aux =
+            latest_auxiliary_artifact_path(&store, "git", CONFLICT_RESOLUTION_OUTPUT_FILE);
+        assert!(prompt_aux.starts_with(&resolver_prefix), "{prompt_aux}");
+        assert!(output_aux.starts_with(&resolver_prefix), "{output_aux}");
+        let parent_git_execution = store.latest_execution("git").unwrap();
+        assert_ne!(
+            prompt_aux,
+            format!("{}/prompt.md", parent_git_execution.record().execution_dir)
+        );
+        assert_ne!(
+            output_aux,
+            format!(
+                "{}/output.json",
+                parent_git_execution.record().execution_dir
+            )
+        );
         assert_eq!(
             store.read_artifact("git").unwrap()["subject"],
             "Use resolved patch"
@@ -29731,6 +29968,38 @@ exit 1
         assert_eq!(invocations.len(), 3);
         assert_eq!(invocations[0].step_id, "git_conflict_resolution");
         assert_eq!(invocations[1].step_id, "git_conflict_resolution");
+
+        let metadata = store.read_metadata().unwrap();
+        let resolvers = metadata
+            .step_executions
+            .iter()
+            .filter(|execution| execution.role == Some(HarnessRole::ConflictResolution))
+            .collect::<Vec<_>>();
+        assert_eq!(resolvers.len(), 1);
+        let resolver = resolvers[0];
+        for file_name in [
+            "git_apply.log",
+            CONFLICT_RESOLUTION_PROMPT_FILE,
+            CONFLICT_RESOLUTION_OUTPUT_FILE,
+        ] {
+            assert_execution_artifact(&store, resolver, file_name);
+        }
+        let resolver_dir = store.root().join(&resolver.execution_dir);
+        let prompt =
+            fs::read_to_string(resolver_dir.join(CONFLICT_RESOLUTION_PROMPT_FILE)).unwrap();
+        assert!(prompt.contains("failed validation"));
+        assert!(prompt.contains("Rejected model output"));
+        assert!(prompt.contains("\"resolved\": true"));
+        let output: serde_json::Value =
+            read_json(resolver_dir.join(CONFLICT_RESOLUTION_OUTPUT_FILE)).unwrap();
+        assert_eq!(output["resolved"], true);
+        assert_eq!(output["summary"], "resolved after structured repair");
+        assert!(!resolver_dir.join("conflict_resolution_prompt.md").exists());
+        assert!(
+            !resolver_dir
+                .join("conflict_resolution_output.json")
+                .exists()
+        );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -29946,8 +30215,8 @@ exit 1
             .map(|artifact| artifact.label.as_str())
             .collect::<Vec<_>>();
         assert!(aux_labels.contains(&"git_apply.log"));
-        assert!(aux_labels.contains(&"conflict_resolution_prompt.md"));
-        assert!(aux_labels.contains(&"conflict_resolution_output.json"));
+        assert!(aux_labels.contains(&CONFLICT_RESOLUTION_PROMPT_FILE));
+        assert!(aux_labels.contains(&CONFLICT_RESOLUTION_OUTPUT_FILE));
         assert!(aux_labels.contains(&"harness-invocations.json"));
         let first_execution = store.step_execution("git", 1).unwrap();
         let stdout = fs::read_to_string(first_execution.stdout_path()).unwrap();
@@ -29956,11 +30225,11 @@ exit 1
         assert!(stderr.contains("resolver stderr"));
         assert!(read_latest_auxiliary_text(&store, "git", "git_apply.log").contains("stderr:"));
         assert!(
-            read_latest_auxiliary_text(&store, "git", "conflict_resolution_prompt.md")
+            read_latest_auxiliary_text(&store, "git", CONFLICT_RESOLUTION_PROMPT_FILE)
                 .contains("git status --short")
         );
         let conflict_output: serde_json::Value =
-            read_latest_auxiliary_json(&store, "git", "conflict_resolution_output.json");
+            read_latest_auxiliary_json(&store, "git", CONFLICT_RESOLUTION_OUTPUT_FILE);
         assert_eq!(conflict_output["resolved"], false);
         let invocations = store.read_harness_invocations("git").unwrap();
         assert_eq!(invocations.len(), 2);

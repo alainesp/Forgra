@@ -808,6 +808,31 @@ impl ArtifactStore {
         Ok(())
     }
 
+    /// Write canonical `prompt.md` into the exact execution directory.
+    /// Auxiliary artifact writes keep canonical names reserved.
+    pub(crate) fn write_execution_prompt(
+        &self,
+        execution_sequence: u32,
+        prompt: &str,
+    ) -> Result<String> {
+        let execution = self.execution(execution_sequence)?;
+        let path = execution.prompt_path();
+        write_atomic_text(&path, prompt)?;
+        Ok(relative_to_task(&self.root, &path))
+    }
+
+    /// Write canonical `output.json` into the exact execution directory.
+    pub(crate) fn write_execution_json_output<T: Serialize>(
+        &self,
+        execution_sequence: u32,
+        value: &T,
+    ) -> Result<String> {
+        let execution = self.execution(execution_sequence)?;
+        let path = execution.output_path(StepArtifactFormat::Json);
+        write_json(&path, value)?;
+        Ok(relative_to_task(&self.root, &path))
+    }
+
     pub fn write_logs(&self, step_id: &str, stdout: &str, stderr: &str) -> Result<()> {
         validate_step_id(step_id)?;
         if stdout.trim().is_empty() && stderr.trim().is_empty() {

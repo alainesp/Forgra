@@ -11118,15 +11118,25 @@ mod tests {
         assert!(requests[1].prompt.contains("Keep the remote wording."));
         assert_eq!(requests[0].cwd, root);
         assert!(requests[0].prompt.contains(case.label()));
+        assert!(requests[0].prompt.contains("## Objective"));
+        assert!(requests[0].prompt.contains("## Context"));
         assert!(requests[0].prompt.contains("Source context:"));
         assert!(
             requests[0]
                 .prompt
                 .contains(&format!("git {}", args.join(" ")))
         );
-        assert!(requests[0].prompt.contains("Conflict diff:"));
-        assert!(requests[0].prompt.contains("diff --cc README.md"));
+        assert!(
+            requests[0]
+                .prompt
+                .contains("Conflicted paths:\n- README.md")
+        );
+        assert!(requests[0].prompt.contains("Allowed edit paths:"));
+        assert!(!requests[0].prompt.contains("Conflict diff:"));
+        assert!(!requests[0].prompt.contains("diff --cc README.md"));
         assert!(!requests[0].prompt.contains("Task intent:"));
+        assert!(!requests[0].prompt.contains("Implementation result:"));
+        assert!(!requests[0].prompt.contains("Patch-touched paths:"));
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -12865,45 +12875,43 @@ mod tests {
         assert!(resolver_request.timeout.is_zero());
         assert!(resolver_request.cwd.as_str().contains(".forgra"));
         assert!(resolver_request.cwd.as_str().contains("pool"));
-        assert!(resolver_request.prompt.contains("Task intent:"));
+        assert!(resolver_request.prompt.contains("## Objective"));
+        assert!(resolver_request.prompt.contains("## Context"));
+        assert!(resolver_request.prompt.contains("## Output Contract"));
         assert!(
             resolver_request
                 .prompt
-                .contains("Request:\nqueue task delivery prompt")
+                .contains("Original request:\nqueue task delivery prompt")
         );
-        assert!(resolver_request.prompt.contains("Workflow: workflow"));
         assert!(resolver_request.prompt.contains("Approved plan:"));
         assert!(
             resolver_request
                 .prompt
                 .contains("preserve target and task edits")
         );
-        assert!(resolver_request.prompt.contains("Implementation result:"));
-        assert!(
-            resolver_request
-                .prompt
-                .contains("Validation summary: queued tests not run")
-        );
-        assert!(
-            resolver_request
-                .prompt
-                .contains("Changed files:\n- README.md")
-        );
+        assert!(resolver_request.prompt.contains("Source context:"));
         assert!(
             resolver_request
                 .prompt
                 .contains("Conflicted paths:\n- README.md")
         );
-        assert!(
-            resolver_request
-                .prompt
-                .contains("Patch-touched paths:\n- README.md")
-        );
-        assert!(resolver_request.prompt.contains("Conflict diff:"));
-        if deleted {
-            assert!(resolver_request.prompt.contains("Reconstructed patch"));
-        } else {
-            assert!(resolver_request.prompt.contains("diff --cc README.md"));
+        assert!(resolver_request.prompt.contains("Allowed edit paths:"));
+        for absent in [
+            "Task intent:",
+            "Workflow: workflow",
+            "Implementation result:",
+            "Validation summary:",
+            "Changed files:",
+            "Patch-touched paths:",
+            "Conflict diff:",
+            "diff --cc README.md",
+            "Reconstructed patch",
+        ] {
+            assert!(
+                !resolver_request.prompt.contains(absent),
+                "unexpected {absent}\n{}",
+                resolver_request.prompt
+            );
         }
         let commit_request = requests
             .iter()

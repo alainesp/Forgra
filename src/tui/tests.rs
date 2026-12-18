@@ -19376,11 +19376,9 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     );
 }
 
-#[test]
-fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
-    let (_temp, root) = temp_root();
+fn conflict_resolution_task_output_run(root: &Utf8Path, files: &[(&str, &str)]) -> RecentTask {
     let now = OffsetDateTime::now_utc();
-    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    let mut metadata = TaskMetadata::new("test", root.to_path_buf(), None, TaskKind::Workflow, 1);
     metadata.status = TaskStatus::Completed;
     metadata.steps = vec![StepTaskMetadata {
         id: "review".to_owned(),
@@ -19405,6 +19403,12 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
         started_at: Some(now),
         completed_at: Some(now),
     }];
+    let resolver_artifact_paths = files
+        .iter()
+        .map(|(path, _)| *path)
+        .filter(|path| path.starts_with("02-review-conflict-resolution/"))
+        .map(str::to_owned)
+        .collect();
     metadata.step_executions = vec![
         StepExecutionRecord {
             outcome: None,
@@ -19440,39 +19444,45 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             attempt: 1,
             role: Some(HarnessRole::ConflictResolution),
             display_label: Some("review-conflict-resolution".to_owned()),
-            artifact_paths: vec![
-                "02-review-conflict-resolution/worktree_refresh_git_apply.log".to_owned(),
-                "02-review-conflict-resolution/worktree_refresh_conflict_resolution_prompt.md"
-                    .to_owned(),
-                "02-review-conflict-resolution/worktree_refresh_conflict_resolution_output.json"
-                    .to_owned(),
-                "02-review-conflict-resolution/transcript.md".to_owned(),
-            ],
+            artifact_paths: resolver_artifact_paths,
             started_at: now,
             completed_at: Some(now),
         },
     ];
-    let store = ArtifactStore::create(&root, &metadata).unwrap();
-    fs::create_dir_all(store.root().join("01-review")).unwrap();
-    fs::write(
-        store.root().join("01-review/output.json"),
-        "{\"verdict\":\"pass\"}\n",
-    )
-    .unwrap();
-    for path in [
-        "02-review-conflict-resolution/worktree_refresh_git_apply.log",
-        "02-review-conflict-resolution/worktree_refresh_conflict_resolution_prompt.md",
-        "02-review-conflict-resolution/worktree_refresh_conflict_resolution_output.json",
-        "02-review-conflict-resolution/transcript.md",
-    ] {
+    let store = ArtifactStore::create(root, &metadata).unwrap();
+    for (path, contents) in files {
         let path = store.root().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "artifact\n").unwrap();
+        fs::write(path, contents).unwrap();
     }
-    let run = RecentTask {
+    RecentTask {
         metadata,
         task_dir: store.root().to_path_buf(),
-    };
+    }
+}
+
+#[test]
+fn task_output_browser_preserves_legacy_conflict_resolution_artifact_labels() {
+    let (_temp, root) = temp_root();
+    let run = conflict_resolution_task_output_run(
+        &root,
+        &[
+            ("01-review/output.json", "{\"verdict\":\"pass\"}\n"),
+            (
+                "02-review-conflict-resolution/worktree_refresh_git_apply.log",
+                "artifact\n",
+            ),
+            (
+                "02-review-conflict-resolution/worktree_refresh_conflict_resolution_prompt.md",
+                "artifact\n",
+            ),
+            (
+                "02-review-conflict-resolution/worktree_refresh_conflict_resolution_output.json",
+                "artifact\n",
+            ),
+            ("02-review-conflict-resolution/transcript.md", "artifact\n"),
+        ],
+    );
 
     let entries = task_output_entries(
         &run,
@@ -19514,6 +19524,101 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
         "transcript.md".to_owned(),
         "02-review-conflict-resolution/transcript.md".to_owned(),
     )));
+}
+
+#[test]
+fn task_output_browser_renders_canonical_conflict_resolution_artifacts_once() {
+    let (_temp, root) = temp_root();
+    let run = conflict_resolution_task_output_run(
+        &root,
+        &[
+            ("01-review/prompt.md", "parent prompt\n"),
+            ("01-review/transcript.md", "parent transcript\n"),
+            ("01-review/output.json", "{\"verdict\":\"pass\"}\n"),
+            (
+                "02-review-conflict-resolution/worktree_refresh_git_apply.log",
+                "apply diagnostic\n",
+            ),
+            (
+                "02-review-conflict-resolution/prompt.md",
+                "resolver prompt\n",
+            ),
+            (
+                "02-review-conflict-resolution/output.json",
+                "{\"resolved\":true}\n",
+            ),
+            (
+                "02-review-conflict-resolution/transcript.md",
+                "resolver transcript\n",
+            ),
+        ],
+    );
+    let entries = task_output_entries(
+        &run,
+        &BTreeSet::from(["exec:1".to_owned(), "exec:2".to_owned()]),
+    );
+    assert_eq!(
+        task_output_folder_labels(&entries),
+        vec![
+            "Execution history",
+            "01-review",
+            "02-review-conflict-resolution"
+        ]
+    );
+    let files = task_output_file_labels_and_paths(&entries);
+    let mut unique = files.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), files.len());
+    let parent_files = files
+        .iter()
+        .filter(|(_, path)| path.starts_with("01-review/"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parent_files,
+        vec![
+            ("prompt.md".to_owned(), "01-review/prompt.md".to_owned()),
+            (
+                "transcript.md".to_owned(),
+                "01-review/transcript.md".to_owned()
+            ),
+            ("output.json".to_owned(), "01-review/output.json".to_owned()),
+        ]
+    );
+    let resolver_files = files
+        .iter()
+        .filter(|(_, path)| path.starts_with("02-review-conflict-resolution/"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resolver_files,
+        vec![
+            (
+                "prompt.md".to_owned(),
+                "02-review-conflict-resolution/prompt.md".to_owned()
+            ),
+            (
+                "transcript.md".to_owned(),
+                "02-review-conflict-resolution/transcript.md".to_owned()
+            ),
+            (
+                "output.json".to_owned(),
+                "02-review-conflict-resolution/output.json".to_owned()
+            ),
+            (
+                "worktree_refresh_git_apply.log".to_owned(),
+                "02-review-conflict-resolution/worktree_refresh_git_apply.log".to_owned()
+            ),
+        ]
+    );
+    let selected = default_task_output_selection_from_entries(&run, &entries);
+    assert!(matches!(
+        &entries[selected],
+        TaskOutputEntry::File { label, path, .. }
+            if label == "output.json"
+                && path == "02-review-conflict-resolution/output.json"
+    ));
 }
 
 #[test]

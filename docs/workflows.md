@@ -205,6 +205,8 @@ Empty optional files are omitted. The current pending-question path in step meta
 
 Auxiliary artifact names must be safe single path components. [Path validation](../src/artifacts/paths.rs) reserves canonical outputs, recovery files and numbered record names even with different casing. A new execution cannot take over an unclaimed directory or overwrite a conflicting record.
 
+Git replay, Implement preflight, and lifecycle worktree refresh write conflict-resolution results to canonical `prompt.md` and `output.json` files in their dedicated resolver execution directory, so the parent step keeps its own output separate. Resolver diagnostics keep distinct names such as `git_apply.log`, `worktree_refresh_git_apply.log`, `post_conflict_tests.json`, and `conflict_resolution_result.json`. Historical `conflict_resolution_prompt.md`, `conflict_resolution_output.json`, `worktree_refresh_conflict_resolution_prompt.md`, and `worktree_refresh_conflict_resolution_output.json` files remain readable and are not migrated.
+
 Use the execution sequence in metadata to find the latest attempt. Directory names, modification times and step order alone can mislead after rework. A broken selected patch raises an error instead of silently selecting an older patch. On read, Forgra checks JSON against the saved step schema when available and rejects blank Markdown. A bad handoff stays in place with its step and path in the error. Inspect the file and repair it or retry the producer.
 
 The append-only `test-rework-NNNN.json` history stores `TestRework` with `tests_step` and `tests`. Mixed formats and duplicate live indexes block recovery. Quarantined numbers stay reserved. Git stores post-conflict results in `post_conflict_tests.json`.

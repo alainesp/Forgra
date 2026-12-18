@@ -54,9 +54,10 @@ fn harness_limits_banked_reset_tracks_balance_in_both_dialogs() {
         let text = render_to_text(&mut app, 100, 30);
         assert!(text.contains(button_row) && text.contains("  expires "));
         assert_eq!(app.layout.banked_reset_hits.len(), 1);
-        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome(
-            outcome.to_owned(),
-        )));
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome {
+            message: outcome.to_owned(),
+            applied: view == LimitsView::Codex,
+        }));
         refresh(&mut app, Some(0));
         let buffer = render_to_buffer(&mut app, 100, 30);
         let heading = "No Reset Credits";

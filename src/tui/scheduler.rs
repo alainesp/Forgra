@@ -921,7 +921,7 @@ impl TuiApp {
     }
 
     fn queued_run_limit_risk(
-        &self,
+        &mut self,
         run: &QueuedRunSnapshot,
     ) -> Result<Option<LimitRiskAssessment>> {
         if self
@@ -946,15 +946,9 @@ impl TuiApp {
             .iter()
             .chain([&candidate])
             .map(TaskCostForecastInput::limit_task);
-        let tasks = self.limit_tasks(updates);
-        let limit_estimates = self.limit_estimates_for_tasks(&tasks, now);
-        Ok(assess_limit_risk(
-            &tasks,
-            &limit_estimates,
-            &active_tasks,
-            &candidate,
-            now,
-        ))
+        Ok(self.with_limit_estimates(updates, now, |tasks, estimates| {
+            assess_limit_risk(tasks, &estimates, &active_tasks, &candidate, now)
+        }))
     }
 
     fn active_limit_forecast_inputs(

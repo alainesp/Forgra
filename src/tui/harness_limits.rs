@@ -403,7 +403,7 @@ impl TuiApp {
         let base = self.state_dir.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            let (message, snapshot) = match recheck_and_consume(
+            let (message, snapshot, applied) = match recheck_and_consume(
                 &base,
                 &confirmation.credit,
                 CODEX_LIMITS_TIMEOUT,
@@ -414,11 +414,13 @@ impl TuiApp {
                 Err(error) => (
                     format!("Could not verify the reset credit: {error:#}"),
                     None,
+                    false,
                 ),
             };
-            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome(
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome {
                 message,
-            )));
+                applied,
+            }));
             let refresh = refresh_harness_limits_with_snapshot(base, snapshot, true).await;
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
                 generation, refresh,
@@ -431,7 +433,7 @@ async fn recheck_and_consume(
     base: &Utf8Path,
     confirmed: &SelectedResetCredit,
     timeout: Duration,
-) -> Result<(String, Option<ProviderRateLimitDetails>)> {
+) -> Result<(String, Option<ProviderRateLimitDetails>, bool)> {
     crate::runtime_config::check_launch_harness_settings(base)?;
     let mut client = CodexProcessPool::global().borrow(base).await?;
     client.initialize().await?;
@@ -443,6 +445,7 @@ async fn recheck_and_consume(
         return Ok((
             "Limits or credit selection changed. Review the updated balance.".to_owned(),
             Some(snapshot),
+            false,
         ));
     }
     let response = client
@@ -450,7 +453,7 @@ async fn recheck_and_consume(
         .await;
     let message = match response {
         Ok(value) => match value.get("outcome").and_then(serde_json::Value::as_str) {
-            Some("reset") => "Reset applied.".to_owned(),
+            Some("reset") => return Ok(("Reset applied.".to_owned(), None, true)),
             Some("nothingToReset") => "No rate-limit window was eligible for a reset.".to_owned(),
             Some("noCredit") => "The provider reported no available reset credit.".to_owned(),
             Some("alreadyRedeemed") => "This reset was already redeemed.".to_owned(),
@@ -465,7 +468,7 @@ async fn recheck_and_consume(
         }
         Err(error) => format!("Reset outcome is unknown: {error:#}"),
     };
-    Ok((message, None))
+    Ok((message, None, false))
 }
 
 fn push_codex_footer_segments(

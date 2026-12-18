@@ -92,20 +92,22 @@ async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_re
                     .known_cost_usd,
                 0.0
             );
-            assert!(
-                limit_window_dollar_estimate(
+            let now = OffsetDateTime::now_utc();
+            let observation = LimitWindowObservation {
+                kind: LimitWindowKind::FiveHour,
+                used_percent: 10.0,
+                resets_at_epoch_secs: None,
+                observed_at: now,
+            };
+            assert_eq!(
+                observation.spend(
                     &limit_task_metadata(&app.recent_tasks, []),
                     &app.interactive_sessions,
                     HarnessKind::Antigravity,
-                    LimitWindowObservation {
-                        kind: LimitWindowKind::FiveHour,
-                        used_percent: 10.0,
-                        resets_at_epoch_secs: None,
-                        observed_at: OffsetDateTime::now_utc(),
-                    },
+                    now,
                     PricingPeriod::Verified,
-                )
-                .is_none()
+                ),
+                0.0
             );
             let audit = store.read_harness_invocations("ask").unwrap();
             assert!(audit[0].request_usage.is_empty());

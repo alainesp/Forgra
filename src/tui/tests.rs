@@ -27981,8 +27981,6 @@ fn rejected_codex_refresh_preserves_all_limit_consumers_and_cache() {
     let now = OffsetDateTime::now_utc();
     let cached = cached_codex_limit_snapshot(
         now - time::Duration::minutes(5),
-        now - time::Duration::minutes(5),
-        1.0,
         Some((now + time::Duration::hours(1)).unix_timestamp()),
     );
     save_usage_limit_estimate_snapshot(&root, &cached).unwrap();
@@ -28051,8 +28049,6 @@ fn accepted_codex_refresh_reset_updates_all_limit_consumers_and_cache() {
     let now = OffsetDateTime::now_utc();
     let cached = cached_codex_limit_snapshot(
         now - time::Duration::minutes(5),
-        now - time::Duration::minutes(5),
-        1.0,
         Some((now + time::Duration::hours(1)).unix_timestamp()),
     );
     save_usage_limit_estimate_snapshot(&root, &cached).unwrap();
@@ -28117,12 +28113,8 @@ fn accepted_codex_refresh_reset_updates_all_limit_consumers_and_cache() {
             .iter()
             .any(|line| line.contains("5h      97% left"))
     );
-    assert!(
-        scheduler_input
-            .iter()
-            .flat_map(|estimate| &estimate.windows)
-            .any(|window| window.used_percent == 3.0)
-    );
+    assert!(scheduler_input.is_empty());
+    assert_eq!(app.chart_limit_allowances(now), Some([None, None]));
     assert_ne!(
         fs::read(usage_limit_estimates_path(&root)).unwrap(),
         old_cache
@@ -28155,7 +28147,7 @@ fn codex_rate_limit_forecast_skips_missing_windows() {
         ),
     }];
 
-    let estimates = estimate_limit_dollars(&limit_task_metadata(&history, []), &[], &limits, now);
+    let (_, estimates) = measured_limits(&limit_task_metadata(&history, []), &[], &limits, now);
 
     assert_eq!(estimates.len(), 1);
     assert_eq!(estimates[0].windows.len(), 1);
@@ -28549,6 +28541,7 @@ async fn scheduler_limit_risk_prompts_before_start_and_continue_starts() {
         Some((now + time::Duration::hours(1)).unix_timestamp()),
         None,
     )];
+    publish_zero_baseline(&mut app, &limits);
     app.recent_tasks = history;
     publish_usage_limits(&mut app, limits);
     app.recent_tasks.push(candidate.clone());
@@ -28595,17 +28588,19 @@ async fn scheduler_limit_risk_prompts_before_start_and_continue_starts() {
 fn scheduler_limit_risk_defers_early_reading_until_first_dashboard_publication() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();
-    let cached = cached_codex_limit_snapshot(now, now, 1.0, None);
+    let cached = cached_codex_limit_snapshot(now, None);
     save_usage_limit_estimate_snapshot(&root, &cached).unwrap();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let generation = app.task_dashboard_projection.begin_refresh().unwrap();
     publish_usage_limits(
         &mut app,
-        vec![codex_available_limit_entry(50.0, 0.0, None, None)],
+        vec![codex_available_limit_entry(98.0, 0.0, None, None)],
     );
     assert_eq!(app.usage_limit_estimate_snapshot.as_ref(), Some(&cached));
     assert_eq!(load_usage_limit_estimate_snapshot(&root).0, Some(cached));
-    let observed_at = app.pending_limit_observation.as_ref().unwrap().0;
+    let observed_at = app.pending_limit_observations[&LimitWindowKind::FiveHour]
+        .reading
+        .observed_at;
     let snapshot = TaskDashboardSnapshot {
         tasks: vec![completed_priced_limit_history_task(&root, "wf", now, 4)],
         ..Default::default()
@@ -28618,8 +28613,8 @@ fn scheduler_limit_risk_defers_early_reading_until_first_dashboard_publication()
         None,
     );
     let fresh = app.current_limit_estimates([], observed_at);
-    assert_eq!(fresh[0].windows[0].estimated_at, observed_at);
-    assert_eq!(fresh[0].windows[0].remaining_usd, 7.0);
+    assert_eq!(fresh[0].windows[0].cached_estimated_at, None);
+    assert_eq!(fresh[0].windows[0].remaining_usd, 1.0);
     assert_eq!(
         load_usage_limit_estimate_snapshot(&root).0,
         app.usage_limit_estimate_snapshot
@@ -28632,7 +28627,7 @@ fn scheduler_limit_risk_defers_early_reading_until_first_dashboard_publication()
 fn scheduler_limit_risk_early_zero_supersedes_the_cached_window_immediately() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();
-    let cached = cached_codex_limit_snapshot(now, now, 1.0, None);
+    let cached = cached_codex_limit_snapshot(now, None);
     save_usage_limit_estimate_snapshot(&root, &cached).unwrap();
     let mut app = TuiApp::new(root.clone()).unwrap();
     publish_usage_limits(
@@ -28689,20 +28684,21 @@ fn scheduler_limit_risk_separates_providers_within_each_historical_step() {
     app.refresh_tasks();
     let tasks = app.limit_tasks([]);
     for (harness, expected) in [(HarnessKind::Codex, 3.5), (HarnessKind::Antigravity, 3.0)] {
-        let window = limit_window_dollar_estimate(
-            &tasks,
-            &[],
-            harness,
-            LimitWindowObservation {
-                kind: LimitWindowKind::FiveHour,
-                used_percent: 90.0,
-                resets_at_epoch_secs: None,
-                observed_at: now,
-            },
-            super::PricingPeriod::at(now),
-        )
-        .unwrap();
-        assert_eq!(window.full_limit_usd, 5.0 * expected / 0.9);
+        let observation = LimitWindowObservation {
+            kind: LimitWindowKind::FiveHour,
+            used_percent: 90.0,
+            resets_at_epoch_secs: None,
+            observed_at: now,
+        };
+        let spend = observation.spend(&tasks, &[], harness, now, super::PricingPeriod::at(now));
+        assert_eq!(spend, 5.0 * expected);
+        let window = LimitWindowDollarEstimate {
+            kind: observation.kind,
+            full_limit_usd: spend / 0.9,
+            remaining_usd: spend / 9.0,
+            used_percent: observation.used_percent,
+            cached_estimated_at: None,
+        };
         let mut candidate = completed_priced_limit_history_task(&root, "wf", now, 0).metadata;
         candidate.status = TaskStatus::Queued;
         candidate.steps[0].status = StepStatus::Pending;
@@ -28776,19 +28772,364 @@ fn scheduler_limit_risk_counts_question_calls_in_the_current_attempt() {
         HarnessCatalog::with_static_fallbacks(),
     );
     input.load_prior_calls(&store);
-    let limits = estimate_limit_dollars(
+    let (_, limits) = measured_limits(
         &[input.limit_task()],
         &[],
         &[codex_available_limit_entry(90.0, 90.0, None, None)],
         now,
     );
     // The failed 6M are outside the five-hour window but still count this week.
-    assert_eq!(limits[0].windows[0].full_limit_usd, 7.0 / 0.9);
-    assert_eq!(limits[0].windows[1].full_limit_usd, 17.5 / 0.9);
+    assert_eq!(limits[0].windows[0].full_limit_usd, 700.0 / 90.0);
+    assert_eq!(limits[0].windows[1].full_limit_usd, 1750.0 / 90.0);
     let tasks = limit_task_metadata(&history, []);
     let risk = assess_limit_risk(&tasks, &limits, &[], &input, now).unwrap();
     assert_eq!(risk.candidate_upper_usd, 10.5);
     assert_eq!(risk.window, LimitWindowKind::FiveHour);
+}
+
+#[test]
+fn scheduler_limit_risk_tracks_windows_and_cache_freshness_independently() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    let reset = (now + time::Duration::HOUR).unix_timestamp();
+    let both = |five, weekly| vec![codex_available_limit_entry(five, weekly, Some(reset), None)];
+    publish_usage_limits(&mut app, both(20.25, 80.5));
+    app.recent_tasks
+        .push(completed_priced_limit_history_task(&root, "wf", now, 2));
+    publish_usage_limits(&mut app, both(22.25, 81.75));
+    let measured = app.current_limit_estimates([], now);
+    assert_eq!(measured[0].windows.len(), 1);
+    assert_eq!(measured[0].windows[0].full_limit_usd, 175.0);
+    app.recent_tasks
+        .push(completed_priced_limit_history_task(&root, "wf", now, 2));
+    publish_usage_limits(&mut app, both(22.25, 82.5));
+    let mut partial = both(22.25, 0.0);
+    let HarnessLimitStatus::CodexUsage(details) = &mut partial[0].status else {
+        unreachable!()
+    };
+    details
+        .windows
+        .retain(|w| w.duration_mins == CODEX_FIVE_HOUR_WINDOW_MINS);
+    publish_usage_limits(&mut app, partial);
+    let measured = app.current_limit_estimates([], now);
+    let windows = &measured[0].windows;
+    assert_eq!(windows[0].cached_estimated_at, None);
+    assert!(windows[1].cached_estimated_at.is_some());
+    assert_eq!(windows[1].full_limit_usd, 350.0);
+    let mut restarted = test_app(root.clone());
+    restarted.recent_tasks = app.recent_tasks.clone();
+    let cached = restarted.current_limit_estimates([], now);
+    assert_eq!(cached[0].windows[0].remaining_usd, windows[0].remaining_usd);
+    assert_eq!(cached[0].windows[1], windows[1]);
+    publish_usage_limits(&mut restarted, both(0.0, 82.5));
+    assert_eq!(
+        restarted.chart_limit_allowances(now),
+        Some([None, Some(350.0)])
+    );
+    restarted
+        .recent_tasks
+        .push(completed_priced_limit_history_task(&root, "wf", now, 2));
+    publish_usage_limits(&mut restarted, both(2.0, 83.5));
+    assert_eq!(
+        restarted.chart_limit_allowances(now),
+        Some([Some(175.0), Some(350.0)])
+    );
+    publish_usage_limits(
+        &mut restarted,
+        vec![codex_available_limit_entry(
+            3.0,
+            83.5,
+            Some(reset + 1),
+            None,
+        )],
+    );
+    assert_eq!(
+        restarted.chart_limit_allowances(now),
+        Some([None, Some(350.0)])
+    );
+    restarted.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome {
+        message: "Reset applied.".into(),
+        applied: true,
+    }));
+    assert!(
+        !load_usage_limit_estimate_snapshot(&root)
+            .0
+            .unwrap()
+            .has_valid_window(now)
+    );
+}
+
+#[test]
+fn scheduler_limit_risk_reprices_nonzero_baseline_and_pending_spending_on_restart() {
+    let (_temp, root) = temp_root();
+    let boundary = time::macros::datetime!(2027-03-01 08:00 UTC);
+    let before = boundary - time::Duration::minutes(5);
+    let mut app = test_app(root.clone());
+    let usage = || {
+        let mut task = completed_priced_limit_history_task(&root, "wf", before, 1);
+        let call = task.metadata.steps[0]
+            .latest_harness_invocation
+            .as_mut()
+            .unwrap();
+        call.actual_model = Some("gpt-6.2-sol".into());
+        call.actual_service_tier = Some("ultrafast".into());
+        task
+    };
+    app.recent_tasks = vec![usage()];
+    app.harness_limits = vec![codex_available_limit_entry(80.0, 80.0, None, None)];
+    app.observe_usage_limits(before);
+    app.recent_tasks.push(usage());
+    app.observe_usage_limits(before + time::Duration::MINUTE);
+    assert_eq!(app.chart_limit_allowances(before), Some([None, None]));
+    app.harness_limits = vec![codex_available_limit_entry(82.0, 80.0, None, None)];
+    app.observe_usage_limits(before + time::Duration::minutes(2));
+    app.recent_tasks.push(usage());
+    app.observe_usage_limits(before + time::Duration::minutes(3));
+    assert_eq!(
+        app.chart_limit_allowances(before),
+        Some([Some(300.0), None])
+    );
+
+    let mut restarted = test_app(root.clone());
+    restarted.recent_tasks = app.recent_tasks;
+    let cached = restarted.current_limit_estimates([], boundary);
+    assert_eq!(cached[0].windows[0].full_limit_usd, 600.0);
+    assert_eq!(cached[0].windows[0].remaining_usd, 96.0);
+    restarted.harness_limits = vec![codex_available_limit_entry(82.0, 82.0, None, None)];
+    restarted.observe_usage_limits(boundary);
+    let fresh = restarted.current_limit_estimates([], boundary);
+    assert_eq!(fresh[0].windows[0].remaining_usd, 96.0);
+    assert_eq!(fresh[0].windows[1].full_limit_usd, 1200.0);
+    assert_eq!(fresh[0].windows[1].remaining_usd, 216.0);
+}
+
+fn running_limit_task(root: &Utf8Path, now: OffsetDateTime) -> RecentTask {
+    let mut task = completed_priced_limit_history_task(root, "wf", now, 10);
+    task.metadata.status = TaskStatus::Running;
+    let step = &mut task.metadata.steps[0];
+    step.status = StepStatus::Running;
+    step.completed_at = None;
+    let call = step.latest_harness_invocation.as_mut().unwrap();
+    call.started_at = now;
+    call.completed_at = None;
+    call.status = HarnessInvocationStatus::Running;
+    task
+}
+
+fn update_limit_task(task: &mut RecentTask, at: OffsetDateTime, tokens: u64) {
+    task.metadata.updated_at = at;
+    let step = &mut task.metadata.steps[0];
+    step.usage.tokens_read = tokens;
+    step.latest_harness_invocation.as_mut().unwrap().usage = step.usage;
+}
+
+fn publish_limit_dashboard(app: &mut TuiApp, tasks: Vec<RecentTask>) {
+    let generation = app.task_dashboard_projection.begin_refresh().unwrap();
+    app.handle_projection_message(
+        TuiProjectionMessage::TaskDashboard {
+            generation,
+            result: Ok(Box::new(TaskDashboardSnapshot {
+                tasks,
+                ..Default::default()
+            })),
+        },
+        None,
+    );
+}
+
+#[test]
+fn scheduler_limit_risk_waits_for_last_finished_task() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    app.harness_limits = vec![codex_available_limit_entry(80.0, 80.0, None, None)];
+    app.observe_usage_limits(now - time::Duration::MINUTE);
+    let task = completed_priced_limit_history_task(&root, "wf", now, 2);
+    app.runtime_tx = Some(test_channels().0);
+    app.pending_finishes.push(super::app::PendingFinish {
+        task_id: task.metadata.id,
+        status: Some(TaskStatus::Completed),
+        suppress_step_failure_dialog: false,
+    });
+    app.request_workflow_refresh(false);
+    app.harness_limits = vec![codex_available_limit_entry(82.0, 82.0, None, None)];
+    app.observe_usage_limits(now);
+    publish_limit_dashboard(&mut app, vec![task]);
+    assert_eq!(
+        app.chart_limit_allowances(now),
+        Some([Some(175.0), Some(175.0)])
+    );
+}
+
+fn check_delayed_limit_update(completed: bool) {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    let before = now - time::Duration::minutes(2);
+    let reading = now - time::Duration::MINUTE;
+    let mut task = running_limit_task(&root, before);
+    app.recent_tasks = vec![task.clone()];
+    app.harness_limits = vec![codex_available_limit_entry(80.0, 80.0, None, None)];
+    app.observe_usage_limits(before);
+    update_limit_task(&mut task, reading, 12_000_000);
+    app.recent_tasks = vec![task.clone()];
+    app.runtime_tx = Some(test_channels().0);
+    let key = insert_scheduler_task(&mut app, &task, super::scheduler::ActiveTaskPhase::Running);
+    app.harness_limits = vec![codex_available_limit_entry(82.0, 82.0, None, None)];
+    app.observe_usage_limits(reading);
+    assert_eq!(app.pending_limit_observations.len(), 2);
+    update_limit_task(&mut task, now, 14_000_000);
+    if completed {
+        task.metadata.status = TaskStatus::Completed;
+        let step = &mut task.metadata.steps[0];
+        step.status = StepStatus::Completed;
+        step.completed_at = Some(now);
+        let call = step.latest_harness_invocation.as_mut().unwrap();
+        call.status = HarnessInvocationStatus::Completed;
+        call.completed_at = Some(now);
+    }
+    publish_limit_dashboard(&mut app, vec![task]);
+    assert_eq!(
+        app.chart_limit_allowances(now),
+        Some([Some(175.0), Some(175.0)])
+    );
+    for window in &app.current_limit_estimates([], now)[0].windows {
+        assert_eq!(window.remaining_usd, 28.0);
+    }
+    app.active_tasks.remove(&key);
+    app.harness_limits = vec![codex_available_limit_entry(84.0, 84.0, None, None)];
+    app.observe_usage_limits(now);
+    for window in &app.current_limit_estimates([], now)[0].windows {
+        assert_eq!(window.full_limit_usd, 175.0);
+        assert_eq!(window.remaining_usd, 28.0);
+    }
+}
+
+#[test]
+fn scheduler_limit_risk_preserves_usage_when_invocation_finishes_after_reading() {
+    check_delayed_limit_update(true);
+}
+
+#[test]
+fn scheduler_limit_risk_deducts_running_usage_after_reading_once() {
+    check_delayed_limit_update(false);
+}
+
+#[test]
+fn scheduler_limit_risk_launch_during_pending_reading_keeps_later_spend_separate() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let at = time::macros::datetime!(2026-12-15 12:00 UTC);
+    let mut task = running_limit_task(&root, at);
+    for (minute, percent, tokens) in [(0, 80.0, 10), (1, 82.0, 12), (2, 84.0, 16)] {
+        let now = at + time::Duration::minutes(minute);
+        update_limit_task(&mut task, now, tokens * 1_000_000);
+        app.recent_tasks = vec![task.clone()];
+        if minute == 2 {
+            app.runtime_tx = Some(test_channels().0);
+            insert_scheduler_task(&mut app, &task, super::scheduler::ActiveTaskPhase::Running);
+        }
+        app.harness_limits = vec![codex_available_limit_entry(percent, percent, None, None)];
+        app.observe_usage_limits(now);
+    }
+    let later = at + time::Duration::minutes(3);
+    update_limit_task(&mut task, later, 18_000_000);
+    let cached = app.current_limit_estimates([LimitTask::new(&task.metadata, None)], later);
+    assert_eq!(cached[0].windows[0].remaining_usd, 21.0);
+    publish_limit_dashboard(&mut app, vec![task]);
+    let fresh = app.current_limit_estimates([], later);
+    assert_eq!(fresh[0].windows[0].full_limit_usd, 262.5);
+    assert_eq!(fresh[0].windows[0].remaining_usd, 38.5);
+}
+
+#[test]
+fn scheduler_limit_risk_running_usage_spans_five_hour_reset() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let reset = time::macros::datetime!(2026-12-15 12:00 UTC);
+    let before = reset - time::Duration::MINUTE;
+    let after = reset + time::Duration::MINUTE;
+    app.recent_tasks = vec![running_limit_task(&root, before)];
+    app.harness_limits = vec![codex_available_limit_entry(
+        99.0,
+        80.0,
+        Some(reset.unix_timestamp()),
+        None,
+    )];
+    app.observe_usage_limits(before);
+    let next = Some((reset + time::Duration::hours(5)).unix_timestamp());
+    app.harness_limits = vec![codex_available_limit_entry(0.0, 80.0, next, None)];
+    app.observe_usage_limits(reset);
+    update_limit_task(&mut app.recent_tasks[0], after, 12_000_000);
+    app.harness_limits = vec![codex_available_limit_entry(2.0, 82.0, next, None)];
+    app.observe_usage_limits(after);
+    assert_eq!(
+        app.chart_limit_allowances(after),
+        Some([Some(175.0), Some(175.0)])
+    );
+}
+
+#[test]
+fn scheduler_limit_risk_keeps_deductions_when_older_history_disappears() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    app.recent_tasks = vec![completed_priced_limit_history_task(&root, "old", now, 10)];
+    app.harness_limits = vec![codex_available_limit_entry(80.0, 80.0, None, None)];
+    app.observe_usage_limits(now);
+    app.recent_tasks
+        .push(completed_priced_limit_history_task(&root, "wf", now, 2));
+    app.harness_limits = vec![codex_available_limit_entry(82.0, 82.0, None, None)];
+    app.observe_usage_limits(now);
+    app.recent_tasks
+        .push(completed_priced_limit_history_task(&root, "wf", now, 4));
+    let remaining =
+        |app: &mut TuiApp| app.current_limit_estimates([], now)[0].windows[0].remaining_usd;
+    assert_eq!(remaining(&mut app), 24.5);
+    assert_eq!(remaining(&mut app), 24.5);
+    let mut restarted = test_app(root.clone());
+    assert_eq!(remaining(&mut restarted), 24.5);
+    app.recent_tasks.remove(0);
+    app.observe_usage_limits(now);
+    assert_eq!(remaining(&mut app), 24.5);
+    app.recent_tasks
+        .push(completed_priced_limit_history_task(&root, "wf", now, 2));
+    assert_eq!(remaining(&mut app), 21.0);
+}
+
+#[test]
+fn scheduler_limit_risk_delayed_dashboard_preserves_running_usage() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    let mut task = running_limit_task(&root, now);
+    app.recent_tasks = vec![task.clone()];
+    publish_usage_limits(
+        &mut app,
+        vec![codex_available_limit_entry(50.0, 0.0, None, None)],
+    );
+    update_limit_task(&mut task, now + time::Duration::MINUTE, 12_000_000);
+    let mut later = task.clone();
+    later.metadata.id = uuid::Uuid::new_v4();
+    later.metadata.steps[0]
+        .latest_harness_invocation
+        .as_mut()
+        .unwrap()
+        .started_at = task.metadata.updated_at + time::Duration::minutes(1);
+    later.metadata.updated_at = task.metadata.updated_at + time::Duration::minutes(1);
+    app.recent_tasks = vec![task.clone(), later];
+    publish_usage_limits(
+        &mut app,
+        vec![codex_available_limit_entry(52.0, 0.0, None, None)],
+    );
+    let measured = app.current_limit_estimates(
+        [LimitTask::new(&task.metadata, None)],
+        task.metadata.updated_at,
+    );
+    let window = &measured[0].windows[0];
+    assert_eq!(window.full_limit_usd, 175.0);
+    assert_eq!(window.remaining_usd, 84.0);
 }
 
 #[test]
@@ -28797,6 +29138,15 @@ fn scheduler_limit_risk_live_estimates_expire_and_failed_refresh_preserves_cache
     let mut app = test_app(root.clone());
     let now = OffsetDateTime::now_utc();
     let reset = now + time::Duration::HOUR;
+    publish_usage_limits(
+        &mut app,
+        vec![codex_available_limit_entry(
+            0.0,
+            0.0,
+            Some(reset.unix_timestamp()),
+            None,
+        )],
+    );
     app.recent_tasks = vec![completed_priced_limit_history_task(
         &root,
         "wf",
@@ -28833,7 +29183,7 @@ fn scheduler_limit_risk_live_estimates_expire_and_failed_refresh_preserves_cache
     );
     let cached = &app.current_limit_estimates([], reset)[0].windows[0];
     assert_eq!(cached.remaining_usd, weekly.remaining_usd);
-    assert_eq!(cached.cached_estimated_at, Some(weekly.estimated_at));
+    assert!(cached.cached_estimated_at.is_some());
     assert_eq!(
         load_usage_limit_estimate_snapshot(&root).0,
         app.usage_limit_estimate_snapshot
@@ -28860,8 +29210,6 @@ fn scheduler_limit_risk_valid_cache_prompts_before_live_refresh() {
         &root,
         &cached_codex_limit_snapshot(
             cached_at,
-            cached_at,
-            1.0,
             Some((now + time::Duration::hours(1)).unix_timestamp()),
         ),
     )
@@ -28921,11 +29269,8 @@ async fn scheduler_limit_risk_expired_cache_does_not_prompt() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();
     let cached_at = now - LimitWindowKind::FiveHour.duration() - time::Duration::minutes(1);
-    save_usage_limit_estimate_snapshot(
-        &root,
-        &cached_codex_limit_snapshot(cached_at, cached_at, 1.0, None),
-    )
-    .unwrap();
+    save_usage_limit_estimate_snapshot(&root, &cached_codex_limit_snapshot(cached_at, None))
+        .unwrap();
     let (mut app, app_tx, _) = test_app_with_channels(root.clone());
     app.max_active_tasks = 1;
     let history = (0..5)
@@ -28969,8 +29314,6 @@ async fn scheduler_limit_risk_live_estimates_override_cached_estimates() {
         &root,
         &cached_codex_limit_snapshot(
             cached_at,
-            cached_at,
-            1.0,
             Some((now + time::Duration::hours(1)).unix_timestamp()),
         ),
     )
@@ -29001,6 +29344,7 @@ async fn scheduler_limit_risk_live_estimates_override_cached_estimates() {
         "# Plan\nUpdate src/lib.rs",
     );
     write_resume_manifest(&candidate);
+    publish_zero_baseline(&mut app, &limits);
     app.recent_tasks = history;
     publish_usage_limits(&mut app, limits);
     app.recent_tasks.push(candidate.clone());
@@ -29046,6 +29390,7 @@ fn scheduler_limit_risk_repeated_passes_keep_first_prompt() {
         Some((now + time::Duration::hours(1)).unix_timestamp()),
         None,
     )];
+    publish_zero_baseline(&mut app, &limits);
     app.recent_tasks = history;
     publish_usage_limits(&mut app, limits);
     app.recent_tasks.push(candidate.clone());
@@ -29142,6 +29487,7 @@ fn scheduler_limit_risk_cancel_stops_queued_run() {
         Some((now + time::Duration::hours(1)).unix_timestamp()),
         None,
     )];
+    publish_zero_baseline(&mut app, &limits);
     app.recent_tasks = history;
     publish_usage_limits(&mut app, limits);
     app.recent_tasks.push(candidate.clone());
@@ -29215,6 +29561,7 @@ fn scheduler_limit_risk_pending_confirmation_blocks_later_queued_tasks() {
         Some((now + time::Duration::hours(1)).unix_timestamp()),
         None,
     )];
+    publish_zero_baseline(&mut app, &limits);
     app.recent_tasks = history;
     publish_usage_limits(&mut app, limits);
     app.recent_tasks.push(later.clone());
@@ -29281,6 +29628,7 @@ fn scheduler_limit_risk_waiting_state_renders_in_ui() {
         Some((now + time::Duration::hours(1)).unix_timestamp()),
         None,
     )];
+    publish_zero_baseline(&mut app, &limits);
     app.recent_tasks = history;
     publish_usage_limits(&mut app, limits);
     app.recent_tasks.push(candidate.clone());
@@ -39970,13 +40318,42 @@ fn charts_limit_estimates_are_global_dollar_only_kpis() {
         1,
     );
     run.metadata.steps[0].id = "implement".to_owned();
-    app.recent_tasks = vec![run];
     let limits = vec![codex_available_limit_entry(
         50.0,
         25.0,
         Some((now + time::Duration::hours(1)).unix_timestamp()),
         Some((now + time::Duration::days(2)).unix_timestamp()),
     )];
+    publish_zero_baseline(&mut app, &limits);
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 150, 56);
+            assert!(
+                text.contains("Limits  Codex 5h collecting data wk collecting data"),
+                "{text}"
+            );
+        }
+    }
+    app.recent_tasks = vec![run];
+    let mut partial = limits.clone();
+    let HarnessLimitStatus::CodexUsage(details) = &mut partial[0].status else {
+        unreachable!()
+    };
+    details
+        .windows
+        .retain(|window| window.duration_mins == CODEX_FIVE_HOUR_WINDOW_MINS);
+    publish_usage_limits(&mut app, partial);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 150, 56);
+        assert!(
+            text.contains("Limits  Codex 5h ~$3.50 wk collecting data"),
+            "{text}"
+        );
+    }
     publish_usage_limits(&mut app, limits);
     app.recent_tasks
         .push(completed_priced_limit_history_task(&root, "later", now, 1));
@@ -39987,6 +40364,7 @@ fn charts_limit_estimates_are_global_dollar_only_kpis() {
     app.refresh_chart_cache();
     app.open_core_tab(MainView::Charts);
 
+    let _guard = super::guarded_fs::forbid_io();
     let buffer = render_to_buffer(&mut app, 150, 56);
     let row = row_containing(&buffer, "Limits  Codex").expect("limits KPI row");
     let row_text = buffer_row_text(&buffer, row, 0, 150);
@@ -66498,6 +66876,18 @@ fn completed_priced_limit_history_task(
     run
 }
 
+fn publish_zero_baseline(app: &mut TuiApp, limits: &[HarnessLimitEntry]) {
+    let mut baseline = limits.to_vec();
+    for entry in &mut baseline {
+        if let HarnessLimitStatus::CodexUsage(details) = &mut entry.status {
+            for window in &mut details.windows {
+                window.used_percent = 0.0;
+            }
+        }
+    }
+    publish_usage_limits(app, baseline);
+}
+
 fn publish_usage_limits(app: &mut TuiApp, limits: Vec<HarnessLimitEntry>) {
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
         app.harness_limits_generation,
@@ -66527,27 +66917,18 @@ fn codex_available_limit_entry(
 }
 
 fn cached_codex_limit_snapshot(
-    updated_at: OffsetDateTime,
     estimated_at: OffsetDateTime,
-    remaining_usd: f64,
-    five_hour_resets_at_epoch_secs: Option<i64>,
+    reset: Option<i64>,
 ) -> UsageLimitEstimateSnapshot {
-    UsageLimitEstimateSnapshot::from_estimates(
-        updated_at,
-        &[LimitDollarEstimate {
-            harness: HarnessKind::Codex,
-            windows: vec![LimitWindowDollarEstimate {
-                kind: LimitWindowKind::FiveHour,
-                full_limit_usd: 100.0,
-                remaining_usd,
-                used_percent: 99.0,
-                resets_at_epoch_secs: five_hour_resets_at_epoch_secs,
-                estimated_at,
-                repriced_spend: Vec::new(),
-                cached_estimated_at: None,
-            }],
-        }],
+    let (_temp, root) = temp_root();
+    let run = completed_priced_limit_history_task(&root, "cached", estimated_at, 28);
+    measured_limits(
+        &limit_task_metadata(&[run], []),
+        &[],
+        &[codex_available_limit_entry(98.0, 0.0, reset, None)],
+        estimated_at,
     )
+    .0
 }
 
 pub(super) fn dashboard_harness_invocation_audit(

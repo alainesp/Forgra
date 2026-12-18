@@ -161,7 +161,8 @@ impl LimitWindowKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct LimitWindowObservation {
     pub(super) kind: LimitWindowKind,
     pub(super) used_percent: f64,
@@ -175,9 +176,6 @@ pub(super) struct LimitWindowDollarEstimate {
     pub(super) full_limit_usd: f64,
     pub(super) remaining_usd: f64,
     pub(super) used_percent: f64,
-    pub(super) resets_at_epoch_secs: Option<i64>,
-    pub(super) estimated_at: OffsetDateTime,
-    pub(super) repriced_spend: Vec<(OffsetDateTime, f64)>,
     pub(super) cached_estimated_at: Option<OffsetDateTime>,
 }
 
@@ -274,6 +272,42 @@ impl ForecastCalls {
 pub(super) struct LimitTask<'a> {
     metadata: &'a TaskMetadata,
     prior_calls: Option<&'a ForecastCalls>,
+    running_at_reading: &'a [StepTaskMetadata],
+}
+
+pub(super) struct RunningLimitSteps(BTreeMap<Uuid, Vec<StepTaskMetadata>>);
+
+impl RunningLimitSteps {
+    pub(super) fn capture(tasks: &[RecentTask], now: OffsetDateTime) -> Self {
+        // Usage is cumulative and has no per-request timestamps. Keep only
+        // in-flight steps so a later dashboard cannot rewrite this sample.
+        let mut running = BTreeMap::<_, Vec<_>>::new();
+        for task in tasks {
+            for step in &task.metadata.steps {
+                if step.status == StepStatus::Running
+                    && step_harness_kind(step) == Some(HarnessKind::Codex)
+                    && step
+                        .latest_harness_invocation
+                        .as_ref()
+                        .map(|call| call.started_at)
+                        .or(step.started_at)
+                        .is_none_or(|start| start <= now)
+                {
+                    running
+                        .entry(task.metadata.id)
+                        .or_default()
+                        .push(step.clone());
+                }
+            }
+        }
+        Self(running)
+    }
+
+    pub(super) fn attach<'a>(&'a self, tasks: &mut [LimitTask<'a>]) {
+        for task in tasks {
+            task.running_at_reading = self.0.get(&task.metadata.id).map_or(&[], Vec::as_slice);
+        }
+    }
 }
 
 impl<'a> LimitTask<'a> {
@@ -281,6 +315,7 @@ impl<'a> LimitTask<'a> {
         Self {
             metadata,
             prior_calls,
+            running_at_reading: &[],
         }
     }
 
@@ -321,14 +356,39 @@ impl<'a> LimitTask<'a> {
                 }
             }
         }
+        let latest = step.latest_harness_invocation.as_ref();
+        let completed = latest
+            .and_then(|call| call.completed_at)
+            .or(step.completed_at);
+        let mut timestamp = completed.unwrap_or(self.metadata.updated_at);
+        let mut step = step;
+        if let CostScope::Window(start, end) = scope {
+            if timestamp > end {
+                // Completion and running updates can both arrive after the
+                // reading. Use the saved usage only for the same invocation.
+                let invocation = |step: &StepTaskMetadata| {
+                    step.latest_harness_invocation
+                        .as_ref()
+                        .map(|call| (call.attempt, call.invocation_index))
+                };
+                let Some(saved) = self
+                    .running_at_reading
+                    .iter()
+                    .find(|saved| saved.id == step.id && invocation(saved) == invocation(step))
+                else {
+                    return total;
+                };
+                step = saved;
+                timestamp = end;
+            } else if completed.is_none() && step.status == StepStatus::Running {
+                // A call spanning a reset carries its cumulative usage into
+                // the new baseline, even before its first post-reset update.
+                timestamp = timestamp.max(start);
+            }
+        }
         if step_harness_kind(step) != Some(harness) {
             return total;
         }
-        let latest = step.latest_harness_invocation.as_ref();
-        let timestamp = latest
-            .and_then(|call| call.completed_at)
-            .or(step.completed_at)
-            .unwrap_or(self.metadata.updated_at);
         let included = match latest {
             Some(call) => scope.includes(timestamp, call.attempt, call.status),
             None => scope.includes(timestamp, 1, HarnessInvocationStatus::Completed),
@@ -411,42 +471,6 @@ pub(super) fn limit_task_metadata<'a>(
     )
 }
 
-pub(super) fn estimate_limit_dollars(
-    tasks: &[LimitTask<'_>],
-    interactive_sessions: &[InteractiveSessionRecord],
-    limits: &[HarnessLimitEntry],
-    now: OffsetDateTime,
-) -> Vec<LimitDollarEstimate> {
-    limits
-        .iter()
-        .filter_map(|entry| {
-            let HarnessLimitStatus::CodexUsage(limits) = &entry.status else {
-                return None;
-            };
-            let harness = entry.harness.real_kind();
-            let windows = [LimitWindowKind::FiveHour, LimitWindowKind::Weekly]
-                .into_iter()
-                .filter_map(|kind| {
-                    let window = kind.reading(limits)?;
-                    limit_window_dollar_estimate(
-                        tasks,
-                        interactive_sessions,
-                        harness,
-                        LimitWindowObservation {
-                            kind,
-                            used_percent: window.used_percent,
-                            resets_at_epoch_secs: window.resets_at_epoch_secs,
-                            observed_at: now,
-                        },
-                        PricingPeriod::at(now),
-                    )
-                })
-                .collect::<Vec<_>>();
-            (!windows.is_empty()).then_some(LimitDollarEstimate { harness, windows })
-        })
-        .collect()
-}
-
 pub(super) fn assess_limit_risk(
     tasks: &[LimitTask<'_>],
     limit_estimates: &[LimitDollarEstimate],
@@ -519,65 +543,15 @@ fn cached_usage_snapshot_provenance(estimated_at: OffsetDateTime) -> String {
     )
 }
 
-pub(super) fn limit_window_dollar_estimate(
-    tasks: &[LimitTask<'_>],
-    interactive_sessions: &[InteractiveSessionRecord],
-    harness: HarnessKind,
-    observation: LimitWindowObservation,
-    period: PricingPeriod,
-) -> Option<LimitWindowDollarEstimate> {
-    let LimitWindowObservation {
-        kind,
-        used_percent,
-        resets_at_epoch_secs,
-        observed_at,
-    } = observation;
-    if !used_percent.is_finite() || used_percent <= 0.0 {
-        return None;
-    }
-    if observation.expiry() <= observed_at {
-        return None;
-    }
-    let known_cost_usd =
-        observation.spend(tasks, interactive_sessions, harness, observed_at, period);
-    let (full_limit_usd, remaining_usd) = observation.allowance(known_cost_usd)?;
-    // Freeze the same tokens at every rate that can take effect before reset.
-    // Running steps and chat turns may have changed by the time rates change.
-    let repriced_spend = PricingPeriod::CHANGES
-        .iter()
-        .copied()
-        .filter(|&(start, _)| observed_at < start && start < observation.expiry())
-        .map(|(start, rates)| {
-            let spend = observation.spend(tasks, interactive_sessions, harness, observed_at, rates);
-            (start, spend)
-        })
-        .collect();
-    Some(LimitWindowDollarEstimate {
-        kind,
-        full_limit_usd,
-        remaining_usd,
-        used_percent,
-        resets_at_epoch_secs,
-        estimated_at: observed_at,
-        repriced_spend,
-        cached_estimated_at: None,
-    })
-}
-
 impl LimitWindowObservation {
-    pub(super) fn allowance(self, spend: f64) -> Option<(f64, f64)> {
-        let full = spend / (self.used_percent / 100.0);
-        (full.is_finite() && full > 0.0).then_some((full, (full - spend).max(0.0)))
-    }
-
-    fn reset_at(self) -> Option<OffsetDateTime> {
+    pub(super) fn reset_at(self) -> Option<OffsetDateTime> {
         self.resets_at_epoch_secs
             .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
     }
 
     pub(super) fn expiry(self) -> OffsetDateTime {
         self.reset_at()
-            .unwrap_or_else(|| self.observed_at + self.kind.duration())
+            .unwrap_or_else(|| self.observed_at.saturating_add(self.kind.duration()))
     }
 
     pub(super) fn spend(
@@ -593,9 +567,9 @@ impl LimitWindowObservation {
         let duration = self.kind.duration();
         let start = self
             .reset_at()
-            .map(|reset| reset - duration)
+            .map(|reset| reset.saturating_sub(duration))
             .filter(|start| *start <= self.observed_at)
-            .unwrap_or(self.observed_at - duration);
+            .unwrap_or_else(|| self.observed_at.saturating_sub(duration));
         let workflow_cost = tasks
             .iter()
             .flat_map(|task| {
@@ -1081,14 +1055,13 @@ mod tests {
         );
         active.steps[0].completed_at = Some(at - time::Duration::minutes(290));
         let recent = [recent(active.clone())];
-        let estimates = estimate_limit_dollars(
+        let (mut snapshot, estimates) = measured_limits(
             &limit_task_metadata(&recent, []),
             &[],
             &[codex_limit(80.0, 0.0, None, None)],
             at,
         );
-        let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &estimates);
-        let restored: UsageLimitEstimateSnapshot =
+        let mut restored: UsageLimitEstimateSnapshot =
             serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         assert_close(estimates[0].windows[0].remaining_usd, 20.0);
 
@@ -1108,14 +1081,14 @@ mod tests {
             vec![turn],
         )];
         let tasks = limit_task_metadata(&recent, [&active, &recent[0].metadata]);
-        for source in [&snapshot, &restored, &restored] {
+        for source in [&mut snapshot, &mut restored] {
             let window = &source.valid_estimates(&tasks, &sessions, later)[0].windows[0];
             assert_close(window.full_limit_usd, 100.0);
             assert_close(window.remaining_usd, 16.0);
             assert_close(window.used_percent, 80.0);
         }
         let missing = restored.valid_estimates(&[], &sessions, later);
-        assert_close(missing[0].windows[0].remaining_usd, 20.0);
+        assert_close(missing[0].windows[0].remaining_usd, 16.0);
         let expiry = at + time::Duration::hours(5);
         assert!(
             restored
@@ -1134,13 +1107,12 @@ mod tests {
             at,
             vec![dollar_step("plan", 90, StepStatus::Failed)],
         );
-        let estimates = estimate_limit_dollars(
+        let (mut snapshot, estimates) = measured_limits(
             &[LimitTask::new(&spend, None)],
             &[],
             &[codex_limit(95.0, 90.0, Some(reset.unix_timestamp()), None)],
             at,
         );
-        let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &estimates);
         let runs = history(at, [10; 5]);
         let candidate = TaskCostForecastInput::with_defaults(metadata(
             "wf",
@@ -1163,7 +1135,7 @@ mod tests {
         assert_close(warning.candidate_upper_usd, 10.0);
         limits[0].windows[0].remaining_usd += 0.001;
         assert!(risk(&limits, reset).is_none());
-        let already_reset = estimate_limit_dollars(
+        let (_, already_reset) = measured_limits(
             &[LimitTask::new(&spend, None)],
             &[],
             &[codex_limit(95.0, 90.0, Some(reset.unix_timestamp()), None)],
@@ -1389,7 +1361,7 @@ mod tests {
             now,
             vec![dollar_step("plan", 10, StepStatus::WaitingForUser)],
         ));
-        let limits = estimate_limit_dollars(
+        let (_, limits) = measured_limits(
             &[candidate.limit_task()],
             &[],
             &[codex_limit(50.0, 0.0, None, None)],
@@ -1456,13 +1428,12 @@ mod tests {
             boundary,
             vec![turn, later_turn],
         )];
-        let fresh = estimate_limit_dollars(
+        let (mut snapshot, fresh) = measured_limits(
             &[],
             &sessions,
             &[codex_limit(50.0, 0.0, None, None)],
             observed_at,
         );
-        let snapshot = UsageLimitEstimateSnapshot::from_estimates(observed_at, &fresh);
         assert_close(fresh[0].windows[0].full_limit_usd, 12.0);
 
         let repriced = snapshot.valid_estimates(&[], &sessions, boundary);
@@ -1495,20 +1466,19 @@ mod tests {
             at,
             vec![turn],
         )];
-        let fresh = estimate_limit_dollars(
+        let (mut snapshot, fresh) = measured_limits(
             &[LimitTask::new(&task, None)],
             &sessions,
             &[codex_limit(25.0, 0.0, None, None)],
             at,
         );
         assert_close(fresh[0].windows[0].full_limit_usd, 48.0);
-        let snapshot = UsageLimitEstimateSnapshot::from_estimates(at, &fresh);
-        let restored: UsageLimitEstimateSnapshot =
+        let mut restored: UsageLimitEstimateSnapshot =
             serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         task.updated_at = boundary;
         task.steps[0].usage.tokens_read = 2_000_000;
         sessions[0].turns[0].usage.tokens_read = 3_000_000;
-        for source in [&snapshot, &restored] {
+        for source in [&mut snapshot, &mut restored] {
             let estimates =
                 source.valid_estimates(&[LimitTask::new(&task, None)], &sessions, boundary);
             let window = &estimates[0].windows[0];
@@ -1534,7 +1504,7 @@ mod tests {
             vec![inside, failed_inside, outside],
         ))];
 
-        let estimates = estimate_limit_dollars(
+        let (_, estimates) = measured_limits(
             &limit_task_metadata(&tasks, []),
             &[],
             &[codex_limit(12.5, 25.0, Some(reset), None)],
@@ -1597,7 +1567,7 @@ mod tests {
                 )],
             )];
 
-            let estimates = estimate_limit_dollars(
+            let (_, estimates) = measured_limits(
                 &limit_task_metadata(&tasks, []),
                 &sessions,
                 &[codex_limit(50.0, 0.0, Some(reset), None)],
@@ -1644,7 +1614,7 @@ mod tests {
             ],
         )];
 
-        let estimates = estimate_limit_dollars(
+        let (_, estimates) = measured_limits(
             &[],
             &sessions,
             &[codex_limit(50.0, 0.0, Some(reset), None)],
@@ -1854,7 +1824,7 @@ mod tests {
             None,
         )];
         let tasks = limit_task_metadata(&tasks, []);
-        let limit_estimates = estimate_limit_dollars(&tasks, &[], &limits, now);
+        let (_, limit_estimates) = measured_limits(&tasks, &[], &limits, now);
 
         let risk = assess_limit_risk(
             &tasks,
@@ -1891,7 +1861,7 @@ mod tests {
             None,
         )];
         let tasks = limit_task_metadata(&tasks, []);
-        let limit_estimates = estimate_limit_dollars(&tasks, &[], &limits, now);
+        let (_, limit_estimates) = measured_limits(&tasks, &[], &limits, now);
 
         let codex_graph_step = Step::harness::<crate::workflows::types::GateResult>(
             "plan",

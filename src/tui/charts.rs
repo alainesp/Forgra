@@ -1405,7 +1405,7 @@ impl TuiApp {
             .cached_aggregation()
             .cloned()
             .unwrap_or_default();
-        let limit_estimates = self.current_limit_estimates([], now);
+        let limit_estimates = self.chart_limit_allowances(now);
         let source_loc = self.charts.source_loc_status();
 
         let chunks = Layout::default()
@@ -1434,7 +1434,7 @@ impl TuiApp {
             pane_focused,
             &aggregation,
         );
-        self.render_charts_kpis(frame, chunks[1], &aggregation, source_loc, &limit_estimates);
+        self.render_charts_kpis(frame, chunks[1], &aggregation, source_loc, limit_estimates);
         self.render_charts_quality_metrics(frame, chunks[2], &aggregation, source_loc);
         self.render_charts_cost_histogram(frame, chunks[3], &aggregation);
         self.render_charts_step_cost_time(frame, chunks[4], &aggregation);
@@ -1519,7 +1519,7 @@ impl TuiApp {
         area: Rect,
         aggregation: &ChartsAggregation,
         source_loc: SourceLocStatus,
-        limit_estimates: &[LimitDollarEstimate],
+        limit_estimates: Option<[Option<f64>; 2]>,
     ) {
         let totals = &aggregation.totals;
         let mut lines = vec![
@@ -2198,42 +2198,18 @@ fn visible_chart_rows(area: Rect, chrome_rows: u16) -> usize {
 }
 
 fn limit_estimates_kpi_line(
-    estimates: &[LimitDollarEstimate],
+    estimates: Option<[Option<f64>; 2]>,
     palette: ThemePalette,
 ) -> Option<Line<'static>> {
-    let estimates = estimates
-        .iter()
-        .filter_map(|estimate| {
-            let mut parts = Vec::new();
-            for window in &estimate.windows {
-                parts.push(format!(
-                    "{} {}",
-                    chart_limit_window_label(window.kind),
-                    format_tilde_usd(window.full_limit_usd)
-                ));
-            }
-            (!parts.is_empty()).then(|| {
-                format!(
-                    "{} {}",
-                    harness_limit_display_name(estimate.harness),
-                    parts.join(" ")
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    (!estimates.is_empty()).then(|| {
-        Line::from(Span::styled(
-            format!("Limits  {}", estimates.join("; ")),
-            Style::default().fg(palette.accent),
-        ))
-    })
-}
-
-fn chart_limit_window_label(kind: LimitWindowKind) -> &'static str {
-    match kind {
-        LimitWindowKind::FiveHour => "5h",
-        LimitWindowKind::Weekly => "wk",
-    }
+    let [five_hour, weekly] = estimates?.map(|amount| {
+        amount
+            .map(format_tilde_usd)
+            .unwrap_or_else(|| "collecting data".to_owned())
+    });
+    Some(Line::from(Span::styled(
+        format!("Limits  Codex 5h {five_hour} wk {weekly}"),
+        Style::default().fg(palette.accent),
+    )))
 }
 
 fn format_tilde_usd(usd: f64) -> String {

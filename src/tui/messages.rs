@@ -116,7 +116,10 @@ pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
     HarnessLimits(u64, HarnessLimitsRefresh),
     AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
-    BankedResetOutcome(String),
+    BankedResetOutcome {
+        message: String,
+        applied: bool,
+    },
     Project {
         request_id: u64,
         result: Box<ProjectRefreshResult>,
@@ -841,7 +844,10 @@ impl TuiApp {
                     .finish(result, OffsetDateTime::now_utc().unix_timestamp());
                 self.sync_provider_readiness();
             }
-            TuiRefreshMessage::BankedResetOutcome(message) => {
+            TuiRefreshMessage::BankedResetOutcome { message, applied } => {
+                if applied {
+                    self.reset_codex_estimates();
+                }
                 self.banked_reset_message = Some(message)
             }
             TuiRefreshMessage::HarnessLimits(generation, refresh) => {
@@ -850,6 +856,7 @@ impl TuiApp {
                 }
                 self.harness_limits_pending = false;
                 let Some(entries) = refresh.entries else {
+                    self.fresh_limit_windows.clear();
                     return;
                 };
                 // A configured-role refresh may have started before Codex became relevant.
@@ -859,19 +866,7 @@ impl TuiApp {
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
                 self.harness_limits_warning = refresh.warning;
-                if self
-                    .harness_limits
-                    .iter()
-                    .any(|entry| matches!(entry.status, HarnessLimitStatus::CodexUsage(_)))
-                {
-                    self.pending_limit_observation =
-                        Some((OffsetDateTime::now_utc(), self.harness_limits.clone()));
-                    if self.runtime_tx.is_some() && !self.active_tasks.is_empty() {
-                        self.request_workflow_refresh(false);
-                    } else {
-                        self.apply_pending_limit_observation();
-                    }
-                }
+                self.observe_usage_limits(OffsetDateTime::now_utc());
             }
             TuiRefreshMessage::Project { request_id, result } => {
                 self.handle_project_refresh_finished(request_id, *result);

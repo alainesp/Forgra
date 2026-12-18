@@ -115,10 +115,20 @@ impl AcpDialog {
         read_only: bool,
         cwd: &Utf8Path,
     ) -> Result<Option<Self>> {
-        let p = &msg["params"];
+        let mut p = msg["params"].clone();
         let label = provider.display_name();
         let (question, automatic) = match msg["method"].as_str() {
             Some("session/request_permission") => {
+                if provider == Provider::OpenCode
+                    && read_only
+                    && p["toolCall"]["kind"] == "execute"
+                    && let Some(choices) = p.get_mut("options").and_then(Value::as_array_mut)
+                {
+                    // A persistent grant would let later commands skip review.
+                    choices.retain(|v| {
+                        matches!(v["kind"].as_str(), Some("allow_once" | "reject_once"))
+                    });
+                }
                 let choices = p["options"].as_array().map_or(&[][..], Vec::as_slice);
                 let tool = &p["toolCall"];
                 let mut ids = std::collections::BTreeSet::new();
@@ -210,7 +220,7 @@ impl AcpDialog {
             opencode: provider == Provider::OpenCode,
             draft: None,
             id: msg["id"].clone(),
-            params: p.clone(),
+            params: p,
             question,
             automatic,
         }))
@@ -742,14 +752,22 @@ fn permission_response(
             .map(selected)
     };
     let decline = || select("reject_once").unwrap_or_else(cancelled);
-    if provider == Provider::OpenCode
-        && read_only
-        && matches!(
-            tool["kind"].as_str(),
-            Some("edit" | "delete" | "move" | "execute")
-        )
-    {
-        return Some(decline());
+    if provider == Provider::OpenCode && read_only {
+        match tool["kind"].as_str() {
+            Some("edit" | "delete" | "move") => return Some(decline()),
+            Some("execute") => {
+                // Full Access cannot grant arbitrary commands in a read-only turn.
+                return match opencode::read_only_shell_decision(tool, cwd) {
+                    Some(false) => Some(decline()),
+                    Some(true) if policy != ApprovalPolicy::AskUser => {
+                        Some(select("allow_once").unwrap_or_else(decline))
+                    }
+                    _ => None,
+                };
+            }
+            _ if tool["name"] == "shell" => return Some(decline()),
+            _ => {}
+        }
     }
     if policy == ApprovalPolicy::FullAccess {
         return Some(

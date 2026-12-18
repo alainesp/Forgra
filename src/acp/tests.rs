@@ -2647,6 +2647,79 @@ fn launch_flags_follow_approval_policy_and_read_only_intent() {
 }
 
 #[test]
+fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let request = |policy, kind: &str, raw: Value| {
+        let options = HarnessOptions {
+            approval_policy: Some(policy),
+            ..Default::default()
+        };
+        let msg = json!({
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"kind":kind, "name":"shell", "title":"git diff", "rawInput":raw},
+                "options":[
+                    {"kind":"allow_once","optionId":"once","name":"Allow once"},
+                    {"kind":"allow_always","optionId":"always","name":"Always allow"},
+                    {"kind":"reject_once","optionId":"reject","name":"Reject"}
+                ]
+            }
+        });
+        AcpDialog::new_for(Provider::OpenCode, &msg, &options, true, &root)
+            .unwrap()
+            .unwrap()
+    };
+    let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+    for policy in [ApprovalPolicy::Auto, ApprovalPolicy::FullAccess] {
+        for command in [
+            "git diff",
+            "git diff --cached",
+            "git diff HEAD",
+            "git diff --stat -- .",
+            "git status --short",
+            "pwd",
+        ] {
+            let dialog = request(policy, "execute", json!({"command":command, "cwd":root}));
+            assert_eq!(dialog.automatic, selected("once"), "{command}");
+        }
+        for raw in [
+            json!({"command":"git diff", "cwd":"../other"}),
+            json!({"command":"git diff", "workdir":"other"}),
+            json!({"command":"git reset --hard"}),
+            json!({"command":"git diff", "CommandLine":"git add ."}),
+            json!({}),
+        ] {
+            assert_eq!(
+                request(policy, "execute", raw).automatic,
+                selected("reject")
+            );
+        }
+        for raw in [
+            json!({"command":"git diff --output=patch"}),
+            json!({"command":"git diff && git add ."}),
+            json!({"command":"./git status"}),
+            json!({"command":"cargo check"}),
+        ] {
+            assert_eq!(request(policy, "execute", raw).automatic, None);
+        }
+        for kind in ["edit", "delete", "move"] {
+            assert_eq!(
+                request(policy, kind, json!({})).automatic,
+                selected("reject")
+            );
+        }
+    }
+    let ask = request(
+        ApprovalPolicy::AskUser,
+        "execute",
+        json!({"command":"git diff"}),
+    );
+    assert_eq!(ask.automatic, None);
+    assert_eq!(ask.question.options.len(), 2);
+    assert_eq!(Some(ask.reply_permission(1).unwrap()), selected("reject"));
+}
+
+#[test]
 fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let tool = json!({"kind":"execute", "rawInput":{"command":"git status --short"}});

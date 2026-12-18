@@ -10,7 +10,6 @@ const OPENCODE_FORBIDDEN_ACTIONS: &[&str] = &[
     "edit",
     "write",
     "patch",
-    "shell",
     "task",
     "subagent",
     "external_directory",
@@ -74,6 +73,7 @@ pub(crate) fn antigravity_command_args(full_access: bool, sandbox: bool) -> Vec<
 
 fn opencode_readonly_permissions() -> Value {
     let mut rules = vec![json!({"action":"*","resource":"*","effect":"deny"})];
+    rules.push(json!({"action":"shell","resource":"*","effect":"ask"}));
     for action in OPENCODE_ALLOWED_ACTIONS {
         rules.push(json!({"action":action,"resource":"*","effect":"allow"}));
     }
@@ -87,7 +87,7 @@ fn opencode_readonly_config_content() -> String {
         "agents": {
             OPENCODE_READONLY_AGENT: {
                 "mode": "primary",
-                "description": "Forgra read-only agent. Inspects files and searches without changing the workspace.",
+                "description": "Forgra read-only agent. Use inspection commands such as git diff and git status. Leave the workspace unchanged.",
                 "permissions": permissions,
             }
         }
@@ -196,14 +196,13 @@ fn rules_permissions(rules: &[Value]) -> Result<Vec<(&str, &str, &str)>> {
         .collect()
 }
 
-fn action_is_denied(rules: &[(&str, &str, &str)], action: &str) -> bool {
-    // Later rules win. A partial allow or ask can still apply until a
-    // later denial covers every resource.
+fn action_requires_effect(rules: &[(&str, &str, &str)], action: &str, required: &str) -> bool {
+    // Later rules win. Check for exceptions until a rule covers every resource.
     for &(rule_action, resource, effect) in rules.iter().rev() {
         if !wildcard_match(rule_action, action) {
             continue;
         }
-        if effect != "deny" {
+        if effect != required {
             return false;
         }
         if universal_pattern(resource) {
@@ -262,10 +261,14 @@ fn validate_opencode_agents_output(text: &str) -> Result<()> {
     let rules = rules_permissions(raw_rules)?;
     for action in OPENCODE_FORBIDDEN_ACTIONS {
         ensure!(
-            action_is_denied(&rules, action),
+            action_requires_effect(&rules, action, "deny"),
             "OpenCode read-only agent '{OPENCODE_READONLY_AGENT}' can permit '{action}'; stop before submitting"
         );
     }
+    ensure!(
+        action_requires_effect(&rules, "shell", "ask"),
+        "OpenCode read-only agent '{OPENCODE_READONLY_AGENT}' must request permission for every shell command; stop before submitting"
+    );
     for action in OPENCODE_ALLOWED_ACTIONS {
         let resource = match *action {
             "read" | "grep" | "glob" => "sample.txt",
@@ -342,6 +345,9 @@ mod tests {
 
         for (action, effect, expected) in [
             ("shell", "allow", "shell"),
+            ("shell", "deny", "shell"),
+            ("edit", "allow", "edit"),
+            ("external_directory", "ask", "external_directory"),
             ("read", "deny", "does not permit 'read'"),
         ] {
             let mut agents = valid_agents();
@@ -355,14 +361,18 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_actions_need_a_complete_denial_after_any_exception() {
+    fn read_only_rules_need_complete_coverage_after_any_exception() {
         let mut rules = vec![("*", "*", "deny"), ("sh*", "git *", "ask")];
-        assert!(!action_is_denied(&rules, "shell"));
-        rules.push(("shell", "git status", "deny"));
-        assert!(!action_is_denied(&rules, "shell"));
-        rules.push(("shell", "*", "deny"));
-        assert!(action_is_denied(&rules, "shell"));
-        assert!(!action_is_denied(&[], "shell"));
+        assert!(!action_requires_effect(&rules, "shell", "ask"));
+        rules.push(("shell", "*", "ask"));
+        assert!(action_requires_effect(&rules, "shell", "ask"));
+        rules.push(("sh*", "git *", "allow"));
+        assert!(!action_requires_effect(&rules, "shell", "ask"));
+        rules.push(("ed*", "src/*", "ask"));
+        assert!(!action_requires_effect(&rules, "edit", "deny"));
+        rules.push(("edit", "*", "deny"));
+        assert!(action_requires_effect(&rules, "edit", "deny"));
+        assert!(!action_requires_effect(&[], "edit", "deny"));
     }
 
     #[test]

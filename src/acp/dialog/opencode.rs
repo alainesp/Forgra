@@ -1,5 +1,58 @@
 use super::*;
 
+pub(super) fn read_only_shell_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
+    let raw = &tool["rawInput"];
+    let Some(command) = action_input(raw, &["command", "CommandLine"], |a, b| a == b) else {
+        return Some(false);
+    };
+    if tool.get("name").is_some_and(|name| name != "shell")
+        || ["cwd", "Cwd", "workdir"].iter().any(|key| {
+            raw.get(key).is_some_and(|dir| {
+                !dir.as_str()
+                    .is_some_and(|dir| same_path_in_cwd(cwd, dir, "."))
+            })
+        })
+    {
+        return Some(false);
+    }
+
+    // The shared Auto policy requires explicit paths for diffs. OpenCode's
+    // read-only agent can already read the worktree and needs the whole diff.
+    let mut words = command.strip_suffix(" -- .").unwrap_or(command).split(' ');
+    if words.next() == Some("git")
+        && words.next() == Some("diff")
+        && words.all(|word| {
+            matches!(
+                word,
+                "HEAD"
+                    | "--cached"
+                    | "--staged"
+                    | "--stat"
+                    | "--name-only"
+                    | "--name-status"
+                    | "--no-color"
+                    | "--patch"
+                    | "-p"
+            )
+        })
+    {
+        return Some(true);
+    }
+    // The shared classifier compares executable basenames. Don't automatically
+    // run a workspace-supplied executable just because its name matches.
+    let decision = auto_permission_decision(tool, cwd);
+    if decision == Some(true)
+        && !command
+            .split_whitespace()
+            .next()?
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    decision
+}
+
 impl AcpDialog {
     pub(crate) fn bind_form(
         &mut self,

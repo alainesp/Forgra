@@ -780,6 +780,671 @@ fn explain_saved_questions_require_safe_provider_metadata() {
     }
 }
 
+fn show_live_acp_question(
+    app: &mut TuiApp,
+    kind: HarnessQuestionKind,
+    prompt: &str,
+    choices: &[&str],
+) -> (TaskKey, String, mpsc::UnboundedReceiver<HarnessLiveAnswer>) {
+    let (task_key, _) = seed_active_task_tab(app, "test");
+    let (answer_tx, answer_rx) = mpsc::unbounded_channel();
+    let mut question = prompt.to_owned();
+    let token = crate::acp::tag_question_request(&mut question);
+    let options = choices
+        .iter()
+        .map(|label| UserQuestionOption {
+            label: (*label).into(),
+            ..Default::default()
+        })
+        .collect();
+    seed_live_harness_question(
+        app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        answer_tx,
+        HarnessUserQuestion {
+            explain: None,
+            question,
+            kind,
+            options,
+        },
+    );
+    (task_key, token, answer_rx)
+}
+
+fn open_acp_chat(app: &mut TuiApp, root: &Utf8Path, harness: InteractiveHarness) -> u64 {
+    clear_startup_tab(app);
+    let mut tab = codex_session_stub("ACP chat");
+    tab.harness = harness;
+    tab.cwd = root.to_owned();
+    tab.state_dir = root.to_owned();
+    tab.markdown_log_path = root.join("chat.md");
+    tab.jsonl_log_path = root.join("chat.jsonl");
+    app.push_tab(MainTabKind::CodexSession(Box::new(tab)))
+}
+
+fn show_chat_acp_question(
+    app: &mut TuiApp,
+    tab_id: u64,
+    prompt: &str,
+    choices: &[&str],
+) -> (String, mpsc::UnboundedReceiver<HarnessLiveAnswer>) {
+    let mut question = prompt.to_owned();
+    let token = crate::acp::tag_question_request(&mut question);
+    let (answer_sender, answer_receiver) = mpsc::unbounded_channel();
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UserQuestion {
+            explain: None,
+            question,
+            options: choices
+                .iter()
+                .map(|label| UserQuestionOption {
+                    label: (*label).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            kind: HarnessQuestionKind::AcpQuestion {
+                other_index: choices.len() - 1,
+            },
+            answer_sender,
+        },
+    );
+    (token, answer_receiver)
+}
+
+#[test]
+fn live_acp_question_non_default_digit_choice_holds_visible_selection_before_sending() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        "Choose an ACP option?",
+        &["First", "Second", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    assert!(answers.try_recv().is_err());
+    let pending = app
+        .pending_user_question_submission
+        .as_ref()
+        .expect("delayed ACP answer");
+    assert_eq!(pending.acp_request_token.as_deref(), Some(token.as_str()));
+    let deadline = pending.deadline;
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("> 2."), "{text}");
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .map(|state| state.selected_option),
+        Some(1)
+    );
+    assert!(answers.try_recv().is_err());
+    assert!(
+        !app.service_pending_user_question_submission(
+            deadline - Duration::from_millis(1),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap()
+    );
+    assert!(answers.try_recv().is_err());
+
+    assert!(
+        app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+            .unwrap()
+    );
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 1);
+    assert_eq!(answer.answer["answer"], "Second");
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(answers.try_recv().is_err());
+    assert!(app.pending_user_question_dialog().is_none());
+    assert!(app.pending_user_question_submission.is_none());
+}
+
+#[test]
+fn live_acp_question_non_default_mouse_choice_holds_before_sending() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        "Choose an ACP option?",
+        &["First", "Second", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+    let second = app
+        .layout
+        .user_question_option_hits
+        .iter()
+        .find(|hit| hit.option_index == 1)
+        .cloned()
+        .expect("non-default option hit");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            second.area.x,
+            second.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    assert!(answers.try_recv().is_err());
+    let deadline = app
+        .pending_user_question_submission
+        .as_ref()
+        .expect("delayed ACP mouse answer")
+        .deadline;
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("> 2."), "{text}");
+    let first = app
+        .layout
+        .user_question_option_hits
+        .iter()
+        .find(|hit| hit.option_index == 0)
+        .cloned()
+        .expect("default option hit");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            first.area.x,
+            first.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .map(|state| state.selected_option),
+        Some(1)
+    );
+    assert!(answers.try_recv().is_err());
+
+    app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+        .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 1);
+    assert_eq!(answer.answer["answer"], "Second");
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(answers.try_recv().is_err());
+}
+
+#[test]
+fn live_acp_question_default_choice_submits_immediately() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        "Choose an ACP option?",
+        &["First", "Second", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    assert!(app.pending_user_question_submission.is_none());
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 0);
+    assert_eq!(answer.answer["answer"], "First");
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(app.pending_user_question_dialog().is_none());
+}
+
+#[test]
+fn acp_permission_and_form_action_non_default_choices_submit_immediately() {
+    for (kind, choices) in [
+        (
+            HarnessQuestionKind::AcpPermission,
+            ["Allow once", "Deny"].as_slice(),
+        ),
+        (
+            HarnessQuestionKind::AcpForm,
+            ["Enter value", "Decline", "Cancel"].as_slice(),
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let (_task_key, token, mut answers) =
+            show_live_acp_question(&mut app, kind, "Confirm this action?", choices);
+        let _ = render_to_text(&mut app, 100, 30);
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+
+        assert!(app.pending_user_question_submission.is_none());
+        let answer = answers.try_recv().unwrap();
+        assert_eq!(answer.selected_index, 1);
+        assert_eq!(answer.answer["answer"], choices[1]);
+        assert_eq!(answer.answer["acpRequest"], token);
+        assert!(app.pending_user_question_dialog().is_none());
+    }
+}
+
+#[test]
+fn acp_chat_question_escape_during_hold_cancels_without_sending() {
+    for harness in [
+        InteractiveHarness::Antigravity,
+        InteractiveHarness::OpenCode,
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+        let tab_id = open_acp_chat(&mut app, &root, harness);
+        let (token, mut answers) = show_chat_acp_question(
+            &mut app,
+            tab_id,
+            "Choose an ACP option?",
+            &["First", "Second", "Other"],
+        );
+        let _ = render_to_text(&mut app, 100, 24);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let pending = app
+            .pending_user_question_submission
+            .as_ref()
+            .expect("delayed ACP chat answer");
+        assert_eq!(pending.acp_request_token.as_deref(), Some(token.as_str()));
+        let deadline = pending.deadline;
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.pending_user_question_submission.is_none());
+        assert!(app.pending_user_question_dialog().is_some());
+        assert!(
+            !app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+                .unwrap()
+        );
+        assert!(answers.try_recv().is_err());
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(
+            app.user_question_state
+                .as_ref()
+                .map(|state| state.selected_option),
+            Some(0)
+        );
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.pending_user_question_dialog().is_none());
+        assert!(answers.try_recv().is_err());
+    }
+}
+
+#[test]
+fn acp_chat_question_hidden_during_hold_cancels_without_sending() {
+    for harness in [
+        InteractiveHarness::Antigravity,
+        InteractiveHarness::OpenCode,
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+        let dashboard_id = app.active_pane_tab_id().expect("dashboard tab");
+        let mut tab = codex_session_stub("ACP chat");
+        tab.harness = harness;
+        tab.cwd = root.clone();
+        tab.state_dir = root.clone();
+        tab.markdown_log_path = root.join("chat.md");
+        tab.jsonl_log_path = root.join("chat.jsonl");
+        let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+        let (token, mut answers) = show_chat_acp_question(
+            &mut app,
+            tab_id,
+            "Choose an ACP option?",
+            &["First", "Second", "Other"],
+        );
+        let _ = render_to_text(&mut app, 100, 24);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let pending = app
+            .pending_user_question_submission
+            .as_ref()
+            .expect("delayed ACP chat answer");
+        assert_eq!(pending.acp_request_token.as_deref(), Some(token.as_str()));
+        let deadline = pending.deadline;
+
+        app.activate_tab_by_id(dashboard_id);
+        assert!(
+            app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+                .unwrap()
+        );
+        assert!(app.pending_user_question_submission.is_none());
+        assert!(answers.try_recv().is_err());
+    }
+}
+
+#[test]
+fn acp_live_question_replaced_during_hold_does_not_answer_replacement() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        "Original ACP question?",
+        &["First", "Second", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let deadline = app
+        .pending_user_question_submission
+        .as_ref()
+        .expect("delayed ACP answer")
+        .deadline;
+
+    let mut replacement = "Replacement ACP question?".to_owned();
+    let replacement_token = crate::acp::tag_question_request(&mut replacement);
+    assert_ne!(token, replacement_token);
+    let pending_question = app
+        .active_tasks
+        .get_mut(&task_key)
+        .unwrap()
+        .pending_live_question
+        .as_mut()
+        .unwrap();
+    pending_question.question = replacement;
+    pending_question.options = ["First", "Second", "Other"]
+        .map(|label| UserQuestionOption {
+            label: label.into(),
+            ..Default::default()
+        })
+        .to_vec();
+
+    assert!(
+        app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+            .unwrap()
+    );
+    assert!(app.pending_user_question_submission.is_none());
+    assert!(answers.try_recv().is_err());
+    let dialog = app
+        .pending_user_question_dialog()
+        .expect("replacement ACP dialog");
+    assert_eq!(dialog.acp_request_token(), Some(replacement_token.as_str()));
+}
+
+#[test]
+fn acp_live_question_dismissal_during_hold_does_not_answer_queued_replacement() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        "Original ACP question?",
+        &["First", "Second", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let deadline = app
+        .pending_user_question_submission
+        .as_ref()
+        .expect("delayed ACP answer")
+        .deadline;
+
+    let mut replacement = "Queued replacement?".to_owned();
+    let replacement_token = crate::acp::tag_question_request(&mut replacement);
+    assert_ne!(token, replacement_token);
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Event {
+        task_key,
+        event: crate::task_runner::TaskEvent::Harness(
+            crate::harness_adapters::HarnessStreamEvent::UserQuestion {
+                step_id: "plan".into(),
+                batch: HarnessUserQuestion {
+                    explain: None,
+                    question: replacement,
+                    options: ["First", "Second", "Other"]
+                        .map(|label| UserQuestionOption {
+                            label: label.into(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    kind: HarnessQuestionKind::AcpQuestion { other_index: 2 },
+                }
+                .into(),
+            },
+        ),
+    }));
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.pending_user_question_submission.is_none());
+    assert!(
+        !app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+            .unwrap()
+    );
+    assert!(answers.try_recv().is_err());
+    let dialog = app
+        .pending_user_question_dialog()
+        .expect("queued replacement dialog");
+    assert_eq!(dialog.acp_request_token(), Some(replacement_token.as_str()));
+
+    let _ = render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 0);
+    assert_eq!(answer.answer["answer"], "First");
+    assert_eq!(answer.answer["acpRequest"], replacement_token);
+}
+
+#[test]
+fn persisted_workflow_acp_question_records_encoded_selection_only_after_deadline() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "persisted ACP question",
+        "ask",
+        "Choose an option.",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let task_id = run.metadata.id;
+    let store = ArtifactStore::find_from(&root, task_id).unwrap();
+    let step = Step::ask_user::<serde_json::Value>("ask", "Choose an option.", Vec::new()).unwrap();
+    let graph = WorkflowGraph::builder()
+        .steps([step])
+        .final_step("ask")
+        .build()
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.set_test_graph(graph);
+    store.replace_metadata(&metadata).unwrap();
+    let mut question = "Choose an ACP option?".to_owned();
+    let token = crate::acp::tag_question_request(&mut question);
+    store
+        .write_question(
+            "ask",
+            &json!({
+                "task_id": metadata.id,
+                "step_id": "ask",
+                "question": question,
+                "presentation": UserQuestionPresentation::Question,
+                "question_kind": json!(HarnessQuestionKind::AcpQuestion { other_index: 2 }),
+                "options": [
+                    {"label": "Proceed", "description": "", "recommended": true},
+                    {"label": "Wait", "description": "", "recommended": false},
+                    {"label": "Other", "description": "", "recommended": false}
+                ],
+                "output_schema": {"type": "object"}
+            }),
+        )
+        .unwrap();
+    write_json(
+        &crate::harness_adapters::AcpRecovery::path(&store, "ask"),
+        &json!({
+            "step": "ask",
+            "session": "session",
+            "workspace": root.as_str(),
+            "question": question,
+            "consumed": false,
+            "completed": false
+        }),
+    )
+    .unwrap();
+
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(metadata.id));
+    let _ = render_to_text(&mut app, 100, 30);
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    assert!(store.step_user_answers("ask").unwrap().is_empty());
+    let pending = app
+        .pending_user_question_submission
+        .as_ref()
+        .expect("delayed persisted ACP answer");
+    assert_eq!(pending.acp_request_token.as_deref(), Some(token.as_str()));
+    let deadline = pending.deadline;
+    assert!(
+        !app.service_pending_user_question_submission(
+            deadline - Duration::from_millis(1),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap()
+    );
+    assert!(store.step_user_answers("ask").unwrap().is_empty());
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+
+    assert!(
+        app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+            .unwrap()
+    );
+    assert!(app.pending_user_question_submission.is_none());
+    assert!(app.pending_user_question_dialog().is_none());
+    let answers = store.step_user_answers("ask").unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].answer,
+        json!([
+            "forgra/acp-selection",
+            {
+                "index": 2,
+                "answer": "Wait",
+                "description": "",
+                "acpRequest": token
+            }
+        ])
+    );
+    assert!(
+        app.active_tasks
+            .values()
+            .any(|active| active.task_id == Some(task_id))
+    );
+}
+
+#[test]
+fn acp_question_other_choice_opens_notes_editor_immediately() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        "Choose an ACP option?",
+        &["First", "Second", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.pending_user_question_submission.is_none());
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(state.editing_notes);
+    assert_eq!(state.selected_option, 2);
+    assert!(answers.try_recv().is_err());
+
+    app.handle_user_question_paste("custom");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 2);
+    assert_eq!(answer.notes.as_deref(), Some("custom"));
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(app.pending_user_question_submission.is_none());
+}
+
 #[test]
 fn explain_chat_repeated_questions_replace_identity() {
     for harness in [InteractiveHarness::Codex, InteractiveHarness::Antigravity] {

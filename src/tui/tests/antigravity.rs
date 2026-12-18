@@ -412,6 +412,14 @@ async fn acp_question_shows_each_recorded_label_in_full_before_selection() {
                 &log_tx,
             )
             .unwrap();
+            assert!(receiver.try_recv().is_err());
+            let deadline = app
+                .pending_user_question_submission_deadline()
+                .expect("delayed ACP question answer");
+            let held = render_to_text(&mut app, 100, 24);
+            assert!(held.contains("> 2."), "{held}");
+            app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+                .unwrap();
             std::future::ready(Ok(receiver.try_recv().unwrap()))
         })
         .await

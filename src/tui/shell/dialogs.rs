@@ -4900,6 +4900,17 @@ fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> 
     }
 }
 
+fn holds_user_question_option_for_feedback(kind: Option<HarnessQuestionKind>) -> bool {
+    !matches!(
+        kind,
+        Some(
+            HarnessQuestionKind::CodexAppServerApproval
+                | HarnessQuestionKind::AcpPermission
+                | HarnessQuestionKind::AcpForm
+        )
+    )
+}
+
 fn option_opens_notes(
     question: &UserQuestionDialog,
     index: usize,
@@ -10165,10 +10176,7 @@ impl TuiApp {
             return Ok(());
         }
         if index != state.initial_selected_option
-            && question.question_kind != Some(HarnessQuestionKind::CodexAppServerApproval)
-            && !question
-                .question_kind
-                .is_some_and(HarnessQuestionKind::is_acp)
+            && holds_user_question_option_for_feedback(question.question_kind)
         {
             if let Some(panel) = question
                 .explain_id()
@@ -10179,6 +10187,7 @@ impl TuiApp {
             self.pending_user_question_submission = Some(PendingUserQuestionSubmission {
                 question_id: question.explain.as_ref().map(|e| e.id),
                 key: question.key.clone(),
+                acp_request_token: question.acp_request_token().map(str::to_owned),
                 selected_option: index,
                 deadline: Instant::now() + USER_QUESTION_SUBMISSION_FEEDBACK,
             });
@@ -10206,10 +10215,16 @@ impl TuiApp {
         let Some(pending) = self.pending_user_question_submission.as_ref() else {
             return false;
         };
-        let still_current = self.pending_user_question_dialog().is_some_and(|question| {
-            question.key == pending.key
-                && question.explain.as_ref().map(|e| e.id) == pending.question_id
-        });
+        let visible = matches!(
+            self.current_visible_modal_dialog(),
+            Some(VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion)
+        );
+        let still_current = visible
+            && self.pending_user_question_dialog().is_some_and(|question| {
+                question.key == pending.key
+                    && question.explain.as_ref().map(|e| e.id) == pending.question_id
+                    && question.acp_request_token() == pending.acp_request_token.as_deref()
+            });
         if still_current {
             return false;
         }

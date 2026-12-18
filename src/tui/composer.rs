@@ -172,6 +172,7 @@ struct ComposerWorkflowPreviewRender<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct ComposerTargetConfig {
+    pub(super) opencode_agent: Option<String>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     pub(super) codex_service_tier: Option<CodexServiceTierOverride>,
@@ -181,6 +182,7 @@ pub(super) struct ComposerTargetConfig {
 impl ComposerTargetConfig {
     pub(super) fn harness_options(&self) -> HarnessOptions {
         HarnessOptions {
+            opencode_agent: self.opencode_agent.clone(),
             model: normalized_optional_value(self.model.as_deref()),
             effort: normalized_optional_value(self.effort.as_deref()),
             codex_service_tier: self.codex_service_tier,
@@ -224,6 +226,7 @@ pub(super) struct ComposerImageAttachment {
 
 #[derive(Debug, Clone)]
 pub(super) struct FailedChatInput {
+    pub(super) text_files: Vec<opencode::Snapshot>,
     pub(super) review: Option<ReviewTarget>,
     pub(super) corrections_before: usize,
     pub(super) submitted_at: Instant,
@@ -234,6 +237,7 @@ pub(super) struct FailedChatInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
+    pub(super) text_files: Vec<opencode::Snapshot>,
     pub(super) chat_approval: Option<ApprovalPolicy>,
     pub(super) implementation_target: Option<(InteractiveHarness, ComposerTargetConfig)>,
     pub(super) failed_inputs: Vec<FailedChatInput>,
@@ -291,6 +295,7 @@ impl ComposerState {
         prompt_history: Vec<String>,
     ) -> Self {
         Self {
+            text_files: vec![],
             prompt: String::new(),
             cursor: 0,
             selection: None,
@@ -374,6 +379,7 @@ impl ComposerState {
 
     pub(super) fn clear_submitted_prompt_and_attachments(&mut self) {
         self.clear_prompt();
+        self.text_files.clear();
         self.image_attachments.clear();
     }
 
@@ -436,6 +442,7 @@ impl ComposerState {
 
     pub(super) fn snapshot_input(&self, corrections_before: usize) -> FailedChatInput {
         FailedChatInput {
+            text_files: self.text_files.clone(),
             review: None,
             corrections_before,
             submitted_at: Instant::now(),
@@ -448,13 +455,14 @@ impl ComposerState {
     pub(super) fn restore_input(&mut self, input: FailedChatInput) {
         self.set_prompt(input.prompt);
         self.collapsed_pastes = input.pastes;
+        self.text_files = input.text_files;
         self.image_attachments = input.images;
         self.file_completion = None;
         self.slash_completion = None;
     }
 
     pub(super) fn has_chat_input(&self) -> bool {
-        !self.prompt.is_empty() || !self.image_attachments.is_empty()
+        !self.prompt.is_empty() || !self.image_attachments.is_empty() || !self.text_files.is_empty()
     }
 
     fn selector_end(&self) -> usize {
@@ -950,6 +958,8 @@ enum ComposerWorkflowTitleMenuAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveLaunchOptions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) text_files: Vec<opencode::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) review: Option<ReviewTarget>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1132,7 +1142,9 @@ impl TuiApp {
     ) -> Rect {
         self.clear_composer_layout_hits();
         self.layout.composer = Some(area);
-        let attachment_rows = u16::from(!self.composer.image_attachments.is_empty());
+        let attachment_rows = u16::from(
+            !self.composer.image_attachments.is_empty() || !self.composer.text_files.is_empty(),
+        );
         let preview_rows = if self.composer.mode == ComposerMode::Workflow {
             // In short panes, make room for the attachment row and an editable line.
             COMPOSER_WORKFLOW_PREVIEW_ROWS.min(
@@ -1670,7 +1682,7 @@ impl TuiApp {
 
     fn composer_image_chips(&self, width: u16) -> String {
         let images = &self.composer.image_attachments;
-        let chips = images
+        let mut chips = images
             .iter()
             .enumerate()
             .map(|(index, image)| {
@@ -1686,6 +1698,12 @@ impl TuiApp {
                 )
             })
             .collect::<String>();
+        for file in &self.composer.text_files {
+            chips.push_str(&format!(" [{}]", file.label()));
+        }
+        if !self.composer.text_files.is_empty() && display_width(&chips) > usize::from(width) {
+            return format!("{} text files · /attach", self.composer.text_files.len());
+        }
         if display_width(&chips) <= usize::from(width) {
             return chips;
         }
@@ -3734,7 +3752,32 @@ impl TuiApp {
                     });
                 }
             }
+            if session.harness == InteractiveHarness::OpenCode {
+                for (name, description) in [
+                    ("/agent", "Select primary agent"),
+                    ("/attach", "Attach workspace text"),
+                    ("/fork", "Fork into a separate chat"),
+                    ("/provider", "Run an advertised command"),
+                ] {
+                    if name.starts_with(prefix) {
+                        matches.push(SlashCommandMetadata {
+                            name: name.into(),
+                            description: description.into(),
+                            kind: SlashCommandKind::Acp,
+                        });
+                    }
+                }
+            }
             for (name, description) in commands {
+                if session.harness == InteractiveHarness::OpenCode
+                    && "/provider".starts_with(prefix)
+                {
+                    matches.push(SlashCommandMetadata {
+                        name: format!("/provider {name}"),
+                        description: description.clone(),
+                        kind: SlashCommandKind::Acp,
+                    });
+                }
                 let name = format!("/{name}");
                 if name.starts_with(prefix) && !matches.iter().any(|m| m.name == name) {
                     matches.push(SlashCommandMetadata {
@@ -3746,6 +3789,17 @@ impl TuiApp {
             }
         }
         matches.retain(|command| self.chat_command_allowed(command));
+        if self.composer.interactive_harness == InteractiveHarness::OpenCode
+            && self.focused_ask().is_some()
+            && let Some(line) = slash_command_line(&self.composer.prompt)
+            && "/attach".starts_with(line)
+        {
+            matches.push(SlashCommandMetadata {
+                name: "/attach".into(),
+                description: "Attach workspace text".into(),
+                kind: SlashCommandKind::Acp,
+            });
+        }
         if self.chat_modes_enabled()
             && let Some(line) = slash_command_line(&self.composer.prompt)
         {
@@ -4638,6 +4692,9 @@ impl TuiApp {
                         (target.model, target.effort) = selected;
                     } else if active_harness == InteractiveHarness::OpenCode {
                         let model = normalized_optional_value(Some(&model));
+                        if let Some(id) = &model {
+                            self.probe_opencode_model(id);
+                        }
                         let changed_model = self.composer.active_target_config().model != model;
                         let target = self.composer.active_target_config_mut();
                         if changed_model {
@@ -5643,9 +5700,7 @@ impl TuiApp {
                 return Ok(false);
             }
             if slash_command_line(&self.composer.prompt).is_some() {
-                self.error_message =
-                    Some("Slash commands are disabled in read-only Ask chats".into());
-                return Ok(false);
+                return self.submit_slash_command(app_tx, log_tx);
             }
             self.submit_interactive_composer(app_tx)?;
             return Ok(false);
@@ -5715,6 +5770,14 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if self.focused_ask().is_some() {
+            if self.composer.interactive_harness == InteractiveHarness::OpenCode
+                && let Some(line) = slash_command_line(&self.composer.prompt)
+                && let ("/attach", query) = split_slash_command_line(line)
+            {
+                let query = query.trim().to_owned();
+                self.pick_attachment(&query, app_tx);
+                return Ok(false);
+            }
             self.error_message = Some("Slash commands are disabled in read-only Ask chats".into());
             return Ok(false);
         }
@@ -5745,6 +5808,30 @@ impl TuiApp {
                 return Ok(false);
             }
             let (token, rest) = split_slash_command_line(&line);
+            if self.composer.interactive_harness == InteractiveHarness::OpenCode
+                && self.composer.mode == ComposerMode::Interactive
+            {
+                match token {
+                    "/agent" if self.focused_ask().is_none() => {
+                        self.pick_agent(None);
+                        return Ok(false);
+                    }
+                    "/attach" => {
+                        self.pick_attachment(rest.trim(), app_tx);
+                        return Ok(false);
+                    }
+                    "/provider" if self.focused_ask().is_none() => {
+                        anyhow::ensure!(!rest.trim().is_empty(), "Specify a provider command");
+                        self.submit_interactive_composer(app_tx)?;
+                        return Ok(false);
+                    }
+                    "/fork" => {
+                        self.fork_chat(app_tx)?;
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            }
             if self.chat_modes_enabled()
                 && let Some((_, _, picker)) =
                     CHAT_PICKERS.into_iter().find(|(name, ..)| *name == token)
@@ -5793,6 +5880,7 @@ impl TuiApp {
                     return Ok(false);
                 }
                 let mut options = InteractiveLaunchOptions {
+                    text_files: vec![],
                     review: None,
                     compact,
                     selections: None,
@@ -5835,7 +5923,8 @@ impl TuiApp {
                             Some("Exact replay unavailable. Use /fresh <prompt> or /clear.".into());
                         return Ok(false);
                     };
-                    if saved.prompt.trim().is_empty()
+                    if saved.text_files.is_empty()
+                        && saved.prompt.trim().is_empty()
                         && saved.skill.is_none()
                         && saved.image_attachments.is_empty()
                     {
@@ -5853,6 +5942,7 @@ impl TuiApp {
                         options.review = saved.review.clone();
                     }
                     options.prompt = saved.prompt.clone();
+                    options.text_files.clone_from(&saved.text_files);
                     options.skill = saved.skill.clone();
                     options.image_attachments = saved.image_attachments.clone();
                     if !options.image_attachments.is_empty()
@@ -7224,11 +7314,38 @@ impl TuiApp {
         let prompt = self
             .composer_submission_prompt(raw_prompt)?
             .unwrap_or_default();
-        if prompt.trim().is_empty() && skill.is_none() && self.composer.image_attachments.is_empty()
+        if prompt.trim().is_empty()
+            && skill.is_none()
+            && self.composer.image_attachments.is_empty()
+            && self.composer.text_files.is_empty()
         {
             return Ok(());
         }
         let mut harness_options = self.interactive_harness_options(selected_harness, preset);
+        if selected_harness == InteractiveHarness::OpenCode
+            && preset == InteractivePreset::Default
+            && !matches!(intent, SubmissionIntent::Review(_))
+            && harness_options.full_access_requested()
+            && self.focused_ask().is_none()
+        {
+            let role = interactive_preset_role(preset);
+            if !crate::opencode_trust::agent_trust(
+                &self.state_dir,
+                role,
+                harness_options.opencode_agent.as_deref(),
+                false,
+            )? {
+                self.opencode_view = Some(opencode::View::trust(
+                    self,
+                    role,
+                    harness_options.opencode_agent.clone(),
+                    skill,
+                    raw_prompt,
+                    intent,
+                ));
+                return Ok(());
+            }
+        }
         let image_model = if selected_harness.is_acp() {
             let effective = self.effective_composer_target_config(selected_harness, preset);
             if clear_for_review && self.focused_acp_settings().is_some() {
@@ -7242,6 +7359,7 @@ impl TuiApp {
             harness_options.model.clone()
         };
         let mut options = InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -7280,6 +7398,10 @@ impl TuiApp {
             )
         {
             return Ok(());
+        }
+        if selected_harness == InteractiveHarness::OpenCode {
+            options.text_files.clone_from(&self.composer.text_files);
+            opencode::persist(&mut options.text_files, &self.state_dir, self.focused_ask())?;
         }
         options.image_attachments = self.persist_composer_images_for_interactive_submission()?;
         self.error_message = None;
@@ -7563,6 +7685,32 @@ impl TuiApp {
             {
                 entry.label.clone_from(&entry.value);
             }
+            let source = if h == HarnessKind::OpenCode && !entry.value.is_empty() {
+                if source == "saved" {
+                    "Unverified"
+                } else if catalog.discovered_effort_models.contains(&entry.value)
+                    && catalog
+                        .models
+                        .iter()
+                        .any(|m| m.value == entry.value && m.efforts.is_empty())
+                {
+                    "Default only"
+                } else if !catalog.discovered_effort_models.contains(&entry.value)
+                    && (self.model_catalog_pending || self.model_probes.contains(&entry.value))
+                {
+                    "Loading"
+                } else if self
+                    .model_catalog_warning
+                    .as_ref()
+                    .is_some_and(|w| w.contains("OpenCode"))
+                {
+                    "Discovery failed"
+                } else {
+                    source
+                }
+            } else {
+                source
+            };
             let label = if source == "fresh" {
                 warning.trim_start_matches(", ").to_owned()
             } else {
@@ -7712,6 +7860,11 @@ impl TuiApp {
         }
         let role = interactive_preset_role(preset);
         if harness_kind == HarnessKind::OpenCode {
+            if config.opencode_agent.is_none()
+                && let Some(profile) = crate::harness_config::profile_for_role(profiles, role)
+            {
+                config.opencode_agent.clone_from(&profile.opencode_agent);
+            }
             if config.model.is_none()
                 && config.effort.is_none()
                 && let Some(profile) = crate::harness_config::profile_for_role(profiles, role)

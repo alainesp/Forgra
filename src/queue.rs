@@ -13614,6 +13614,7 @@ mod tests {
             BTreeMap::from([(
                 HarnessRole::Git,
                 HarnessProfile {
+                    opencode_agent: None,
                     harness: HarnessKind::Antigravity,
                     model: Some("Gemini 4 Neon".to_owned()),
                     effort: Some("High".to_owned()),

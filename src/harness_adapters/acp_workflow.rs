@@ -578,6 +578,9 @@ impl Host for WorkflowHost<'_> {
         crate::acp::provider::Provider::from_harness(self.request.harness)
     }
 
+    fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
+        self.request.harness_role
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         self.request
             .execution
@@ -632,8 +635,14 @@ impl Host for WorkflowHost<'_> {
         harness_idle_recovery_continuation(self.request)
     }
     fn session(&mut self, s: &Session) -> Result<()> {
-        if let Some(root) = self.trust_root() {
-            let _ = crate::harness_catalog::persist_opencode_session_catalog(&root, s);
+        if let Some(root) = self.trust_root()
+            && let Err(error) = crate::harness_catalog::persist_opencode_session_catalog(&root, s)
+        {
+            self.event(crate::artifacts::TranscriptEvent::tool_output(
+                Some("opencode/catalog".into()),
+                Some("OpenCode".into()),
+                format!("Catalog save failed: {error:#}"),
+            ))?;
         }
         if let Some(pause) = self.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
             && (pause.text_options.is_some() || pause.clarification_sent)
@@ -1092,7 +1101,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     let mut options = request.options.clone();
     let approval = workflow_approval(&request, prior.as_ref());
     approval.apply(&mut options);
-    if resume {
+    if resume && request.harness.real_kind() != HarnessKind::OpenCode {
         options.model = None;
         options.effort = None;
     }
@@ -1301,6 +1310,8 @@ mod tests {
         let check = |raw| {
             fingerprint(
                 &AcpDialog {
+                    opencode: false,
+                    draft: None,
                     id: json!(1),
                     params: json!({"toolCall":{"kind":"move","rawInput":raw}}),
                     question: HarnessUserQuestion {

@@ -502,6 +502,7 @@ fn explained_profile(
             saved
         })
         .unwrap_or_else(|| HarnessProfile {
+            opencode_agent: None,
             harness: step.harness,
             model: None,
             effort: None,
@@ -3873,6 +3874,7 @@ impl TaskRunner {
                         .as_ref()
                         .filter(|_| review_effort::rejected(&error));
                     if recovery.is_some()
+                        || error.is::<crate::acp::Stalled>()
                         || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
                         || error.is::<crate::harness_adapters::LiveAcpPermissionRequired>()
                         || error.is::<crate::harness_adapters::approval::ApprovalStop>()
@@ -3896,6 +3898,14 @@ impl TaskRunner {
                             TranscriptStreamKind::Stderr,
                             &format!("{error:#}"),
                         )?;
+                        if error.is::<crate::acp::Stalled>() {
+                            let message = format!("{error:#}");
+                            metadata
+                                .update_step(&step.id, |meta| meta.mark_blocked(message.clone()))?;
+                            store.append_stderr_log(&step.id, &format!("{message}\n"))?;
+                            stop_run(store, metadata)?;
+                            return Ok(StepDisposition::Stopped);
+                        }
                         if let Some(question) = recovery {
                             return persist_user_question(store, metadata, step, question.clone());
                         }
@@ -18951,6 +18961,7 @@ exit 1
             skill: None,
         };
         let role_profile = HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::FakeAntigravity,
             model: Some("role-model".to_owned()),
             effort: Some("max".to_owned()),
@@ -33171,6 +33182,7 @@ exit 1
                 TaskOptions::with_role_overrides([(
                     HarnessRole::WorkflowPlan,
                     HarnessProfile {
+                        opencode_agent: None,
                         harness: HarnessKind::FakeAntigravity,
                         model: Some("role-model".to_owned()),
                         effort: Some("max".to_owned()),
@@ -33505,6 +33517,7 @@ exit 1
                     [(
                         HarnessRole::WorkflowAsk,
                         HarnessProfile {
+                            opencode_agent: None,
                             harness: HarnessKind::Codex,
                             model: Some("task-ask-model".to_owned()),
                             effort: Some("high".to_owned()),
@@ -33961,6 +33974,7 @@ exit 1
                     [(
                         HarnessRole::WorkflowPlan,
                         HarnessProfile {
+                            opencode_agent: None,
                             harness: HarnessKind::FakeCodex,
                             model: Some("role-model".to_owned()),
                             effort: Some("low".to_owned()),

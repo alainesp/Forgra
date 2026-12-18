@@ -26,6 +26,21 @@ impl Host for ChatHost<'_> {
     fn provider(&self) -> crate::acp::provider::Provider {
         crate::acp::provider::Provider::from_harness(self.context.harness.harness_kind())
     }
+    fn role(&self) -> Option<HarnessRole> {
+        Some(composer::interactive_preset_role(
+            self.context.options.preset,
+        ))
+    }
+    fn form_generation(&self) -> Option<u64> {
+        Some(self.context.identity.turn_generation)
+    }
+    fn resources(&self) -> Result<Vec<serde_json::Value>> {
+        opencode::resources(
+            &self.context.options.text_files,
+            self.context.state_dir,
+            self.context.ask,
+        )
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         Some(self.context.base_dir.to_path_buf())
     }
@@ -33,10 +48,14 @@ impl Host for ChatHost<'_> {
         self.context.delivery(id, status).await
     }
     fn session(&mut self, session: &Session) -> Result<()> {
-        let _ = crate::harness_catalog::persist_opencode_session_catalog(
+        if let Err(error) = crate::harness_catalog::persist_opencode_session_catalog(
             self.context.state_dir,
             session,
-        );
+        ) {
+            let _ = self.context.app_tx.send(TuiMessage::CatalogError(format!(
+                "OpenCode catalog save failed: {error:#}"
+            )));
+        }
         self.context
             .app_tx
             .send(codex_session_event_message(
@@ -350,7 +369,10 @@ impl TuiApp {
         Ok((markdown, jsonl, events))
     }
 
-    fn chat_paths(&self, record: &InteractiveSessionRecord) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
+    pub(in crate::tui) fn chat_paths(
+        &self,
+        record: &InteractiveSessionRecord,
+    ) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
         let log_dir = forgra_root(&self.state_dir).join(CODEX_SESSION_LOG_DIR);
         let checkout = crate::path_containment::ContainmentRoots::from_existing_dirs([(
             self.state_dir.as_path(),
@@ -710,6 +732,9 @@ impl TuiApp {
         });
         if !codex && let Some((_, targets)) = &settings {
             tab.resolve_acp_defaults = true;
+            tab.acp_edits
+                .opencode_agent
+                .clone_from(&targets.opencode_agent);
             tab.acp_edits.model.clone_from(&targets.model);
             tab.acp_edits.effort.clone_from(&targets.effort);
         }
@@ -731,12 +756,14 @@ impl TuiApp {
             self.composer.chat_approval = settings.approval_policy;
             self.composer.interactive_preset = preset.persistent();
             let target = self.composer.active_target_config_mut();
+            target.opencode_agent = settings.opencode_agent;
             target.model = settings.model;
             target.effort = settings.effort;
             target.codex_service_tier = settings.codex_service_tier;
         } else if !codex {
             // Legacy ACP sessions inherit their native choices until explicitly edited.
             let target = self.composer.active_target_config_mut();
+            target.opencode_agent = None;
             target.model = None;
             target.effort = None;
         }

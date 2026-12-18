@@ -1,0 +1,928 @@
+use super::*;
+use crate::acp::sessions::{self, Listing};
+use anyhow::ensure;
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Snapshot {
+    path: String,
+    range: Option<(usize, usize)>,
+    bytes: usize,
+    digest: String,
+    id: Uuid,
+    #[serde(skip)]
+    text: String,
+}
+
+impl Snapshot {
+    pub(super) fn label(&self) -> String {
+        format!(
+            "{}{} · {} B",
+            self.path,
+            self.range
+                .map(|(a, b)| format!(":{a}-{b}"))
+                .unwrap_or_default(),
+            self.bytes
+        )
+    }
+    pub(super) fn location(&self, base: &Utf8Path, ask: Option<AskKey>) -> Utf8PathBuf {
+        ask.map(|k| k.dir(base))
+            .unwrap_or_else(|| interactive_transcript_dir(base))
+            .join("attachments")
+            .join(self.id.to_string())
+            .join("text.txt")
+    }
+    fn load(&self, base: &Utf8Path, ask: Option<AskKey>) -> Result<String> {
+        let path = self.location(base, ask);
+        let roots =
+            crate::path_containment::ContainmentRoots::from_existing_dirs([(base, "workspace")])?;
+        let resolved = roots
+            .resolve_existing_file(base, &path, "OpenCode snapshot")
+            .context("Missing OpenCode snapshot. Reattach the file before submitting.")?;
+        ensure!(
+            fs::metadata(&resolved)?.len() == self.bytes as u64,
+            "Attachment snapshot size changed"
+        );
+        let text = fs::read_to_string(resolved)?;
+        ensure!(
+            crate::trust_store::sha256_hex(text.as_bytes()) == self.digest,
+            "Attachment snapshot changed"
+        );
+        Ok(text)
+    }
+}
+fn validate(files: &[Snapshot]) -> Result<()> {
+    ensure!(
+        files.len() <= 5
+            && files.iter().all(|f| f.bytes <= 128 * 1024)
+            && files.iter().map(|f| f.bytes).sum::<usize>() <= 256 * 1024,
+        "Attach at most five files, 128 KiB each and 256 KiB total"
+    );
+    Ok(())
+}
+pub(super) fn persist(files: &mut [Snapshot], base: &Utf8Path, ask: Option<AskKey>) -> Result<()> {
+    validate(files)?;
+    for file in files {
+        ensure!(
+            crate::trust_store::sha256_hex(file.text.as_bytes()) == file.digest,
+            "Missing approved text"
+        );
+        file.id = Uuid::new_v4();
+        let path = file.location(base, ask);
+        let roots =
+            crate::path_containment::ContainmentRoots::from_existing_dirs([(base, "workspace")])?;
+        roots.resolve_relative_or_missing(base, path.strip_prefix(base)?, "OpenCode attachment")?;
+        ensure!(
+            crate::artifacts::write_atomic_text_noclobber(&path, &file.text)?,
+            "Attachment snapshot already exists"
+        );
+        file.text.clear();
+    }
+    Ok(())
+}
+pub(super) fn resources(
+    files: &[Snapshot],
+    base: &Utf8Path,
+    ask: Option<AskKey>,
+) -> Result<Vec<Value>> {
+    validate(files)?;
+    files.iter().map(|s|{
+        let text=s.load(base,ask)?;
+        let uri=s.path.bytes().map(|b|if b.is_ascii_alphanumeric()||b"-._/".contains(&b){(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();
+        Ok(json!({"type":"resource","resource":{"uri":format!("forgra:///{uri}"),"mimeType":"text/plain","text":text}}))
+    }).collect()
+}
+
+fn eligible(root: &Utf8Path, p: &str) -> bool {
+    let path = Utf8Path::new(p);
+    !p.is_empty()
+        && !p.contains([':', '\\'])
+        && !p.chars().any(char::is_control)
+        && path.is_relative()
+        && path.components().all(|c| {
+            matches!(c, camino::Utf8Component::Normal(_))
+                && !matches!(c.as_str().to_lowercase().as_str(), ".git" | ".forgra")
+        })
+        && !crate::harness_adapters::sensitive_path_within_workspace(&root.join(path), root)
+}
+fn candidates(root: &Utf8Path) -> Result<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()?;
+    ensure!(output.status.success(), "Cannot enumerate workspace files");
+    Ok(output
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|b| std::str::from_utf8(b).ok())
+        .filter(|p| eligible(root, p))
+        .map(str::to_owned)
+        .collect())
+}
+fn snapshot(root: &Utf8Path, path: &str, range: Option<(usize, usize)>) -> Result<View> {
+    ensure!(
+        eligible(root, path) && candidates(root)?.iter().any(|v| v == path),
+        "Ineligible workspace path"
+    );
+    let status = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "--no-index", "-q", "--", path])
+        .status()?;
+    ensure!(status.code() == Some(1), "Ignored or unverifiable path");
+    let roots =
+        crate::path_containment::ContainmentRoots::from_existing_dirs([(root, "workspace")])?;
+    let resolved = roots.resolve_existing_file(root, &root.join(path), "text attachment")?;
+    ensure!(
+        root.join(path).canonicalize_utf8()? == root.canonicalize_utf8()?.join(path),
+        "Linked files cannot be attached"
+    );
+    let text = fs::read_to_string(&resolved).context("Only UTF-8 text can be attached")?;
+    ensure!(!text.contains('\0'), "Binary content cannot be attached");
+    let selected = if let Some((a, b)) = range {
+        ensure!(
+            a > 0 && a <= b && b <= text.lines().count(),
+            "Invalid line range"
+        );
+        text.split_inclusive('\n')
+            .skip(a - 1)
+            .take(b - a + 1)
+            .collect()
+    } else {
+        text
+    };
+    if selected.len() > 128 * 1024 {
+        return Ok(View::Range(
+            path.into(),
+            String::new(),
+            selected.lines().count(),
+        ));
+    }
+    let text = crate::log_redaction::redact_secrets(&selected);
+    let redacted = text != selected;
+    Ok(View::Preview(
+        Snapshot {
+            path: path.into(),
+            range,
+            bytes: text.len(),
+            digest: crate::trust_store::sha256_hex(text.as_bytes()),
+            id: Uuid::new_v4(),
+            text,
+        },
+        redacted,
+        0,
+    ))
+}
+
+type Tx = mpsc::UnboundedSender<TuiMessage>;
+pub(super) enum View {
+    Loading(Uuid),
+    Agent(Option<HarnessRole>, Vec<String>, String, usize, String),
+    Files(Vec<String>, String, usize),
+    Range(String, String, usize),
+    Preview(Snapshot, bool, u16),
+    Trust(Box<Trust>, usize),
+    Sessions(Vec<Listing>, String, usize),
+    History(String, String, u16),
+    Forked(Box<InteractiveSessionRecord>),
+}
+pub(super) struct Trust {
+    role: HarnessRole,
+    agent: Option<String>,
+    skill: Option<String>,
+    prompt: String,
+    intent: SubmissionIntent,
+    label: String,
+}
+fn filter(items: &[String], q: &str) -> Vec<String> {
+    let q = q.to_lowercase();
+    items
+        .iter()
+        .filter(|s| s.to_lowercase().contains(&q))
+        .cloned()
+        .collect()
+}
+fn choices(items: &[String], q: &str, selected: usize) -> String {
+    let mut lines = vec![format!("Search  {q}")];
+    lines.extend(
+        items
+            .iter()
+            .enumerate()
+            .skip(selected.saturating_sub(5))
+            .map(|(i, s)| format!("{} {s}", if selected == i { "›" } else { " " })),
+    );
+    lines.join("\n")
+}
+impl View {
+    pub(super) fn trust(
+        app: &TuiApp,
+        role: HarnessRole,
+        agent: Option<String>,
+        skill: Option<String>,
+        raw: &str,
+        intent: SubmissionIntent,
+    ) -> Self {
+        let profile =
+            crate::harness_config::profile_name_for_role_or_default(&app.forgra_config, role);
+        let label = format!(
+            "{} · {profile} · {}\nOpenCode local permissions may allow actions without a dialog.",
+            app.state_dir,
+            agent.as_deref().unwrap_or("Provider default")
+        );
+        Self::Trust(
+            Box::new(Trust {
+                role,
+                agent,
+                skill,
+                prompt: raw.into(),
+                intent,
+                label,
+            }),
+            0,
+        )
+    }
+    pub(super) fn render(&self, frame: &mut Frame<'_>) {
+        let root = frame.area();
+        let area = Rect::new(
+            root.width / 10,
+            root.height / 8,
+            root.width * 4 / 5,
+            root.height * 3 / 4,
+        );
+        let (title, body, scroll) = match self {
+            Self::Loading(_) => ("OpenCode", "Loading…".into(), 0),
+            Self::Agent(_, ids, q, i, state) => (
+                "Primary agent · Enter select · Ctrl+Enter use unverified ID",
+                format!("{state}\n{}", choices(&filter(ids, q), q, *i)),
+                0,
+            ),
+            Self::Files(ids, q, i) => (
+                "Text files · Enter preview · Ctrl+L select lines · Delete remove",
+                choices(&filter(ids, q), q, *i),
+                0,
+            ),
+            Self::Range(path, q, count) => (
+                "Choose lines · first-last",
+                format!("{path} · {count} lines\n{q}"),
+                0,
+            ),
+            Self::Preview(s, redacted, n) => (
+                if *redacted {
+                    "Potential secrets redacted · Enter approve redacted snapshot"
+                } else {
+                    "Enter attach · Ctrl+L choose lines"
+                },
+                format!("{}\n{}", s.label(), s.text),
+                *n,
+            ),
+            Self::Trust(t, i) => (
+                "OpenCode Full Access",
+                format!(
+                    "{}\n{}",
+                    t.label,
+                    choices(
+                        &[
+                            "Ask User".into(),
+                            "Trust Full Access".into(),
+                            "Cancel".into()
+                        ],
+                        "",
+                        *i
+                    )
+                ),
+                0,
+            ),
+            Self::Sessions(items, q, i) => (
+                "OpenCode Sessions · Enter preview · Ctrl+F Fork into Forgra",
+                choices(
+                    &filter(&items.iter().map(Listing::label).collect::<Vec<_>>(), q),
+                    q,
+                    *i,
+                ),
+                0,
+            ),
+            Self::History(title, text, n) => (
+                "History · ↑ ↓ scroll · Esc close",
+                format!("{title}\n{text}"),
+                *n,
+            ),
+            Self::Forked(_) => return,
+        };
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(body)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            area,
+        );
+    }
+}
+impl TuiApp {
+    pub(super) fn publish_catalog(&mut self, mut catalog: HarnessCatalog) {
+        for (kind, entry) in &self.model_catalog.harnesses {
+            if entry.generation > catalog.harnesses.get(kind).and_then(|e| e.generation) {
+                catalog.harnesses.insert(*kind, entry.clone());
+            }
+        }
+        self.model_catalog = catalog;
+    }
+    pub(super) fn probe_opencode_model(&mut self, model: &str) {
+        if model.is_empty()
+            || !self.owns_workspace()
+            || self
+                .model_catalog
+                .harness(HarnessKind::OpenCode)
+                .discovered_effort_models
+                .contains(model)
+        {
+            return;
+        }
+        let Some(tx) = self.runtime_tx.clone() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err()
+            || !self.model_probes.insert(model.to_owned())
+        {
+            return;
+        }
+        let root = self.state_dir.clone();
+        let model = model.to_owned();
+        tokio::spawn(async move {
+            let result =
+                crate::harness_catalog::probe_selected_opencode_model(&root, model.clone()).await;
+            let _ = tx.send(TuiMessage::Efforts(model, Box::new(result)));
+        });
+    }
+    pub(super) fn copy_login(&mut self) {
+        match clipboard::set_clipboard_text("opencode auth login") {
+            Ok(()) => self.status_message = Some("Copied opencode auth login".into()),
+            Err(e) => self.error_message = Some(e.to_string()),
+        }
+    }
+    pub(super) fn check_opencode(&mut self, tx: &Tx) {
+        self.start_model_catalog_refresh(tx);
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(TuiMessage::DoctorFinished(run_doctor()));
+        });
+    }
+    pub(super) fn pick_agent(&mut self, role: Option<HarnessRole>) {
+        if role.is_some_and(|r| {
+            self.effective_role_profile(r).harness.real_kind() != HarnessKind::OpenCode
+        }) {
+            return;
+        }
+        let mut ids = self
+            .model_catalog
+            .harness(HarnessKind::OpenCode)
+            .opencode_agents;
+        if role.is_none()
+            && let Some(session) = self.focused_acp_settings()
+        {
+            ids = crate::acp::opencode::agents(&session.config);
+        }
+        let state = if self.model_catalog_pending {
+            "Loading"
+        } else if self.model_catalog_warning.is_some() {
+            "Discovery failed · cached"
+        } else if self.fresh_catalogs.contains(&HarnessKind::OpenCode) {
+            "Fresh"
+        } else {
+            "Cached"
+        };
+        let state =
+            if ids.is_empty() && state != "Loading" && !state.starts_with("Discovery failed") {
+                "Default only · other IDs unverified"
+            } else {
+                state
+            };
+        ids.insert(0, "Provider default".into());
+        self.opencode_view = Some(View::Agent(role, ids, String::new(), 0, state.into()));
+    }
+    fn oc_job(
+        &mut self,
+        tx: &Tx,
+        job: impl std::future::Future<Output = Result<View>> + Send + 'static,
+    ) {
+        let id = Uuid::new_v4();
+        self.opencode_view = Some(View::Loading(id));
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(TuiMessage::OpenCode(id, Box::new(job.await)));
+        });
+    }
+    pub(super) fn opencode_result(&mut self, id: Uuid, result: Result<View>) {
+        if !matches!(self.opencode_view,Some(View::Loading(current)) if current==id) {
+            return;
+        }
+        self.opencode_view = None;
+        match result {
+            Err(error) => self.error_message = Some(format!("{error:#}")),
+            Ok(View::Forked(record)) => {
+                if record.linked_session.is_some() {
+                    self.composer.set_prompt(String::new());
+                }
+                self.interactive_sessions.push(*record.clone());
+                if let Err(e) = self.reopen_acp_session(&record) {
+                    self.error_message = Some(e.to_string());
+                }
+            }
+            Ok(v) => self.opencode_view = Some(v),
+        }
+    }
+    fn oc_root(&self) -> Utf8PathBuf {
+        self.focused_chat()
+            .map(|tab| tab.cwd.clone())
+            .unwrap_or_else(|| self.state_dir.clone())
+    }
+    pub(super) fn pick_attachment(&mut self, query: &str, tx: &Tx) {
+        let root = self.oc_root();
+        let query = query.to_owned();
+        let attached = self
+            .composer
+            .text_files
+            .iter()
+            .map(|s| s.path.clone())
+            .collect::<Vec<_>>();
+        self.oc_job(tx, async move {
+            tokio::task::spawn_blocking(move || {
+                let mut files = candidates(&root)?;
+                // A deleted or newly ignored file must still be removable.
+                for path in attached {
+                    if !files.contains(&path) {
+                        files.push(path);
+                    }
+                }
+                Ok(View::Files(files, query, 0))
+            })
+            .await?
+        });
+    }
+    fn preview_text(&mut self, path: String, range: Option<(usize, usize)>, tx: &Tx) {
+        let root = self.oc_root();
+        self.oc_job(tx, async move {
+            tokio::task::spawn_blocking(move || snapshot(&root, &path, range)).await?
+        });
+    }
+    pub(super) fn opencode_key(&mut self, key: KeyEvent, tx: &Tx) -> Result<()> {
+        let mut view = self.opencode_view.take().unwrap();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc && !matches!(view, View::Loading(_)) {
+            return Ok(());
+        }
+        match &mut view {
+            View::Trust(t, i) => match key.code {
+                KeyCode::Down => *i = (*i + 1).min(2),
+                KeyCode::Up => *i = i.saturating_sub(1),
+                KeyCode::Enter => {
+                    if *i == 2 {
+                        return Ok(());
+                    }
+                    if *i == 1 {
+                        ensure!(
+                            crate::opencode_trust::agent_trust(
+                                &self.state_dir,
+                                t.role,
+                                t.agent.as_deref(),
+                                true
+                            )?,
+                            "Trust requires a mapped Full Access profile and repository trust"
+                        );
+                    } else {
+                        self.composer.chat_approval = Some(ApprovalPolicy::AskUser);
+                    }
+                    return self.submit_interactive_launch(
+                        t.skill.take(),
+                        &t.prompt,
+                        tx,
+                        t.intent.clone(),
+                    );
+                }
+                _ => {}
+            },
+            View::Range(path, q, _) => match key.code {
+                KeyCode::Char(c) if c.is_ascii_digit() || c == '-' => q.push(c),
+                KeyCode::Backspace => {
+                    q.pop();
+                }
+                KeyCode::Enter => {
+                    let (a, b) = q.split_once('-').context("Use first-last")?;
+                    self.preview_text(path.clone(), Some((a.parse()?, b.parse()?)), tx);
+                    return Ok(());
+                }
+                _ => {}
+            },
+            View::Preview(s, _, _) if key.code == KeyCode::Enter => {
+                let mut files = self.composer.text_files.clone();
+                files.retain(|v| v.path != s.path);
+                files.push(s.clone());
+                validate(&files)?;
+                self.composer.text_files = files;
+                self.composer.set_prompt(String::new());
+                self.status_message = Some(format!("Attached {}", s.label()));
+                return Ok(());
+            }
+            View::Preview(s, _, _) if ctrl && key.code == KeyCode::Char('l') => {
+                view = View::Range(s.path.clone(), String::new(), s.text.lines().count())
+            }
+            View::Preview(_, _, n) | View::History(_, _, n) => match key.code {
+                KeyCode::Up => *n = n.saturating_sub(1),
+                KeyCode::Down => *n = n.saturating_add(1),
+                KeyCode::PageDown => *n = n.saturating_add(10),
+                KeyCode::PageUp => *n = n.saturating_sub(10),
+                _ => {}
+            },
+            View::Agent(role, ids, q, i, _) if key.code == KeyCode::Enter => {
+                let value = if ctrl {
+                    q.trim().to_owned()
+                } else {
+                    filter(ids, q)
+                        .get(*i)
+                        .cloned()
+                        .context("No matching agent")?
+                };
+                ensure!(
+                    !value.is_empty()
+                        && value != "forgra-readonly"
+                        && !value.chars().any(char::is_control),
+                    "Invalid primary agent"
+                );
+                let agent = (value != "Provider default").then_some(value);
+                if let Some(role) = *role {
+                    let mut p = profile_for_role_or_default(&self.forgra_config, role);
+                    p.opencode_agent = agent;
+                    self.save_role_profile(role, p, false);
+                } else {
+                    self.composer.active_target_config_mut().opencode_agent = agent.clone();
+                    if let Some(tab) = self.focused_acp_session_mut() {
+                        tab.acp_edits.opencode_agent = agent.clone();
+                    }
+                    self.composer.set_prompt(String::new());
+                    if self.focused_acp_session().is_some_and(|tab| !tab.is_draft) {
+                        self.persist_composer_config();
+                    }
+                    self.status_message = Some(format!(
+                        "OpenCode agent {}{}",
+                        agent.as_deref().unwrap_or("Default"),
+                        if ctrl { " · Unverified" } else { "" }
+                    ));
+                }
+                return Ok(());
+            }
+            View::Files(ids, q, i)
+                if matches!(key.code, KeyCode::Enter | KeyCode::Delete)
+                    || (ctrl && key.code == KeyCode::Char('l')) =>
+            {
+                let path = filter(ids, q)
+                    .get(*i)
+                    .cloned()
+                    .context("No matching file")?;
+                if key.code == KeyCode::Delete {
+                    self.composer.text_files.retain(|v| v.path != path);
+                    self.composer.set_prompt(String::new());
+                } else {
+                    self.preview_text(path, None, tx);
+                }
+                return Ok(());
+            }
+            View::Sessions(items, q, i)
+                if key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('f')) =>
+            {
+                let item = items
+                    .iter()
+                    .filter(|v| v.label().to_lowercase().contains(&q.to_lowercase()))
+                    .nth(*i)
+                    .cloned()
+                    .context("No matching session")?;
+                if ctrl {
+                    self.start_fork(item.id, item.title, None, tx)?;
+                } else {
+                    ensure!(
+                        item.preview,
+                        "Preview disabled because additional directories may be granted. Use Fork into Forgra."
+                    );
+                    let root = self.state_dir.clone();
+                    self.oc_job(tx, async move {
+                        Ok(View::History(
+                            item.title,
+                            sessions::preview(&root, &item.id).await?,
+                            0,
+                        ))
+                    });
+                }
+                return Ok(());
+            }
+            View::Agent(_, _, q, i, _) | View::Files(_, q, i) | View::Sessions(_, q, i) => {
+                match key.code {
+                    KeyCode::Up => *i = i.saturating_sub(1),
+                    KeyCode::Down => *i = i.saturating_add(1),
+                    KeyCode::Backspace => {
+                        q.pop();
+                        *i = 0;
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        q.push(c);
+                        *i = 0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.opencode_view = Some(view);
+        Ok(())
+    }
+}
+
+impl TuiApp {
+    pub(super) fn browse_sessions(&mut self, tx: &Tx) {
+        if !self.ensure_workspace_owner("browse OpenCode sessions") {
+            return;
+        }
+        let root = self.state_dir.clone();
+        let paths = self
+            .interactive_sessions
+            .iter()
+            .filter(|r| r.harness == InteractiveHarness::OpenCode)
+            .map(|r| interactive_session_dir(&root, r.id).join("acp.json"))
+            .collect::<Vec<_>>();
+        self.oc_job(tx, async move {
+            let mut managed = BTreeSet::new();
+            for path in paths {
+                if path.try_exists()? {
+                    managed.insert(
+                        crate::artifacts::read_json::<crate::acp::Session>(path)?.session_id,
+                    );
+                }
+            }
+            Ok(View::Sessions(
+                sessions::list(&root, managed).await?,
+                String::new(),
+                0,
+            ))
+        });
+    }
+    pub(super) fn fork_chat(&mut self, tx: &Tx) -> Result<()> {
+        let tab = self
+            .focused_acp_session()
+            .context("Open a saved OpenCode chat first")?;
+        ensure!(
+            tab.ask.is_none()
+                && tab.harness == InteractiveHarness::OpenCode
+                && !tab.status.is_running()
+                && !tab.is_draft
+                && tab.active_turn_generation.is_none(),
+            "Fork requires an idle standalone OpenCode chat"
+        );
+        let parent = self
+            .interactive_sessions
+            .iter()
+            .find(|r| r.id == tab.session_id)
+            .context("Missing saved conversation")?;
+        let path = self.chat_paths(parent)?.0;
+        self.start_fork(
+            tab.thread_id.clone().context("No provider session")?,
+            parent.title.clone(),
+            Some((parent.id, path)),
+            tx,
+        )
+    }
+    fn start_fork(
+        &mut self,
+        id: String,
+        title: String,
+        parent: Option<(Uuid, Utf8PathBuf)>,
+        tx: &Tx,
+    ) -> Result<()> {
+        ensure!(self.owns_workspace(), "Fork requires the workspace owner");
+        let state = self.state_dir.clone();
+        let root = if parent.is_some() {
+            self.oc_root()
+        } else {
+            state.clone()
+        };
+        let settings = parent.as_ref().map(|_| {
+            (
+                self.composer.interactive_preset,
+                self.composer.chat_selections(),
+            )
+        });
+        let external = parent.is_none();
+        let default_agent = parent
+            .as_ref()
+            .and_then(|_| self.focused_acp_settings()?.writable_agent.clone());
+        let original = parent
+            .as_ref()
+            .and_then(|(id, _)| self.interactive_sessions.iter().find(|r| r.id == *id))
+            .cloned();
+        self.oc_job(tx, async move {
+            let catalog = crate::prompt_catalog::PromptCatalog::load_from_owner(&root)?
+                .snapshot_for_interactive();
+            let paths = codex_session::codex_session_log_paths(&state)?;
+            let mut record = InteractiveSessionRecord::with_snapshot(
+                InteractiveHarness::OpenCode,
+                format!("Fork of {title}"),
+                root.clone(),
+                (Some(paths.markdown.clone()), vec![paths.jsonl]),
+                vec![],
+                0,
+                Box::new(catalog),
+            );
+            record.live_tab_id = None;
+            record.linked_session = parent.as_ref().map(|p| p.0);
+            record.composer_settings = settings;
+            record.mark_terminal(InteractiveSessionStatus::Completed);
+            let local = if let Some((_, path)) = parent {
+                let mut events =
+                    crate::artifacts::decode_transcript_events(&fs::read_to_string(path)?)?
+                        .context("Unsupported transcript")?;
+                if let Some(original) = original {
+                    original.replay_steering(&mut events);
+                }
+                Some(events)
+            } else {
+                None
+            };
+            let (mut session, messages) = sessions::fork(&root, &id, external).await?;
+            session.writable_agent = default_agent;
+            let inherited = local.unwrap_or_else(|| {
+                messages
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, message)| match message {
+                        sessions::Message::User(text) => {
+                            codex_session_prompt_marker_event(i as u64, &text)
+                        }
+                        sessions::Message::Agent(text) => {
+                            Some(crate::artifacts::TranscriptEvent::agent(text))
+                        }
+                        sessions::Message::Tool(event) => Some(event),
+                    })
+                    .collect()
+            });
+            publish_fork(&state, &record, &session, &fork_history(&title, &id, inherited)?)
+                .with_context(||format!("OpenCode created fork {} but Forgra could not save it. Check Browse OpenCode Sessions before trying again.",session.session_id))?;
+            Ok(View::Forked(Box::new(record)))
+        });
+        Ok(())
+    }
+}
+
+// Publish metadata last. A partial fork must never appear as a usable chat.
+fn publish_fork(
+    state: &Utf8Path,
+    record: &InteractiveSessionRecord,
+    session: &crate::acp::Session,
+    history: &str,
+) -> Result<()> {
+    let dir = interactive_session_dir(state, record.id);
+    crate::artifacts::write_json(dir.join("acp.json"), session)?;
+    let path = record
+        .transcript_path
+        .as_deref()
+        .context("Missing fork transcript path")?;
+    ensure!(
+        crate::artifacts::write_atomic_text_noclobber(path, history)?,
+        "Fork transcript already exists"
+    );
+    save_interactive_session(state, record)
+}
+
+// The prefix is part of the fork's own append-only v3 log. Namespace item IDs
+// so a new turn cannot merge with a tool update or correction from the parent.
+fn fork_history(
+    title: &str,
+    id: &str,
+    events: Vec<crate::artifacts::TranscriptEvent>,
+) -> Result<String> {
+    use crate::artifacts::{TranscriptEvent, encode_transcript_event};
+    let marker = |method: &str| {
+        TranscriptEvent::tool_output(
+            Some(method.into()),
+            Some(format!("Forked from {title} · same workspace")),
+            String::new(),
+        )
+        .with_item_id(Some(format!("fork/{id}")))
+    };
+    let mut log = encode_transcript_event(&marker("forgra/fork"))?;
+    for event in events {
+        if matches!(&event,TranscriptEvent::ToolOutput{method:Some(m),..} if matches!(m.as_str(),"forgra/fork"|"forgra/fork-end"|"usage_update"))
+        {
+            continue;
+        }
+        let key = event.item_id().map(|key| format!("inherited/{key}"));
+        log.push_str(&encode_transcript_event(&event.with_item_id(key))?);
+    }
+    log.push_str(&encode_transcript_event(&marker("forgra/fork-end"))?);
+    Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opencode_interrupted_fork_does_not_publish_incomplete_history() {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let path = codex_session::codex_session_log_paths(&root)
+            .unwrap()
+            .markdown;
+        fs::write(&path, "existing history").unwrap();
+        let record = InteractiveSessionRecord::new(
+            InteractiveHarness::OpenCode,
+            "Fork".into(),
+            root.clone(),
+            Some(path.clone()),
+            vec![],
+            vec![],
+            0,
+        );
+        let session = crate::acp::Session {
+            provider: Some(HarnessKind::OpenCode),
+            session_id: "child".into(),
+            completed_compaction_ids: Default::default(),
+            last_session_usd: None,
+            cwd: root.clone(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: None,
+            writable_agent: None,
+        };
+        assert!(publish_fork(&root, &record, &session, "snapshot").is_err());
+        assert!(load_interactive_sessions(&root).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), "existing history");
+    }
+
+    #[test]
+    fn opencode_fork_history_pages_only_when_expanded() {
+        let (_dir, base) = crate::test_support::temp_utf8_dir();
+        let path = base.join("history.md");
+        let mut events = Vec::new();
+        for i in 0..300 {
+            events.push(codex_session_prompt_marker_event(i, "parent prompt").unwrap());
+            events.push(crate::artifacts::TranscriptEvent::agent(format!(
+                "answer {i}"
+            )));
+        }
+        let mut log = fork_history("parent", "id", events).unwrap();
+        log.push_str(
+            &crate::artifacts::encode_transcript_event(&crate::artifacts::TranscriptEvent::agent(
+                "after",
+            ))
+            .unwrap(),
+        );
+        fs::write(&path, &log).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let load = |folds: &TranscriptFoldState| {
+            tasks::indexed_session_history(&path, folds, false, Some(log.len() as u64), 0, None)
+                .unwrap()
+                .unwrap()
+        };
+        let closed = load(&folds);
+        assert!(closed.events.iter().all(|e| !e.body().contains("answer")));
+        assert!(closed.events.iter().any(|e| e.body() == "after"));
+        folds.toggle(FoldId::Call(0));
+        let opened = load(&folds);
+        assert!(opened.page_counts.contains_key(&usize::MAX));
+        assert!(opened.events.iter().any(|e| e.body() == "answer 299"));
+        folds.section = Some(0);
+        assert!(load(&folds).events.iter().any(|e| e.body() == "answer 0"));
+    }
+
+    #[test]
+    fn opencode_text_snapshot_bounds_and_containment() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        fs::write(root.join("sample.md"), "first\nsecond\nthird").unwrap();
+        let View::Preview(file, false, _) = snapshot(&root, "sample.md", Some((2, 2))).unwrap()
+        else {
+            panic!()
+        };
+        fs::write(root.join("sample.md"), "changed").unwrap();
+        let mut file = file;
+        persist(std::slice::from_mut(&mut file), &root, None).unwrap();
+        let blocks = resources(std::slice::from_ref(&file), &root, None).unwrap();
+        let mut missing = file.clone();
+        missing.id = Uuid::new_v4();
+        assert!(resources(&[missing], &root, None).is_err());
+        assert_eq!(blocks[0]["resource"]["text"], "second\n");
+        assert!(validate(&vec![file; 6]).is_err());
+        assert!(!eligible(&root, ".git/config"));
+        assert!(!eligible(&root, ".forgra/config.json"));
+        assert!(!eligible(&root, "../secret.txt"));
+        assert!(!eligible(&root, ".env"));
+        fs::write(root.join("large.md"), "a".repeat(131073)).unwrap();
+        assert!(matches!(
+            snapshot(&root, "large.md", None),
+            Ok(View::Range(..))
+        ));
+        fs::write(root.join("binary"), b"x\0y").unwrap();
+        assert!(snapshot(&root, "binary", None).is_err());
+        fs::write(root.join(".gitignore"), "sample.md\n").unwrap();
+        assert!(snapshot(&root, "sample.md", None).is_err());
+    }
+}

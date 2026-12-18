@@ -33,6 +33,9 @@ impl Progress {
     fn summary(&self, palette: ThemePalette, show_context: bool, width: usize) -> Line<'static> {
         let base = Style::default().fg(palette.accent);
         let mut spans = Vec::new();
+        if let Some(note) = &self.notice {
+            return Line::styled(note.clone(), base);
+        }
         if show_context && let Some(ctx) = self.context {
             spans.push(Span::styled(ctx.label(), ctx.style(base, palette)));
         }
@@ -63,6 +66,9 @@ impl Progress {
 
     fn details(&self, icons: IconMode, palette: ThemePalette) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        if let Some(note) = &self.notice {
+            lines.push(Line::raw(note.clone()));
+        }
         if let Some(ctx) = self.context {
             let mut text = format!("Context window   {}", grouped(ctx.used));
             if let (Some(cap), Some(percent)) = (ctx.capacity, ctx.percent()) {
@@ -163,6 +169,7 @@ impl TuiApp {
             && area.width > 0
             && let Some(progress) = self.tab_progress(id)
             && (self.compacting(id)
+                || progress.notice.is_some()
                 || !progress.entries.is_empty()
                 || !progress.agents.is_empty()
                 || (progress.context.is_some() && self.show_progress_context(id)))

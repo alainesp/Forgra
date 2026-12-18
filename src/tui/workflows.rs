@@ -590,6 +590,7 @@ fn fallback_profile_for_step(step: &Step) -> HarnessProfile {
     step.harness_role
         .map(default_profile_for_role)
         .unwrap_or(HarnessProfile {
+            opencode_agent: None,
             harness: step.harness,
             model: None,
             effort: None,

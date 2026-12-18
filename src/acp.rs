@@ -1,9 +1,12 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 mod dialog;
 mod modes;
+pub(crate) mod opencode;
+pub(crate) use opencode::Stalled;
 pub(crate) mod provider;
 use crate::harness_adapters::{ApprovalPolicy, approval::Resolution};
 pub(crate) mod live_usage;
+pub(crate) mod sessions;
 mod usage;
 pub(crate) use dialog::{
     AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
@@ -55,8 +58,7 @@ pub(crate) struct Session {
     pub commands: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<bool>,
-    /// OpenCode primary agent saved before a read-only turn switched the
-    /// session to the temporary read-only agent.
+    /// Provider primary agent before switching to a read-only or explicit agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_agent: Option<String>,
 }
@@ -247,9 +249,18 @@ impl Session {
                         .or_insert_with(|| label.clone());
                 }
             }
-            Provider::OpenCode => catalog
-                .fallback_efforts
-                .clone_from(&discovered.fallback_efforts),
+            Provider::OpenCode => {
+                catalog
+                    .discovered_effort_models
+                    .clone_from(&discovered.discovered_effort_models);
+                if let Some(model) = current {
+                    catalog.discovered_effort_models.insert(model);
+                }
+                catalog.opencode_agents = opencode::agents(&self.config);
+                catalog
+                    .fallback_efforts
+                    .clone_from(&discovered.fallback_efforts);
+            }
         }
         Some(catalog)
     }
@@ -403,6 +414,17 @@ pub(crate) trait Host {
     fn provider(&self) -> Provider {
         Provider::Antigravity
     }
+    fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
+        None
+    }
+    // Workflow recovery files are invocation-specific. Chat sessions share
+    // their file across turns, so include the durable turn generation too.
+    fn form_generation(&self) -> Option<u64> {
+        None
+    }
+    fn resources(&self) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         None
     }
@@ -496,6 +518,8 @@ struct Connection<W = ChildStdin, R = ChildStdout> {
     input: W,
     lines: Lines<BufReader<R>>,
     next_id: u64,
+    steering: bool,
+    embedded: bool,
     setup: BTreeMap<String, SetupUpdates>,
 }
 
@@ -520,6 +544,9 @@ fn completed_compaction_id(update: &Value) -> Option<&str> {
 impl SetupUpdates {
     fn observe(&mut self, method: &str, params: &Value) {
         let update = &params["update"];
+        if update["_meta"].get("opencode/child-session").is_some() {
+            return;
+        }
         if let Some(id) = completed_compaction_id(update) {
             self.completed_compaction_ids.insert(id.to_owned());
             return;
@@ -595,6 +622,18 @@ impl Connection {
     fn spawn(turn: &Turn<'_>, host: &impl Host) -> Result<Self> {
         let provider = host.provider();
         let spec = provider::launch_spec(provider, turn, host.trust_root().as_deref())?;
+        if provider == Provider::OpenCode && !turn.read_only && turn.options.full_access_requested()
+        {
+            ensure!(
+                crate::opencode_trust::agent_trust(
+                    &host.trust_root().context("No trusted repository")?,
+                    host.role().context("Full Access requires a mapped role")?,
+                    turn.options.opencode_agent.as_deref(),
+                    false
+                )?,
+                "OpenCode Full Access is not trusted for this role and agent"
+            );
+        }
         let mut command =
             crate::commands::background_harness_command(provider.harness_kind(), &spec.executable);
         command.args(&spec.args);
@@ -625,6 +664,8 @@ impl Connection {
             input,
             lines,
             next_id: 0,
+            steering: false,
+            embedded: false,
             setup: BTreeMap::new(),
         })
     }
@@ -659,6 +700,8 @@ impl Connection {
             input,
             lines,
             next_id: 0,
+            steering: false,
+            embedded: false,
             setup: BTreeMap::new(),
         })
     }
@@ -669,11 +712,13 @@ const OPENCODE_SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 pub(crate) struct OpenCodeEffortDiscovery {
+    pub agents: Vec<String>,
     pub(crate) efforts: BTreeMap<String, Vec<String>>,
     pub(crate) warnings: Vec<String>,
 }
 
 struct OpenCodeEffortCollection {
+    agents: Vec<String>,
     efforts: BTreeMap<String, Vec<String>>,
     warnings: Vec<String>,
     timed_out: bool,
@@ -748,6 +793,7 @@ async fn collect_opencode_model_efforts<
         .unwrap_or("model")
         .to_owned();
     let mut collection = OpenCodeEffortCollection {
+        agents: opencode::agents(&initial_config),
         efforts: BTreeMap::new(),
         warnings: Vec::new(),
         timed_out: false,
@@ -884,6 +930,7 @@ where
             }
             Ok(OpenCodeEffortProbe {
                 discovery: OpenCodeEffortDiscovery {
+                    agents: collection.agents,
                     efforts: collection.efforts,
                     warnings,
                 },
@@ -1012,7 +1059,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             approval.review_blocked = true;
             host.approval(approval)?;
         }
-        self.send(json!({"id":dialog.id,"result":value})).await
+        self.send(json!({"id":dialog.id,"result":value})).await?;
+        if let Some(path) = &dialog.draft {
+            crate::artifacts::remove_file_if_exists(path)?;
+        }
+        Ok(())
     }
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -1092,9 +1143,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     .context("OpenCode session does not advertise a model selector")?;
                 let offered = select_options(option);
                 let model = if let Some(requested) = requested {
-                    if offered
-                        .iter()
-                        .any(|choice| choice["value"].as_str() == Some(requested))
+                    if requested.contains('/')
+                        || offered
+                            .iter()
+                            .any(|choice| choice["value"].as_str() == Some(requested))
                     {
                         requested.to_owned()
                     } else {
@@ -1127,6 +1179,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 (option, json!(model), format!("model '{model}'"))
             } else {
                 let Some(effort) = requested else { continue };
+                if effort.eq_ignore_ascii_case("default")
+                    && session.config_option(category).is_none()
+                {
+                    continue;
+                }
                 let model = session.current_value("model").unwrap_or_default();
                 let option = session.config_option(category).with_context(|| {
                     format!("OpenCode model '{model}' does not offer effort '{effort}'")
@@ -1197,7 +1254,15 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             provider.command_name()
         );
         let caps = &init["agentCapabilities"];
+        self.steering = init["_meta"]["steering"]["supported"] == true
+            || caps["_meta"]["steering"]["supported"] == true;
+        self.embedded = caps["promptCapabilities"]["embeddedContext"] == true;
         let mut params = json!({"cwd":turn.cwd,"mcpServers":[]});
+        if provider == Provider::OpenCode
+            && caps["sessionCapabilities"]["additionalDirectories"].is_object()
+        {
+            params["additionalDirectories"] = json!([]);
+        }
         let mut prior = turn
             .session_file
             .filter(|_| turn.resume)
@@ -1356,7 +1421,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             }
         }
         // ACP may advertise commands immediately after the resume response.
-        if host.is_compaction() && session.commands.is_null() {
+        if (host.is_compaction()
+            || (provider == Provider::OpenCode && turn.prompt.starts_with("/provider ")))
+            && session.commands.is_null()
+        {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
             while session.commands.is_null() {
                 let Ok(message) = tokio::time::timeout_at(deadline, self.read()).await else {
@@ -1375,34 +1443,18 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 }
             }
         }
-        let opencode_selection = (provider == Provider::OpenCode).then(|| {
-            let model = turn
-                .options
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(str::to_owned)
-                .or_else(|| session.current_value("model").map(str::to_owned));
-            let effort = turn
-                .options
-                .effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|effort| !effort.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    session
-                        .config_option("thought_level")
-                        .and_then(|_| session.current_value("thought_level"))
-                        .map(str::to_owned)
-                });
-            (model, effort)
-        });
         let approval = self
             .configure_mode(turn, &mut session, &config, &mode_updates)
             .await?;
-        if let Some((model, effort)) = opencode_selection {
+        if provider == Provider::OpenCode {
+            let model = &turn.options.model;
+            let effort = turn.options.effort.clone().or_else(|| {
+                if session.changes_model(model.as_deref()) {
+                    Some("default".into())
+                } else {
+                    None
+                }
+            });
             // Agent selection can replace the advertised model and variant.
             // Resolve and confirm them only after the final agent is selected.
             config_changed |= self
@@ -1413,6 +1465,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     &mut mode_updates,
                 )
                 .await?;
+            ensure!(
+                session.current_value("mode") == Some(approval.provider_setting.as_str()),
+                "OpenCode changed its primary agent during model configuration"
+            );
         }
         host.approval(&approval)?;
         if provider == Provider::OpenCode && !turn.read_only {
@@ -1590,7 +1646,7 @@ async fn run_connected_with_session<
     opened: Option<(Session, bool, Resolution)>,
 ) -> Result<Outcome> {
     let mut pending_text = String::new();
-    let provider = host.provider();
+    let provider = client.provider;
     let prompt = run_prompt(client, turn, &mut pending_text, host, opened);
     let result = if timeout.is_zero() {
         prompt.await
@@ -1600,6 +1656,9 @@ async fn run_connected_with_session<
             .with_context(|| format!("{} ACP step timed out", provider.display_name()))
             .and_then(|r| r)
     };
+    if provider == Provider::OpenCode {
+        host.progress(crate::agent_progress::Update::ProviderNotice(None));
+    }
     flush_agent_text(host, &mut pending_text)?;
     result
 }
@@ -1699,7 +1758,29 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         image_cap || turn.images.is_empty(),
         "ACP session does not accept images"
     );
-    let prompt = prompt_blocks(turn.prompt, turn.images)?;
+    let explicit = turn
+        .prompt
+        .strip_prefix("/provider ")
+        .filter(|_| provider == Provider::OpenCode);
+    let mut prompt = prompt_blocks(turn.prompt, turn.images)?;
+    if let Some(command) = explicit {
+        let command = command.trim_start().trim_start_matches('/');
+        let name = command
+            .split_whitespace()
+            .next()
+            .context("Specify a provider command")?;
+        ensure!(
+            session.available_commands().iter().any(|(n, _)| n == name),
+            "OpenCode command '{name}' unavailable in current session"
+        );
+        prompt[0]["text"] = json!(format!("/{command}"));
+    }
+    let resources = host.resources()?;
+    ensure!(
+        resources.is_empty() || (provider == Provider::OpenCode && client.embedded),
+        "OpenCode does not advertise embedded text resources"
+    );
+    prompt.extend(resources);
     let mut usage = TurnUsage::new(&session, host.live_usage());
     host.before_prompt(&session).await?;
     invalidate_balance(&turn, host, &mut session)?;
@@ -1736,7 +1817,17 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut steers = BTreeMap::new();
     let mut steering_requests = BTreeMap::new();
     let mut idle_recoveries = 0;
-    let idle_timeout = host.idle_timeout();
+    let open_code = provider == Provider::OpenCode;
+    let idle_timeout = if open_code {
+        Some(Duration::from_secs(600))
+    } else {
+        host.idle_timeout()
+    };
+    let mut warned = false;
+    let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut retry_label = String::new();
+    let mut next_tick = tokio::time::Instant::now();
+    let mut child_tools = BTreeMap::new();
     let mut last_activity = tokio::time::Instant::now();
     loop {
         // Once the last RPC completes, late submissions belong to the TUI queue.
@@ -1754,7 +1845,11 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             let answer = host.question(&dialog)?;
             pending = Some((dialog, answer));
         }
-        let idle_deadline = idle_timeout.and_then(|timeout| last_activity.checked_add(timeout));
+        let idle_deadline = retry_at.or_else(|| {
+            idle_timeout.and_then(|timeout| {
+                last_activity.checked_add(if warned { timeout * 2 } else { timeout })
+            })
+        });
         let event = tokio::select! {
             biased;
             _=token.cancelled()=>TurnEvent::Cancel,
@@ -1778,6 +1873,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         turn.steer = None;
                         continue;
                     };
+                    if open_code && !client.steering {
+                        host.delivery(input.id, Delivery::Queued).await?;
+                        continue;
+                    }
                     if !input.images.is_empty() && !image_cap {
                         host.delivery(input.id, Delivery::NotSent).await?;
                         continue;
@@ -1788,12 +1887,32 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     };
                     TurnEvent::Prompt(PromptKind::Steer, input.prompt, Some((input.id, blocks)))
                 },
+            _=tokio::time::sleep_until(next_tick), if retry_at.is_some() && !finished=>{
+                let at=retry_at.unwrap();
+                if at<=tokio::time::Instant::now(){retry_at=None;last_activity=at;warned=false;host.progress(crate::agent_progress::Update::ProviderNotice(None));}
+                else{
+                    host.progress(crate::agent_progress::Update::ProviderNotice(Some(format!("Retry in {}s · {retry_label}",at.saturating_duration_since(tokio::time::Instant::now()).as_secs()+1))));
+                    next_tick=(tokio::time::Instant::now()+Duration::from_secs(1)).min(at);
+                }
+                continue;
+            }
             _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && idle_deadline.is_some() && pending.is_none() => {
                 if result.approval.as_ref().is_some_and(|a| a.review_blocked) {
                     bail!(
                         "{} permission declined. Inspect the transcript before continuing",
                         provider.display_name()
                     );
+                }
+                if open_code {
+                    if let Some(at)=retry_at.take(){ last_activity=at; warned=false;host.progress(crate::agent_progress::Update::ProviderNotice(None)); continue; }
+                    if !warned {
+                        warned=true;
+                        host.progress(crate::agent_progress::Update::ProviderNotice(Some("OpenCode inactive for 10 minutes".into())));
+                        host.event(TranscriptEvent::tool_output(Some("opencode/idle".into()), Some("OpenCode".into()),"No OpenCode activity for 10 minutes. This turn will stop after 20 minutes of inactivity.".to_owned()))?;
+                        continue;
+                    }
+                    let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
+                    return Err(Stalled.into());
                 }
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
@@ -1802,6 +1921,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             msg=client.read(), if !finished => TurnEvent::Message(msg?),
         };
         last_activity = tokio::time::Instant::now();
+        if warned {
+            host.progress(crate::agent_progress::Update::ProviderNotice(None));
+        }
+        warned = false;
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
                 if kind == PromptKind::Primary {
@@ -1845,6 +1968,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     .await?;
             }
             TurnEvent::Cancel => {
+                if retry_at.is_some() {
+                    host.progress(crate::agent_progress::Update::ProviderNotice(None));
+                }
                 let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 while (!outstanding_prompts.is_empty() || !steering_requests.is_empty())
@@ -1895,6 +2021,29 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
             }
             TurnEvent::Message(mut msg) => {
+                if open_code && msg["method"] == "session/update" {
+                    if msg["params"]["sessionId"] != session.session_id {
+                        continue;
+                    }
+                    let update = &msg["params"]["update"];
+                    if opencode::child_update(host, &mut child_tools, update)? {
+                        continue;
+                    }
+                    if let Some(retry) = opencode::retry(update) {
+                        retry_at = retry.as_ref().map(|(at, _)| *at);
+                        host.progress(crate::agent_progress::Update::ProviderNotice(None));
+                        if let Some((_, note)) = retry {
+                            retry_label = note.clone();
+                            next_tick = tokio::time::Instant::now();
+                            host.event(TranscriptEvent::tool_output(
+                                Some("opencode/retry".into()),
+                                Some("OpenCode".into()),
+                                note,
+                            ))?;
+                        }
+                        continue;
+                    }
+                }
                 handle_compaction(
                     &msg,
                     &outstanding_prompts,
@@ -1936,6 +2085,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
+                        if retry_at.take().is_some() {
+                            host.progress(crate::agent_progress::Update::ProviderNotice(None));
+                        }
                         let state = if msg["error"].is_object() {
                             Delivery::rejection(&msg["error"])
                         } else if msg["result"]["stopReason"] == "end_turn" {
@@ -1988,6 +2140,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
                 if msg.get("id").is_some() {
                     if method == "session/request_permission"
+                        && !(open_code
+                            && params["toolCall"]["_meta"]
+                                .get("opencode/child-session")
+                                .is_some())
                         && let Some(id) = params["toolCall"]["toolCallId"].as_str()
                     {
                         // Some providers only send arguments with the permission
@@ -2009,7 +2165,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         turn.read_only,
                         turn.cwd,
                     ) {
-                        Ok(Some(dialog)) => {
+                        Ok(Some(mut dialog)) => {
+                            if open_code {
+                                dialog.bind_form(
+                                    turn.session_file,
+                                    turn.cwd,
+                                    &session.session_id,
+                                    host.form_generation(),
+                                )?;
+                            }
                             if let Some(value) = host.immediate_answer(&dialog)? {
                                 client
                                     .reply_dialog(&dialog, value, &mut result, host)

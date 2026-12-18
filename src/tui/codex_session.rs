@@ -751,6 +751,9 @@ impl TuiApp {
             return true;
         }
         if harness.is_acp() && (tab.thread_id.is_some() || is_running) {
+            if let Some(agent) = &tab.acp_edits.opencode_agent {
+                options.harness_options.opencode_agent = Some(agent.clone());
+            }
             if !tab.resolve_acp_defaults || tab.acp_edits.model.is_some() {
                 options.harness_options.model = tab.acp_edits.model.clone();
             }
@@ -4609,7 +4612,7 @@ pub(super) fn codex_session_launch_dir(
     normalize_codex_process_cwd(&Utf8PathBuf::from(trimmed))
 }
 
-fn codex_session_log_paths(base_dir: &Utf8Path) -> Result<CodexSessionLogPaths> {
+pub(super) fn codex_session_log_paths(base_dir: &Utf8Path) -> Result<CodexSessionLogPaths> {
     let dir = forgra_root(base_dir).join(CODEX_SESSION_LOG_DIR);
     fs::create_dir_all(&dir).with_context(|| format!("creating Codex session log dir {dir}"))?;
     let timestamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
@@ -5153,6 +5156,7 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,

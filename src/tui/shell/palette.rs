@@ -19,6 +19,7 @@ pub(in crate::tui) struct PaletteEntry {
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum PaletteEntryKind {
     ReviewPlan,
+    BrowseOpenCode,
     RefreshProviders,
     Core(MainView),
     HarnessLimits(LimitsView),
@@ -155,6 +156,7 @@ impl TuiApp {
             ),
             PaletteEntry::new("Charts", PaletteEntryKind::Core(MainView::Charts)),
             PaletteEntry::new("Queue", PaletteEntryKind::Core(MainView::Queue)),
+            PaletteEntry::new("Browse OpenCode Sessions", PaletteEntryKind::BrowseOpenCode),
             PaletteEntry::new("Refresh providers", PaletteEntryKind::RefreshProviders),
             PaletteEntry::new("Doctor", PaletteEntryKind::Core(MainView::Doctor)),
             PaletteEntry::new("Settings", PaletteEntryKind::Core(MainView::Settings)),
@@ -288,6 +290,7 @@ impl TuiApp {
         _app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         match entry.kind {
+            PaletteEntryKind::BrowseOpenCode => self.browse_sessions(_app_tx),
             PaletteEntryKind::RefreshProviders => {
                 if self.ensure_workspace_owner("refresh providers")
                     && tokio::runtime::Handle::try_current().is_ok()

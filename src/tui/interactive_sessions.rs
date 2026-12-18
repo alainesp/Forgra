@@ -886,6 +886,21 @@ pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -
     Ok(recovered)
 }
 
+fn snapshot_paths<'a>(
+    base: &'a Utf8Path,
+    turns: &'a [InteractiveSessionTurnRecord],
+) -> impl Iterator<Item = Utf8PathBuf> + 'a {
+    turns
+        .iter()
+        .flat_map(|t| {
+            t.acp_launch
+                .iter()
+                .chain(t.steering.iter().map(|s| &s.launch))
+        })
+        .flat_map(|l| &l.text_files)
+        .map(|s| s.location(base, None))
+}
+
 pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> Result<()> {
     let path = interactive_session_metadata_path(base, session_id);
     let record = read_interactive_session(&path)
@@ -928,6 +943,9 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
                 continue;
             }
             let refs: AttachmentReferences = read_json(other)?;
+            shared.extend(snapshot_paths(base, &refs.turns).filter_map(|path| {
+                contained_existing_artifact_path(attachment_roots, base, &path, "text attachment")
+            }));
             let images = refs.attachments.into_iter().chain(
                 refs.turns
                     .into_iter()
@@ -946,6 +964,17 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
                     "interactive session attachment",
                 )
             }));
+        }
+        for file in snapshot_paths(base, &record.turns) {
+            if let Some(path) =
+                contained_existing_artifact_path(attachment_roots, base, &file, "text attachment")
+                && !shared.contains(&path)
+            {
+                if let Some(parent) = path.parent() {
+                    attachment_dirs.insert(parent.to_owned());
+                }
+                artifact_paths.insert(path);
+            }
         }
         for attachment in record.saved_images() {
             let Some(path) = contained_existing_artifact_path(
@@ -1549,6 +1578,7 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                text_files: vec![],
                 review: None,
                 compact: false,
                 selections: None,
@@ -1608,6 +1638,7 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -2066,6 +2097,7 @@ mod tests {
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: Some(Default::default()),
@@ -2330,6 +2362,7 @@ mod tests {
             },
         ));
         let launch = InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -2382,6 +2415,7 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
+                    text_files: vec![],
                     review: None,
                     compact: false,
                     selections: None,

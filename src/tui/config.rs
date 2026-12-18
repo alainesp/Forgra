@@ -868,6 +868,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
                     (
                         interactive_harness_from_id(harness),
                         ComposerTargetConfig {
+                            opencode_agent: None,
                             model: target.model,
                             effort: target.effort,
                             codex_service_tier: target.codex_service_tier,

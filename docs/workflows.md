@@ -310,3 +310,13 @@ For each automation fire, the operator prepares a normal durable task, writes it
 ## Checkout admission
 
 After dependencies clear, Forgra checks the target working tree before starting or resuming a workflow, including Ask. A task entering its final Git step pauses new starts on that checkout. A workflow without Git registers its nonempty final patch before delivery. Grouped children finish against their parent’s aggregate delivery. Running work continues. Each blocker can resume or rework, and ordinary starts wait for every blocker to clear. Explicit dependencies still apply.
+
+## OpenCode selection and stalled turns
+
+Writable steps use `opencode_agent` from the mapped profile when configured. Read-only steps always require the validated `forgra-readonly` agent. The session must confirm the agent before Forgra checks the provider-qualified model and its effort options. Switching models clears inherited effort. An explicit effort must be available on the destination model.
+
+An OpenCode session runs a single prompt at a time. After ten minutes without activity Forgra records a warning. After twenty minutes it requests cancellation and stops the task. Inspect the preserved worktree and transcript before explicitly resuming or retrying the step. No automatic continuation is sent.
+
+Permission dialogs and user questions suspend inactivity checks. A provider retry suspends them until the announced retry time or an earlier retry-start notification. An explicit step deadline and manual cancellation still apply. The provider can schedule successive waits indefinitely without a deadline.
+
+Child tools appear with their session identity in the transcript. The parent answer supplies the artifact. Parent prompt tokens and the aggregate session cost remain the accounting sources.

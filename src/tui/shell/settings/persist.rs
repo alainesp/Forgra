@@ -38,7 +38,7 @@ impl TuiApp {
         self.save_role_profile(role, profile, true);
     }
 
-    pub(super) fn save_role_profile(
+    pub(in crate::tui) fn save_role_profile(
         &mut self,
         role: HarnessRole,
         profile: HarnessProfile,

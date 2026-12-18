@@ -890,6 +890,7 @@ mod tests {
         config.harness_profiles.insert(
             "other".to_owned(),
             HarnessProfile {
+                opencode_agent: None,
                 harness: HarnessKind::Codex,
                 model: None,
                 effort: None,

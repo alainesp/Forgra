@@ -28,6 +28,7 @@ pub struct Entry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    ProviderNotice(Option<String>),
     Agents(Vec<Agent>),
     Reset,
     AnswerContinuation,
@@ -37,6 +38,7 @@ pub enum Update {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Progress {
+    pub notice: Option<String>,
     pub context: Option<Context>,
     pub agents: Vec<Agent>,
     pub entries: Vec<Entry>,
@@ -75,6 +77,7 @@ impl Progress {
                 self.entries.clear();
                 self.agents.clear();
             }
+            Update::ProviderNotice(value) => self.notice = value,
             Update::Reset => *self = Self::default(),
             Update::Context(value) => self.context = value,
             Update::Checklist(entries) => self.entries = entries,
@@ -89,6 +92,20 @@ pub struct Agent {
     pub name: String,
     pub role: String,
     pub status: String,
+}
+
+pub(crate) fn opencode_child(id: &str, child: &serde_json::Value) -> Update {
+    Update::Agents(vec![Agent {
+        id: format!("opencode/{id}"),
+        spawn_snapshot: child["status"].is_null(),
+        name: clean(child["title"].as_str().unwrap_or(id)),
+        role: format!(
+            "depth {} · parent {}",
+            child["depth"].as_u64().unwrap_or(1),
+            clean(child["parentID"].as_str().unwrap_or("?"))
+        ),
+        status: clean(child["status"].as_str().unwrap_or("started")),
+    }])
 }
 
 fn launch_phase(status: &str) -> u8 {

@@ -130,12 +130,15 @@ fn full_access_profiles(config: &ForgraConfig) -> BTreeMap<String, (String, Vec<
         if roles.is_empty() {
             continue;
         }
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "version": 1,
             "name": name,
             "approval_policy": "full_access",
             "roles": roles,
         });
+        if let Some(agent) = &profile.opencode_agent {
+            value["agent"] = serde_json::json!(agent);
+        }
         let fingerprint = sha256_hex(value.to_string().as_bytes());
         profiles.insert(name.clone(), (fingerprint, roles));
     }
@@ -235,6 +238,47 @@ pub fn repo_is_trusted(repo_root: &Utf8Path) -> bool {
     launch_trust_for_repo(repo_root).repository
 }
 
+pub(crate) fn agent_trust(
+    root: &Utf8Path,
+    role: HarnessRole,
+    agent: Option<&str>,
+    grant: bool,
+) -> Result<bool> {
+    let path = trust_path_for_repo(root)?;
+    let _lock = lock_trust(&path, "OpenCode")?;
+    let Some(mut record) = read_trust_record(&path)? else {
+        return Ok(false);
+    };
+    let (mut config, warning) = crate::harness_config::load_forgra_config(root);
+    if let Some(warning) = warning {
+        bail!("{warning}")
+    }
+    let Some(name) = config.roles.get(&role).cloned() else {
+        return Ok(false);
+    };
+    let Some(profile) = config.harness_profiles.get_mut(&name) else {
+        return Ok(false);
+    };
+    profile.opencode_agent = agent.map(str::to_owned);
+    let Some((fingerprint, _)) = full_access_profiles(&config).remove(&name) else {
+        return Ok(false);
+    };
+    let key = format!("agent/{}/{fingerprint}", sha256_hex(name.as_bytes()));
+    if record.full_access
+        && [name, key.clone()]
+            .iter()
+            .any(|k| record.full_access_profiles.get(k) == Some(&fingerprint))
+    {
+        return Ok(true);
+    }
+    if grant {
+        record.full_access = true;
+        record.full_access_profiles.insert(key, fingerprint);
+        write_json(&path, &record)?;
+    }
+    Ok(grant)
+}
+
 pub fn launch_trust_for_repo(repo_root: &Utf8Path) -> OpenCodeLaunchTrust {
     let record = trust_path_for_repo(repo_root)
         .ok()
@@ -324,7 +368,12 @@ pub fn revoke_opencode_profile_trust(repo_root: &Utf8Path, profile_name: &str) -
     let Some(mut record) = read_trust_record(&trust_path)? else {
         return Ok(false);
     };
-    let removed = record.full_access_profiles.remove(profile_name).is_some();
+    let old = record.full_access_profiles.len();
+    let prefix = format!("agent/{}/", sha256_hex(profile_name.as_bytes()));
+    record
+        .full_access_profiles
+        .retain(|k, _| k != profile_name && !k.starts_with(&prefix));
+    let removed = old != record.full_access_profiles.len();
     if removed {
         record.full_access = !record.full_access_profiles.is_empty();
         write_json(&trust_path, &record)?;
@@ -416,6 +465,27 @@ mod tests {
     }
 
     #[test]
+    fn opencode_agent_fingerprint_is_bound_to_the_role_mapping() {
+        let (_temp, root) = temp_git_repo();
+        let mut c = config();
+        let role = HarnessRole::WorkflowReview;
+        c.roles.insert(role, "danger".into());
+        trust_opencode_config(&root, &c).unwrap();
+        assert!(
+            !evaluate_opencode_trust(&root, &c)
+                .unwrap()
+                .affects_role(role)
+        );
+        c.harness_profiles.get_mut("danger").unwrap().opencode_agent = Some("custom".into());
+        assert!(
+            evaluate_opencode_trust(&root, &c)
+                .unwrap()
+                .affects_role(role)
+        );
+        assert!(repo_is_trusted(&root));
+    }
+
+    #[test]
     fn full_access_requires_separate_explicit_trust() {
         let (_temp, root) = temp_git_repo();
         let mut config = config();
@@ -483,6 +553,7 @@ mod tests {
         config.harness_profiles.insert(
             "new-danger".to_owned(),
             crate::harness_config::HarnessProfile {
+                opencode_agent: None,
                 harness: HarnessKind::OpenCode,
                 model: Some("opencode/free".to_owned()),
                 codex_service_tier: None,

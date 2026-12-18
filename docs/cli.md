@@ -159,3 +159,9 @@ See [Automation](automation.md) for trigger, recovery, concurrency, and failure 
 ## Resolving a Git wait
 
 A deferred run, start, resume or retry exits unsuccessfully and identifies the blocking task and workspace. Task preparation and answer persistence remain available. After saving an answer, use `forgra task resume <task_id>` once delivery clears. In the owning workspace, resume the blocker or use `forgra task stop <task_id>` to stop an idle blocker while retaining its work. For a stopped subtask group awaiting delivery, use `forgra task resume <parent_task_id>` to enqueue its saved aggregate patch without rerunning children. For outstanding deliveries use `forgra queue cancel <item_id>`. Explicit queue retry restores the pause. From the target checkout, `forgra task release-orphan <task_id>` checks that the task directory is absent and no execution or delivery owner remains. Restore access to the owning workspace before attempting recovery.
+
+## OpenCode diagnostics and profiles
+
+Run `forgra doctor --json` to inspect executable availability, version, ACP command availability, repository trust, Full Access and cached discovery. A model list does not prove access to a provider. Sign in externally with `opencode auth login`. Forgra never requests login credentials.
+
+A writable OpenCode harness profile accepts an optional `opencode_agent` string. For example, `{"harness":"opencode","opencode_agent":"build","model":"provider/model"}` selects an advertised primary agent. Omitting the agent leaves selection to OpenCode. Changing the explicit agent or mapped roles changes the Full Access fingerprint. Existing provider-default fingerprints remain valid. See [OpenCode recovery](workflows.md#opencode-selection-and-stalled-turns).

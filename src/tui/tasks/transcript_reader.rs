@@ -913,6 +913,15 @@ pub(in crate::tui) fn indexed_session_history(
     let warning = damaged.then(|| TRANSCRIPT_RECORD_OMISSION_WARNING.to_owned());
     let mut reader = BufReader::new(file);
     let mut page_counts = BTreeMap::new();
+    let fork = transcript::is_fork_boundary(&full.events[0], "forgra/fork");
+    let hidden_end = if fork && !copying && !folds.is_expanded(FoldId::Call(base)) {
+        full.events
+            .iter()
+            .position(|e| transcript::is_fork_boundary(e, "forgra/fork-end"))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let Section {
         records: range,
         part: answer_part,
@@ -922,11 +931,17 @@ pub(in crate::tui) fn indexed_session_history(
             part: None,
         }
     } else {
-        let last = full.sections.len() - 1;
+        let first = full
+            .sections
+            .partition_point(|s| s.records.end <= hidden_end);
+        let visible = &full.sections[first..];
+        let last = visible.len() - 1;
         if last > 0 {
             page_counts.insert(usize::MAX, last + 1);
         }
-        full.sections[folds.section.unwrap_or(last).min(last)].clone()
+        let mut section = visible[folds.section.unwrap_or(last).min(last)].clone();
+        section.records.start = section.records.start.max(hidden_end);
+        section
     };
     let previous_prompt = full.events[..range.start]
         .iter()
@@ -977,16 +992,24 @@ pub(in crate::tui) fn indexed_session_history(
         );
         let mut event = full.events[first].clone();
         *event.body_mut() = span.sanitize(&text);
+        let mut events = vec![event];
+        let mut body_lengths = vec![span];
+        let mut event_offsets = vec![base + full.offsets[first]];
+        if fork && hidden_end == 0 {
+            events.insert(0, full.events[0].clone());
+            body_lengths.insert(0, SteeringSpan::default());
+            event_offsets.insert(0, base);
+        }
         return Ok(Some(SemanticTranscriptSource {
             answer_part,
             preceding_prompt,
             preceding_bytes,
             continues,
-            body_lengths: vec![span],
+            body_lengths,
             page_counts,
-            event_offsets: vec![base + full.offsets[first]],
+            event_offsets,
             indexes: vec![shared],
-            events: vec![event],
+            events,
             terminal_bytes: None,
             warning,
         }));
@@ -1232,6 +1255,14 @@ pub(in crate::tui) fn indexed_session_history(
                 span.len += full.body_len(i).max(1);
             }
         }
+    }
+    if fork
+        && range.start > 0
+        && (range.start == hidden_end || (hidden_end == 0 && folds.is_expanded(FoldId::Call(base))))
+    {
+        events.insert(0, full.events[0].clone());
+        event_offsets.insert(0, base);
+        body_lengths.insert(0, SteeringSpan::default());
     }
     for (event, span) in events.iter_mut().zip(&mut body_lengths) {
         if streamed_message(event) {

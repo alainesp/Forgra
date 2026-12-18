@@ -159,6 +159,11 @@ impl TuiApp {
                                 .map(CodexServiceTier::display_label)
                                 .unwrap_or("Standard")
                                 .to_owned()
+                        } else if profile.harness.real_kind() == HarnessKind::OpenCode {
+                            profile
+                                .opencode_agent
+                                .clone()
+                                .unwrap_or_else(|| "Default".into())
                         } else {
                             String::new()
                         },
@@ -213,13 +218,16 @@ impl TuiApp {
         } else {
             "fallback".to_owned()
         };
-        let lines = self.settings_status_lines(
+        let mut lines = self.settings_status_lines(
             &config_path,
             &config_status,
             &catalog_path,
             &catalog_status,
             &footer_fields,
         );
+        lines.push(Line::from(
+            "OpenCode · A agent · F7 copy opencode auth login · F6 Check again",
+        ));
         frame.render_widget(
             Paragraph::new(lines)
                 .block(panel_block("Files & Status", self.palette))

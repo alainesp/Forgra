@@ -1,3 +1,4 @@
+mod opencode;
 mod deps {
     #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) use super::guarded_fs as fs;
@@ -72,7 +73,7 @@ mod deps {
     };
     pub(super) use crate::harness_catalog::{
         CatalogRefresh, CodexFastCapability, HarnessCatalog, HarnessModel, load_tui_model_catalog,
-        refresh_tui_model_catalog, tui_model_catalog_path,
+        tui_model_catalog_path,
     };
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,

@@ -467,8 +467,29 @@ impl TuiApp {
         let base = self.state_dir.clone();
         let cached = self.model_catalog.clone();
         let tx = app_tx.clone();
+        let priority = self
+            .composer
+            .targets
+            .get(&InteractiveHarness::OpenCode)
+            .and_then(|t| t.model.clone())
+            .into_iter()
+            .chain(
+                self.forgra_config
+                    .harness_profiles
+                    .values()
+                    .filter(|p| p.harness.real_kind() == HarnessKind::OpenCode)
+                    .filter_map(|p| p.model.clone()),
+            )
+            .collect();
         tokio::spawn(async move {
-            let refresh = refresh_tui_model_catalog(base, cached).await;
+            let refresh =
+                crate::harness_catalog::refresh_progressively(base, cached, priority, |partial| {
+                    let _ = tx.send(TuiMessage::CatalogPartial(
+                        partial.catalog.clone(),
+                        partial.fresh.clone(),
+                    ));
+                })
+                .await;
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
                 refresh,
             )));

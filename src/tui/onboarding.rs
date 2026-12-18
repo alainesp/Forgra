@@ -1150,6 +1150,14 @@ impl TuiApp {
         key: KeyEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        if key.code == KeyCode::F(7) {
+            self.copy_login();
+            return Ok(());
+        }
+        if key.code == KeyCode::F(6) {
+            self.check_opencode(app_tx);
+            return Ok(());
+        }
         let mut reset_detection = false;
         let mut apply_onboarding = false;
         let mut error_message = None;
@@ -2557,7 +2565,7 @@ fn native_approval_warnings(onboarding: &OnboardingWizard) -> &'static [&'static
     ) {
         (true, false) => &[
             WARNING,
-            "OpenCode uses its configured primary agent and local permissions.",
+            "OpenCode uses local permissions. F7 copy opencode auth login · F6 Check again.",
         ],
         (true, true) => &[
             WARNING,

@@ -1135,7 +1135,7 @@ fn same_component(left: Utf8Component<'_>, right: Utf8Component<'_>) -> bool {
     }
 }
 
-fn sensitive_path_within_workspace(path: &Utf8Path, workspace: &Utf8Path) -> bool {
+pub(crate) fn sensitive_path_within_workspace(path: &Utf8Path, workspace: &Utf8Path) -> bool {
     let workspace_components = workspace.components().count();
     path.components()
         .skip(workspace_components)

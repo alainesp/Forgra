@@ -1117,10 +1117,44 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 send_result(
                     &mut stdout,
                     &id,
-                    r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true}},"_meta":{"steering":{"supported":true}}}"#,
+                    r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{},"fork":{},"additionalDirectories":{}},"promptCapabilities":{"image":true,"embeddedContext":true}},"_meta":{"steering":{"supported":true}}}"#,
+                )?;
+            }
+            Some("session/list") => {
+                let cwd = json_string(&json_string_field(&line, "cwd").unwrap_or_default());
+                let result = if line.contains("\"cursor\"") {
+                    format!(
+                        r#"{{"sessions":[{{"sessionId":"grant","cwd":{cwd},"additionalDirectories":["/outside"]}},{{"sessionId":"child","cwd":{cwd},"_meta":{{"opencode/child-session":{{"id":"child"}}}}}}]}}"#
+                    )
+                } else {
+                    format!(
+                        r#"{{"sessions":[{{"sessionId":"external","title":"External","cwd":{cwd},"additionalDirectories":[]}},{{"sessionId":"fake-opencode","cwd":{cwd}}}],"nextCursor":"2"}}"#
+                    )
+                };
+                send_result(&mut stdout, &id, &result)?;
+            }
+            Some("session/fork") => {
+                assert!(line.contains("\"additionalDirectories\":[]"));
+                load_state(&mut model, &mut effort, &mut mode, &mut cost);
+                send_result(
+                    &mut stdout,
+                    &id,
+                    &opencode_acp_config(&model, &effort, &mode)
+                        .replace("fake-opencode", "forked-opencode"),
                 )?;
             }
             Some("session/new" | "session/resume" | "session/load") => {
+                if method.as_deref() == Some("session/load") {
+                    let session = json_string_field(&line, "sessionId").unwrap_or_default();
+                    assert_ne!(session, "grant", "must never load original granted session");
+                    if matches!(session.as_str(), "external" | "forked-opencode") {
+                        assert!(line.contains("\"additionalDirectories\":[]"));
+                        writeln!(
+                            stdout,
+                            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"inherited response"}}}}}}}}"#
+                        )?;
+                    }
+                }
                 if method.as_deref() == Some("session/new") {
                     model = "opencode/deepseek-v4.1-flash-free".to_owned();
                     effort = "default".to_owned();

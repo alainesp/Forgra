@@ -1,3 +1,4 @@
+mod opencode;
 use super::Provider;
 use super::*;
 use crate::harness_adapters::{
@@ -12,6 +13,8 @@ pub(crate) enum DialogAnswer {
 
 #[derive(Clone)]
 pub(crate) struct AcpDialog {
+    pub(crate) opencode: bool,
+    pub(crate) draft: Option<Utf8PathBuf>,
     pub id: Value,
     pub params: Value,
     pub question: HarnessUserQuestion,
@@ -131,9 +134,24 @@ impl AcpDialog {
                     .unwrap_or_default();
                 let action =
                     crate::log_redaction::redact_secrets(&serde_json::to_string_pretty(tool)?);
+                let child = tool["_meta"]
+                    .get("opencode/child-session")
+                    .filter(|_| provider == Provider::OpenCode)
+                    .map(|c| {
+                        format!(
+                            " child {}",
+                            crate::log_redaction::redact_secrets(
+                                c["title"]
+                                    .as_str()
+                                    .or_else(|| c["id"].as_str())
+                                    .unwrap_or("unknown")
+                            )
+                        )
+                    })
+                    .unwrap_or_default();
                 let question = HarnessUserQuestion {
                     explain: None,
-                    question: format!("{label} requests permission\n{action}"),
+                    question: format!("{label}{child} requests permission\n{action}"),
                     kind: HarnessQuestionKind::AcpPermission,
                     options,
                 };
@@ -179,6 +197,8 @@ impl AcpDialog {
             _ => return Ok(None),
         };
         Ok(Some(Self {
+            opencode: provider == Provider::OpenCode,
+            draft: None,
             id: msg["id"].clone(),
             params: p.clone(),
             question,
@@ -203,6 +223,11 @@ impl AcpDialog {
         let schema = &self.params["requestedSchema"];
         let form = FormSchema::compile(schema)?;
         let validator = &form.validator;
+        if self.opencode
+            && let Some(fields) = opencode::fields(schema, &form)
+        {
+            return opencode::interact(self, &form, fields, ask).await;
+        }
         if let Some(questions) = ask_question_fields(schema, &form) {
             return answer_ask_questions(validator, questions, ask).await;
         }

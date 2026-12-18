@@ -2,6 +2,13 @@ use super::app::PendingFinish;
 use super::*;
 
 pub(super) enum TuiMessage {
+    CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
+    CatalogError(String),
+    Efforts(
+        String,
+        Box<Result<crate::harness_catalog::HarnessCatalogEntry>>,
+    ),
+    OpenCode(Uuid, Box<Result<opencode::View>>),
     ExplanationTranscript,
     Explanation(Uuid, Uuid, explain::Outcome),
     ArtifactEntries(u64, Box<tasks::TaskOutputEntriesCache>),
@@ -193,6 +200,10 @@ impl TuiMessageEffects {
 impl TuiMessage {
     pub(super) fn effects(&self) -> TuiMessageEffects {
         match self {
+            Self::Efforts(..)
+            | Self::CatalogError(_)
+            | Self::CatalogPartial(..)
+            | Self::OpenCode(..) => TuiMessageEffects::redraw(),
             Self::QueueFinished { result: Ok(report) } if report.busy.is_some() => {
                 TuiMessageEffects::redraw()
             }
@@ -312,6 +323,31 @@ impl TuiApp {
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         match message {
+            TuiMessage::OpenCode(id, result) => self.opencode_result(id, *result),
+            TuiMessage::Efforts(model, result) => {
+                self.model_probes.remove(&model);
+                match *result {
+                    Err(e) => {
+                        self.model_catalog_warning =
+                            Some(format!("OpenCode discovery failed: {e:#}"))
+                    }
+                    Ok(entry) => {
+                        let current = self
+                            .model_catalog
+                            .harnesses
+                            .entry(HarnessKind::OpenCode)
+                            .or_default();
+                        if entry.generation >= current.generation {
+                            *current = entry;
+                        }
+                    }
+                }
+            }
+            TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
+            TuiMessage::CatalogPartial(catalog, fresh) => {
+                self.publish_catalog(catalog);
+                self.fresh_catalogs = fresh;
+            }
             TuiMessage::DoctorFinished(report) => {
                 self.doctor_report = Some(report);
                 self.doctor_pending = false;
@@ -828,7 +864,7 @@ impl TuiApp {
         match message {
             TuiRefreshMessage::ModelCatalog(refresh) => {
                 self.fresh_catalogs = refresh.fresh;
-                self.model_catalog = refresh.catalog;
+                self.publish_catalog(refresh.catalog);
                 self.model_catalog_pending = false;
                 self.model_catalog_warning = if refresh.warnings.is_empty() {
                     None

@@ -109,6 +109,8 @@ impl CodexServiceTier {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_agent: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

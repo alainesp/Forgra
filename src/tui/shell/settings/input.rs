@@ -27,6 +27,11 @@ impl TuiApp {
             return;
         }
         match key.code {
+            KeyCode::Char('a') if self.settings.selection.is_role() => {
+                self.pick_agent(Some(self.selected_settings_role()))
+            }
+            KeyCode::F(6) => self.check_opencode(app_tx),
+            KeyCode::F(7) => self.copy_login(),
             KeyCode::Char('p') => self.open_prompt_settings(),
             KeyCode::Char('h') => self.settings.page = SettingsPage::GitHub,
             KeyCode::Char('g') => self.settings.page = SettingsPage::General,
@@ -293,6 +298,7 @@ impl TuiApp {
                             if harness_changed {
                                 profile.model = None;
                                 profile.effort = None;
+                                profile.opencode_agent = None;
                             }
                             if harness != HarnessKind::Codex
                                 || profile.harness != HarnessKind::Codex
@@ -361,6 +367,9 @@ impl TuiApp {
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
                         profile.select_model(&self.model_catalog, &model);
+                        if profile.harness.real_kind() == HarnessKind::OpenCode {
+                            self.probe_opencode_model(&model);
+                        }
                         let resolved = crate::harness_config::effective_profile_from_base(
                             &self.model_catalog,
                             Some(role),

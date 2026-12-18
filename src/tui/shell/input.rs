@@ -25,6 +25,14 @@ impl TuiApp {
             return Ok(false);
         }
         self.error_message = None;
+        if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
+            if key.kind == KeyEventKind::Press
+                && let Err(e) = self.opencode_key(key, app_tx)
+            {
+                self.error_message = Some(format!("{e:#}"));
+            }
+            return Ok(false);
+        }
         if self.handle_modal_dialog_notice_key(key) {
             return Ok(false);
         }
@@ -185,6 +193,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
+        if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
+            return Ok(());
+        }
         if self.pending_quit.is_some() {
             return Ok(());
         }
@@ -659,7 +670,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
-        if self.pending_quit.is_some() {
+        if self.pending_quit.is_some()
+            || (self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none())
+        {
             return Ok(false);
         }
         if self.plan_mouse(mouse, app_tx)? {

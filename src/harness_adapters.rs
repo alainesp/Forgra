@@ -29,6 +29,7 @@ pub(crate) mod approval;
 mod codex_app;
 pub(crate) use codex_app::CodexFinalMessageTracker;
 mod codex_approval;
+pub(crate) use codex_approval::sensitive_path_within_workspace;
 mod codex_questions;
 mod common;
 mod fake;
@@ -736,6 +737,7 @@ mod tests {
             cwd,
             Some(HarnessRole::WorkflowPlan),
             HarnessOptions {
+                opencode_agent: None,
                 model: Some("codex-model".to_owned()),
                 effort: Some("high".to_owned()),
                 codex_service_tier: None,
@@ -977,6 +979,7 @@ mod tests {
                 cwd,
                 role,
                 HarnessOptions {
+                    opencode_agent: None,
                     model: Some("codex-model".to_owned()),
                     effort: Some("medium".to_owned()),
                     codex_service_tier: None,
@@ -1034,6 +1037,7 @@ mod tests {
                 cwd.clone(),
                 Some(role),
                 HarnessOptions {
+                    opencode_agent: None,
                     model: Some("codex-model".to_owned()),
                     effort: None,
                     codex_service_tier: None,
@@ -1345,6 +1349,7 @@ mod tests {
             HarnessKind::Codex,
             &cwd,
             HarnessOptions {
+                opencode_agent: None,
                 model: Some("codex-model".into()),
                 effort: Some("medium".into()),
                 codex_service_tier: None,
@@ -1401,6 +1406,7 @@ mod tests {
             Some(HarnessRole::WorkflowPlan),
             &cwd,
             HarnessOptions {
+                opencode_agent: None,
                 model: Some("codex-model".into()),
                 effort: Some("high".into()),
                 codex_service_tier: None,
@@ -3205,6 +3211,7 @@ mod tests {
             Some(HarnessRole::WorkflowReview),
             &cwd,
             HarnessOptions {
+                opencode_agent: None,
                 model: None,
                 effort: None,
                 codex_service_tier: None,

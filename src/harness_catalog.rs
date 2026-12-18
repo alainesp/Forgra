@@ -387,10 +387,14 @@ pub struct HarnessCatalogEntry {
     pub fallback_efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub antigravity_model_labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opencode_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) generation: Option<u64>,
     /// Models whose effort list came from an authoritative probe during the
     /// current discovery pass. Merge must not restore stale cached variants
     /// for these entries, even when the discovered list is empty.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) discovered_effort_models: BTreeSet<String>,
 }
 
@@ -556,7 +560,14 @@ impl HarnessCatalog {
             return false;
         };
         let entry = self.harnesses.entry(HarnessKind::OpenCode).or_default();
-        let mut changed = false;
+        let agents = crate::acp::opencode::agents(&session.config);
+        let mut changed = !agents.is_empty() && agents != entry.opencode_agents;
+        if changed {
+            entry.opencode_agents = agents;
+        }
+        if let Some(model) = session.current_value("model") {
+            changed |= entry.discovered_effort_models.insert(model.to_owned());
+        }
         for model in learned.models {
             let Some(existing) = entry
                 .models
@@ -588,10 +599,19 @@ pub(crate) fn persist_opencode_session_catalog(
     if session.provider() != crate::acp::provider::Provider::OpenCode {
         return Ok(false);
     }
-    let (mut catalog, _) = load_tui_model_catalog(base);
+    let _lock = catalog_lock(base)?;
+    let (mut catalog, warning) = load_tui_model_catalog(base);
+    if let Some(warning) = warning {
+        bail!("{warning}")
+    }
     if !catalog.learn_opencode_session(session) {
         return Ok(false);
     }
+    catalog
+        .harnesses
+        .entry(HarnessKind::OpenCode)
+        .or_default()
+        .generation = Some(generation());
     save_tui_model_catalog(base, &catalog)?;
     Ok(true)
 }
@@ -600,9 +620,34 @@ pub fn tui_model_catalog_path(base: &Utf8Path) -> Utf8PathBuf {
     forgra_root(base).join(CATALOG_FILE)
 }
 
+fn generation() -> u64 {
+    time::OffsetDateTime::now_utc().unix_timestamp_nanos() as u64
+}
+fn catalog_lock(base: &Utf8Path) -> Result<std::fs::File> {
+    let path = tui_model_catalog_path(base).with_extension("lock");
+    std::fs::create_dir_all(forgra_root(base))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 pub async fn refresh_tui_model_catalog(
     base: Utf8PathBuf,
     cached: HarnessCatalog,
+) -> CatalogRefresh {
+    refresh_progressively(base, cached, Vec::new(), |_| {}).await
+}
+
+pub(crate) async fn refresh_progressively(
+    base: Utf8PathBuf,
+    cached: HarnessCatalog,
+    priority: Vec<String>,
+    mut publish: impl FnMut(&CatalogRefresh),
 ) -> CatalogRefresh {
     if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
         return CatalogRefresh {
@@ -611,57 +656,84 @@ pub async fn refresh_tui_model_catalog(
             warnings: vec![error.to_string()],
         };
     }
-    let (codex, agy, opencode) = tokio::join!(
-        discover_harness_catalog(&base, HarnessKind::Codex),
-        discover_harness_catalog(&base, HarnessKind::Antigravity),
-        discover_harness_catalog(&base, HarnessKind::OpenCode),
-    );
-    let mut results = Vec::new();
-    let mut discovered_warnings = Vec::new();
-    for (harness, result) in [
-        (HarnessKind::Codex, codex),
-        (HarnessKind::Antigravity, agy),
-        (HarnessKind::OpenCode, opencode),
-    ] {
-        let result = result.and_then(|(entry, warnings)| {
-            anyhow::ensure!(!entry.models.is_empty(), "empty model list");
-            Ok((entry, warnings))
-        });
-        match result {
-            Ok((entry, warnings)) => {
-                discovered_warnings.extend(warnings);
-                results.push((harness, Ok(entry)));
-            }
-            Err(error) => results.push((harness, Err(error))),
-        }
-    }
-    let mut fresh: Vec<_> = results
-        .iter()
-        .filter_map(|(kind, result)| result.is_ok().then_some(*kind))
-        .collect();
-    let (catalog, mut warnings) = merge_catalog_results(cached, results);
-    warnings.extend(discovered_warnings);
-    if fresh.is_empty() {
-        return CatalogRefresh {
-            fresh,
-            catalog,
-            warnings,
-        };
-    }
-    let catalog = match save_tui_model_catalog(&base, &catalog) {
-        Ok(()) => catalog,
-        Err(error) => {
-            fresh.clear();
-            warnings.push(format!("TUI model catalog cache save failed: {error:#}"));
-            // Keep the persisted catalog authoritative so preview, launch, resume, and queue agree.
-            load_tui_model_catalog(&base).0
+    let started = generation();
+    let mut report = CatalogRefresh {
+        fresh: vec![],
+        catalog: cached,
+        warnings: vec![],
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let discover = |kind| {
+        let tx = tx.clone();
+        let base = base.clone();
+        let priority = priority.clone();
+        async move {
+            let result = if kind == HarnessKind::OpenCode {
+                discover_opencode_catalog(&base, priority, |entry| {
+                    let _ = tx.send((kind, Ok((entry, vec![]))));
+                })
+                .await
+            } else {
+                discover_harness_catalog(&base, kind).await
+            };
+            let _ = tx.send((kind, result));
         }
     };
-    CatalogRefresh {
-        fresh,
-        catalog,
-        warnings,
-    }
+    let workers = (
+        discover(HarnessKind::Codex),
+        discover(HarnessKind::Antigravity),
+        discover(HarnessKind::OpenCode),
+    );
+    drop(tx);
+    let collect = async {
+        while let Some((kind, result)) = rx.recv().await {
+            let result = result.and_then(|(mut entry, warnings)| {
+                anyhow::ensure!(!entry.models.is_empty(), "empty model list");
+                report.warnings.extend(warnings);
+                let _lock = catalog_lock(&base)?;
+                let (disk, _) = load_tui_model_catalog(&base);
+                let mut current = report.catalog.clone();
+                for (k, v) in disk.harnesses {
+                    if v.generation.is_some()
+                        && v.generation >= current.harnesses.get(&k).and_then(|h| h.generation)
+                    {
+                        current.harnesses.insert(k, v);
+                    }
+                }
+                if current.harnesses.get(&kind).and_then(|v| v.generation) > Some(started) {
+                    report.catalog = current;
+                    return Ok(());
+                }
+                entry.generation = Some(started);
+                let (catalog, warnings) = merge_catalog_results(current, [(kind, Ok(entry))]);
+                report.warnings.extend(warnings);
+                if let Err(error) = save_tui_model_catalog(&base, &catalog) {
+                    report.catalog = load_tui_model_catalog(&base).0;
+                    let warning = format!("TUI model catalog cache save failed: {error:#}");
+                    if !report.warnings.contains(&warning) {
+                        report.warnings.push(warning);
+                    }
+                    return Ok(());
+                }
+                report.catalog = catalog;
+                if !report.fresh.contains(&kind) {
+                    report.fresh.push(kind);
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                report.warnings.push(format!(
+                    "{} model discovery failed. Retaining previous choices. {}",
+                    kind.display_name(),
+                    crate::log_redaction::redact_secrets(&format!("{error:#}"))
+                ));
+            }
+            publish(&report);
+        }
+    };
+    tokio::join!(workers.0, workers.1, workers.2, collect);
+    report.fresh.sort();
+    report
 }
 
 pub fn merge_catalog_results(
@@ -699,7 +771,20 @@ pub fn merge_catalog_results(
                             }
                         }
                     }
-                    catalog.discovered_effort_models.clear();
+                    if let Some(previous) = cached.harnesses.get(&harness.real_kind()) {
+                        if catalog.opencode_agents.is_empty() {
+                            catalog
+                                .opencode_agents
+                                .clone_from(&previous.opencode_agents);
+                        }
+                        catalog.discovered_effort_models.extend(
+                            previous
+                                .discovered_effort_models
+                                .iter()
+                                .filter(|id| catalog.models.iter().any(|m| &m.value == *id))
+                                .cloned(),
+                        );
+                    }
                 }
                 cached.harnesses.insert(harness.real_kind(), catalog);
             }
@@ -824,12 +909,16 @@ async fn discover_harness_catalog(
                 .await?,
             Vec::new(),
         )),
-        HarnessKind::OpenCode => discover_opencode_catalog(base).await,
+        HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], |_| {}).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
 
-async fn discover_opencode_catalog(base: &Utf8Path) -> Result<(HarnessCatalogEntry, Vec<String>)> {
+async fn discover_opencode_catalog(
+    base: &Utf8Path,
+    priority: Vec<String>,
+    publish: impl FnOnce(HarnessCatalogEntry),
+) -> Result<(HarnessCatalogEntry, Vec<String>)> {
     let harness = HarnessKind::OpenCode;
     let mut attempt = 1;
     loop {
@@ -837,22 +926,27 @@ async fn discover_opencode_catalog(base: &Utf8Path) -> Result<(HarnessCatalogEnt
         if !crate::opencode_trust::repo_is_trusted(base) {
             env.push(("OPENCODE_DISABLE_PROJECT_CONFIG", "true"));
         }
-        let output = run_catalog_command_with_env(harness, OPENCODE_CATALOG_ARGS, &env).await?;
-        if !output.trim().is_empty() || attempt == OPENCODE_DISCOVERY_ATTEMPTS {
-            let mut entry = parse_opencode_models(&output).with_context(|| {
+        let result = run_catalog_command_with_env(harness, OPENCODE_CATALOG_ARGS, &env)
+            .await
+            .and_then(|output| parse_opencode_models(&output));
+        if result.is_ok() || attempt == OPENCODE_DISCOVERY_ATTEMPTS {
+            let mut entry = result.with_context(|| {
                 format!(
-                    "parsing `{}`",
+                    "parsing {}",
                     catalog_command_label(harness, OPENCODE_CATALOG_ARGS)
                 )
             })?;
-            let models: Vec<String> = entry
+            publish(entry.clone());
+            let mut models: Vec<String> = entry
                 .models
                 .iter()
                 .map(|model| model.value.clone())
                 .collect();
+            models.sort_by_key(|id| priority.iter().position(|p| p == id).unwrap_or(usize::MAX));
             let mut warnings = Vec::new();
             match crate::acp::discover_opencode_model_efforts_report(base, &models).await {
                 Ok(discovery) => {
+                    entry.opencode_agents = discovery.agents;
                     apply_opencode_efforts(&mut entry, &discovery.efforts);
                     warnings.extend(
                         discovery
@@ -871,6 +965,42 @@ async fn discover_opencode_catalog(base: &Utf8Path) -> Result<(HarnessCatalogEnt
         attempt += 1;
         tokio::time::sleep(OPENCODE_DISCOVERY_RETRY_DELAY).await;
     }
+}
+
+pub(crate) async fn probe_selected_opencode_model(
+    base: &Utf8Path,
+    model: String,
+) -> Result<HarnessCatalogEntry> {
+    crate::runtime_config::check_launch_harness_settings(base)?;
+    let started = generation();
+    let discovered =
+        crate::acp::discover_opencode_model_efforts_report(base, std::slice::from_ref(&model))
+            .await?;
+    anyhow::ensure!(
+        discovered.efforts.contains_key(&model),
+        "OpenCode could not verify {model}. {}",
+        discovered.warnings.join(" ")
+    );
+    let _lock = catalog_lock(base)?;
+    let (mut catalog, warning) = load_tui_model_catalog(base);
+    if let Some(warning) = warning {
+        bail!("{warning}")
+    }
+    let entry = catalog.harnesses.entry(HarnessKind::OpenCode).or_default();
+    if entry.generation > Some(started) && entry.discovered_effort_models.contains(&model) {
+        return Ok(entry.clone());
+    }
+    if !entry.models.iter().any(|m| m.value == model) {
+        entry.models.push(HarnessModel::plain(model));
+    }
+    apply_opencode_efforts(entry, &discovered.efforts);
+    if entry.generation <= Some(started) && !discovered.agents.is_empty() {
+        entry.opencode_agents = discovered.agents;
+    }
+    entry.generation = Some(generation());
+    let updated = entry.clone();
+    save_tui_model_catalog(base, &catalog)?;
+    Ok(updated)
 }
 
 fn apply_opencode_efforts(

@@ -126,7 +126,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             );
             let current = option["currentValue"].as_str().unwrap_or_default();
             if !current.trim().is_empty() && current != OPENCODE_READONLY_AGENT {
-                session.writable_agent = Some(current.to_owned());
+                session
+                    .writable_agent
+                    .get_or_insert_with(|| current.to_owned());
             }
             if option["currentValue"] != OPENCODE_READONLY_AGENT {
                 self.set_opencode_agent(session, &option, OPENCODE_READONLY_AGENT)
@@ -149,7 +151,32 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 .context(
                     "OpenCode session has no selected primary agent; select one before submission",
                 )?;
-            if current == OPENCODE_READONLY_AGENT {
+            // Remember the provider selection before any explicit edit. A
+            // subsequent return to Default must also leave the edited agent.
+            if current != OPENCODE_READONLY_AGENT {
+                session
+                    .writable_agent
+                    .get_or_insert_with(|| current.clone());
+            }
+            if let Some(target) = &turn.options.opencode_agent {
+                ensure!(
+                    target != OPENCODE_READONLY_AGENT && offers_agent(&choices, target, false),
+                    "OpenCode primary agent '{target}' is unavailable"
+                );
+                if &current != target {
+                    self.set_opencode_agent(session, &option, target).await?;
+                    ensure!(
+                        session.current_value("mode") == Some(target.as_str()),
+                        "OpenCode did not confirm primary agent '{target}'"
+                    );
+                    current.clone_from(target);
+                }
+            } else if current == OPENCODE_READONLY_AGENT
+                || session
+                    .writable_agent
+                    .as_ref()
+                    .is_some_and(|saved| saved != &current)
+            {
                 let target = session
                     .writable_agent
                     .clone()
@@ -178,7 +205,6 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 "OpenCode selected primary agent '{current}' is unavailable. Offered agents: {}",
                 option["options"]
             );
-            session.writable_agent = Some(current.clone());
             approval.provider_setting = current;
             approval.provider_sandbox = Some("provider local permissions".into());
         }

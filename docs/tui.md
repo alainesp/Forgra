@@ -287,7 +287,7 @@ Readings belong to the running task or chat and survive detaching its view. A ne
 
 ### Steering and recovering chat messages
 
-In a running Codex, Antigravity, or OpenCode chat, press **Enter** to correct the current turn. This works in Plan, Review and read-only Ask continuation chats. Idle chats submit normally. Workflow steps keep their existing behavior. OpenCode corrections use the ACP `_session/steering` extension; Forgra records injected, queued, declined, and uncertain outcomes without automatically resending uncertain input.
+In a running Codex, Antigravity, or OpenCode chat, press **Enter** to correct the current turn. This works in Plan, Review and read-only Ask continuation chats. Idle chats submit normally. Workflow steps keep their existing behavior. When advertised, OpenCode corrections use the ACP `_session/steering` extension; Forgra records injected, queued, declined, and uncertain outcomes without automatically resending uncertain input. Without steering support, corrections queue after durable completion. Review corrections remain available for manual recovery.
 
 | Shortcut | While a reply is running |
 | --- | --- |
@@ -690,3 +690,22 @@ For TUI behavior changes, add focused tests and run `cargo test-tui` unless the 
 ## Waiting for Git commit
 
 Queued cards identify the blocking task. Open task output to see the waiting reason and owning workspaces. A background refresh reconsiders the queue after delivery. Waiting tasks leave capacity available for other checkouts and eligible recovery. In task output, press `s` and confirm to stop an idle blocker without outstanding delivery. Cancel pending delivery through the queue. Existing chats, terminals and standalone Git actions remain available.
+
+## OpenCode chat controls
+
+In Settings, select an OpenCode role and press **A** to choose a primary agent. In onboarding or Settings use **F7** to copy `opencode auth login` and **F6** to check again. Models appear as each provider responds. OpenCode probes selected and role models first. The live session verifies all explicit choices.
+
+| Command | Action |
+| --- | --- |
+| `/agent` | Search writable primary agents. Ctrl+Enter accepts a typed, unverified ID. The default chat inherits Implement Medium. |
+| `/provider name arguments` | Invoke a command advertised by the current OpenCode session, including names that conflict with local shortcuts. |
+| `/attach` | Search workspace text in standalone chats or Ask follow-ups. Select a file to preview it, then press Enter to approve. Repeat to refresh or press Delete in the picker to remove it. |
+| `/fork` | Open an independent conversation from an idle standalone chat. Both conversations share the same files. |
+
+Attachments use immutable text snapshots. Select lines with **Ctrl+L** in the preview and enter a range such as `10-50`. Large files require a range. Each message accepts five UTF-8 files, up to 128 KiB each and 256 KiB combined. Ignored, sensitive, binary and escaping paths are excluded. Inspect the redacted preview before approving. Secret detection is best-effort. Queued messages and exact `/fresh` replay retain the approved text. Existing `@file` references are unchanged.
+
+Full Access for another primary agent requires explicit authorization. **Ask User** is the default. **Cancel** keeps the draft. Local OpenCode permissions can allow actions without asking Forgra.
+
+Use **Browse OpenCode Sessions** in the command palette to search sessions in this directory. Press Enter for an eligible preview or Ctrl+F to fork into Forgra. A session with additional or unknown directory grants is metadata-only. Forking requires restricted directory support and requests no additional roots. Expand **Forked from** to read the inherited transcript. The snapshot has no usage records.
+
+OpenCode choice questions support single selections, checkbox toggles and custom notes. Confirm a multiple selection when finished. A custom answer replaces a single choice or supplements multiple choices. Review and edit a batch before submitting it. Matching interrupted forms can restore non-sensitive selections for editing. Unsupported schemas retain the generic form controls.

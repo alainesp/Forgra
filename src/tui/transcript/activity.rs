@@ -374,7 +374,7 @@ fn group_events<'a>(
             }
             continue;
         }
-        if method == "approval" {
+        if matches!(method, "approval" | "forgra/fork" | "forgra/fork-end") {
             blocks.push(ConversationBlock::Message(i));
             continue;
         }

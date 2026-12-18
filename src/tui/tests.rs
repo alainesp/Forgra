@@ -33810,6 +33810,7 @@ fn opencode_composer_picker_keeps_provider_qualified_ids_and_clears_effort() {
     app.composer.targets.insert(
         InteractiveHarness::OpenCode,
         ComposerTargetConfig {
+            opencode_agent: None,
             model: Some("opencode/deepseek-v4.1-flash-free".into()),
             effort: Some("high".into()),
             codex_service_tier: None,
@@ -33885,6 +33886,7 @@ fn opencode_go_composer_picker_shortens_labels_searches_and_keeps_full_ids() {
     app.composer.targets.insert(
         InteractiveHarness::OpenCode,
         ComposerTargetConfig {
+            opencode_agent: None,
             model: Some("opencode-go/gpt-6-luna".into()),
             effort: Some("high".into()),
             codex_service_tier: None,
@@ -34152,6 +34154,7 @@ fn opencode_go_workflow_nodes_and_picker_shorten_labels_and_preserve_full_ids() 
     app.forgra_config.harness_profiles.insert(
         "opencode-model".to_owned(),
         HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::OpenCode,
             model: Some("opencode-go/gpt-6-luna".to_owned()),
             effort: Some("high".to_owned()),
@@ -34743,6 +34746,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
     let plan_effort = "low";
     assert_onboarding_ai_requests(
         HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Antigravity,
             model: Some(plan_model.to_owned()),
             effort: Some(plan_effort.to_owned()),
@@ -34760,6 +34764,7 @@ async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory
 async fn onboarding_ai_requests_override_codex_plan_model_and_effort() {
     assert_onboarding_ai_requests(
         HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Codex,
             model: Some("gpt-6.2-astra".to_owned()),
             effort: Some("medium".to_owned()),
@@ -37076,6 +37081,7 @@ fn saving_composer_config_preserves_existing_fields() {
     composer.targets.insert(
         InteractiveHarness::Antigravity,
         ComposerTargetConfig {
+            opencode_agent: None,
             model: Some("Gemini 4 Neon".to_owned()),
             effort: Some("high".to_owned()),
             codex_service_tier: None,
@@ -37085,6 +37091,7 @@ fn saving_composer_config_preserves_existing_fields() {
     composer.role_overrides.insert(
         HarnessRole::WorkflowReview,
         HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Antigravity,
             model: Some("Gemini 4 Neon".to_owned()),
             effort: Some("none".to_owned()),
@@ -37096,6 +37103,7 @@ fn saving_composer_config_preserves_existing_fields() {
     composer.role_overrides.insert(
         HarnessRole::Git,
         HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Codex,
             model: None,
             effort: None,
@@ -40260,6 +40268,7 @@ fn settings_creates_and_trusts_dedicated_ask_profile() {
     app.set_role_profile(
         HarnessRole::WorkflowAsk,
         HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Codex,
             model: Some("ask-model".to_owned()),
             effort: Some("xhigh".to_owned()),
@@ -41292,6 +41301,7 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Archived Tasks",
             "Charts",
             "Queue",
+            "Browse OpenCode Sessions",
             "Refresh providers",
             "Doctor",
             "Settings",
@@ -55901,6 +55911,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
+            opencode_agent: None,
             model: None,
             effort: None,
             codex_service_tier: None,
@@ -56057,6 +56068,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
+            opencode_agent: None,
             model: Some("standard-only".to_owned()),
             effort: None,
             codex_service_tier: Some(CodexServiceTierOverride::Fast),
@@ -56239,6 +56251,7 @@ fn composer_model_popover_accepts_modifier_bearing_printable_chars() {
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        text_files: vec![],
         review: None,
         compact: false,
         selections: None,
@@ -56282,6 +56295,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -56309,6 +56323,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        text_files: vec![],
         review: None,
         compact: false,
         selections: None,
@@ -56322,6 +56337,7 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         image_attachments: Vec::new(),
     };
     let review = InteractiveLaunchOptions {
+        text_files: vec![],
         review: None,
         compact: false,
         selections: None,
@@ -56361,6 +56377,7 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        text_files: vec![],
         review: None,
         compact: false,
         selections: None,
@@ -56460,6 +56477,7 @@ fn interactive_codex_image_submit_retains_draft_until_model_switch() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
+            opencode_agent: None,
             model: Some("text-only".to_owned()),
             effort: None,
             codex_service_tier: None,
@@ -56524,6 +56542,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -56534,6 +56553,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
             skill: None,
             preset: InteractivePreset::Plan,
             harness_options: HarnessOptions {
+                opencode_agent: None,
                 model: Some("model-a".to_owned()),
                 effort: Some("high".to_owned()),
                 codex_service_tier: None,
@@ -56547,6 +56567,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -56665,6 +56686,7 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(app.error_message.take().unwrap().contains(setting));
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
+            text_files: vec![],
             review: None,
             compact: false,
             selections: None,
@@ -66637,6 +66659,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        text_files: vec![],
         review: None,
         compact: false,
         selections: None,
@@ -71116,6 +71139,7 @@ fn live_antigravity_native_chat_lifecycle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
+        text_files: vec![],
         review: None,
         compact: false,
         selections: None,

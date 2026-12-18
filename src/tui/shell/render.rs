@@ -178,6 +178,13 @@ impl TuiApp {
         self.sync_dashboard_card_text_selection_with_layout();
         self.render_footer(frame, chunks[1]);
         self.render_recovery_picker(frame, chunks[0]);
+        if self.opencode_view.is_some()
+            && self.select_visible_modal_dialog().is_none()
+            && let Some(view) = &self.opencode_view
+        {
+            view.render(frame);
+            return;
+        }
         let run_dialog_anchor = run_dialog_owner.and_then(|owner| {
             self.dialog_anchor_for_task_card(owner.scope, owner.selection, frame)
         });

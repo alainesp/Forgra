@@ -12,6 +12,8 @@ fn wire(stream: DuplexStream) -> Wire {
         process: None,
         next_id: 0,
         provider: Provider::Antigravity,
+        steering: false,
+        embedded: false,
         setup: Default::default(),
     }
 }
@@ -1246,6 +1248,35 @@ async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
         Some("provider local permissions")
     );
     assert_eq!(session.current_value("mode"), Some("custom-primary"));
+
+    for (agent, expected) in [(Some("build"), "build"), (None, "custom-primary")] {
+        let opts = HarnessOptions {
+            opencode_agent: agent.map(str::to_owned),
+            ..Default::default()
+        };
+        let turn = Turn {
+            read_only: false,
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let request = server.read().await.unwrap();
+            assert_eq!(request["params"]["value"], expected);
+            server
+                .send(json!({"id":request["id"],"result":{"configOptions":config(expected)}}))
+                .await
+                .unwrap();
+        };
+        let current = session.config.clone();
+        let (resolution, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                client.configure_mode(&turn, &mut session, &current, &[]),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(resolution.unwrap().provider_setting, expected);
+    }
 }
 
 #[tokio::test]
@@ -3914,4 +3945,236 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
             ));
         }
     }
+}
+
+async fn opencode_boot(server: &mut Wire) -> Value {
+    let init = server.read().await.unwrap();
+    server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+    let open = server.read().await.unwrap();
+    server.send(json!({"id":open["id"],"result":{"sessionId":"s","configOptions":[
+        {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
+        {"category":"model","id":"model","currentValue":"p/m","options":[{"value":"p/m","name":"Model"}]}
+    ]}})).await.unwrap();
+    let prompt = server.read().await.unwrap();
+    assert_eq!(prompt["method"], "session/prompt");
+    prompt
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_idle_warns_then_cancels_without_second_prompt() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _rx) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        opencode_boot(&mut server).await;
+        let start = tokio::time::Instant::now();
+        let cancel = server.read().await.unwrap();
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(start.elapsed(), Duration::from_secs(1200));
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert!(result.err().unwrap().is::<Stalled>());
+    assert_eq!(
+        host.events
+            .iter()
+            .filter(|e| e.body().contains("10 minutes"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_child_output_retry_and_unsupported_steer_are_isolated() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _rx) = test_host();
+    let deliveries = DeliveryLog::default();
+    host.deliveries = Some(deliveries.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        effort: Some("default".into()),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let turn = Turn {
+        read_only: false,
+        steer: Some(rx),
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        let prompt = opencode_boot(&mut server).await;
+        let input = Steer::from("follow up");
+        let id = input.id;
+        tx.send(input).unwrap();
+        let retry = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        update(&mut server,json!({"sessionUpdate":"session_info_update","_meta":{"opencode/retry":{"attempt":2,"nextRetryAt":retry,"error":{"message":"busy"}}}})).await;
+        tokio::time::sleep(Duration::from_secs(1500)).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"session_info_update","_meta":{"opencode/retry":null}}),
+        )
+        .await;
+        update(&mut server,json!({"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"text":"parent"}})).await;
+        let meta =
+            json!({"opencode/child-session":{"id":"c","parentID":"p","depth":2,"title":"Nested"}});
+        update(&mut server,json!({"sessionUpdate":"agent_message_chunk","messageId":"b","content":{"text":"child"},"_meta":meta})).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"c:1","title":"search","_meta":meta}),
+        )
+        .await;
+        update(&mut server,json!({"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"text":" answer"}})).await;
+        finish(
+            &mut server,
+            &prompt,
+            json!({"inputTokens":2,"outputTokens":1}),
+        )
+        .await;
+        id
+    };
+    let (result, id) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert_eq!(result.unwrap().text, "parent answer");
+    assert_eq!(host.progress.agents[0].name, "Nested");
+    assert!(host.progress.notice.is_none());
+    assert_eq!(*deliveries.lock().unwrap(), [(id, Delivery::Queued)]);
+}
+
+#[tokio::test]
+async fn opencode_multiselect_custom_review_and_draft() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let schema = json!({"type":"object","properties":{
+        "a":{"type":"array","items":{"type":"string","enum":["A","B"]},"minItems":1},
+        "a_custom":{"type":"string"},
+        "b":{"type":"string","oneOf":[{"title":"Yes","const":"yes"}]},
+        "b_custom":{"type":"string"}
+    },"required":["a"]});
+    let mut d = form_dialog(&schema);
+    d.opencode = true;
+    d.bind_form(Some(&root.join("session.json")), &root, "s", Some(7))
+        .unwrap();
+    let mut answers = [
+        (0, ""),
+        (1, ""),
+        (4, "extra"),
+        (2, ""),
+        (3, "replace"),
+        (0, ""),
+    ]
+    .into_iter();
+    let reply = d
+        .interact(|_| {
+            let (index, notes) = answers.next().unwrap();
+            std::future::ready(Ok(live_answer(index, notes)))
+        })
+        .await
+        .unwrap();
+    let DialogAnswer::Reply(v) = reply else {
+        panic!()
+    };
+    assert_eq!(
+        v["content"],
+        json!({"a":["A","B"],"a_custom":"extra","b_custom":"replace"})
+    );
+    assert_eq!(
+        read_json::<Value>(d.draft.as_ref().unwrap()).unwrap(),
+        v["content"]
+    );
+    let interrupted = d
+        .interact(|q| {
+            assert!(q.options[0].label.contains("[x]"));
+            assert!(q.question.contains("extra"));
+            std::future::ready(Err(anyhow::anyhow!("interrupted")))
+        })
+        .await;
+    assert!(interrupted.is_err());
+    d.bind_form(Some(&root.join("session.json")), &root, "s", Some(8))
+        .unwrap();
+    assert!(!d.draft.unwrap().exists());
+}
+
+#[test]
+fn opencode_concurrent_catalog_writers_preserve_confirmed_empty_variants() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for id in ["provider/one", "provider/two"] {
+            let root = &root;
+            let barrier = &barrier;
+            scope.spawn(move||{
+                let mut config=json!([{"category":"model","currentValue":id,"options":[{"name":"One","value":"provider/one"},{"name":"Two","value":"provider/two"}]}]);
+                if id=="provider/two"{config.as_array_mut().unwrap().push(json!({"category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}));}
+                let session=Session{provider:Some(Provider::OpenCode.harness_kind()),session_id:id.into(),completed_compaction_ids:Default::default(),last_session_usd:None,cwd:root.clone(),config,commands:Value::Null,images:None,writable_agent:None};
+                barrier.wait();
+                crate::harness_catalog::persist_opencode_session_catalog(root,&session).unwrap();
+            });
+        }
+    });
+    let (catalog, warning) = crate::harness_catalog::load_tui_model_catalog(&root);
+    assert!(warning.is_none());
+    let entry = catalog.harness(Provider::OpenCode.harness_kind());
+    assert_eq!(entry.discovered_effort_models.len(), 2);
+    assert!(
+        entry
+            .models
+            .iter()
+            .find(|m| m.value == "provider/one")
+            .unwrap()
+            .efforts
+            .is_empty()
+    );
+    assert_eq!(
+        entry
+            .models
+            .iter()
+            .find(|m| m.value == "provider/two")
+            .unwrap()
+            .efforts,
+        ["high"]
+    );
+}
+
+#[tokio::test]
+async fn opencode_unadvertised_agent_is_rejected_before_prompt() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _rx) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        opencode_agent: Some("absent".into()),
+        ..Default::default()
+    };
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}))
+            .await
+            .unwrap();
+        let open = server.read().await.unwrap();
+        server.send(json!({"id":open["id"],"result":{"sessionId":"s","configOptions":[
+            {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]}
+        ]}})).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+        script
+    );
+    assert!(result.err().unwrap().to_string().contains("absent"));
 }

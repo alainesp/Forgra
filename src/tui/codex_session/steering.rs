@@ -143,7 +143,8 @@ impl TuiApp {
         }) else {
             return Ok(false);
         };
-        if launch.skill.is_some()
+        if !launch.text_files.is_empty()
+            || launch.skill.is_some()
             || launch.prompt.trim_start().starts_with('/')
             || tab.harness != self.composer.interactive_harness
         {

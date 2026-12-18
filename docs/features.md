@@ -51,3 +51,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Investigate Windows TUI latency | [Profiling](profiling.md) |
 
 Use `forgra --help` and subcommand help for routine flags. Use `forgra workflow list --json` for the current public workflow registry.
+
+## OpenCode ACP
+
+[OpenCode chat controls](tui.md#opencode-chat-controls) cover agent selection, provider commands, text snapshots and restricted session forks. [OpenCode selection and stalled turns](workflows.md#opencode-selection-and-stalled-turns) describes cancellation, retries, child sessions and manual recovery. The protocol references are [OpenCode ACP](https://opencode.ai/docs/cli/acp/) and [ACP additional directories](https://agentclientprotocol.com/rfds/additional-directories).

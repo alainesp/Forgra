@@ -6070,6 +6070,7 @@ mod tests {
             ] {
                 record.push_running_turn(None, None);
                 record.turns.last_mut().unwrap().acp_launch = Some(InteractiveLaunchOptions {
+                    text_files: vec![],
                     review: None,
                     compact: false,
                     selections: None,

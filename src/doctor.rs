@@ -246,11 +246,18 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
         && command_status(harness.command_name(), &["acp", "--help"])
             .version
             .is_some();
-    let auth = match harness.real_kind() {
+    let mut auth = match harness.real_kind() {
         HarnessKind::OpenCode => {
-            "uses existing OpenCode authentication; run `opencode auth login` if needed"
+            "authentication unknown · run `opencode auth login` externally if needed"
         }
         _ => "managed by the harness CLI; Forgra only checks command availability",
+    };
+    let adapter = if harness.real_kind() == HarnessKind::OpenCode {
+        opencode_diagnostics(acp_available, &mut auth)
+    } else {
+        harness_adapter_detail(harness)
+            .expect("real harnesses have adapter metadata")
+            .to_owned()
     };
     HarnessCapability {
         name: name.to_owned(),
@@ -258,10 +265,78 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
         path: status.path,
         version: status.version,
         auth: auth.into(),
-        adapter: harness_adapter_detail(harness)
-            .expect("real harnesses have adapter metadata")
-            .to_owned(),
+        adapter,
     }
+}
+
+fn opencode_diagnostics(acp_available: bool, auth: &mut &str) -> String {
+    let mut details = format!(
+        "OpenCode ACP command {} · ACP v1 required",
+        if acp_available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    if let Ok(cwd) = current_utf8_dir() {
+        let root = GitRepo::discover(&cwd)
+            .ok()
+            .flatten()
+            .map(|r| r.root)
+            .unwrap_or(cwd);
+        if acp_available {
+            let path = root.clone();
+            let compatible = std::thread::spawn(move || -> anyhow::Result<bool> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(crate::acp::sessions::compatible(&path))
+            })
+            .join();
+            details.push_str(match compatible {
+                Ok(Ok(true)) => " · ACP v1 confirmed",
+                Ok(Ok(false)) => " · incompatible ACP protocol",
+                Ok(Err(error))
+                    if error
+                        .to_string()
+                        .starts_with("OpenCode authentication required") =>
+                {
+                    *auth = "authentication required · run `opencode auth login` externally";
+                    " · ACP handshake requires authentication"
+                }
+                _ => " · ACP handshake unverified",
+            });
+        }
+        let (config, warning) = crate::harness_config::load_forgra_config(&root);
+        if let Ok(trust) = crate::opencode_trust::evaluate_opencode_trust(&root, &config) {
+            let full = if trust.has_untrusted_full_access() {
+                "missing profile authorization"
+            } else if crate::opencode_trust::launch_trust_for_repo(&root).full_access {
+                "acknowledged"
+            } else {
+                "not granted"
+            };
+            details.push_str(&format!(
+                " · repository trusted {} · Full Access {full}",
+                trust.repository_trusted
+            ));
+        }
+        let (catalog, error) = crate::harness_catalog::load_tui_model_catalog(&root);
+        let entry = catalog.harness(HarnessKind::OpenCode);
+        details.push_str(&format!(
+            " · cached discovery {} models, {} agents, {} effort probes",
+            entry.models.len(),
+            entry.opencode_agents.len(),
+            entry.discovered_effort_models.len()
+        ));
+        for note in warning.into_iter().chain(error) {
+            details.push_str(&format!(
+                " · {}",
+                crate::log_redaction::redact_secrets(&note)
+            ));
+        }
+    }
+    details
 }
 
 fn check_codex_harness(options: DoctorOptions) -> HarnessCapability {

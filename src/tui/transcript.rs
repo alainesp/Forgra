@@ -428,6 +428,10 @@ pub(super) struct SemanticTranscriptRenderOptions {
     pub(super) animation_frame: usize,
 }
 
+pub(super) fn is_fork_boundary(event: &TranscriptEvent, boundary: &str) -> bool {
+    matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == boundary)
+}
+
 pub(super) fn native_prompt_text(event: &TranscriptEvent) -> Option<&str> {
     match event {
         TranscriptEvent::ToolOutput {
@@ -555,7 +559,8 @@ fn render_blocks(
         None => (0..events.len()).map(ConversationBlock::Message).collect(),
     };
     let mut follows_comment = false;
-    for block in blocks {
+    let mut blocks = blocks.into_iter();
+    while let Some(block) = blocks.next() {
         let connected = std::mem::take(&mut follows_comment);
         let joined;
         let event = match block {
@@ -601,6 +606,36 @@ fn render_blocks(
                 continue;
             }
             ConversationBlock::Message(i) => {
+                if let TranscriptEvent::ToolOutput {
+                    method: Some(method),
+                    name: Some(title),
+                    ..
+                } = &events[i]
+                    && method == "forgra/fork"
+                {
+                    let id = FoldId::Call(offset.map_or(i, |f| f(i)));
+                    let expanded = offset.is_none() || fold_state.is_expanded(id);
+                    header_lines.push((lines.len(), id));
+                    lines.push(Line::styled(
+                        format!("{} {title}", if expanded { "−" } else { "+" }),
+                        Style::default().fg(palette.accent),
+                    ));
+                    if !expanded
+                        && let Some(end) = events
+                            .iter()
+                            .position(|event| is_fork_boundary(event, "forgra/fork-end"))
+                    {
+                        for block in blocks.by_ref() {
+                            if matches!(block, ConversationBlock::Message(i) if i==end) {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if is_fork_boundary(&events[i], "forgra/fork-end") {
+                    continue;
+                }
                 if let TranscriptEvent::ToolCall { method, params, .. } = &events[i]
                     && codex_session::is_codex_question(method)
                 {

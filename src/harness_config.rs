@@ -95,6 +95,8 @@ pub struct ForgraConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_agent: Option<String>,
     pub harness: HarnessKind,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -120,7 +122,11 @@ impl HarnessProfile {
                 selection,
             );
         } else {
-            self.model = normalized_optional_value(Some(selection));
+            let model = normalized_optional_value(Some(selection));
+            if self.harness.real_kind() == HarnessKind::OpenCode && self.model != model {
+                self.effort = None;
+            }
+            self.model = model;
         }
     }
 
@@ -139,11 +145,15 @@ impl HarnessProfile {
         if effort.is_some() || harness_changed || (next.real_kind().is_acp() && model.is_some()) {
             self.effort.clone_from(effort);
         }
+        if harness_changed {
+            self.opencode_agent = None;
+        }
         self.harness = next;
     }
 
     pub fn harness_options(&self) -> HarnessOptions {
         HarnessOptions {
+            opencode_agent: self.opencode_agent.clone(),
             model: normalized_optional_value(self.model.as_deref()),
             effort: normalized_optional_value(self.effort.as_deref()),
             codex_service_tier: self.codex_service_tier,
@@ -304,6 +314,7 @@ struct RawHarnessesConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHarnessProfile {
+    opencode_agent: Option<String>,
     harness: String,
     model: Option<String>,
     effort: Option<String>,
@@ -458,7 +469,16 @@ fn parse_harness_profile(name: &str, profile: RawHarnessProfile) -> Result<Harne
             name
         );
     }
+    let opencode_agent = normalized_optional_value(profile.opencode_agent.as_deref());
+    if let Some(agent) = &opencode_agent
+        && (harness != HarnessKind::OpenCode
+            || agent == "forgra-readonly"
+            || agent.chars().any(char::is_control))
+    {
+        bail!("invalid opencode_agent for profile '{name}'");
+    }
     Ok(HarnessProfile {
+        opencode_agent,
         harness,
         model: normalized_optional_value(profile.model.as_deref()),
         effort: normalized_optional_value(profile.effort.as_deref()),
@@ -821,6 +841,14 @@ fn write_role_profile_to_root(
         "harness".to_owned(),
         serde_json::Value::String(profile.harness.harness_id().to_owned()),
     );
+    set_optional_profile_field(
+        profile_object,
+        "opencode_agent",
+        profile
+            .opencode_agent
+            .as_deref()
+            .filter(|_| profile.harness.real_kind() == HarnessKind::OpenCode),
+    );
     set_optional_profile_field(profile_object, "model", profile.model.as_deref());
     set_optional_profile_field(profile_object, "effort", profile.effort.as_deref());
     let codex_service_tier = (profile.harness == HarnessKind::Codex)
@@ -1019,6 +1047,7 @@ pub fn default_effort_for_harness_role(harness: HarnessKind, role: HarnessRole) 
 
 pub fn default_profile_for_role(role: HarnessRole) -> HarnessProfile {
     HarnessProfile {
+        opencode_agent: None,
         harness: DEFAULT_ROLE_HARNESS,
         model: None,
         effort: None,
@@ -1800,6 +1829,7 @@ mod tests {
     #[test]
     fn harness_options_trim_empty_model_and_effort_values() {
         let profile = HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Codex,
             model: Some("   ".to_owned()),
             effort: Some(" high ".to_owned()),
@@ -2610,6 +2640,7 @@ mod tests {
     #[test]
     fn apply_step_model_settings_discards_inherited_model_and_effort_on_any_provider_switch() {
         let mut profile = HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Antigravity,
             model: Some("Gemini 4 Neon".to_owned()),
             effort: Some("High".to_owned()),
@@ -2623,6 +2654,7 @@ mod tests {
         assert_eq!(profile.effort, None);
 
         let mut codex = HarnessProfile {
+            opencode_agent: None,
             harness: HarnessKind::Codex,
             model: Some("gpt-6.2-sol".to_owned()),
             effort: Some("high".to_owned()),

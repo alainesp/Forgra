@@ -125,6 +125,25 @@ async fn opencode_ask_continuation_is_read_only_and_falls_back_on_provider_misma
     app.continue_ask(id);
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    fs::write(root.join("notes.md"), "snapshot").unwrap();
+    app.composer.set_prompt("/attach notes.md".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while matches!(
+                app.opencode_view,
+                Some(super::super::opencode::View::Loading(_))
+            ) {
+                app.handle_tui_message_with_sender(rx.recv().await.unwrap(), &tx);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(app.opencode_view.is_some(), "{:?}", app.error_message);
+        app.handle_key(enter, &tx, &logs).unwrap();
+    }
+    assert_eq!(app.composer.text_files.len(), 1);
+    fs::write(root.join("notes.md"), "changed").unwrap();
     app.composer.set_prompt("First follow-up".into());
     app.handle_key(enter, &tx, &logs).unwrap();
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
@@ -251,5 +270,96 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
     assert!(
         text.contains("Context compacted") || text.contains("Compaction"),
         "{text}"
+    );
+}
+
+#[test]
+fn opencode_agent_picker_cold_warm_typing_and_repaint_are_disk_free() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (tx, log) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    app.pick_agent(None);
+    for c in ['b', 'u'] {
+        let _ = render_to_buffer(&mut app, 100, 24);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            &tx,
+            &log,
+        )
+        .unwrap();
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        &tx,
+        &log,
+    )
+    .unwrap();
+    assert_eq!(
+        app.composer
+            .active_target_config()
+            .opencode_agent
+            .as_deref(),
+        Some("bu")
+    );
+}
+
+#[tokio::test]
+async fn opencode_fork_preserves_history_and_filters_external_sessions() {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (log, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    app.composer.set_prompt("original".into());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    let parent = app.focused_chat().unwrap().session_id;
+    app.fork_chat(&tx).unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while app.opencode_view.is_some() {
+            app.handle_tui_message_with_sender(rx.recv().await.unwrap(), &tx);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let child = app.focused_chat().unwrap();
+    assert_ne!(child.session_id, parent);
+    let fork = app
+        .interactive_sessions
+        .iter()
+        .find(|r| r.id == child.session_id)
+        .unwrap();
+    assert_eq!(fork.linked_session, Some(parent));
+    assert!(fork.turns.is_empty());
+    let path = fork.transcript_path.clone().unwrap();
+    cleanup_interactive_session(&root, parent).unwrap();
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("OpenCode chat reply")
+    );
+    let listed = crate::acp::sessions::list(&root, BTreeSet::from(["fake-opencode".into()]))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].preview);
+    assert!(!listed[1].preview);
+    use crate::acp::sessions;
+    assert!(sessions::preview(&root, "grant").await.is_err());
+    assert!(
+        sessions::preview(&root, "external")
+            .await
+            .unwrap()
+            .contains("inherited response")
+    );
+    let (fork, messages) = sessions::fork(&root, "grant", true).await.unwrap();
+    assert_eq!(fork.session_id, "forked-opencode");
+    assert!(
+        matches!(messages.as_slice(),[sessions::Message::Agent(text)] if text=="inherited response")
     );
 }

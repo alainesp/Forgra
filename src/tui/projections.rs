@@ -300,6 +300,7 @@ struct DashboardAuditCacheEntry {
 pub(in crate::tui) struct DashboardAuditCache {
     pricing_period: PricingPeriod,
     entries: BTreeMap<Uuid, DashboardAuditCacheEntry>,
+    plan_forecasts: BTreeMap<Uuid, (u32, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -371,7 +372,13 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                 projection
             }
         };
-        project_task_actions(base, task, &mut projection, &mut gate);
+        project_task_actions(
+            base,
+            task,
+            &mut projection,
+            &mut gate,
+            &mut audit_cache.plan_forecasts,
+        );
         for step in &mut task.metadata.steps {
             if let Some(projected) = projection.steps.get(&step.id)
                 && !projected.historical_acp_aggregates.is_empty()
@@ -389,6 +396,9 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     }
     audit_cache
         .entries
+        .retain(|task_id, _| seen.contains(task_id));
+    audit_cache
+        .plan_forecasts
         .retain(|task_id, _| seen.contains(task_id));
     let tab_output_entries = output_requests
         .into_iter()
@@ -415,12 +425,42 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     })
 }
 
+fn plan_forecast(
+    meta: &crate::artifacts::TaskMetadata,
+    sequence: u32,
+    forecasts: &mut BTreeMap<Uuid, (u32, String)>,
+) -> Option<String> {
+    let execution = meta.execution(sequence)?;
+    let graph = meta.graph.as_ref()?;
+    execution.difficulty.as_ref()?;
+    let settings = crate::task_runner::review_effort::config_root(meta)
+        .and_then(|root| load_validated_forgra_config(&root).map(|config| (root, config)));
+    let Ok((root, config)) = settings else {
+        return match forecasts.get(&meta.id) {
+            Some((previous, text)) if *previous == sequence => Some(format!(
+                "{text}\nLast known settings · Configuration unavailable"
+            )),
+            _ => Some("Expected execution\nConfiguration unavailable".into()),
+        };
+    };
+    let (catalog, _) = crate::harness_catalog::load_tui_model_catalog(&root);
+    let opts = meta.runtime_options.clone().unwrap_or_default();
+    let current = crate::task_runner::execution_forecast(meta, graph, &opts, &config, &catalog);
+    if current.is_empty() {
+        return None;
+    }
+    let text = model_execution::expectations(&current, &execution.forecast);
+    forecasts.insert(meta.id, (sequence, text.clone()));
+    Some(text)
+}
+
 // Action inputs have a different lifetime from the invocation audit cache.
 fn project_task_actions(
     base: &Utf8Path,
     task: &RecentTask,
     projection: &mut DashboardTaskProjection,
     gate: &mut crate::checkout_gate::Projection,
+    forecasts: &mut BTreeMap<Uuid, (u32, String)>,
 ) {
     if matches!(
         task.metadata.status,
@@ -458,11 +498,18 @@ fn project_task_actions(
         TaskStatus::WaitingForUser | TaskStatus::Blocked
     ) {
         for step in &task.metadata.steps {
-            if let Some(dialog) = TuiApp::prepare_question_dialog(
+            if let Some(mut dialog) = TuiApp::prepare_question_dialog(
                 task,
                 &step.id,
                 projection.blocked_recovery.as_ref(),
             ) {
+                if let Some(CheckpointBody::Plan {
+                    document: Some(plan),
+                    execution: Some(seq),
+                }) = &mut dialog.checkpoint_body
+                {
+                    plan.expected = plan_forecast(&task.metadata, *seq, forecasts);
+                }
                 if matches!(dialog.checkpoint_body, Some(CheckpointBody::Review(_)))
                     && let Ok(root) = crate::task_runner::review_effort::config_root(&task.metadata)
                 {
@@ -498,6 +545,7 @@ pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
             task,
             &mut projection,
             &mut Default::default(),
+            &mut app.dashboard_audit_cache.plan_forecasts,
         );
         app.dashboard_task_projections
             .insert(task.metadata.id, projection);

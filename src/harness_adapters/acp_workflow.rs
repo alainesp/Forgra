@@ -556,6 +556,53 @@ impl Host for WorkflowHost<'_> {
                 "Planning continuation belongs to a different ACP session"
             );
         }
+        if let Some(sender) = &self.request.execution.output.event_sender {
+            let (model, effort) = s.current_model_selection();
+            let automatic = self.request.options.model.is_none() && self.prior.is_none();
+            let choices = s.select_option_entries("model").unwrap_or_default();
+            let offers_neon = choices.iter().any(|(label, id)| {
+                crate::harness_catalog::is_antigravity_default_model(
+                    crate::harness_catalog::antigravity::model_choice(id, label).0,
+                ) || crate::harness_catalog::is_antigravity_default_model(id)
+            });
+            let fallback = if automatic
+                && !choices.is_empty()
+                && !offers_neon
+                && model
+                    .as_deref()
+                    .is_some_and(|v| !crate::harness_catalog::is_antigravity_default_model(v))
+            {
+                Some("Preferred model unavailable".into())
+            } else if automatic
+                && offers_neon
+                && self.request.options.effort.is_none()
+                && effort
+                    .as_deref()
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("high"))
+            {
+                Some("Preferred effort unavailable".into())
+            } else {
+                None
+            };
+            let managed = model
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Orchestrator ("))
+                && effort.is_none()
+                && s.config_option("thought_level").is_none();
+            let _ = sender.send(HarnessStreamEvent::Selection {
+                step_id: self.request.step_id.clone(),
+                evidence: Box::new(crate::artifacts::SelectionEvidence {
+                    provider: Some(crate::workflows::types::HarnessKind::Antigravity),
+                    turn: Some(s.session_id.clone()),
+                    model,
+                    model_id: s.current_value("model").map(str::to_owned),
+                    effort,
+                    managed,
+                    fallback,
+                    ..Default::default()
+                }),
+            });
+        }
         self.session = Some(s.clone());
         Ok(())
     }
@@ -994,6 +1041,51 @@ mod tests {
             options: Default::default(),
             execution: Default::default(),
         }
+    }
+
+    #[test]
+    fn acp_selection_uses_active_session_only() {
+        let mut request = extraction_request(".".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        request.execution.output.event_sender = Some(tx);
+        let mut host = WorkflowHost {
+            request: &request,
+            session: None,
+            prior: None,
+            clarification_sent: false,
+        };
+        let mut s = Session {
+            completed_compaction_ids: Default::default(),
+            last_session_usd: None,
+            session_id: "s".into(),
+            cwd: ".".into(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: None,
+        };
+        let mut observe = |config| {
+            s.config = config;
+            host.session(&s).unwrap();
+            let HarnessStreamEvent::Selection { evidence, .. } = rx.try_recv().unwrap() else {
+                panic!("missing session evidence")
+            };
+            evidence
+        };
+        let missing = observe(Value::Null);
+        assert_eq!((missing.model, missing.effort), (None, None));
+        let selected = observe(
+            json!([{"category":"model","currentValue":"neon-h","options":[{"value":"neon-h","name":"Gemini 4 Neon (High)"}]}]),
+        );
+        assert_eq!(selected.model.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(selected.effort.as_deref(), Some("High"));
+        let managed = observe(
+            json!([{"category":"model","currentValue":"orch","options":[{"value":"orch","name":"Orchestrator (Neon)"}]}]),
+        );
+        assert!(managed.managed && managed.effort.is_none());
+        assert_eq!(
+            managed.fallback.as_deref(),
+            Some("Preferred model unavailable")
+        );
     }
 
     #[test]

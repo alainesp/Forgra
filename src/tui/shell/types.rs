@@ -366,6 +366,7 @@ pub(in crate::tui) struct TaskCardDialogOwner {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct CompletionResultDialog {
+    pub(in crate::tui) model: Option<Box<crate::tui::model_execution::Details>>,
     pub(in crate::tui) task_id: Uuid,
     pub(in crate::tui) step_id: String,
     pub(in crate::tui) title: String,

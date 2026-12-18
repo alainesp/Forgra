@@ -2786,8 +2786,8 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(catalog.definitions().count(), 36);
-        assert_eq!(catalog.family_entries().len(), 31);
+        assert_eq!(catalog.definitions().count(), 37);
+        assert_eq!(catalog.family_entries().len(), 32);
         let expected = [
             (
                 "shared.plan",

@@ -907,7 +907,23 @@ impl TuiApp {
                 .border_style(border_style);
             let badge = run_ref.and_then(|run| {
                 let (rating, _) = current_difficulty(run)?;
-                let (area, label) = difficulty_badge(card_area, rating, self.palette)?;
+                let (area, label) = if let Some(rating) = rating {
+                    difficulty_badge(card_area, rating, self.palette)?
+                } else {
+                    let name = ["Difficulty unavailable", "Unavailable", "?"]
+                        .into_iter()
+                        .find(|s| s.len() <= usize::from(card_area.width.saturating_sub(2)))?;
+                    let width = name.len() as u16;
+                    (
+                        Rect::new(
+                            card_area.x + (card_area.width - width) / 2,
+                            card_area.bottom().saturating_sub(1),
+                            width,
+                            1,
+                        ),
+                        Line::from(Span::styled(name, self.palette.text_style())),
+                    )
+                };
                 Some((area, label, run.metadata.id))
             });
             // The progress helper reserves six cells for corners, gaps and padding.
@@ -3851,7 +3867,9 @@ fn dashboard_action_segment(action: DashboardCardAction, mode: IconMode) -> Stri
     )
 }
 
-pub(super) fn current_difficulty(run: &RecentTask) -> Option<(crate::artifacts::Difficulty, &str)> {
+pub(super) fn current_difficulty(
+    run: &RecentTask,
+) -> Option<(Option<crate::artifacts::Difficulty>, &str)> {
     use crate::artifacts::StepStatus;
     let plan = run.metadata.step("plan")?;
     if !matches!(
@@ -3865,7 +3883,12 @@ pub(super) fn current_difficulty(run: &RecentTask) -> Option<(crate::artifacts::
         crate::artifacts::PlanClassification::Classified { difficulty, reason }
             if execution.attempt == plan.attempts =>
         {
-            Some((*difficulty, reason))
+            Some((Some(*difficulty), reason))
+        }
+        crate::artifacts::PlanClassification::Skipped { warning }
+            if execution.attempt == plan.attempts =>
+        {
+            Some((None, warning))
         }
         _ => None,
     }

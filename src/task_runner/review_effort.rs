@@ -5,6 +5,8 @@ use crate::harness_config::ReviewReworkEffort as Mode;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewEffortContext {
     base: Decision,
+    // The decision can use a previously negotiated model to resolve effort.
+    pub requested_model: Option<String>,
     previous: Option<Decision>,
     pinned: bool,
     pub levels: Vec<String>,
@@ -52,7 +54,7 @@ impl ReviewEffortContext {
                 }
             })
         });
-        let model = options.model.or_else(|| {
+        let model = options.model.clone().or_else(|| {
             // An implicit ACP selection is evidence only for an implicit profile.
             original.filter(|i| i.requested_model.is_none())?;
             original_model.clone()
@@ -106,6 +108,7 @@ impl ReviewEffortContext {
             .find(|d| d.review_step == review)
             .cloned();
         Self {
+            requested_model: options.model,
             base: Decision {
                 review_step: review.into(),
                 index: 0,
@@ -115,6 +118,7 @@ impl ReviewEffortContext {
                 baseline,
                 requested: None,
                 manual: false,
+                escalation_from: None,
                 increased: false,
                 reason: String::new(),
                 highs: vec![],
@@ -183,6 +187,7 @@ impl ReviewEffortContext {
             if let Some(from) = prior.or(d.baseline.as_ref())
                 && self.supports(from)
             {
+                d.escalation_from = Some(from.clone());
                 let next = self
                     .levels
                     .iter()
@@ -389,6 +394,7 @@ mod tests {
     use super::*;
     fn context() -> ReviewEffortContext {
         ReviewEffortContext {
+            requested_model: Some("test".into()),
             base: Decision {
                 review_step: "review".into(),
                 index: 1,
@@ -398,6 +404,7 @@ mod tests {
                 baseline: Some("medium".into()),
                 requested: None,
                 manual: false,
+                escalation_from: None,
                 increased: false,
                 reason: String::new(),
                 highs: vec![],

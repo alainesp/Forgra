@@ -170,6 +170,7 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
                 ..Default::default()
             },
             HarnessExecutionOutput {
+                selection: None,
                 effort_warnings: Some(warnings_tx),
                 ..Default::default()
             },

@@ -31,6 +31,9 @@ pub(in crate::tui) enum TaskOutputEntry {
 impl TaskOutputEntry {
     pub(in crate::tui::tasks) fn label(&self, icon_mode: IconMode) -> String {
         match self {
+            Self::Folder { key, label, .. } if key.starts_with("model:") => {
+                format!("  {}", sanitize_plain_text(label))
+            }
             Self::Folder {
                 label, expanded, ..
             } => {
@@ -65,7 +68,7 @@ impl TaskOutputEntry {
     }
 
     pub(in crate::tui::tasks) fn is_folder(&self) -> bool {
-        matches!(self, Self::Folder { .. })
+        matches!(self, Self::Folder {key,..} if !key.starts_with("model:"))
     }
 
     pub(in crate::tui::tasks) fn preview_path(
@@ -216,6 +219,28 @@ pub(in crate::tui) fn task_output_entries(
 ) -> Vec<TaskOutputEntry> {
     crate::tui::projections::record_projection_load();
     let mut entries = Vec::new();
+    let meta = &run.metadata;
+    if model_execution::attempts(meta).next().is_some() {
+        let expanded = expanded_steps.contains("history");
+        entries.push(TaskOutputEntry::Folder {
+            key: "history".into(),
+            label: "Execution history".into(),
+            expanded,
+        });
+        if expanded {
+            for e in model_execution::attempts(meta) {
+                entries.push(TaskOutputEntry::Folder {
+                    key: format!("model:{}", e.sequence),
+                    label: format!(
+                        "{} #{}",
+                        e.display_label.as_ref().unwrap_or(&e.step_id),
+                        e.attempt
+                    ),
+                    expanded: false,
+                });
+            }
+        }
+    }
     for execution in &run.metadata.step_executions {
         let files = execution_visible_files(run, execution);
         let live = execution_is_running_or_waiting(run, execution);

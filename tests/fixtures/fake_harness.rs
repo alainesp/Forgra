@@ -570,6 +570,15 @@ fn run_fake_codex_app_server(mode: &str) {
                 }
                 continue;
             }
+            if mode == "async-workflow" && line.contains("Assess the difficulty") {
+                let output = json_string(
+                    r#"{"difficulty":"medium","reason":"The change affects greeting output. Verify the punctuation."}"#,
+                );
+                println!(
+                    r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","model":"gpt-6.3-astra","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#
+                );
+                continue;
+            }
             if mode == "async-workflow" && line.contains("\"outputSchema\"") {
                 assert!(line.contains("Use Welcome with two dots"));
                 assert!(!line.contains("Obsolete"));

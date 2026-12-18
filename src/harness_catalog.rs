@@ -692,7 +692,7 @@ async fn discover_command_catalog(
     parse(&output).with_context(|| format!("parsing `{}`", catalog_command_label(harness, args)))
 }
 
-fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'static str] {
+pub(crate) fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'static str] {
     match role {
         Some(HarnessRole::Git | HarnessRole::ImplementLow) => {
             &[CODEX_GIT_FALLBACK_MODEL, CODEX_FALLBACK_MODEL]

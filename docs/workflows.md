@@ -108,9 +108,15 @@ Structured schemas are normalized once when a structured step or direct contract
 
 Each eligible workflow Explain request gets a readable v3 file such as `explain-01-transcript.md` alongside the execution’s `transcript.md`. Numbering starts again for each execution. Plan classification writes `classification-transcript.md`. The files retain redacted activity, validated results and failure notices. A cancelled or timed-out request can still report usage during shutdown.
 
-Execution metadata links explanations by request UUID and classification by invocation index. Separately routed conflict resolution records the destination execution. Remaining invocations belong to the main transcript. These assignments only affect the Artifacts header. Step totals still include all requests. Older tasks retain their original files and show usage where it can be attributed without reconstructing conversations.
+Execution metadata links explanations by request UUID and classification by invocation index. Separately routed conflict resolution records the destination execution. Remaining invocations belong to the main transcript. The Artifacts header and execution history use these assignments. Step totals still include all requests. Older tasks retain their original files and show usage where it can be attributed without reconstructing conversations.
+
+### Execution selection records
+
+Each model-backed attempt can carry a list of request snapshots. The invocation audit stores the corresponding selection alongside its existing requested, actual and usage records. Each snapshot identifies its owning execution and invocation, the applicable Plan sequence, profile, field origins, fallbacks and repair decision. Conflict requests follow the recorded transcript destination. Classification and Explain remain auxiliary requests. Missing history is displayed as unavailable. Reading an older record requires no migration.
 
 ### Plan difficulty
+
+After classification the runner saves an immutable Implement and Review forecast on that Plan execution, including the High fallback after a failed classification. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
 
 After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. Classification also runs when both steps use Manual role selection.
 
@@ -124,7 +130,7 @@ By default Implement and Review independently select profiles from the accepted 
 
 This applies to CLI, tracker and automation launches and existing tasks. Start, resume and retry read current project profiles while retaining the task’s graph, frozen prompts and saved [composer choices](tui.md#composer-workflows). Each invocation records its effective role and settings. Before a launch with images, Forgra checks all automatic candidates and each Manual selection for known incompatibilities. The selected model is checked again during execution.
 
-Each Plan execution stores classification progress and, on success, a high, medium or low rating with a short explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer, unexpected question or ordinary provider failure produces a warning and no badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
+Each Plan execution stores classification progress and, on success, a high, medium or low rating with a short explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer, unexpected question or ordinary provider failure produces a warning and a neutral Difficulty unavailable badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
 
 ### Codex Plan interview
 

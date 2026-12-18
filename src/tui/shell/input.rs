@@ -977,7 +977,8 @@ impl TuiApp {
             }
             VisibleModalDialog::CompletionResult => {
                 self.clear_transient_overlays();
-                if self.toggle_preview_difficulty(column, row)
+                if self.toggle_model_details(Some((column, row)))
+                    || self.toggle_preview_difficulty(column, row)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
                     self.sync_modal_dialog_reveal_override();
@@ -1962,16 +1963,29 @@ impl TuiApp {
                     && let Some((rating, reason)) = crate::tui::dashboard::current_difficulty(run)
                 {
                     self.show_step_preview(CompletionResultDialog {
+                        model: None,
                         task_id: id,
                         step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),
-                        title: format!("Difficulty: {rating:?}"),
-                        difficulty: Some(rating),
+                        title: rating.map_or_else(
+                            || "Difficulty unavailable".into(),
+                            |r| format!("Difficulty: {r:?}"),
+                        ),
+                        difficulty: rating,
                         execution: None,
                         origin: Some(TaskCardDialogOwner {
                             scope: hit.scope,
                             selection,
                         }),
-                        result: CompletionResult::Markdown(reason.to_owned()),
+                        result: CompletionResult::Markdown(format!(
+                            "{reason}{}",
+                            run.metadata.latest_step_execution("plan").map_or_else(
+                                String::new,
+                                |e| model_execution::ascii(
+                                    &model_execution::forecast(&run.metadata, e),
+                                    self.icon_mode
+                                )
+                            )
+                        )),
                         plan_reading: PlanReading::default(),
                         body_scroll: 0,
                     });

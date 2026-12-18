@@ -185,6 +185,54 @@ impl SelectableTextBody {
         }
     }
 
+    /// Keep the result's source mapping intact when adding plain-text model details.
+    pub(super) fn prepend_details(&mut self, text: String, width: usize) {
+        let mut header = Text::from(text);
+        header.push_line(Line::default());
+        let mut prefix = Self::from_exact_text(header, width);
+        let SelectableTextCopySource::Exact(mut source) = prefix.copy_source else {
+            unreachable!()
+        };
+        let offset = source.len();
+        let lines = match &mut self.copy_source {
+            SelectableTextCopySource::Exact(lines) => lines,
+            SelectableTextCopySource::Markdown { lines, .. } => {
+                for row in &mut prefix.rows {
+                    if let SelectableTextRowSource::Exact { line, .. } = row.source {
+                        row.source =
+                            SelectableTextRowSource::Markdown(Some(MarkdownSourceLineSpan {
+                                start: line,
+                                end: line,
+                            }));
+                    }
+                }
+                lines
+            }
+        };
+        for row in &mut self.rows {
+            match &mut row.source {
+                SelectableTextRowSource::Exact { line, .. } => *line += offset,
+                SelectableTextRowSource::Markdown(Some(span)) => {
+                    span.start += offset;
+                    span.end += offset;
+                }
+                SelectableTextRowSource::Markdown(None) => {}
+            }
+        }
+        for range in self
+            .call_rows
+            .iter_mut()
+            .chain(self.focus.iter_mut().map(|(range, _)| range))
+        {
+            range.start += prefix.rows.len();
+            range.end += prefix.rows.len();
+        }
+        source.append(lines);
+        *lines = source;
+        prefix.rows.append(&mut self.rows);
+        self.rows = prefix.rows;
+    }
+
     pub(in crate::tui) fn row_count(&self) -> usize {
         self.rows.len().max(1)
     }

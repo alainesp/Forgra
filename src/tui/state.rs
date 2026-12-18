@@ -524,6 +524,8 @@ pub(super) struct UserQuestionDraftState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewDraft {
+    pub(super) reviewed_by: Option<String>,
+    pub(super) inline_repair: bool,
     pub(super) effort: Option<String>,
     pub(super) picker: Option<usize>,
     pub(super) context: Option<crate::task_runner::review_effort::ReviewEffortContext>,

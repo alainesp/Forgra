@@ -319,6 +319,8 @@ pub struct StepRetryState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessInvocationAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Box<ModelRequest>>,
     pub step_id: String,
     pub invocation_index: u32,
     pub attempt: u32,
@@ -439,6 +441,8 @@ impl From<&HarnessInvocationAudit> for StepHarnessInvocationSummary {
 #[serde(deny_unknown_fields)]
 pub struct ExplanationUsage {
     pub request_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Box<SelectionEvidence>>,
     /// Step attempt within the containing step, or turn index within the session.
     pub origin_index: u32,
     pub provider: Option<String>,
@@ -744,6 +748,12 @@ impl TranscriptStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<StepStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forecast: Vec<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<ModelRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<AuxiliaryTranscript>,
     /// Invocation index in this execution's audit and destination execution sequence.
@@ -1157,6 +1167,9 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -1321,10 +1334,19 @@ impl TaskMetadata {
             return;
         };
         let attempt = step.attempts;
+        // A failure checkpoint waits for a decision about an already failed attempt.
+        let outcome = if step.status == StepStatus::WaitingForUser && step.error.is_some() {
+            StepStatus::Failed
+        } else {
+            step.status
+        };
         if let Some(record) = self.step_executions.iter_mut().rev().find(|record| {
             record.step_id == step_id && record.attempt == attempt && record.completed_at.is_none()
         }) {
             record.completed_at = Some(completed_at);
+            if !record.requests.is_empty() {
+                record.outcome = Some(outcome);
+            }
         }
     }
 }
@@ -1582,6 +1604,9 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
+                    outcome: None,
+                    forecast: Vec::new(),
+                    requests: Vec::new(),
                     transcripts: Default::default(),
                     transcript_routes: Default::default(),
                     review_effort: None,
@@ -1598,6 +1623,9 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
+                    outcome: None,
+                    forecast: Vec::new(),
+                    requests: Vec::new(),
                     transcripts: Default::default(),
                     transcript_routes: Default::default(),
                     review_effort: None,
@@ -1797,7 +1825,63 @@ pub struct ReviewEffortDecision {
     pub baseline: Option<String>,
     pub requested: Option<String>,
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_from: Option<String>,
     pub increased: bool,
     pub reason: String,
     pub highs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionOrigin {
+    Profile,
+    RoleOverride,
+    StepOverride,
+    Catalog,
+    Provider,
+    Rework,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSelection {
+    pub step: String,
+    pub role: Option<HarnessRole>,
+    pub plan: Option<u32>,
+    pub difficulty: Option<Difficulty>,
+    pub manual: bool,
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub provider_origin: SelectionOrigin,
+    pub model_origin: SelectionOrigin,
+    pub effort_origin: SelectionOrigin,
+    pub fallback: Option<String>,
+    pub rework: Option<Box<ReviewEffortDecision>>,
+}
+
+/// A snapshot from one provider turn, independent of usage attribution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionEvidence {
+    pub provider: Option<HarnessKind>,
+    pub turn: Option<String>,
+    pub thread_default: Option<String>,
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub managed: bool,
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRequest {
+    pub owner: u32,
+    pub index: u32,
+    pub selection: ModelSelection,
+    pub status: HarnessInvocationStatus,
+    pub evidence: Option<SelectionEvidence>,
 }

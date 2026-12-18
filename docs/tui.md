@@ -57,7 +57,7 @@ The repository projection owns one file index for the project for the TUI lifeti
 
 Persisted task-detail tabs build their Artifacts tree from recorded execution directories. Fileless executions are omitted; each remaining execution appears once in sequence order with canonical user-facing prompt, transcript, output, patch, and explicit diagnostic files. Raw logs, harness audits, questions, answers, and control records remain hidden, and separate step-metadata folders are not rendered.
 
-On Dashboard and Archived Tasks, click **Difficulty: High**, **Medium** or **Low** on the bottom border to read the displayed task’s Plan assessment. Scroll the explanation and press Escape or click Close to return. The badge follows the displayed child in a group and disappears during revisions or when no rating is available. Narrow cards shorten the badge and omit progress readings that would overlap it. Difficulty is independent of editable labels.
+On Dashboard and Archived Tasks, click **Difficulty: High**, **Medium** or **Low** on the bottom border to read the displayed task’s Plan assessment. Scroll the explanation and press Escape or click Close to return. The badge follows the displayed child in a group and disappears during revisions. A failed assessment shows a neutral, clickable **Difficulty unavailable** badge. The explanation includes the original forecast and differences in the latest Implement and Review attempts. Narrow cards shorten the badge and omit progress readings that would overlap it. Difficulty is independent of editable labels.
 
 The Dashboard shows **Queued**, **Active**, **Favorite**, and **Done** in that order and hides empty sections. Press `f` or click the star on a card in the Dashboard or Archived Tasks. A star applies to the parent of a folded group. Starred tasks stay in Queued or Active until they qualify for Done, including while delivery is pending or an Ask reply is running.
 
@@ -488,7 +488,17 @@ Requests time out after two minutes. Use **Retry** to try again or **Retry with 
 
 If a workflow resolver needs additional files, the dialog shows the resolution summary, original conflicts, Git status and a scrollable unified diff of the extra changes. **Approve** accepts the entire proposal and continues the interrupted step. At a manual Git checkpoint this also confirms the resolution. **Retry** accepts optional feedback and starts from the original patch. A second scope violation blocks the task and saves the work. **Stop** preserves the proposal for reopening from the dashboard. Esc hides the dialog without deciding.
 
+### Workflow model details
+
+The live transcript shows the workflow provider, model and reasoning effort under its header. Completed step previews on Dashboard and Archived Tasks show the same summary. Click it or press **M** to read **Model details**. Toggle it again to return to the result. The details compare requested and confirmed values, show full model identifiers and backend names, and explain the profile, overrides and repair policy.
+
+**Planned** describes a forecast. **Requested** means a running request is awaiting confirmation. **Unconfirmed** means the request ended without evidence for that field. Confirmed values have no suffix. A warning mark indicates a confirmed difference. **Provider managed** identifies effort controlled by the provider.
+
+In Artifacts, expand **Execution history** and select an attempt with the arrow keys and Enter or click its row. The attempt stays selected by execution sequence. **Varied** indicates multiple main requests with different settings. Changes compare consecutive attempts of the same step. When either confirmation is missing, the change is marked **request only**. Use **c** to copy the history or the selected details.
+
 ### Plan difficulty
+
+**Expected execution** above the approval buttons shows the current Implement and Review choices and any changes from the original forecast. Short terminals place it at the beginning of the plan. Antigravity Automatic shows Neon / High with **If available** until the session negotiates a choice.
 
 Workflow Plan approvals, including reopened stopped checkpoints, and completed Plan previews on the Dashboard and in Archived Tasks show the saved difficulty at the right of the title when available. Click the label to read **Why this rating?** above the plan. Click it again to return to your previous passage. On narrow screens the label can shrink to the rating or disappear. An expanded explanation keeps a clickable collapse arrow.
 
@@ -497,6 +507,8 @@ Toggling clears the text selection and keeps any feedback draft. While expanded,
 ### Review checkpoint
 
 **Review rework effort** below **Minimum review impact** offers Same, Adaptive and Always higher. First-time onboarding preselects Adaptive and preserves a configured choice on rerun. Skip leaves project settings alone. See [review repair rules](workflows.md#review-repair-effort).
+
+**Reviewed by** identifies the Review request. **Rework with** describes the next Implement repair. The recommendation explains the original effort, policy and selected findings. A manual choice stays fixed while **Auto would use** follows the checklist.
 
 In a Review checkpoint click the effort control or press **F** outside feedback. Use arrows and **Enter** to choose Auto or a model-supported level. **Esc** closes the picker. Auto updates as you check findings. A manual choice stays with the draft until a new review or restart. Empty reviews still need a note for Retry. The compact control shows **F** on narrow screens. Open the Implement execution folder to compare requested and confirmed effort.
 

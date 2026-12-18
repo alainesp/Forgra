@@ -768,17 +768,25 @@ struct Tracker {
 
 impl Tracker {
     fn event(&mut self, event: HarnessStreamEvent) {
-        if let HarnessStreamEvent::Usage {
-            usage,
-            request_usage,
-            ..
-        } = event
-        {
-            self.report(usage, request_usage);
-        } else if let HarnessStreamEvent::SemanticTranscript { event, .. } = event
-            && let Some(activity) = &self.activity
-        {
-            let _ = activity.send(Activity::Event(event));
+        match (event, &self.activity) {
+            (HarnessStreamEvent::Selection { evidence, .. }, Some(_)) => {
+                self.snapshot.evidence = Some(evidence);
+                self.publish_usage();
+            }
+            (
+                HarnessStreamEvent::Usage {
+                    usage,
+                    request_usage,
+                    ..
+                },
+                _,
+            ) => {
+                self.report(usage, request_usage);
+            }
+            (HarnessStreamEvent::SemanticTranscript { event, .. }, Some(activity)) => {
+                let _ = activity.send(Activity::Event(event));
+            }
+            _ => {}
         }
     }
 
@@ -798,6 +806,10 @@ impl Tracker {
             }
             self.snapshot.usage = total;
         }
+        self.publish_usage();
+    }
+
+    fn publish_usage(&mut self) {
         if task_cost::token_usage_present(self.snapshot.usage)
             || !self.snapshot.request_usage.is_empty()
         {
@@ -982,6 +994,7 @@ async fn generate(
         updates,
         snapshot: ExplanationUsage {
             request_id,
+            evidence: None,
             origin_index,
             started_at,
             updated_at: started_at,
@@ -1083,6 +1096,7 @@ fn failure(error: &anyhow::Error) -> Outcome {
 pub(super) fn sample_usage(index: u32, at: OffsetDateTime) -> ExplanationUsage {
     ExplanationUsage {
         request_id: Uuid::new_v4(),
+        evidence: None,
         origin_index: index,
         started_at: at,
         updated_at: at,
@@ -1749,7 +1763,16 @@ mod tests {
     fn explain_cancel_drains_reported_usage() {
         let (tx, events) = mpsc::unbounded_channel();
         let (updates, mut rx) = mpsc::unbounded_channel();
-        let snapshot = sample_usage(1, OffsetDateTime::UNIX_EPOCH);
+        let mut snapshot = sample_usage(1, OffsetDateTime::UNIX_EPOCH);
+        snapshot.usage = Default::default();
+        tx.send(HarnessStreamEvent::Selection {
+            step_id: "explain".into(),
+            evidence: Box::new(crate::artifacts::SelectionEvidence {
+                model: Some("confirmed".into()),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
         tx.send(HarnessStreamEvent::Usage {
             step_id: "explain".into(),
             usage: StepUsageMetrics {
@@ -1760,12 +1783,14 @@ mod tests {
         })
         .unwrap();
         drop(Tracker {
-            activity: None,
+            activity: Some(mpsc::unbounded_channel().0),
             events,
             updates,
             snapshot,
         });
-        assert_eq!(rx.try_recv().unwrap().usage.tokens_written, 12);
+        let saved = rx.try_recv().unwrap();
+        assert_eq!(saved.evidence.unwrap().model.as_deref(), Some("confirmed"));
+        assert_eq!(saved.usage.tokens_written, 12);
         assert!(rx.try_recv().is_err());
     }
 

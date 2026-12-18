@@ -3940,17 +3940,17 @@ fn transcript_usage_is_partitioned_by_execution_request_and_destination() {
             "Classification"
         ]
     );
-    app.activate_task_output_index(tab, 2);
+    app.activate_task_output_index(tab, 3);
     let text = render_to_text(&mut app, 200, 28);
     assert!(
         text.contains("Explain 01") && text.contains("100 out") && text.contains("Saved activity"),
         "{text}"
     );
     assert!(!app.task_artifact_preview_cache[&tab].has_running_commands);
-    app.activate_task_output_index(tab, 3);
+    app.activate_task_output_index(tab, 4);
     let _ = render_to_buffer(&mut app, 200, 28);
     assert!(app.task_artifact_preview_cache[&tab].has_running_commands);
-    app.activate_task_output_index(tab, 2);
+    app.activate_task_output_index(tab, 3);
     let (tx, _rx) = mpsc::unbounded_channel();
     app.runtime_tx = Some(tx);
     let _guard = super::guarded_fs::forbid_io();
@@ -4028,13 +4028,23 @@ fn forecast_history_samples(run: &RecentTask) -> Vec<RecentTask> {
     history
 }
 
+fn first_execution_folder(app: &mut TuiApp, id: u64) -> usize {
+    app.task_output_state_for_tab(id)
+        .unwrap()
+        .entries
+        .iter()
+        .position(|entry| matches!(entry,TaskOutputEntry::Folder{key,..} if key=="exec:1"))
+        .unwrap()
+}
+
 fn render_first_step_folder(app: &mut TuiApp, task_id: uuid::Uuid) -> String {
     app.open_task_tab(task_id);
     let id = app.active_pane_tab_id().unwrap();
+    let first = first_execution_folder(app, id);
     let MainTabKind::Task(tab) = &mut app.tab_mut_by_id(id).unwrap().kind else {
         panic!("task tab")
     };
-    tab.output.selected = 0;
+    tab.output.selected = first;
     tab.output.selected_key = None;
     render_to_text(app, 150, 32)
 }
@@ -6800,7 +6810,7 @@ fn dashboard_no_output_step_preview_opens_default_task_output() {
             if tab.task_id == task_id
                 && tab.output.expanded_folders.contains("exec:1")
                 && !tab.output.expanded_folders.contains("exec:2")
-                && tab.output.selected == 1
+                && tab.output.selected == 2
                 && tab.output.focus == TaskOutputFocus::Content
     ));
 }
@@ -12032,6 +12042,37 @@ fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
     assert!(default.levels.is_empty());
     assert_eq!(default.resolve(&review, &[0, 1], None).requested, None);
     audit.requested_model = None;
+    audit.actual.as_mut().unwrap().model = Some("Gemini 4 Argon (Medium)".into());
+    meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
+    let mut draft = ReviewDraft {
+        context: Some(context(meta)),
+        checkpoint: crate::task_runner::ReviewCheckpoint::new(meta, "review", review.clone())
+            .unwrap(),
+        checked: vec![true, true],
+        effort: None,
+        picker: None,
+        reviewed_by: None,
+        inline_repair: false,
+        cursor: 0,
+        reveal_cursor: false,
+        error: None,
+    };
+    assert_eq!(
+        draft.recommendation().unwrap().model.as_deref(),
+        Some("Gemini 4 Argon")
+    );
+    assert!(
+        super::model_execution::repair_preview(&draft)
+            .unwrap()
+            .contains("AGY / Neon / High · Planned · If available")
+    );
+    draft.effort = Some("Low".into());
+    assert!(
+        super::model_execution::repair_preview(&draft)
+            .unwrap()
+            .contains("AGY / Neon / Low · Planned · If available")
+    );
+    audit.actual.as_mut().unwrap().model = Some("Gemini 4 Neon (Medium)".into());
     meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
     let first = context(meta).resolve(&review, &[0, 1], None);
     assert_eq!(first.requested.as_deref(), Some("High"));
@@ -12077,7 +12118,9 @@ fn review_effort_picker_cold_warm_and_dismissal() {
     };
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
-        render_to_text(&mut app, 110, 34);
+        let preview = render_to_text(&mut app, 110, 34);
+        assert!(preview.contains("Rework with") && preview.contains("Next Implement repair"));
+        assert!(preview.contains("Planned") && preview.contains("Original effort"));
         press(&mut app, KeyCode::Char('f'));
         assert!(render_to_text(&mut app, 110, 34).contains("Rework effort"));
         press(&mut app, KeyCode::Esc);
@@ -12408,11 +12451,10 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
         }
         let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
         assert!(area.height >= 1);
-        assert_review_gap(&buffer, area, area.bottom());
-        assert_eq!(
-            approval_button_hit(&app, ApprovalButton::Continue).area.y,
-            area.bottom() + 1
-        );
+        let first_button = approval_button_hit(&app, ApprovalButton::Continue).area.y;
+        assert!(first_button > area.bottom());
+        assert_review_gap(&buffer, area, first_button - 1);
+        assert!(text.contains("Rework with"), "{text}");
         for (button, label) in [
             (ApprovalButton::Continue, "[ Continue ]"),
             (ApprovalButton::Retry, "[ Rework ]"),
@@ -18383,7 +18425,7 @@ fn task_output_hides_raw_logs_and_fileless_executions() {
 
     let entries = task_output_entries(&run, &BTreeSet::from(["exec:1".to_owned()]));
 
-    assert!(entries.is_empty());
+    assert_eq!(task_output_folder_labels(&entries), ["Execution history"]);
 }
 
 #[test]
@@ -19134,6 +19176,9 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -19150,6 +19195,9 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -19166,6 +19214,9 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -19182,6 +19233,9 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -19267,7 +19321,13 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
 
     assert_eq!(
         task_output_folder_labels(&state.entries),
-        vec!["01-plan", "02-implement", "03-tests", "04-implement",]
+        vec![
+            "Execution history",
+            "01-plan",
+            "02-implement",
+            "03-tests",
+            "04-implement",
+        ]
     );
     assert_eq!(state.expanded_steps, BTreeSet::from(["exec:4".to_owned()]));
     assert!(matches!(
@@ -19343,6 +19403,9 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     }];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -19359,6 +19422,9 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            outcome: None,
+            forecast: Vec::new(),
+            requests: Vec::new(),
             transcripts: Default::default(),
             transcript_routes: Default::default(),
             review_effort: None,
@@ -19410,7 +19476,11 @@ fn task_output_browser_renders_conflict_resolution_execution_artifacts_once() {
     );
     assert_eq!(
         task_output_folder_labels(&entries),
-        vec!["01-review", "02-review-conflict-resolution"]
+        vec![
+            "Execution history",
+            "01-review",
+            "02-review-conflict-resolution"
+        ]
     );
     let parent_entries = task_output_entries(&run, &BTreeSet::from(["exec:1".to_owned()]));
     let parent_files = task_output_file_labels_and_paths(&parent_entries);
@@ -19614,7 +19684,7 @@ fn task_output_transcript_artifact_manual_scroll_survives_rerender_and_reselect(
     render_to_text(&mut app, 120, 18);
     app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     render_to_text(&mut app, 120, 18);
-    app.activate_task_output_index(tab_id, 1);
+    app.activate_task_output_index(tab_id, 2);
     render_to_text(&mut app, 120, 18);
 
     assert_eq!(active_task_output_scroll(&app), Some(manual_scroll));
@@ -21414,7 +21484,7 @@ fn task_output_browser_shows_attempt_transcript_and_hides_raw_logs() {
     app.open_task_tab(task_id);
     if let Some(MainTabKind::Task(tab)) = active_tab_kind_mut(&mut app) {
         tab.output.expanded_folders = BTreeSet::from(["exec:1".to_owned(), "exec:2".to_owned()]);
-        tab.output.selected = 1;
+        tab.output.selected = 2;
     }
     let entries = task_output_entries(
         app.recent_tasks.first().expect("recent task"),
@@ -21470,7 +21540,7 @@ fn scrolled_artifact_hits_follow_visible_explanations_after_resize() {
     app.recent_tasks = vec![run];
     app.open_task_tab(id);
     let tab = app.active_tab_id().unwrap();
-    app.activate_task_output_index(tab, 21);
+    app.activate_task_output_index(tab, 22);
     let (tx, _rx) = mpsc::unbounded_channel();
     app.runtime_tx = Some(tx);
     let _guard = super::guarded_fs::forbid_io();
@@ -21494,7 +21564,7 @@ fn scrolled_artifact_hits_follow_visible_explanations_after_resize() {
         ));
         assert_eq!(
             app.task_output_state_for_tab(tab).unwrap().selected_output,
-            20
+            21
         );
     }
 }
@@ -22376,7 +22446,7 @@ fn task_output_browser_mouse_wheel_scrolls_selected_file_preview() {
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::Task(tab))
-            if tab.output.selected == 1 && tab.output.transcript_scroll == 0 && tab.output.content_scroll > 0
+            if tab.output.selected == 2 && tab.output.transcript_scroll == 0 && tab.output.content_scroll > 0
     ));
 }
 
@@ -23303,7 +23373,7 @@ fn active_task_output_mouse_selection_uses_rendered_default_tree() {
     ));
 
     let prompt = main_hit(&app, |kind| {
-        matches!(kind, MainContentHitKind::TaskOutputArtifact(1))
+        matches!(kind, MainContentHitKind::TaskOutputArtifact(2))
     });
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -23317,7 +23387,7 @@ fn active_task_output_mouse_selection_uses_rendered_default_tree() {
         active_tab_kind(&app),
         Some(MainTabKind::ActiveTask(tab))
             if tab.output_selection_locked
-                && tab.output.selected == 1
+                && tab.output.selected == 2
                 && tab.output.expanded_folders.contains("exec:1")
     ));
 }
@@ -66488,6 +66558,7 @@ pub(super) fn dashboard_harness_invocation_audit(
     usage: StepUsageMetrics,
 ) -> HarnessInvocationAudit {
     HarnessInvocationAudit {
+        selection: None,
         step_id: step_id.to_owned(),
         invocation_index,
         attempt: 1,

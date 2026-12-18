@@ -22,7 +22,7 @@ The integration has two ownership levels.
 | `src/harness_adapters/codex_app.rs` | Workflow turns, native plan collaboration, output schemas, streaming, user input, approvals, sandbox/policy projection, usage, transcripts, and final artifact extraction. |
 | `src/harness_adapters/codex_approval.rs` | Decisions for command, file-change, and permission approval requests. |
 | `src/tui/codex_session.rs` | Interactive Codex tabs, resumed turns, questions, approvals, environment injection, and semantic rendering. |
-| `src/codex_app_server/effort.rs` | Turn parameters and effort evidence. |
+| `src/codex_app_server/effort.rs` | Turn parameters and turn-specific model and effort evidence. |
 | `src/tui/codex_session/steering.rs` | Interactive corrections and fallback to queued replies. |
 | `src/harness_adapters/fake.rs` | Deterministic task-runner fake behavior. |
 | `tests/fixtures/fake_harness.rs`, `tests/fixtures/integration.rs` | Shared executable and integration-only ACP and Doctor responses. |
@@ -82,6 +82,12 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 - Pooling is an implementation detail. Reuse must preserve request handling, approval decisions, semantic/raw transcripts, account/model/rate-limit operations, fatal-error eviction, and shutdown. Checkout access serializes use of one worker.
 - Every app-server is attached to the kill-on-close process-tree container at spawn. Explicit worker shutdown terminates the entire descendant tree, waits for process exit and stderr closure, and reports failure if app-server shutdown does not complete within five seconds. The worker wrapper allows five additional seconds only for the app-server shutdown result to reach the caller. Bounded command timeout and cancellation likewise wait for termination before a retry can begin, so validation descendants cannot retain executable or artifact locks.
 - Task dependencies, labels, tracker source, and subtask state belong to task metadata, not the Codex adapter.
+
+### Selection evidence
+
+A workflow adapter emits a selection snapshot at turn start and when evidence changes. The runner consumes the invocation’s own event channel and publishes through the existing metadata projection. A continuation starts fresh. Only a matching turn can confirm the model or effort. Conflicting observations withdraw the affected field for the rest of that turn. A thread model is shown separately as **Thread default**. The backend identifier is distinct from the Codex workflow provider.
+
+Keep the turn evidence independent of usage attribution, requested parameters and catalog defaults. Preserve the original audit fields when adding evidence. Use deterministic fixtures for missing, conflicting, late and continuation events.
 
 ## Overrides and resume
 

@@ -5,6 +5,9 @@ use crate::tui::dashboard::difficulty_style;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
     markdown: String,
+    pub(in crate::tui) expected: Option<String>,
+    forecast: String,
+    unavailable: Option<String>,
     classification: Option<(Difficulty, String)>,
 }
 
@@ -32,13 +35,17 @@ impl CheckpointBody {
             execution: execution.map(|e| e.sequence),
             document: fs::read_to_string(path)
                 .ok()
-                .map(|markdown| PlanDocument::new(markdown, execution)),
+                .map(|markdown| PlanDocument::new(markdown, execution, &run.metadata)),
         }
     }
 }
 
 impl PlanDocument {
-    pub(super) fn new(markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
+    pub(super) fn new(
+        markdown: String,
+        execution: Option<&StepExecutionRecord>,
+        meta: &crate::artifacts::TaskMetadata,
+    ) -> Self {
         let classification = execution.and_then(|e| match &e.difficulty {
             Some(PlanClassification::Classified { difficulty, reason })
                 if e.step_id == "plan" && !reason.trim().is_empty() =>
@@ -47,7 +54,14 @@ impl PlanDocument {
             }
             _ => None,
         });
+        let unavailable = execution.and_then(|e| match &e.difficulty {
+            Some(PlanClassification::Skipped { warning }) => Some(warning.clone()),
+            _ => None,
+        });
         Self {
+            expected: None,
+            forecast: execution.map_or_else(String::new, |e| model_execution::forecast(meta, e)),
+            unavailable,
             markdown,
             classification,
         }
@@ -60,9 +74,14 @@ impl PlanDocument {
         palette: ThemePalette,
         icons: IconMode,
     ) -> SelectableDialogBody {
+        let reason = self
+            .classification
+            .as_ref()
+            .map(|(_, reason)| reason)
+            .or(self.unavailable.as_ref());
         let mut expanded;
         let source = if reading.expanded()
-            && let Some((_, reason)) = &self.classification
+            && let Some(reason) = reason
         {
             expanded = String::from("## Why this rating?\n\n");
             for line in reason.trim().lines() {
@@ -71,10 +90,26 @@ impl PlanDocument {
                 expanded.push('\n');
             }
             expanded.push('\n');
+            if !self.forecast.is_empty() {
+                expanded.push_str(model_execution::ascii(&self.forecast, icons).trim_start());
+                expanded.push_str("\n\n");
+            }
             expanded.push_str(&self.markdown);
             &expanded
         } else {
             &self.markdown
+        };
+        let combined;
+        let source = if reading.current.inline_forecast
+            && let Some(expected) = &self.expected
+        {
+            combined = format!(
+                "{}\n\n{source}",
+                model_execution::ascii(expected, icons).replace('\n', "\n\n")
+            );
+            &combined
+        } else {
+            source
         };
         let mut body = completion_markdown_body(source, width, palette, icons);
         if reading.expanded() {
@@ -96,6 +131,20 @@ impl PlanDocument {
     ) -> Block<'static> {
         reading.button = None;
         let Some((rating, _)) = self.classification else {
+            if self.unavailable.is_some() {
+                let available =
+                    usize::from(popup.width.saturating_sub(3)).saturating_sub(left.width());
+                if let Some(name) = ["Difficulty unavailable", "Unavailable", "?"]
+                    .into_iter()
+                    .find(|n| n.len() <= available)
+                {
+                    let width = name.len() as u16;
+                    reading.button = Some(Rect::new(popup.right() - 1 - width, popup.y, width, 1));
+                    return border.title(left).title_top(
+                        Line::from(Span::styled(name, palette.text_style())).right_aligned(),
+                    );
+                }
+            }
             return border.title(left);
         };
         let inner = usize::from(popup.width.saturating_sub(2));
@@ -162,6 +211,41 @@ pub(in crate::tui) struct PlanReading {
 }
 
 impl PlanReading {
+    pub(super) fn reflow_forecast(
+        &mut self,
+        plan: &PlanDocument,
+        inline: bool,
+        palette: ThemePalette,
+        icons: IconMode,
+        scroll: &mut usize,
+        selection: Option<&mut DialogBodySelectionState>,
+    ) {
+        let previous = *self;
+        self.current.inline_forecast = inline;
+        let Some(width) = previous.current.width else {
+            return;
+        };
+        if previous.current.inline_forecast == inline {
+            return;
+        }
+        // Shift positions at the old width first. Normal reflow can then map
+        // between two bodies with identical Markdown source lines.
+        let before = plan.body(&previous, width, palette, icons).row_count();
+        let after = plan.body(self, width, palette, icons).row_count();
+        let shift = |row: usize| row.saturating_add(after).saturating_sub(before);
+        if *scroll != self.current.rendered {
+            self.current.desired = *scroll;
+            self.current.column = 0;
+        }
+        self.current.desired = shift(self.current.desired);
+        *scroll = self.current.desired;
+        self.current.rendered = *scroll;
+        if let Some(selection) = selection {
+            selection.anchor.row = shift(selection.anchor.row);
+            selection.focus.row = shift(selection.focus.row);
+        }
+    }
+
     fn expanded(&self) -> bool {
         self.saved.is_some()
     }
@@ -220,6 +304,9 @@ mod tests {
     #[test]
     fn plan_difficulty_narrow_titles_keep_a_collapse_target() {
         let plan = PlanDocument {
+            expected: None,
+            unavailable: None,
+            forecast: String::new(),
             markdown: "# Plan".into(),
             classification: Some((Difficulty::High, "reason".into())),
         };

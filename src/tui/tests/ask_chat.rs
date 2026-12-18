@@ -938,7 +938,8 @@ fn retry_keeps_earlier_output_chat_and_combines_both_histories() {
     assert_eq!(chart.totals.usage.tokens_read, 30000);
     assert_eq!(chart.step_cost_time.len(), 1);
     let tab = app.open_dashboard_task_output_tab(id).unwrap();
-    app.activate_task_output_index(tab, 0);
+    let first = first_execution_folder(&mut app, tab);
+    app.activate_task_output_index(tab, first);
     app.continue_task_output(tab);
     let first = app.focused_ask().unwrap();
     assert_eq!(first.sequence, 1);

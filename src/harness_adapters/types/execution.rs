@@ -29,6 +29,10 @@ impl Default for HarnessTerminalSize {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessStreamEvent {
+    Selection {
+        step_id: String,
+        evidence: Box<crate::artifacts::SelectionEvidence>,
+    },
     Progress {
         step_id: String,
         update: crate::agent_progress::Update,
@@ -171,6 +175,7 @@ impl Default for HarnessExecutionControl {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionOutput {
+    pub(crate) selection: Option<Box<crate::artifacts::ModelSelection>>,
     pub(crate) effort_warnings: Option<mpsc::UnboundedSender<String>>,
     pub event_sender: Option<mpsc::UnboundedSender<HarnessStreamEvent>>,
     pub(crate) live_acp_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
@@ -189,6 +194,7 @@ impl HarnessExecutionOutput {
     ) -> Self {
         Self {
             event_sender,
+            selection: None,
             effort_warnings: None,
             live_acp_usage: None,
             usage_persisted: None,

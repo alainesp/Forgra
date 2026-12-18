@@ -267,6 +267,7 @@ impl TaskStepDialogButtonHit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct DialogReading {
     width: Option<u16>,
+    inline_forecast: bool,
     desired: usize,
     column: usize,
     pub(super) rendered: usize,
@@ -949,7 +950,17 @@ pub(in crate::tui) fn render_completion_result_dialog(
         )
         .min(area.width);
     let preview = dialog.origin.is_some();
-    if matches!(dialog.result, CompletionResult::Plan(_)) {
+    let model = dialog.model.as_deref();
+    let expanded = model.is_some_and(|m| m.saved_scroll.is_some());
+    let model_height = |width: u16| {
+        model.map_or(0, |m| {
+            let summary = format!("[M] {}", model_execution::ascii(&m.summary, icon_mode));
+            SelectableDialogBody::from_exact_text(Text::from(summary), width as usize)
+                .row_count()
+                .min(3) as u16
+        })
+    };
+    if matches!(dialog.result, CompletionResult::Plan(_)) && !expanded {
         *reading = dialog.plan_reading.current;
         dialog.plan_reading.button = None;
     }
@@ -984,16 +995,21 @@ pub(in crate::tui) fn render_completion_result_dialog(
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
-            let body = dialog
-                .result
-                .body(body_width, palette, icon_mode, &dialog.plan_reading);
+            let body = completion_body(
+                &dialog.result,
+                model,
+                body_width,
+                palette,
+                icon_mode,
+                &dialog.plan_reading,
+            );
             Reading {
                 rows: body.row_count(),
-                chrome: 6 + u16::from(stacked),
+                chrome: 6 + u16::from(stacked) + model_height(body_width),
                 baseline: completion_result_popup_rect(
                     area,
                     w,
-                    body.row_count() + usize::from(stacked),
+                    body.row_count() + usize::from(stacked) + usize::from(model_height(body_width)),
                 )
                 .height,
                 title: UnicodeWidthStr::width(dialog.title.as_str()),
@@ -1020,25 +1036,46 @@ pub(in crate::tui) fn render_completion_result_dialog(
         .saturating_sub(inner.y)
         .saturating_sub(u16::from(button_y.saturating_sub(inner.y) > 1))
         .max(1);
-    let content_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: body_height,
-    };
+    let height = model_height(inner.width).min(body_height.saturating_sub(1));
+    let header = Rect::new(inner.x, inner.y, inner.width, height);
+    if let Some(m) = model {
+        let summary = format!("[M] {}", model_execution::ascii(&m.summary, icon_mode));
+        let label =
+            SelectableDialogBody::from_exact_text(Text::from(summary), inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(
+                label
+                    .rows
+                    .into_iter()
+                    .map(|r| Line::from(r.text))
+                    .collect::<Vec<_>>(),
+            )
+            .style(palette.text_style().add_modifier(Modifier::BOLD)),
+            header,
+        );
+    }
+    let content_area = Rect::new(inner.x, inner.y + height, inner.width, body_height - height);
     let mut selection = selection;
     reflow_reading(
         reading,
         content_area.width,
         &body,
         |w| {
-            dialog
-                .result
-                .body(w, palette, icon_mode, &dialog.plan_reading)
+            completion_body(
+                &dialog.result,
+                model,
+                w,
+                palette,
+                icon_mode,
+                &dialog.plan_reading,
+            )
         },
         &mut dialog.body_scroll,
         selection.as_deref_mut(),
     );
+    if let Some(m) = dialog.model.as_mut() {
+        m.hit = Some(header);
+    }
     let max_scroll = body.max_scroll(content_area.height);
     dialog.body_scroll = dialog.body_scroll.min(max_scroll);
     let title = completion_result_dialog_title_line(
@@ -1051,7 +1088,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let border = Block::default()
         .borders(Borders::ALL)
         .border_style(palette.border_style());
-    let border = if let CompletionResult::Plan(plan) = &dialog.result {
+    let border = if !expanded && let CompletionResult::Plan(plan) = &dialog.result {
         reading.rendered = dialog.body_scroll;
         dialog.plan_reading.current = *reading;
         plan.title(
@@ -1720,6 +1757,21 @@ fn audit_findings_popup_rect(area: Rect, width: u16, rendered_row_count: usize) 
     let min_height = 9_u16.min(available_height);
     let height = desired_height.clamp(min_height, available_height);
     centered_rect(width, height, area)
+}
+
+fn completion_body(
+    result: &CompletionResult,
+    model: Option<&model_execution::Details>,
+    width: u16,
+    palette: ThemePalette,
+    icons: IconMode,
+    plan: &PlanReading,
+) -> SelectableDialogBody {
+    let mut body = result.body(width, palette, icons, plan);
+    if let Some(m) = model.filter(|m| m.saved_scroll.is_some()) {
+        body.prepend_details(model_execution::ascii(&m.body, icons), width as usize);
+    }
+    body
 }
 
 fn completion_result_dialog_title_line(
@@ -4861,6 +4913,56 @@ pub(in crate::tui) fn render_approval_dialog(
         .min(area.width);
     let show_question = approval_dialog_shows_footer_question(question);
     let checklist = review_checklist(question);
+    let expected = question.plan().and_then(|p| p.expected.as_deref());
+    let repair = state
+        .as_deref()
+        .and_then(|s| s.review.as_ref())
+        .and_then(model_execution::repair_preview);
+    let summary = expected
+        .or(repair.as_deref())
+        .map(|t| model_execution::ascii(t, icon_mode));
+    let available = width
+        .saturating_sub(2 + APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN * 2)
+        .max(1);
+    let inline = summary.as_deref().is_some_and(|text| {
+        (expected.is_some() && (area.height < 22 || area.width < 60))
+            || area.height < 18
+            || SelectableDialogBody::from_exact_text(
+                Text::from(text.to_owned()),
+                available as usize,
+            )
+            .row_count()
+                > usize::from(area.height.saturating_sub(12))
+    });
+    let mut selection = selection;
+    if let Some(state) = state.as_deref_mut() {
+        if let Some(plan) = question.plan() {
+            let draft = &mut state.draft;
+            draft.plan_reading.reflow_forecast(
+                plan,
+                expected.is_some() && inline,
+                palette,
+                icon_mode,
+                &mut draft.approval_body_scroll,
+                selection.as_deref_mut(),
+            );
+        }
+        if let Some(draft) = state.review.as_mut() {
+            draft.inline_repair = inline;
+        }
+    }
+    let pinned = summary.filter(|_| !inline);
+    let pinned_body = |w: u16| {
+        let Some(text) = &pinned else {
+            return Vec::new();
+        };
+        SelectableDialogBody::from_exact_text(Text::from(text.clone()), usize::from(w))
+            .rows
+            .into_iter()
+            .take(usize::from(area.height.saturating_sub(12)))
+            .map(|row| Line::from(row.text))
+            .collect::<Vec<_>>()
+    };
     let measure = |width: u16| {
         let inner_width = width.saturating_sub(2).max(1);
         let content_width = inner_width
@@ -4880,8 +4982,9 @@ pub(in crate::tui) fn render_approval_dialog(
             Vec::new()
         };
         let extra = button_rows.len().saturating_sub(1) as u16;
-        let footer_height =
-            approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
+        let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question)
+            + extra
+            + pinned_body(content_width).len() as u16;
         let wrapped_body_row_count = body.row_count();
         let desired_height = u16::try_from(wrapped_body_row_count)
             .unwrap_or(u16::MAX)
@@ -4935,8 +5038,22 @@ pub(in crate::tui) fn render_approval_dialog(
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
+    let pinned_lines = pinned_body(content.width);
+    let info = Rect {
+        height: chunks[1].height.min(pinned_lines.len() as u16),
+        ..chunks[1]
+    };
+    let footer = Rect {
+        y: info.bottom(),
+        height: chunks[1].height - info.height,
+        ..chunks[1]
+    };
+    let chunks = [chunks[0], footer];
+    frame.render_widget(
+        Paragraph::new(pinned_lines).style(palette.text_style()),
+        info,
+    );
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
-    let mut selection = selection;
     let plan_unavailable = matches!(
         question.checkpoint_body,
         Some(CheckpointBody::Plan { document: None, .. })
@@ -5003,9 +5120,24 @@ pub(in crate::tui) fn render_approval_dialog(
             || format!("Auto · {}", review_effort_label(&auto)),
             |s| review_effort_label(s).to_owned(),
         );
-        let mut label = format!("Effort [{value} ▾]");
+        let marker = if icon_mode == IconMode::Ascii {
+            "v"
+        } else {
+            "▾"
+        };
+        let mut label = model_execution::ascii(&format!("Effort [{value} {marker}]"), icon_mode);
+        if info.width >= 16 && !info.is_empty() && repair.is_some() {
+            if label.chars().count() + 15 > usize::from(info.width) {
+                label = model_execution::ascii(&format!("[F {value}]"), icon_mode);
+            }
+            if label.chars().count() + 13 > usize::from(info.width) {
+                label = "[F]".into();
+            }
+            let width = (label.chars().count() as u16).min(info.width);
+            return (Rect::new(info.right() - width, info.y, width, 1), label);
+        }
         if title.width() + label.chars().count() + 4 > usize::from(popup.width) {
-            label = "[F ▾]".into();
+            label = format!("[F {marker}]");
         }
         let width = (label.chars().count() as u16).min(popup.width.saturating_sub(2));
         (
@@ -5413,7 +5545,7 @@ fn approval_dialog_body(
         }
         Some(CheckpointBody::Review(review)) => {
             let draft = state.and_then(|state| state.review.as_ref());
-            return review_dialog_body(review, body_width, palette, draft);
+            return review_dialog_body(review, body_width, palette, draft, icon_mode);
         }
         Some(CheckpointBody::Text(body) | CheckpointBody::ConflictScope(body, _)) => {
             if matches!(
@@ -5699,10 +5831,20 @@ fn review_dialog_body(
     body_width: u16,
     palette: ThemePalette,
     draft: Option<&ReviewDraft>,
+    icons: IconMode,
 ) -> (SelectableDialogBody, Vec<usize>) {
     let mut builder = ExactTextBuilder::new(usize::from(body_width));
     let mut checkbox_rows = Vec::new();
     let mut focus = None;
+    if let Some(by) = draft.and_then(|d| d.reviewed_by.as_ref()) {
+        builder.push_block(
+            [
+                Line::from(model_execution::ascii(&format!("Reviewed by  {by}"), icons)),
+                Line::default(),
+            ],
+            None,
+        );
+    }
     let colors = palette.review_focus;
     for (position, row) in review.artifact.checklist().iter().enumerate() {
         if position > 0 {
@@ -5741,6 +5883,18 @@ fn review_dialog_body(
                 .add_modifier(Modifier::BOLD);
             focus = Some((rows, style));
         }
+    }
+    if let Some(preview) = draft
+        .filter(|d| d.inline_repair)
+        .and_then(model_execution::repair_preview)
+    {
+        builder.push_block([Line::default()], None);
+        builder.push_block(
+            model_execution::ascii(&preview, icons)
+                .lines()
+                .map(|line| Line::from(line.to_owned())),
+            None,
+        );
     }
     let mut body = builder.finish();
     body.focus = focus;
@@ -6282,7 +6436,9 @@ impl TuiApp {
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
                 let target = task_step_body_selection_target(kind, &identity);
-                let body = dialog.result.body(
+                let body = completion_body(
+                    &dialog.result,
+                    dialog.model.as_deref(),
                     hit.text_area.width,
                     self.palette,
                     self.icon_mode,
@@ -7075,7 +7231,31 @@ impl TuiApp {
         self.open_task_step_dialog_run(TaskStepDialogKind::CompletionResult, execution);
     }
 
+    pub(in crate::tui) fn toggle_model_details(&mut self, point: Option<(u16, u16)>) -> bool {
+        let Some(dialog) = self.pending_completion_result_dialog_mut() else {
+            return false;
+        };
+        let Some(model) = dialog.model.as_mut() else {
+            return false;
+        };
+        if point.is_some_and(|(x, y)| !model.hit.is_some_and(|a| point_in_rect(x, y, a))) {
+            return false;
+        }
+        if let Some(scroll) = model.saved_scroll.take() {
+            dialog.body_scroll = scroll;
+        } else {
+            model.saved_scroll = Some(std::mem::take(&mut dialog.body_scroll));
+        }
+        dialog.plan_reading.button = None;
+        self.dialog_reading = None;
+        self.clear_dialog_body_selection();
+        true
+    }
+
     pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
+        if matches!(key.code, KeyCode::Char('m' | 'M')) && self.toggle_model_details(None) {
+            return;
+        }
         self.handle_task_step_dialog_key(TaskStepDialogKind::CompletionResult, key);
     }
 
@@ -8159,6 +8339,15 @@ impl TuiApp {
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() {
                 draft.review = review.map(|checkpoint| ReviewDraft {
+                    inline_repair: false,
+                    reviewed_by: self.recent_task(question.task_id).and_then(|run| {
+                        let e = run.metadata.latest_step_execution(&question.step_id)?;
+                        Some(model_execution::compact(
+                            model_execution::main(&run.metadata, e)?,
+                            false,
+                            self.icon_mode,
+                        ))
+                    }),
                     effort: None,
                     picker: None,
                     context: None,
@@ -10100,7 +10289,16 @@ impl TuiApp {
             None
         };
         let current = Self::prepare_question_dialog(&run, &displayed.step_id, recovery.as_ref());
-        if current.is_some_and(|current| {
+        if current.is_some_and(|mut current| {
+            // The forecast is projected from current settings, outside the saved question.
+            if let Some(CheckpointBody::Plan {
+                document: Some(plan),
+                ..
+            }) = &mut current.checkpoint_body
+                && let Some(displayed) = displayed.plan()
+            {
+                plan.expected.clone_from(&displayed.expected);
+            }
             current.key == displayed.key
                 && current.question_path == displayed.question_path
                 && current.question == displayed.question

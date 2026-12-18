@@ -12,6 +12,8 @@ const DRAFT: &str =
     "<forgra_plan>\n# Draft\n\nWhich file should I use for the preview settings?\n</forgra_plan>";
 const FINAL: &str =
     "<forgra_plan>\n# Preview\n\nExpand the summary. Read preview.toml.\n</forgra_plan>";
+const CLASSIFICATION: &str =
+    r#"{"difficulty":"low","reason":"The change is local. Verify the updated preview."}"#;
 const EXIT: &str = "[exit mid-prompt]";
 
 fn prepare(
@@ -107,7 +109,14 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     let (_temp, target) = crate::test_support::temp_git_repo();
     let (shim, runner, store) = prepare(
         &target,
-        &["Unmarked analysis", INTERVIEW, DRAFT, "", FINAL],
+        &[
+            "Unmarked analysis",
+            INTERVIEW,
+            DRAFT,
+            "",
+            FINAL,
+            CLASSIFICATION,
+        ],
         false,
     )?;
     let (events, mut dialogs) = mpsc::unbounded_channel();
@@ -205,7 +214,8 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
                 Update::Reset,
                 Update::AnswerContinuation,
                 Update::AnswerContinuation,
-                Update::Reset
+                Update::Reset,
+                Update::Reset, // Isolated classification session.
             ]
         );
         Ok::<_, anyhow::Error>(tokens)
@@ -230,10 +240,18 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
         store.read_markdown_artifact("plan")?.trim(),
         "# Preview\n\nExpand the summary. Read preview.toml."
     );
-    assert_eq!(requests(&shim, "session/new").len(), 1);
-    assert_eq!(shim.records().len(), 1);
+    assert_eq!(requests(&shim, "session/new").len(), 2);
+    assert_eq!(shim.records().len(), 2);
+    let meta = store.read_metadata()?;
+    let plan = meta.latest_step_execution("plan").unwrap();
+    assert_eq!(plan.requests.len(), 2);
+    assert_eq!(plan.requests[1].selection.step, PLAN_DIFFICULTY_INVOCATION);
+    assert_eq!(plan.forecast[0].role, Some(HarnessRole::ImplementLow));
+    let evidence = plan.requests[0].evidence.as_ref().unwrap();
+    assert_eq!(evidence.provider, Some(HarnessKind::Antigravity));
+    assert!(evidence.model.is_none() && evidence.effort.is_none());
     let prompts = requests(&shim, "session/prompt");
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 6);
     assert!(prompts[0].to_string().contains("<forgra_plan>"));
     assert!(prompts[2].to_string().contains("Summary only"));
     assert!(prompts[3].to_string().contains("preview.toml"));
@@ -244,7 +262,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
             .unwrap()
             .usage
             .tokens_read,
-        35
+        42
     );
     let transcript = fs::read_to_string(dir.join("transcript.md"))?;
     for fragment in [
@@ -261,7 +279,8 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
 #[tokio::test]
 async fn acp_plan_restart_uses_saved_session_and_rejects_stale_other() -> Result<()> {
     let (_temp, target) = crate::test_support::temp_git_repo();
-    let (shim, runner, store) = prepare(&target, &[INTERVIEW, DRAFT, FINAL], false)?;
+    let (shim, runner, store) =
+        prepare(&target, &[INTERVIEW, DRAFT, FINAL, CLASSIFICATION], false)?;
     let id = store.task_id();
     let (events, mut dialogs) = mpsc::unbounded_channel();
     let (_answers, receiver) = mpsc::unbounded_channel();
@@ -323,7 +342,7 @@ async fn acp_plan_restart_uses_saved_session_and_rejects_stale_other() -> Result
             .all(|r| r["params"]["sessionId"] == "interview")
     );
     let prompts = requests(&shim, "session/prompt");
-    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts.len(), 4);
     assert!(prompts[1].to_string().contains("Custom preview"));
     assert!(prompts[2].to_string().contains("preview.toml"));
     assert_eq!(
@@ -394,7 +413,14 @@ async fn acp_plan_process_retry_never_resends_consumed_answer() -> Result<()> {
     let (_temp, target) = crate::test_support::temp_git_repo();
     let (shim, runner, store) = prepare(
         &target,
-        &["Unclear", INTERVIEW, "New draft", EXIT, FINAL],
+        &[
+            "Unclear",
+            INTERVIEW,
+            "New draft",
+            EXIT,
+            FINAL,
+            CLASSIFICATION,
+        ],
         false,
     )?;
     let id = store.task_id();
@@ -403,7 +429,7 @@ async fn acp_plan_process_retry_never_resends_consumed_answer() -> Result<()> {
     answer_user_step(&target, id, "plan", json!("Custom preview"))?;
     runner.resume(&target, id).await?;
     let prompts = requests(&shim, "session/prompt");
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 6);
     assert!(prompts[2].to_string().contains("Custom preview"));
     assert!(
         prompts[3]
@@ -428,7 +454,8 @@ async fn acp_plan_resolves_marked_open_questions_before_saving_only_the_updated_
     let choices = "<forgra_plan>\nWhy change the default?\n\nWhich format would you prefer, JSON\nor JSON Lines?\n\n1. JSON\n2. JSON Lines\n\nRecommendation: JSON Lines\n</forgra_plan>";
     let body = "# Preview\n\n## Should we keep the existing API?\n\nYes. Preserve the existing interface.\n\nUse dark mode and JSON Lines. Display \"Welcome. Please choose a preset.\"";
     let updated = format!("<forgra_plan>\n{body}\n</forgra_plan>");
-    let (shim, runner, store) = prepare(&target, &[draft, choices, &updated], false)?;
+    let (shim, runner, store) =
+        prepare(&target, &[draft, choices, &updated, CLASSIFICATION], false)?;
     let id = store.task_id();
     runner.resume(&target, id).await?;
     assert!(
@@ -449,7 +476,7 @@ async fn acp_plan_resolves_marked_open_questions_before_saving_only_the_updated_
     answer_user_step(&target, id, "plan", json!({"index": 2}))?;
     runner.resume(&target, id).await?;
     let prompts = requests(&shim, "session/prompt");
-    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts.len(), 4);
     assert!(prompts[2].to_string().contains("JSON Lines"));
     assert_eq!(store.read_markdown_artifact("plan")?.trim(), body);
     Ok(())

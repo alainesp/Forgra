@@ -345,8 +345,16 @@ fn record_retry_attempt(
         step.attempts
     };
     let effort = metadata
-        .latest_step_execution(step_id)
-        .and_then(|e| e.review_effort.clone());
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|e| e.step_id == step_id)
+        .and_then(|e| {
+            if !e.requests.is_empty() {
+                e.outcome = Some(StepStatus::Failed);
+            }
+            e.review_effort.clone()
+        });
     let sequence = metadata.record_step_execution_start(step_id, attempt, started_at);
     metadata.step_executions.last_mut().unwrap().review_effort = effort;
     if counter == RetryCounter::StructuredRepair
@@ -401,6 +409,14 @@ pub(crate) fn selected_role(
     options: &TaskOptions,
     meta: &TaskMetadata,
 ) -> Option<HarnessRole> {
+    role_for_rating(step, options, meta, difficulty::current(meta))
+}
+fn role_for_rating(
+    step: &Step,
+    options: &TaskOptions,
+    meta: &TaskMetadata,
+    rating: Option<crate::artifacts::Difficulty>,
+) -> Option<HarnessRole> {
     use crate::artifacts::Difficulty;
     if meta.workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
         return step.harness_role;
@@ -408,7 +424,7 @@ pub(crate) fn selected_role(
     let Some([high, medium, low]) = automatic_roles(step, options) else {
         return step.harness_role.map(HarnessRole::manual_profile);
     };
-    Some(match difficulty::current(meta) {
+    Some(match rating {
         Some(Difficulty::Low) => low,
         Some(Difficulty::Medium) => medium,
         _ => high,
@@ -451,6 +467,16 @@ pub(crate) fn resolved_step_harness_profile(
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> HarnessProfile {
+    explained_profile(step, profile_role, run_options, config, catalog).0
+}
+
+fn explained_profile(
+    step: &Step,
+    profile_role: Option<HarnessRole>,
+    run_options: &TaskOptions,
+    config: &ForgraConfig,
+    catalog: &HarnessCatalog,
+) -> (HarnessProfile, crate::artifacts::ModelSelection) {
     use crate::harness_adapters::ApprovalPolicy;
 
     let difficulty_step = matches!(
@@ -518,6 +544,7 @@ pub(crate) fn resolved_step_harness_profile(
             profile.approval_policy = explicit.approval_policy;
         }
     }
+    let base = profile.clone();
     let mut profile = effective_profile_from_base(catalog, profile_role, profile);
     if difficulty_step
         && let Some(speed) = profile.codex_service_tier
@@ -532,7 +559,106 @@ pub(crate) fn resolved_step_harness_profile(
             profile.approval_policy = Some(ApprovalPolicy::Auto);
         }
     }
-    profile
+    let mut selection = explain_base(&step.id, profile_role, run_options, &base, &profile);
+    use crate::artifacts::SelectionOrigin::*;
+    if let Some(original) = step.harness_role.filter(|r| Some(*r) != profile_role)
+        && let Some(legacy) = run_options.role_override(original)
+    {
+        selection.manual = true;
+        selection.provider_origin = RoleOverride;
+        if legacy.model.is_some() {
+            selection.model_origin = RoleOverride;
+        }
+        if legacy.effort.is_some() {
+            selection.effort_origin = RoleOverride;
+        }
+    }
+    if let Some(explicit) = run_options
+        .harness_override_for_step(&step.id)
+        .filter(|o| o.manual())
+    {
+        selection.manual = true;
+        if explicit.harness.is_some() {
+            selection.provider_origin = StepOverride;
+        }
+        if explicit.model.is_some() {
+            selection.model_origin = StepOverride;
+        }
+        if explicit.effort.is_some() {
+            selection.effort_origin = StepOverride;
+        }
+    }
+    (profile, selection)
+}
+
+fn explain_base(
+    id: &str,
+    role: Option<HarnessRole>,
+    opts: &TaskOptions,
+    base: &HarnessProfile,
+    profile: &HarnessProfile,
+) -> crate::artifacts::ModelSelection {
+    use crate::artifacts::SelectionOrigin::*;
+    let manual = role.and_then(|r| opts.role_override(r)).is_some();
+    let origin = if manual { RoleOverride } else { Profile };
+    let codex = profile.harness.real_kind() == HarnessKind::Codex;
+    let default = if codex { Catalog } else { Provider };
+    let preferred = crate::harness_catalog::codex_fallback_models(role)[0];
+    let fallback = (codex && base.model.is_none() && profile.model.as_deref() != Some(preferred))
+        .then(|| format!("Preferred model unavailable ({preferred})"));
+    crate::artifacts::ModelSelection {
+        step: id.into(),
+        role,
+        manual,
+        plan: None,
+        difficulty: None,
+        harness: profile.harness.real_kind(),
+        model: profile.model.clone(),
+        effort: profile.effort.clone(),
+        provider_origin: origin,
+        model_origin: if base.model.is_some() {
+            origin
+        } else {
+            default
+        },
+        effort_origin: if base.effort.is_some() {
+            origin
+        } else {
+            default
+        },
+        fallback,
+        rework: None,
+    }
+}
+
+pub(crate) fn execution_forecast(
+    meta: &TaskMetadata,
+    graph: &WorkflowGraph,
+    opts: &TaskOptions,
+    config: &ForgraConfig,
+    catalog: &HarnessCatalog,
+) -> Vec<crate::artifacts::ModelSelection> {
+    let Some(plan) = meta.latest_step_execution("plan") else {
+        return vec![];
+    };
+    let rating = match plan.difficulty {
+        Some(crate::artifacts::PlanClassification::Classified { difficulty, .. }) => {
+            Some(difficulty)
+        }
+        Some(crate::artifacts::PlanClassification::Skipped { .. }) => None,
+        _ => return vec![],
+    };
+    ["implement", "review"]
+        .into_iter()
+        .filter_map(|id| {
+            let step = graph.step(id)?;
+            let role = role_for_rating(step, opts, meta, rating);
+            let mut selection = explained_profile(step, role, opts, config, catalog).1;
+            selection.plan = Some(plan.sequence);
+            selection.difficulty = rating;
+            Some(selection)
+        })
+        .collect()
 }
 
 fn configured_role_profile(
@@ -1548,7 +1674,42 @@ fn begin_harness_invocation_audit(
             .map(|step| step.attempts.max(1))
             .unwrap_or_default()
     };
+    let selection = metadata
+        .latest_step_execution(parent_step_id)
+        .and_then(|exec| {
+            let mut selection = request
+                .execution
+                .output
+                .selection
+                .as_deref()
+                .cloned()
+                .or_else(|| {
+                    (request.step_id == difficulty::INVOCATION)
+                        .then(|| exec.requests.last().map(|r| r.selection.clone()))
+                        .flatten()
+                })?;
+            selection.step = request.step_id.clone();
+            selection.model = request.options.model.clone();
+            selection.effort = requested_effort_for_audit(request);
+            if matches!(parent_step_id, "implement" | "review") && request.step_id == parent_step_id
+            {
+                selection.plan = metadata.latest_step_execution("plan").map(|p| p.sequence);
+                selection.difficulty = difficulty::current(metadata);
+                selection.rework = exec.review_effort.clone();
+                if selection.rework.is_some() {
+                    selection.effort_origin = crate::artifacts::SelectionOrigin::Rework;
+                }
+            }
+            Some(Box::new(crate::artifacts::ModelRequest {
+                owner: exec.sequence,
+                index: invocation_index,
+                selection,
+                status: HarnessInvocationStatus::Running,
+                evidence: None,
+            }))
+        });
     let audit = HarnessInvocationAudit {
+        selection,
         step_id: request.step_id.clone(),
         invocation_index,
         attempt,
@@ -1599,6 +1760,9 @@ fn finish_harness_invocation_audit(
                 )
             })?;
         invocation.status = finish.status;
+        if let Some(request) = &mut invocation.selection {
+            request.status = finish.status;
+        }
         invocation.completed_at = Some(completed_at);
         invocation.error = finish.error;
         invocation.actual = finish.actual.filter(|actual| !actual.is_empty());
@@ -1722,6 +1886,33 @@ fn record_harness_invocation_event(
     stream_formatter: &mut CodexJsonlDisplayFormatter,
     event_batcher: &mut HarnessStreamBatcher,
 ) -> Result<()> {
+    if let HarnessStreamEvent::Selection { step_id, evidence } = event {
+        if step_id == invocation_step_id {
+            let mut audits = store.read_harness_invocations(parent_step_id)?;
+            if let Some(audit) = audits.iter_mut().find(|a| {
+                a.invocation_index == invocation_index
+                    && a.step_id == step_id
+                    && a.status == HarnessInvocationStatus::Running
+            }) && let Some(request) = audit.selection.as_mut()
+                && metadata
+                    .latest_step_execution(parent_step_id)
+                    .is_some_and(|e| e.sequence == request.owner)
+                && request.evidence.as_ref() != Some(&evidence)
+            {
+                request.evidence = Some((*evidence).clone());
+                let latest = audit.clone();
+                persist_harness_invocation_audit(
+                    store,
+                    metadata,
+                    parent_step_id,
+                    &audits,
+                    &latest,
+                )?;
+                forward_harness_event(control, HarnessStreamEvent::Selection { step_id, evidence });
+            }
+        }
+        return Ok(());
+    }
     if invocation_step_id == difficulty::INVOCATION
         && matches!(event, HarnessStreamEvent::UserQuestion { .. })
     {
@@ -1848,6 +2039,18 @@ fn persist_harness_invocation_audit(
     latest: &HarnessInvocationAudit,
 ) -> Result<()> {
     let path = store.write_harness_invocations(parent_step_id, invocations)?;
+    if let Some(request) = latest.selection.as_deref()
+        && let Some(exec) = metadata
+            .step_executions
+            .iter_mut()
+            .find(|e| e.sequence == request.owner)
+    {
+        if let Some(previous) = exec.requests.iter_mut().find(|r| r.index == request.index) {
+            previous.clone_from(request);
+        } else {
+            exec.requests.push(request.clone());
+        }
+    }
     if latest.step_id == parent_step_id
         && latest.mode == StepMode::Mutating
         && let Some(exec) = metadata
@@ -3174,13 +3377,14 @@ impl TaskRunner {
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
         let role = selected_role(step, &options.run_options, metadata);
-        let (harness, mut harness_options) = resolved_step_harness_options(
+        let (profile, selection) = explained_profile(
             step,
             role,
             &options.run_options,
             &options.harness_config,
             &options.model_catalog,
         );
+        let (harness, mut harness_options) = (profile.harness, profile.harness_options());
         let classify = difficulty::enabled(metadata, step);
         if classify
             && options.retry_step.as_deref() != Some("plan")
@@ -3537,6 +3741,7 @@ impl TaskRunner {
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
+            request.execution.output.selection = Some(Box::new(selection.clone()));
 
             request.execution.workspace.diagnostic = crate::diagnostic::origin(metadata).is_some();
             request.execution.workspace.retain_thread =
@@ -5766,6 +5971,17 @@ impl TaskRunner {
                 .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
             ),
         };
+        request.execution.output.selection = Some(Box::new(explain_base(
+            &request.step_id,
+            request.harness_role,
+            &options.run_options,
+            &configured_role_profile(
+                HarnessRole::ConflictResolution,
+                &options.run_options,
+                &options.harness_config,
+            ),
+            &profile,
+        )));
         let mut repaired = false;
         loop {
             let mut stream_capture = transcript_stream_capture_for_attempt(
@@ -5887,13 +6103,14 @@ impl TaskRunner {
         options: &GraphExecutionOptions,
         logs: &mut StepLogBuffer,
     ) -> Result<Option<CommitMessage>> {
-        let (harness, harness_options) = resolved_step_harness_options(
+        let (profile, selection) = explained_profile(
             step,
             step.harness_role,
             &options.run_options,
             &options.harness_config,
             &options.model_catalog,
         );
+        let (harness, harness_options) = (profile.harness, profile.harness_options());
         record_codex_trust_warning_for_role(store, metadata, &step.id, step.harness_role, options)?;
         let skill = resolved_step_skill(step, &options.run_options);
 
@@ -5904,7 +6121,7 @@ impl TaskRunner {
                 .unwrap_or_default();
             ensure_step_attempt_transcript_artifact(store, metadata, &step.id, attempt)?;
             logs.flush_attempt_transcript(store, &step.id, attempt)?;
-            let request = HarnessRequest {
+            let mut request = HarnessRequest {
                 harness,
                 harness_role: step.harness_role,
                 step_id: step.id.clone(),
@@ -5950,6 +6167,7 @@ impl TaskRunner {
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 ),
             };
+            request.execution.output.selection = Some(Box::new(selection.clone()));
             let mut stream_capture =
                 transcript_stream_capture_for_attempt(store, &step.id, attempt)?;
             let read_only_snapshot = Some(ReadOnlyWorktreeGuard::capture(cwd)?);
@@ -8991,6 +9209,7 @@ fn record_and_forward_batched_harness_events(
             HarnessStreamEvent::Progress { .. }
             | HarnessStreamEvent::UserQuestion { .. }
             | HarnessStreamEvent::RateLimit { .. }
+            | HarnessStreamEvent::Selection { .. }
             | HarnessStreamEvent::Usage { .. } => {}
         }
         forward_harness_event(control, event);
@@ -9108,7 +9327,7 @@ fn record_and_forward_harness_event(
             )?;
             forward_harness_event(control, immediate);
         }
-        HarnessStreamEvent::Usage { .. } => {}
+        HarnessStreamEvent::Selection { .. } | HarnessStreamEvent::Usage { .. } => {}
     }
     Ok(())
 }
@@ -16371,6 +16590,14 @@ mod tests {
             assert_eq!(revised.status, TaskStatus::WaitingForUser);
             let metadata = store.read_metadata().unwrap();
             assert_eq!(metadata.step_executions.len(), 2);
+            let original = &metadata.step_executions[0];
+            assert_eq!(original.forecast.len(), 2);
+            assert_eq!(original.forecast[0].role, Some(HarnessRole::ImplementLow));
+            assert_eq!(original.requests.len(), 2);
+            let revision = &metadata.step_executions[1];
+            assert_eq!(revision.forecast[0].role, Some(HarnessRole::ImplementHigh));
+            assert_eq!(revision.forecast[1].difficulty, None);
+            assert_eq!(revision.forecast[1].plan, Some(revision.sequence));
             accept_plan_approval(&target, outcome.task_id, "plan").unwrap();
             let accepted = store.read_metadata().unwrap();
             let step = accepted.graph.as_ref().unwrap().step("implement").unwrap();
@@ -16810,6 +17037,15 @@ mod tests {
             );
             let audit = store.read_harness_invocations("implement").unwrap();
             assert_eq!(audit[0].role, Some(implement));
+            let actual = &audit[0].selection.as_ref().unwrap().selection;
+            let saved = store.read_metadata().unwrap();
+            let plan = saved.latest_step_execution("plan").unwrap();
+            assert_eq!(actual.plan, Some(plan.sequence));
+            assert_eq!(actual.role, plan.forecast[0].role);
+            assert_eq!(
+                saved.latest_step_execution("implement").unwrap().requests[0],
+                **audit[0].selection.as_ref().unwrap()
+            );
             assert_eq!(audit[0].requested_model.as_deref(), Some(model));
             assert_eq!(audit[0].requested_effort.as_deref(), Some(effort));
             let audit = store.read_harness_invocations("review").unwrap();
@@ -20487,6 +20723,10 @@ exit 1
         let metadata = store.read_metadata().unwrap();
         let step = metadata.step("plan").unwrap();
         assert_eq!(step.status, StepStatus::WaitingForUser);
+        assert_eq!(
+            metadata.latest_step_execution("plan").unwrap().outcome,
+            Some(StepStatus::Failed)
+        );
         assert!(
             step.error
                 .as_deref()
@@ -30459,7 +30699,13 @@ exit 1
         let calls = fake.requests();
         let edit = calls.last().unwrap();
         assert_eq!(edit.options.effort.as_deref(), Some("medium"));
-        assert_eq!(edit.harness_role, Some(HarnessRole::WorkflowImplement));
+        assert_eq!(edit.harness_role, Some(HarnessRole::ImplementMedium));
+        let repair = pending.latest_step_execution("implement").unwrap();
+        let request = repair.requests.last().unwrap();
+        assert_eq!(request.selection.role, edit.harness_role);
+        assert_eq!(request.selection.effort, edit.options.effort);
+        assert_eq!(request.selection.rework, repair.review_effort);
+        assert!(request.selection.manual);
         assert!(!edit.prompt.contains("selected effort unavailable"));
         assert!(edit.prompt.contains("[HIGH] selected issue\noperator note"));
         assert!(edit.prompt.contains("Limit edits to the supplied feedback"));

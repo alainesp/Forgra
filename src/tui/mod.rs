@@ -157,6 +157,7 @@ use self::ask_chat::*;
 mod limit_forecast;
 mod markdown;
 mod messages;
+mod model_execution;
 mod model_labels;
 mod onboarding;
 mod output_buffer;

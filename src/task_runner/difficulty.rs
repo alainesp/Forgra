@@ -377,7 +377,27 @@ impl TaskRunner {
                 warnings.push(warning.clone());
             }
         }
-        save(store, metadata, result)?;
+        set_progress(metadata, result)?;
+        if metadata
+            .latest_step_execution("plan")
+            .is_some_and(|p| p.forecast.is_empty())
+        {
+            let forecast = execution_forecast(
+                metadata,
+                graph,
+                &options.run_options,
+                &options.harness_config,
+                &options.model_catalog,
+            );
+            metadata
+                .step_executions
+                .iter_mut()
+                .rev()
+                .find(|e| e.step_id == "plan")
+                .context("missing Plan execution")?
+                .forecast = forecast;
+        }
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
         let output = HarnessOutput::Markdown(plan);
         metadata.update_step("plan", |step| step.mark_completed(artifact))?;
         update_completed_step_task_title(metadata, step, &output);

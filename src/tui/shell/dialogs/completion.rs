@@ -25,6 +25,9 @@ impl CompletionResultDialog {
                 CompletionResult::Unavailable(format!("Result unavailable. {error:#}"))
             });
         Self {
+            model: execution
+                .and_then(|e| model_execution::details(&run.metadata, e))
+                .map(Box::new),
             task_id: run.metadata.id,
             step_id: step_id.to_owned(),
             execution: execution.map(|e| e.sequence),
@@ -70,7 +73,11 @@ impl CompletionResult {
             bail!("Result artifact '{relative}' is empty.");
         }
         if markdown && id == "plan" {
-            return Ok(Self::Plan(PlanDocument::new(text, Some(execution))));
+            return Ok(Self::Plan(PlanDocument::new(
+                text,
+                Some(execution),
+                &run.metadata,
+            )));
         }
         if markdown {
             return Ok(Self::Markdown(text));

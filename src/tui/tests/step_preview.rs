@@ -1,5 +1,7 @@
 use super::*;
 use crate::artifacts::{Difficulty, PlanClassification};
+use crate::tui::model_execution;
+use crate::workflows::types::HarnessRole;
 
 fn classification(rating: Difficulty) -> PlanClassification {
     PlanClassification::Classified {
@@ -217,6 +219,123 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     assert!(first.contains(&passage), "{passage} vs {first}");
     assert!(hit.scroll > row);
     assert!(app.dialog_body_selection.is_none());
+}
+
+#[test]
+fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
+    let (_temp, root) = temp_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let mut steps = workflow_render_test_graph().steps().to_vec();
+    steps[0] = plan_approval_test_graph().steps()[0].clone();
+    steps[1].harness_role = Some(HarnessRole::ImplementHigh);
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(steps).unwrap());
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    let path = step_artifact_path(&run, "plan");
+    let plan = numbered_plan_lines(100);
+    fs::write(&path, &plan).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let config = crate::harness_config::config_path(&root);
+    write_json(
+        &config,
+        &json!({
+            "harness_profiles":{"custom":{"harness":"codex","model":"planned-model"}},
+            "roles":{"implement_high":"custom"}
+        }),
+    )
+    .unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let hit = |app: &TuiApp| app.layout.approval_body_hit.as_ref().unwrap().text_area;
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let frame = render_to_text(&mut app, 110, 32);
+        assert!(frame.contains("planned-model"), "{frame}");
+        app.handle_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        render_to_text(&mut app, 110, 32);
+        let area = hit(&app);
+        for (kind, offset) in [
+            (MouseEventKind::Down(MouseButton::Left), 0),
+            (MouseEventKind::Drag(MouseButton::Left), 18),
+            (MouseEventKind::Up(MouseButton::Left), 18),
+        ] {
+            app.handle_mouse_event(mouse(kind, area.x + offset, area.y));
+        }
+        let passage = format!("plan body line {:03}", approval_body_scroll(&app) + 1);
+        for height in [32, 19, 19, 32] {
+            let buffer = render_to_buffer(&mut app, 110, height);
+            let area = hit(&app);
+            let first = buffer_row_text(&buffer, area.y, area.x, area.width);
+            assert!(first.contains(&passage), "{first} vs {passage}");
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            assert!(take_test_clipboard_text().unwrap().contains(&passage));
+        }
+    }
+    fs::write(&config, "{").unwrap();
+    app.refresh_tasks();
+    let frame = render_to_text(&mut app, 110, 32);
+    assert!(
+        frame.contains("planned-model") && frame.contains("Configuration unavailable"),
+        "{frame}"
+    );
+    let retry = |app: &mut TuiApp| {
+        let button = approval_button_hit(app, ApprovalButton::Retry);
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                button.area.x,
+                button.area.y,
+            ),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    };
+    fs::write(&path, "Changed").unwrap();
+    retry(&mut app);
+    assert!(app.plan_approval_feedback.is_none());
+    assert!(
+        app.status_message
+            .as_deref()
+            .unwrap()
+            .contains("question changed")
+    );
+    fs::write(path, plan).unwrap();
+    fs::write(config, "{}").unwrap();
+    app.refresh_tasks();
+    let frame = render_to_text(&mut app, 110, 32);
+    assert!(frame.contains("Expected execution") && !frame.contains("planned-model"));
+    retry(&mut app);
+    assert!(app.plan_approval_feedback.is_some());
+    app.max_active_tasks = 0;
+    for code in [KeyCode::Char('x'), KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    }
+    let store = ArtifactStore::find_from(&app.state_dir, run.metadata.id).unwrap();
+    assert_eq!(
+        store
+            .latest_plan_revision("plan")
+            .unwrap()
+            .unwrap()
+            .feedback,
+        "x"
+    );
 }
 
 #[test]
@@ -791,4 +910,390 @@ fn difficulty_price_includes_both_requests_across_revisions() {
     )
     .unwrap();
     assert_eq!(cost.amount_usd, 7.0);
+}
+
+fn recorded_request() -> crate::artifacts::ModelRequest {
+    use crate::artifacts::{
+        HarnessInvocationStatus, ModelRequest, ModelSelection, SelectionEvidence,
+        SelectionOrigin::Profile,
+    };
+    ModelRequest {
+        owner: 1,
+        index: 1,
+        status: HarnessInvocationStatus::Completed,
+        selection: ModelSelection {
+            step: "plan".into(),
+            role: Some(HarnessRole::WorkflowPlan),
+            plan: None,
+            difficulty: None,
+            manual: false,
+            harness: HarnessKind::Codex,
+            model: Some("gpt-6.3-astra".into()),
+            effort: Some("high".into()),
+            provider_origin: Profile,
+            model_origin: Profile,
+            effort_origin: Profile,
+            fallback: None,
+            rework: None,
+        },
+        evidence: Some(SelectionEvidence {
+            provider: Some(crate::workflows::types::HarnessKind::Codex),
+            model: Some("GPT 6.3 Astra".into()),
+            effort: Some("medium".into()),
+            backend: Some("openai".into()),
+            thread_default: Some("thread-model".into()),
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn model_details_cold_warm_copy_toggle_and_history() {
+    for archived in [false, true] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original result");
+        let card = TaskCardSelection::Recent(run.metadata.id);
+        let mut request = recorded_request();
+        run.metadata.step_executions[0]
+            .requests
+            .push(request.clone());
+        let scope = if archived {
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            run.metadata.updated_at -= time::Duration::hours(24);
+            app.open_core_tab(MainView::ArchivedTasks);
+            app.icon_mode = IconMode::Ascii;
+            TaskDetailHitScope::ArchivedTasks
+        } else {
+            app.open_core_tab(MainView::Dashboard);
+            app.icon_mode = IconMode::Unicode;
+            TaskDetailHitScope::Dashboard
+        };
+        app.recent_tasks = vec![run.clone()];
+        click_step(&mut app, scope, card);
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                let frame = render_to_text(&mut app, 120, 38);
+                assert!(frame.contains("Codex / Astra 6.3 / Medium"), "{frame}");
+                assert!(frame.contains(if archived { "Medium !" } else { "Medium ⚠" }));
+                assert!(frame.contains("Original result"));
+                let area = app
+                    .pending_completion_result_dialog()
+                    .unwrap()
+                    .model
+                    .as_ref()
+                    .unwrap()
+                    .hit
+                    .unwrap();
+                app.handle_mouse_event(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    area.x,
+                    area.y,
+                ));
+                let text = render_to_text(&mut app, 56, 24);
+                assert!(text.contains("Model details"), "{text}");
+                app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+                app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                let copied = take_test_clipboard_text().unwrap();
+                assert!(
+                    copied.contains("gpt-6.3-astra")
+                        && copied.contains("Thread default")
+                        && copied.contains("Original result")
+                        && copied.contains("openai")
+                        && copied.contains("Why this selection?"),
+                    "{copied}"
+                );
+                app.handle_completion_result_dialog_key(KeyEvent::new(
+                    KeyCode::Char('M'),
+                    KeyModifiers::SHIFT,
+                ));
+            }
+        }
+        request.index = 2;
+        request.selection.effort = Some("low".into());
+        run.metadata.step_executions[0]
+            .requests
+            .push(request.clone());
+        let now = OffsetDateTime::now_utc();
+        run.metadata.record_step_execution_start("review", 1, now);
+        run.metadata.record_step_execution_start("plan", 2, now);
+        request.owner = 3;
+        request.index = 1;
+        request.selection.effort = Some("high".into());
+        request.evidence = None;
+        run.metadata.step_executions[2].requests.push(request);
+        let entries = task_output_entries(&run, &BTreeSet::from(["history".into()]));
+        assert_eq!(task_output_folder_labels(&entries)[0], "Execution history");
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let rows: Vec<_> = model_execution::attempts(&run.metadata)
+                .map(|e| model_execution::row(&run.metadata, e))
+                .collect();
+            assert!(rows[0].0.contains("Varied"));
+            assert!(rows[1].0.contains("Details unavailable"));
+            assert_eq!(rows[2].1, ["High ↑ Profile (request only)"]);
+        }
+    }
+}
+
+#[test]
+fn history_attempt_navigation_preserves_execution_on_retry() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let id = run.metadata.id;
+    run.metadata.step_executions[0]
+        .requests
+        .push(recorded_request());
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    let press = |app: &mut TuiApp, key| {
+        app.handle_task_output_key(tab, KeyEvent::new(key, KeyModifiers::NONE))
+    };
+    assert!(render_to_text(&mut app, 150, 30).contains("Original"));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Enter);
+    let text = render_to_text(&mut app, 150, 30);
+    assert!(text.contains("Plan #1"), "{text}");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 150, 30).contains("Model details"));
+    app.recent_tasks[0]
+        .metadata
+        .record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+    let text = render_to_text(&mut app, 150, 30);
+    assert!(text.contains("Attempt 1"), "{text}");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        assert!(render_to_text(&mut app, 150, 30).contains("Attempt 1"));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(
+            take_test_clipboard_text()
+                .unwrap()
+                .contains("gpt-6.3-astra")
+        );
+    }
+}
+
+#[test]
+fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let mut request = recorded_request();
+    request.selection.harness = HarnessKind::Antigravity;
+    request.selection.model = None;
+    request.selection.effort = None;
+    request.selection.role = Some(HarnessRole::ImplementHigh);
+    request.selection.plan = Some(1);
+    let expected = model_execution::expectations(std::slice::from_ref(&request.selection), &[]);
+    assert!(
+        expected.contains("Neon / High · Planned · If available")
+            && expected.contains("High profile · Difficulty unavailable")
+    );
+    request.selection.model = Some("gemini-4-neon-high".into());
+    let evidence = request.evidence.as_mut().unwrap();
+    evidence.provider = Some(HarnessKind::Antigravity);
+    evidence.model = Some("Gemini 4 Neon (High)".into());
+    evidence.effort = Some("High".into());
+    assert_eq!(
+        model_execution::compact(&request, false, IconMode::Unicode),
+        "AGY / Neon / High"
+    );
+    run.metadata.step_executions[0]
+        .requests
+        .push(request.clone());
+    let mut classifier = recorded_request();
+    classifier.index = 2;
+    classifier.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    run.metadata.step_executions[0].requests.push(classifier);
+    let seq = run
+        .metadata
+        .record_step_execution_start("conflict", 1, OffsetDateTime::now_utc());
+    request.index = 3;
+    request.selection.role = Some(HarnessRole::ConflictResolution);
+    request.evidence = None;
+    run.metadata.step_executions[0].requests.push(request);
+    run.metadata.step_executions[0]
+        .transcript_routes
+        .push((3, seq));
+    let plan = &run.metadata.step_executions[0];
+    assert_eq!(model_execution::main(&run.metadata, plan).unwrap().index, 1);
+    assert_eq!(
+        model_execution::summary(&run.metadata, plan, IconMode::Unicode).unwrap(),
+        "AGY / Neon / High"
+    );
+    assert!(
+        !model_execution::row(&run.metadata, plan)
+            .0
+            .contains("Varied")
+    );
+    assert!(
+        model_execution::details(&run.metadata, plan)
+            .unwrap()
+            .body
+            .contains("Classification")
+    );
+    assert_eq!(
+        model_execution::main(&run.metadata, &run.metadata.step_executions[1])
+            .unwrap()
+            .index,
+        3
+    );
+}
+
+#[test]
+fn live_model_header_tracks_main_request_and_failure_history() {
+    let (_temp, root) = temp_root();
+    let (mut run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
+    store.write_prompt("plan", "Plan prompt").unwrap();
+    let mut main = recorded_request();
+    main.status = HarnessInvocationStatus::Running;
+    main.evidence = None;
+    let mut classifier = recorded_request();
+    classifier.index = 2;
+    classifier.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    run.metadata.step_executions[0].requests = vec![main, classifier];
+    let mut app = test_app(root);
+    let (key, _) = seed_active_task_tab(&mut app, "test");
+    attach_active_task_tab_to_recent_task(&mut app, key, run);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    render_to_text(&mut app, 140, 32);
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    for (status, expected) in [
+        (HarnessInvocationStatus::Running, "Requested"),
+        (HarnessInvocationStatus::Completed, "Unconfirmed"),
+        (HarnessInvocationStatus::Failed, "Unconfirmed"),
+    ] {
+        let meta = &mut app.recent_tasks[0].metadata;
+        meta.step_executions[0].requests[0].status = status;
+        if status != HarnessInvocationStatus::Running {
+            meta.status = TaskStatus::WaitingForUser;
+            meta.step_mut("plan").unwrap().mark_waiting_for_user();
+        }
+        let text = render_to_text(&mut app, 140, 32);
+        assert!(
+            text.contains(&format!("Astra 6.3 / High · {expected}")),
+            "{text}"
+        );
+    }
+    let meta = &mut app.recent_tasks[0].metadata;
+    let now = OffsetDateTime::now_utc();
+    meta.update_step("plan", |s| {
+        s.error = Some("failed".into());
+        s.completed_at = Some(now);
+    })
+    .unwrap();
+    assert_eq!(meta.step_executions[0].outcome, Some(StepStatus::Failed));
+    meta.step_mut("plan").unwrap().mark_running(None);
+    let owner = meta.record_step_execution_start("plan", 2, now);
+    meta.step_executions[1]
+        .requests
+        .push(crate::artifacts::ModelRequest {
+            owner,
+            ..recorded_request()
+        });
+    meta.update_step("plan", |s| s.mark_completed("plan.md".into()))
+        .unwrap();
+    assert!(
+        model_execution::row(meta, &meta.step_executions[0])
+            .0
+            .contains("Failed")
+    );
+    assert!(
+        model_execution::row(meta, &meta.step_executions[1])
+            .0
+            .contains("Completed")
+    );
+    meta.step_executions[0].outcome = Some(StepStatus::WaitingForUser);
+    assert!(
+        model_execution::details(meta, &meta.step_executions[0])
+            .unwrap()
+            .body
+            .contains("Attempt 1 · Failed")
+    );
+}
+
+#[test]
+fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
+    use crate::artifacts::{
+        AuxiliaryTranscript, SelectionEvidence, TranscriptRequest, TranscriptStatus,
+    };
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    let mut classifier = recorded_request();
+    classifier.index = 2;
+    classifier.evidence = None;
+    classifier.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let exec = &mut meta.step_executions[0];
+    exec.requests = vec![recorded_request(), classifier];
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::Classification { invocation: 2 },
+        status: TranscriptStatus::Failed,
+    });
+    for (number, evidence) in [
+        (1, None),
+        (
+            2,
+            Some(SelectionEvidence {
+                thread_default: Some("default".into()),
+                ..Default::default()
+            }),
+        ),
+        (
+            3,
+            Some(SelectionEvidence {
+                model: Some("actual".into()),
+                ..Default::default()
+            }),
+        ),
+        (4, None),
+        (5, None),
+    ] {
+        let mut usage = crate::tui::explain::sample_usage(1, OffsetDateTime::now_utc());
+        usage.model = Some("billing".into());
+        usage.model_requested = number == 1;
+        if number == 4 {
+            usage.harness = HarnessKind::Antigravity;
+            usage.model = Some("Gemini 4 Neon".into());
+        }
+        usage.evidence = evidence.map(Box::new);
+        exec.transcripts.push(AuxiliaryTranscript {
+            request: TranscriptRequest::Explain {
+                number,
+                request_id: usage.request_id,
+            },
+            status: if number == 1 {
+                TranscriptStatus::Interrupted
+            } else {
+                TranscriptStatus::Completed
+            },
+        });
+        meta.steps[0].explanation_usage.push(usage);
+    }
+    let details = model_execution::details(meta, &meta.step_executions[0])
+        .unwrap()
+        .body;
+    assert!(details.contains("Classification 2 · Failed"));
+    assert!(details.contains("Explain 1 · Interrupted\nCodex / billing · Unconfirmed"));
+    assert!(
+        details.contains("Explain 2 · Completed\nCodex / Unconfirmed\nThread default  default")
+    );
+    assert!(details.contains("Explain 3 · Completed\nCodex / actual"));
+    assert!(details.contains("Explain 4 · Completed\nAGY / Gemini 4 Neon"));
+    assert!(details.contains("Explain 5 · Completed\nCodex / Unconfirmed"));
+    meta.step_executions[0].requests[1].status = HarnessInvocationStatus::Running;
+    meta.step_executions[0].transcripts[0].status = TranscriptStatus::Interrupted;
+    let details = model_execution::details(meta, &meta.step_executions[0])
+        .unwrap()
+        .body;
+    assert!(details.contains("Classification 2 · Interrupted"));
 }

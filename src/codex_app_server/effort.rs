@@ -65,8 +65,13 @@ pub(crate) fn unsupported(
 
 // A start response belongs to our RPC. Notifications need an explicit turn ID.
 // Conflicting evidence stays unknown for the remainder of this turn.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Evidence {
+    model: Option<String>,
+    model_conflict: bool,
+    pub(crate) thread_default: Option<String>,
+    pub(crate) thread_backend: Option<String>,
+    turn_backend: Option<String>,
     value: Option<String>,
     ambiguous: bool,
 }
@@ -80,31 +85,110 @@ impl Evidence {
         evidence
     }
 
-    pub(crate) fn observe(&mut self, method: &str, params: &Value, thread: &str, turn: &str) {
+    pub(crate) fn continue_with(&mut self, response: &Value, thread: &str) {
+        let mut next = Self::started(response, thread);
+        next.thread_default = self.thread_default.take();
+        next.thread_backend = self.thread_backend.take();
+        *self = next;
+    }
+
+    pub(crate) fn backend(&self) -> Option<String> {
+        self.turn_backend
+            .as_ref()
+            .or(self.thread_backend.as_ref())
+            .cloned()
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        method: &str,
+        params: &Value,
+        thread: &str,
+        turn: &str,
+    ) -> bool {
         if !matches!(
             method,
-            "turn/started" | "turn/completed" | "thread/settings/updated"
-        ) || params.get("threadId").is_some_and(|id| id != thread)
-            || params
-                .pointer("/turn/threadId")
-                .is_some_and(|id| id != thread)
+            "turn/started"
+                | "turn/completed"
+                | "thread/settings/updated"
+                | "model/rerouted"
+                | "thread/tokenUsage/updated"
+        ) || [
+            "/threadId",
+            "/thread_id",
+            "/turn/threadId",
+            "/turn/thread_id",
+        ]
+        .iter()
+        .any(|path| params.pointer(path).is_some_and(|id| id != thread))
         {
-            return;
+            return false;
         }
-        let direct = params.get("turnId");
-        let nested = params.pointer("/turn/id");
-        if direct.or(nested).is_none()
-            || direct.is_some_and(|id| id != turn)
-            || nested.is_some_and(|id| id != turn)
+        let ids = [
+            params.get("turnId"),
+            params.get("turn_id"),
+            params.pointer("/turn/id"),
+        ];
+        let thread_only = ids.iter().all(Option::is_none);
+        if (thread_only && method != "thread/settings/updated")
+            || ids.into_iter().flatten().any(|id| id != turn)
         {
-            return;
+            return false;
         }
-        let details = if method == "thread/settings/updated" {
-            params.get("threadSettings")
-        } else {
-            params.get("turn")
+        let previous = self.clone();
+        let sources = match method {
+            "thread/tokenUsage/updated" => {
+                let usage = params
+                    .get("tokenUsage")
+                    .or_else(|| params.get("token_usage"));
+                [Some(params), usage, usage.and_then(|u| u.get("last"))]
+            }
+            "thread/settings/updated" => [Some(params), params.get("threadSettings"), None],
+            _ => [Some(params), params.get("turn"), None],
         };
-        for source in [Some(params), details].into_iter().flatten() {
+        for source in sources.into_iter().flatten() {
+            let field = |key: &str| {
+                source
+                    .get(key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            };
+            if let Some(backend) = ["modelProvider", "model_provider", "provider"]
+                .into_iter()
+                .find_map(field)
+            {
+                if thread_only {
+                    self.thread_backend = Some(backend.into());
+                } else {
+                    self.turn_backend = Some(backend.into());
+                }
+            }
+            let keys: &[&str] = if method == "model/rerouted" {
+                &["toModel", "to_model", "modelId", "model_id"]
+            } else {
+                &["model", "modelId", "model_id"]
+            };
+            for model in keys
+                .iter()
+                .filter_map(|key| field(key))
+                .filter(|v| !v.eq_ignore_ascii_case("auto"))
+            {
+                if method == "thread/settings/updated" {
+                    self.thread_default = Some(model.into());
+                }
+                if !thread_only {
+                    if let Some(old) = &self.model {
+                        self.model_conflict |= !same_model(old, model);
+                    }
+                    if self.model.is_none() || !model.contains(' ') {
+                        self.model = Some(model.into());
+                    }
+                }
+            }
+            if thread_only || matches!(method, "thread/tokenUsage/updated" | "model/rerouted") {
+                continue;
+            }
             for key in ["effort", "reasoningEffort", "reasoning_effort"] {
                 let Some(raw) = source.get(key).filter(|v| !v.is_null()) else {
                     continue;
@@ -132,6 +216,15 @@ impl Evidence {
                 self.value = Some(value.to_owned());
             }
         }
+        *self != previous
+    }
+
+    pub(crate) fn confirmed_model(&self) -> Option<String> {
+        if self.model_conflict {
+            None
+        } else {
+            self.model.clone()
+        }
     }
 
     pub(crate) fn effective(&self) -> Option<String> {
@@ -145,6 +238,18 @@ impl Evidence {
     pub(crate) fn mismatch(&self, model: Option<&str>, requested: &str) -> Option<String> {
         mismatch(model, requested, self.effective().as_deref())
     }
+}
+
+fn same_model(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || a.split_once(['-', ' ']).is_some_and(|(family, _)| {
+            matches!(
+                family.to_ascii_lowercase().as_str(),
+                "gpt" | "claude" | "gemini"
+            ) && a
+                .replace(' ', "-")
+                .eq_ignore_ascii_case(&b.replace(' ', "-"))
+        })
 }
 
 pub(crate) fn mismatch(
@@ -199,6 +304,113 @@ mod tests {
         assert!(unsupported(&root, Some("unknown"), Some("medium")).is_none());
         assert!(unsupported(&root, Some("limited"), Some("low")).is_none());
         assert!(unsupported(&root, Some("limited"), Some("medium")).is_some());
+    }
+
+    #[test]
+    fn model_evidence_rejects_late_and_conflicting_fields() {
+        let mut evidence = Evidence::started(&json!({"turn":{"id":"two"}}), "thread");
+        evidence.thread_default = Some("default".into());
+        evidence.observe(
+            "thread/settings/updated",
+            &json!({"threadSettings":{"model":"default"}}),
+            "thread",
+            "two",
+        );
+        evidence.observe(
+            "turn/completed",
+            &json!({"turn":{"id":"one","model":"late"}}),
+            "thread",
+            "two",
+        );
+        assert!(evidence.confirmed_model().is_none());
+        evidence.observe(
+            "turn/started",
+            &json!({"turn":{"id":"two","model":"a","effort":"high"}}),
+            "thread",
+            "two",
+        );
+        assert_eq!(evidence.confirmed_model().as_deref(), Some("a"));
+        evidence.observe(
+            "turn/completed",
+            &json!({"turn":{"id":"two","model":"b"}}),
+            "thread",
+            "two",
+        );
+        assert_eq!(evidence.confirmed_model(), None);
+        assert_eq!(evidence.effective().as_deref(), Some("high"));
+        assert!(
+            Evidence::started(&json!({"turn":{"id":"three"}}), "thread")
+                .effective()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn model_evidence_checks_usage_aliases_and_withdraws_conflicts() {
+        for params in [
+            json!({"turnId":"t","modelId":"gpt-6.3-astra"}),
+            json!({"turnId":"t","tokenUsage":{"model_id":"gpt-6.3-astra"}}),
+            json!({"turn_id":"t","token_usage":{"last":{"modelId":"gpt-6.3-astra"}}}),
+        ] {
+            let mut e = Evidence::default();
+            assert!(e.observe("thread/tokenUsage/updated", &params, "a", "t"));
+            e.observe(
+                "turn/completed",
+                &json!({"turn":{"id":"t","model":"GPT 6.3 Astra"}}),
+                "a",
+                "t",
+            );
+            assert_eq!(e.confirmed_model().as_deref(), Some("gpt-6.3-astra"));
+            assert!(!e.observe(
+                "thread/tokenUsage/updated",
+                &json!({"turnId":"t","turn_id":"other","model":"different"}),
+                "a",
+                "t",
+            ));
+            assert!(e.observe(
+                "thread/tokenUsage/updated",
+                &json!({"turnId":"t","model_id":"different","tokenUsage":{"last":{"model":"gpt-6.3-astra"}}}),
+                "a",
+                "t",
+            ));
+            assert!(e.confirmed_model().is_none());
+        }
+    }
+
+    #[test]
+    fn model_evidence_separates_turn_backend_from_updated_thread_defaults() {
+        let mut e = Evidence::started(
+            &json!({"turn":{"id":"one","modelProvider":"turn","model_id":"active"}}),
+            "a",
+        );
+        e.thread_default = Some("old".into());
+        e.thread_backend = Some("thread".into());
+        assert_eq!(e.backend().as_deref(), Some("turn"));
+        assert!(e.observe(
+            "thread/tokenUsage/updated",
+            &json!({"turnId":"one","tokenUsage":{"last":{"model_provider":"updated"}}}),
+            "a",
+            "one",
+        ));
+        assert_eq!(e.backend().as_deref(), Some("updated"));
+        assert!(e.observe(
+            "thread/settings/updated",
+            &json!({"threadId":"a","threadSettings":{"modelId":"next"}}),
+            "a",
+            "one",
+        ));
+        assert_eq!(e.thread_default.as_deref(), Some("next"));
+        assert_eq!(e.confirmed_model().as_deref(), Some("active"));
+        e.continue_with(&json!({"turn":{"id":"two"}}), "a");
+        assert_eq!(e.thread_default.as_deref(), Some("next"));
+        assert_eq!(e.backend().as_deref(), Some("thread"));
+        assert!(e.confirmed_model().is_none());
+        assert!(!e.observe(
+            "turn/completed",
+            &json!({"turn":{"id":"one","modelProvider":"late","model":"late"}}),
+            "a",
+            "two",
+        ));
     }
 
     #[test]

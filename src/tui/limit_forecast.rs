@@ -1214,6 +1214,7 @@ mod tests {
         calls.record(
             &step,
             vec![HarnessInvocationAudit {
+                selection: None,
                 step_id: "fast".into(),
                 invocation_index: 2,
                 attempt: 1,
@@ -1267,6 +1268,7 @@ mod tests {
             .map(|index| {
                 let classifier = index % 2 == 0;
                 HarnessInvocationAudit {
+                    selection: None,
                     step_id: if classifier {
                         "plan_difficulty"
                     } else {

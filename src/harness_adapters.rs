@@ -1998,6 +1998,13 @@ mod tests {
                 TaskStatus::WaitingForUser
             );
             let metadata = store.read_metadata()?;
+            let plan = metadata.latest_step_execution("plan").unwrap();
+            let classifier = plan.requests.last().unwrap();
+            assert_eq!(classifier.selection.step, PLAN_DIFFICULTY_INVOCATION);
+            let evidence = classifier.evidence.as_ref().unwrap();
+            assert_eq!(evidence.thread_default.as_deref(), Some("shim-codex"));
+            assert_eq!(evidence.model.as_deref(), Some("gpt-6.3-astra"));
+            assert_eq!(plan.forecast[0].role, Some(HarnessRole::ImplementMedium));
             assert_eq!(
                 metadata.step("plan").unwrap().status,
                 StepStatus::Completed,

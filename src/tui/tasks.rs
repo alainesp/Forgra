@@ -112,6 +112,42 @@ pub(super) fn review_effort_details(
     ))
 }
 
+fn history_lines(
+    run: &RecentTask,
+    key: &str,
+    width: u16,
+    icons: IconMode,
+) -> Option<SelectableTextBody> {
+    let meta = &run.metadata;
+    let mut lines = Vec::new();
+    if key == "history" {
+        for e in model_execution::attempts(meta) {
+            let (text, changes) = model_execution::row(meta, e);
+            let mut line = Line::from(model_execution::ascii(&text, icons));
+            for change in changes {
+                line.push_span("  ");
+                line.push_span(Span::styled(
+                    model_execution::ascii(&change, icons),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(line);
+        }
+    } else {
+        let seq = key.strip_prefix("model:")?.parse().ok()?;
+        let e = meta.execution(seq)?;
+        let text = model_execution::details(meta, e)
+            .map_or_else(|| "Details unavailable".into(), |d| d.body);
+        lines.extend(
+            model_execution::ascii(&text, icons)
+                .lines()
+                .map(|l| Line::from(l.to_owned())),
+        );
+    }
+    let body = SelectableTextBody::from_exact_text(Text::from(lines), usize::from(width));
+    Some(body)
+}
+
 impl TuiApp {
     pub(super) fn render_task_tab(
         &mut self,
@@ -249,7 +285,7 @@ impl TuiApp {
                     .unwrap_or_default();
                 let selected_output = selected_output_key
                     .as_ref()
-                    .filter(|_| self.runtime_tx.is_some())
+                    .filter(|key| self.runtime_tx.is_some() || matches!(key,TaskOutputSelectionKey::Folder{key} if key.starts_with("model:")))
                     .and_then(|key| selected_output_for_key(&entries, key))
                     .unwrap_or(selected_output);
                 Some(TaskOutputTabState {
@@ -1103,6 +1139,25 @@ impl TuiApp {
                 },
             );
         }
+        let mut inner = inner;
+        if let (Some(run), Some(TaskOutputEntry::LiveTranscript { step_id, .. })) = (run, entry)
+            && let Some(exec) = run.metadata.latest_step_execution(step_id)
+            && let Some(label) = model_execution::summary(&run.metadata, exec, self.icon_mode)
+            && inner.height > 1
+        {
+            let label = model_execution::ascii(&label, self.icon_mode);
+            let lines =
+                SelectableTextBody::from_exact_text(Text::from(label), inner.width as usize);
+            let height = (lines.row_count() as u16).min(inner.height - 1);
+            for (i, line) in lines.rows.iter().take(height as usize).enumerate() {
+                frame.render_widget(
+                    Paragraph::new(line.text.clone()).style(self.palette.muted_style()),
+                    Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
+                );
+            }
+            inner.y += height;
+            inner.height -= height;
+        }
         self.push_task_output_content_hit(inner, tab_id);
         let Some(entry) = entry else {
             if let Some(run) = run
@@ -1117,7 +1172,41 @@ impl TuiApp {
             return;
         };
         match (entry, active_task_key) {
-            (TaskOutputEntry::Folder { label, key, .. }, _) => {
+            (
+                TaskOutputEntry::Folder {
+                    label,
+                    key,
+                    expanded,
+                },
+                _,
+            ) => {
+                if let Some(lines) =
+                    run.and_then(|r| history_lines(r, key, inner.width, self.icon_mode))
+                {
+                    let start =
+                        content_scroll.min(lines.row_count().saturating_sub(inner.height as usize));
+                    let pane = self.pane_tree.pane_for_tab(tab_id);
+                    for (y, row) in
+                        (inner.y..inner.bottom()).zip(lines.rows.into_iter().skip(start))
+                    {
+                        let area = Rect::new(inner.x, y, inner.width, 1);
+                        if *expanded
+                            && key == "history"
+                            && let Some(pane_id) = pane
+                            && let SelectableTextRowSource::Exact { line, .. } = row.source
+                        {
+                            self.layout.main_content_hits.push(MainContentHit {
+                                pane_id,
+                                tab_id,
+                                scope: TaskDetailHitScope::Tab,
+                                area,
+                                kind: MainContentHitKind::TaskOutputArtifact(line + 1),
+                            });
+                        }
+                        frame.render_widget(Line::from(row.spans), area);
+                    }
+                    return;
+                }
                 let mut text = format!("Select a file under {}.", sanitize_plain_text(label));
                 if let Some(run) = run
                     && let Some(sequence) = key.strip_prefix("exec:").and_then(|s| s.parse().ok())
@@ -2306,7 +2395,25 @@ impl TuiApp {
         }
     }
 
+    fn selected_history_text(&mut self, tab_id: u64) -> Option<String> {
+        let TaskOutputEntry::Folder { key, .. } = self.selected_task_output_entry(tab_id)? else {
+            return None;
+        };
+        let run = self.recent_task(self.task_id_for_detail_tab(tab_id)?)?;
+        Some(
+            history_lines(run, &key, u16::MAX, self.icon_mode)?
+                .rows
+                .into_iter()
+                .map(|row| row.text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
     pub(super) fn copy_selected_artifact_file(&mut self, tab_id: u64) {
+        if let Some(text) = self.selected_history_text(tab_id) {
+            self.publish_artifact_copy(Ok(text));
+            return;
+        }
         let Some(path) = self.selected_task_artifact_file_path(tab_id) else {
             self.error_message = Some("no artifact file selected".to_owned());
             return;
@@ -2437,6 +2544,10 @@ impl TuiApp {
     }
 
     fn task_artifact_file_copy_available(&mut self, tab_id: u64) -> bool {
+        if matches!(self.selected_task_output_entry(tab_id),Some(TaskOutputEntry::Folder{key,..}) if key=="history"||key.starts_with("model:"))
+        {
+            return true;
+        }
         if matches!(
             self.selected_task_output_entry(tab_id),
             Some(TaskOutputEntry::LiveTranscript { .. })
@@ -2505,7 +2616,18 @@ impl TuiApp {
             return Some(self.task_artifact_preview(tab_id, &path, area).line_count);
         }
         match entry {
-            TaskOutputEntry::Folder { .. } => Some(1),
+            TaskOutputEntry::Folder { key, .. } => {
+                let area = self
+                    .task_output_content_area_for_tab(tab_id)
+                    .unwrap_or_default();
+                Some(
+                    state
+                        .task_id
+                        .and_then(|id| self.recent_task(id))
+                        .and_then(|r| history_lines(r, key, area.width, self.icon_mode))
+                        .map_or(1, |l| l.row_count()),
+                )
+            }
             TaskOutputEntry::LiveTranscript { .. } => {
                 if let Some((task_key, _, _)) =
                     self.active_semantic_transcript_context_for_tab(tab_id)
@@ -3214,6 +3336,12 @@ impl TuiApp {
                 self.request_workflow_refresh(false);
                 return;
             }
+            TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Selection {
+                ..
+            }) => {
+                self.request_workflow_refresh(false);
+                return;
+            }
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Usage { .. }) => {
                 if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.last_activity_at = Some(OffsetDateTime::now_utc());
@@ -3618,7 +3746,19 @@ impl TuiApp {
             None if focus == TaskOutputFocus::Content => content,
             None => return None,
         };
-        Some(inner_panel_rect(area))
+        let inner = inner_panel_rect(area);
+        Some(
+            self.layout
+                .main_content_hits
+                .iter()
+                .find(|hit| {
+                    hit.tab_id == tab_id
+                        && matches!(hit.kind, MainContentHitKind::TaskOutputContent)
+                        && hit.area.width == inner.width
+                        && hit.area.bottom() == inner.bottom()
+                })
+                .map_or(inner, |hit| hit.area),
+        )
     }
 
     fn select_default_task_output(&mut self, tab_id: u64) {
@@ -3800,6 +3940,7 @@ fn task_event_is_batchable(event: &TaskEvent) -> bool {
                     | crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
                     | crate::harness_adapters::HarnessStreamEvent::Stderr { .. }
                     | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
+                    | crate::harness_adapters::HarnessStreamEvent::Selection { .. }
                     | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
             )
     )
@@ -3842,6 +3983,7 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
         )
         | TaskEvent::TranscriptAdvanced { .. }
         | TaskEvent::Started { .. }
+        | TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Selection { .. })
         | TaskEvent::StepStarted { .. } => 0,
     }
 }

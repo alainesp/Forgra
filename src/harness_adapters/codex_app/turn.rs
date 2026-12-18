@@ -61,6 +61,23 @@ async fn report_effort_warning(
     append_stderr(request, stderr, &note).await
 }
 
+fn emit_selection(request: &HarnessRequest, actual: &HarnessInvocationActual, evidence: &Evidence) {
+    if let Some(sender) = &request.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::Selection {
+            step_id: request.step_id.clone(),
+            evidence: Box::new(crate::artifacts::SelectionEvidence {
+                provider: Some(crate::workflows::types::HarnessKind::Codex),
+                turn: actual.turn_id.clone(),
+                thread_default: evidence.thread_default.clone(),
+                backend: evidence.backend(),
+                model: evidence.confirmed_model(),
+                effort: evidence.effective(),
+                ..Default::default()
+            }),
+        });
+    }
+}
+
 fn emit_progress(request: &HarnessRequest, update: Update) {
     if let Some(sender) = &request.execution.output.event_sender {
         let _ = sender.send(HarnessStreamEvent::Progress {
@@ -271,10 +288,14 @@ async fn start_codex_app_server_turn(
             .clone()
             .or_else(|| actual_invocation.model.clone()),
     );
+    let mut evidence = Evidence::started(&started, &thread_id);
+    evidence.thread_default = actual_invocation.model.clone();
+    evidence.thread_backend = actual_invocation.provider.clone();
     merge_turn_selection(&mut actual_invocation, turn_selection);
+    emit_selection(request, &actual_invocation, &evidence);
 
     Ok(CodexStartedTurn {
-        evidence: Evidence::started(&started, &thread_id),
+        evidence,
         client,
         thread_id,
         turn_id,
@@ -634,9 +655,12 @@ async fn handle_codex_turn_message(
                 }
                 emit_semantic_transcript_event(runtime.request, key.into_transcript_notice());
             }
-            runtime
+            if runtime
                 .evidence
-                .observe(&method, &params, runtime.thread_id, runtime.turn_id);
+                .observe(&method, &params, runtime.thread_id, runtime.turn_id)
+            {
+                emit_selection(runtime.request, runtime.actual_invocation, runtime.evidence);
+            }
             if method == "thread/settings/updated" {
                 let model = effective_model_from_settings(&params);
                 if runtime.progress_model.update(model.as_deref()) {
@@ -1077,7 +1101,7 @@ async fn start_continuation(
     }
     *runtime.final_message = CodexFinalMessageTracker::default();
     runtime.last_activity = tokio::time::Instant::now();
-    *runtime.evidence = Evidence::started(&started, runtime.thread_id);
+    runtime.evidence.continue_with(&started, runtime.thread_id);
     let selection = actual_invocation_from_turn_start(&started);
     emit_progress(
         runtime.request,
@@ -1088,6 +1112,7 @@ async fn start_continuation(
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);
     merge_turn_selection(runtime.actual_invocation, selection);
+    emit_selection(runtime.request, runtime.actual_invocation, runtime.evidence);
     runtime.usage_tracker.set_context(
         runtime.actual_invocation.model.as_deref(),
         runtime.actual_invocation.service_tier.as_deref(),

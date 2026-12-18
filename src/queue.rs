@@ -5563,6 +5563,7 @@ impl QueueExecutor {
             .acquire_owner_with_environment(process_cwd, project_environment.clone())?;
         let acp_logs = if acp_recovery.is_some() {
             HarnessExecutionOutput {
+                selection: None,
                 stdout_log_path: Some(
                     self.store
                         .logs_dir()

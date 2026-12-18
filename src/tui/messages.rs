@@ -263,6 +263,7 @@ fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
             | crate::harness_adapters::HarnessStreamEvent::Stdout { .. }
             | crate::harness_adapters::HarnessStreamEvent::Stderr { .. }
             | crate::harness_adapters::HarnessStreamEvent::SemanticTranscript { .. }
+            | crate::harness_adapters::HarnessStreamEvent::Selection { .. }
             | crate::harness_adapters::HarnessStreamEvent::Usage { .. },
         )
         | TaskEvent::TranscriptAdvanced { .. } => TuiMessageEffects::deferred_redraw(),

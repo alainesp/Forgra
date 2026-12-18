@@ -32129,6 +32129,53 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
 }
 
 #[test]
+fn onboarding_setup_descriptions_follow_keys_without_io() {
+    use KeyCode::{Char, Left, Right, Tab};
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let count = crate::runtime_config::default_for_cpus(crate::runtime_config::available_cpus());
+    let noun = if count == 1 { "task" } else { "tasks" };
+    let automatic = format!(
+        "Up to {count} {noun} at once, based on half the available CPUs, rounded down (minimum 1)."
+    );
+    let fixed = format!("Up to {count} {noun} at once. This limit stays fixed.");
+    let adaptive = "Raises effort when possible for 2+ High findings, 5+ High or Medium findings combined, or a repeated High finding.";
+    let _guard = super::guarded_fs::forbid_io();
+    let mut check = |keys: &[KeyCode], expected: &str| {
+        for &key in keys {
+            app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+                .unwrap();
+        }
+        let text = render_to_text(&mut app, 160, 40);
+        assert!(text.contains(&format!("    {expected}")), "{text}");
+    };
+    check(&[], &automatic);
+    check(&[Tab, Tab, Left], "Up to");
+    if count > 1 {
+        check(&[Right], &fixed);
+    } else {
+        check(&[], &fixed);
+    }
+    check(&[Char(' ')], &automatic);
+    check(
+        &[Tab, Char(' '), Left],
+        "All review findings block progress.",
+    );
+    check(&[Right, Right], "Only High findings block progress.");
+    check(&[Char(' ')], "Medium and High findings block progress.");
+    check(
+        &[Tab, Char(' '), Left],
+        "Uses the original implementation effort for every repair.",
+    );
+    check(
+        &[Right, Right],
+        "Raises effort by one supported level for every repair, up to the limit.",
+    );
+    check(&[Char(' ')], adaptive);
+}
+
+#[test]
 fn onboarding_setup_reveals_focus_on_short_terminals_without_io() {
     for height in [15, 11] {
         let (_temp, root) = temp_root();
@@ -32143,6 +32190,8 @@ fn onboarding_setup_reveals_focus_on_short_terminals_without_io() {
             (KeyCode::Down, "Antigravity"),
             (KeyCode::Tab, "> Max active tasks"),
             (KeyCode::Tab, "> Minimum review impact"),
+            (KeyCode::Tab, "> Review rework effort"),
+            (KeyCode::BackTab, "> Minimum review impact"),
             (KeyCode::BackTab, "> Max active tasks"),
             (KeyCode::BackTab, "Antigravity"),
             (KeyCode::Up, "Codex"),
@@ -32229,6 +32278,19 @@ async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
     assert!(app.onboarding.as_ref().unwrap().test_commands.is_empty());
     app.finish_onboarding_git_check(app.onboarding_request_id, OnboardingGit::NoRepository);
     assert!(render_to_text(&mut app, 120, 36).contains("No usable Git repository detected"));
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..4 {
+            app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx)
+                .unwrap();
+        }
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+            .unwrap();
+        let text = render_to_text(&mut app, 56, 18);
+        assert!(text.contains("> Review rework effort"), "{text}");
+        assert!(text.contains("    Raises effort"), "{text}");
+        assert!(text.contains("finding."), "{text}");
+    }
     let mut result = detect_project_locally(&root);
     result.source = "harness".into();
     app.handle_onboarding_detection_finished(0, result.clone());
@@ -32440,7 +32502,11 @@ fn onboarding_setup_page_renders_versions_and_states() {
     assert_eq!(row_containing(&buffer, "Max active tasks"), Some(last + 2));
     assert_eq!(
         row_containing(&buffer, "Minimum review impact"),
-        Some(last + 3)
+        Some(last + 4)
+    );
+    assert_eq!(
+        row_containing(&buffer, "Review rework effort"),
+        Some(last + 6)
     );
 
     assert!(text.contains("Version"), "{text}");

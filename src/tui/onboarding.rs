@@ -1543,7 +1543,6 @@ impl TuiApp {
             return;
         };
         let header_line = onboarding_header_line(onboarding, self.palette);
-        let mut body_lines = self.onboarding_body_lines(onboarding);
         let mut notices = Vec::new();
         match onboarding.git {
             OnboardingGit::Unavailable => notices.push("Git is unavailable. Install Git or add it to PATH, then restart Forgra."),
@@ -1566,28 +1565,26 @@ impl TuiApp {
             .map(|line| Line::styled(line, Style::default().fg(self.palette.warning)))
             .collect();
         let notice_rows = warnings.len();
-        body_lines.splice(0..0, warnings);
+        let mut body_lines = warnings;
+        let focus = match onboarding.step {
+            OnboardingStep::Setup => {
+                self.onboarding_setup_lines(onboarding, width, &mut body_lines)
+            }
+            OnboardingStep::Tests => {
+                body_lines.extend(self.onboarding_tests_lines(onboarding));
+                0..0
+            }
+        };
         let footer_line = self.onboarding_footer_line(onboarding, None);
         let layout = onboarding_dialog_layout(area, &header_line, &body_lines, &footer_line);
         let scroll = if let Some(onboarding) = &mut self.onboarding {
             onboarding.notice_rows = notice_rows;
             if onboarding.step == OnboardingStep::Setup && onboarding.reveal_focus {
-                let row = match onboarding.setup_focus {
-                    OnboardingSetupFocus::Automation => {
-                        notice_rows + 1 + 2 * onboarding.automation as usize
-                    }
-                    OnboardingSetupFocus::Harnesses => {
-                        body_lines.len() - 4 - onboarding.harnesses.len()
-                            + onboarding.selected_harness
-                    }
-                    OnboardingSetupFocus::MaxActive => body_lines.len() - 3,
-                    OnboardingSetupFocus::Review => body_lines.len() - 2,
-                    OnboardingSetupFocus::Effort => body_lines.len() - 1,
-                };
-                onboarding.body_scroll = onboarding.body_scroll.clamp(
-                    (row + 1).saturating_sub(usize::from(layout.body_viewport_height.max(1))),
-                    row,
-                );
+                let height = usize::from(layout.body_viewport_height.max(1));
+                let end = focus.end.min(focus.start + height);
+                onboarding.body_scroll = onboarding
+                    .body_scroll
+                    .clamp(end.saturating_sub(height), focus.start);
                 onboarding.reveal_focus = false;
             }
             onboarding.clamp_body_scroll(layout.max_scroll);
@@ -1699,21 +1696,28 @@ impl TuiApp {
         Line::from(spans)
     }
 
-    fn onboarding_body_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
-        match onboarding.step {
-            OnboardingStep::Setup => self.onboarding_setup_lines(onboarding),
-            OnboardingStep::Tests => self.onboarding_tests_lines(onboarding),
-        }
-    }
-
-    fn onboarding_setup_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
+    fn onboarding_setup_lines(
+        &self,
+        onboarding: &OnboardingWizard,
+        width: usize,
+        lines: &mut Vec<Line<'static>>,
+    ) -> std::ops::Range<usize> {
+        let mut focused = lines.len()..lines.len() + 1;
+        let describe = |lines: &mut Vec<Line<'static>>, text: &str| {
+            for row in wrap_display_columns(text, width.saturating_sub(4).max(1)) {
+                lines.push(Line::styled(
+                    format!("    {row}"),
+                    self.palette.muted_style(),
+                ));
+            }
+        };
         let automation_focused = onboarding.setup_focus == OnboardingSetupFocus::Automation;
         let choices = [
             OnboardingAutomationChoice::Manual,
             OnboardingAutomationChoice::SemiAuto,
             OnboardingAutomationChoice::Auto,
         ];
-        let mut lines = vec![Line::from(Span::styled(
+        lines.push(Line::from(Span::styled(
             if automation_focused {
                 "> Automation"
             } else {
@@ -1724,32 +1728,26 @@ impl TuiApp {
             } else {
                 self.palette.muted_style()
             },
-        ))];
-        lines.extend(
-            choices
-                .iter()
-                .flat_map(|choice| {
-                    let selected = *choice == onboarding.automation;
-                    let style = if selected && automation_focused {
-                        self.palette.selection_style()
-                    } else if selected {
-                        Style::default().fg(self.palette.accent)
-                    } else {
-                        self.palette.text_style()
-                    };
-                    [
-                        Line::from(vec![
-                            Span::styled(if selected { "> " } else { "  " }, style),
-                            Span::styled(choice.label(), style),
-                        ]),
-                        Line::from(vec![
-                            Span::raw("    "),
-                            Span::styled(choice.subtitle(), self.palette.muted_style()),
-                        ]),
-                    ]
-                })
-                .collect::<Vec<_>>(),
-        );
+        )));
+        for choice in choices {
+            let start = lines.len();
+            let selected = choice == onboarding.automation;
+            let style = if selected && automation_focused {
+                self.palette.selection_style()
+            } else if selected {
+                Style::default().fg(self.palette.accent)
+            } else {
+                self.palette.text_style()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if selected { "> " } else { "  " }, style),
+                Span::styled(choice.label(), style),
+            ]));
+            describe(lines, choice.subtitle());
+            if selected && automation_focused {
+                focused = start..lines.len();
+            }
+        }
         lines.push(Line::from(""));
 
         let harness_focused = onboarding.setup_focus == OnboardingSetupFocus::Harnesses;
@@ -1800,6 +1798,9 @@ impl TuiApp {
         for (index, choice) in onboarding.harnesses.iter().enumerate() {
             let selected = index == onboarding.selected_harness;
             let marker = onboarding_harness_marker(onboarding, choice);
+            if selected && harness_focused {
+                focused = lines.len()..lines.len() + 1;
+            }
             let style = if selected && harness_focused {
                 self.palette.selection_style()
             } else if choice.available {
@@ -1835,23 +1836,50 @@ impl TuiApp {
         } else {
             ""
         };
-        for (focus, label, value) in [
+        let count = onboarding.active_count();
+        let noun = if count == 1 { "task" } else { "tasks" };
+        let limit = if onboarding.max_active.is_none() {
+            format!(
+                "Up to {count} {noun} at once, based on half the available CPUs, rounded down (minimum 1)."
+            )
+        } else {
+            format!("Up to {count} {noun} at once. This limit stays fixed.")
+        };
+        for (focus, label, value, description) in [
             (
                 OnboardingSetupFocus::MaxActive,
                 "Max active tasks",
-                format!("{}{suffix}", onboarding.active_count()),
+                format!("{count}{suffix}"),
+                limit.as_str(),
             ),
             (
                 OnboardingSetupFocus::Review,
                 "Minimum review impact",
                 format!("{:?}", onboarding.minimum),
+                match onboarding.minimum {
+                    ReviewImpact::Low => "All review findings block progress.",
+                    ReviewImpact::Medium => "Medium and High findings block progress.",
+                    ReviewImpact::High => "Only High findings block progress.",
+                },
             ),
             (
                 OnboardingSetupFocus::Effort,
                 "Review rework effort",
                 onboarding.effort.label().to_string(),
+                match onboarding.effort {
+                    ReviewReworkEffort::Same => {
+                        "Uses the original implementation effort for every repair."
+                    }
+                    ReviewReworkEffort::Adaptive => {
+                        "Raises effort when possible for 2+ High findings, 5+ High or Medium findings combined, or a repeated High finding."
+                    }
+                    ReviewReworkEffort::AlwaysHigher => {
+                        "Raises effort by one supported level for every repair, up to the limit."
+                    }
+                },
             ),
         ] {
+            let start = lines.len();
             let selected = focus == onboarding.setup_focus;
             let marker = if selected { ">" } else { " " };
             lines.push(Line::styled(
@@ -1862,8 +1890,12 @@ impl TuiApp {
                     self.palette.text_style()
                 },
             ));
+            describe(lines, description);
+            if selected {
+                focused = start..lines.len();
+            }
         }
-        lines
+        focused
     }
 
     fn onboarding_project_detection_lines(

@@ -2734,7 +2734,10 @@ fn step_failure_dialog_for_run(run: &RecentTask) -> Option<StepFailureDialog> {
     })
 }
 
-fn completion_result_dialog_for_run(run: &RecentTask) -> Option<CompletionResultDialog> {
+fn completion_result_dialog_for_run_with_usage(
+    run: &RecentTask,
+    usage: &BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
+) -> Option<CompletionResultDialog> {
     ask_execution(&run.metadata)?;
     let completion = built_in_registry()
         .ok()?
@@ -2747,11 +2750,12 @@ fn completion_result_dialog_for_run(run: &RecentTask) -> Option<CompletionResult
         return None;
     }
     step.artifact.as_ref()?;
-    let mut dialog = CompletionResultDialog::for_step(
+    let mut dialog = CompletionResultDialog::for_step_with_usage(
         run,
         completion_step_id,
         run.metadata.latest_step_execution(completion_step_id),
         None,
+        usage,
     );
     dialog.title = completion.title.to_owned();
     Some(dialog)
@@ -6434,6 +6438,7 @@ impl TuiApp {
     }
 
     fn copy_active_dialog_body_selection(&mut self) {
+        self.refresh_step_preview_histories();
         let Some((target, body, _, _, _)) = self.active_dialog_body_model() else {
             self.status_message = Some("select dialog text first".to_owned());
             return;
@@ -7300,6 +7305,7 @@ impl TuiApp {
         self.clear_dialog_body_selection();
         self.visible_non_question_modal = Some(completion_result_dialog_modal_key(&dialog));
         self.completion_result_dialogs.push_front(dialog);
+        self.refresh_step_preview_histories();
     }
 
     fn visible_step_preview(&self) -> Option<&CompletionResultDialog> {
@@ -7312,8 +7318,16 @@ impl TuiApp {
         visible.then_some(dialog)
     }
 
+    #[allow(dead_code)]
     pub(in crate::tui) fn prepare_completion(run: &RecentTask) -> Option<CompletionResultDialog> {
-        completion_result_dialog_for_run(run)
+        completion_result_dialog_for_run_with_usage(run, &BTreeMap::new())
+    }
+
+    pub(in crate::tui) fn prepare_completion_with_usage(
+        run: &RecentTask,
+        usage: &BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
+    ) -> Option<CompletionResultDialog> {
+        completion_result_dialog_for_run_with_usage(run, usage)
     }
 
     pub(in crate::tui) fn enqueue_completion_result_dialog_for_task(&mut self, task_id: Uuid) {
@@ -7324,8 +7338,9 @@ impl TuiApp {
                 .get(&task_id)
                 .cloned()
         } else {
+            let usage = self.execution_usage_map(task_id);
             self.recent_task(task_id)
-                .and_then(completion_result_dialog_for_run)
+                .and_then(|run| completion_result_dialog_for_run_with_usage(run, &usage))
         };
         let Some(dialog) = dialog else {
             return;

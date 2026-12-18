@@ -127,7 +127,8 @@ struct HistoryLayout {
     fragments: Option<Vec<super::selectable_text::TableFragment>>,
     setting: usize,
     width: u16,
-    columns: [usize; 8],
+    columns: [usize; 12],
+    ascii: bool,
 }
 
 impl HistoryLayout {
@@ -140,7 +141,7 @@ impl HistoryLayout {
             }
         }
         let available = usize::from(width);
-        let total = |sizes: &[usize; 8]| {
+        let total = |sizes: &[usize; 12]| {
             sizes
                 .iter()
                 .filter(|&&v| v > 0)
@@ -149,36 +150,51 @@ impl HistoryLayout {
                 .saturating_sub(2)
         };
         if total(&columns) > available {
-            for (size, cap) in columns.iter_mut().zip([20, 12, 8, 24, 18, 9, 12, 20]) {
+            for (size, cap) in columns
+                .iter_mut()
+                .zip([14, 10, 7, 9, 10, 6, 8, 16, 12, 9, 10, 12])
+            {
                 *size = (*size).min(cap);
             }
         }
-        for i in [7, 6, 1, 2] {
+        for i in [11, 10, 9, 8, 6] {
+            if total(&columns) <= available {
+                break;
+            }
+            columns[i] = 0;
+        }
+        if total(&columns) > available {
+            columns[3] = 0;
+            columns[4] = 0;
+            columns[5] = 0;
+        }
+        for i in [7, 2] {
             if total(&columns) <= available {
                 break;
             }
             columns[i] = 0;
         }
         while total(&columns) > available {
-            let Some(i) = [0, 3, 4]
+            let Some(i) = [0, 1]
                 .into_iter()
                 .filter(|&i| columns[i] > model_execution::HEADERS[i].len())
                 .max_by_key(|&i| columns[i])
             else {
-                columns = [available.max(1), 0, 0, 0, 0, 0, 0, 0];
+                columns = [available.max(1), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
                 break;
             };
             columns[i] -= 1;
         }
-        if columns[3] > 0 {
-            let extra = available - total(&columns);
-            columns[if columns[7] > 0 { 7 } else { 3 }] += extra;
+        if let Some(last) = [11, 7, 1, 0].into_iter().find(|&i| columns[i] > 0) {
+            let extra = available.saturating_sub(total(&columns));
+            columns[last] += extra;
         }
         Self {
             width,
             columns,
             fragments: None,
             setting: 0,
+            ascii: false,
         }
     }
 
@@ -196,7 +212,8 @@ impl HistoryLayout {
     fn grid(&mut self, cells: &model_execution::Cells, start: usize) -> Vec<Line<'static>> {
         let mut lines = vec![Line::default()];
         let mut column: usize = 0;
-        for (i, (width, value)) in self.columns.into_iter().zip(cells).enumerate() {
+        let columns = self.columns;
+        for (i, (width, value)) in columns.into_iter().zip(cells.iter()).enumerate() {
             if width == 0 {
                 continue;
             }
@@ -219,23 +236,95 @@ impl HistoryLayout {
         lines
     }
 
+    fn append_labeled(
+        &mut self,
+        field: usize,
+        cells: &model_execution::Cells,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let label = model_execution::HEADERS[field];
+        let text = format!("{label}: {}", cells[field]);
+        let label_width = label.chars().count() + 2;
+        let base = lines.len();
+        let mut first_row = base;
+        let wrapped =
+            super::shared::soft_wrap_with_offsets(&Line::from(text), self.width, |offset| {
+                self.record(field, first_row, 0, offset as isize - label_width as isize);
+                first_row += 1;
+            });
+        lines.extend(wrapped);
+    }
+
+    fn append_tokens(&mut self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
+        let separator = if self.ascii { " - " } else { " · " };
+        let parts = [
+            (3, cells[3].as_str(), " in"),
+            (4, cells[4].as_str(), " out"),
+            (5, cells[5].as_str(), " cached"),
+        ];
+        let mut text = String::from("Tokens: ");
+        let mut ranges = Vec::with_capacity(parts.len());
+        for (index, (field, value, suffix)) in parts.iter().enumerate() {
+            if index > 0 {
+                text.push_str(separator);
+            }
+            let start = text.chars().count();
+            text.push_str(value);
+            let end = text.chars().count();
+            ranges.push((*field, start, end));
+            text.push_str(suffix);
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut row_starts = Vec::new();
+        let wrapped =
+            super::shared::soft_wrap_with_offsets(&Line::from(text), self.width, |offset| {
+                row_starts.push(offset)
+            });
+        let base = lines.len();
+        for (row_index, &row_start) in row_starts.iter().enumerate() {
+            let row_end = row_starts
+                .get(row_index + 1)
+                .copied()
+                .unwrap_or(chars.len());
+            for &(field, field_start, field_end) in &ranges {
+                if row_start >= field_end || row_end <= field_start {
+                    continue;
+                }
+                let segment_start = row_start.max(field_start);
+                let prefix: String = chars[row_start..segment_start].iter().collect();
+                let column = display_width(&prefix);
+                let start = row_start as isize - field_start as isize
+                    + (segment_start - row_start) as isize;
+                self.record(field, base + row_index, column, start);
+            }
+        }
+        lines.extend(wrapped);
+    }
+
     fn append(&mut self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
-        if self.columns[3] > 0 || !cells[0].is_empty() {
+        if self
+            .columns
+            .iter()
+            .zip(cells.iter())
+            .any(|(width, value)| *width > 0 && !value.is_empty())
+        {
             lines.extend(self.grid(cells, lines.len()));
         }
-        for i in [3, 4, 5, 2, 1, 6, 7] {
+        for i in [7, 8, 9, 6] {
             if self.columns[i] == 0 && !cells[i].is_empty() {
-                let label = model_execution::HEADERS[i];
-                let text = format!("{label}: {}", cells[i]);
-                let mut row = lines.len();
-                lines.extend(super::shared::soft_wrap_with_offsets(
-                    &Line::from(text),
-                    self.width,
-                    |offset| {
-                        self.record(i, row, 0, offset as isize - (label.len() + 2) as isize);
-                        row += 1;
-                    },
-                ));
+                self.append_labeled(i, cells, lines);
+            }
+        }
+        if self.columns[3] == 0
+            && self.columns[4] == 0
+            && self.columns[5] == 0
+            && cells[3..=5].iter().any(|value| !value.is_empty())
+        {
+            self.append_tokens(cells, lines);
+        }
+        for i in [2, 1, 10, 11] {
+            if self.columns[i] == 0 && !cells[i].is_empty() {
+                self.append_labeled(i, cells, lines);
             }
         }
         self.setting += 1;
@@ -250,6 +339,10 @@ fn history_attempt_layout_wraps_without_clipping() {
             [
                 "Plan #1",
                 "Completed",
+                "~$0.12",
+                "1.2k",
+                "300",
+                "100",
                 "Codex",
                 "Astra 6.3",
                 "High",
@@ -260,7 +353,7 @@ fn history_attempt_layout_wraps_without_clipping() {
             .map(String::from),
         ],
     };
-    let mut layout = HistoryLayout::new(std::slice::from_ref(&row), 120);
+    let mut layout = HistoryLayout::new(std::slice::from_ref(&row), 220);
     let mut lines = Vec::new();
     layout.append(&row.settings[0], &mut lines);
     assert_eq!(lines.len(), 1);
@@ -268,8 +361,8 @@ fn history_attempt_layout_wraps_without_clipping() {
     for (label, value) in model_execution::HEADERS.iter().zip(&row.settings[0]) {
         assert_eq!(header.find(label), lines[0].to_string().rfind(value));
     }
-    row.settings[0][3] = "long-identifier-".repeat(6);
-    row.settings[0][7] = "wrapped notes ".repeat(10);
+    row.settings[0][7] = "long-identifier-".repeat(6);
+    row.settings[0][11] = "wrapped notes ".repeat(10);
     for width in 12..=120 {
         let mut layout = HistoryLayout::new(std::slice::from_ref(&row), width);
         lines.clear();
@@ -278,9 +371,10 @@ fn history_attempt_layout_wraps_without_clipping() {
         let text = lines.iter().map(Line::to_string).collect::<String>();
         assert_eq!(text.matches("wrapped").count(), 10);
         if width == 40 {
-            for label in ["Provider:", "Status:", "Profile:", "Notes:"] {
+            for label in ["Provider:", "Profile:", "Notes:"] {
                 assert!(text.contains(label));
             }
+            assert!(text.contains("Completed"));
         }
     }
 }
@@ -315,7 +409,9 @@ impl HistoryLayout {
                 *cell = cell.replace('→', "->").replace('—', "-");
             }
         }
-        Self::new(rows, width)
+        let mut layout = Self::new(rows, width);
+        layout.ascii = icons == IconMode::Ascii;
+        layout
     }
 
     fn header(&mut self) -> Line<'static> {
@@ -330,8 +426,13 @@ impl HistoryLayout {
 }
 
 impl HistoryDocument {
-    fn new(run: &RecentTask, icons: IconMode, width: u16) -> Self {
-        let mut rows = model_execution::history(&run.metadata, false);
+    fn new(
+        run: &RecentTask,
+        icons: IconMode,
+        width: u16,
+        usage: &BTreeMap<u32, task_cost::AttemptUsage>,
+    ) -> Self {
+        let mut rows = model_execution::history_with_usage(&run.metadata, false, usage);
         let mut layout = HistoryLayout::for_display(&mut rows, icons, width);
         let header = layout.header();
         let mut lines = vec![];
@@ -428,11 +529,11 @@ impl TuiApp {
             return false;
         }
         if let Some(area) = self.task_output_content_area_for_tab(tab_id)
-            && let Some(run) = self
-                .task_id_for_detail_tab(tab_id)
-                .and_then(|id| self.recent_task(id))
+            && let Some(task_id) = self.task_id_for_detail_tab(tab_id)
+            && let Some(run) = self.recent_task(task_id)
         {
-            let doc = HistoryDocument::new(run, self.icon_mode, area.width);
+            let usage = self.execution_usage_map(task_id);
+            let doc = HistoryDocument::new(run, self.icon_mode, area.width, &usage);
             if let Some(view) = self.output_view_mut(tab_id) {
                 let (current, _) = view
                     .history
@@ -1491,7 +1592,8 @@ impl TuiApp {
         match (entry, active_task_key) {
             (TaskOutputEntry::History, _) => {
                 let Some(run) = run else { return };
-                let doc = HistoryDocument::new(run, self.icon_mode, inner.width);
+                let usage = self.execution_usage_map(run.metadata.id);
+                let doc = HistoryDocument::new(run, self.icon_mode, inner.width, &usage);
                 if doc.attempts.is_empty() || inner.is_empty() {
                     return;
                 }
@@ -2748,8 +2850,13 @@ impl TuiApp {
         let TaskOutputEntry::History = self.selected_task_output_entry(tab_id)? else {
             return None;
         };
-        let run = self.recent_task(self.task_id_for_detail_tab(tab_id)?)?;
-        Some(model_execution::history_markdown(&run.metadata))
+        let task_id = self.task_id_for_detail_tab(tab_id)?;
+        let run = self.recent_task(task_id)?;
+        let usage = self.execution_usage_map(task_id);
+        Some(model_execution::history_markdown_with_usage(
+            &run.metadata,
+            &usage,
+        ))
     }
 
     pub(super) fn copy_selected_artifact_file(&mut self, tab_id: u64) {
@@ -2965,9 +3072,11 @@ impl TuiApp {
             TaskOutputEntry::Folder { .. } => Some(1),
             TaskOutputEntry::History => {
                 let area = self.task_output_content_area_for_tab(tab_id)?;
-                let run = self.recent_task(state.task_id?)?;
+                let task_id = state.task_id?;
+                let run = self.recent_task(task_id)?;
+                let usage = self.execution_usage_map(task_id);
                 Some(
-                    HistoryDocument::new(run, self.icon_mode, area.width)
+                    HistoryDocument::new(run, self.icon_mode, area.width, &usage)
                         .lines
                         .len()
                         + usize::from(area.height > 1),
@@ -3721,6 +3830,7 @@ impl TuiApp {
                 self.dashboard_audit_cache = snapshot.audit_cache.clone();
                 self.dashboard_task_projections = snapshot.dashboard.clone();
                 self.refresh_live_costs();
+                self.refresh_step_preview_histories();
                 self.task_dashboard_projection.publish_now(snapshot);
                 self.apply_pending_limit_observation();
                 self.dashboard_frame_cache.clear();

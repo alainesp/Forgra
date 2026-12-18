@@ -9,6 +9,8 @@ pub struct TuiApp {
     pub(super) dashboard_audit_cache: DashboardAuditCache,
     pub(super) live_acp_usage: crate::acp::live_usage::LiveUsageStore,
     pub(super) live_step_costs: BTreeMap<Uuid, BTreeMap<String, UsageCostResult>>,
+    pub(super) live_execution_usages:
+        BTreeMap<Uuid, BTreeMap<u32, crate::tui::task_cost::AttemptUsage>>,
     pub(super) dashboard_task_projections: BTreeMap<Uuid, DashboardTaskProjection>,
     pub(super) task_dashboard_projection: ProjectionStore<TaskDashboardSnapshot>,
     #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -365,6 +367,7 @@ impl TuiApp {
             dashboard_task_projections: BTreeMap::new(),
             live_acp_usage: Default::default(),
             live_step_costs: BTreeMap::new(),
+            live_execution_usages: BTreeMap::new(),
             task_dashboard_projection,
             #[cfg(all(test, feature = "tui-harness-tests"))]
             captured_chat_launches: None,

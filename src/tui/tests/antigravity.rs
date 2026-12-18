@@ -260,7 +260,7 @@ fn dashboard_live_acp_replaces_only_matching_git_invocations_and_sums_children()
     assert!(frame.contains("≈$0.39"), "{frame}");
     let details = render_first_step_folder(&mut app, key.task);
     assert!(
-        details.contains("Step cost: ≈$0.27") && details.contains("one token per four"),
+        details.contains("Attempt cost: ≈$0.27") && details.contains("one token per four"),
         "{details}"
     );
     drop(retry);

@@ -4,11 +4,28 @@ use crate::path_containment::ContainmentRoots;
 use crate::workflows::types::validate_commit_message_contract;
 
 impl CompletionResultDialog {
+    #[allow(dead_code)]
     pub(in crate::tui) fn for_step(
         run: &RecentTask,
         step_id: &str,
         execution: Option<&StepExecutionRecord>,
         origin: Option<TaskCardDialogOwner>,
+    ) -> Self {
+        Self::for_step_with_usage(
+            run,
+            step_id,
+            execution,
+            origin,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    pub(in crate::tui) fn for_step_with_usage(
+        run: &RecentTask,
+        step_id: &str,
+        execution: Option<&StepExecutionRecord>,
+        origin: Option<TaskCardDialogOwner>,
+        usage: &std::collections::BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
     ) -> Self {
         let title = match step_id {
             "ask" => "Ask",
@@ -27,7 +44,7 @@ impl CompletionResultDialog {
         let show_history = origin.is_some() && matches!(step_id, "implement" | "review");
         Self {
             history: if show_history {
-                model_execution::StepHistory::capture(&run.metadata, step_id)
+                model_execution::StepHistory::capture_with_usage(&run.metadata, step_id, usage)
                     .map(std::sync::Arc::new)
             } else {
                 None

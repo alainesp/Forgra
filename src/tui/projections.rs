@@ -261,6 +261,105 @@ impl TranscriptUsage {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DashboardInvocationUsage {
+    running_acp: bool,
+    usage: task_cost::AttemptUsage,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExecutionUsageParts {
+    own_audit_loaded: bool,
+    invocations: BTreeMap<InvocationKey, DashboardInvocationUsage>,
+    explanations: task_cost::AttemptUsage,
+    fallback: Option<task_cost::AttemptUsage>,
+    unavailable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::tui) struct DashboardExecutionProjection {
+    pub(in crate::tui) usage: task_cost::AttemptUsage,
+    parts: ExecutionUsageParts,
+}
+
+impl DashboardExecutionProjection {
+    fn refresh_usage(&mut self) {
+        self.usage = recorded_execution_usage(&self.parts);
+    }
+}
+
+fn recorded_execution_usage(parts: &ExecutionUsageParts) -> task_cost::AttemptUsage {
+    if let Some(fallback) = &parts.fallback {
+        let mut usage = fallback.clone();
+        usage.unavailable = parts.unavailable;
+        return usage;
+    }
+    let mut usage = task_cost::AttemptUsage::default();
+    for invocation in parts.invocations.values() {
+        usage.merge(&invocation.usage);
+    }
+    usage.merge(&parts.explanations);
+    usage.unavailable |= parts.unavailable;
+    usage
+}
+
+fn live_key_active(projection: &DashboardTaskProjection, key: &InvocationKey) -> bool {
+    projection
+        .steps
+        .get(&key.step)
+        .is_some_and(|step| step.active_execution == Some(key.execution))
+}
+
+fn overlay_execution_usage(
+    task_id: Uuid,
+    execution_sequence: u32,
+    projection: &DashboardTaskProjection,
+    execution: &DashboardExecutionProjection,
+    snapshots: &BTreeMap<InvocationKey, crate::acp::live_usage::LiveUsage>,
+    period: PricingPeriod,
+) -> task_cost::AttemptUsage {
+    let parts = &execution.parts;
+    let mut usage = task_cost::AttemptUsage::default();
+    let mut live_applied = false;
+    for (key, invocation) in &parts.invocations {
+        let live = invocation.running_acp
+            && key.task == task_id
+            && snapshots.contains_key(key)
+            && live_key_active(projection, key);
+        if live {
+            let estimate = task_cost::estimate_live_acp_usage(&snapshots[key], period);
+            usage.merge(&estimate);
+            live_applied = true;
+        } else {
+            usage.merge(&invocation.usage);
+        }
+    }
+    for (key, snapshot) in snapshots {
+        if key.task != task_id
+            || key.execution != execution_sequence
+            || parts.invocations.contains_key(key)
+            || !live_key_active(projection, key)
+        {
+            continue;
+        }
+        let estimate = task_cost::estimate_live_acp_usage(snapshot, period);
+        usage.merge(&estimate);
+        live_applied = true;
+    }
+    if live_applied {
+        usage.merge(&parts.explanations);
+        return usage;
+    }
+    if let Some(fallback) = &parts.fallback {
+        let mut usage = fallback.clone();
+        usage.unavailable = parts.unavailable;
+        return usage;
+    }
+    usage.merge(&parts.explanations);
+    usage.unavailable |= parts.unavailable;
+    usage
+}
+
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
     pub(super) artifact_title: Option<String>,
@@ -272,6 +371,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
     pub(in crate::tui) steps: BTreeMap<String, DashboardStepProjection>,
+    pub(in crate::tui) executions: BTreeMap<u32, DashboardExecutionProjection>,
     pub(in crate::tui) final_patch_ready: bool,
     pub(in crate::tui) manifest: Option<Result<Arc<TuiLaunchManifest>, String>>,
     pub(in crate::tui) dependency_transition: bool,
@@ -502,6 +602,8 @@ pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
         app.dashboard_task_projections
             .insert(task.metadata.id, projection);
     }
+    app.refresh_live_costs();
+    app.refresh_step_preview_histories();
 }
 
 fn dashboard_audit_signature(task: &RecentTask) -> Vec<AuditFileSignature> {
@@ -550,6 +652,25 @@ fn load_dashboard_task_projection(
         TaskStatus::Running | TaskStatus::WaitingForUser
     );
     let mut loaded_steps = BTreeSet::new();
+    let explanation_by_id: BTreeMap<Uuid, &crate::artifacts::ExplanationUsage> = task
+        .metadata
+        .steps
+        .iter()
+        .flat_map(|step| &step.explanation_usage)
+        .map(|record| (record.request_id, record))
+        .collect();
+    let mut attached_explanations = BTreeSet::new();
+    let step_execution_counts: BTreeMap<&str, usize> =
+        task.metadata
+            .step_executions
+            .iter()
+            .fold(BTreeMap::new(), |mut counts, execution| {
+                *counts.entry(execution.step_id.as_str()).or_default() += 1;
+                counts
+            });
+    for execution in &task.metadata.step_executions {
+        projection.executions.entry(execution.sequence).or_default();
+    }
     for (execution, signature) in task
         .metadata
         .step_executions
@@ -561,13 +682,9 @@ fn load_dashboard_task_projection(
         for transcript in &execution.transcripts {
             if let crate::artifacts::TranscriptRequest::Explain { request_id, .. } =
                 transcript.request
-                && let Some(record) = task
-                    .metadata
-                    .steps
-                    .iter()
-                    .flat_map(|step| &step.explanation_usage)
-                    .find(|r| r.request_id == request_id)
+                && let Some(record) = explanation_by_id.get(&request_id).copied()
             {
+                let cost = explanation_cost(record, period);
                 let path = format!(
                     "{}/{}",
                     execution.execution_dir,
@@ -576,8 +693,21 @@ fn load_dashboard_task_projection(
                 projection.transcripts.entry(path).or_default().add(
                     record.usage,
                     &record.request_usage,
-                    explanation_cost(record, period),
+                    cost.clone(),
                 );
+                if attached_explanations.insert(request_id) {
+                    let contribution = task_cost::AttemptUsage::from_cost(
+                        cost,
+                        task_cost::explanation_tokens(record),
+                    );
+                    projection
+                        .executions
+                        .entry(execution.sequence)
+                        .or_default()
+                        .parts
+                        .explanations
+                        .merge(&contribution);
+                }
             }
         }
         // A new execution supersedes the prior attempt even before its audit exists.
@@ -591,6 +721,12 @@ fn load_dashboard_task_projection(
         if invocations.is_empty() {
             continue;
         }
+        projection
+            .executions
+            .entry(execution.sequence)
+            .or_default()
+            .parts
+            .own_audit_loaded = true;
         loaded_steps.insert(execution.step_id.clone());
         let step = projection
             .steps
@@ -644,10 +780,27 @@ fn load_dashboard_task_projection(
                 invocation.role,
                 invocation.started_at,
             );
+            let invocation_usage = task_cost::AttemptUsage::from_cost(
+                cost.clone(),
+                task_cost::invocation_tokens(invocation),
+            );
+            projection
+                .executions
+                .entry(destination.sequence)
+                .or_default()
+                .parts
+                .invocations
+                .insert(
+                    key.clone(),
+                    DashboardInvocationUsage {
+                        running_acp,
+                        usage: invocation_usage,
+                    },
+                );
             let filename = execution.transcripts.iter()
                 .find(|t| matches!(t.request, crate::artifacts::TranscriptRequest::Classification { invocation: index } if index == invocation.invocation_index))
                 .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename());
-            let path = format!("{}/{filename}", destination.execution_dir);
+            let path = format!("{}/{}", destination.execution_dir, filename);
             projection.transcripts.entry(path).or_default().add(
                 invocation.usage,
                 &invocation.request_usage,
@@ -665,6 +818,75 @@ fn load_dashboard_task_projection(
         if let Some(metadata) = task.metadata.step(&execution.step_id) {
             Arc::make_mut(&mut projection.forecast_calls).record(metadata, invocations);
         }
+    }
+    for execution in &task.metadata.step_executions {
+        let execution_projection = projection.executions.entry(execution.sequence).or_default();
+        let parts = &mut execution_projection.parts;
+        if parts.own_audit_loaded || !parts.invocations.is_empty() {
+            continue;
+        }
+        let single = step_execution_counts
+            .get(execution.step_id.as_str())
+            .copied()
+            == Some(1);
+        let attributable = single
+            && execution.transcript_routes.is_empty()
+            && !execution.transcripts.iter().any(|t| {
+                matches!(
+                    t.request,
+                    crate::artifacts::TranscriptRequest::Classification { .. }
+                )
+            });
+        if attributable && let Some(step_metadata) = task.metadata.step(&execution.step_id) {
+            parts.fallback = Some(task_cost::AttemptUsage::from_cost(
+                estimate_step_cost_result_at(step_metadata, period),
+                task_cost::step_attempt_tokens(step_metadata),
+            ));
+        } else {
+            parts.unavailable = true;
+        }
+    }
+    for step_metadata in &task.metadata.steps {
+        if !loaded_steps.contains(&step_metadata.id) {
+            continue;
+        }
+        let executions: Vec<_> = task
+            .metadata
+            .step_executions
+            .iter()
+            .filter(|execution| execution.step_id == step_metadata.id)
+            .collect();
+        for record in &step_metadata.explanation_usage {
+            if attached_explanations.contains(&record.request_id) {
+                continue;
+            }
+            let sequence = if let [execution] = executions.as_slice() {
+                Some(execution.sequence)
+            } else {
+                let mut matching = executions
+                    .iter()
+                    .filter(|execution| execution.attempt == record.origin_index);
+                match (matching.next(), matching.next()) {
+                    (Some(execution), None) => Some(execution.sequence),
+                    _ => None,
+                }
+            };
+            let Some(sequence) = sequence else {
+                continue;
+            };
+            let execution_projection = projection.executions.entry(sequence).or_default();
+            if execution_projection.parts.fallback.is_some() {
+                continue;
+            }
+            let contribution = task_cost::AttemptUsage::from_cost(
+                explanation_cost(record, period),
+                task_cost::explanation_tokens(record),
+            );
+            execution_projection.parts.explanations.merge(&contribution);
+        }
+    }
+    for execution_projection in projection.executions.values_mut() {
+        execution_projection.refresh_usage();
     }
     for step_metadata in &task.metadata.steps {
         let step = projection
@@ -797,9 +1019,102 @@ impl TuiApp {
                 });
             total.merge_invocation(Some(estimate_live_acp_cost(snapshot, period)));
         }
-        if costs != self.live_step_costs {
+        let mut execution_usages = BTreeMap::new();
+        for (task_id, projection) in &self.dashboard_task_projections {
+            if !snapshots.keys().any(|key| key.task == *task_id) {
+                continue;
+            }
+            let recorded: BTreeMap<u32, task_cost::AttemptUsage> = projection
+                .executions
+                .iter()
+                .map(|(sequence, execution)| (*sequence, execution.usage.clone()))
+                .collect();
+            let mut overlaid = BTreeMap::new();
+            for (sequence, execution) in &projection.executions {
+                overlaid.insert(
+                    *sequence,
+                    overlay_execution_usage(
+                        *task_id, *sequence, projection, execution, &snapshots, period,
+                    ),
+                );
+            }
+            if overlaid != recorded {
+                execution_usages.insert(*task_id, overlaid);
+            }
+        }
+        let step_changed = costs != self.live_step_costs;
+        let execution_changed = execution_usages != self.live_execution_usages;
+        if step_changed {
             self.live_step_costs = costs;
+        }
+        if execution_changed {
+            self.live_execution_usages = execution_usages;
+        }
+        if step_changed || execution_changed {
             self.dashboard_frame_cache.clear();
+        }
+        if execution_changed {
+            self.refresh_step_preview_histories();
+        }
+    }
+
+    pub(in crate::tui) fn execution_usage_map(
+        &self,
+        task_id: Uuid,
+    ) -> BTreeMap<u32, task_cost::AttemptUsage> {
+        if let Some(executions) = self.live_execution_usages.get(&task_id) {
+            return executions.clone();
+        }
+        self.dashboard_task_projections
+            .get(&task_id)
+            .map(|projection| {
+                projection
+                    .executions
+                    .iter()
+                    .map(|(sequence, execution)| (*sequence, execution.usage.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn refresh_step_preview_histories(&mut self) {
+        for dialog in &mut self.completion_result_dialogs {
+            if dialog.history.is_none() {
+                continue;
+            }
+            let Some(run) = self
+                .recent_tasks
+                .iter()
+                .find(|run| run.metadata.id == dialog.task_id)
+            else {
+                continue;
+            };
+            let usages = if let Some(executions) = self.live_execution_usages.get(&dialog.task_id) {
+                executions.clone()
+            } else {
+                match self.dashboard_task_projections.get(&dialog.task_id) {
+                    Some(projection) => projection
+                        .executions
+                        .iter()
+                        .map(|(sequence, execution)| (*sequence, execution.usage.clone()))
+                        .collect(),
+                    None => BTreeMap::new(),
+                }
+            };
+            let Some(updated) = model_execution::StepHistory::capture_with_usage(
+                &run.metadata,
+                &dialog.step_id,
+                &usages,
+            ) else {
+                continue;
+            };
+            if let Some(existing) = &dialog.history
+                && existing.rows == updated.rows
+                && existing.markdown == updated.markdown
+            {
+                continue;
+            }
+            dialog.history = Some(Arc::new(updated));
         }
     }
 }
@@ -968,7 +1283,20 @@ impl TuiApp {
                         else {
                             continue;
                         };
-                        if let Some(dialog) = TuiApp::prepare_completion(run) {
+                        let usage = snapshot
+                            .dashboard
+                            .get(&id)
+                            .map(|projection| {
+                                projection
+                                    .executions
+                                    .iter()
+                                    .map(|(sequence, execution)| {
+                                        (*sequence, execution.usage.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(dialog) = TuiApp::prepare_completion_with_usage(run, &usage) {
                             snapshot.completions.insert(id, dialog);
                         }
                         let step = match run.metadata.workflow_id.as_str() {
@@ -1155,6 +1483,7 @@ impl TuiApp {
                     self.dashboard_audit_cache = snapshot.audit_cache.clone();
                     self.dashboard_task_projections = snapshot.dashboard.clone();
                     self.refresh_live_costs();
+                    self.refresh_step_preview_histories();
                     for (tab_id, entries) in &snapshot.tab_output_entries {
                         if let Some(MainTab {
                             kind: MainTabKind::Task(tab),

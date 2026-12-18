@@ -953,7 +953,10 @@ fn narrow_preview_scrolls_and_keeps_both_buttons_inside_popup() {
         app.recent_tasks = vec![run];
         app.open_dashboard_step_output(card, 0);
         let text = render_to_text(&mut app, 28, 12);
-        assert!(text.contains("Review #1"), "{text}");
+        assert!(
+            text.contains("Review") && !text.contains("Review #1"),
+            "{text}"
+        );
         assert!(
             text.contains("[ View Artifacts ]") && text.contains("[ Close ]"),
             "{text}"
@@ -1182,8 +1185,14 @@ fn step_history_handles_missing_results_and_attempts() {
             app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
             let copied = take_test_clipboard_text().unwrap();
             if recorded {
-                assert!(copied.starts_with("| Step #"));
-                assert!(copied.contains("| — | — | — | — | — |"));
+                assert!(copied.starts_with(
+                    "| Step | Status | Cost | Tokens in | Tokens out | Cached | Provider | Model | Effort | Confirmed | Profile | Notes |"
+                ));
+                let row = copied.lines().nth(2).unwrap();
+                assert!(
+                    row.ends_with(" | — | — | — | — | — | — | — | — | — |  |"),
+                    "{copied}"
+                );
                 assert!(copied.contains(" |\n\nResult unavailable."));
             } else {
                 assert!(copied.starts_with("Result unavailable."));
@@ -1278,7 +1287,7 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 let buffer = render_to_buffer(&mut app, 140, 48);
                 let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
                 let text = buffer_area_text(&buffer, hit.text_area);
-                assert!(text.starts_with("Step #"), "{text}");
+                assert!(text.starts_with("Step"), "{text}");
                 assert!(!text.contains("[M]") && !text.contains("Plan #"));
                 let lines: Vec<_> = text.lines().collect();
                 let index = lines.iter().position(|l| l.contains(expected)).unwrap();
@@ -1306,9 +1315,10 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
             let buffer = render_to_buffer(&mut app, 140, 48);
             let (x, y) = (area.y..area.bottom())
                 .find_map(|y| {
-                    buffer_row_text(&buffer, y, area.x, area.width)
-                        .find("Codex")
-                        .map(|column| (area.x + column as u16, y))
+                    let row = buffer_row_text(&buffer, y, area.x, area.width);
+                    let byte = row.find("Codex")?;
+                    let column = unicode_width::UnicodeWidthStr::width(&row[..byte]);
+                    Some((area.x + column as u16, y))
                 })
                 .unwrap();
             for (kind, column) in [
@@ -1461,8 +1471,8 @@ fn model_details_cold_warm_copy_toggle_and_history() {
         for _ in 0..2 {
             let rows = model_execution::history(&run.metadata, false);
             assert_eq!(rows[0].settings.len(), 2);
-            assert_eq!(rows[1].settings[0][5], "—");
-            assert!(rows[2].settings[0][7].contains("Effort ↑ (request only)"));
+            assert_eq!(rows[1].settings[0][9], "—");
+            assert!(rows[2].settings[0][11].contains("Effort ↑ (request only)"));
         }
     }
 }
@@ -1489,7 +1499,7 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
     assert!(!history_view(&app).expanded_folders.contains("history"));
     press(&mut app, KeyCode::Enter);
     let text = render_to_text(&mut app, 180, 60);
-    assert!(text.contains("Plan #1"), "{text}");
+    assert!(text.contains("Plan") && !text.contains("Plan #1"), "{text}");
     assert!(text.contains("Confirmed"));
     press(&mut app, KeyCode::Right);
     assert_eq!(history_view(&app).history.unwrap().selected, 1);
@@ -1519,7 +1529,7 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
         assert!(copied.contains("gpt-6.3-astra"));
         assert!(copied.contains("\n| Plan #2"));
         assert!(copied.starts_with(
-            "| Step # | Status | Provider | Model | Effort | Confirmed | Profile | Notes |"
+            "| Step | Status | Cost | Tokens in | Tokens out | Cached | Provider | Model | Effort | Confirmed | Profile | Notes |"
         ));
         assert!(copied.contains("Inherited from profile"));
         assert!(!copied.contains("Backend") && !copied.contains("Thread default"));
@@ -1727,8 +1737,8 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     );
     let rows = model_execution::history(&run.metadata, false);
     assert_eq!(rows[0].settings.len(), 1);
-    assert!(rows[0].settings[0][7].contains("1 classification"));
-    assert_eq!(rows[1].settings[0][5], "No");
+    assert!(rows[0].settings[0][11].contains("1 classification"));
+    assert_eq!(rows[1].settings[0][9], "No");
     assert!(
         model_execution::details(&run.metadata, plan)
             .unwrap()
@@ -1750,7 +1760,8 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     app.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
     assert!(copied.contains("1 classification"));
-    assert!(copied.contains("Conflict resolution #1"));
+    assert!(copied.contains("Conflict resolution"));
+    assert!(!copied.contains("Conflict resolution #1"));
     assert!(!copied.contains("Model details"));
 }
 
@@ -1884,7 +1895,7 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
         .body;
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
-    assert!(rows[0].settings[0][7].contains("1 classification · 5 explains"));
+    assert!(rows[0].settings[0][11].contains("1 classification · 5 explains"));
     assert!(details.contains("Classification 2 · Failed"));
     assert!(details.contains("Explain 1 · Interrupted\nCodex / billing · Unconfirmed"));
     assert!(
@@ -2099,10 +2110,10 @@ fn history_attempt_settings_evidence_and_markdown() {
     let rows = model_execution::history(&run.metadata, false);
     let settings = &rows[0].settings;
     assert_eq!(settings.len(), 4);
-    assert_eq!(&settings[0][3..6], ["Astra 6.3", "High → Medium", "No"]);
-    assert_eq!(settings[1][5], "Yes");
-    assert_eq!(&settings[2][3..6], ["Astra 6.3 → 5", "Managed", "Yes"]);
-    assert_eq!(&settings[3][4..6], ["High (req)", "Pending"]);
+    assert_eq!(&settings[0][7..10], ["Astra 6.3", "High → Medium", "No"]);
+    assert_eq!(settings[1][9], "Yes");
+    assert_eq!(&settings[2][7..10], ["Astra 6.3 → 5", "Managed", "Yes"]);
+    assert_eq!(&settings[3][8..10], ["High (req)", "Pending"]);
     let md = model_execution::history_markdown(&run.metadata);
     assert_eq!(md.lines().count(), 3);
     assert!(md.contains("No<br>Yes<br>Yes<br>Pending"));
@@ -2132,7 +2143,7 @@ fn opencode_go_models_shorten_in_summaries_and_history_while_details_keep_full_i
     );
     run.metadata.step_executions[0].requests.push(request);
     let rows = model_execution::history(&run.metadata, false);
-    assert_eq!(rows[0].settings[0][3], "gpt-6-luna");
+    assert_eq!(rows[0].settings[0][7], "gpt-6-luna");
     let details =
         model_execution::details(&run.metadata, &run.metadata.step_executions[0]).unwrap();
     assert!(
@@ -2150,6 +2161,487 @@ fn opencode_go_models_shorten_in_summaries_and_history_while_details_keep_full_i
     );
     let md = model_execution::history_markdown(&run.metadata);
     assert!(md.contains("opencode-go/gpt-6-luna"), "{md}");
+}
+
+#[test]
+fn history_attempt_usage_reconciles_and_keeps_numbering_and_markdown() {
+    use crate::artifacts::{
+        AuxiliaryTranscript, RequestUsageRecord, TranscriptRequest, TranscriptStatus,
+    };
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let now = OffsetDateTime::now_utc();
+    let second = run.metadata.record_step_execution_start("plan", 2, now);
+    run.metadata.steps[0].attempts = 2;
+    run.metadata.complete_step_execution(second, now);
+    let mut first_request = recorded_request();
+    first_request.owner = 1;
+    first_request.index = 1;
+    run.metadata.step_executions[0].requests.push(first_request);
+    let mut second_request = recorded_request();
+    second_request.owner = second;
+    second_request.index = 1;
+    second_request.selection.effort = Some("low".into());
+    run.metadata.step_executions[1]
+        .requests
+        .push(second_request);
+    let mut explanation = crate::tui::explain::sample_usage(1, now);
+    explanation.usage = StepUsageMetrics {
+        tokens_written: 25_000,
+        ..Default::default()
+    };
+    run.metadata.steps[0]
+        .explanation_usage
+        .push(explanation.clone());
+    run.metadata.step_executions[0]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request: TranscriptRequest::Explain {
+                number: 1,
+                request_id: explanation.request_id,
+            },
+            status: TranscriptStatus::Completed,
+        });
+    let request = |turn: &str, input, output, cached| RequestUsageRecord {
+        thread_id: Some("thread".into()),
+        turn_id: Some(turn.into()),
+        model: Some("gpt-5.3-codex".into()),
+        service_tier: Some("standard".into()),
+        input_tokens: input,
+        output_tokens: output,
+        cached_input_tokens: cached,
+        cache_write_input_tokens: Some(0),
+        ..Default::default()
+    };
+    let mut main = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 1_000_000,
+            tokens_written: 100,
+            tokens_cached: 50,
+            ..Default::default()
+        },
+    );
+    main.request_usage = vec![request("main", 1_000_000, 100, 50)];
+    let mut classification = dashboard_harness_invocation_audit(
+        "plan_difficulty",
+        2,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 200_000,
+            tokens_written: 20,
+            tokens_cached: 10,
+            ..Default::default()
+        },
+    );
+    classification.request_usage = vec![request("classification", 200_000, 20, 10)];
+    let mut retry = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 500_000,
+            tokens_written: 50,
+            tokens_cached: 5,
+            ..Default::default()
+        },
+    );
+    retry.attempt = 2;
+    retry.request_usage = vec![request("retry", 500_000, 50, 5)];
+    let first_path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[0].execution_dir,
+        "harness-invocations.json",
+    );
+    let second_path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[1].execution_dir,
+        "harness-invocations.json",
+    );
+    write_json(&first_path, &[main, classification]).unwrap();
+    fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+    write_json(&second_path, &[retry]).unwrap();
+    let id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run.clone()];
+    project_fixture_tasks(&mut app);
+    let projection = &app.dashboard_task_projections[&id];
+    let first_usage = &projection.executions[&1].usage;
+    let second_usage = &projection.executions[&second].usage;
+    assert!(!first_usage.unavailable && !second_usage.unavailable);
+    assert_eq!(first_usage.tokens.input.value, Some(1_200_000));
+    assert_eq!(first_usage.tokens.output.value, Some(25_120));
+    assert_eq!(first_usage.tokens.cached.value, Some(60));
+    assert_eq!(second_usage.tokens.input.value, Some(500_000));
+    assert_eq!(second_usage.tokens.output.value, Some(50));
+    assert_eq!(second_usage.tokens.cached.value, Some(5));
+    let expected = first_usage.cost.amount().unwrap() + second_usage.cost.amount().unwrap();
+    let step = &projection.steps["plan"];
+    assert!((step.cost.known_usd - expected).abs() < 1e-9);
+    assert!((projection.cost.known_usd - expected).abs() < 1e-9);
+    let rows =
+        model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].settings[0][0], "Plan #1");
+    assert_eq!(rows[0].settings[0][3], "1.2M");
+    assert_eq!(rows[0].settings[0][4], "25.1k");
+    assert_eq!(rows[0].settings[0][5], "60");
+    assert_eq!(rows[1].settings[0][0], "Plan #2");
+    assert_eq!(rows[1].settings[0][3], "500.0k");
+    let history = model_execution::StepHistory::capture_with_usage(
+        &run.metadata,
+        "plan",
+        &app.execution_usage_map(id),
+    )
+    .unwrap();
+    assert_eq!(history.rows[0].settings[0][0], "Plan #1");
+    assert_eq!(history.rows[1].settings[0][0], "Plan #2");
+    assert!(history.markdown.starts_with(
+        "| Step | Status | Cost | Tokens in | Tokens out | Cached | Provider | Model | Effort | Confirmed | Profile | Notes |"
+    ));
+    assert!(history.markdown.contains("| Plan #1 |"));
+    assert!(history.markdown.contains("1.2M"));
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    app.activate_task_output_index(tab, 0);
+    let frame = render_to_text(&mut app, 300, 40);
+    for header in model_execution::HEADERS {
+        assert!(frame.contains(header), "missing {header}: {frame}");
+    }
+    app.copy_selected_artifact_file(tab);
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.starts_with(
+        "| Step | Status | Cost | Tokens in | Tokens out | Cached | Provider | Model | Effort | Confirmed | Profile | Notes |"
+    ));
+    assert!(copied.contains("| Plan #1 |"));
+    assert!(copied.contains("1.2M"));
+    let first = first_execution_folder(&mut app, tab);
+    app.activate_task_output_index(tab, first);
+    let frame = render_to_text(&mut app, 180, 32);
+    assert!(frame.contains("Attempt cost:"), "{frame}");
+    assert!(frame.contains("Tokens in: 1200000"), "{frame}");
+    assert!(frame.contains("Tokens out: 25120"), "{frame}");
+}
+
+#[test]
+fn routed_conflict_resolution_usage_belongs_to_its_displayed_attempt() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("routed", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![dashboard_priced_step(
+        "review",
+        Some(HarnessKind::FakeCodex),
+        "gpt-5.3-codex",
+        StepUsageMetrics::default(),
+    )];
+    metadata.step_executions.clear();
+    metadata.record_step_execution_start("review", 1, now);
+    let resolver = metadata.record_artifact_execution_start(
+        "review_conflict_resolution",
+        1,
+        Some(HarnessRole::ConflictResolution),
+        None,
+        Vec::new(),
+        now,
+    );
+    let mut main = recorded_request();
+    main.owner = 1;
+    main.index = 1;
+    main.selection.step = "review".into();
+    main.selection.role = Some(HarnessRole::WorkflowReview);
+    metadata.step_executions[0].requests.push(main);
+    let mut conflict = recorded_request();
+    conflict.owner = 1;
+    conflict.index = 2;
+    conflict.selection.step = "review".into();
+    conflict.selection.role = Some(HarnessRole::ConflictResolution);
+    conflict.evidence = None;
+    metadata.step_executions[0].requests.push(conflict);
+    metadata.step_executions[0]
+        .transcript_routes
+        .push((2, resolver));
+    let mut explanation = crate::tui::explain::sample_usage(1, now);
+    explanation.usage = StepUsageMetrics {
+        tokens_written: 25_000,
+        ..Default::default()
+    };
+    metadata.steps[0]
+        .explanation_usage
+        .push(explanation.clone());
+    metadata.step_executions[1]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request: TranscriptRequest::Explain {
+                number: 1,
+                request_id: explanation.request_id,
+            },
+            status: TranscriptStatus::Completed,
+        });
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let mut main_audit = dashboard_harness_invocation_audit(
+        "review",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        },
+    );
+    main_audit.role = Some(HarnessRole::WorkflowReview);
+    let mut conflict_audit = dashboard_harness_invocation_audit(
+        "review_worktree_refresh_conflict_resolution",
+        2,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 2_000_000,
+            ..Default::default()
+        },
+    );
+    conflict_audit.role = Some(HarnessRole::ConflictResolution);
+    let path = crate::artifacts::task_execution_file_path(
+        store.root(),
+        &store.read_metadata().unwrap().step_executions[0].execution_dir,
+        "harness-invocations.json",
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_json(&path, &[main_audit, conflict_audit]).unwrap();
+    let run = RecentTask {
+        metadata: store.read_metadata().unwrap(),
+        task_dir: store.root().to_path_buf(),
+    };
+    let id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run.clone()];
+    project_fixture_tasks(&mut app);
+    let projection = &app.dashboard_task_projections[&id];
+    assert_eq!(
+        projection.executions[&1].usage.tokens.input.value,
+        Some(1_000_000)
+    );
+    assert_eq!(
+        projection.executions[&resolver].usage.tokens.input.value,
+        Some(2_000_000)
+    );
+    assert_eq!(
+        projection.executions[&resolver].usage.tokens.output.value,
+        Some(25_000)
+    );
+    let expected = projection.executions[&1].usage.cost.amount().unwrap()
+        + projection.executions[&resolver]
+            .usage
+            .cost
+            .amount()
+            .unwrap();
+    assert!((projection.steps["review"].cost.known_usd - expected).abs() < 1e-9);
+    let rows =
+        model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].settings[0][0], "Review");
+    assert_eq!(rows[0].settings[0][3], "1.0M");
+    assert_eq!(rows[1].settings[0][0], "Conflict resolution");
+    assert_eq!(rows[1].settings[0][3], "2.0M");
+    assert_eq!(rows[1].settings[0][4], "25.0k");
+}
+
+#[test]
+fn running_attempt_uses_live_usage_then_authoritative_audit() {
+    use crate::acp::live_usage::{InvocationKey, LiveSegment};
+    use crate::artifacts::RequestUsageRecord;
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    run.metadata.status = TaskStatus::Running;
+    run.metadata.step_mut("plan").unwrap().status = StepStatus::Running;
+    run.metadata.step_mut("plan").unwrap().completed_at = None;
+    run.metadata.step_executions[0].completed_at = None;
+    let mut request = recorded_request();
+    request.owner = 1;
+    run.metadata.step_executions[0].requests.push(request);
+    let id = run.metadata.id;
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![run.clone()];
+    project_fixture_tasks(&mut app);
+    let key = InvocationKey {
+        task: id,
+        step: "plan".into(),
+        execution: 1,
+        invocation: 1,
+    };
+    let registration = app.live_acp_usage.register(key, None);
+    registration.handle.lock().prompts.insert(
+        1,
+        vec![LiveSegment {
+            model: Some("Gemini 4 Neon".into()),
+            input_chars: 160_000,
+            output_chars: 40_000,
+            ..Default::default()
+        }],
+    );
+    app.refresh_live_costs();
+    let live_usage = app.execution_usage_map(id)[&1].clone();
+    assert!(
+        live_usage.cost_text().starts_with('≈'),
+        "{}",
+        live_usage.cost_text()
+    );
+    assert_eq!(live_usage.tokens.input.compact_text(), "≈40.0k");
+    assert_eq!(live_usage.tokens.output.compact_text(), "≈10.0k");
+    let rows =
+        model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
+    assert_eq!(rows[0].settings[0][3], "≈40.0k");
+    assert_eq!(rows[0].settings[0][4], "≈10.0k");
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let _ = render_to_text(&mut app, 160, 30);
+    }
+    let mut audit = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 1_000_000,
+            tokens_written: 100,
+            tokens_cached: 50,
+            ..Default::default()
+        },
+    );
+    audit.request_usage = vec![RequestUsageRecord {
+        model: Some("gpt-5.3-codex".into()),
+        service_tier: Some("standard".into()),
+        input_tokens: 1_000_000,
+        output_tokens: 100,
+        cached_input_tokens: 50,
+        cache_write_input_tokens: Some(0),
+        ..Default::default()
+    }];
+    let path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[0].execution_dir,
+        "harness-invocations.json",
+    );
+    write_json(&path, &[audit]).unwrap();
+    project_fixture_tasks(&mut app);
+    app.refresh_live_costs();
+    let recorded = app.execution_usage_map(id)[&1].clone();
+    assert_eq!(recorded.tokens.input.compact_text(), "1.0M");
+    assert_eq!(recorded.tokens.output.compact_text(), "100");
+    assert!(
+        !recorded.cost_text().starts_with('≈'),
+        "{}",
+        recorded.cost_text()
+    );
+    drop(registration);
+}
+
+#[test]
+fn missing_or_corrupt_attempt_audits_and_single_attempt_fallback() {
+    use crate::artifacts::RequestUsageRecord;
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let now = OffsetDateTime::now_utc();
+    let second = run.metadata.record_step_execution_start("plan", 2, now);
+    run.metadata.steps[0].attempts = 2;
+    let mut first_request = recorded_request();
+    first_request.owner = 1;
+    run.metadata.step_executions[0].requests.push(first_request);
+    let mut second_request = recorded_request();
+    second_request.owner = second;
+    run.metadata.step_executions[1]
+        .requests
+        .push(second_request);
+    let audit = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        },
+    );
+    let first_path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[0].execution_dir,
+        "harness-invocations.json",
+    );
+    let second_path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[1].execution_dir,
+        "harness-invocations.json",
+    );
+    write_json(&first_path, &[audit]).unwrap();
+    fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+    fs::write(&second_path, "{").unwrap();
+    let id = run.metadata.id;
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![run.clone()];
+    project_fixture_tasks(&mut app);
+    let projection = &app.dashboard_task_projections[&id];
+    assert!(projection.executions[&1].usage.cost.amount().is_some());
+    assert!(projection.executions[&second].usage.unavailable);
+    assert_eq!(projection.executions[&second].usage.cost_text(), "—");
+    assert_eq!(
+        projection.executions[&second]
+            .usage
+            .tokens
+            .input
+            .compact_text(),
+        "—"
+    );
+    let rows =
+        model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
+    assert_ne!(rows[0].settings[0][2], "—");
+    assert_eq!(rows[1].settings[0][2], "—");
+
+    let (_fallback_temp, fallback_root) = temp_root();
+    let (mut fallback, _) =
+        single_artifact_recent_task(&fallback_root, "plan", "plan.md", "Original");
+    fallback.metadata.step_executions[0]
+        .requests
+        .push(recorded_request());
+    let mut audit = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "Gemini 4 Neon",
+        StepUsageMetrics {
+            tokens_read: 40_000,
+            ..Default::default()
+        },
+    );
+    audit.harness = HarnessKind::Antigravity;
+    audit.actual.as_mut().unwrap().provider = Some("antigravity".into());
+    audit.request_usage = vec![RequestUsageRecord {
+        provider: Some("antigravity".into()),
+        model: Some("Gemini 4 Neon".into()),
+        input_tokens: 40_000,
+        output_tokens: 0,
+        cache_write_input_tokens: Some(0),
+        incomplete_reasons: vec!["request_boundaries_unknown".into()],
+        ..Default::default()
+    }];
+    fallback.metadata.steps[0].usage = audit.usage;
+    fallback.metadata.steps[0].request_usage = audit.request_usage.clone();
+    fallback.metadata.steps[0].latest_harness_invocation = Some((&audit).into());
+    let id = fallback.metadata.id;
+    let mut app = test_app(fallback_root);
+    app.recent_tasks = vec![fallback.clone()];
+    project_fixture_tasks(&mut app);
+    let usage = &app.dashboard_task_projections[&id].executions[&1].usage;
+    assert!(!usage.unavailable);
+    assert!(usage.cost_text().starts_with('~'), "{}", usage.cost_text());
+    assert_eq!(usage.tokens.input.compact_text(), "40.0k");
+    assert_eq!(usage.tokens.output.compact_text(), "0");
+    assert_eq!(usage.tokens.cached.compact_text(), "0");
 }
 
 #[test]
@@ -2173,7 +2665,7 @@ fn opencode_go_label_collisions_keep_requested_confirmed_comparisons_accurate() 
     );
     run.metadata.step_executions[0].requests.push(request);
     let rows = model_execution::history(&run.metadata, false);
-    assert_eq!(rows[0].settings[0][3], "glm-5.4 → opencode-go/glm-5.4");
+    assert_eq!(rows[0].settings[0][7], "glm-5.4 → opencode-go/glm-5.4");
     let details =
         model_execution::details(&run.metadata, &run.metadata.step_executions[0]).unwrap();
     assert!(

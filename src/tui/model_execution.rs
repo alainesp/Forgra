@@ -618,9 +618,13 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
     }
     changes
 }
-pub(super) const HEADERS: [&str; 8] = [
-    "Step #",
+pub(super) const HEADERS: [&str; 12] = [
+    "Step",
     "Status",
+    "Cost",
+    "Tokens in",
+    "Tokens out",
+    "Cached",
     "Provider",
     "Model",
     "Effort",
@@ -628,8 +632,8 @@ pub(super) const HEADERS: [&str; 8] = [
     "Profile",
     "Notes",
 ];
-pub(super) type Cells = [String; 8];
-#[derive(Debug, Clone)]
+pub(super) type Cells = [String; 12];
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct HistoryRow {
     pub sequence: u32,
     pub settings: Vec<Cells>,
@@ -700,8 +704,17 @@ fn transition(want: String, got: Option<&str>) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn history(meta: &TaskMetadata, full: bool) -> Vec<HistoryRow> {
-    history_rows(meta, full, None)
+    history_with_usage(meta, full, &std::collections::BTreeMap::new())
+}
+
+pub(super) fn history_with_usage(
+    meta: &TaskMetadata,
+    full: bool,
+    usage: &std::collections::BTreeMap<u32, super::task_cost::AttemptUsage>,
+) -> Vec<HistoryRow> {
+    history_rows(meta, full, None, usage)
 }
 
 #[derive(Debug, Clone)]
@@ -711,9 +724,18 @@ pub(super) struct StepHistory {
 }
 
 impl StepHistory {
+    #[allow(dead_code)]
     pub(super) fn capture(meta: &TaskMetadata, step: &str) -> Option<Self> {
+        Self::capture_with_usage(meta, step, &std::collections::BTreeMap::new())
+    }
+
+    pub(super) fn capture_with_usage(
+        meta: &TaskMetadata,
+        step: &str,
+        usage: &std::collections::BTreeMap<u32, super::task_cost::AttemptUsage>,
+    ) -> Option<Self> {
         let ordered = |full| {
-            let mut rows = history_rows(meta, full, Some(step));
+            let mut rows = history_rows(meta, full, Some(step), usage);
             rows.sort_by_key(|row| row.sequence);
             rows
         };
@@ -728,7 +750,12 @@ impl StepHistory {
     }
 }
 
-fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<HistoryRow> {
+fn history_rows(
+    meta: &TaskMetadata,
+    full: bool,
+    step: Option<&str>,
+    usage: &std::collections::BTreeMap<u32, super::task_cost::AttemptUsage>,
+) -> Vec<HistoryRow> {
     let ids: Vec<_> = meta
         .step_executions
         .iter()
@@ -743,6 +770,11 @@ fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<Hist
         .collect();
     let labels = model_labels(ids.iter().copied());
     let labels: std::collections::HashMap<_, _> = ids.into_iter().zip(labels).collect();
+    let mut attempt_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for e in attempts(meta) {
+        *attempt_counts.entry(e.step_id.as_str()).or_default() += 1;
+    }
     attempts(meta)
         .filter(|e| step.is_none_or(|id| e.step_id == id))
         .map(|e| {
@@ -794,16 +826,13 @@ fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<Hist
                 } else {
                     "No"
                 };
-                let cells = [
-                    String::new(),
-                    String::new(),
-                    transition(provider, actual_provider.as_deref()),
-                    model,
-                    effort,
-                    confirmation.into(),
-                    profile_label(s).into(),
-                    selection_notes(r, full).join(" · "),
-                ];
+                let mut cells = std::array::from_fn(|_| String::new());
+                cells[6] = transition(provider, actual_provider.as_deref());
+                cells[7] = model;
+                cells[8] = effort;
+                cells[9] = confirmation.into();
+                cells[10] = profile_label(s).into();
+                cells[11] = selection_notes(r, full).join(" · ");
                 if !settings.contains(&cells) {
                     settings.push(cells);
                 }
@@ -822,7 +851,7 @@ fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<Hist
                 status(meta, e, r)
             } else {
                 settings.push(std::array::from_fn(|i| {
-                    if i == 7 { String::new() } else { "—".into() }
+                    if i == 11 { String::new() } else { "—".into() }
                 }));
                 e.outcome.map_or_else(|| "—".into(), |v| format!("{v:?}"))
             };
@@ -843,13 +872,31 @@ fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<Hist
                 }
             }
             let first = &mut settings[0];
-            first[0] = format!("{name} #{}", e.attempt);
+            let count = attempt_counts.get(e.step_id.as_str()).copied().unwrap_or(1);
+            first[0] = if count > 1 || e.attempt != 1 {
+                format!("{name} #{}", e.attempt)
+            } else {
+                name
+            };
             first[1] = outcome;
+            let (cost, tokens_in, tokens_out, cached) = match usage.get(&e.sequence) {
+                Some(usage) => (
+                    usage.cost_text(),
+                    usage.tokens_in_compact(),
+                    usage.tokens_out_compact(),
+                    usage.cached_compact(),
+                ),
+                None => ("—".into(), "—".into(), "—".into(), "—".into()),
+            };
+            first[2] = cost;
+            first[3] = tokens_in;
+            first[4] = tokens_out;
+            first[5] = cached;
             for note in notes {
-                if !first[7].is_empty() {
-                    first[7].push_str(" · ");
+                if !first[11].is_empty() {
+                    first[11].push_str(" · ");
                 }
-                first[7].push_str(&note);
+                first[11].push_str(&note);
             }
             HistoryRow {
                 sequence: e.sequence,
@@ -859,8 +906,16 @@ fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<Hist
         .collect()
 }
 
+#[allow(dead_code)]
 pub(super) fn history_markdown(meta: &TaskMetadata) -> String {
-    format_history(history(meta, true))
+    history_markdown_with_usage(meta, &std::collections::BTreeMap::new())
+}
+
+pub(super) fn history_markdown_with_usage(
+    meta: &TaskMetadata,
+    usage: &std::collections::BTreeMap<u32, super::task_cost::AttemptUsage>,
+) -> String {
+    format_history(history_with_usage(meta, true, usage))
 }
 
 fn format_history(rows: Vec<HistoryRow>) -> String {
@@ -877,10 +932,10 @@ fn format_history(rows: Vec<HistoryRow>) -> String {
     let mut result = format!(
         "| {} |\n| {} |",
         HEADERS.join(" | "),
-        ["---"; 8].join(" | ")
+        ["---"; 12].join(" | ")
     );
     for row in rows {
-        let cells: [String; 8] = std::array::from_fn(|i| {
+        let cells: [String; 12] = std::array::from_fn(|i| {
             let mut values = row
                 .settings
                 .iter()

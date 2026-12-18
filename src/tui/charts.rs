@@ -2217,14 +2217,7 @@ fn format_tilde_usd(usd: f64) -> String {
 }
 
 fn format_chart_cost(usd: f64, incomplete: bool, partial: bool) -> String {
-    let mut text = format_usd_estimate(usd);
-    if incomplete {
-        text.insert(0, '~');
-    }
-    if partial {
-        text.push('+');
-    }
-    text
+    super::task_cost::format_cost(usd, false, incomplete, partial)
 }
 
 fn uncached_read_tokens(usage: StepUsageMetrics) -> u64 {
@@ -2246,15 +2239,7 @@ fn token_mix_values(usage: StepUsageMetrics) -> (u64, u64, u64) {
     )
 }
 
-pub(super) fn format_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.1}M", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
-}
+pub(super) use super::task_cost::format_tokens;
 
 fn format_duration_ms(ms: u64) -> String {
     let seconds = ms / 1_000;

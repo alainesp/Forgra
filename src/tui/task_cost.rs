@@ -122,6 +122,10 @@ impl UsageCostResult {
         }
     }
 
+    fn merge_result(&mut self, other: &Self) {
+        self.merge(other.clone());
+    }
+
     pub(in crate::tui) fn amount(&self) -> Option<f64> {
         (self.priced_requests > 0).then_some(self.amount_usd)
     }
@@ -179,6 +183,370 @@ pub(in crate::tui) fn format_cost(
         text.push('+');
     }
     text
+}
+
+pub(in crate::tui) fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) struct TokenCount {
+    pub(in crate::tui) value: Option<u64>,
+    pub(in crate::tui) incomplete: bool,
+    pub(in crate::tui) estimated: bool,
+}
+
+impl TokenCount {
+    pub(in crate::tui) fn recorded(value: u64) -> Self {
+        Self {
+            value: Some(value),
+            incomplete: false,
+            estimated: false,
+        }
+    }
+
+    pub(in crate::tui) fn estimated(value: u64) -> Self {
+        Self {
+            value: Some(value),
+            incomplete: false,
+            estimated: true,
+        }
+    }
+
+    pub(in crate::tui) fn available(&self) -> bool {
+        self.value.is_some()
+    }
+
+    fn combine(self, other: Self) -> Self {
+        let value = match (self.value, other.value) {
+            (None, None) => None,
+            (left, right) => Some(
+                left.unwrap_or_default()
+                    .saturating_add(right.unwrap_or_default()),
+            ),
+        };
+        let incomplete = value.is_some()
+            && (self.incomplete
+                || other.incomplete
+                || (self.value.is_some() != other.value.is_some()));
+        let estimated = value.is_some() && (self.estimated || other.estimated);
+        Self {
+            value,
+            incomplete,
+            estimated,
+        }
+    }
+
+    pub(in crate::tui) fn exact_text(&self) -> String {
+        if !self.available() {
+            return "—".into();
+        }
+        let mut text = self.value.unwrap_or_default().to_string();
+        if self.estimated {
+            text.insert(0, '≈');
+        }
+        if self.incomplete {
+            text.push('+');
+        }
+        text
+    }
+
+    pub(in crate::tui) fn compact_text(&self) -> String {
+        if !self.available() {
+            return "—".into();
+        }
+        let mut text = format_tokens(self.value.unwrap_or_default());
+        if self.estimated {
+            text.insert(0, '≈');
+        }
+        if self.incomplete {
+            text.push('+');
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) struct UsageTokens {
+    pub(in crate::tui) input: TokenCount,
+    pub(in crate::tui) output: TokenCount,
+    pub(in crate::tui) cached: TokenCount,
+}
+
+impl UsageTokens {
+    pub(in crate::tui) fn merge(&mut self, other: &Self) {
+        self.input = self.input.combine(other.input);
+        self.output = self.output.combine(other.output);
+        self.cached = self.cached.combine(other.cached);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::tui) struct AttemptUsage {
+    pub(in crate::tui) tokens: UsageTokens,
+    pub(in crate::tui) cost: UsageCostResult,
+    pub(in crate::tui) unavailable: bool,
+}
+
+impl AttemptUsage {
+    pub(in crate::tui) fn from_cost(cost: Option<UsageCostResult>, tokens: UsageTokens) -> Self {
+        let mut usage = Self {
+            tokens,
+            ..Self::default()
+        };
+        usage.cost.merge_invocation(cost);
+        usage
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tokens.input.value.is_none()
+            && self.tokens.output.value.is_none()
+            && self.tokens.cached.value.is_none()
+            && self.cost == UsageCostResult::default()
+            && !self.unavailable
+    }
+
+    pub(in crate::tui) fn merge(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        self.tokens.merge(&other.tokens);
+        self.cost.merge_result(&other.cost);
+        self.unavailable |= other.unavailable;
+    }
+
+    pub(in crate::tui) fn cost_text(&self) -> String {
+        if !self.available() {
+            return "—".into();
+        }
+        self.cost.text().unwrap_or_else(|| "—".into())
+    }
+
+    pub(in crate::tui) fn tokens_in_compact(&self) -> String {
+        if self.available() {
+            self.tokens.input.compact_text()
+        } else {
+            "—".into()
+        }
+    }
+
+    pub(in crate::tui) fn tokens_out_compact(&self) -> String {
+        if self.available() {
+            self.tokens.output.compact_text()
+        } else {
+            "—".into()
+        }
+    }
+
+    pub(in crate::tui) fn cached_compact(&self) -> String {
+        if self.available() {
+            self.tokens.cached.compact_text()
+        } else {
+            "—".into()
+        }
+    }
+
+    pub(in crate::tui) fn tokens_in_exact(&self) -> String {
+        if self.available() {
+            self.tokens.input.exact_text()
+        } else {
+            "—".into()
+        }
+    }
+
+    pub(in crate::tui) fn tokens_out_exact(&self) -> String {
+        if self.available() {
+            self.tokens.output.exact_text()
+        } else {
+            "—".into()
+        }
+    }
+
+    pub(in crate::tui) fn cached_exact(&self) -> String {
+        if self.available() {
+            self.tokens.cached.exact_text()
+        } else {
+            "—".into()
+        }
+    }
+
+    pub(in crate::tui) fn available(&self) -> bool {
+        !self.unavailable
+    }
+}
+
+fn request_token_missing(record: &RequestUsageRecord, reason: &str) -> bool {
+    record
+        .incomplete_reasons
+        .iter()
+        .any(|value| value == reason)
+}
+
+pub(super) fn usage_tokens(usage: StepUsageMetrics, records: &[RequestUsageRecord]) -> UsageTokens {
+    if records.is_empty() {
+        if !token_usage_present(usage) {
+            return UsageTokens::default();
+        }
+        return UsageTokens {
+            input: TokenCount::recorded(usage.tokens_read),
+            output: TokenCount::recorded(usage.tokens_written),
+            cached: TokenCount::recorded(usage.tokens_cached),
+        };
+    }
+    let (mut input, mut output, mut cached) = (0_u64, 0_u64, 0_u64);
+    let (mut any_input, mut any_output, mut any_cached) = (false, false, false);
+    let (mut missing_input, mut missing_output, mut missing_cached) = (false, false, false);
+    for record in records {
+        let input_missing = request_token_missing(record, "input_tokens_missing");
+        if input_missing {
+            missing_input = true;
+        } else {
+            any_input = true;
+            input = input.saturating_add(record.input_tokens);
+        }
+        let output_missing = request_token_missing(record, "output_tokens_missing");
+        if output_missing {
+            missing_output = true;
+        } else {
+            any_output = true;
+            output = output.saturating_add(record.output_tokens);
+        }
+        let cached_missing = request_token_missing(record, "cached_input_tokens_missing")
+            || (input_missing && record.cached_input_tokens == 0);
+        if cached_missing {
+            missing_cached = true;
+        } else {
+            any_cached = true;
+            cached = cached.saturating_add(record.cached_input_tokens);
+        }
+    }
+    let has_usage = token_usage_present(usage);
+    if has_usage {
+        if usage.tokens_read > 0 && input < usage.tokens_read {
+            input = usage.tokens_read;
+            any_input = true;
+        }
+        if usage.tokens_written > 0 && output < usage.tokens_written {
+            output = usage.tokens_written;
+            any_output = true;
+        }
+        if usage.tokens_cached > 0 && cached < usage.tokens_cached {
+            cached = usage.tokens_cached;
+            any_cached = true;
+        }
+    }
+    let metric = |present: bool, value: u64, missing: bool| {
+        if present {
+            TokenCount {
+                value: Some(value),
+                incomplete: missing,
+                estimated: false,
+            }
+        } else {
+            TokenCount::default()
+        }
+    };
+    UsageTokens {
+        input: metric(any_input, input, missing_input),
+        output: metric(any_output, output, missing_output),
+        cached: metric(any_cached, cached, missing_cached),
+    }
+}
+
+pub(super) fn invocation_tokens(invocation: &HarnessInvocationAudit) -> UsageTokens {
+    usage_tokens(invocation.usage, &invocation.request_usage)
+}
+
+pub(super) fn explanation_tokens(record: &crate::artifacts::ExplanationUsage) -> UsageTokens {
+    usage_tokens(record.usage, &record.request_usage)
+}
+
+pub(super) fn step_attempt_tokens(step: &StepTaskMetadata) -> UsageTokens {
+    let request_usage = step_request_usage(step);
+    let mut tokens = if !request_usage.is_empty() {
+        usage_tokens(step.usage, request_usage)
+    } else if token_usage_present(step.usage) {
+        usage_tokens(step.usage, &[])
+    } else if let Some(invocation) = &step.latest_harness_invocation {
+        usage_tokens(invocation.usage, &invocation.request_usage)
+    } else {
+        UsageTokens::default()
+    };
+    for record in &step.explanation_usage {
+        tokens.merge(&explanation_tokens(record));
+    }
+    tokens
+}
+
+fn live_token(reported: Option<u64>, chars: u64, covered: &mut bool) -> TokenCount {
+    if let Some(tokens) = reported {
+        *covered = true;
+        TokenCount::recorded(tokens)
+    } else if *covered {
+        TokenCount::recorded(0)
+    } else {
+        TokenCount::estimated(chars.div_ceil(4))
+    }
+}
+
+pub(in crate::tui) fn estimate_live_acp_tokens(
+    snapshot: &crate::acp::live_usage::LiveUsage,
+) -> UsageTokens {
+    let mut total: Option<UsageTokens> = None;
+    for segments in snapshot.prompts.values() {
+        let mut input_covered = false;
+        let mut output_covered = false;
+        for segment in segments.iter().rev() {
+            let input = live_token(
+                segment.input_tokens,
+                segment.input_chars,
+                &mut input_covered,
+            );
+            let output = live_token(
+                segment.output_tokens,
+                segment.output_chars,
+                &mut output_covered,
+            );
+            let cached = if segment.cached_input_tokens > 0
+                || segment.input_tokens.is_some()
+                || segment.output_tokens.is_some()
+            {
+                TokenCount::recorded(segment.cached_input_tokens)
+            } else {
+                TokenCount::default()
+            };
+            let component = UsageTokens {
+                input,
+                output,
+                cached,
+            };
+            match &mut total {
+                Some(total) => total.merge(&component),
+                None => total = Some(component),
+            }
+        }
+    }
+    total.unwrap_or_default()
+}
+
+pub(in crate::tui) fn estimate_live_acp_usage(
+    snapshot: &crate::acp::live_usage::LiveUsage,
+    period: PricingPeriod,
+) -> AttemptUsage {
+    AttemptUsage::from_cost(
+        Some(estimate_live_acp_cost(snapshot, period)),
+        estimate_live_acp_tokens(snapshot),
+    )
 }
 
 fn live_tokens(reported: Option<u64>, chars: u64, covered: &mut bool) -> u64 {
@@ -1099,6 +1467,7 @@ mod tests {
     use super::*;
     use crate::artifacts::{HarnessInvocationStatus, StepHarnessInvocationSummary, StepStatus};
     use crate::workflows::types::{HarnessRole, StepMode};
+    use camino::Utf8PathBuf;
     use time::OffsetDateTime;
 
     fn step(
@@ -2408,5 +2777,149 @@ mod tests {
         .unwrap();
         assert_eq!(result.text().as_deref(), Some("$0.42"));
         assert!(result.reported_usd);
+    }
+
+    #[test]
+    fn attempt_tokens_distinguish_zero_missing_partial_and_estimated_values() {
+        let recorded = usage_tokens(
+            StepUsageMetrics::default(),
+            &[RequestUsageRecord {
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(recorded.input.compact_text(), "0");
+        assert_eq!(recorded.output.compact_text(), "0");
+        assert_eq!(recorded.cached.compact_text(), "0");
+        assert!(!recorded.input.incomplete);
+
+        let missing = usage_tokens(
+            StepUsageMetrics::default(),
+            &[RequestUsageRecord {
+                incomplete_reasons: vec![
+                    "input_tokens_missing".into(),
+                    "output_tokens_missing".into(),
+                ],
+                ..Default::default()
+            }],
+        );
+        assert_eq!(missing.input.compact_text(), "—");
+        assert_eq!(missing.output.compact_text(), "—");
+        assert_eq!(missing.cached.compact_text(), "—");
+
+        let partial = usage_tokens(
+            StepUsageMetrics {
+                tokens_read: 1_000,
+                tokens_written: 500,
+                ..Default::default()
+            },
+            &[
+                RequestUsageRecord {
+                    input_tokens: 1_000,
+                    output_tokens: 500,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: Some(0),
+                    ..Default::default()
+                },
+                RequestUsageRecord {
+                    incomplete_reasons: vec![
+                        "input_tokens_missing".into(),
+                        "output_tokens_missing".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(partial.input.compact_text(), "1.0k+");
+        assert_eq!(partial.output.compact_text(), "500+");
+
+        let audit = HarnessInvocationAudit {
+            selection: None,
+            step_id: "plan".into(),
+            invocation_index: 1,
+            attempt: 1,
+            harness: HarnessKind::Antigravity,
+            role: None,
+            mode: StepMode::ReadOnly,
+            cwd: Utf8PathBuf::from("."),
+            requested_model: Some("gemini-4-neon".into()),
+            requested_effort: None,
+            requested_service_tier: None,
+            requested_sandbox: None,
+            requested_approval: None,
+            image_attachments: Vec::new(),
+            started_at: OffsetDateTime::UNIX_EPOCH,
+            completed_at: Some(OffsetDateTime::UNIX_EPOCH),
+            status: HarnessInvocationStatus::Completed,
+            error: None,
+            actual: Some(crate::artifacts::HarnessInvocationActual {
+                provider: Some("antigravity".into()),
+                model: Some("gemini-4-neon".into()),
+                ..Default::default()
+            }),
+            usage: StepUsageMetrics::default(),
+            request_usage: vec![RequestUsageRecord {
+                provider: Some("antigravity".into()),
+                model: Some("gemini-4-neon".into()),
+                reported_turn_usd: serde_json::Number::from_f64(0.20),
+                incomplete_reasons: vec![
+                    "input_tokens_missing".into(),
+                    "output_tokens_missing".into(),
+                ],
+                ..Default::default()
+            }],
+            idle_recoveries: 0,
+            idle_recovery_notes: Vec::new(),
+        };
+        let reported = AttemptUsage::from_cost(
+            estimate_harness_invocations_cost_result(
+                std::slice::from_ref(&audit),
+                PricingPeriod::Verified,
+            ),
+            invocation_tokens(&audit),
+        );
+        assert_eq!(reported.cost_text(), "$0.20");
+        assert_eq!(reported.tokens.input.compact_text(), "—");
+
+        let mut unpriced = audit.clone();
+        unpriced.actual.as_mut().unwrap().model = Some("future-model".into());
+        unpriced.request_usage[0].model = Some("future-model".into());
+        unpriced.request_usage[0].reported_turn_usd = None;
+        unpriced.request_usage[0].incomplete_reasons.clear();
+        unpriced.request_usage[0].input_tokens = 100_000;
+        let unpriced = AttemptUsage::from_cost(
+            estimate_harness_invocations_cost_result(
+                std::slice::from_ref(&unpriced),
+                PricingPeriod::Verified,
+            ),
+            invocation_tokens(&unpriced),
+        );
+        assert_eq!(unpriced.cost_text(), "—");
+        assert_eq!(unpriced.tokens.input.compact_text(), "100.0k");
+        assert_eq!(unpriced.tokens.input.exact_text(), "100000");
+
+        let live = estimate_live_acp_usage(
+            &crate::acp::live_usage::LiveUsage {
+                prompts: [(
+                    1,
+                    vec![crate::acp::live_usage::LiveSegment {
+                        model: Some("Gemini 4 Neon".into()),
+                        input_chars: 160_000,
+                        output_chars: 40_000,
+                        ..Default::default()
+                    }],
+                )]
+                .into(),
+                ..Default::default()
+            },
+            PricingPeriod::Verified,
+        );
+        assert!(live.cost_text().starts_with('≈'), "{}", live.cost_text());
+        assert_eq!(live.tokens.input.compact_text(), "≈40.0k");
+        assert_eq!(live.tokens.output.compact_text(), "≈10.0k");
+        assert_eq!(live.tokens.cached.compact_text(), "—");
     }
 }

@@ -3794,7 +3794,7 @@ fn task_output_and_cost_views_price_saved_gpt_63_astra_usage() {
     let bands = estimate_candidate_task_cost_bands(&history, &candidate, OffsetDateTime::now_utc());
     assert_eq!(bands[0].band.mean_usd, 0.80);
     let frame = render_first_step_folder(&mut app, metadata.id);
-    assert!(frame.contains("Step cost: $0.80"), "{frame}");
+    assert!(frame.contains("Attempt cost: $0.80"), "{frame}");
 }
 
 #[test]

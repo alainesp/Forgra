@@ -210,74 +210,50 @@ pub(super) fn execution_cost_details(
     run: &RecentTask,
     execution: &crate::artifacts::StepExecutionRecord,
 ) -> Option<String> {
-    let id = run.metadata.id;
-    if app.ask_for_task(id).is_some() {
-        let step = run.metadata.step("ask")?;
-        let mut cost = UsageCostResult::default();
-        cost.merge_invocation(estimate_step_cost_result(step));
-        let mut usage = step_token_usage(step).unwrap_or_default();
-        for chat in app.asks_for_task(id) {
-            for turn in chat.turns.iter().filter(|t| !t.status.is_pending()) {
-                cost.merge_invocation(estimate_interactive_turn_cost(
-                    chat,
-                    turn,
-                    PricingPeriod::current(),
-                ));
-                usage.saturating_add_assign(turn_tokens(turn));
-            }
-        }
+    let usages = app.execution_usage_map(run.metadata.id);
+    let usage = usages.get(&execution.sequence).cloned().unwrap_or_default();
+    let mut details = attempt_cost_details(&usage);
+    if app.ask_for_task(run.metadata.id).is_some() {
         let elapsed = crate::tui::dashboard::ask_elapsed_text(app, run, OffsetDateTime::now_utc());
-        return Some(format!(
-            "{}\nActive time: {elapsed}\nTokens read: {}  written: {}  cached: {}",
-            step_cost_result_details(&cost),
-            usage.tokens_read,
-            usage.tokens_written,
-            usage.tokens_cached
-        ));
+        details.push_str(&format!("\nActive time: {elapsed}"));
     }
-    app.live_step_costs
-        .get(&id)
-        .and_then(|steps| steps.get(&execution.step_id))
-        .map(step_cost_result_details)
-        .or_else(|| {
-            run.metadata
-                .step(&execution.step_id)
-                .and_then(step_cost_details)
-        })
+    Some(details)
 }
 
-fn step_cost_details(step: &crate::artifacts::StepTaskMetadata) -> Option<String> {
-    estimate_step_cost_result(step)
-        .as_ref()
-        .map(step_cost_result_details)
-}
-
-fn step_cost_result_details(cost: &UsageCostResult) -> String {
-    let mut lines = vec![format!(
-        "Step cost: {}",
-        cost.text().unwrap_or_else(|| "$--".into())
-    )];
-    lines.extend(cost.price_sources().into_iter().map(str::to_owned));
-    let reasons: Vec<_> = cost
-        .incomplete_reasons
-        .iter()
-        .filter(|reason| {
-            !matches!(
-                reason.as_str(),
-                "google_api_equivalent" | "anthropic_api_equivalent" | "requested_model_assumed"
-            )
-        })
-        .cloned()
-        .collect();
-    if !reasons.is_empty() {
-        lines.push(format!("cost estimate incomplete: {}", reasons.join(", ")));
+fn attempt_cost_details(usage: &task_cost::AttemptUsage) -> String {
+    let mut lines = vec![format!("Attempt cost: {}", usage.cost_text())];
+    if !usage.unavailable {
+        let cost = &usage.cost;
+        lines.extend(cost.price_sources().into_iter().map(str::to_owned));
+        let reasons: Vec<_> = cost
+            .incomplete_reasons
+            .iter()
+            .filter(|reason| {
+                !matches!(
+                    reason.as_str(),
+                    "google_api_equivalent"
+                        | "anthropic_api_equivalent"
+                        | "requested_model_assumed"
+                )
+            })
+            .cloned()
+            .collect();
+        if !reasons.is_empty() {
+            lines.push(format!("cost estimate incomplete: {}", reasons.join(", ")));
+        }
+        if !cost.unpriced_usage.is_empty() {
+            lines.push(format!(
+                "unpriced usage: {}",
+                usage_summary_label(cost.unpriced_usage)
+            ));
+        }
     }
-    if !cost.unpriced_usage.is_empty() {
-        lines.push(format!(
-            "unpriced usage: {}",
-            usage_summary_label(cost.unpriced_usage)
-        ));
-    }
+    lines.push(format!(
+        "Tokens in: {}  Tokens out: {}  Cached: {}",
+        usage.tokens_in_exact(),
+        usage.tokens_out_exact(),
+        usage.cached_exact()
+    ));
     lines.join("\n")
 }
 

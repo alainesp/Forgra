@@ -2653,11 +2653,13 @@ impl TuiApp {
             && step.status == crate::artifacts::StepStatus::Completed
         {
             let execution = run.metadata.latest_step_execution(&step_id);
-            let dialog = CompletionResultDialog::for_step(
+            let usage = self.execution_usage_map(run.metadata.id);
+            let dialog = CompletionResultDialog::for_step_with_usage(
                 run,
                 &step_id,
                 execution,
                 Some(TaskCardDialogOwner { scope, selection }),
+                &usage,
             );
             self.show_step_preview(dialog);
         } else {

@@ -1086,12 +1086,10 @@ fn model_details_cold_warm_copy_toggle_and_history() {
         );
         let _guard = crate::tui::guarded_fs::forbid_io();
         for _ in 0..2 {
-            let rows: Vec<_> = model_execution::attempts(&run.metadata)
-                .map(|e| model_execution::row(&run.metadata, e))
-                .collect();
-            assert!(rows[0].0.contains("Varied"));
-            assert!(rows[1].0.contains("Details unavailable"));
-            assert_eq!(rows[2].1, ["High ↑ Profile (request only)"]);
+            let rows = model_execution::history(&run.metadata, false);
+            assert_eq!(rows[0].settings.len(), 2);
+            assert_eq!(rows[1].settings[0][5], "—");
+            assert!(rows[2].settings[0][7].contains("Effort ↑ (request only)"));
         }
     }
 }
@@ -1119,22 +1117,22 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
     press(&mut app, KeyCode::Enter);
     let text = render_to_text(&mut app, 180, 60);
     assert!(text.contains("Plan #1"), "{text}");
-    assert!(text.contains("Model details"));
+    assert!(text.contains("Confirmed"));
     press(&mut app, KeyCode::Right);
     assert_eq!(history_view(&app).history.unwrap().selected, 1);
     app.recent_tasks[0]
         .metadata
         .record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
     let text = render_to_text(&mut app, 180, 60);
-    assert!(text.contains("Attempt 1"), "{text}");
+    assert!(text.contains("Plan #1"), "{text}");
     let (tx, _rx) = mpsc::unbounded_channel();
     app.runtime_tx = Some(tx);
     let _guard = crate::tui::guarded_fs::forbid_io();
     for icons in [IconMode::Ascii, IconMode::Unicode] {
         app.icon_mode = icons;
         let text = render_to_text(&mut app, 180, 60);
-        assert!(text.contains("Attempt 1"));
-        assert_eq!(text.matches("Details unavailable").count(), 1, "{text}");
+        assert!(text.contains("Plan #1"));
+        assert_eq!(text.matches("Plan #2").count(), 1, "{text}");
         let hit = main_hit(&app, |kind| {
             matches!(kind, MainContentHitKind::HistoryHeading(2))
         })
@@ -1146,8 +1144,12 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
         press(&mut app, KeyCode::Char('c'));
         let copied = take_test_clipboard_text().unwrap();
         assert!(copied.contains("gpt-6.3-astra"));
-        assert!(copied.contains("\n\nPlan #2"));
-        assert_eq!(copied.matches("Details unavailable").count(), 1);
+        assert!(copied.contains("\n| Plan #2"));
+        assert!(copied.starts_with(
+            "| Step # | Status | Provider | Model | Effort | Confirmed | Profile | Notes |"
+        ));
+        assert!(copied.contains("Inherited from profile"));
+        assert!(!copied.contains("Backend") && !copied.contains("Thread default"));
         let copy = task_output_action_hit(&app, TaskOutputAction::CopySelectedArtifactFile);
         assert!(copy.enabled);
         app.handle_mouse_event(mouse(
@@ -1198,7 +1200,7 @@ fn history_attempt_live_fallback_keeps_transcript_default_and_accepts_clicks() {
         row.area.x,
         row.area.y,
     ));
-    assert!(render_to_text(&mut app, 150, 30).contains("Model details"));
+    assert!(render_to_text(&mut app, 150, 30).contains("Confirmed"));
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::ActiveTask(tab)) if tab.output.focus == TaskOutputFocus::Content
@@ -1355,11 +1357,10 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
         model_execution::summary(&run.metadata, plan, IconMode::Unicode).unwrap(),
         "AGY / Neon / High"
     );
-    assert!(
-        !model_execution::row(&run.metadata, plan)
-            .0
-            .contains("Varied")
-    );
+    let rows = model_execution::history(&run.metadata, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(rows[0].settings[0][7].contains("1 classification"));
+    assert_eq!(rows[1].settings[0][5], "No");
     assert!(
         model_execution::details(&run.metadata, plan)
             .unwrap()
@@ -1380,9 +1381,9 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     app.activate_task_output_index(tab, 0);
     app.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
-    assert!(copied.contains("Classification"));
+    assert!(copied.contains("1 classification"));
     assert!(copied.contains("Conflict resolution #1"));
-    assert_eq!(copied.matches("Model details").count(), 2);
+    assert!(!copied.contains("Model details"));
 }
 
 #[test]
@@ -1440,16 +1441,9 @@ fn live_model_header_tracks_main_request_and_failure_history() {
         });
     meta.update_step("plan", |s| s.mark_completed("plan.md".into()))
         .unwrap();
-    assert!(
-        model_execution::row(meta, &meta.step_executions[0])
-            .0
-            .contains("Failed")
-    );
-    assert!(
-        model_execution::row(meta, &meta.step_executions[1])
-            .0
-            .contains("Completed")
-    );
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings[0][1], "Failed");
+    assert_eq!(rows[1].settings[0][1], "Completed");
     meta.step_executions[0].outcome = Some(StepStatus::WaitingForUser);
     assert!(
         model_execution::details(meta, &meta.step_executions[0])
@@ -1520,6 +1514,9 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
     let details = model_execution::details(meta, &meta.step_executions[0])
         .unwrap()
         .body;
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(rows[0].settings[0][7].contains("1 classification · 5 explains"));
     assert!(details.contains("Classification 2 · Failed"));
     assert!(details.contains("Explain 1 · Interrupted\nCodex / billing · Unconfirmed"));
     assert!(
@@ -1706,4 +1703,44 @@ fn saved_forecast_across_difficulty_views() {
             }
         }
     }
+}
+
+#[test]
+fn history_attempt_settings_evidence_and_markdown() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    run.metadata.status = TaskStatus::Running;
+    let exec = &mut run.metadata.step_executions[0];
+    exec.completed_at = None;
+    let mut request = recorded_request();
+    request.evidence.as_mut().unwrap().model = None;
+    exec.requests.push(request.clone());
+    request.index = 2;
+    exec.requests.push(request.clone());
+    request.index = 3;
+    request.evidence.as_mut().unwrap().model_id = request.selection.model.clone();
+    exec.requests.push(request.clone());
+    request.index = 4;
+    request.evidence.as_mut().unwrap().model_id = Some("gpt-5".into());
+    request.evidence.as_mut().unwrap().effort = None;
+    request.evidence.as_mut().unwrap().managed = true;
+    exec.requests.push(request.clone());
+    request.index = 5;
+    request.evidence = None;
+    request.selection.fallback = Some("a|b\n<c>".into());
+    request.status = crate::artifacts::HarnessInvocationStatus::Running;
+    exec.requests.push(request);
+    let rows = model_execution::history(&run.metadata, false);
+    let settings = &rows[0].settings;
+    assert_eq!(settings.len(), 4);
+    assert_eq!(&settings[0][3..6], ["Astra 6.3", "High → Medium", "No"]);
+    assert_eq!(settings[1][5], "Yes");
+    assert_eq!(&settings[2][3..6], ["Astra 6.3 → 5", "Managed", "Yes"]);
+    assert_eq!(&settings[3][4..6], ["High (req)", "Pending"]);
+    let md = model_execution::history_markdown(&run.metadata);
+    assert_eq!(md.lines().count(), 3);
+    assert!(md.contains("No<br>Yes<br>Yes<br>Pending"));
+    assert!(md.contains("gpt-6.3-astra → gpt-5"));
+    assert!(md.contains("a\\|b<br>&lt;c&gt;"));
+    assert!(!md.contains("thread-model") && !md.contains("openai"));
 }

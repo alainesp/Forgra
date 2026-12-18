@@ -114,83 +114,181 @@ pub(super) fn review_effort_details(
 
 struct HistoryAttempt {
     sequence: u32,
-    first_line: usize,
-    heading: std::ops::Range<usize>,
     rows: std::ops::Range<usize>,
+    settings: Vec<usize>,
 }
-
 struct HistoryDocument {
-    body: SelectableTextBody,
+    header: Line<'static>,
+    lines: Vec<Line<'static>>,
     attempts: Vec<HistoryAttempt>,
 }
 
-struct HistoryBlock {
-    sequence: u32,
-    heading: Line<'static>,
-    details: Vec<Line<'static>>,
+struct HistoryLayout {
+    width: u16,
+    columns: [usize; 8],
 }
 
-fn history_blocks(run: &RecentTask, icons: IconMode) -> impl Iterator<Item = HistoryBlock> {
-    let meta = &run.metadata;
-    model_execution::attempts(meta).map(move |execution| {
-        let (text, changes) = model_execution::row(meta, execution);
-        let mut line = Line::from(model_execution::ascii(&text, icons));
-        for change in changes {
-            line.push_span("  ");
-            line.push_span(Span::styled(
-                model_execution::ascii(&change, icons),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
+impl HistoryLayout {
+    fn new(rows: &[model_execution::HistoryRow], width: u16) -> Self {
+        use unicode_width::UnicodeWidthStr;
+        let mut columns = model_execution::HEADERS.map(UnicodeWidthStr::width);
+        for cells in rows.iter().flat_map(|r| &r.settings) {
+            for (size, value) in columns.iter_mut().zip(cells) {
+                *size = (*size).max(value.width());
+            }
         }
-        let mut details = Vec::new();
-        if let Some(info) = model_execution::details(meta, execution) {
-            details.extend(
-                model_execution::ascii(&info.body, icons)
-                    .split('\n')
-                    .map(|line| Line::from(line.to_owned())),
-            );
+        let available = usize::from(width);
+        let total = |sizes: &[usize; 8]| {
+            sizes
+                .iter()
+                .filter(|&&v| v > 0)
+                .map(|v| v + 2)
+                .sum::<usize>()
+                .saturating_sub(2)
+        };
+        if total(&columns) > available {
+            for (size, cap) in columns.iter_mut().zip([20, 12, 8, 24, 18, 9, 12, 20]) {
+                *size = (*size).min(cap);
+            }
         }
-        HistoryBlock {
-            sequence: execution.sequence,
-            heading: line,
-            details,
+        for i in [7, 6, 1, 2] {
+            if total(&columns) <= available {
+                break;
+            }
+            columns[i] = 0;
         }
-    })
+        while total(&columns) > available {
+            let Some(i) = [0, 3, 4]
+                .into_iter()
+                .filter(|&i| columns[i] > model_execution::HEADERS[i].len())
+                .max_by_key(|&i| columns[i])
+            else {
+                columns = [available.max(1), 0, 0, 0, 0, 0, 0, 0];
+                break;
+            };
+            columns[i] -= 1;
+        }
+        if columns[3] > 0 {
+            let extra = available - total(&columns);
+            columns[if columns[7] > 0 { 7 } else { 3 }] += extra;
+        }
+        Self { width, columns }
+    }
+
+    fn grid(&self, cells: &model_execution::Cells) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::default()];
+        let mut offset: usize = 0;
+        for (&width, value) in self.columns.iter().zip(cells) {
+            if width == 0 {
+                continue;
+            }
+            let wrapped = super::shared::soft_wrap_line(&Line::from(value.clone()), width as u16);
+            lines.resize_with(lines.len().max(wrapped.len()), Line::default);
+            for (line, part) in lines.iter_mut().zip(wrapped) {
+                line.push_span(" ".repeat(offset.saturating_sub(line.width())));
+                line.spans.extend(part.spans);
+            }
+            offset += width + 2;
+        }
+        lines
+    }
+
+    fn append(&self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
+        if self.columns[3] > 0 || !cells[0].is_empty() {
+            lines.extend(self.grid(cells));
+        }
+        for i in [3, 4, 5, 2, 1, 6, 7] {
+            if self.columns[i] == 0 && !cells[i].is_empty() {
+                let text = format!("{}: {}", model_execution::HEADERS[i], cells[i]);
+                lines.extend(super::shared::soft_wrap_line(&Line::from(text), self.width));
+            }
+        }
+    }
+}
+
+#[test]
+fn history_attempt_layout_wraps_without_clipping() {
+    let mut row = model_execution::HistoryRow {
+        sequence: 1,
+        settings: vec![
+            [
+                "Plan #1",
+                "Completed",
+                "Codex",
+                "Astra 6.3",
+                "High",
+                "Yes",
+                "Plan",
+                "1 classification",
+            ]
+            .map(String::from),
+        ],
+    };
+    let layout = HistoryLayout::new(std::slice::from_ref(&row), 120);
+    let mut lines = Vec::new();
+    layout.append(&row.settings[0], &mut lines);
+    assert_eq!(lines.len(), 1);
+    let header = layout.grid(&model_execution::HEADERS.map(String::from))[0].to_string();
+    for (label, value) in model_execution::HEADERS.iter().zip(&row.settings[0]) {
+        assert_eq!(header.find(label), lines[0].to_string().rfind(value));
+    }
+    row.settings[0][3] = "long-identifier-".repeat(6);
+    row.settings[0][7] = "wrapped notes ".repeat(10);
+    for width in 12..=120 {
+        let layout = HistoryLayout::new(std::slice::from_ref(&row), width);
+        lines.clear();
+        layout.append(&row.settings[0], &mut lines);
+        assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+        let text = lines.iter().map(Line::to_string).collect::<String>();
+        assert_eq!(text.matches("wrapped").count(), 10);
+        if width == 40 {
+            for label in ["Provider:", "Status:", "Profile:", "Notes:"] {
+                assert!(text.contains(label));
+            }
+        }
+    }
 }
 
 impl HistoryDocument {
     fn new(run: &RecentTask, icons: IconMode, width: u16) -> Self {
-        let mut builder = ExactTextBuilder::new(width.into());
-        let mut attempts = Vec::new();
-        let mut first_line = 0;
-        for block in history_blocks(run, icons) {
-            if !attempts.is_empty() {
-                builder.push_block([Line::default()], None);
-                first_line += 1;
+        let mut rows = model_execution::history(&run.metadata, false);
+        for cell in rows.iter_mut().flat_map(|r| &mut r.settings).flatten() {
+            *cell = model_execution::ascii(&sanitize_plain_text(cell), icons)
+                .replace(['\n', '\r', '\t'], " ");
+            if icons == IconMode::Ascii {
+                *cell = cell.replace('→', "->").replace('—', "-");
             }
-            let heading = builder.push_block([block.heading], None);
-            let line_count = 1 + block.details.len();
-            let details = builder.push_block(block.details, None);
-            attempts.push(HistoryAttempt {
-                sequence: block.sequence,
-                first_line,
-                rows: heading.start..details.end,
-                heading,
-            });
-            first_line += line_count;
         }
+        let layout = HistoryLayout::new(&rows, width);
+        let header = layout
+            .grid(&model_execution::HEADERS.map(String::from))
+            .remove(0)
+            .style(Style::default().add_modifier(Modifier::BOLD));
+        let mut lines = vec![];
+        let attempts = rows
+            .into_iter()
+            .map(|row| {
+                let start = lines.len();
+                let settings = row
+                    .settings
+                    .iter()
+                    .map(|cells| {
+                        let offset = lines.len();
+                        layout.append(cells, &mut lines);
+                        offset
+                    })
+                    .collect();
+                HistoryAttempt {
+                    sequence: row.sequence,
+                    rows: start..lines.len(),
+                    settings,
+                }
+            })
+            .collect();
         Self {
-            body: builder.finish(),
+            header,
+            lines,
             attempts,
-        }
-    }
-
-    fn source(&self, row: usize) -> (usize, usize) {
-        match self.body.rows[row].source {
-            SelectableTextRowSource::Exact {
-                line, start_column, ..
-            } => (line, start_column),
-            _ => unreachable!("history uses exact text"),
         }
     }
 
@@ -200,34 +298,34 @@ impl HistoryDocument {
             .iter()
             .position(|a| a.sequence == pos.selected)?;
         let top = self.attempts.iter().find(|a| a.sequence == pos.top)?;
-        let target = (top.first_line.saturating_add(pos.line), pos.column);
-        let end = (top.rows.end + 1).min(self.body.row_count());
-        let row = (top.rows.start..end).rfind(|&row| self.source(row) <= target)?;
-        Some((index, row))
+        let setting = pos.line.min(top.settings.len() - 1);
+        let end = top
+            .settings
+            .get(setting + 1)
+            .copied()
+            .unwrap_or(top.rows.end);
+        Some((
+            index,
+            top.settings[setting]
+                .saturating_add(pos.column)
+                .min(end - 1),
+        ))
     }
 
     fn position(&self, index: usize, scroll: usize, height: usize) -> HistoryPosition {
-        // A blank separator belongs to neither attempt. Keep the exact scroll
-        // offset, but use the following attempt for arrow navigation.
-        let first = self.attempts.partition_point(|a| a.rows.end <= scroll);
-        let visible_top = &self.attempts[first];
-        let top = if visible_top.rows.start > scroll {
-            &self.attempts[first - 1]
-        } else {
-            visible_top
-        };
-        let (line, column) = self.source(scroll);
+        let top = &self.attempts[self.attempts.partition_point(|a| a.rows.end <= scroll)];
+        let line = top.settings.partition_point(|&start| start <= scroll) - 1;
         let selected = &self.attempts[index];
         let visible = selected.rows.end > scroll && selected.rows.start < scroll + height;
         HistoryPosition {
             selected: if visible {
                 selected.sequence
             } else {
-                visible_top.sequence
+                top.sequence
             },
             top: top.sequence,
-            line: line - top.first_line,
-            column,
+            line,
+            column: scroll - top.settings[line],
         }
     }
 }
@@ -276,10 +374,10 @@ impl TuiApp {
                 let Some(next) = doc.attempts.get(index) else {
                     return true;
                 };
-                let height = usize::from(area.height.max(1));
+                let height = usize::from(area.height.saturating_sub(1).max(1));
                 let start = scroll
-                    .unwrap_or(next.heading.start)
-                    .min(doc.body.row_count().saturating_sub(height));
+                    .unwrap_or(next.rows.start)
+                    .min(doc.lines.len().saturating_sub(height));
                 view.content_scroll = start;
                 view.history = Some(doc.position(index, start, height));
             }
@@ -1334,19 +1432,25 @@ impl TuiApp {
                 // across reflow, even if a larger viewport clamps the visible top.
                 let restored = view.history.and_then(|pos| doc.restore(pos));
                 let (index, scroll) = restored.unwrap_or_default();
+                let mut inner = inner;
+                if inner.height > 1 {
+                    frame.render_widget(&doc.header, Rect::new(inner.x, inner.y, inner.width, 1));
+                    inner.y += 1;
+                    inner.height -= 1;
+                }
                 let height = inner.height as usize;
-                let start = scroll.min(doc.body.row_count().saturating_sub(height));
+                let start = scroll.min(doc.lines.len().saturating_sub(height));
                 if restored.is_none() {
                     view.history = Some(doc.position(index, start, height));
                 }
                 let selected = doc.attempts[index].sequence;
                 view.content_scroll = start;
                 let pane = self.pane_tree.pane_for_tab(tab_id);
-                let rows = doc.body.rows.into_iter().enumerate().skip(start);
+                let rows = doc.lines.into_iter().enumerate().skip(start);
                 for (y, (i, row)) in (inner.y..inner.bottom()).zip(rows) {
                     let area = Rect::new(inner.x, y, inner.width, 1);
-                    let mut line = Line::from(row.spans);
-                    if let Some(attempt) = doc.attempts.iter().find(|a| a.heading.contains(&i)) {
+                    let mut line = row;
+                    if let Some(attempt) = doc.attempts.iter().find(|a| a.rows.contains(&i)) {
                         if attempt.sequence == selected {
                             line = line.style(self.palette.selection_style());
                         }
@@ -2575,15 +2679,7 @@ impl TuiApp {
             return None;
         };
         let run = self.recent_task(self.task_id_for_detail_tab(tab_id)?)?;
-        let mut lines = Vec::new();
-        for block in history_blocks(run, self.icon_mode) {
-            if !lines.is_empty() {
-                lines.push(String::new());
-            }
-            lines.push(block.heading.to_string());
-            lines.extend(block.details.iter().map(Line::to_string));
-        }
-        Some(lines.join("\n"))
+        Some(model_execution::history_markdown(&run.metadata))
     }
 
     pub(super) fn copy_selected_artifact_file(&mut self, tab_id: u64) {
@@ -2802,8 +2898,9 @@ impl TuiApp {
                 let run = self.recent_task(state.task_id?)?;
                 Some(
                     HistoryDocument::new(run, self.icon_mode, area.width)
-                        .body
-                        .row_count(),
+                        .lines
+                        .len()
+                        + usize::from(area.height > 1),
                 )
             }
             TaskOutputEntry::LiveTranscript { .. } => {

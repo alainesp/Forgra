@@ -19,13 +19,15 @@ fn provider(kind: HarnessKind) -> &'static str {
     }
 }
 fn model(kind: HarnessKind, value: &str) -> String {
-    let name = if kind.real_kind() == HarnessKind::Antigravity {
+    model_label(model_name(kind, value))
+}
+fn model_name(kind: HarnessKind, value: &str) -> &str {
+    if kind.real_kind() == HarnessKind::Antigravity {
         let (name, _) = model_choice(value, value);
         split_effort_suffix(name).map_or(name, |(m, _)| m)
     } else {
         value
-    };
-    model_label(name)
+    }
 }
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -553,8 +555,10 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
     let mut changes = vec![];
     let old = requested(&prev.selection);
     let new = requested(&r.selection);
-    let before = confirmed(prev);
-    let after = confirmed(r);
+    let mut before = confirmed(prev);
+    let mut after = confirmed(r);
+    before[1] = actual_model(prev).map(|v| model(prev.selection.harness, v));
+    after[1] = actual_model(r).map(|v| model(r.selection.harness, v));
     for i in 0..3 {
         let (a, b, suffix) = match (&before[i], &after[i]) {
             (Some(a), Some(b)) => (a, b, ""),
@@ -563,50 +567,259 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
         if same(a, b) {
             continue;
         }
-        let mut change = b.clone();
-        if i == 2
-            && let (Some(x), Some(y)) = (rank(a), rank(b))
-        {
-            let why = r.selection.rework.as_ref().map_or(
-                if r.selection.manual {
-                    "Manual"
-                } else {
-                    "Profile"
-                },
-                |d| if d.manual { "Manual" } else { d.mode.label() },
-            );
-            change = format!("{b} {} {why}", if y > x { "↑" } else { "↓" });
-        }
+        let change = match i {
+            0 => "Provider changed",
+            1 => "Model changed",
+            _ => match (rank(a), rank(b)) {
+                (Some(x), Some(y)) if y > x => "Effort ↑",
+                (Some(x), Some(y)) if y < x => "Effort ↓",
+                _ => "Effort changed",
+            },
+        };
         changes.push(format!("{change}{suffix}"));
     }
     changes
 }
-pub(super) fn row(meta: &TaskMetadata, e: &Execution) -> (String, Vec<String>) {
-    let name = if e.role == Some(HarnessRole::ConflictResolution) {
-        "Conflict resolution".into()
+pub(super) const HEADERS: [&str; 8] = [
+    "Step #",
+    "Status",
+    "Provider",
+    "Model",
+    "Effort",
+    "Confirmed",
+    "Profile",
+    "Notes",
+];
+pub(super) type Cells = [String; 8];
+pub(super) struct HistoryRow {
+    pub sequence: u32,
+    pub settings: Vec<Cells>,
+}
+
+fn actual_model(r: &ModelRequest) -> Option<&str> {
+    let evidence = r.evidence.as_ref()?;
+    evidence
+        .model_id
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .or(evidence.model.as_deref())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn selection_notes(r: &ModelRequest, full: bool) -> Vec<String> {
+    let s = &r.selection;
+    let mut notes = Vec::new();
+    if full {
+        notes.push(profile(s));
     } else {
-        title(&e.step_id)
-    };
-    let mut line = format!("{name} #{}", e.attempt);
-    let Some(r) = main(meta, e) else {
-        return (line + " · Details unavailable", vec![]);
-    };
-    let varied = requests(meta, e)
-        .any(|v| !auxiliary(v) && requested(&v.selection) != requested(&r.selection));
-    line.push_str(&format!(
-        " · {} · {}",
-        status(meta, e, r),
-        compact(r, is_running(meta, e, r), IconMode::Unicode)
-    ));
-    if varied {
-        line.push_str(" · Varied");
+        if s.manual {
+            notes.push("Manual".into());
+        }
+        if let Some(d) = s.difficulty {
+            notes.push(format!("{d:?} difficulty"));
+        } else if s.plan.is_some() && !s.manual {
+            notes.push("Difficulty unavailable".into());
+        }
+        if let Some(f) = &s.fallback {
+            notes.push(format!("Fallback: {f}"));
+        }
     }
-    let changes = meta
+    for (field, source) in [
+        ("Provider", s.provider_origin),
+        ("Model", s.model_origin),
+        ("Effort", s.effort_origin),
+    ] {
+        if full || !matches!(source, SelectionOrigin::Profile) {
+            notes.push(format!("{field}: {}", origin(source)));
+        }
+    }
+    if let Some(plan) = s.plan {
+        notes.push(if full {
+            format!("Plan execution {plan}")
+        } else {
+            format!("Plan #{plan}")
+        });
+    }
+    if let Some(d) = &s.rework {
+        notes.push(if full {
+            adjustment(d)
+        } else {
+            format!("{} · {}", d.mode.label(), d.reason)
+        });
+    }
+    if let Some(f) = r.evidence.as_ref().and_then(|e| e.fallback.as_ref()) {
+        notes.push(format!("Fallback: {f}"));
+    }
+    notes
+}
+
+fn transition(want: String, got: Option<&str>) -> String {
+    match got {
+        Some(value) if want == "Automatic" => value.into(),
+        Some(value) if !same(&want, value) => format!("{want} → {value}"),
+        _ => want,
+    }
+}
+
+pub(super) fn history(meta: &TaskMetadata, full: bool) -> Vec<HistoryRow> {
+    let ids: Vec<_> = meta
         .step_executions
         .iter()
-        .rev()
-        .find(|p| p.sequence < e.sequence && p.step_id == e.step_id)
-        .and_then(|p| main(meta, p))
-        .map_or_else(Vec::new, |prev| changes(prev, r));
-    (line, changes)
+        .flat_map(|e| &e.requests)
+        .filter(|r| !auxiliary(r))
+        .flat_map(|r| {
+            [r.selection.model.as_deref(), actual_model(r)]
+                .into_iter()
+                .flatten()
+                .map(|id| model_name(r.selection.harness, id))
+        })
+        .collect();
+    let labels = super::model_labels::model_labels(ids.iter().copied());
+    let labels: std::collections::HashMap<_, _> = ids.into_iter().zip(labels).collect();
+    attempts(meta)
+        .map(|e| {
+            let name = if e.role == Some(HarnessRole::ConflictResolution) {
+                "Conflict resolution".into()
+            } else {
+                title(&e.step_id)
+            };
+            let mut settings = Vec::new();
+            let mut classifications: std::collections::BTreeSet<_> = e
+                .transcripts
+                .iter()
+                .filter_map(|t| match t.request {
+                    TranscriptRequest::Classification { invocation } => Some(invocation),
+                    _ => None,
+                })
+                .collect();
+            for r in requests(meta, e) {
+                if auxiliary(r) {
+                    classifications.insert(r.index);
+                    continue;
+                }
+                let s = &r.selection;
+                let [provider, _, effort] = requested(s);
+                let [actual_provider, _, reported] = confirmed(r);
+                let label = |id: &str| {
+                    if full {
+                        id.to_owned()
+                    } else {
+                        labels[model_name(s.harness, id)].clone()
+                    }
+                };
+                let actual = actual_model(r);
+                let model = transition(
+                    s.model.as_deref().map_or_else(|| "Automatic".into(), label),
+                    actual.map(label).as_deref(),
+                );
+                let effort = if reported.is_some() {
+                    transition(effort, reported.as_deref())
+                } else if r.evidence.as_ref().is_some_and(|v| v.managed) {
+                    "Managed".into()
+                } else {
+                    format!("{effort} (req)")
+                };
+                let confirmation = if actual.is_some() {
+                    "Yes"
+                } else if is_running(meta, e, r) {
+                    "Pending"
+                } else {
+                    "No"
+                };
+                let cells = [
+                    String::new(),
+                    String::new(),
+                    transition(provider, actual_provider.as_deref()),
+                    model,
+                    effort,
+                    confirmation.into(),
+                    profile_label(s).into(),
+                    selection_notes(r, full).join(" · "),
+                ];
+                if !settings.contains(&cells) {
+                    settings.push(cells);
+                }
+            }
+            let mut notes = vec![];
+            let outcome = if let Some(r) = main(meta, e) {
+                if let Some(prev) = meta
+                    .step_executions
+                    .iter()
+                    .rev()
+                    .find(|p| p.sequence < e.sequence && p.step_id == e.step_id)
+                    .and_then(|p| main(meta, p))
+                {
+                    notes.extend(changes(prev, r));
+                }
+                status(meta, e, r)
+            } else {
+                settings.push(std::array::from_fn(|i| {
+                    if i == 7 { String::new() } else { "—".into() }
+                }));
+                e.outcome.map_or_else(|| "—".into(), |v| format!("{v:?}"))
+            };
+            let explains = e
+                .transcripts
+                .iter()
+                .filter(|t| matches!(t.request, TranscriptRequest::Explain { .. }))
+                .count();
+            for (count, label) in [
+                (classifications.len(), "classification"),
+                (explains, "explain"),
+            ] {
+                if count > 0 {
+                    notes.push(format!(
+                        "{count} {label}{}",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            let first = &mut settings[0];
+            first[0] = format!("{name} #{}", e.attempt);
+            first[1] = outcome;
+            for note in notes {
+                if !first[7].is_empty() {
+                    first[7].push_str(" · ");
+                }
+                first[7].push_str(&note);
+            }
+            HistoryRow {
+                sequence: e.sequence,
+                settings,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn history_markdown(meta: &TaskMetadata) -> String {
+    fn escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\\', "\\\\")
+            .replace('|', "\\|")
+            .replace("\r\n", "\n")
+            .replace(['\r', '\n'], "<br>")
+    }
+    let mut result = format!(
+        "| {} |\n| {} |",
+        HEADERS.join(" | "),
+        ["---"; 8].join(" | ")
+    );
+    for row in history(meta, true) {
+        let cells: [String; 8] = std::array::from_fn(|i| {
+            let mut values = row
+                .settings
+                .iter()
+                .map(|s| escape(&s[i]))
+                .collect::<Vec<_>>();
+            while values.last().is_some_and(String::is_empty) {
+                values.pop();
+            }
+            values.join("<br>")
+        });
+        result.push_str(&format!("\n| {} |", cells.join(" | ")));
+    }
+    result
 }

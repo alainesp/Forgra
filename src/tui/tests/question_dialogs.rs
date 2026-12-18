@@ -54,6 +54,10 @@ fn reopened_acp_question_hides_only_actions_after_recorded_other() {
     let mut app = test_app(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
     let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("Question") && text.contains("Choose an answer"),
+        "{text}"
+    );
     assert!(!text.contains("Cancel form"));
     let dialog = app.pending_user_question_dialog().unwrap();
     assert_eq!(
@@ -74,6 +78,152 @@ fn reopened_acp_question_hides_only_actions_after_recorded_other() {
         [0, 1, 2]
     );
     assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn reopened_opencode_question_uses_title_first_text_and_other_actions() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "ask",
+        "confirm",
+        "Old prompt",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let path = pending_question_path(&run, "confirm");
+    let mut saved: serde_json::Value = read_json(&path).unwrap();
+    saved["question_kind"] =
+        serde_json::json!(HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 });
+    saved["question"] = serde_json::json!("How to read limits\nChoose how limits are reported.");
+    saved["options"] = serde_json::json!([
+        {"label":"Status bar","recommended":true}, {"label":"Report"}, {"label":"Other"},
+        {"label":"Skip"}, {"label":"Cancel form"}, {"label":"Decline"}
+    ]);
+    write_json(&path, &saved).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("How to read limits"), "{text}");
+    assert!(text.contains("Choose how limits are reported."), "{text}");
+    assert!(!text.contains("Question"), "{text}");
+    assert!(!text.contains("Cancel form"));
+    let dialog = app.pending_user_question_dialog().unwrap();
+    assert_eq!(
+        dialog.question_kind,
+        Some(HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 })
+    );
+    assert_eq!(
+        dialog
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Status bar", "Report", "Other"]
+    );
+    assert!(dialog.options[0].recommended);
+    assert_eq!(
+        app.layout
+            .user_question_option_hits
+            .iter()
+            .map(|hit| hit.option_index)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn opencode_choice_question_renders_title_body_other_selection_and_explain() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut question =
+        "How to read limits\nChoose how limits are reported.\nSecond body line".into();
+    let token = crate::acp::tag_question_request(&mut question);
+    let mut identity = crate::user_questions::ExplainIdentity::new(false);
+    identity.origin = Some((root, Default::default()));
+    seed_live_harness_question(
+        &mut app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        tx,
+        HarnessUserQuestion {
+            explain: Some(identity),
+            question,
+            kind: HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 },
+            options: ["Status bar", "Report", "Other"]
+                .map(|label| UserQuestionOption {
+                    label: label.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        },
+    );
+    let text = render_to_text(&mut app, 100, 28);
+    assert!(text.contains("How to read limits"), "{text}");
+    assert!(text.contains("Choose how limits are reported."), "{text}");
+    assert!(text.contains("Second body line"), "{text}");
+    assert!(text.contains("[ E Explain ]"), "{text}");
+    assert!(!text.contains("Question"), "{text}");
+    assert!(!text.contains("(required)"), "{text}");
+    assert!(text.contains("Status bar") && text.contains("Report") && text.contains("Other"));
+    assert!(text.contains("1. Status bar"));
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    key(&mut app, KeyCode::Char('3'));
+    let text = render_to_text(&mut app, 100, 28);
+    assert!(text.contains("Your answer"), "{text}");
+    app.handle_user_question_paste("custom answer");
+    key(&mut app, KeyCode::Enter);
+    let answer = rx.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 2);
+    assert_eq!(answer.notes.as_deref(), Some("custom answer"));
+    assert_eq!(answer.answer["acpRequest"], token);
+}
+
+#[test]
+fn opencode_choice_question_shows_progress_custom_draft_and_validation_lines() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    show_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 },
+        "First\nQuestion 1 of 2\nFirst description\nCustom answer · draft\nChoose a value allowed by this field.",
+        &["Choice", "Other"],
+    );
+    let text = render_to_text(&mut app, 100, 28);
+    assert!(text.contains("First"), "{text}");
+    assert!(text.contains("Question 1 of 2"), "{text}");
+    assert!(text.contains("First description"), "{text}");
+    assert!(text.contains("Custom answer · draft"), "{text}");
+    assert!(
+        text.contains("Choose a value allowed by this field."),
+        "{text}"
+    );
+    assert!(text.contains("Choice") && text.contains("Other"));
+}
+
+#[test]
+fn opencode_choice_question_opens_custom_notes_when_other_is_first() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    show_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 0 },
+        "Write an answer\nType the missing value.",
+        &["Other"],
+    );
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(text.contains("Write an answer"), "{text}");
+    assert!(text.contains("Type the missing value."), "{text}");
+    assert!(text.contains("Your answer"), "{text}");
+    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
 }
 
 #[test]
@@ -156,6 +306,7 @@ fn harness_questions_wrap_oversized_titles_and_show_the_last_line() {
         HarnessQuestionKind::AcpForm,
         HarnessQuestionKind::AcpPermission,
         HarnessQuestionKind::AcpQuestion { other_index: 1 },
+        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 },
     ] {
         let (_temp, root) = temp_root();
         let mut app = test_app(root);
@@ -594,6 +745,7 @@ async fn explain_header_fallback_and_retry_restore_the_original_popup() {
 fn explain_saved_questions_require_safe_provider_metadata() {
     for kind in [
         HarnessQuestionKind::AcpQuestion { other_index: 1 },
+        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 },
         HarnessQuestionKind::CodexAppServerUserInput,
     ] {
         let (_temp, root) = temp_root();

@@ -1420,6 +1420,22 @@ fn form_dialog(schema: &Value) -> AcpDialog {
     .unwrap()
 }
 
+fn opencode_dialog(schema: &Value, message: Option<&str>) -> AcpDialog {
+    let mut params = json!({"sessionId":"s","requestedSchema":schema});
+    if let Some(message) = message {
+        params["message"] = json!(message);
+    }
+    AcpDialog::new_for(
+        Provider::OpenCode,
+        &json!({"id":87,"method":"elicitation/create","params":params}),
+        &HarnessOptions::default(),
+        false,
+        Utf8Path::new("."),
+    )
+    .unwrap()
+    .unwrap()
+}
+
 fn live_answer(selected_index: usize, notes: &str) -> HarnessLiveAnswer {
     HarnessLiveAnswer {
         selected_index,
@@ -4104,6 +4120,292 @@ async fn opencode_multiselect_custom_review_and_draft() {
     d.bind_form(Some(&root.join("session.json")), &root, "s", Some(8))
         .unwrap();
     assert!(!d.draft.unwrap().exists());
+}
+
+#[tokio::test]
+async fn opencode_choice_question_promotes_field_header_and_omits_form_chrome() {
+    let schema = json!({"type":"object","properties":{
+        "read_limits":{
+            "type":"string",
+            "title":" How to read\n limits ",
+            "description":"Choose how limits are reported.",
+            "oneOf":[{"title":"Status bar","const":"status"},{"title":"Report","const":"report"}]
+        },
+        "read_limits_custom":{"type":"string"}
+    },"required":["read_limits"]});
+    let dialog = opencode_dialog(&schema, Some("Questions"));
+    let mut seen = None;
+    let result = dialog
+        .interact(|q| {
+            seen = Some(q);
+            std::future::ready(Ok(live_answer(0, "")))
+        })
+        .await
+        .unwrap();
+    let q = seen.unwrap();
+    let labels = q
+        .options
+        .iter()
+        .map(|o| o.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        q.kind,
+        crate::harness_adapters::HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: labels.iter().position(|label| *label == "Other").unwrap()
+        }
+    );
+    assert_eq!(
+        q.question,
+        "How to read limits\nChoose how limits are reported."
+    );
+    assert!(!q.question.contains("Questions"), "{}", q.question);
+    assert!(!q.question.contains("1 / 1"), "{}", q.question);
+    assert!(!q.question.contains("(required)"), "{}", q.question);
+    assert_eq!(labels, ["Status bar", "Report", "Cancel form", "Other"]);
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":{"read_limits":"status"}})));
+}
+
+#[tokio::test]
+async fn opencode_choice_batch_shows_progress_only_when_multiple_fields() {
+    let schema = json!({"type":"object","properties":{
+        "first":{"type":"string","title":"First","description":"First description","enum":["A","B"]},
+        "second":{"type":"string","title":"Second","description":"Second description","enum":["X","Y"]}
+    },"required":["first","second"]});
+    let dialog = opencode_dialog(&schema, Some("Questions"));
+    let mut questions = Vec::new();
+    let result = dialog
+        .interact(|q| {
+            if q.options.iter().any(|o| o.label == "Submit answers") {
+                return std::future::ready(Ok(live_answer(0, "")));
+            }
+            questions.push(q);
+            std::future::ready(Ok(live_answer(0, "")))
+        })
+        .await
+        .unwrap();
+    assert_eq!(questions.len(), 2);
+    assert_eq!(
+        questions[0].question,
+        "First\nQuestion 1 of 2\nFirst description"
+    );
+    assert_eq!(
+        questions[1].question,
+        "Second\nQuestion 2 of 2\nSecond description"
+    );
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":{"first":"A","second":"X"}})));
+}
+
+#[tokio::test]
+async fn opencode_choice_question_title_and_body_fallbacks() {
+    async fn first_question(schema: &Value, message: Option<&str>) -> HarnessUserQuestion {
+        let dialog = opencode_dialog(schema, message);
+        let mut seen = None;
+        let result = dialog
+            .interact(|q| {
+                let cancel = q
+                    .options
+                    .iter()
+                    .position(|o| o.label == "Cancel form")
+                    .unwrap();
+                seen = Some(q);
+                std::future::ready(Ok(live_answer(cancel, "")))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"cancel"})));
+        seen.unwrap()
+    }
+    let schema = |field: Value| json!({"type":"object","properties":{"scope":field,"scope_custom":{"type":"string"}}});
+    let cases = [
+        (
+            schema(json!({"type":"string","description":"Pick a scope","enum":["a"]})),
+            Some("Choose a scope"),
+            "Choose a scope\nPick a scope",
+        ),
+        (
+            schema(json!({"type":"string","title":"Scope","enum":["a"]})),
+            Some("Choose a scope"),
+            "Scope\nChoose a scope",
+        ),
+        (schema(json!({"type":"string","enum":["a"]})), None, "scope"),
+        (
+            schema(json!({"type":"string","title":"Scope","enum":["a"]})),
+            Some("Scope"),
+            "Scope",
+        ),
+        (
+            schema(json!({"type":"string","title":"Scope","description":"Scope","enum":["a"]})),
+            Some("Choose a scope"),
+            "Scope",
+        ),
+    ];
+    for (schema, message, expected) in cases {
+        assert_eq!(
+            first_question(&schema, message).await.question,
+            expected,
+            "{schema} {message:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opencode_generic_form_hints_typed_fields_and_keeps_validation_guidance() {
+    let schema = json!({"type":"object","properties":{
+        "count":{
+            "type":"number",
+            "title":"Count",
+            "description":"How many entries?"
+        },
+        "mode":{
+            "type":"string",
+            "title":"Mode",
+            "description":"Pick a mode",
+            "oneOf":[{"title":"Fast","const":"fast"}]
+        }
+    },"required":["count","mode"]});
+    let dialog = opencode_dialog(&schema, Some("Configure"));
+    let mut prompts = Vec::new();
+    let mut count_attempts = 0;
+    let result = dialog
+        .interact(|q| {
+            if q.options.iter().any(|o| o.label == "Submit") {
+                return std::future::ready(Ok(live_answer(0, "")));
+            }
+            let prompt = q.question.clone();
+            prompts.push(prompt.clone());
+            if prompt.starts_with("Count\n") {
+                count_attempts += 1;
+                let notes = if count_attempts == 1 { "invalid" } else { "7" };
+                return std::future::ready(Ok(live_answer(0, notes)));
+            }
+            std::future::ready(Ok(live_answer(0, "")))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        prompts[0],
+        "Count\nQuestion 1 of 2\nHow many entries?\nEnter a JSON number (required)."
+    );
+    assert_eq!(
+        prompts[1],
+        format!(
+            "{}\nEnter a value matching {}.",
+            prompts[0], schema["properties"]["count"]
+        )
+    );
+    assert_eq!(prompts[2], "Mode\nQuestion 2 of 2\nPick a mode");
+    for prompt in &prompts {
+        assert!(!prompt.contains("(count,"), "{prompt}");
+        assert!(!prompt.contains("(mode,"), "{prompt}");
+        assert!(!prompt.contains(", required"), "{prompt}");
+        assert!(
+            !prompt.lines().next().unwrap().contains("(required)"),
+            "{prompt}"
+        );
+    }
+    assert!(matches!(result, DialogAnswer::Reply(v) if v ==
+        json!({"action":"accept","content":{"count":7,"mode":"fast"}})));
+}
+
+#[tokio::test]
+async fn opencode_whole_form_without_properties_keeps_json_body_and_fallback_title() {
+    let schema = json!({"type":"object","properties":{}});
+    let pretty = serde_json::to_string_pretty(&schema).unwrap();
+    for (message, title) in [
+        (Some("Configure"), "Configure"),
+        (None, "OpenCode needs input"),
+    ] {
+        let dialog = opencode_dialog(&schema, message);
+        let mut seen = None;
+        let result = dialog
+            .interact(|q| {
+                seen = Some(q);
+                std::future::ready(Ok(live_answer(2, "")))
+            })
+            .await
+            .unwrap();
+        let q = seen.unwrap();
+        assert_eq!(
+            q.kind,
+            crate::harness_adapters::HarnessQuestionKind::AcpForm
+        );
+        assert_eq!(
+            q.question,
+            format!("{title}\nSupply the form as JSON in the answer notes.\n{pretty}")
+        );
+        assert!(matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"cancel"})));
+    }
+}
+
+#[tokio::test]
+async fn antigravity_generic_form_keeps_its_existing_prompt_format() {
+    let schema = json!({"type":"object","properties":{
+        "project":{"type":"string","title":"Project","description":"Project name"}
+    },"required":["project"]});
+    let dialog = form_dialog(&schema);
+    let mut seen = None;
+    let result = dialog
+        .interact(|q| {
+            let cancel = q
+                .options
+                .iter()
+                .position(|o| o.label == "Cancel form")
+                .unwrap();
+            seen = Some(q);
+            std::future::ready(Ok(live_answer(cancel, "")))
+        })
+        .await
+        .unwrap();
+    let q = seen.unwrap();
+    assert_eq!(
+        q.kind,
+        crate::harness_adapters::HarnessQuestionKind::AcpForm
+    );
+    assert_eq!(
+        q.question,
+        "Configure\nProject (project, string, required)\nProject name"
+    );
+    assert!(matches!(result, DialogAnswer::Reply(v) if v == json!({"action":"cancel"})));
+}
+
+#[test]
+fn opencode_question_kind_round_trips_and_legacy_acp_question_stays_readable() {
+    let kind = crate::harness_adapters::HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 };
+    let encoded = serde_json::to_value(kind).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::harness_adapters::HarnessQuestionKind>(encoded).unwrap(),
+        kind
+    );
+    let legacy = json!({"acp_question":{"other_index":1}});
+    assert_eq!(
+        serde_json::from_value::<crate::harness_adapters::HarnessQuestionKind>(legacy.clone())
+            .unwrap(),
+        crate::harness_adapters::HarnessQuestionKind::AcpQuestion { other_index: 1 }
+    );
+    assert_eq!(
+        serde_json::to_value(crate::harness_adapters::HarnessQuestionKind::AcpQuestion {
+            other_index: 1
+        })
+        .unwrap(),
+        legacy
+    );
+    let question = HarnessUserQuestion {
+        explain: None,
+        question: "How to read limits\nChoose a limit source.".into(),
+        options: vec![crate::workflows::types::UserQuestionOption {
+            label: "Other".into(),
+            description: "Write a custom answer".into(),
+            recommended: false,
+        }],
+        kind,
+    };
+    let encoded = serde_json::to_value(&question).unwrap();
+    assert_eq!(
+        serde_json::from_value::<HarnessUserQuestion>(encoded).unwrap(),
+        question
+    );
 }
 
 #[test]

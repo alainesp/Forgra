@@ -175,9 +175,19 @@ impl AcpDialog {
                 let schema = &p["requestedSchema"];
                 FormSchema::compile(schema)?;
                 let default_message = format!("{label} needs input");
+                let title = if provider == Provider::OpenCode {
+                    p["message"]
+                        .as_str()
+                        .and_then(opencode::normalize_title)
+                        .unwrap_or_else(|| default_message.clone())
+                } else {
+                    p["message"]
+                        .as_str()
+                        .unwrap_or(default_message.as_str())
+                        .to_owned()
+                };
                 let question = format!(
-                    "{}\nSupply the form as JSON in the answer notes.\n{}",
-                    p["message"].as_str().unwrap_or(default_message.as_str()),
+                    "{title}\nSupply the form as JSON in the answer notes.\n{}",
                     serde_json::to_string_pretty(schema)?
                 );
                 (
@@ -228,7 +238,9 @@ impl AcpDialog {
         {
             return opencode::interact(self, &form, fields, ask).await;
         }
-        if let Some(questions) = ask_question_fields(schema, &form) {
+        if !self.opencode
+            && let Some(questions) = ask_question_fields(schema, &form)
+        {
             return answer_ask_questions(validator, questions, ask).await;
         }
         let Some(properties) = schema["properties"].as_object().filter(|p| !p.is_empty()) else {
@@ -250,10 +262,12 @@ impl AcpDialog {
             }
         };
         let message = self.params["message"].as_str().unwrap_or("ACP form");
+        let opencode_message = self.params["message"].as_str().unwrap_or_default();
+        let field_count = properties.len();
         let mut review_error = None::<String>;
         loop {
             let mut values = json!({});
-            for (id, field) in properties {
+            for (field_index, (id, field)) in properties.iter().enumerate() {
                 let required = schema["required"]
                     .as_array()
                     .into_iter()
@@ -263,13 +277,13 @@ impl AcpDialog {
                 // always uses the complete schema, including any sibling constraints.
                 let definition = form.definitions(field).last().unwrap_or(field);
                 let choices = form_choices(definition, &form);
-                let mut options = Vec::new();
                 let alternatives = definition.get("oneOf").or_else(|| definition.get("anyOf"));
-                if choices.is_empty()
+                let typed = choices.is_empty()
                     || alternatives
                         .and_then(Value::as_array)
-                        .is_some_and(|a| a.len() > choices.len())
-                {
+                        .is_some_and(|a| a.len() > choices.len());
+                let mut options = Vec::new();
+                if typed {
                     options.push(option("Enter value", "Use the answer notes"));
                 }
                 let first_choice = options.len();
@@ -287,14 +301,41 @@ impl AcpDialog {
                 let heading = hint("title").unwrap_or(id);
                 let description = hint("description").unwrap_or("");
                 let field_type = hint("type");
-                let mut prompt = format!(
-                    "{message}\n{heading} ({id}, {}{})\n{description}",
-                    field_type.unwrap_or("choice"),
-                    if required { ", required" } else { "" }
-                );
-                if let Some(error) = review_error.take() {
-                    prompt = format!("{prompt}\nForm validation failed: {error}");
-                }
+                let opencode_prompt = |validation: Option<String>| {
+                    let mut extra = Vec::new();
+                    if typed {
+                        extra.push(format!(
+                            "Enter a JSON {} ({}).",
+                            field_type.unwrap_or("value"),
+                            if required { "required" } else { "optional" }
+                        ));
+                    }
+                    extra.extend(validation);
+                    opencode::compose_question(
+                        hint("title"),
+                        hint("description"),
+                        id,
+                        opencode_message,
+                        (field_count > 1).then_some((field_index + 1, field_count)),
+                        extra,
+                    )
+                };
+                let review_failure = review_error
+                    .take()
+                    .map(|error| format!("Form validation failed: {error}"));
+                let mut prompt = if self.opencode {
+                    opencode_prompt(review_failure)
+                } else {
+                    let mut prompt = format!(
+                        "{message}\n{heading} ({id}, {}{})\n{description}",
+                        field_type.unwrap_or("choice"),
+                        if required { ", required" } else { "" }
+                    );
+                    if let Some(error) = review_failure {
+                        prompt = format!("{prompt}\n{error}");
+                    }
+                    prompt
+                };
                 loop {
                     let answer = ask(HarnessUserQuestion {
                         explain: None,
@@ -330,7 +371,11 @@ impl AcpDialog {
                         values[id] = v;
                         break;
                     }
-                    prompt = format!("{heading} ({id})\nEnter a value matching {}.", field);
+                    prompt = if self.opencode {
+                        opencode_prompt(Some(format!("Enter a value matching {field}.")))
+                    } else {
+                        format!("{heading} ({id})\nEnter a value matching {}.", field)
+                    };
                 }
             }
             let review = HarnessUserQuestion {

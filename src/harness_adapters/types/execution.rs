@@ -77,13 +77,35 @@ pub enum HarnessQuestionKind {
     AcpPermission,
     AcpForm,
     AcpQuestion { other_index: usize },
+    AcpOpenCodeQuestion { other_index: usize },
 }
 
 impl HarnessQuestionKind {
     pub fn is_acp(self) -> bool {
+        matches!(self, Self::AcpPermission | Self::AcpForm) || self.is_acp_question()
+    }
+
+    pub fn is_acp_question(self) -> bool {
+        self.other_option_index().is_some()
+    }
+
+    pub fn other_option_index(self) -> Option<usize> {
+        match self {
+            Self::AcpQuestion { other_index } | Self::AcpOpenCodeQuestion { other_index } => {
+                Some(other_index)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_titled(self) -> bool {
         matches!(
             self,
-            Self::AcpPermission | Self::AcpForm | Self::AcpQuestion { .. }
+            Self::CodexAppServerUserInput
+                | Self::CodexAppServerApproval
+                | Self::AcpPermission
+                | Self::AcpForm
+                | Self::AcpOpenCodeQuestion { .. }
         )
     }
 }

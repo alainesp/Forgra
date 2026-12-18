@@ -7046,6 +7046,7 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
         HarnessQuestionKind::Clarification
         | HarnessQuestionKind::AcpForm
         | HarnessQuestionKind::AcpQuestion { .. }
+        | HarnessQuestionKind::AcpOpenCodeQuestion { .. }
         | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
         HarnessQuestionKind::CodexUpdate
         | HarnessQuestionKind::CodexAppServerApproval

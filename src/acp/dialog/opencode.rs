@@ -32,11 +32,64 @@ impl AcpDialog {
 
 pub(super) struct Field {
     key: String,
-    title: String,
+    header: Option<String>,
+    description: Option<String>,
     choices: Vec<(String, Value)>,
     multi: bool,
     custom: bool,
     required: bool,
+}
+
+pub(super) fn normalize_title(value: &str) -> Option<String> {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+pub(super) fn compose_question(
+    field_title: Option<&str>,
+    description: Option<&str>,
+    key: &str,
+    message: &str,
+    progress: Option<(usize, usize)>,
+    extra_lines: impl IntoIterator<Item = String>,
+) -> String {
+    let field_title = field_title.and_then(normalize_title);
+    let message_title = normalize_title(message);
+    let title = field_title
+        .clone()
+        .or_else(|| message_title.clone())
+        .or_else(|| normalize_title(key))
+        .unwrap_or_default();
+    let mut body = Vec::new();
+    if let Some((index, total)) = progress
+        && total > 1
+    {
+        body.push(format!("Question {index} of {total}"));
+    }
+    let description = description.map(str::trim).filter(|text| !text.is_empty());
+    if let Some(description) = description {
+        if description != title {
+            body.push(description.to_owned());
+        }
+    } else if field_title.is_some() {
+        let message_body = message.trim();
+        if !message_body.is_empty()
+            && normalize_title(message_body).as_deref() != Some(title.as_str())
+        {
+            body.push(message_body.to_owned());
+        }
+    }
+    for line in extra_lines {
+        let line = line.trim_end();
+        if !line.trim().is_empty() {
+            body.push(line.to_owned());
+        }
+    }
+    if body.is_empty() {
+        title
+    } else {
+        format!("{title}\n{}", body.join("\n"))
+    }
 }
 pub(super) fn fields(schema: &Value, form: &FormSchema) -> Option<Vec<Field>> {
     let props = schema["properties"].as_object()?;
@@ -69,17 +122,13 @@ pub(super) fn fields(schema: &Value, form: &FormSchema) -> Option<Vec<Field>> {
             return None;
         }
         let custom = props.contains_key(&format!("{key}_custom"));
-        let title = field["title"].as_str().unwrap_or(key);
         let required = schema["required"]
             .as_array()
             .is_some_and(|a| a.iter().any(|id| id == key));
         fields.push(Field {
             key: key.clone(),
-            title: format!(
-                "{title}{}\n{}",
-                if required { " (required)" } else { "" },
-                field["description"].as_str().unwrap_or("")
-            ),
+            header: field["title"].as_str().map(str::to_owned),
+            description: field["description"].as_str().map(str::to_owned),
             choices,
             multi,
             custom,
@@ -108,7 +157,7 @@ where
     ensure!(values.is_object(), "Invalid OpenCode form draft");
     let mut index = 0;
     let mut error = String::new();
-    let message = dialog.params["message"].as_str().unwrap_or("OpenCode");
+    let message = dialog.params["message"].as_str().unwrap_or_default();
     let sensitive = [
         "password",
         "secret",
@@ -207,25 +256,29 @@ where
             if f.custom {
                 options.push(option("Other", "Write a custom answer"))
             }
-            let draft = if typed.is_empty() || sensitive {
-                String::new()
-            } else {
-                format!(
-                    "\nCustom answer · {}",
+            let mut extra = Vec::new();
+            if !typed.is_empty() && !sensitive {
+                extra.push(format!(
+                    "Custom answer · {}",
                     crate::log_redaction::redact_secrets(&typed)
-                )
-            };
+                ));
+            }
+            if !error.is_empty() {
+                extra.push(error.clone());
+            }
             let answer = ask(HarnessUserQuestion {
-                question: format!(
-                    "{message}\n{} / {} · {}{draft}\n{error}",
-                    index + 1,
-                    fields.len(),
-                    f.title
+                question: compose_question(
+                    f.header.as_deref(),
+                    f.description.as_deref(),
+                    &f.key,
+                    message,
+                    (fields.len() > 1).then_some((index + 1, fields.len())),
+                    extra,
                 ),
                 options,
                 explain: (!sensitive)
                     .then(|| crate::user_questions::ExplainIdentity::new(fields.len() > 1)),
-                kind: HarnessQuestionKind::AcpQuestion { other_index },
+                kind: HarnessQuestionKind::AcpOpenCodeQuestion { other_index },
             })
             .await?;
             let n = answer.selected_index;

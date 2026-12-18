@@ -3959,10 +3959,9 @@ pub(in crate::tui) fn render_user_question_dialog(
         if let Some(state) = state
             && layout.editor_height > 0
         {
-            let custom_answer = matches!(
-                question.question_kind,
-                Some(HarnessQuestionKind::AcpQuestion { .. })
-            );
+            let custom_answer = question
+                .question_kind
+                .is_some_and(HarnessQuestionKind::is_acp_question);
             y = y.saturating_add(layout.editor_gap);
             let label_height = u16::from(layout.editor_height > 1);
             let label = if custom_answer {
@@ -4906,7 +4905,10 @@ fn option_opens_notes(
     index: usize,
     option: &UserQuestionOption,
 ) -> bool {
-    if let Some(HarnessQuestionKind::AcpQuestion { other_index }) = question.question_kind {
+    if let Some(other_index) = question
+        .question_kind
+        .and_then(HarnessQuestionKind::other_option_index)
+    {
         return index == other_index;
     }
     is_none_of_the_above(option)
@@ -4922,17 +4924,13 @@ fn ordinary_question_title_and_body(question: &UserQuestionDialog) -> (&str, &st
     } else {
         question.question.as_str()
     };
-    if matches!(
-        kind,
-        Some(
-            HarnessQuestionKind::CodexAppServerUserInput
-                | HarnessQuestionKind::CodexAppServerApproval
-                | HarnessQuestionKind::AcpPermission
-                | HarnessQuestionKind::AcpForm
-        )
-    ) && let Some((title, body)) = text.trim().split_once('\n')
-    {
-        return (title.trim(), body.trim());
+    if kind.is_some_and(HarnessQuestionKind::is_titled) {
+        if let Some((title, body)) = text.trim().split_once('\n') {
+            return (title.trim(), body.trim());
+        }
+        if matches!(kind, Some(HarnessQuestionKind::AcpOpenCodeQuestion { .. })) {
+            return (text.trim(), "");
+        }
     }
     ("Question", text)
 }
@@ -8466,8 +8464,10 @@ impl TuiApp {
             }
             let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
             if saved.is_none()
-                && question.question_kind
-                    == Some(HarnessQuestionKind::AcpQuestion { other_index: 0 })
+                && question
+                    .question_kind
+                    .and_then(HarnessQuestionKind::other_option_index)
+                    == Some(0)
             {
                 draft.editing_notes = true;
             }
@@ -9260,7 +9260,9 @@ impl TuiApp {
                     .flatten()
                     .unwrap_or_default();
                 // Older ACP questions stored extra actions after the custom answer.
-                if let Some(HarnessQuestionKind::AcpQuestion { other_index }) = question_kind {
+                if let Some(other_index) =
+                    question_kind.and_then(HarnessQuestionKind::other_option_index)
+                {
                     options.truncate(other_index.saturating_add(1));
                 }
                 Some((question, presentation, question_kind, options, Some(value)))
@@ -10486,7 +10488,10 @@ impl TuiApp {
         let notes = notes
             .map(|notes| notes.trim().to_owned())
             .filter(|notes| !notes.is_empty());
-        if matches!(question.question_kind, Some(HarnessQuestionKind::AcpQuestion { other_index }) if index == other_index)
+        if question
+            .question_kind
+            .and_then(HarnessQuestionKind::other_option_index)
+            == Some(index)
             && notes.is_none()
         {
             return Ok(());

@@ -100,13 +100,9 @@ impl UserQuestionDialog {
         let identity = self.explain.as_ref()?;
         (!identity.secret
             && matches!(self.presentation, UserQuestionPresentation::Question)
-            && matches!(
-                self.question_kind,
-                Some(
-                    HarnessQuestionKind::CodexAppServerUserInput
-                        | HarnessQuestionKind::AcpQuestion { .. }
-                )
-            )
+            && self.question_kind.is_some_and(|kind| {
+                kind == HarnessQuestionKind::CodexAppServerUserInput || kind.is_acp_question()
+            })
             && (self.key.workflow_task_id().is_none() || identity.origin.is_some()))
         .then_some(identity.id)
     }
@@ -453,16 +449,19 @@ fn workflow(
     {
         *assistant = recent(None, &source.events, usize::MAX, &q.question);
     }
-    let harness = match q.question_kind {
-        Some(HarnessQuestionKind::AcpQuestion { .. }) => step
-            .latest_harness_invocation
+    let harness = if q
+        .question_kind
+        .is_some_and(HarnessQuestionKind::is_acp_question)
+    {
+        step.latest_harness_invocation
             .as_ref()
             .map(|invocation| invocation.harness)
             .or(step.harness)
             .map(HarnessKind::real_kind)
             .filter(|harness| harness.is_acp())
-            .unwrap_or(HarnessKind::Antigravity),
-        _ => HarnessKind::Codex,
+            .unwrap_or(HarnessKind::Antigravity)
+    } else {
+        HarnessKind::Codex
     };
     Ok(Source {
         index: step.attempts,
@@ -539,7 +538,9 @@ fn prepare(
         let description =
             user_questions::sanitized_user_question_option_description(&option.description);
         let custom = user_questions::is_none_of_the_above_option(option)
-            || matches!(q.question_kind, Some(HarnessQuestionKind::AcpQuestion {other_index}) if other_index == index);
+            || q.question_kind
+                .and_then(HarnessQuestionKind::other_option_index)
+                == Some(index);
         choices.push(json!({
             "custom_answer": custom,
             "label": label,
@@ -1171,6 +1172,8 @@ mod tests {
             q.question_kind = Some(kind);
             assert_eq!(q.explain_id(), None);
         }
+        q.question_kind = Some(HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 });
+        assert!(q.explain_id().is_some());
         let legacy: HarnessUserQuestion = serde_json::from_value(
             json!({"question":"?","kind":"codex_app_server_user_input","options":[]}),
         )

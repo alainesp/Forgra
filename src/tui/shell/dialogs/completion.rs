@@ -24,9 +24,16 @@ impl CompletionResultDialog {
             .unwrap_or_else(|error| {
                 CompletionResult::Unavailable(format!("Result unavailable. {error:#}"))
             });
+        let show_history = origin.is_some() && matches!(step_id, "implement" | "review");
         Self {
+            history: if show_history {
+                model_execution::StepHistory::capture(&run.metadata, step_id)
+                    .map(std::sync::Arc::new)
+            } else {
+                None
+            },
             model: execution
-                .filter(|_| !matches!(step_id, "plan" | "git"))
+                .filter(|_| !show_history && !matches!(step_id, "plan" | "git"))
                 .and_then(|e| model_execution::details(&run.metadata, e))
                 .map(Box::new),
             task_id: run.metadata.id,

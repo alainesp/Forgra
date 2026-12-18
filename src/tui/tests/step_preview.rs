@@ -953,7 +953,7 @@ fn narrow_preview_scrolls_and_keeps_both_buttons_inside_popup() {
         app.recent_tasks = vec![run];
         app.open_dashboard_step_output(card, 0);
         let text = render_to_text(&mut app, 28, 12);
-        assert!(text.contains("Result unavailable"), "{text}");
+        assert!(text.contains("Review #1"), "{text}");
         assert!(
             text.contains("[ View Artifacts ]") && text.contains("[ Close ]"),
             "{text}"
@@ -1159,6 +1159,215 @@ fn recorded_request() -> crate::artifacts::ModelRequest {
             thread_default: Some("thread-model".into()),
             ..Default::default()
         }),
+    }
+}
+
+#[test]
+fn step_history_handles_missing_results_and_attempts() {
+    for step in ["implement", "review"] {
+        for recorded in [false, true] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            let (mut run, _) = single_artifact_recent_task(&root, step, "output.json", "");
+            if !recorded {
+                run.metadata.step_executions.clear();
+            }
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            app.recent_tasks = vec![run];
+            app.open_core_tab(MainView::Dashboard);
+            click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            render_to_text(&mut app, 120, 40);
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let copied = take_test_clipboard_text().unwrap();
+            if recorded {
+                assert!(copied.starts_with("| Step #"));
+                assert!(copied.contains("| — | — | — | — | — |"));
+                assert!(copied.contains(" |\n\nResult unavailable."));
+            } else {
+                assert!(copied.starts_with("Result unavailable."));
+            }
+        }
+    }
+}
+
+#[test]
+fn step_history_preview_scroll_selection_and_copy_without_io() {
+    for archived in [false, true] {
+        for (step, title, role, result, expected) in [
+            (
+                "implement",
+                "Implement",
+                HarnessRole::WorkflowImplement,
+                json!({"summary":"Latest", "validation_summary":"Checked", "changed_files":[]}),
+                "Summary",
+            ),
+            (
+                "review",
+                "Review",
+                HarnessRole::WorkflowReview,
+                json!({"blockers":[]}),
+                "Review passed",
+            ),
+        ] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            let (mut run, _) = single_artifact_recent_task(&root, step, "output.json", "old");
+            let now = OffsetDateTime::now_utc();
+            run.metadata.record_step_execution_start("plan", 1, now);
+            run.metadata.record_step_execution_start(step, 2, now);
+            run.metadata.record_step_execution_start(step, 3, now);
+            let attempts = &mut run.metadata.step_executions;
+            let mut request = recorded_request();
+            request.selection.step = step.into();
+            request.selection.role = Some(role);
+            request.owner = 2;
+            attempts[1].transcript_routes.push((1, 3));
+            attempts[1].requests.push(request.clone());
+            request.owner = 3;
+            request.index = 2;
+            request.selection.effort = Some("low".into());
+            request.evidence = None;
+            attempts[2].requests.push(request.clone());
+            request.owner = 4;
+            request.index = 1;
+            request.selection.effort = Some("high".into());
+            request.selection.manual = true;
+            if step == "implement" {
+                request.selection.rework = Some(Box::new(crate::artifacts::ReviewEffortDecision {
+                    review_step: "review".into(),
+                    index: 1,
+                    mode: crate::harness_config::ReviewReworkEffort::Adaptive,
+                    harness: HarnessKind::Codex,
+                    model: request.selection.model.clone(),
+                    baseline: Some("low".into()),
+                    requested: request.selection.effort.clone(),
+                    manual: false,
+                    escalation_from: None,
+                    increased: true,
+                    reason: "Persistent High".into(),
+                    highs: Vec::new(),
+                }));
+            }
+            attempts[3].requests.push(request);
+            let path = run
+                .task_dir
+                .join(&attempts[3].execution_dir)
+                .join("output.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, result.to_string()).unwrap();
+            let relative = format!("{}/output.json", attempts[3].execution_dir);
+            attempts[3].artifact_paths.push(relative.clone());
+            run.metadata.steps[0].artifact = Some(relative.clone());
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            let scope = if archived {
+                app.dashboard_max_age_hours = 1;
+                app.dashboard_max_age_hours_config = Some(1);
+                run.metadata.updated_at -= time::Duration::hours(24);
+                app.open_core_tab(MainView::ArchivedTasks);
+                TaskDetailHitScope::ArchivedTasks
+            } else {
+                app.open_core_tab(MainView::Dashboard);
+                TaskDetailHitScope::Dashboard
+            };
+            app.recent_tasks = vec![run];
+            click_step(&mut app, scope, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 140, 48);
+                let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+                let text = buffer_area_text(&buffer, hit.text_area);
+                assert!(text.starts_with("Step #"), "{text}");
+                assert!(!text.contains("[M]") && !text.contains("Plan #"));
+                let lines: Vec<_> = text.lines().collect();
+                let index = lines.iter().position(|l| l.contains(expected)).unwrap();
+                assert!(lines[index - 1].trim().is_empty());
+                assert!(!lines[index - 2].trim().is_empty());
+            }
+            let area = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .text_area;
+            assert!(!app.toggle_model_details(Some((area.x, area.y))));
+            app.handle_completion_result_dialog_key(KeyEvent::new(
+                KeyCode::Char('m'),
+                KeyModifiers::NONE,
+            ));
+            assert!(
+                app.pending_completion_result_dialog()
+                    .unwrap()
+                    .model
+                    .is_none()
+            );
+            // The provider moves from a grid cell to a labeled line on resize.
+            let buffer = render_to_buffer(&mut app, 140, 48);
+            let (x, y) = (area.y..area.bottom())
+                .find_map(|y| {
+                    buffer_row_text(&buffer, y, area.x, area.width)
+                        .find("Codex")
+                        .map(|column| (area.x + column as u16, y))
+                })
+                .unwrap();
+            for (kind, column) in [
+                (MouseEventKind::Down(MouseButton::Left), x),
+                (MouseEventKind::Drag(MouseButton::Left), x + 4),
+                (MouseEventKind::Up(MouseButton::Left), x + 4),
+            ] {
+                app.handle_mouse_event(mouse(kind, column, y));
+            }
+            let frame = render_to_text(&mut app, 32, 18);
+            assert!(frame.contains("Provider:"), "{frame}");
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            assert_eq!(take_test_clipboard_text().unwrap(), "Codex");
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            render_to_text(&mut app, 140, 48);
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let copied = take_test_clipboard_text().unwrap();
+            let (table, body) = copied.split_once("\n\n").unwrap();
+            assert!(table.starts_with(&format!("| {} |", model_execution::HEADERS.join(" | "))));
+            assert_eq!(table.lines().count(), 5);
+            for (i, row) in table.lines().skip(2).enumerate() {
+                assert!(row.starts_with(&format!("| {title} #{} |", i + 1)), "{row}");
+            }
+            assert!(table.contains("High") && table.contains("<br>Low (req)"));
+            if step == "implement" {
+                assert!(table.contains("Repeated High finding"));
+            }
+            assert!(table.contains("gpt-6.3-astra") && table.contains("Manually selected"));
+            assert!(
+                table.contains("Low (req)") && table.contains("request only"),
+                "{table}"
+            );
+            assert!(!body.starts_with('\n') && body.contains(expected), "{body}");
+            render_to_text(&mut app, 32, 18);
+            let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+            app.handle_mouse_event(mouse(
+                MouseEventKind::ScrollDown,
+                hit.text_area.x,
+                hit.text_area.y,
+            ));
+            assert!(app.pending_completion_result_dialog().unwrap().body_scroll > 0);
+            app.handle_completion_result_dialog_key(KeyEvent::new(
+                KeyCode::End,
+                KeyModifiers::NONE,
+            ));
+            let frame = render_to_text(&mut app, 32, 18);
+            assert!(frame.contains(expected), "{frame}");
+            assert!(app.pending_completion_result_dialog().unwrap().body_scroll > 0);
+            assert_eq!(app.layout.completion_result_button_hits.len(), 2);
+            drop(_guard);
+            for key in [KeyCode::Right, KeyCode::Left, KeyCode::Enter] {
+                app.handle_completion_result_dialog_key(KeyEvent::new(key, KeyModifiers::NONE));
+            }
+            let tab = app.active_tab_id().unwrap();
+            let state = app.task_output_state_for_tab(tab).unwrap();
+            assert!(
+                matches!(&state.entries[state.selected_output], TaskOutputEntry::File {path, ..} if path == &relative)
+            );
+        }
     }
 }
 

@@ -564,6 +564,7 @@ pub(super) const HEADERS: [&str; 8] = [
     "Notes",
 ];
 pub(super) type Cells = [String; 8];
+#[derive(Debug, Clone)]
 pub(super) struct HistoryRow {
     pub sequence: u32,
     pub settings: Vec<Cells>,
@@ -635,6 +636,34 @@ fn transition(want: String, got: Option<&str>) -> String {
 }
 
 pub(super) fn history(meta: &TaskMetadata, full: bool) -> Vec<HistoryRow> {
+    history_rows(meta, full, None)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StepHistory {
+    pub rows: Vec<HistoryRow>,
+    pub markdown: std::sync::Arc<str>,
+}
+
+impl StepHistory {
+    pub(super) fn capture(meta: &TaskMetadata, step: &str) -> Option<Self> {
+        let ordered = |full| {
+            let mut rows = history_rows(meta, full, Some(step));
+            rows.sort_by_key(|row| row.sequence);
+            rows
+        };
+        let rows = ordered(false);
+        if rows.is_empty() {
+            return None;
+        }
+        Some(Self {
+            rows,
+            markdown: format_history(ordered(true)).into(),
+        })
+    }
+}
+
+fn history_rows(meta: &TaskMetadata, full: bool, step: Option<&str>) -> Vec<HistoryRow> {
     let ids: Vec<_> = meta
         .step_executions
         .iter()
@@ -650,6 +679,7 @@ pub(super) fn history(meta: &TaskMetadata, full: bool) -> Vec<HistoryRow> {
     let labels = super::model_labels::model_labels(ids.iter().copied());
     let labels: std::collections::HashMap<_, _> = ids.into_iter().zip(labels).collect();
     attempts(meta)
+        .filter(|e| step.is_none_or(|id| e.step_id == id))
         .map(|e| {
             let name = if e.role == Some(HarnessRole::ConflictResolution) {
                 "Conflict resolution".into()
@@ -765,6 +795,10 @@ pub(super) fn history(meta: &TaskMetadata, full: bool) -> Vec<HistoryRow> {
 }
 
 pub(super) fn history_markdown(meta: &TaskMetadata) -> String {
+    format_history(history(meta, true))
+}
+
+fn format_history(rows: Vec<HistoryRow>) -> String {
     fn escape(value: &str) -> String {
         value
             .replace('&', "&amp;")
@@ -780,7 +814,7 @@ pub(super) fn history_markdown(meta: &TaskMetadata) -> String {
         HEADERS.join(" | "),
         ["---"; 8].join(" | ")
     );
-    for row in history(meta, true) {
+    for row in rows {
         let cells: [String; 8] = std::array::from_fn(|i| {
             let mut values = row
                 .settings

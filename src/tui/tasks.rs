@@ -124,6 +124,8 @@ struct HistoryDocument {
 }
 
 struct HistoryLayout {
+    fragments: Option<Vec<super::selectable_text::TableFragment>>,
+    setting: usize,
     width: u16,
     columns: [usize; 8],
 }
@@ -172,37 +174,71 @@ impl HistoryLayout {
             let extra = available - total(&columns);
             columns[if columns[7] > 0 { 7 } else { 3 }] += extra;
         }
-        Self { width, columns }
+        Self {
+            width,
+            columns,
+            fragments: None,
+            setting: 0,
+        }
     }
 
-    fn grid(&self, cells: &model_execution::Cells) -> Vec<Line<'static>> {
+    fn record(&mut self, field: usize, row: usize, column: usize, start: isize) {
+        if let Some(fragments) = &mut self.fragments {
+            fragments.push(super::selectable_text::TableFragment {
+                cell: (self.setting, field),
+                row,
+                column,
+                start,
+            });
+        }
+    }
+
+    fn grid(&mut self, cells: &model_execution::Cells, start: usize) -> Vec<Line<'static>> {
         let mut lines = vec![Line::default()];
-        let mut offset: usize = 0;
-        for (&width, value) in self.columns.iter().zip(cells) {
+        let mut column: usize = 0;
+        for (i, (width, value)) in self.columns.into_iter().zip(cells).enumerate() {
             if width == 0 {
                 continue;
             }
-            let wrapped = super::shared::soft_wrap_line(&Line::from(value.clone()), width as u16);
+            let mut row = start;
+            let wrapped = super::shared::soft_wrap_with_offsets(
+                &Line::from(value.clone()),
+                width as u16,
+                |offset| {
+                    self.record(i, row, column, offset as isize);
+                    row += 1;
+                },
+            );
             lines.resize_with(lines.len().max(wrapped.len()), Line::default);
             for (line, part) in lines.iter_mut().zip(wrapped) {
-                line.push_span(" ".repeat(offset.saturating_sub(line.width())));
+                line.push_span(" ".repeat(column.saturating_sub(line.width())));
                 line.spans.extend(part.spans);
             }
-            offset += width + 2;
+            column += width + 2;
         }
         lines
     }
 
-    fn append(&self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
+    fn append(&mut self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
         if self.columns[3] > 0 || !cells[0].is_empty() {
-            lines.extend(self.grid(cells));
+            lines.extend(self.grid(cells, lines.len()));
         }
         for i in [3, 4, 5, 2, 1, 6, 7] {
             if self.columns[i] == 0 && !cells[i].is_empty() {
-                let text = format!("{}: {}", model_execution::HEADERS[i], cells[i]);
-                lines.extend(super::shared::soft_wrap_line(&Line::from(text), self.width));
+                let label = model_execution::HEADERS[i];
+                let text = format!("{label}: {}", cells[i]);
+                let mut row = lines.len();
+                lines.extend(super::shared::soft_wrap_with_offsets(
+                    &Line::from(text),
+                    self.width,
+                    |offset| {
+                        self.record(i, row, 0, offset as isize - (label.len() + 2) as isize);
+                        row += 1;
+                    },
+                ));
             }
         }
+        self.setting += 1;
     }
 }
 
@@ -224,18 +260,18 @@ fn history_attempt_layout_wraps_without_clipping() {
             .map(String::from),
         ],
     };
-    let layout = HistoryLayout::new(std::slice::from_ref(&row), 120);
+    let mut layout = HistoryLayout::new(std::slice::from_ref(&row), 120);
     let mut lines = Vec::new();
     layout.append(&row.settings[0], &mut lines);
     assert_eq!(lines.len(), 1);
-    let header = layout.grid(&model_execution::HEADERS.map(String::from))[0].to_string();
+    let header = layout.grid(&model_execution::HEADERS.map(String::from), 0)[0].to_string();
     for (label, value) in model_execution::HEADERS.iter().zip(&row.settings[0]) {
         assert_eq!(header.find(label), lines[0].to_string().rfind(value));
     }
     row.settings[0][3] = "long-identifier-".repeat(6);
     row.settings[0][7] = "wrapped notes ".repeat(10);
     for width in 12..=120 {
-        let layout = HistoryLayout::new(std::slice::from_ref(&row), width);
+        let mut layout = HistoryLayout::new(std::slice::from_ref(&row), width);
         lines.clear();
         layout.append(&row.settings[0], &mut lines);
         assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
@@ -249,9 +285,29 @@ fn history_attempt_layout_wraps_without_clipping() {
     }
 }
 
-impl HistoryDocument {
-    fn new(run: &RecentTask, icons: IconMode, width: u16) -> Self {
-        let mut rows = model_execution::history(&run.metadata, false);
+pub(super) fn prepend_history(
+    body: &mut super::selectable_text::SelectableTextBody,
+    history: &model_execution::StepHistory,
+    icons: IconMode,
+    width: u16,
+) {
+    let mut rows = history.rows.clone();
+    let mut layout = HistoryLayout::for_display(&mut rows, icons, width);
+    let mut lines = vec![layout.header()];
+    layout.fragments = Some(Vec::new());
+    for cells in rows.iter().flat_map(|row| &row.settings) {
+        layout.append(cells, &mut lines);
+    }
+    body.prepend_table(
+        Text::from(lines),
+        width.into(),
+        history.markdown.clone(),
+        layout.fragments.unwrap_or_default(),
+    );
+}
+
+impl HistoryLayout {
+    fn for_display(rows: &mut [model_execution::HistoryRow], icons: IconMode, width: u16) -> Self {
         for cell in rows.iter_mut().flat_map(|r| &mut r.settings).flatten() {
             *cell = model_execution::ascii(&sanitize_plain_text(cell), icons)
                 .replace(['\n', '\r', '\t'], " ");
@@ -259,14 +315,28 @@ impl HistoryDocument {
                 *cell = cell.replace('→', "->").replace('—', "-");
             }
         }
-        let layout = HistoryLayout::new(&rows, width);
-        let header = layout
-            .grid(&model_execution::HEADERS.map(String::from))
-            .remove(0)
-            .style(Style::default().add_modifier(Modifier::BOLD));
+        Self::new(rows, width)
+    }
+
+    fn header(&mut self) -> Line<'static> {
+        let mut header = self
+            .grid(&model_execution::HEADERS.map(String::from), 0)
+            .remove(0);
+        for span in &mut header.spans {
+            span.style = span.style.add_modifier(Modifier::BOLD);
+        }
+        header
+    }
+}
+
+impl HistoryDocument {
+    fn new(run: &RecentTask, icons: IconMode, width: u16) -> Self {
+        let mut rows = model_execution::history(&run.metadata, false);
+        let mut layout = HistoryLayout::for_display(&mut rows, icons, width);
+        let header = layout.header();
         let mut lines = vec![];
         let attempts = rows
-            .into_iter()
+            .iter()
             .map(|row| {
                 let start = lines.len();
                 let settings = row

@@ -500,7 +500,11 @@ If a workflow resolver needs additional files, the dialog shows the resolution s
 
 ### Workflow model details
 
-The live transcript shows the workflow provider, model and reasoning effort under its header. Completed step previews on Dashboard and Archived Tasks show the same summary except for Plan and Git. These two previews use the full body for the result or unavailable message and ignore model expansion by click or **M**. Click it or press **M** to read **Model details**. Toggle it again to return to the result. The details compare requested and confirmed values, show full model identifiers and backend names, and explain the profile, overrides and repair policy.
+The live transcript shows the workflow provider, model and reasoning effort under its header. On Dashboard and Archived Tasks, completed Implement and Review previews open at the **Execution history** header. The table shows only that step's attempts, oldest first, including retries and rework. Missing model data appears as dashes. Narrow terminals wrap values and label fields that do not fit across the screen. The latest result or an unavailable message follows after one blank line. With no attempts, only the result or message appears.
+
+Scroll the table and result together. **Ctrl+A** then **Ctrl+C** copies the history as a Markdown table with full model identifiers and selection explanations, followed by a blank line and the result. Drag to copy just the selected text. These previews have no **M** toggle.
+
+Plan and Git show only the result or unavailable message. Other completed step previews show the model summary when available. Click it or press **M** to read **Model details**. Toggle it again to return to the result. The details compare requested and confirmed values, show full model identifiers and backend names, and explain the profile, overrides and repair policy.
 
 **Planned** describes a forecast. **Requested** means a running request is awaiting confirmation. **Unconfirmed** means the request ended without evidence for that field. Confirmed values have no suffix. A warning mark indicates a confirmed difference. **Provider managed** identifies effort controlled by the provider.
 

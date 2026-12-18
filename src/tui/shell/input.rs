@@ -1969,6 +1969,7 @@ impl TuiApp {
                     && let Some((rating, reason)) = crate::tui::dashboard::current_difficulty(run)
                 {
                     self.show_step_preview(CompletionResultDialog {
+                        history: None,
                         model: None,
                         task_id: id,
                         step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),

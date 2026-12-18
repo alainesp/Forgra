@@ -994,7 +994,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
-            let body = completion_body(&dialog.result, model, body_width, palette, icon_mode);
+            let body = completion_body(dialog, body_width, palette, icon_mode);
             let layout = Reading {
                 rows: body.row_count(),
                 chrome: 6 + u16::from(stacked) + model_height(body_width),
@@ -1077,14 +1077,16 @@ pub(in crate::tui) fn render_completion_result_dialog(
         );
     }
     let content_area = Rect::new(inner.x, inner.y + height, inner.width, body_height - height);
+    let mut scroll = dialog.body_scroll;
     reflow_reading(
         reading,
         content_area.width,
         &body,
-        |w| completion_body(&dialog.result, model, w, palette, icon_mode),
-        &mut dialog.body_scroll,
+        |w| completion_body(dialog, w, palette, icon_mode),
+        &mut scroll,
         selection.as_deref_mut(),
     );
+    dialog.body_scroll = scroll;
     if let Some(m) = dialog.model.as_mut() {
         m.hit = Some(header);
     }
@@ -1773,14 +1775,15 @@ fn audit_findings_popup_rect(area: Rect, width: u16, rendered_row_count: usize) 
 }
 
 fn completion_body(
-    result: &CompletionResult,
-    model: Option<&model_execution::Details>,
+    dialog: &CompletionResultDialog,
     width: u16,
     palette: ThemePalette,
     icons: IconMode,
 ) -> SelectableDialogBody {
-    let mut body = result.body(width, palette, icons);
-    if let Some(m) = model.filter(|m| m.saved_scroll.is_some()) {
+    let mut body = dialog.result.body(width, palette, icons);
+    if let Some(history) = &dialog.history {
+        crate::tui::tasks::prepend_history(&mut body, history, icons, width);
+    } else if let Some(m) = dialog.model.as_ref().filter(|m| m.saved_scroll.is_some()) {
         body.prepend_details(model_execution::ascii(&m.body, icons), width as usize);
     }
     body
@@ -6557,13 +6560,8 @@ impl TuiApp {
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
                 let target = task_step_body_selection_target(kind, &identity);
-                let body = completion_body(
-                    &dialog.result,
-                    dialog.model.as_deref(),
-                    hit.text_area.width,
-                    self.palette,
-                    self.icon_mode,
-                );
+                let body =
+                    completion_body(dialog, hit.text_area.width, self.palette, self.icon_mode);
                 let row_count = body.row_count();
                 Some((target, body, hit.text_area, hit.scroll, row_count))
             }

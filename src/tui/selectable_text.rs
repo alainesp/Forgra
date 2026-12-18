@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthChar;
 pub(in crate::tui) struct SelectableTextBody {
     pub(in crate::tui) rows: Vec<SelectableTextRow>,
     copy_source: SelectableTextCopySource,
+    table: Option<Box<TablePrefix>>,
     pub(in crate::tui) call_rows: Vec<Range<usize>>,
     pub(in crate::tui) focus: Option<(Range<usize>, Style)>,
 }
@@ -109,6 +110,7 @@ impl ExactTextBuilder {
         }
         SelectableTextBody {
             rows: self.rows,
+            table: None,
             copy_source: SelectableTextCopySource::Exact(self.source_lines),
             call_rows: Vec::new(),
             focus: None,
@@ -116,7 +118,38 @@ impl ExactTextBuilder {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct TableFragment {
+    pub cell: (usize, usize),
+    pub row: usize,
+    pub column: usize,
+    // Source character offset relative to the value. Labels precede zero.
+    pub start: isize,
+}
+
+#[derive(Debug, Clone)]
+struct TablePrefix {
+    markdown: std::sync::Arc<str>,
+    lines: usize,
+    fragments: Vec<TableFragment>,
+}
+
 impl SelectableTextBody {
+    pub(super) fn prepend_table(
+        &mut self,
+        text: Text<'static>,
+        width: usize,
+        markdown: std::sync::Arc<str>,
+        fragments: Vec<TableFragment>,
+    ) {
+        self.table = Some(Box::new(TablePrefix {
+            markdown,
+            lines: text.lines.len() + 1,
+            fragments,
+        }));
+        self.prepend_text(text, width);
+    }
+
     pub(super) fn animate_headers(
         &mut self,
         headers: &[(usize, FoldId)],
@@ -176,6 +209,7 @@ impl SelectableTextBody {
         }
         Self {
             rows,
+            table: None,
             copy_source: SelectableTextCopySource::Markdown {
                 lines: preview.source_lines,
                 verbatim_select_all: false,
@@ -187,7 +221,10 @@ impl SelectableTextBody {
 
     /// Keep the result's source mapping intact when adding plain-text model details.
     pub(super) fn prepend_details(&mut self, text: String, width: usize) {
-        let mut header = Text::from(text);
+        self.prepend_text(Text::from(text), width);
+    }
+
+    fn prepend_text(&mut self, mut header: Text<'static>, width: usize) {
         header.push_line(Line::default());
         let mut prefix = Self::from_exact_text(header, width);
         let SelectableTextCopySource::Exact(mut source) = prefix.copy_source else {
@@ -303,6 +340,19 @@ impl SelectableTextBody {
 
     pub(in crate::tui) fn selected_text(&self, range: SelectableTextRange) -> Option<String> {
         let (start, end) = self.normalized_selection(range)?;
+        if let Some(table) = &self.table
+            && self.select_all_positions() == Some((start, end))
+        {
+            let lines = match &self.copy_source {
+                SelectableTextCopySource::Exact(lines)
+                | SelectableTextCopySource::Markdown { lines, .. } => lines,
+            };
+            return Some(format!(
+                "{}\n\n{}",
+                table.markdown,
+                lines[table.lines..].join("\n")
+            ));
+        }
         match &self.copy_source {
             SelectableTextCopySource::Exact(lines) => self.selected_exact_text(lines, start, end),
             SelectableTextCopySource::Markdown {
@@ -424,6 +474,44 @@ impl SelectableTextBody {
         previous: &Self,
         position: SelectableTextPosition,
     ) -> Option<SelectableTextPosition> {
+        if let (Some(old), Some(new)) = (&previous.table, &self.table) {
+            if position.row == 0 {
+                return Some(self.clamp_position(position));
+            }
+            if position.row == old.lines - 1 {
+                return Some(SelectableTextPosition {
+                    row: new.lines - 1,
+                    column: 0,
+                });
+            }
+            if position.row < old.lines {
+                let source = old
+                    .fragments
+                    .iter()
+                    .filter(|f| f.row == position.row)
+                    .min_by_key(|f| {
+                        (
+                            f.column > position.column,
+                            f.column.abs_diff(position.column),
+                        )
+                    })?;
+                let row = &previous.rows[position.row].text;
+                let before = |column| char_offset_for_display_column(row, 0, column) as isize;
+                let offset = source.start + before(position.column) - before(source.column);
+                let target = new
+                    .fragments
+                    .iter()
+                    .filter(|f| f.cell == source.cell)
+                    .min_by_key(|f| (f.start > offset, f.start.abs_diff(offset)))?;
+                let row = &self.rows[target.row].text;
+                let start = char_offset_for_display_column(row, 0, target.column);
+                let end = start + (offset - target.start).max(0) as usize;
+                return Some(SelectableTextPosition {
+                    row: target.row,
+                    column: display_width(&substring_until_char(row, end)),
+                });
+            }
+        }
         let SelectableTextCopySource::Exact(old) = &previous.copy_source else {
             return None;
         };

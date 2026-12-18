@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 
@@ -663,13 +663,31 @@ pub fn update_onboarding_forgra_config(
     .map(|_| ())
 }
 
-fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static str> {
+pub(crate) fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static str> {
     match role {
+        HarnessRole::Git => Some("low"),
+        HarnessRole::ConflictResolution | HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan => {
+            Some("max")
+        }
         HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
         HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
         HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
         _ => None,
     }
+}
+
+fn allocated_opencode_profile_name(
+    profiles: &BTreeMap<String, HarnessProfile>,
+    assigned: &BTreeSet<String>,
+    role: HarnessRole,
+) -> String {
+    let mut name = role_id(role).to_owned();
+    let mut suffix = 1;
+    while profiles.contains_key(&name) || assigned.contains(&name) {
+        name = format!("{}_{suffix}", role_id(role));
+        suffix += 1;
+    }
+    name
 }
 
 pub(crate) fn apply_onboarding_config(
@@ -709,11 +727,24 @@ pub(crate) fn apply_onboarding_config(
     }
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
     persist_expanded_roles(&mut root, &config)?;
+    let split_shared_profiles = primary_harness == HarnessKind::OpenCode;
+    let mut assigned_profile_names = BTreeSet::new();
+    let mut role_writes = Vec::with_capacity(HARNESS_ROLE_INFOS.len());
     for info in HARNESS_ROLE_INFOS {
-        let profile_name = profile_name_for_role_or_default(&config, info.role);
+        let source_profile_name = profile_name_for_role_or_default(&config, info.role);
+        let profile_name =
+            if split_shared_profiles && assigned_profile_names.contains(&source_profile_name) {
+                allocated_opencode_profile_name(
+                    &config.harness_profiles,
+                    &assigned_profile_names,
+                    info.role,
+                )
+            } else {
+                source_profile_name.clone()
+            };
         let mut profile = config
             .harness_profiles
-            .get(&profile_name)
+            .get(&source_profile_name)
             .cloned()
             .unwrap_or_else(|| default_profile_for_role(info.role));
         if profile.harness != primary_harness {
@@ -727,7 +758,11 @@ pub(crate) fn apply_onboarding_config(
         }
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
-        write_role_profile_to_root(&mut root, info.role, &profile_name, &profile)?;
+        assigned_profile_names.insert(profile_name.clone());
+        role_writes.push((info.role, profile_name, profile));
+    }
+    for (role, profile_name, profile) in role_writes {
+        write_role_profile_to_root(&mut root, role, &profile_name, &profile)?;
     }
     write_config_root(&path, &root)?;
     Ok(previous_review)
@@ -1549,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_config_update_defaults_opencode_model_and_difficulty_efforts() {
+    fn onboarding_config_update_defaults_opencode_model_and_role_efforts() {
         let (_temp, root) = temp_utf8_dir();
         let path = config_path(&root);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1586,6 +1621,10 @@ mod tests {
                 info.id
             );
             let expected_effort = match info.role {
+                HarnessRole::Git => Some("low"),
+                HarnessRole::ConflictResolution
+                | HarnessRole::WorkflowAsk
+                | HarnessRole::WorkflowPlan => Some("max"),
                 HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
                 HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
                 HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
@@ -1599,6 +1638,212 @@ mod tests {
                 info.id
             );
         }
+        assert_eq!(opencode_onboarding_effort(HarnessRole::Fast), None);
+    }
+
+    #[test]
+    fn onboarding_opencode_primary_splits_shared_role_profiles() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let unrelated = json!({
+            "harness": "opencode",
+            "model": "keep/model",
+            "effort": "high",
+            "opencode_agent": "custom"
+        });
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "harness_profiles": {
+                    "shared": {
+                        "harness": "opencode",
+                        "model": "old/model",
+                        "effort": "low",
+                        "opencode_agent": "planner",
+                        "approval_policy": "auto"
+                    },
+                    "unrelated": unrelated.clone()
+                },
+                "roles": {
+                    "git": "shared",
+                    "git_conflict_resolution": "shared",
+                    "ask": "shared",
+                    "plan": "shared"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::OpenCode],
+            HarnessKind::OpenCode,
+            ApprovalPolicy::ProviderAuto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["roles"]["git"], "shared");
+        assert_eq!(saved["harness_profiles"]["unrelated"], unrelated);
+        let shared_roles = [
+            HarnessRole::Git,
+            HarnessRole::ConflictResolution,
+            HarnessRole::WorkflowAsk,
+            HarnessRole::WorkflowPlan,
+        ];
+        let mut shared_profile_names = BTreeSet::new();
+        for role in shared_roles {
+            let name = saved["roles"][role_id(role)].as_str().unwrap();
+            assert!(shared_profile_names.insert(name.to_owned()), "{name}");
+            assert_eq!(
+                saved["harness_profiles"][name]["opencode_agent"], "planner",
+                "{name}"
+            );
+        }
+        assert!(shared_profile_names.contains("shared"));
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            config.harness_profiles["unrelated"],
+            HarnessProfile {
+                opencode_agent: Some("custom".to_owned()),
+                harness: HarnessKind::OpenCode,
+                model: Some("keep/model".to_owned()),
+                effort: Some("high".to_owned()),
+                codex_service_tier: None,
+                codex_sandbox: None,
+                approval_policy: None,
+            }
+        );
+        let mut all_profile_names = BTreeSet::new();
+        for info in HARNESS_ROLE_INFOS {
+            assert!(
+                all_profile_names.insert(config.roles[&info.role].clone()),
+                "{}",
+                info.id
+            );
+            let profile = profile_for_role(&config, info.role).unwrap();
+            assert_eq!(profile.harness, HarnessKind::OpenCode, "{}", info.id);
+            assert_eq!(
+                profile.model.as_deref(),
+                Some(DEFAULT_OPENCODE_MODEL),
+                "{}",
+                info.id
+            );
+            assert_eq!(
+                profile.effort.as_deref(),
+                opencode_onboarding_effort(info.role),
+                "{}",
+                info.id
+            );
+            assert_eq!(
+                profile.approval_policy,
+                Some(ApprovalPolicy::ProviderAuto),
+                "{}",
+                info.id
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_non_opencode_primary_preserves_shared_role_profiles() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "harness_profiles": {
+                    "shared": { "harness": "opencode", "model": "old/model", "effort": "low" }
+                },
+                "roles": {
+                    "git": "shared",
+                    "git_conflict_resolution": "shared",
+                    "ask": "shared",
+                    "plan": "shared"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::Codex],
+            HarnessKind::Codex,
+            ApprovalPolicy::Auto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for role in [
+            HarnessRole::Git,
+            HarnessRole::ConflictResolution,
+            HarnessRole::WorkflowAsk,
+            HarnessRole::WorkflowPlan,
+        ] {
+            assert_eq!(saved["roles"][role_id(role)], "shared", "{}", role_id(role));
+        }
+        assert!(saved["harness_profiles"].get("plan").is_none());
+        assert!(
+            saved["harness_profiles"]
+                .get("git_conflict_resolution")
+                .is_none()
+        );
+        let config = load_validated_forgra_config(&root).unwrap();
+        for info in HARNESS_ROLE_INFOS {
+            let profile = profile_for_role(&config, info.role).unwrap();
+            assert_eq!(profile.harness, HarnessKind::Codex, "{}", info.id);
+            assert_eq!(profile.model, None, "{}", info.id);
+            assert_eq!(profile.effort, None, "{}", info.id);
+        }
+    }
+
+    #[test]
+    fn onboarding_opencode_rerun_resets_edited_role_efforts() {
+        let (_temp, root) = temp_utf8_dir();
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::OpenCode],
+            HarnessKind::OpenCode,
+            ApprovalPolicy::ProviderAuto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
+
+        update_role_profile(&root, HarnessRole::WorkflowAsk, |profile| {
+            profile.model = Some("edited/model".to_owned());
+            profile.effort = Some("low".to_owned());
+        })
+        .unwrap();
+        {
+            let config = load_validated_forgra_config(&root).unwrap();
+            let ask = profile_for_role(&config, HarnessRole::WorkflowAsk).unwrap();
+            assert_eq!(ask.model.as_deref(), Some("edited/model"));
+            assert_eq!(ask.effort.as_deref(), Some("low"));
+        }
+
+        update_onboarding_forgra_config(
+            &root,
+            &[HarnessKind::OpenCode],
+            HarnessKind::OpenCode,
+            ApprovalPolicy::ProviderAuto,
+            &[vec!["cargo".to_owned(), "test".to_owned()]],
+            None,
+        )
+        .unwrap();
+
+        let config = load_validated_forgra_config(&root).unwrap();
+        let ask = profile_for_role(&config, HarnessRole::WorkflowAsk).unwrap();
+        assert_eq!(ask.model.as_deref(), Some(DEFAULT_OPENCODE_MODEL));
+        assert_eq!(ask.effort.as_deref(), Some("max"));
     }
 
     #[test]

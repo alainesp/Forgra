@@ -33681,6 +33681,10 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
             Some(crate::harness_config::DEFAULT_OPENCODE_MODEL)
         );
         let expected_effort = match info.role {
+            HarnessRole::Git => Some("low"),
+            HarnessRole::ConflictResolution
+            | HarnessRole::WorkflowAsk
+            | HarnessRole::WorkflowPlan => Some("max"),
             HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
             HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
             HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
@@ -34386,11 +34390,13 @@ async fn onboarding_opencode_skips_model_selection_and_uses_default_for_detectio
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].step_id, "onboarding_project_detection");
+    assert_eq!(requests[0].harness, HarnessKind::OpenCode);
+    assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
     assert_eq!(
         requests[0].options.model.as_deref(),
         Some(crate::harness_config::DEFAULT_OPENCODE_MODEL)
     );
-    assert_eq!(requests[0].options.effort, None);
+    assert_eq!(requests[0].options.effort.as_deref(), Some("max"));
 }
 
 #[tokio::test]
@@ -34619,47 +34625,115 @@ async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_test
 }
 
 #[tokio::test]
-async fn onboarding_ai_requests_use_configured_plan_profile_and_launch_directory() {
-    let plan_model = "antigravity-configured-plan";
-    let plan_effort = "low";
+async fn onboarding_ai_requests_use_codex_primary_defaults_not_saved_role_profiles() {
     assert_onboarding_ai_requests(
-        HarnessProfile {
-            opencode_agent: None,
-            harness: HarnessKind::Antigravity,
-            model: Some(plan_model.to_owned()),
-            effort: Some(plan_effort.to_owned()),
-            codex_service_tier: None,
-            codex_sandbox: None,
-            approval_policy: Some(ApprovalPolicy::Auto),
-        },
-        plan_model,
-        plan_effort,
+        HarnessKind::Codex,
+        "gpt-6.3-astra",
+        "xhigh",
+        "gpt-6.3-astra",
+        "xhigh",
     )
     .await;
 }
 
 #[tokio::test]
-async fn onboarding_ai_requests_override_codex_plan_model_and_effort() {
+async fn onboarding_ai_requests_use_antigravity_catalog_defaults_not_saved_role_profiles() {
     assert_onboarding_ai_requests(
-        HarnessProfile {
-            opencode_agent: None,
-            harness: HarnessKind::Codex,
-            model: Some("gpt-6.2-astra".to_owned()),
-            effort: Some("medium".to_owned()),
-            codex_service_tier: Some(crate::harness_adapters::CodexServiceTier::Fast),
-            codex_sandbox: Some(CodexSandboxMode::ReadOnly),
-            approval_policy: Some(ApprovalPolicy::AskUser),
-        },
-        "gpt-6.2-sol",
-        "high",
+        HarnessKind::Antigravity,
+        "Gemini 4 Neon",
+        "High",
+        "Gemini 4 Neon",
+        "High",
     )
     .await;
 }
 
+#[tokio::test]
+async fn onboarding_ai_requests_use_opencode_primary_defaults_not_saved_role_profiles() {
+    assert_onboarding_ai_requests(
+        HarnessKind::OpenCode,
+        crate::harness_config::DEFAULT_OPENCODE_MODEL,
+        "max",
+        crate::harness_config::DEFAULT_OPENCODE_MODEL,
+        "max",
+    )
+    .await;
+}
+
+fn onboarding_setup_test_catalog(primary_harness: HarnessKind) -> HarnessCatalog {
+    let mut catalog = HarnessCatalog::with_static_fallbacks();
+    match primary_harness {
+        HarnessKind::Codex => {
+            catalog.harnesses.insert(
+                HarnessKind::Codex,
+                HarnessCatalogEntry {
+                    models: vec![
+                        HarnessModel {
+                            value: "gpt-6.3-astra".to_owned(),
+                            display: None,
+                            is_default: true,
+                            context_window_tokens: None,
+                            input_modalities: None,
+                            efforts: ["low", "medium", "high", "xhigh"]
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                            default_effort: Some("medium".to_owned()),
+                            codex_fast: CodexFastCapability::Unknown,
+                            codex_ultrafast: CodexFastCapability::Unknown,
+                        },
+                        HarnessModel::plain("gpt-6.2-sol"),
+                    ],
+                    fallback_efforts: ["low", "medium", "high", "xhigh"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        HarnessKind::Antigravity => {
+            catalog.harnesses.insert(
+                HarnessKind::Antigravity,
+                HarnessCatalogEntry {
+                    models: vec![HarnessModel {
+                        value: "Gemini 4 Neon".to_owned(),
+                        display: None,
+                        is_default: true,
+                        context_window_tokens: None,
+                        input_modalities: None,
+                        efforts: ["Low", "Medium", "High"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                        default_effort: Some("High".to_owned()),
+                        codex_fast: CodexFastCapability::Unknown,
+                        codex_ultrafast: CodexFastCapability::Unknown,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        HarnessKind::OpenCode => {
+            catalog.harnesses.insert(
+                HarnessKind::OpenCode,
+                HarnessCatalogEntry {
+                    models: vec![HarnessModel::plain("opencode-go/other-model")],
+                    ..Default::default()
+                },
+            );
+        }
+        _ => {}
+    }
+    catalog
+}
+
 async fn assert_onboarding_ai_requests(
-    plan_profile: HarnessProfile,
-    expected_model: &str,
-    expected_effort: &str,
+    primary_harness: HarnessKind,
+    expected_ask_model: &str,
+    expected_ask_effort: &str,
+    expected_conflict_model: &str,
+    expected_conflict_effort: &str,
 ) {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
@@ -34667,11 +34741,28 @@ async fn assert_onboarding_ai_requests(
     fs::create_dir_all(&launch_dir).unwrap();
     fs::write(root.join("README.md"), "root\n").unwrap();
     commit_all(&root, "initial");
+    let saved_profile = |model: &str| HarnessProfile {
+        opencode_agent: None,
+        harness: HarnessKind::Codex,
+        model: Some(model.to_owned()),
+        effort: Some("low".to_owned()),
+        codex_service_tier: Some(crate::harness_adapters::CodexServiceTier::Fast),
+        codex_sandbox: Some(CodexSandboxMode::WorkspaceWrite),
+        approval_policy: Some(ApprovalPolicy::Auto),
+    };
     write_forgra_config(
         &root,
         &serde_json::to_string_pretty(&json!({
-            "harness_profiles": { "configured_plan": plan_profile },
-            "roles": { "plan": "configured_plan" }
+            "harness_profiles": {
+                "configured_plan": saved_profile("saved-plan-model"),
+                "configured_ask": saved_profile("saved-ask-model"),
+                "configured_conflict": saved_profile("saved-conflict-model")
+            },
+            "roles": {
+                "plan": "configured_plan",
+                "ask": "configured_ask",
+                "git_conflict_resolution": "configured_conflict"
+            }
         }))
         .unwrap(),
     );
@@ -34696,83 +34787,24 @@ async fn assert_onboarding_ai_requests(
         ),
     ]));
     let mut adapters = HarnessAdapterMap::new();
-    adapters.insert(plan_profile.harness, fake.clone());
+    adapters.insert(primary_harness, fake.clone());
 
     let mut app = TuiApp::new(launch_dir.clone()).unwrap();
-    app.model_catalog = HarnessCatalog {
-        harnesses: BTreeMap::from([
-            (
-                plan_profile.harness,
-                HarnessCatalogEntry {
-                    models: vec![HarnessModel {
-                        value: "plan-catalog-default".to_owned(),
-                        display: None,
-                        is_default: true,
-                        context_window_tokens: None,
-                        input_modalities: None,
-                        efforts: Vec::new(),
-                        default_effort: None,
-                        codex_fast: CodexFastCapability::Unknown,
-                        codex_ultrafast: CodexFastCapability::Unknown,
-                    }],
-                    fallback_efforts: Vec::new(),
-                    ..Default::default()
-                },
-            ),
-            (
-                if plan_profile.harness == HarnessKind::Codex {
-                    HarnessKind::Antigravity
-                } else {
-                    HarnessKind::Codex
-                },
-                HarnessCatalogEntry {
-                    models: vec![HarnessModel {
-                        value: "other-onboarding-default".to_owned(),
-                        display: None,
-                        is_default: true,
-                        context_window_tokens: None,
-                        input_modalities: None,
-                        efforts: Vec::new(),
-                        default_effort: None,
-                        codex_fast: CodexFastCapability::Unknown,
-                        codex_ultrafast: CodexFastCapability::Unknown,
-                    }],
-                    fallback_efforts: Vec::new(),
-                    ..Default::default()
-                },
-            ),
-        ]),
-    };
-    let other_harness = if plan_profile.harness == HarnessKind::Codex {
-        HarnessKind::Antigravity
-    } else {
-        HarnessKind::Codex
-    };
+    app.model_catalog = onboarding_setup_test_catalog(primary_harness);
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
-        other_harness,
+        primary_harness,
         true,
     )));
     assert_eq!(
         app.onboarding.as_ref().unwrap().primary_harness,
-        Some(other_harness)
+        Some(primary_harness)
     );
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters.clone());
     let message = receive_tui_message(&mut app_rx).await;
     app.handle_tui_message(message);
-
-    let (config, warning) = crate::harness_config::load_forgra_config(&root);
-    assert!(warning.is_none());
-    assert_eq!(
-        crate::harness_config::effective_profile_for_role(
-            &config,
-            &app.model_catalog,
-            HarnessRole::WorkflowPlan
-        ),
-        plan_profile
-    );
     assert_eq!(
         app.onboarding.as_ref().unwrap().test_commands,
         vec![failing.clone()]
@@ -34781,27 +34813,52 @@ async fn assert_onboarding_ai_requests(
     app.apply_onboarding_with_adapters(&app_tx, adapters);
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
-    assert!(app.onboarding.is_none());
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].step_id, "onboarding_project_detection");
     assert_eq!(requests[1].step_id, "onboarding_test_command_repair");
-    let expected_options = HarnessOptions {
-        model: Some(expected_model.to_owned()),
-        effort: Some(expected_effort.to_owned()),
-        ..plan_profile.harness_options()
-    };
-    for request in requests {
-        assert_eq!(request.harness, plan_profile.harness);
-        assert_eq!(request.harness_role, Some(HarnessRole::WorkflowPlan));
-        assert_eq!(request.options, expected_options);
+    assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowAsk));
+    assert_eq!(
+        requests[1].harness_role,
+        Some(HarnessRole::ConflictResolution)
+    );
+    for (request, expected_model, expected_effort) in [
+        (&requests[0], expected_ask_model, expected_ask_effort),
+        (
+            &requests[1],
+            expected_conflict_model,
+            expected_conflict_effort,
+        ),
+    ] {
+        assert_eq!(request.harness, primary_harness);
+        assert_eq!(
+            request.options,
+            HarnessOptions {
+                model: Some(expected_model.to_owned()),
+                effort: Some(expected_effort.to_owned()),
+                ..HarnessOptions::default()
+            }
+        );
+        assert_eq!(request.permission, PermissionPosture::ReadOnly);
         assert_same_path(&request.cwd, &launch_dir);
     }
+    assert!(
+        requests[1]
+            .prompt
+            .contains(failing.last().expect("failing command program"))
+    );
     let forgra_config: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(crate::harness_config::config_path(&root)).unwrap(),
     )
     .unwrap();
     assert_eq!(forgra_config["queue"]["tests"], json!([repaired]));
+    let tui_config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        tui_config["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
+        json!([repaired])
+    );
 }
 
 #[tokio::test]
@@ -35034,7 +35091,10 @@ async fn onboarding_failed_initial_tests_can_persist_harness_repaired_commands()
     assert_eq!(forgra_config["queue"]["tests"], json!([repaired]));
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowPlan));
+    assert_eq!(
+        requests[0].harness_role,
+        Some(HarnessRole::ConflictResolution)
+    );
     assert_eq!(requests[0].cwd, root);
     assert!(requests[0].prompt.contains("Do not edit files"));
     assert!(

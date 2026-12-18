@@ -19,7 +19,7 @@ The [OpenAI price sheet](https://developers.openai.com/api/docs/pricing.md) chec
 | Model | Published Standard short | Published Standard long | Bundled behavior |
 | --- | --- | --- | --- |
 | GPT-6.3 Astra | $8/$40 | $16/$60 | General preference. Fast doubles Standard and Batch halves it. Flex, Ultrafast and Scale are unpriced. |
-| GPT-6.2 Sol | $2/$10 | $4/$15 | Git and onboarding test command suggestions. Also supports Fast, Batch and Ultrafast estimates. |
+| GPT-6.2 Sol | $2/$10 | $4/$15 | Git role preference. Also supports Fast, Batch and Ultrafast estimates. |
 | GPT-5.6 Sol | $5/$30 | $10/$45 | **Unknown** from December 1, 2026 at 08:00 UTC. |
 
 **GPT-5.6 Sol discrepancy.** On December 15, 2026, the [model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol.md) listed the short-context rates and the [price sheet](https://developers.openai.com/api/docs/pricing.md) listed both bands. The sheet lists cached reads at $0.50/$1, Fast at twice Standard and Batch and Flex at half Standard.

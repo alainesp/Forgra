@@ -1295,11 +1295,11 @@ impl TuiApp {
             }
             return;
         }
-        let Some(plan_profile) = self.onboarding_plan_profile() else {
+        let Some(setup_profile) = self.onboarding_setup_profile(HarnessRole::WorkflowAsk) else {
             return;
         };
-        let plan_harness = plan_profile.harness;
-        let harness_options = plan_profile.harness_options();
+        let setup_harness = setup_profile.harness;
+        let harness_options = setup_profile.harness_options();
         let request_id = self.next_onboarding_request_id();
         let Some(onboarding) = &mut self.onboarding else {
             return;
@@ -1311,7 +1311,7 @@ impl TuiApp {
         tokio::spawn(async move {
             let result = detect_project_with_harness(
                 base,
-                plan_harness,
+                setup_harness,
                 harness_options,
                 adapters,
                 cancellation_token,
@@ -1399,11 +1399,12 @@ impl TuiApp {
                 onboarding.detection_result.environment_setup.clone(),
             )
         };
-        let Some(plan_profile) = self.onboarding_plan_profile() else {
+        let Some(repair_profile) = self.onboarding_setup_profile(HarnessRole::ConflictResolution)
+        else {
             return;
         };
-        let plan_harness = plan_profile.harness;
-        let harness_options = plan_profile.harness_options();
+        let repair_harness = repair_profile.harness;
+        let harness_options = repair_profile.harness_options();
         let request_id = self.next_onboarding_request_id();
         let cancellation_token = CancellationToken::new();
         let Some(onboarding) = &mut self.onboarding else {
@@ -1415,7 +1416,7 @@ impl TuiApp {
         let progress_tx = app_tx.clone();
         let context = OnboardingTestRunContext {
             base: self.base_dir.clone(),
-            primary_harness: plan_harness,
+            primary_harness: repair_harness,
             harness_options,
             environment_setup,
             adapters,
@@ -2568,41 +2569,49 @@ fn is_onboarding_stop_key(key: KeyEvent) -> bool {
 }
 
 impl TuiApp {
-    fn onboarding_plan_profile(&mut self) -> Option<HarnessProfile> {
+    fn onboarding_setup_profile(&mut self, role: HarnessRole) -> Option<HarnessProfile> {
         if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
             self.error_message = Some(error.to_string());
             return None;
         }
-        let (config, _) = load_forgra_config(&self.state_dir);
-        let configured_role_profile =
-            crate::harness_config::profile_for_role(&config, HarnessRole::WorkflowPlan).is_some();
-        let onboarding_opencode = self.onboarding.as_ref().is_some_and(|onboarding| {
-            onboarding
-                .primary_harness
-                .is_some_and(|primary| primary.real_kind() == HarnessKind::OpenCode)
-        });
-        let mut profile =
-            effective_profile_for_role(&config, &self.model_catalog, HarnessRole::WorkflowPlan);
-        if !configured_role_profile
-            && onboarding_opencode
-            && profile.harness.real_kind() != HarnessKind::OpenCode
-        {
-            profile.harness = HarnessKind::OpenCode;
-            profile.model = None;
-            profile.effort = None;
-            profile.codex_service_tier = None;
-            profile.codex_sandbox = None;
+        let primary_harness = self.onboarding.as_ref()?.primary_harness?;
+        let mut profile = HarnessProfile {
+            opencode_agent: None,
+            harness: primary_harness,
+            model: None,
+            effort: None,
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+        if primary_harness.real_kind() == HarnessKind::OpenCode {
+            profile.model = Some(DEFAULT_OPENCODE_MODEL.to_owned());
+            profile.effort =
+                crate::harness_config::opencode_onboarding_effort(role).map(str::to_owned);
+            return Some(profile);
         }
-        match profile.harness.real_kind() {
-            HarnessKind::Codex => {
-                profile.model = Some("gpt-6.2-sol".to_owned());
-                profile.effort = Some("high".to_owned());
+        let mut profile = crate::harness_config::effective_profile_from_base(
+            &self.model_catalog,
+            Some(role),
+            profile,
+        );
+        if primary_harness.real_kind() == HarnessKind::Antigravity {
+            profile = profile.for_display(&self.model_catalog);
+            if profile.model.is_none() {
+                let catalog = self.model_catalog.harness(HarnessKind::Antigravity);
+                if let Some(model) = self
+                    .model_catalog
+                    .default_model_for_harness(HarnessKind::Antigravity, Some(role))
+                {
+                    let default_effort = catalog
+                        .models
+                        .iter()
+                        .find(|entry| entry.value == model)
+                        .and_then(|entry| entry.default_effort.clone());
+                    profile.model = Some(model);
+                    profile.effort = default_effort;
+                }
             }
-            HarnessKind::OpenCode if onboarding_opencode => {
-                profile.model = Some(DEFAULT_OPENCODE_MODEL.to_owned());
-                profile.effort = None;
-            }
-            _ => {}
         }
         Some(profile)
     }
@@ -2679,7 +2688,7 @@ async fn prompt_project_detection(
     )?;
     let request = HarnessRequest {
         harness: primary_harness,
-        harness_role: Some(HarnessRole::WorkflowPlan),
+        harness_role: Some(HarnessRole::WorkflowAsk),
         step_id: ONBOARDING_DETECTION_STEP_ID.to_owned(),
         skill: None,
         skill_source: None,
@@ -3091,7 +3100,7 @@ async fn repair_onboarding_test_commands(
     let prompt = test_command_repair_prompt(&context.base, commands, failed_result, failure_error)?;
     let request = HarnessRequest {
         harness: context.primary_harness,
-        harness_role: Some(HarnessRole::WorkflowPlan),
+        harness_role: Some(HarnessRole::ConflictResolution),
         step_id: ONBOARDING_REPAIR_STEP_ID.to_owned(),
         skill: None,
         skill_source: None,

@@ -736,6 +736,8 @@ pub(super) enum WorkspaceTabKindState {
         selected_output_key: Option<WorkspaceTaskOutputSelectionKey>,
         #[serde(default)]
         expanded_output_steps: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history: Option<HistoryPosition>,
     },
 }
 
@@ -760,6 +762,14 @@ pub(super) enum WorkspaceGitDiffTargetState {
         old_path: Option<String>,
         status: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct HistoryPosition {
+    pub(super) selected: u32,
+    pub(super) top: u32,
+    pub(super) line: usize,
+    pub(super) column: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

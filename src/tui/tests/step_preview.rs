@@ -1025,7 +1025,11 @@ fn model_details_cold_warm_copy_toggle_and_history() {
         request.evidence = None;
         run.metadata.step_executions[2].requests.push(request);
         let entries = task_output_entries(&run, &BTreeSet::from(["history".into()]));
-        assert_eq!(task_output_folder_labels(&entries)[0], "Execution history");
+        assert!(matches!(entries.first(), Some(TaskOutputEntry::History)));
+        assert_eq!(
+            entries.len(),
+            task_output_entries(&run, &BTreeSet::new()).len()
+        );
         let _guard = crate::tui::guarded_fs::forbid_io();
         for _ in 0..2 {
             let rows: Vec<_> = model_execution::attempts(&run.metadata)
@@ -1053,31 +1057,199 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
     let press = |app: &mut TuiApp, key| {
         app.handle_task_output_key(tab, KeyEvent::new(key, KeyModifiers::NONE))
     };
-    assert!(render_to_text(&mut app, 150, 30).contains("Original"));
+    assert!(render_to_text(&mut app, 180, 60).contains("Original"));
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(!history_view(&app).expanded_folders.contains("history"));
     press(&mut app, KeyCode::Enter);
-    let text = render_to_text(&mut app, 150, 30);
+    let text = render_to_text(&mut app, 180, 60);
     assert!(text.contains("Plan #1"), "{text}");
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Enter);
-    assert!(render_to_text(&mut app, 150, 30).contains("Model details"));
+    assert!(text.contains("Model details"));
+    press(&mut app, KeyCode::Right);
+    assert_eq!(history_view(&app).history.unwrap().selected, 1);
     app.recent_tasks[0]
         .metadata
         .record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
-    let text = render_to_text(&mut app, 150, 30);
+    let text = render_to_text(&mut app, 180, 60);
     assert!(text.contains("Attempt 1"), "{text}");
     let (tx, _rx) = mpsc::unbounded_channel();
     app.runtime_tx = Some(tx);
     let _guard = crate::tui::guarded_fs::forbid_io();
-    for _ in 0..2 {
-        assert!(render_to_text(&mut app, 150, 30).contains("Attempt 1"));
+    for icons in [IconMode::Ascii, IconMode::Unicode] {
+        app.icon_mode = icons;
+        let text = render_to_text(&mut app, 180, 60);
+        assert!(text.contains("Attempt 1"));
+        assert_eq!(text.matches("Details unavailable").count(), 1, "{text}");
+        let hit = main_hit(&app, |kind| {
+            matches!(kind, MainContentHitKind::HistoryHeading(2))
+        })
+        .area;
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert_eq!(history_view(&app).history.unwrap().selected, 2);
+        assert_eq!(history_view(&app).content_scroll, 0);
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Char('c'));
-        assert!(
-            take_test_clipboard_text()
-                .unwrap()
-                .contains("gpt-6.3-astra")
-        );
+        let copied = take_test_clipboard_text().unwrap();
+        assert!(copied.contains("gpt-6.3-astra"));
+        assert!(copied.contains("\n\nPlan #2"));
+        assert_eq!(copied.matches("Details unavailable").count(), 1);
+        let copy = task_output_action_hit(&app, TaskOutputAction::CopySelectedArtifactFile);
+        assert!(copy.enabled);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            copy.area.x,
+            copy.area.y,
+        ));
+        assert_eq!(take_test_clipboard_text().unwrap(), copied);
+    }
+}
+
+fn history_view(app: &TuiApp) -> &TaskOutputViewState {
+    let Some(MainTabKind::Task(task)) = active_tab_kind(app) else {
+        panic!()
+    };
+    &task.output
+}
+
+#[test]
+fn history_attempt_live_fallback_keeps_transcript_default_and_accepts_clicks() {
+    let (_temp, root) = temp_root();
+    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+    metadata.step_executions[0]
+        .requests
+        .push(recorded_request());
+    let mut app = test_app(root.clone());
+    let (_, tab_id) = seed_active_task_tab(&mut app, "test");
+    let Some(MainTabKind::ActiveTask(active)) = active_tab_kind_mut(&mut app) else {
+        panic!()
+    };
+    active.task_id = Some(metadata.id);
+    app.recent_tasks = vec![RecentTask {
+        metadata,
+        task_dir: root,
+    }];
+    let state = app.task_output_state_for_tab(tab_id).unwrap();
+    assert!(matches!(
+        state.entries[state.selected_output],
+        TaskOutputEntry::LiveTranscript { .. }
+    ));
+    render_to_text(&mut app, 150, 30);
+    let row = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::TaskOutputArtifact(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        row.area.x,
+        row.area.y,
+    ));
+    assert!(render_to_text(&mut app, 150, 30).contains("Model details"));
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::ActiveTask(tab)) if tab.output.focus == TaskOutputFocus::Content
+    ));
+}
+
+#[test]
+fn history_attempt_compact_scroll_and_restart() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let id = run.metadata.id;
+    for sequence in 1..=4 {
+        if sequence > 1 {
+            run.metadata
+                .record_step_execution_start("plan", sequence, OffsetDateTime::now_utc());
+        }
+        let mut request = recorded_request();
+        request.owner = sequence;
+        request.evidence.as_mut().unwrap().model =
+            Some("long-model-identifier-for-wrapped-heading".into());
+        run.metadata
+            .step_executions
+            .last_mut()
+            .unwrap()
+            .requests
+            .push(request);
+    }
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![run];
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    let press = |app: &mut TuiApp, key| {
+        app.handle_task_output_key(tab, KeyEvent::new(key, KeyModifiers::NONE))
+    };
+    render_to_text(&mut app, 140, 26);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Enter);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            render_to_text(&mut app, 35, 22);
+            press(&mut app, KeyCode::Home);
+            press(&mut app, KeyCode::Left);
+            let text = render_to_text(&mut app, 35, 22);
+            let headings = app
+                .layout
+                .main_content_hits
+                .iter()
+                .filter(|hit| matches!(hit.kind, MainContentHitKind::HistoryHeading(1)))
+                .collect::<Vec<_>>();
+            assert!(headings.len() > 1, "{text}");
+            let area = headings[1].area;
+            app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, area.x, area.y));
+            assert!(history_view(&app).content_scroll > 0);
+            press(&mut app, KeyCode::End);
+            assert_eq!(history_view(&app).history.unwrap().selected, 4);
+            press(&mut app, KeyCode::Right);
+            assert_eq!(history_view(&app).history.unwrap().selected, 4);
+            press(&mut app, KeyCode::Left);
+            press(&mut app, KeyCode::Down);
+            let pos = history_view(&app).history.unwrap();
+            assert_eq!(pos.selected, 3);
+            assert_eq!(pos.top, 3);
+            render_to_text(&mut app, 48, 22);
+            assert_eq!(history_view(&app).history.unwrap().top, 3);
+            press(&mut app, KeyCode::PageDown);
+            press(&mut app, KeyCode::PageUp);
+        }
+    }
+    app.runtime_tx = None;
+    let saved = capture_tui_state(&app);
+    let expected = history_view(&app).history;
+    for legacy in [None, Some(2), Some(99)] {
+        let mut state: TuiState =
+            serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        if let Some(sequence) = legacy {
+            let saved_tab = state.tabs.iter_mut().find(|t| t.id == tab).unwrap();
+            let WorkspaceTabKindState::Task {
+                selected_output_key,
+                expanded_output_steps,
+                history,
+                ..
+            } = &mut saved_tab.kind
+            else {
+                panic!()
+            };
+            *history = None;
+            *selected_output_key = Some(WorkspaceTaskOutputSelectionKey::Folder {
+                key: format!("model:{sequence}"),
+            });
+            expanded_output_steps.insert("history".into());
+        }
+        let restored = restore_workspace_state(&state, &root, &root, &root, &app.recent_tasks, &[]);
+        app.tabs = restored.tabs;
+        render_to_text(&mut app, 48, 22);
+        let output = history_view(&app);
+        assert!(!output.expanded_folders.contains("history"));
+        match legacy {
+            None => assert_eq!(output.history, expected),
+            Some(2) => assert_eq!(output.history.unwrap().selected, 2),
+            _ => assert_eq!(output.content_scroll, 0),
+        }
     }
 }
 
@@ -1122,6 +1294,7 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     run.metadata.step_executions[0]
         .transcript_routes
         .push((3, seq));
+    run.metadata.step_executions[1].role = Some(HarnessRole::ConflictResolution);
     let plan = &run.metadata.step_executions[0];
     assert_eq!(model_execution::main(&run.metadata, plan).unwrap().index, 1);
     assert_eq!(
@@ -1145,6 +1318,17 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
             .index,
         3
     );
+    let mut app = test_app(root);
+    let id = run.metadata.id;
+    app.recent_tasks = vec![run];
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    app.activate_task_output_index(tab, 0);
+    app.copy_selected_artifact_file(tab);
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains("Classification"));
+    assert!(copied.contains("Conflict resolution #1"));
+    assert_eq!(copied.matches("Model details").count(), 2);
 }
 
 #[test]

@@ -12,6 +12,7 @@ const CANONICAL_VISIBLE_FILES: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum TaskOutputEntry {
+    History,
     Folder {
         key: String,
         label: String,
@@ -31,9 +32,7 @@ pub(in crate::tui) enum TaskOutputEntry {
 impl TaskOutputEntry {
     pub(in crate::tui::tasks) fn label(&self, icon_mode: IconMode) -> String {
         match self {
-            Self::Folder { key, label, .. } if key.starts_with("model:") => {
-                format!("  {}", sanitize_plain_text(label))
-            }
+            Self::History => "Execution history".into(),
             Self::Folder {
                 label, expanded, ..
             } => {
@@ -47,6 +46,7 @@ impl TaskOutputEntry {
 
     pub(in crate::tui::tasks) fn title(&self) -> String {
         match self {
+            Self::History => "Execution history".into(),
             Self::Folder { label, .. } => sanitize_plain_text(label),
             Self::File { step_id, label, .. } => format!(
                 "{}/{}",
@@ -59,6 +59,9 @@ impl TaskOutputEntry {
 
     pub(in crate::tui) fn selection_key(&self) -> TaskOutputSelectionKey {
         match self {
+            Self::History => TaskOutputSelectionKey::Folder {
+                key: "history".into(),
+            },
             Self::Folder { key, .. } => TaskOutputSelectionKey::Folder { key: key.clone() },
             Self::File { path, .. } => TaskOutputSelectionKey::File { path: path.clone() },
             Self::LiveTranscript { step_id, .. } => TaskOutputSelectionKey::LiveTranscript {
@@ -68,7 +71,7 @@ impl TaskOutputEntry {
     }
 
     pub(in crate::tui::tasks) fn is_folder(&self) -> bool {
-        matches!(self, Self::Folder {key,..} if !key.starts_with("model:"))
+        matches!(self, Self::Folder { .. })
     }
 
     pub(in crate::tui::tasks) fn preview_path(
@@ -88,7 +91,7 @@ impl TaskOutputEntry {
     pub(in crate::tui::tasks) fn folder_key(&self) -> Option<&str> {
         match self {
             Self::Folder { key, .. } => Some(key),
-            Self::File { .. } | Self::LiveTranscript { .. } => None,
+            Self::History | Self::File { .. } | Self::LiveTranscript { .. } => None,
         }
     }
 }
@@ -221,25 +224,7 @@ pub(in crate::tui) fn task_output_entries(
     let mut entries = Vec::new();
     let meta = &run.metadata;
     if model_execution::attempts(meta).next().is_some() {
-        let expanded = expanded_steps.contains("history");
-        entries.push(TaskOutputEntry::Folder {
-            key: "history".into(),
-            label: "Execution history".into(),
-            expanded,
-        });
-        if expanded {
-            for e in model_execution::attempts(meta) {
-                entries.push(TaskOutputEntry::Folder {
-                    key: format!("model:{}", e.sequence),
-                    label: format!(
-                        "{} #{}",
-                        e.display_label.as_ref().unwrap_or(&e.step_id),
-                        e.attempt
-                    ),
-                    expanded: false,
-                });
-            }
-        }
+        entries.push(TaskOutputEntry::History);
     }
     for execution in &run.metadata.step_executions {
         let files = execution_visible_files(run, execution);
@@ -516,5 +501,20 @@ pub(in crate::tui::tasks) fn cycle_task_output_focus(
         values[(index + 1) % values.len()]
     } else {
         values[(index + values.len() - 1) % values.len()]
+    }
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_attempt_tree_entry_has_no_marker_or_folder_key() {
+        for icons in [IconMode::Ascii, IconMode::Unicode] {
+            let entry = TaskOutputEntry::History;
+            assert_eq!(entry.label(icons), "Execution history");
+            assert!(!entry.is_folder());
+            assert_eq!(entry.folder_key(), None);
+        }
     }
 }

@@ -504,7 +504,9 @@ The live transcript shows the workflow provider, model and reasoning effort unde
 
 **Planned** describes a forecast. **Requested** means a running request is awaiting confirmation. **Unconfirmed** means the request ended without evidence for that field. Confirmed values have no suffix. A warning mark indicates a confirmed difference. **Provider managed** identifies effort controlled by the provider.
 
-In Artifacts, expand **Execution history** and select an attempt with the arrow keys and Enter or click its row. The attempt stays selected by execution sequence. **Varied** indicates multiple main requests with different settings. Changes compare consecutive attempts of the same step. When either confirmation is missing, the change is marked **request only**. Use **c** to copy the history or the selected details.
+In Artifacts, select **Execution history** at the top of the tree and press **Enter**, or click it to focus the right panel. It has no children and **Space** leaves it unchanged. Each visit starts at the oldest attempt. Each heading summarizes an attempt, followed by its full model details when available. **Varied** indicates multiple main requests with different settings. Changes compare consecutive attempts of the same step. When either confirmation is missing, the change is marked **request only**.
+
+Use **Left** and **Right** to jump between attempts. Navigation stops at either end. Click a heading to highlight it without scrolling. Scroll with **Up**, **Down**, **Page Up**, **Page Down**, **Home**, **End** or the mouse wheel. Once the selected attempt scrolls out of view, navigation continues from the first visible attempt. Retries, resizing and reopening a saved task tab preserve your selection and reading position. Press **c** or click **Copy** to copy the entire history with its original line breaks. Press **Esc** to return to the tree.
 
 ### Plan difficulty
 

@@ -76,6 +76,7 @@ pub(super) enum TaskOutputSelectionKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct TaskOutputViewState {
+    pub(super) history: Option<HistoryPosition>,
     pub(super) focus: TaskOutputFocus,
     pub(super) selected: usize,
     pub(super) selected_key: Option<TaskOutputSelectionKey>,
@@ -89,6 +90,7 @@ impl TaskOutputViewState {
         Self {
             focus: TaskOutputFocus::Content,
             selected: 0,
+            history: None,
             selected_key: None,
             content_scroll: 0,
             transcript_scroll: 0,

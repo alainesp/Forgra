@@ -170,6 +170,7 @@ pub(in crate::tui) enum MainContentHitKind {
     ChartsFilter(ChartsFilterKind),
     DoctorCrashDelete(usize),
     TaskOutputArtifact(usize),
+    HistoryHeading(u32),
     TaskOutputContent,
     TranscriptFold(FoldId),
     SettingsCell {

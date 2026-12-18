@@ -2030,6 +2030,9 @@ impl TuiApp {
             MainContentHitKind::DoctorCrashDelete(index) => {
                 self.delete_doctor_crash_report(index);
             }
+            MainContentHitKind::HistoryHeading(sequence) => {
+                self.select_history_heading(hit.tab_id, sequence);
+            }
             MainContentHitKind::TaskOutputArtifact(index) => {
                 self.activate_task_output_index(hit.tab_id, index);
             }

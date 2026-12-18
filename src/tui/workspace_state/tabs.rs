@@ -71,6 +71,7 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
                 output_focus: Some(task_output_focus_id(run.output.focus).to_owned()),
                 selected_output: run.output.selected,
                 selected_output_key,
+                history: run.output.history,
                 expanded_output_steps: run.output.expanded_folders.clone(),
             }
         }
@@ -140,15 +141,31 @@ pub(super) fn main_tab_from_state(
             selected_output,
             selected_output_key,
             expanded_output_steps,
+            history,
         } => {
+            let mut expanded_output_steps = expanded_output_steps.clone();
+            expanded_output_steps.retain(|key| key != "history" && !key.starts_with("model:"));
+            let mut selected_output_key = selected_output_key.clone();
+            let mut history = *history;
+            if let Some(WorkspaceTaskOutputSelectionKey::Folder { key }) = &mut selected_output_key
+                && let Some(sequence) = key.strip_prefix("model:")
+            {
+                history = sequence.parse().ok().map(|selected| HistoryPosition {
+                    selected,
+                    top: selected,
+                    line: 0,
+                    column: 0,
+                });
+                *key = "history".into();
+            }
             let mut selected_output = *selected_output;
             if let Some(recent) = context
                 .recent_tasks
                 .iter()
                 .find(|run| run.metadata.id == *task_id)
             {
-                let entries = task_output_entries(recent, expanded_output_steps);
-                if let Some(key) = selected_output_key {
+                let entries = task_output_entries(recent, &expanded_output_steps);
+                if let Some(key) = &selected_output_key {
                     selected_output =
                         selected_output_for_workspace_key(&entries, key).unwrap_or(selected_output);
                 }
@@ -171,7 +188,8 @@ pub(super) fn main_tab_from_state(
                         .map(task_output_selection_key_from_workspace),
                     content_scroll: *output_scroll,
                     transcript_scroll: *scroll,
-                    expanded_folders: expanded_output_steps.clone(),
+                    expanded_folders: expanded_output_steps,
+                    history,
                 },
             })
         }
@@ -286,6 +304,9 @@ fn restored_git_diff_path_from_state(
 
 fn workspace_task_output_selection_key(entry: &TaskOutputEntry) -> WorkspaceTaskOutputSelectionKey {
     match entry {
+        TaskOutputEntry::History => WorkspaceTaskOutputSelectionKey::Folder {
+            key: "history".into(),
+        },
         TaskOutputEntry::Folder { key, .. } => {
             WorkspaceTaskOutputSelectionKey::Folder { key: key.clone() }
         }
@@ -332,6 +353,9 @@ fn workspace_task_output_selection_key_matches(
     key: &WorkspaceTaskOutputSelectionKey,
 ) -> bool {
     match (entry, key) {
+        (TaskOutputEntry::History, WorkspaceTaskOutputSelectionKey::Folder { key }) => {
+            key == "history"
+        }
         (
             TaskOutputEntry::Folder { key: entry_key, .. },
             WorkspaceTaskOutputSelectionKey::Folder { key },
@@ -386,6 +410,7 @@ mod tests {
                 selected_output_key: Some(WorkspaceTaskOutputSelectionKey::Folder {
                     key: "tests".to_owned(),
                 }),
+                history: None,
                 expanded_output_steps: BTreeSet::new(),
             },
         };

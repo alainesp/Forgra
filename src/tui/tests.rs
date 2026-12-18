@@ -64506,6 +64506,7 @@ fn workspace_restore_resets_whole_state_for_legacy_core_identifiers() {
                 WorkspaceTabState {
                     id: 30,
                     kind: WorkspaceTabKindState::Task {
+                        history: None,
                         task_id: stale_task_id,
                         scroll: 5,
                         output_scroll: 6,
@@ -64585,6 +64586,7 @@ fn workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_respons
             tabs: vec![WorkspaceTabState {
                 id: 40,
                 kind: WorkspaceTabKindState::Task {
+                    history: None,
                     task_id,
                     scroll: 0,
                     output_scroll: 0,
@@ -66542,7 +66544,7 @@ fn task_output_entry_labels(entries: &[TaskOutputEntry]) -> Vec<String> {
         .filter_map(|entry| match entry {
             TaskOutputEntry::File { label, .. } => Some(label.clone()),
             TaskOutputEntry::LiveTranscript { .. } => Some("transcript.md".to_owned()),
-            TaskOutputEntry::Folder { .. } => None,
+            TaskOutputEntry::Folder { .. } | TaskOutputEntry::History => None,
         })
         .collect()
 }
@@ -66551,6 +66553,7 @@ fn task_output_folder_labels(entries: &[TaskOutputEntry]) -> Vec<String> {
     entries
         .iter()
         .filter_map(|entry| match entry {
+            TaskOutputEntry::History => Some("Execution history".into()),
             TaskOutputEntry::Folder { label, .. } => Some(label.clone()),
             TaskOutputEntry::File { .. } | TaskOutputEntry::LiveTranscript { .. } => None,
         })
@@ -66562,7 +66565,9 @@ fn task_output_file_labels_and_paths(entries: &[TaskOutputEntry]) -> Vec<(String
         .iter()
         .filter_map(|entry| match entry {
             TaskOutputEntry::File { label, path, .. } => Some((label.clone(), path.clone())),
-            TaskOutputEntry::LiveTranscript { .. } | TaskOutputEntry::Folder { .. } => None,
+            TaskOutputEntry::LiveTranscript { .. }
+            | TaskOutputEntry::Folder { .. }
+            | TaskOutputEntry::History => None,
         })
         .collect()
 }

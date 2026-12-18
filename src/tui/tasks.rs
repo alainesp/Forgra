@@ -112,43 +112,181 @@ pub(super) fn review_effort_details(
     ))
 }
 
-fn history_lines(
-    run: &RecentTask,
-    key: &str,
-    width: u16,
-    icons: IconMode,
-) -> Option<SelectableTextBody> {
+struct HistoryAttempt {
+    sequence: u32,
+    first_line: usize,
+    heading: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+}
+
+struct HistoryDocument {
+    body: SelectableTextBody,
+    attempts: Vec<HistoryAttempt>,
+}
+
+struct HistoryBlock {
+    sequence: u32,
+    heading: Line<'static>,
+    details: Vec<Line<'static>>,
+}
+
+fn history_blocks(run: &RecentTask, icons: IconMode) -> impl Iterator<Item = HistoryBlock> {
     let meta = &run.metadata;
-    let mut lines = Vec::new();
-    if key == "history" {
-        for e in model_execution::attempts(meta) {
-            let (text, changes) = model_execution::row(meta, e);
-            let mut line = Line::from(model_execution::ascii(&text, icons));
-            for change in changes {
-                line.push_span("  ");
-                line.push_span(Span::styled(
-                    model_execution::ascii(&change, icons),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ));
-            }
-            lines.push(line);
+    model_execution::attempts(meta).map(move |execution| {
+        let (text, changes) = model_execution::row(meta, execution);
+        let mut line = Line::from(model_execution::ascii(&text, icons));
+        for change in changes {
+            line.push_span("  ");
+            line.push_span(Span::styled(
+                model_execution::ascii(&change, icons),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
         }
-    } else {
-        let seq = key.strip_prefix("model:")?.parse().ok()?;
-        let e = meta.execution(seq)?;
-        let text = model_execution::details(meta, e)
-            .map_or_else(|| "Details unavailable".into(), |d| d.body);
-        lines.extend(
-            model_execution::ascii(&text, icons)
-                .lines()
-                .map(|l| Line::from(l.to_owned())),
-        );
+        let mut details = Vec::new();
+        if let Some(info) = model_execution::details(meta, execution) {
+            details.extend(
+                model_execution::ascii(&info.body, icons)
+                    .split('\n')
+                    .map(|line| Line::from(line.to_owned())),
+            );
+        }
+        HistoryBlock {
+            sequence: execution.sequence,
+            heading: line,
+            details,
+        }
+    })
+}
+
+impl HistoryDocument {
+    fn new(run: &RecentTask, icons: IconMode, width: u16) -> Self {
+        let mut builder = ExactTextBuilder::new(width.into());
+        let mut attempts = Vec::new();
+        let mut first_line = 0;
+        for block in history_blocks(run, icons) {
+            if !attempts.is_empty() {
+                builder.push_block([Line::default()], None);
+                first_line += 1;
+            }
+            let heading = builder.push_block([block.heading], None);
+            let line_count = 1 + block.details.len();
+            let details = builder.push_block(block.details, None);
+            attempts.push(HistoryAttempt {
+                sequence: block.sequence,
+                first_line,
+                rows: heading.start..details.end,
+                heading,
+            });
+            first_line += line_count;
+        }
+        Self {
+            body: builder.finish(),
+            attempts,
+        }
     }
-    let body = SelectableTextBody::from_exact_text(Text::from(lines), usize::from(width));
-    Some(body)
+
+    fn source(&self, row: usize) -> (usize, usize) {
+        match self.body.rows[row].source {
+            SelectableTextRowSource::Exact {
+                line, start_column, ..
+            } => (line, start_column),
+            _ => unreachable!("history uses exact text"),
+        }
+    }
+
+    fn restore(&self, pos: HistoryPosition) -> Option<(usize, usize)> {
+        let index = self
+            .attempts
+            .iter()
+            .position(|a| a.sequence == pos.selected)?;
+        let top = self.attempts.iter().find(|a| a.sequence == pos.top)?;
+        let target = (top.first_line.saturating_add(pos.line), pos.column);
+        let end = (top.rows.end + 1).min(self.body.row_count());
+        let row = (top.rows.start..end).rfind(|&row| self.source(row) <= target)?;
+        Some((index, row))
+    }
+
+    fn position(&self, index: usize, scroll: usize, height: usize) -> HistoryPosition {
+        // A blank separator belongs to neither attempt. Keep the exact scroll
+        // offset, but use the following attempt for arrow navigation.
+        let first = self.attempts.partition_point(|a| a.rows.end <= scroll);
+        let visible_top = &self.attempts[first];
+        let top = if visible_top.rows.start > scroll {
+            &self.attempts[first - 1]
+        } else {
+            visible_top
+        };
+        let (line, column) = self.source(scroll);
+        let selected = &self.attempts[index];
+        let visible = selected.rows.end > scroll && selected.rows.start < scroll + height;
+        HistoryPosition {
+            selected: if visible {
+                selected.sequence
+            } else {
+                visible_top.sequence
+            },
+            top: top.sequence,
+            line: line - top.first_line,
+            column,
+        }
+    }
 }
 
 impl TuiApp {
+    fn output_view_mut(&mut self, tab_id: u64) -> Option<&mut TaskOutputViewState> {
+        match &mut self.tab_mut_by_id(tab_id)?.kind {
+            MainTabKind::Task(run) => Some(&mut run.output),
+            MainTabKind::ActiveTask(run) => Some(&mut run.output),
+            _ => None,
+        }
+    }
+
+    pub(super) fn select_history_heading(&mut self, tab_id: u64, sequence: u32) {
+        self.pin_active_task_output_selection(tab_id);
+        self.set_task_output_focus(tab_id, TaskOutputFocus::Content);
+        if let Some(pos) = self
+            .output_view_mut(tab_id)
+            .and_then(|view| view.history.as_mut())
+        {
+            pos.selected = sequence;
+        }
+    }
+
+    fn move_history(&mut self, tab_id: u64, jump: isize, scroll: Option<usize>) -> bool {
+        if !matches!(
+            self.selected_task_output_entry(tab_id),
+            Some(TaskOutputEntry::History)
+        ) {
+            return false;
+        }
+        if let Some(area) = self.task_output_content_area_for_tab(tab_id)
+            && let Some(run) = self
+                .task_id_for_detail_tab(tab_id)
+                .and_then(|id| self.recent_task(id))
+        {
+            let doc = HistoryDocument::new(run, self.icon_mode, area.width);
+            if let Some(view) = self.output_view_mut(tab_id) {
+                let (current, _) = view
+                    .history
+                    .and_then(|pos| doc.restore(pos))
+                    .unwrap_or_default();
+                let Some(index) = current.checked_add_signed(jump) else {
+                    return true;
+                };
+                let Some(next) = doc.attempts.get(index) else {
+                    return true;
+                };
+                let height = usize::from(area.height.max(1));
+                let start = scroll
+                    .unwrap_or(next.heading.start)
+                    .min(doc.body.row_count().saturating_sub(height));
+                view.content_scroll = start;
+                view.history = Some(doc.position(index, start, height));
+            }
+        }
+        true
+    }
+
     pub(super) fn render_task_tab(
         &mut self,
         frame: &mut Frame<'_>,
@@ -285,7 +423,10 @@ impl TuiApp {
                     .unwrap_or_default();
                 let selected_output = selected_output_key
                     .as_ref()
-                    .filter(|key| self.runtime_tx.is_some() || matches!(key,TaskOutputSelectionKey::Folder{key} if key.starts_with("model:")))
+                    .filter(|key| {
+                        self.runtime_tx.is_some()
+                            || matches!(key, TaskOutputSelectionKey::Folder { key } if key == "history")
+                    })
                     .and_then(|key| selected_output_for_key(&entries, key))
                     .unwrap_or(selected_output);
                 Some(TaskOutputTabState {
@@ -332,7 +473,14 @@ impl TuiApp {
                 let entries = if uses_task_entries {
                     task_entries.unwrap_or_default()
                 } else {
-                    live_task_output_entries()
+                    let mut live = live_task_output_entries();
+                    if matches!(
+                        task_entries.as_deref(),
+                        Some([TaskOutputEntry::History, ..])
+                    ) {
+                        live.insert(0, TaskOutputEntry::History);
+                    }
+                    live
                 };
                 let selected_output = if !output_selection_locked {
                     if uses_task_entries {
@@ -341,7 +489,7 @@ impl TuiApp {
                             .map(|run| default_task_output_selection_from_entries(run, &entries))
                             .unwrap_or(selected_output)
                     } else {
-                        1
+                        entries.len() - 1
                     }
                 } else if let Some(key) = selected_output_key.as_ref() {
                     selected_output_for_key(&entries, key).unwrap_or(selected_output)
@@ -1173,41 +1321,49 @@ impl TuiApp {
             return;
         };
         match (entry, active_task_key) {
-            (
-                TaskOutputEntry::Folder {
-                    label,
-                    key,
-                    expanded,
-                },
-                _,
-            ) => {
-                if let Some(lines) =
-                    run.and_then(|r| history_lines(r, key, inner.width, self.icon_mode))
-                {
-                    let start =
-                        content_scroll.min(lines.row_count().saturating_sub(inner.height as usize));
-                    let pane = self.pane_tree.pane_for_tab(tab_id);
-                    for (y, row) in
-                        (inner.y..inner.bottom()).zip(lines.rows.into_iter().skip(start))
-                    {
-                        let area = Rect::new(inner.x, y, inner.width, 1);
-                        if *expanded
-                            && key == "history"
-                            && let Some(pane_id) = pane
-                            && let SelectableTextRowSource::Exact { line, .. } = row.source
-                        {
+            (TaskOutputEntry::History, _) => {
+                let Some(run) = run else { return };
+                let doc = HistoryDocument::new(run, self.icon_mode, inner.width);
+                if doc.attempts.is_empty() || inner.is_empty() {
+                    return;
+                }
+                let Some(view) = self.output_view_mut(tab_id) else {
+                    return;
+                };
+                // Only manual scrolling changes selection. Keep the source anchor
+                // across reflow, even if a larger viewport clamps the visible top.
+                let restored = view.history.and_then(|pos| doc.restore(pos));
+                let (index, scroll) = restored.unwrap_or_default();
+                let height = inner.height as usize;
+                let start = scroll.min(doc.body.row_count().saturating_sub(height));
+                if restored.is_none() {
+                    view.history = Some(doc.position(index, start, height));
+                }
+                let selected = doc.attempts[index].sequence;
+                view.content_scroll = start;
+                let pane = self.pane_tree.pane_for_tab(tab_id);
+                let rows = doc.body.rows.into_iter().enumerate().skip(start);
+                for (y, (i, row)) in (inner.y..inner.bottom()).zip(rows) {
+                    let area = Rect::new(inner.x, y, inner.width, 1);
+                    let mut line = Line::from(row.spans);
+                    if let Some(attempt) = doc.attempts.iter().find(|a| a.heading.contains(&i)) {
+                        if attempt.sequence == selected {
+                            line = line.style(self.palette.selection_style());
+                        }
+                        if let Some(pane_id) = pane {
                             self.layout.main_content_hits.push(MainContentHit {
                                 pane_id,
                                 tab_id,
                                 scope: TaskDetailHitScope::Tab,
                                 area,
-                                kind: MainContentHitKind::TaskOutputArtifact(line + 1),
+                                kind: MainContentHitKind::HistoryHeading(attempt.sequence),
                             });
                         }
-                        frame.render_widget(Line::from(row.spans), area);
                     }
-                    return;
+                    frame.render_widget(line, area);
                 }
+            }
+            (TaskOutputEntry::Folder { label, key, .. }, _) => {
                 let mut text = format!("Select a file under {}.", sanitize_plain_text(label));
                 if let Some(run) = run
                     && let Some(sequence) = key.strip_prefix("exec:").and_then(|s| s.parse().ok())
@@ -1779,6 +1935,7 @@ impl TuiApp {
     ) -> Option<AskKey> {
         let latest = ask_execution(&run.metadata)?;
         let execution = match entry {
+            Some(TaskOutputEntry::History) => return None,
             Some(TaskOutputEntry::Folder { key, .. }) => run
                 .metadata
                 .execution(key.strip_prefix("exec:")?.parse().ok()?)?,
@@ -1863,7 +2020,10 @@ impl TuiApp {
             KeyCode::Left | KeyCode::Right
                 if self.task_output_focus_for_tab(tab_id) == Some(TaskOutputFocus::Content) =>
             {
-                self.navigate_task_fold(tab_id, if key.code == KeyCode::Left { -1 } else { 1 });
+                let delta = if key.code == KeyCode::Left { -1 } else { 1 };
+                if !self.move_history(tab_id, isize::from(delta), None) {
+                    self.navigate_task_fold(tab_id, delta);
+                }
             }
             KeyCode::Enter => {
                 if self.task_output_focus_for_tab(tab_id) != Some(TaskOutputFocus::Content)
@@ -1934,6 +2094,10 @@ impl TuiApp {
                         }
                         KeyCode::Home | KeyCode::End => {
                             let home = key.code == KeyCode::Home;
+                            let scroll = if home { 0 } else { usize::MAX };
+                            if self.move_history(tab_id, 0, Some(scroll)) {
+                                return;
+                            }
                             if let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)
                                 && let Some(view) = self
                                     .task_artifact_views
@@ -1943,10 +2107,7 @@ impl TuiApp {
                                 view.folds.section = home.then_some(0);
                                 view.folds.page_jump = home.then_some((usize::MAX, true));
                             }
-                            self.set_task_output_content_scroll_by_id(
-                                tab_id,
-                                if home { 0 } else { usize::MAX },
-                            );
+                            self.set_task_output_content_scroll_by_id(tab_id, scroll);
                         }
                         _ => {}
                     }
@@ -2132,8 +2293,16 @@ impl TuiApp {
         amount: usize,
     ) {
         self.pin_active_task_output_selection(tab_id);
-        let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
         let current = self.task_output_content_scroll_for_tab(tab_id);
+        let scroll = if delta > 0 {
+            current.saturating_add(amount)
+        } else {
+            current.saturating_sub(amount)
+        };
+        if self.move_history(tab_id, 0, Some(scroll)) {
+            return;
+        }
+        let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
         let height = self.task_output_content_viewport_height(tab_id);
         if let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)
             && let Some(view) = self
@@ -2145,11 +2314,6 @@ impl TuiApp {
             view.scroll = Some(current);
             return;
         }
-        let scroll = if delta > 0 {
-            current.saturating_add(amount)
-        } else {
-            current.saturating_sub(amount)
-        };
         self.update_task_output_scroll(tab_id, scroll, max_scroll);
     }
 
@@ -2282,9 +2446,6 @@ impl TuiApp {
         let Some(folder_key) = entry.folder_key().map(str::to_owned) else {
             return;
         };
-        if !entry.is_folder() {
-            return;
-        };
         let selected_key = entry.selection_key();
         if let Some(tab) = self.tab_mut_by_id(tab_id) {
             match &mut tab.kind {
@@ -2330,6 +2491,7 @@ impl TuiApp {
             match &mut tab.kind {
                 MainTabKind::Task(run) => {
                     if current != selected {
+                        run.output.history = None;
                         run.output.content_scroll = 0;
                     }
                     run.output.selected = selected;
@@ -2339,6 +2501,7 @@ impl TuiApp {
                 MainTabKind::ActiveTask(run) => {
                     run.output.expanded_folders = state.expanded_steps;
                     if current != selected {
+                        run.output.history = None;
                         run.output.content_scroll = 0;
                     }
                     run.output.selected = selected;
@@ -2408,19 +2571,21 @@ impl TuiApp {
     }
 
     fn selected_history_text(&mut self, tab_id: u64) -> Option<String> {
-        let TaskOutputEntry::Folder { key, .. } = self.selected_task_output_entry(tab_id)? else {
+        let TaskOutputEntry::History = self.selected_task_output_entry(tab_id)? else {
             return None;
         };
         let run = self.recent_task(self.task_id_for_detail_tab(tab_id)?)?;
-        Some(
-            history_lines(run, &key, u16::MAX, self.icon_mode)?
-                .rows
-                .into_iter()
-                .map(|row| row.text)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        let mut lines = Vec::new();
+        for block in history_blocks(run, self.icon_mode) {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(block.heading.to_string());
+            lines.extend(block.details.iter().map(Line::to_string));
+        }
+        Some(lines.join("\n"))
     }
+
     pub(super) fn copy_selected_artifact_file(&mut self, tab_id: u64) {
         if let Some(text) = self.selected_history_text(tab_id) {
             self.publish_artifact_copy(Ok(text));
@@ -2493,6 +2658,7 @@ impl TuiApp {
             .clone();
         let task_dir = self.task_output_task_dir_for_tab(tab_id)?;
         let target = match entry {
+            TaskOutputEntry::History => return None,
             TaskOutputEntry::File { path, .. } => task_dir.join(path).parent()?.to_path_buf(),
             TaskOutputEntry::Folder { key, .. } => {
                 let sequence = key.strip_prefix("exec:")?.parse::<u32>().ok()?;
@@ -2556,8 +2722,10 @@ impl TuiApp {
     }
 
     fn task_artifact_file_copy_available(&mut self, tab_id: u64) -> bool {
-        if matches!(self.selected_task_output_entry(tab_id),Some(TaskOutputEntry::Folder{key,..}) if key=="history"||key.starts_with("model:"))
-        {
+        if matches!(
+            self.selected_task_output_entry(tab_id),
+            Some(TaskOutputEntry::History)
+        ) {
             return true;
         }
         if matches!(
@@ -2628,16 +2796,14 @@ impl TuiApp {
             return Some(self.task_artifact_preview(tab_id, &path, area).line_count);
         }
         match entry {
-            TaskOutputEntry::Folder { key, .. } => {
-                let area = self
-                    .task_output_content_area_for_tab(tab_id)
-                    .unwrap_or_default();
+            TaskOutputEntry::Folder { .. } => Some(1),
+            TaskOutputEntry::History => {
+                let area = self.task_output_content_area_for_tab(tab_id)?;
+                let run = self.recent_task(state.task_id?)?;
                 Some(
-                    state
-                        .task_id
-                        .and_then(|id| self.recent_task(id))
-                        .and_then(|r| history_lines(r, key, area.width, self.icon_mode))
-                        .map_or(1, |l| l.row_count()),
+                    HistoryDocument::new(run, self.icon_mode, area.width)
+                        .body
+                        .row_count(),
                 )
             }
             TaskOutputEntry::LiveTranscript { .. } => {
@@ -3823,7 +3989,9 @@ impl TuiApp {
                 })
             })
             .or_else(|| entries.iter().position(|entry| matches!(entry, TaskOutputEntry::File { label, .. } if label == "transcript.md")))
-            .or_else(|| entries.iter().position(|entry| !entry.is_folder()));
+            .or_else(|| {
+                entries.iter().position(|entry| matches!(entry, TaskOutputEntry::File { .. }))
+            });
         let Some(index) = index else {
             self.select_default_task_output(tab_id);
             return;

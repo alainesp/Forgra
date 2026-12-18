@@ -295,6 +295,8 @@ pub(super) async fn handle_codex_notification(
         | "thread/tokenUsage/updated"
         | "thread/compacted"
         | "item/started"
+        | "item/autoApprovalReview/started"
+        | "item/autoApprovalReview/completed"
         | "rawResponseItem/completed"
         | "serverRequest/resolved"
         | "remoteControl/status/changed"

@@ -686,6 +686,17 @@ impl CodexPooledClient {
         self.owner.pool.evict_worker(&self.owner.key, &self.worker);
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some()
+    }
+
+    pub(crate) async fn restart(&mut self) -> Result<()> {
+        self.evict();
+        *self = self.owner.checkout().await?;
+        self.initialize().await?;
+        Ok(())
+    }
+
     async fn call<T>(
         &mut self,
         command: impl FnOnce(CodexWorkerReply<T>) -> CodexWorkerCommand,
@@ -1248,9 +1259,16 @@ fn main() {
     let mut stdout = std::io::stdout();
     let mut pending_thread_read_id: Option<String> = None;
     let mut pending_ask = None::<String>;
+    let mut loaded_settings = None;
     let mut first_steer = None::<String>;
     for line in stdin.lock().lines() {
         let line = line.expect("read stdin");
+        if ask && line.contains("\"id\":\"native-denial\"") {
+            assert!(line.contains("\"decision\":\"decline\"") || line.contains("\"permissions\":{}"));
+            stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"No edits\"}]}}}\n").unwrap();
+            stdout.flush().unwrap();
+            continue;
+        }
         if ask && line.contains("\"id\":\"cleanup\"") {
             assert!(line.contains("\"decision\":\"accept\""));
             stdout.write_all(b"{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cleanup\",\"delta\":\"cleanup-output\"}}\n").unwrap();
@@ -1292,6 +1310,30 @@ fn main() {
             writeln!(log,"{line}").unwrap();
             let reply=match method.as_str() {
                 "initialize" if args[0]=="acp"=>"{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}",
+                "thread/start"|"thread/resume" if std::path::Path::new("native-policy").exists()=>{
+                    let mode=std::fs::read_to_string("native-policy").unwrap();
+                    let cwd=json_string(env::current_dir().unwrap().to_str().unwrap());
+                    let requested=(line.contains("auto_review"),line.contains("read-only"));
+                    if requested.0 && mode=="timeout" {
+                        continue;
+                    }else if requested.0 && mode=="reject"{
+                        writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-32602,\"message\":\"unsupported reviewer\"}}}}").unwrap();
+                    }else{
+                        if method=="thread/start"{loaded_settings=None;}
+                        let (native,read_only)=*loaded_settings.get_or_insert((requested.0 && mode!="missing",requested.1));
+                        let reviewer=if native{"auto_review"}else{"user"};
+                        let network=mode=="unsafe";
+                        let sandbox=if read_only{"readOnly"}else{"workspaceWrite"};
+                        let root=if mode=="other-root"{"\"elsewhere\""}else{&cwd};
+                        let roots=if mode=="no-roots" {String::new()} else {format!(",\"runtimeWorkspaceRoots\":[{root}]")};
+                        let policy=if mode=="no-policy" {""} else {",\"approvalPolicy\":\"on-request\""};
+                        let reviewer=if mode=="no-reviewer" {String::new()} else {format!(",\"approvalsReviewer\":\"{reviewer}\"")};
+                        let sandbox=if mode=="no-sandbox" {String::new()} else {format!(",\"sandbox\":{{\"type\":\"{sandbox}\",\"networkAccess\":{network},\"writableRoots\":[]}}")};
+                        write_response(&mut stdout,&id,&format!("{{\"thread\":{{\"id\":\"saved\",\"cwd\":{cwd}}},\"cwd\":{cwd}{roots}{policy}{reviewer}{sandbox}}}"));
+                    }
+                    stdout.flush().unwrap();
+                    continue;
+                }
                 "thread/resume" if line.contains("vanished") => return,
                 "thread/start" | "thread/resume" if line.contains("reject-effort") => {
                     writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-32602,\"message\":\"unsupported effort token=hidden\"}}}}").unwrap();
@@ -1316,10 +1358,9 @@ fn main() {
                     continue;
                 }
                 "session/resume" | "session/new" if proposal_test=>"{\"sessionId\":\"saved\",\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}}",
-                "session/set_mode" if proposal_test=>"{}",
+                "session/set_mode" if proposal_test=>"{\"currentModeId\":\"default\"}",
                 "session/resume" | "session/new" if std::path::Path::new("plan-mode").exists()=>"{\"sessionId\":\"saved\",\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"}]}}",
-                "session/resume" | "session/new"=>"{\"sessionId\":\"saved\"}",
-                "thread/resume" if line.contains("ultrafast")=>"{\"thread\":{\"id\":\"saved\"},\"serviceTier\":\"priority\"}",
+                "session/resume" | "session/new"=>"{\"sessionId\":\"saved\",\"modes\":{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\"}]}}",
                 "thread/compact/start"=>{
                     stdout.write_all(b"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"compact\"}}}\n").unwrap();
                     if !std::path::Path::new("unconfirmed").exists(){
@@ -1328,13 +1369,18 @@ fn main() {
                     stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"compact\",\"status\":\"completed\"}}}\n").unwrap();
                     "{}"
                 }
-                "thread/resume" if std::path::Path::new("report-cwd").exists()=>{
-                    let cwd=json_string(env::current_dir().unwrap().to_str().unwrap());
-                    write_response(&mut stdout,&id,&format!("{{\"thread\":{{\"id\":\"saved\",\"cwd\":{cwd}}}}}"));
+                "thread/resume"=>{
+                    let cwd=if std::path::Path::new("report-cwd").exists(){
+                        format!(",\"cwd\":{}",json_string(env::current_dir().unwrap().to_str().unwrap()))
+                    }else{String::new()};
+                    let tier=if line.contains("ultrafast"){",\"serviceTier\":\"priority\""}else{""};
+                    let policy=if line.contains("\"approvalPolicy\":\"never\""){"never"}else{"on-request"};
+                    let sandbox=if line.contains("read-only"){"readOnly"}else if line.contains("danger-full-access"){"dangerFullAccess"}else{"workspaceWrite"};
+                    write_response(&mut stdout,&id,&format!("{{\"thread\":{{\"id\":\"saved\"{cwd}}}{tier},\"approvalsReviewer\":\"user\",\"approvalPolicy\":\"{policy}\",\"sandbox\":{{\"type\":\"{sandbox}\"}}}}"));
                     stdout.flush().unwrap();
                     continue;
                 }
-                "thread/resume" | "thread/start"=>"{\"thread\":{\"id\":\"saved\"}}",
+                "thread/start"=>"{\"thread\":{\"id\":\"saved\"}}",
                 "session/prompt" | "turn/start" if line.contains("disconnect")=>return,
                 "session/prompt" if line.contains("clarification") => {
                     pending_ask = Some(id);
@@ -1406,6 +1452,12 @@ fn main() {
                     } else if review_test && line.contains("Inspect all staged") {
                         stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"1. First finding\\n2. Second finding\"}}\n").unwrap();
                         stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"1. First finding\\n2. Second finding\"}]}}}\n").unwrap();
+                    } else if line.contains("native-denial") {
+                        if line.contains("auto_review") {
+                            stdout.write_all(b"{\"id\":\"native-denial\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cmd\",\"command\":\"git status\"}}\n").unwrap();
+                        } else {
+                            stdout.write_all(b"{\"id\":\"native-denial\",\"method\":\"item/permissions/requestApproval\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"write\",\"permissions\":{\"fileSystem\":{\"write\":[\"file.txt\"]}}}}\n").unwrap();
+                        }
                     } else if line.contains("cleanup-test") {
                         if line.contains("cleanup-test-id-only") {
                             stdout.write_all(b"{\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"reply\",\"itemId\":\"cleanup\",\"reason\":\"cleanup-reason\"},\"id\":\"cleanup\"}\n").unwrap();
@@ -1928,6 +1980,57 @@ fn json_id(line: &str) -> Option<String> {
         drop(second);
         drop(owner);
         assert_eq!(pool.stats().entries, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_approval_reopens_after_timeout_and_requires_resume_settings() {
+        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, HarnessOptions, approval};
+
+        let shim = CodexAppServerShim::new_with_mode("ask-chat");
+        let cwd = shim.workdir();
+        let owner = CodexProcessPool::new().acquire_owner(&cwd).unwrap();
+        let mut client = owner.checkout().await.unwrap();
+        client.initialize().await.unwrap();
+        let mut params =
+            json!({"cwd":cwd,"approvalPolicy":"on-request","sandbox":"workspace-write"});
+        for (case, policy, resume) in [
+            ("timeout", ApprovalPolicy::ProviderAuto, false),
+            ("timeout", ApprovalPolicy::ProviderAuto, true),
+            ("no-policy", ApprovalPolicy::Auto, true),
+            ("no-reviewer", ApprovalPolicy::AskUser, true),
+            ("no-sandbox", ApprovalPolicy::Auto, true),
+        ] {
+            fs::write(cwd.join("native-policy"), case).unwrap();
+            if resume {
+                params["threadId"] = json!("saved");
+            }
+            let mut resolution = approval::Resolution::resolve(
+                &HarnessOptions {
+                    approval_policy: Some(policy),
+                    ..Default::default()
+                },
+                CodexSandboxMode::WorkspaceWrite,
+                true,
+            );
+            let before = shim.process_records().len();
+            let result = approval::open_codex(
+                &mut client,
+                params.clone(),
+                &cwd,
+                &mut resolution,
+                Duration::from_millis(250),
+            )
+            .await;
+            if case == "timeout" {
+                assert_eq!(result.unwrap()["approvalsReviewer"], "user");
+                assert_eq!(resolution.effective, ApprovalPolicy::Auto);
+                assert_eq!(shim.process_records().len(), before + 1);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        let log = fs::read_to_string(cwd.join("requests.jsonl")).unwrap();
+        assert!(!log.contains("turn/start"));
     }
 
     #[tokio::test(flavor = "current_thread")]

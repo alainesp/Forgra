@@ -262,6 +262,10 @@ pub(crate) fn codex_approval_response_payload(
         }
         "item/permissions/requestApproval" => Some(if approved {
             codex_permission_approval_result(params)
+        } else if params["permissions"].get("fileSystem").is_some()
+            || params["permissions"].get("network").is_some()
+        {
+            json!({"permissions":{},"scope":"turn"})
         } else {
             json!({ "decision": "denied" })
         }),

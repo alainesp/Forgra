@@ -94,6 +94,18 @@ impl CodexAppServerMessage {
                 error: object.remove("error"),
                 raw,
             },
+            (None, Some(Value::String(method)))
+                if method.starts_with("item/autoApprovalReview/") =>
+            {
+                let mut params = object.remove("params").unwrap_or(Value::Null);
+                crate::codex_semantic::redact_review(&mut params);
+                let raw = serde_json::json!({"method":method,"params":params}).to_string();
+                Self::Notification {
+                    method,
+                    params,
+                    raw,
+                }
+            }
             (None, Some(Value::String(method))) => Self::Notification {
                 method,
                 params: object.remove("params").unwrap_or(Value::Null),
@@ -556,6 +568,7 @@ fn codex_app_server_message_is_control(message: &CodexAppServerMessage) -> bool 
         CodexAppServerMessage::Request { .. } => true,
         CodexAppServerMessage::Notification { method, params, .. } => {
             method == "turn/completed"
+                || method.starts_with("item/autoApprovalReview/")
                 || (matches!(method.as_str(), "item/started" | "item/completed")
                     && codex_notification_item(params)
                         .and_then(crate::codex_semantic::codex_async_questions)
@@ -1372,6 +1385,16 @@ pub fn codex_invocation_for_resolved_command(
 }
 
 pub fn codex_permission_approval_result(params: &Value) -> Value {
+    let requested = &params["permissions"];
+    if requested.get("fileSystem").is_some() || requested.get("network").is_some() {
+        let mut grant = serde_json::json!({"permissions":{},"scope":"turn"});
+        for key in ["fileSystem", "network"] {
+            if requested[key].is_object() {
+                grant["permissions"][key] = requested[key].clone();
+            }
+        }
+        return grant;
+    }
     let mut result = serde_json::Map::new();
     result.insert(
         "permissions".to_owned(),

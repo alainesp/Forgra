@@ -43,6 +43,7 @@ impl CodexSandboxMode {
 pub enum ApprovalPolicy {
     AskUser,
     Auto,
+    ProviderAuto,
     FullAccess,
 }
 
@@ -51,6 +52,7 @@ impl ApprovalPolicy {
         match self {
             Self::AskUser => "ask_user",
             Self::Auto => "auto",
+            Self::ProviderAuto => "provider_auto",
             Self::FullAccess => "full_access",
         }
     }
@@ -58,7 +60,8 @@ impl ApprovalPolicy {
     pub fn display_label(self) -> &'static str {
         match self {
             Self::AskUser => "Ask the User",
-            Self::Auto => "Auto",
+            Self::Auto => "Auto (Conservative)",
+            Self::ProviderAuto => "Auto (Native)",
             Self::FullAccess => "Full Access",
         }
     }

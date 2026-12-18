@@ -969,6 +969,7 @@ mod tests {
         timestamp: OffsetDateTime,
     ) -> InteractiveSessionTurnRecord {
         InteractiveSessionTurnRecord {
+            approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
             effective_effort: None,

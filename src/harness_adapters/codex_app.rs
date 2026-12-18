@@ -43,6 +43,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
     let mut original_prompt = params::prompt_for_codex_app_server_log(&request)?;
     let deadline = codex_wall_deadline(request.timeout);
     let mut idle_recoveries = 0;
+    let requested_options = request.options.clone();
     let mut retained_usage = (StepUsageMetrics::default(), Vec::new());
 
     loop {
@@ -77,6 +78,7 @@ pub(super) async fn run_codex_app_server(mut request: HarnessRequest) -> Result<
                 });
             }
             CodexTurnOutcome::RestartAppServer => {
+                request.options = requested_options.clone();
                 retained_usage = (usage, request_usage);
                 continue;
             }

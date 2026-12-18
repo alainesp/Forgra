@@ -44,6 +44,8 @@ pub(super) struct SteeringSubmission {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTurnRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) approval: Option<crate::harness_adapters::approval::Resolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) explanation_usage: Vec<crate::artifacts::ExplanationUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -189,6 +191,7 @@ impl InteractiveSessionTurnRecord {
         requested_service_tier: Option<String>,
     ) -> Self {
         Self {
+            approval: None,
             steering: Vec::new(),
             acp_launch: None,
             index,

@@ -46,7 +46,7 @@ fn response(root: &Path, schema: Option<&str>, plan: bool) -> Result<String> {
 fn run_fake_acp(record_path: &Path) -> Result<()> {
     let model = json!({"id":"model","category":"model","type":"select","currentValue":"Gemini 3.5 Flash","options":[{"name":"Gemini 3.5 Flash","value":"Gemini 3.5 Flash"}]});
     let thinking = json!({"id":"thought_level","category":"thought_level","type":"select","currentValue":"High","options":[{"name":"High","value":"High"},{"name":"Low","value":"Low"}]});
-    let settings = json!({"sessionId":"fixture-acp","modes":{"availableModes":[{"id":"plan"},{"id":"default"}],"currentModeId":"default"},"configOptions":[model,thinking]});
+    let settings = json!({"sessionId":"fixture-acp","modes":{"availableModes":[{"id":"plan"},{"id":"default"},{"id":"auto"}],"currentModeId":"default"},"configOptions":[model,thinking]});
     let mut pending = Value::Null;
     let mut resumed = false;
     let mut plan_mode = false;
@@ -78,8 +78,11 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
             }
             Some("session/set_config_option") => settings.clone(),
             Some("session/set_mode") => {
-                plan_mode = message["params"]["modeId"] == "plan";
-                settings.clone()
+                let mode = &message["params"]["modeId"];
+                plan_mode = mode == "plan";
+                let mut selected = settings.clone();
+                selected["modes"]["currentModeId"] = mode.clone();
+                selected
             }
             Some("session/prompt") => {
                 let prompt = message
@@ -123,7 +126,7 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
                 resolving_conflict = schema.as_deref() == Some("ConflictResolutionResult");
                 commit_message_permission = schema.as_deref() == Some("CommitMessage")
                     && env::var_os("FORGRA_FAKE_ACP_GIT_PERMISSION").is_some();
-                if partial_edit {
+                if partial_edit && env::var("FORGRA_FAKE_ACP_PARTIAL").as_deref() != Ok("no-edit") {
                     if resumed {
                         anyhow::ensure!(
                             fs::read_to_string(IMPLEMENTATION_FILE)? == IMPLEMENTATION_CONTENT,

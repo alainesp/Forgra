@@ -6,11 +6,17 @@ const AUDIT_CODEBASE_DEFAULT_MAX_MODULES: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum ChatPicker {
+    Approval,
     Model,
     Effort,
 }
 
-pub(super) const CHAT_PICKERS: [(&str, &str, ChatPicker); 2] = [
+pub(super) const CHAT_PICKERS: [(&str, &str, ChatPicker); 3] = [
+    (
+        "/approval",
+        "Choose approval policy for subsequent turns",
+        ChatPicker::Approval,
+    ),
     ("/model", "Select model and effort", ChatPicker::Model),
     ("/effort", "Select reasoning effort", ChatPicker::Effort),
 ];

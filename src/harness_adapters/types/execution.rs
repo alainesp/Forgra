@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::artifacts::TranscriptEvent;
 use crate::codex_process_pool::CodexProcessOwner;
+use crate::harness_adapters::approval::Resolution;
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::prompt_catalog::PromptSnapshot;
 use crate::workflows::types::UserQuestionOption;
@@ -175,6 +176,7 @@ impl Default for HarnessExecutionControl {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionOutput {
+    pub(crate) approval: Option<watch::Sender<Option<Resolution>>>,
     pub(crate) selection: Option<Box<crate::artifacts::ModelSelection>>,
     pub(crate) effort_warnings: Option<mpsc::UnboundedSender<String>>,
     pub event_sender: Option<mpsc::UnboundedSender<HarnessStreamEvent>>,
@@ -186,6 +188,18 @@ pub struct HarnessExecutionOutput {
 }
 
 impl HarnessExecutionOutput {
+    pub(crate) fn track_approval(&mut self) -> watch::Receiver<Option<Resolution>> {
+        let (sender, receiver) = watch::channel(None);
+        self.approval = Some(sender);
+        receiver
+    }
+
+    pub(crate) fn record_approval(&self, approval: &Resolution) {
+        if let Some(sender) = &self.approval {
+            sender.send_replace(Some(approval.clone()));
+        }
+    }
+
     pub fn new(
         event_sender: Option<mpsc::UnboundedSender<HarnessStreamEvent>>,
         stdout_log_path: Option<Utf8PathBuf>,
@@ -194,6 +208,7 @@ impl HarnessExecutionOutput {
     ) -> Self {
         Self {
             event_sender,
+            approval: None,
             selection: None,
             effort_warnings: None,
             live_acp_usage: None,
@@ -224,6 +239,7 @@ pub struct HarnessExecutionWorkspace {
     pub(crate) catalog_root: Option<Utf8PathBuf>,
     /// Keep the native Codex thread for interactive follow-ups.
     pub retain_thread: bool,
+    pub(crate) verified_implementation: bool,
     pub(crate) diagnostic: bool,
     pub(crate) explanation: bool,
     pub(crate) provider_defaults: bool,
@@ -243,6 +259,7 @@ impl HarnessExecutionWorkspace {
         Self {
             catalog_root: None,
             retain_thread: false,
+            verified_implementation: false,
             diagnostic: false,
             explanation: false,
             provider_defaults: false,

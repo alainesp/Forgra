@@ -446,7 +446,11 @@ The card is active during a reply. Confirm Stop to interrupt and discard queued 
 
 In **Settings → Prompts**, edit `workflow.ask.ask` to customize the [Ask template](workflows.md#built-in-workflows). The template receives the question as `{{user_prompt}}` and also applies to inventory and audit tasks in both audit modes.
 
-Each workflow step title opens a menu for controls that do not fit in the compact diagram. Codex and Antigravity harness steps, including harness-backed Git steps, include an `Approval` selector with `Ask the User`, `Auto`, and `Full Access`. The selection is stored immediately in `.forgra/tui.json` as `workflow_overrides.<workflow_id>.<step_id>.approval_policy` (`ask_user`, `auto`, or `full_access`) and is captured in launched task options. Codex-to-Antigravity switches preserve an explicit selection.
+In an idle Default chat, enter `/approval` to choose **Use profile** or any of the four policies. The choice follows the chat across turns and reopening. Switching providers keeps the selection. It applies to subsequent turns. Ask continuations and restricted presets retain their own limits.
+
+Native launches show the effective policy and any restriction or fallback in the transcript. Both providers can approve operations outside the workspace, including Antigravity edits to other repositories. Expand a Codex auto-review entry for available rationale, risk and source. An approval gives permission to proceed. Check the separate execution result to see whether the command succeeded.
+
+Each workflow step title opens a menu for controls that do not fit in the compact diagram. Codex and Antigravity harness steps, including harness-backed Git steps, include an `Approval` selector with `Ask the User`, `Auto (Conservative)`, `Auto (Native)`, and `Full Access`. The selection is stored immediately in `.forgra/tui.json` as `workflow_overrides.<workflow_id>.<step_id>.approval_policy` (`ask_user`, `auto`, `provider_auto`, or `full_access`) and is captured in launched task options. Codex-to-Antigravity switches preserve an explicit selection.
 
 Feature and audit results use expandable cards: the selected visible card expands and stays in view while other cards retain compact rank/disposition, title, and badges. Their filters preserve selection by stable item key where possible. Feature results can switch between sourced and all items, and audit results between actionable and all. Confirmed batch actions apply only to visible eligible cards and retain idempotent action markers. Audit gaps are evidence-only cards and never expose actions.
 
@@ -633,12 +637,12 @@ The owner can apply or skip onboarding. Skip saves a completion marker and leave
 | Preset | Tool approvals | Step automation | Push after current-branch delivery |
 | --- | --- | --- | --- |
 | Manual | Ask the User | Manual | Off |
-| Semi-auto (initial choice) | Auto | Inherit workflow defaults | On |
-| Auto | Full Access | Automatic | On |
+| Semi-auto (initial choice) | Auto (Native) | Inherit workflow defaults | On |
+| Full Access | Full Access | Automatic | On |
 
 The TUI composer applies the step automation preset to both public workflows. Manual adds a completion checkpoint to Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow test commands. [Delivery tests](worktrees.md#delivery-phases) apply to tasks from either launcher.
 
-Applying Auto with Codex as primary also records repository trust for the configured role profiles. Review that choice carefully. Even in Auto, [Codex](workflows.md#codex-plan-interview) and [Antigravity](workflows.md#antigravity-plan-interview) can pause for interview answers. Antigravity users can find sign-in instructions in [First run](cli.md#first-run).
+Semi-auto writes `provider_auto` to all ten role profiles. [Runtime restrictions](workflows.md#harness-and-runtime-resolution) still apply. Applying Full Access with Codex as primary also records repository trust for the configured role profiles. Review that choice carefully. Even with Full Access, [Codex](workflows.md#codex-plan-interview) and [Antigravity](workflows.md#antigravity-plan-interview) can pause for interview answers. Antigravity users can find sign-in instructions in [First run](cli.md#first-run).
 
 Set workflow commands under `workflow_overrides.plan_implement_review.tests.commands`. Unknown settings block saves.
 

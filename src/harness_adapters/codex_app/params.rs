@@ -13,7 +13,7 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
         "input": input,
         "cwd": request.cwd.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
+        "approvalsReviewer": request.codex_approval_policy().reviewer(),
         "sandboxPolicy": codex_sandbox_policy(request),
     });
     if !request.execution.workspace.provider_defaults {
@@ -35,7 +35,7 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
     let mut params = json!({
         "cwd": request.cwd.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
+        "approvalsReviewer": request.codex_approval_policy().reviewer(),
         "sandbox": codex_sandbox(request),
         "ephemeral": !request.execution.workspace.retain_thread,
         "threadSource": "forgra",

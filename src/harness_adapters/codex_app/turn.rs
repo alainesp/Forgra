@@ -14,6 +14,7 @@ use super::messages::{
 use super::params::prompt_for_codex_app_server_log;
 use super::requests::{
     AsyncQuestions, CodexServerRequestOutcome, answer_async_questions, handle_codex_server_request,
+    record_denial,
 };
 use super::usage::{CodexUsageTracker, emit_usage_snapshot};
 use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
@@ -135,6 +136,7 @@ pub(super) async fn run_codex_app_server_turn(
             rate_limited: false,
             pending_read: None,
             pending_messages: VecDeque::new(),
+            reviews: Default::default(),
             questions: AsyncQuestions::default(),
             question_interrupt: None,
         };
@@ -209,7 +211,6 @@ async fn start_codex_app_server_turn(
     };
     let mut client = pool_owner.checkout().await?;
     let initialize = client.initialize().await?;
-    let process_info = client.process_info().await?;
     emit_semantic_transcript_event(
         request,
         codex_tool_output_event(
@@ -221,32 +222,48 @@ async fn start_codex_app_server_turn(
     append_stderr(
         request,
         stderr,
-        &codex_process_log_line(client.checkout_kind(), &process_info),
-    )
-    .await?;
-    append_stderr(
-        request,
-        stderr,
         &format!("Codex app-server initialized: {}\n", initialize.user_agent),
     )
     .await?;
 
-    let thread = client
-        .thread_start(
-            codex_thread_start_params(request),
-            CODEX_APP_SERVER_METHOD_TIMEOUT,
+    let mut approval = crate::harness_adapters::approval::Resolution::workflow(request);
+    approval.apply(&mut request.options);
+    let thread = crate::harness_adapters::approval::open_codex(
+        &mut client,
+        codex_thread_start_params(request),
+        super::params::codex_workspace_root(request),
+        &mut approval,
+        CODEX_APP_SERVER_METHOD_TIMEOUT,
+    )
+    .await
+    .map_err(|error| {
+        effort::failure(
+            error,
+            request.options.model.as_deref(),
+            request.codex_effort(),
         )
-        .await
-        .map_err(|error| {
-            effort::failure(
-                error,
-                request.options.model.as_deref(),
-                request.codex_effort(),
-            )
-        })
-        .context("starting Codex app-server thread")?;
+    })
+    .context("starting Codex app-server thread")?;
+    let process_info = client.process_info().await?;
+    append_stderr(
+        request,
+        stderr,
+        &codex_process_log_line(client.checkout_kind(), &process_info),
+    )
+    .await?;
+    request.execution.output.record_approval(&approval);
     let thread_id = thread_id_from_start_response(&thread)?;
     let mut actual_invocation = actual_invocation_from_thread_start(&thread);
+    approval.apply(&mut request.options);
+    if approval.requested == ApprovalPolicy::ProviderAuto {
+        let note = approval.notice(false);
+        emit_semantic_transcript_event(
+            request,
+            codex_tool_output_event("approval", "codex", &note),
+        );
+        append_stderr(request, stderr, &format!("{note}\n")).await?;
+    }
+    actual_invocation.approval = Some(approval);
     actual_invocation.thread_id = Some(thread_id.clone());
     actual_invocation.merge_missing(actual_invocation_from_process_info(&process_info));
 
@@ -337,6 +354,7 @@ struct CodexTurnRuntime<'a> {
     rate_limited: bool,
     pending_read: Option<PendingThreadRead>,
     pending_messages: VecDeque<PendingCodexTurnMessage>,
+    reviews: crate::codex_semantic::ReviewDecisions,
     questions: AsyncQuestions,
     question_interrupt: Option<(u64, tokio::time::Instant)>,
 }
@@ -661,6 +679,9 @@ async fn handle_codex_turn_message(
             {
                 emit_selection(runtime.request, runtime.actual_invocation, runtime.evidence);
             }
+            if runtime.reviews.observe(&method, &params) {
+                record_denial(runtime.request, runtime.actual_invocation.approval.as_mut());
+            }
             if method == "thread/settings/updated" {
                 let model = effective_model_from_settings(&params);
                 if runtime.progress_model.update(model.as_deref()) {
@@ -758,9 +779,14 @@ async fn handle_codex_turn_message(
             } else {
                 &*runtime.request
             };
+            if let Some(denial) = runtime.reviews.denial(&method, &params) {
+                runtime.client.respond_result(&id, denial).await?;
+                return Ok(CodexTurnMessageOutcome::Continue);
+            }
             let result = handle_codex_server_request(
                 runtime.client,
                 request,
+                runtime.actual_invocation.approval.as_mut(),
                 runtime.stderr,
                 &id,
                 &method,
@@ -821,6 +847,14 @@ async fn recover_codex_after_idle(
     recovery_mode: CodexTurnRecoveryMode,
 ) -> Result<Option<CodexTurnOutcome>> {
     runtime.set_rate_limit(None);
+    if runtime
+        .actual_invocation
+        .approval
+        .as_ref()
+        .is_some_and(|a| a.review_blocked)
+    {
+        bail!("Codex approval declined. Inspect the transcript before continuing");
+    }
     if *runtime.idle_recoveries >= policy.max_recoveries {
         let _ = runtime
             .client
@@ -852,6 +886,17 @@ async fn recover_codex_after_idle(
     append_harness_stderr_note(runtime.request, &note).await?;
     match recover_codex_app_server_turn(runtime, recovery_mode).await {
         Ok(()) => Ok(None),
+        Err(error)
+            if runtime
+                .actual_invocation
+                .approval
+                .as_ref()
+                .is_some_and(|a| a.requested == ApprovalPolicy::ProviderAuto) =>
+        {
+            Err(error.context(
+                "Codex continuation delivery uncertain. Inspect retained work before retrying",
+            ))
+        }
         Err(error) => {
             append_stderr(
                 runtime.request,
@@ -1109,6 +1154,7 @@ async fn start_continuation(
             .progress_model
             .continuation(progress, selection.model.as_deref()),
     );
+    runtime.reviews = Default::default();
     *runtime.turn_id = next_turn_id.clone();
     runtime.actual_invocation.turn_id = Some(next_turn_id);
     merge_turn_selection(runtime.actual_invocation, selection);
@@ -1143,6 +1189,7 @@ fn turn_id_from_start_response(value: &Value) -> Result<String> {
 fn actual_invocation_from_thread_start(value: &Value) -> HarnessInvocationActual {
     let thread = value.get("thread");
     HarnessInvocationActual {
+        approval: None,
         thread_id: thread
             .and_then(|thread| thread.get("id"))
             .and_then(Value::as_str)
@@ -1165,6 +1212,7 @@ fn actual_invocation_from_thread_start(value: &Value) -> HarnessInvocationActual
 fn actual_invocation_from_turn_start(value: &Value) -> HarnessInvocationActual {
     let turn = value.get("turn");
     HarnessInvocationActual {
+        approval: None,
         thread_id: string_field(value, "threadId")
             .or_else(|| nested_string_field(turn, "threadId")),
         turn_id: turn
@@ -1187,6 +1235,7 @@ fn actual_invocation_from_turn_start(value: &Value) -> HarnessInvocationActual {
 
 fn actual_invocation_from_process_info(info: &CodexProcessInfo) -> HarnessInvocationActual {
     HarnessInvocationActual {
+        approval: None,
         thread_id: None,
         turn_id: None,
         model: None,

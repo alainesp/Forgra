@@ -88,6 +88,8 @@ pub struct TaskOptions {
     #[serde(deserialize_with = "step_map")]
     run_test_commands: BTreeMap<String, Vec<Vec<String>>>,
     role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) profile_approvals: BTreeMap<HarnessRole, Option<ApprovalPolicy>>,
     automation: TaskAutomationMode,
     serial: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

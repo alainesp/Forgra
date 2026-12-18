@@ -1,5 +1,7 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 mod dialog;
+mod modes;
+use crate::harness_adapters::{ApprovalPolicy, approval::Resolution};
 pub(crate) mod live_usage;
 mod usage;
 pub(crate) use dialog::{
@@ -349,6 +351,9 @@ impl Delivery {
 }
 
 pub(crate) trait Host {
+    fn approval(&mut self, _approval: &Resolution) -> Result<()> {
+        Ok(())
+    }
     fn provider_defaults(&self) -> bool {
         false
     }
@@ -407,6 +412,7 @@ pub(crate) enum PromptAction {
 
 pub(crate) type PendingAnswer = Pin<Box<dyn Future<Output = Result<DialogAnswer>> + Send>>;
 pub(crate) struct Turn<'a> {
+    pub approval: Resolution,
     pub cwd: &'a Utf8Path,
     pub environment: &'a ProjectCommandEnvironment,
     pub options: &'a HarnessOptions,
@@ -422,6 +428,7 @@ pub(crate) struct Turn<'a> {
 
 #[derive(Default)]
 pub(crate) struct Outcome {
+    pub approval: Option<Resolution>,
     pub text: String,
     pub usage: StepUsageMetrics,
     pub request_usage: Vec<RequestUsageRecord>,
@@ -446,6 +453,7 @@ struct SetupUpdates {
     completed_compaction_ids: BTreeSet<String>,
     commands: Option<Value>,
     config: Option<Value>,
+    modes: Vec<modes::ModeUpdate>,
     usd: Option<f64>,
 }
 
@@ -459,7 +467,8 @@ fn completed_compaction_id(update: &Value) -> Option<&str> {
 }
 
 impl SetupUpdates {
-    fn observe(&mut self, method: &str, update: &Value) {
+    fn observe(&mut self, method: &str, params: &Value) {
+        let update = &params["update"];
         if let Some(id) = completed_compaction_id(update) {
             self.completed_compaction_ids.insert(id.to_owned());
             return;
@@ -471,7 +480,16 @@ impl SetupUpdates {
             // Load replays history. Only command advertisements describe this
             // connection. Use the load reply and later calls for configuration.
             _ if method == "session/load" => {}
+            // There is no active prompt while opening or configuring a session.
+            Some("current_mode_update" | "config_option_update")
+                if params.get("promptId").is_some() || update.get("promptId").is_some() => {}
+            Some("current_mode_update") => {
+                self.modes
+                    .push(modes::ModeUpdate::current(&update["currentModeId"]));
+            }
             Some("config_option_update") if update["configOptions"].is_array() => {
+                self.modes
+                    .extend(modes::ModeUpdate::from_options(&update["configOptions"]));
                 self.config = Some(update["configOptions"].clone());
             }
             _ => {
@@ -518,7 +536,7 @@ pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'s
     let mut args = vec!["acp"];
     if options.full_access_requested() {
         args.push("--dangerously-skip-permissions");
-    } else if read_only {
+    } else if read_only || options.codex_approval_policy() == ApprovalPolicy::ProviderAuto {
         args.push("--sandbox");
     }
     args
@@ -527,7 +545,10 @@ pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'s
 impl Connection {
     fn spawn(turn: &Turn<'_>) -> Result<Self> {
         let mut command = Command::new(crate::commands::resolve_command("agy")?);
-        command.args(command_args(turn.read_only, turn.options));
+        command.args(command_args(
+            turn.read_only || turn.approval.requested == ApprovalPolicy::ProviderAuto,
+            turn.options,
+        ));
         turn.environment.apply_to_tokio_command(&mut command);
         command
             .current_dir(turn.cwd)
@@ -583,6 +604,22 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported ACP request"}}))
             .await
     }
+    async fn reply_dialog(
+        &mut self,
+        dialog: &AcpDialog,
+        value: Value,
+        result: &mut Outcome,
+        host: &mut impl Host,
+    ) -> Result<()> {
+        if dialog.permission_denied(&value)
+            && let Some(approval) = result.approval.as_mut()
+            && !approval.review_blocked
+        {
+            approval.review_blocked = true;
+            host.approval(approval)?;
+        }
+        self.send(json!({"id":dialog.id,"result":value})).await
+    }
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let id = self.start(method, params).await?;
@@ -599,7 +636,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     self.setup
                         .entry(id.to_owned())
                         .or_default()
-                        .observe(method, &msg["params"]["update"]);
+                        .observe(method, &msg["params"]);
                 }
             }
         })
@@ -607,7 +644,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         .with_context(|| format!("agy acp timed out during {method}"))?
     }
 
-    async fn open(&mut self, turn: &Turn<'_>, host: &mut impl Host) -> Result<(Session, bool)> {
+    async fn open(
+        &mut self,
+        turn: &Turn<'_>,
+        host: &mut impl Host,
+    ) -> Result<(Session, bool, Resolution)> {
         let init = self
             .call(
                 "initialize",
@@ -673,8 +714,13 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 .to_owned();
             (id, config)
         };
+        ensure!(
+            config.get("cwd").is_none_or(|v| v == turn.cwd.as_str()),
+            "ACP returned a different workspace"
+        );
         let images = caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
-        let opening = self.setup.remove(&id).unwrap_or_default();
+        let mut opening = self.setup.remove(&id).unwrap_or_default();
+        let mut mode_updates = std::mem::take(&mut opening.modes);
         let mut session = Session {
             last_session_usd: prior.as_ref().map_or(Some(0.0), |s| s.last_session_usd),
             completed_compaction_ids: prior
@@ -711,7 +757,6 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         for (category, explicit) in [
             ("model", model.as_deref()),
             ("thought_level", effort.as_deref()),
-            ("mode", Some(if turn.plan { "plan" } else { "default" })),
         ] {
             let preference = match category {
                 "thought_level" if prefer_neon_high => Some(ANTIGRAVITY_DEFAULT_EFFORT),
@@ -731,24 +776,6 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                             choice_matches(choice, |name| name.eq_ignore_ascii_case(value))
                         })
                     });
-                let chosen = chosen.or_else(|| {
-                    if category != "mode" || turn.plan {
-                        return None;
-                    }
-                    let normal = |choice: &&Value| {
-                        !["name", "value"].iter().any(|key| {
-                            choice[key]
-                                .as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case("plan"))
-                        })
-                    };
-                    choices
-                        .iter()
-                        .copied()
-                        .filter(normal)
-                        .find(|choice| choice["value"] == option["currentValue"])
-                        .or_else(|| choices.iter().copied().find(normal))
-                });
                 let Some(chosen) = chosen else {
                     if explicit.is_none() {
                         continue;
@@ -770,45 +797,15 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 }
                 let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
                 self.call("session/set_config_option", selection).await?
-            } else if category == "mode"
-                && let Some(modes) = config
-                    .pointer("/modes/availableModes")
-                    .and_then(Value::as_array)
-            {
-                let current = config
-                    .pointer("/modes/currentModeId")
-                    .and_then(Value::as_str);
-                let ids = || modes.iter().filter_map(|mode| mode["id"].as_str());
-                let value = ids()
-                    .find(|id| id.eq_ignore_ascii_case(value))
-                    .or_else(|| {
-                        (!turn.plan)
-                            .then(|| {
-                                current
-                                    .filter(|id| !id.eq_ignore_ascii_case("plan"))
-                                    .or_else(|| ids().find(|id| !id.eq_ignore_ascii_case("plan")))
-                            })
-                            .flatten()
-                    })
-                    .with_context(|| format!("ACP session does not offer mode '{value}'"))?;
-                if current == Some(value) {
-                    continue;
-                }
-                self.call(
-                    "session/set_mode",
-                    json!({"sessionId":session.session_id,"modeId":value}),
-                )
-                .await?
-            } else if explicit.is_some() && (category != "mode" || turn.plan) {
+            } else if explicit.is_some() {
                 bail!("ACP session does not offer {category} '{value}'");
             } else {
                 continue;
             };
-            config_changed |= self
-                .setup
-                .remove(&session.session_id)
-                .unwrap_or_default()
-                .apply(&mut session, &updated);
+            let mut updates = self.setup.remove(&session.session_id).unwrap_or_default();
+            mode_updates.append(&mut updates.modes);
+            mode_updates.extend(modes::ModeUpdate::from_reply(&updated));
+            config_changed |= updates.apply(&mut session, &updated);
         }
         // ACP may advertise commands immediately after the resume response.
         if host.is_compaction() && session.commands.is_null() {
@@ -824,17 +821,29 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     && message["params"]["sessionId"] == session.session_id
                 {
                     let mut updates = SetupUpdates::default();
-                    updates.observe("session/resume", &message["params"]["update"]);
+                    updates.observe("session/resume", &message["params"]);
+                    mode_updates.append(&mut updates.modes);
                     config_changed |= updates.apply(&mut session, &Value::Null);
                 }
             }
         }
-        if config_changed || !new_session {
+        let approval = self
+            .configure_mode(turn, &mut session, &config, &mode_updates)
+            .await?;
+        host.approval(&approval)?;
+        if approval.requested == ApprovalPolicy::ProviderAuto {
+            host.event(TranscriptEvent::tool_output(
+                Some("approval".into()),
+                Some("agy".into()),
+                approval.notice(true),
+            ))?;
+        }
+        if config_changed || !new_session || session.config_option("mode").is_some() {
             save_session(turn, host, &session)?;
         } else {
             host.session(&session)?;
         }
-        Ok((session, images))
+        Ok((session, images, approval))
     }
 }
 
@@ -871,7 +880,7 @@ fn invalidate_balance(turn: &Turn<'_>, host: &mut impl Host, session: &mut Sessi
 // opened session with its connection so submission never needs to reopen it.
 pub(crate) struct Prepared {
     client: Connection,
-    opened: (Session, bool),
+    opened: (Session, bool, Resolution),
 }
 
 pub(crate) async fn prepare(turn: Turn<'_>, host: &mut impl Host) -> Result<Box<Prepared>> {
@@ -954,7 +963,7 @@ async fn run_connected_with_session<
     turn: Turn<'_>,
     host: &mut impl Host,
     timeout: Duration,
-    opened: Option<(Session, bool)>,
+    opened: Option<(Session, bool, Resolution)>,
 ) -> Result<Outcome> {
     let mut pending_text = String::new();
     let prompt = run_prompt(client, turn, &mut pending_text, host, opened);
@@ -1046,10 +1055,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     mut turn: Turn<'_>,
     pending_text: &mut String,
     host: &mut impl Host,
-    opened: Option<(Session, bool)>,
+    opened: Option<(Session, bool, Resolution)>,
 ) -> Result<Outcome> {
     let token = turn.cancellation.clone();
-    let (mut session, image_cap) = tokio::select! {
+    let (mut session, image_cap, approval) = tokio::select! {
         biased;
         _ = token.cancelled() => bail!("aborted by user"),
         result = async {
@@ -1081,7 +1090,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         turn.prompt,
     );
     host.prompt_sent().await?;
-    let mut result = Outcome::default();
+    let mut dialog_options = turn.options.clone();
+    approval.apply(&mut dialog_options);
+    let mut result = Outcome {
+        approval: Some(approval.clone()),
+        ..Default::default()
+    };
     let mut dialogs = VecDeque::<AcpDialog>::new();
     let mut pending: Option<(AcpDialog, PendingAnswer)> = None;
     let mut calls = BTreeMap::<String, Value>::new();
@@ -1144,6 +1158,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     TurnEvent::Prompt(PromptKind::Steer, input.prompt, Some((input.id, blocks)))
                 },
             _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && idle_deadline.is_some() && pending.is_none() => {
+                if result.approval.as_ref().is_some_and(|a| a.review_blocked) {
+                    bail!("Antigravity permission declined. Inspect the transcript before continuing");
+                }
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
                 TurnEvent::Prompt(PromptKind::Recovery, continuation,None)
@@ -1216,7 +1233,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 let (dialog, _) = pending.take().expect("active dialog");
                 match answer {
                     DialogAnswer::Reply(value) => {
-                        client.send(json!({"id":dialog.id,"result":value})).await?;
+                        client
+                            .reply_dialog(&dialog, value, &mut result, host)
+                            .await?;
                     }
                     DialogAnswer::Pause(question) => {
                         result.question = Some(question);
@@ -1306,10 +1325,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             usage.observe_tool(tool, &outstanding_prompts, id, tool);
                         }
                     }
-                    match AcpDialog::new(&msg, turn.options, turn.read_only, turn.cwd) {
+                    match AcpDialog::new(&msg, &dialog_options, turn.read_only, turn.cwd) {
                         Ok(Some(dialog)) => {
                             if let Some(value) = host.immediate_answer(&dialog)? {
-                                client.send(json!({"id":dialog.id,"result":value})).await?;
+                                client
+                                    .reply_dialog(&dialog, value, &mut result, host)
+                                    .await?;
                             } else {
                                 dialogs.push_back(dialog);
                             }
@@ -1324,6 +1345,19 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 } else if method == "session/update" {
                     let u = &params["update"];
                     let current = current_prompt_update(u, &outstanding_prompts);
+                    if matches!(
+                        u["sessionUpdate"].as_str(),
+                        Some("current_mode_update" | "config_option_update")
+                    ) && (!current || !current_prompt_update(params, &outstanding_prompts))
+                    {
+                        continue;
+                    }
+                    if let Some(mode) = modes::reported_mode(u) {
+                        ensure!(
+                            mode == approval.provider_setting.as_str(),
+                            "Antigravity changed permission mode during the turn. Inspect saved work before continuing"
+                        );
+                    }
                     if current {
                         if u["sessionUpdate"] == "usage_update"
                             && let Some(model) =

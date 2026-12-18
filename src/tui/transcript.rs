@@ -582,6 +582,24 @@ fn render_blocks(
                 }
                 continue;
             }
+            ConversationBlock::Review { offset, event, .. } => {
+                let id = FoldId::Call(offset);
+                let mut body = events[event].body().lines();
+                header_lines.push((lines.len(), id));
+                lines.push(Line::styled(
+                    body.next().unwrap_or_default().to_owned(),
+                    Style::default().fg(palette.text),
+                ));
+                if fold_state.is_expanded(id) {
+                    for detail in body {
+                        lines.push(Line::styled(
+                            format!("  {detail}"),
+                            Style::default().fg(palette.muted),
+                        ));
+                    }
+                }
+                continue;
+            }
             ConversationBlock::Message(i) => {
                 if let TranscriptEvent::ToolCall { method, params, .. } = &events[i]
                     && codex_session::is_codex_question(method)

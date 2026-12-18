@@ -27,6 +27,19 @@ To follow up on a completed answer, open its output in the TUI and choose **Cont
 
 Before editing, review approvals and tests in [onboarding](tui.md#onboarding-and-validation). The saved workflow tests apply to launches from the TUI composer. CLI `task create` and `task run` keep the built-in Tests batch empty even after onboarding. Configured [queue tests](worktrees.md#delivery-phases) still run during delivery.
 
+### Tool approvals
+
+Set `approval_policy` on a role profile in `.forgra/config.json`. Existing profiles and tasks keep their values. Selecting `provider_auto` in a file or the UI authorizes provider review. Both providers may approve operations outside the workspace. **Antigravity can edit other repositories.** Review the project configuration before starting tasks.
+
+| Value | Policy | Who reviews tool requests |
+| --- | --- | --- |
+| `ask_user` | Ask the User | You |
+| `auto` | Auto (Conservative) | Forgra checks commands and paths locally and asks about uncertain requests. |
+| `provider_auto` | Auto (Native) | The provider reviews eligible requests and sends escalations to you. |
+| `full_access` | Full Access | Existing bypass and repository trust rules apply. |
+
+See [workflow restrictions and recovery](workflows.md#harness-and-runtime-resolution). Check the transcript for the launch warning and any fallback before retrying a stopped step.
+
 ## Side-effect classes
 
 | Class | Meaning |

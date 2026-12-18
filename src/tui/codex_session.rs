@@ -288,6 +288,7 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 
 #[derive(Debug)]
 pub(super) enum CodexSessionEvent {
+    Approval(crate::harness_adapters::approval::Resolution),
     Delivery {
         session: Uuid,
         id: Uuid,
@@ -571,7 +572,7 @@ impl TuiApp {
             shared_codex_session_output_buffer(tab_id, log_paths.markdown.clone(), app_tx.clone());
         let mut replay = options.clone();
         replay.submitted = Some(false);
-        replay.selections = Some(self.composer.active_target_config().harness_options());
+        replay.selections = Some(self.composer.chat_selections());
         let acp_launch = Some(replay);
         let linked_startup = linked.map(|(origin, _, images)| {
             let prompt = match &options.skill {
@@ -625,9 +626,13 @@ impl TuiApp {
             tab_id,
             prompt_snapshot,
         );
-        let linked_settings = linked_startup
-            .as_ref()
-            .map(|_| (options.preset, self.composer.targets.clone()));
+        let linked_settings = linked_startup.as_ref().map(|_| {
+            (
+                options.preset,
+                self.composer.targets.clone(),
+                self.composer.chat_approval,
+            )
+        });
         record.linked_session = linked_startup.as_ref().map(|linked| linked.origin);
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
@@ -636,10 +641,8 @@ impl TuiApp {
         );
         let first = record.turns.last_mut().expect("first turn");
         if options.preset == InteractivePreset::Review {
-            record.composer_settings = Some((
-                InteractivePreset::Default,
-                self.composer.active_target_config().harness_options(),
-            ));
+            record.composer_settings =
+                Some((InteractivePreset::Default, self.composer.chat_selections()));
         }
         first.acp_launch = acp_launch;
         first.requested_effort = requested_effort(harness, &options);
@@ -673,9 +676,10 @@ impl TuiApp {
             *self.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
         } else {
             self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
-            if let Some((preset, targets)) = linked_settings {
+            if let Some((preset, targets, approval)) = linked_settings {
                 self.composer.interactive_preset = preset.persistent();
                 self.composer.targets = targets;
+                self.composer.chat_approval = approval;
                 self.composer.focus = ComposerFocus::Prompt;
                 self.focus_pane = FocusPane::Composer;
             }
@@ -754,7 +758,7 @@ impl TuiApp {
         }
         let mut replay = options.clone();
         replay.submitted = Some(false);
-        replay.selections = Some(self.composer.active_target_config().harness_options());
+        replay.selections = Some(self.composer.chat_selections());
         let acp_launch = Some(replay);
         let session_title =
             (!options.compact).then(|| interactive_session_title(harness, &options));
@@ -1089,6 +1093,15 @@ impl TuiApp {
                 }
                 tab.acp_settings = Some(session);
                 tab.acp_settings_live = true;
+            }
+            CodexSessionEvent::Approval(approval) => {
+                let session_id = tab.session_id;
+                let index = tab.active_turn_index;
+                self.update_interactive_session(session_id, |record| {
+                    if let Some(turn) = record.turns.iter_mut().find(|t| Some(t.index) == index) {
+                        turn.approval = Some(approval);
+                    }
+                });
             }
             CodexSessionEvent::Started {
                 persisted,
@@ -2988,12 +3001,21 @@ async fn run_codex_session_turn(
         return Ok(CodexSessionTurnOutcome::Stopped);
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
+    let mut approval = crate::harness_adapters::approval::Resolution::resolve(
+        &options.harness_options,
+        if options.preset == InteractivePreset::Default && ask.is_none() {
+            CodexSandboxMode::WorkspaceWrite
+        } else {
+            CodexSandboxMode::ReadOnly
+        },
+        options.preset == InteractivePreset::Default && ask.is_none() && options.review.is_none(),
+    );
+    approval.apply(&mut options.harness_options);
     let resumed = if let Some(thread_id) = thread_id {
         const RESUME_FAILURE: &str =
             "Cannot resume the saved Codex thread in this directory. Use /fresh or /clear.";
         let service_tier = options.harness_options.codex_speed().wire_value();
-        let mut params =
-            json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier});
+        let mut params = json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier,"sandbox":codex_session_sandbox_label(&options),"approvalPolicy":"on-request"});
         if let Some(model) = &options.harness_options.model {
             params["model"] = json!(model);
         }
@@ -3002,9 +3024,14 @@ async fn run_codex_session_turn(
             params["approvalPolicy"] = json!("never");
         }
         effort::configure_thread(&mut params, codex_session_effort(&options));
-        match client
-            .thread_resume(params, CODEX_SESSION_METHOD_TIMEOUT)
-            .await
+        match crate::harness_adapters::approval::open_codex(
+            &mut client,
+            params,
+            &cwd,
+            &mut approval,
+            CODEX_SESSION_METHOD_TIMEOUT,
+        )
+        .await
         {
             Ok(response)
                 if (!reopening
@@ -3061,10 +3088,15 @@ async fn run_codex_session_turn(
             usage_tracker = CodexUsageTracker::default();
             params["approvalPolicy"] = json!("never");
         }
-        let thread = client
-            .thread_start(params, CODEX_SESSION_METHOD_TIMEOUT)
-            .await
-            .map_err(|error| codex_thread_failure(error, &options))?;
+        let thread = crate::harness_adapters::approval::open_codex(
+            &mut client,
+            params,
+            &cwd,
+            &mut approval,
+            CODEX_SESSION_METHOD_TIMEOUT,
+        )
+        .await
+        .map_err(|error| codex_thread_failure(error, &options))?;
         let id = thread
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -3072,6 +3104,25 @@ async fn run_codex_session_turn(
             .to_owned();
         (id, thread)
     };
+    approval.apply(&mut options.harness_options);
+    if approval.requested == ApprovalPolicy::ProviderAuto {
+        let event = crate::artifacts::TranscriptEvent::tool_output(
+            Some("approval".into()),
+            Some("codex".into()),
+            approval.notice(false),
+        );
+        log_writer.write_semantic_event(&event)?;
+        push_persisted_event(
+            &log_writer.markdown,
+            &output_buffer,
+            identity.turn_generation,
+            event,
+        );
+    }
+    let _ = app_tx.send(codex_session_event_message(
+        identity,
+        CodexSessionEvent::Approval(approval.clone()),
+    ));
     let effective_service_tier = effective_service_tier_from_value(&thread_response);
     set_codex_session_usage_context(&mut usage_tracker, &thread_response, &options);
     let (persisted, receipt) = tokio::sync::oneshot::channel();
@@ -3187,6 +3238,7 @@ async fn run_codex_session_turn(
         CodexProviderTurn {
             thread_id: &thread_id,
             turn_id: &turn_id,
+            approval,
             model,
         },
         &mut usage_tracker,
@@ -3471,6 +3523,7 @@ impl AskAnswer {
 struct CodexProviderTurn<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
+    approval: crate::harness_adapters::approval::Resolution,
     model: Option<&'a str>,
 }
 
@@ -3485,6 +3538,7 @@ async fn wait_for_codex_session_turn(
     let CodexProviderTurn {
         thread_id,
         turn_id,
+        approval,
         model,
     } = turn;
     let mut progress_model = model.map(str::to_owned);
@@ -3494,6 +3548,7 @@ async fn wait_for_codex_session_turn(
             CodexSessionEvent::Progress(update),
         ));
     };
+    let mut reviews = crate::codex_semantic::ReviewDecisions::default();
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let mut answer = context.ask.map(|_| AskAnswer::default());
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
@@ -3591,6 +3646,7 @@ async fn wait_for_codex_session_turn(
                 {
                     continue;
                 }
+                reviews.observe(&method, &params);
                 if let Some(plan) = &mut plan
                     && let Some(event) = stream.observe(plan, &method, &params, turn_id)
                 {
@@ -3734,7 +3790,10 @@ async fn wait_for_codex_session_turn(
             CodexAppServerMessage::Request {
                 id, method, params, ..
             } => {
-                if interrupt.is_some() {
+                if interrupt.is_some()
+                    || params.get("threadId").is_some_and(|id| id != thread_id)
+                    || params.get("turnId").is_some_and(|id| id != turn_id)
+                {
                     client.respond_unsupported(&id, &method).await?;
                     continue;
                 }
@@ -3756,6 +3815,15 @@ async fn wait_for_codex_session_turn(
                         // The UI appends the user's answer through a separate handle.
                         log_writer.flush()?;
                     }
+                }
+                let denial = if approval.denies_write(&method, &params) {
+                    codex_approval_response_payload(&method, false, &params)
+                } else {
+                    reviews.denial(&method, &params)
+                };
+                if let Some(denial) = denial {
+                    client.respond_result(&id, denial).await?;
+                    continue;
                 }
                 // The reader cannot consume acknowledgements during a modal dialog.
                 let paused = tokio::time::Instant::now();
@@ -4156,7 +4224,7 @@ pub(super) fn codex_session_thread_start_params(
     let mut params = json!({
         "cwd": base_dir.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
+        "approvalsReviewer": options.harness_options.codex_approval_policy().reviewer(),
         "sandbox": codex_session_sandbox_label(options),
         "ephemeral": false,
         "threadSource": "forgra",
@@ -4179,7 +4247,7 @@ pub(super) fn codex_session_turn_start_params(
         "input": codex_session_turn_input(base_dir, options)?,
         "cwd": base_dir.as_str(),
         "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
+        "approvalsReviewer": options.harness_options.codex_approval_policy().reviewer(),
         "sandboxPolicy": codex_session_sandbox_policy(base_dir, options),
     });
     effort::configure(

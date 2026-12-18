@@ -914,7 +914,7 @@ fn scripted_acp_plan(record_path: &Path) {
             Some("session/new" | "session/resume") => {
                 r#"{"sessionId":"interview","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#
             }
-            Some("session/set_mode") => "{}",
+            Some("session/set_mode") => r#"{"currentModeId":"default"}"#,
             Some("session/prompt") => {
                 let reply = replies.next().expect("unexpected automatic retry");
                 if reply == "null" {
@@ -944,12 +944,12 @@ fn replay_acp_questions(record_path: &Path) {
         let result = match json_string_field(&request, "method").as_deref() {
             Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
             Some("session/new") if stream.is_some() => {
-                r#"{"sessionId":"plan","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}"#
+                r#"{"sessionId":"plan","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]},"configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}"#
             }
             Some("session/new") => {
                 r#"{"sessionId":"plan","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#
             }
-            Some("session/set_mode") => "{}",
+            Some("session/set_mode") => r#"{"currentModeId":"default"}"#,
             Some("session/prompt") => {
                 for (index, form) in include_str!("antigravity-plan-questions.jsonl")
                     .lines()

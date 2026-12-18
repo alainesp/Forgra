@@ -6,6 +6,27 @@ use serde_json::Value;
 use crate::command_display::command_display_from_fields;
 use crate::harness_adapters::ApprovalPolicy;
 
+impl super::approval::Resolution {
+    pub(crate) fn denies_write(&self, method: &str, params: &Value) -> bool {
+        if self.requested != ApprovalPolicy::ProviderAuto
+            || self.sandbox != super::CodexSandboxMode::ReadOnly
+        {
+            return false;
+        }
+        let permissions = params.get("permissions").unwrap_or(params);
+        let fs = &permissions["fileSystem"];
+        method == "item/fileChange/requestApproval"
+            || method == "item/permissions/requestApproval"
+                && (!permissions["writeAccess"].is_null() && permissions["writeAccess"] != false
+                    || fs["write"]
+                        .as_array()
+                        .is_some_and(|paths| !paths.is_empty())
+                    || fs["entries"]
+                        .as_array()
+                        .is_some_and(|entries| entries.iter().any(|e| e["access"] == "write")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexApprovalDecision {
     Approve { reason: String },
@@ -44,7 +65,7 @@ pub(crate) fn codex_approval_decision(
     workspace: &Utf8Path,
 ) -> CodexApprovalDecision {
     match policy {
-        ApprovalPolicy::AskUser => CodexApprovalDecision::Ask {
+        ApprovalPolicy::AskUser | ApprovalPolicy::ProviderAuto => CodexApprovalDecision::Ask {
             reason: "approval policy asks the user".to_owned(),
         },
         ApprovalPolicy::FullAccess => CodexApprovalDecision::Approve {
@@ -80,6 +101,13 @@ fn auto_approval_decision(
 }
 
 fn auto_command_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalDecision {
+    let additional = &params["additionalPermissions"];
+    if !additional.is_null()
+        && let rejected @ CodexApprovalDecision::Reject { .. } =
+            permission_decision(params, additional, workspace)
+    {
+        return rejected;
+    }
     let Some(command) = command_text(params) else {
         return CodexApprovalDecision::Ask {
             reason: "command could not be extracted".to_owned(),
@@ -112,6 +140,11 @@ fn auto_command_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalD
     };
     match allowlisted_command_decision(&words, workspace) {
         CommandAllowlistDecision::Allowed => {
+            if !additional.is_null() || !params["networkApprovalContext"].is_null() {
+                return CodexApprovalDecision::Ask {
+                    reason: "command requests additional permissions or network access".into(),
+                };
+            }
             if command_references_sensitive_material(&words, workspace) {
                 return CodexApprovalDecision::Ask {
                     reason: "command arguments reference protected material".to_owned(),
@@ -686,60 +719,113 @@ fn collect_string_or_array(value: &Value, paths: &mut Vec<String>) {
 }
 
 fn auto_permission_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalDecision {
-    let permissions = params.get("permissions").unwrap_or(params);
-    if permissions
-        .get("networkAccess")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return CodexApprovalDecision::Ask {
-            reason: "network access requires user approval".to_owned(),
-        };
-    }
-    if permissions
-        .get("fullAccess")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return CodexApprovalDecision::Ask {
-            reason: "full access requires user approval".to_owned(),
-        };
-    }
-    let Some(write_access) = permissions.get("writeAccess") else {
-        return CodexApprovalDecision::Ask {
-            reason: "permission request shape is not recognized".to_owned(),
-        };
-    };
-    if params.get("scope").and_then(Value::as_str) == Some("session") {
-        return CodexApprovalDecision::Ask {
-            reason: "session-scoped write access requires user approval".to_owned(),
-        };
-    }
+    permission_decision(
+        params,
+        params.get("permissions").unwrap_or(params),
+        workspace,
+    )
+}
+
+fn permission_decision(
+    params: &Value,
+    permissions: &Value,
+    workspace: &Utf8Path,
+) -> CodexApprovalDecision {
     let mut paths = Vec::new();
-    match collect_write_access_paths(write_access, &mut paths) {
-        Ok(()) if !paths.is_empty() => {}
-        Err(WriteAccessPathError::Broad) => {
-            return CodexApprovalDecision::Ask {
-                reason: "broad write access requires user approval".to_owned(),
+    let mut ask = params
+        .get("scope")
+        .is_some_and(|s| s != "turn" && s != "request");
+    if let Some(fs) = permissions.get("fileSystem") {
+        ask |= permissions.as_object().is_none_or(|o| {
+            o.keys()
+                .any(|k| !matches!(k.as_str(), "network" | "fileSystem"))
+        }) || !permissions["network"].is_null()
+            || fs.as_object().is_none_or(|o| {
+                o.keys()
+                    .any(|k| !matches!(k.as_str(), "read" | "write" | "entries"))
+            })
+            || !fs["read"].is_null() && !fs["read"].as_array().is_some_and(Vec::is_empty);
+        let mut writes = 0;
+        for key in ["write", "entries"] {
+            if fs[key].is_null() {
+                continue;
+            }
+            let Some(values) = fs[key].as_array() else {
+                ask = true;
+                continue;
             };
+            if !values.is_empty() {
+                writes += 1;
+            }
+            for value in values {
+                let path = if key == "write" {
+                    value.as_str()
+                } else if value["access"] == "write" && value["path"]["type"] == "path" {
+                    ask |= value.as_object().is_none_or(|v| v.len() != 2)
+                        || value["path"].as_object().is_none_or(|v| v.len() != 2);
+                    value["path"]["path"].as_str()
+                } else {
+                    None
+                };
+                if let Some(path) = path {
+                    paths.push(path.to_owned())
+                } else {
+                    ask = true;
+                }
+            }
         }
-        _ => {
-            return CodexApprovalDecision::Ask {
-                reason: "permission request shape is not recognized".to_owned(),
-            };
-        }
+        ask |= writes != 1;
+    } else {
+        ask |= permissions.as_object().is_none_or(|o| {
+            o.iter().any(|(k, v)| match k.as_str() {
+                "writeAccess" => false,
+                "networkAccess" | "fullAccess" => v != false,
+                _ => true,
+            })
+        });
     }
+    if let Some(value) = permissions.get("writeAccess") {
+        collect_write_access_paths(value, &mut paths, &mut ask);
+    }
+    ask |= paths.is_empty();
     for path in paths {
-        if workspace_path_is_root(&path, workspace) {
-            return CodexApprovalDecision::Ask {
-                reason: "workspace-wide write access requires user approval".to_owned(),
-            };
+        // Relative permission paths are interpreted against the provider's cwd.
+        // A different directory can have different protected or symlink ancestors.
+        let path = if Utf8Path::new(&path).is_relative()
+            && !broad_write_access(&path)
+            && !path.trim().is_empty()
+        {
+            match params.get("cwd") {
+                Some(value) => match value.as_str().map(Utf8Path::new) {
+                    Some(cwd) if cwd.is_absolute() => cwd.join(path).into_string(),
+                    _ => {
+                        ask = true;
+                        path
+                    }
+                },
+                None => path,
+            }
+        } else {
+            path
+        };
+        if workspace_path_is_root(&path, workspace)
+            || broad_write_access(&path)
+            || path.trim().is_empty()
+            || path.contains(['*', '?'])
+        {
+            ask = true;
+            continue;
         }
         if let Err(error) = validate_workspace_path(&path, workspace) {
             return CodexApprovalDecision::Reject {
                 reason: write_path_error_reason(&path, error),
             };
         }
+    }
+    if ask {
+        return CodexApprovalDecision::Ask {
+            reason: "Broad, ambiguous or unsupported permission requires user approval".into(),
+        };
     }
     CodexApprovalDecision::Approve {
         reason: "path-scoped write permission is inside the workspace".to_owned(),
@@ -758,45 +844,30 @@ enum WorkspacePathError {
     RootUnavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteAccessPathError {
-    Broad,
-    Unrecognized,
-}
-
-fn collect_write_access_paths(
-    value: &Value,
-    paths: &mut Vec<String>,
-) -> Result<(), WriteAccessPathError> {
+// An ambiguous grant still needs every explicit path checked for rejection.
+fn collect_write_access_paths(value: &Value, paths: &mut Vec<String>, ask: &mut bool) {
     match value {
-        Value::String(path) => {
-            if broad_write_access(path) {
-                Err(WriteAccessPathError::Broad)
-            } else {
-                paths.push(path.clone());
-                Ok(())
-            }
-        }
+        Value::String(path) => paths.push(path.clone()),
         Value::Array(values) => {
-            if values.is_empty() {
-                return Err(WriteAccessPathError::Unrecognized);
-            }
+            *ask |= values.is_empty();
             for value in values {
-                collect_write_access_paths(value, paths)?;
-            }
-            Ok(())
-        }
-        Value::Object(_) => {
-            let before = paths.len();
-            collect_path_values(value, paths);
-            if paths.len() == before {
-                Err(WriteAccessPathError::Unrecognized)
-            } else {
-                Ok(())
+                collect_write_access_paths(value, paths, ask);
             }
         }
-        Value::Bool(true) => Err(WriteAccessPathError::Broad),
-        _ => Err(WriteAccessPathError::Unrecognized),
+        Value::Object(object) => {
+            *ask |= object.len() != 1;
+            for (key, value) in object {
+                if matches!(
+                    key.as_str(),
+                    "path" | "paths" | "file" | "files" | "filename" | "filepath"
+                ) {
+                    collect_write_access_paths(value, paths, ask);
+                } else {
+                    *ask = true;
+                }
+            }
+        }
+        _ => *ask = true,
     }
 }
 
@@ -1303,6 +1374,117 @@ mod tests {
             matches!(decision, CodexApprovalDecision::Reject { .. }),
             "{decision:?}"
         );
+    }
+
+    #[test]
+    fn native_approval_read_only_blocks_contained_writes_but_keeps_read_checks() {
+        use crate::harness_adapters::{CodexSandboxMode, HarnessOptions, approval::Resolution};
+        let options = HarnessOptions {
+            approval_policy: Some(ApprovalPolicy::ProviderAuto),
+            codex_sandbox: Some(CodexSandboxMode::ReadOnly),
+            ..Default::default()
+        };
+        let approval = Resolution::resolve(&options, CodexSandboxMode::WorkspaceWrite, true);
+        assert_eq!(approval.effective, ApprovalPolicy::Auto);
+        let method = "item/permissions/requestApproval";
+        for fs in [
+            json!({"write":["file.txt"]}),
+            json!({"entries":[{"access":"write","path":{"type":"path","path":"file.txt"}}]}),
+        ] {
+            assert!(approval.denies_write(method, &json!({"permissions":{"fileSystem":fs}})));
+        }
+        assert!(approval.denies_write(method, &json!({"permissions":{"writeAccess":["a"]}})));
+        assert!(!approval.denies_write(
+            method,
+            &json!({"permissions":{"network":{"enabled":true},"fileSystem":{"write":[]}}})
+        ));
+        assert!(approval.denies_write("item/fileChange/requestApproval", &json!({"path":"a"})));
+        assert!(!approval.denies_write(
+            "item/commandExecution/requestApproval",
+            &json!({"command":"git status"})
+        ));
+    }
+
+    #[test]
+    fn auto_approval_checks_every_legacy_write_even_after_broad_entries() {
+        let (_temp, root) = temp_workspace();
+        for first in [json!("workspace"), json!(false), json!({"unknown":1})] {
+            let check = |last: &str| {
+                auto_decision(
+                    &root,
+                    "item/permissions/requestApproval",
+                    json!({"permissions":{"writeAccess":{"paths":[first, last]}}}),
+                )
+            };
+            assert_reject(check(".git/config"));
+            assert_reject(check("../outside"));
+            assert_ask(check("src/lib.rs"));
+        }
+        assert_reject(auto_decision(
+            &root,
+            "item/commandExecution/requestApproval",
+            json!({"command":"git status","additionalPermissions":{
+                "writeAccess":{"unknown":true,"paths":["workspace",".git/config"]}}}),
+        ));
+    }
+
+    #[test]
+    fn current_permission_shapes_and_native_escalations() {
+        let (_temp, root) = temp_workspace();
+        let method = "item/permissions/requestApproval";
+        let check = |fs| {
+            auto_decision(
+                &root,
+                method,
+                json!({"permissions":{"fileSystem":fs,"network":null}}),
+            )
+        };
+        let entry = json!({"access":"write","path":{"type":"path","path":"src/a.rs"}});
+        assert_approve(check(json!({"entries":[entry],"read":null,"write":null})));
+        assert_approve(check(json!({"write":["a.rs"]})));
+        assert_ask(check(json!({"write":["a.rs"],"entries":[entry]})));
+        assert_ask(check(json!({"write":["a.rs",false]})));
+        assert_reject(check(json!({"write":["a.rs","../outside"]})));
+        assert_reject(check(
+            json!({"entries":[{"access":"write","path":{"type":"path","path":".git/config"}}]}),
+        ));
+        let p = json!({"permissions":{"fileSystem":{"write":["a.rs"]}}});
+        assert_ask(codex_approval_decision(
+            ApprovalPolicy::ProviderAuto,
+            method,
+            &p,
+            &root,
+        ));
+        assert_eq!(
+            crate::harness_adapters::codex_approval_response_payload(method, false, &p),
+            Some(json!({"permissions":{},"scope":"turn"}))
+        );
+    }
+
+    #[test]
+    fn auto_approval_checks_permissions_attached_to_commands() {
+        let (_temp, workspace) = temp_workspace();
+        let check = |extra: Value, network: Value| {
+            auto_decision(
+                &workspace,
+                "item/commandExecution/requestApproval",
+                json!({"command":"git status","additionalPermissions":extra,
+                       "networkApprovalContext":network,"cwd":workspace}),
+            )
+        };
+        assert_approve(check(Value::Null, Value::Null));
+        assert_ask(check(Value::Null, json!({"host":"example.org"})));
+        for permissions in [
+            json!({"network":{"enabled":true}}),
+            json!({"fileSystem":{"write":["src/a.rs"]}}),
+            json!({"fileSystem":{"read":["/"]}}),
+            json!(true),
+        ] {
+            assert_ask(check(permissions, Value::Null));
+        }
+        for path in ["../outside", ".git/config"] {
+            assert_reject(check(json!({"fileSystem":{"write":[path]}}), Value::Null));
+        }
     }
 
     #[test]

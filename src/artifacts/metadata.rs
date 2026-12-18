@@ -101,6 +101,8 @@ pub enum HarnessInvocationStatus {
 #[serde(deny_unknown_fields)]
 pub struct HarnessInvocationActual {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval: Option<crate::harness_adapters::approval::Resolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
@@ -128,6 +130,7 @@ impl HarnessInvocationActual {
     }
 
     pub fn merge_missing(&mut self, other: Self) {
+        fill_missing(&mut self.approval, other.approval);
         fill_missing(&mut self.thread_id, other.thread_id);
         fill_missing(&mut self.turn_id, other.turn_id);
         fill_missing(&mut self.model, other.model);
@@ -1462,6 +1465,7 @@ mod tests {
 
         let pool_instance_id = Uuid::new_v4();
         actual.merge_missing(HarnessInvocationActual {
+            approval: None,
             thread_id: Some("thread-existing".to_owned()),
             turn_id: None,
             model: Some("gpt-5".to_owned()),
@@ -1483,6 +1487,7 @@ mod tests {
 
         let replacement_pool_instance_id = Uuid::new_v4();
         actual.merge_missing(HarnessInvocationActual {
+            approval: None,
             thread_id: Some("thread-replacement".to_owned()),
             turn_id: Some("turn-filled".to_owned()),
             model: Some("gpt-5.1".to_owned()),

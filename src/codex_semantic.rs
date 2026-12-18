@@ -16,6 +16,9 @@ pub(crate) fn codex_notification_transcript_event(
     raw: &str,
 ) -> Option<TranscriptEvent> {
     match method {
+        "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" => {
+            auto_review(method, params)
+        }
         "item/agentMessage/delta" | "item/plan/delta" => params
             .get("delta")
             .and_then(Value::as_str)
@@ -69,6 +72,127 @@ pub(crate) fn codex_notification_transcript_event(
         )),
         _ => None,
     }
+}
+
+// The provider can echo shell arguments, stdin and rationale in the raw JSONL.
+pub(crate) fn redact_review(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                match key.as_str() {
+                    "stdin" => *v = Value::String("[REDACTED]".into()),
+                    "argv" if v.is_array() => {
+                        let args = v
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>();
+                        *v = serde_json::json!(crate::log_redaction::redact_command_args(&args));
+                    }
+                    _ => redact_review(v),
+                }
+            }
+        }
+        Value::String(s) => *s = crate::log_redaction::redact_transcript_text(s),
+        Value::Array(items) => items.iter_mut().for_each(redact_review),
+        _ => {}
+    }
+}
+
+/// Owned by one live turn. A provider block is terminal for that action,
+/// even if a duplicate approval request follows the completion event.
+#[derive(Default)]
+pub(crate) struct ReviewDecisions {
+    blocked: BTreeSet<String>,
+    blocked_items: BTreeSet<String>,
+}
+
+impl ReviewDecisions {
+    pub(crate) fn observe(&mut self, method: &str, p: &Value) -> bool {
+        if method != "item/autoApprovalReview/completed"
+            || !matches!(
+                p["review"]["status"].as_str(),
+                Some("denied" | "timedOut" | "aborted")
+            )
+        {
+            return false;
+        }
+        if let Some(id) = codex_non_empty_string_field(p, "reviewId") {
+            self.blocked.insert(id.into());
+        }
+        if let Some(id) = codex_non_empty_string_field(p, "targetItemId") {
+            self.blocked_items.insert(id.into());
+        }
+        true
+    }
+
+    pub(crate) fn denial(&self, method: &str, p: &Value) -> Option<Value> {
+        // execve and stdin requests can share a parent but have separate approvals.
+        let blocked = match (
+            codex_non_empty_string_field(p, "approvalId"),
+            codex_non_empty_string_field(p, "reviewId"),
+        ) {
+            (None, None) => codex_non_empty_string_field(p, "itemId")
+                .is_some_and(|id| self.blocked_items.contains(id) || self.blocked.contains(id)),
+            (approval, review) => approval
+                .into_iter()
+                .chain(review)
+                .any(|id| self.blocked.contains(id)),
+        };
+        if blocked {
+            crate::harness_adapters::codex_approval_response_payload(method, false, p)
+        } else {
+            None
+        }
+    }
+}
+
+fn auto_review(method: &str, p: &Value) -> Option<TranscriptEvent> {
+    use crate::log_redaction::{redact_command_text, redact_transcript_text};
+    let id = |key| codex_non_empty_string_field(p, key);
+    let key = serde_json::to_string(&(id("threadId")?, id("turnId")?, id("reviewId")?)).ok()?;
+    let review = &p["review"];
+    let status = if method.ends_with("/started") {
+        "… Auto-review pending"
+    } else {
+        match review["status"].as_str()? {
+            "approved" => "✓ Auto-review approved",
+            "denied" => "✗ Auto-review denied",
+            "timedOut" => "! Auto-review timed out",
+            "aborted" => "! Auto-review aborted",
+            _ => return None,
+        }
+    };
+    let action = &p["action"];
+    let label = action["command"]
+        .as_str()
+        .or_else(|| action["program"].as_str())
+        .or_else(|| action["type"].as_str())
+        .unwrap_or("");
+    let mut body = format!(
+        "{status}    {}",
+        redact_command_text(label.lines().next().unwrap_or(""))
+    );
+    for (key, value) in [
+        ("Risk", &review["riskLevel"]),
+        ("Authorization", &review["userAuthorization"]),
+        ("Source", &p["decisionSource"]),
+        ("Rationale", &review["rationale"]),
+    ] {
+        if !value.is_null() {
+            let detail = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            body.push_str(&format!("\n{key}: {}", redact_transcript_text(&detail)));
+        }
+    }
+    Some(
+        codex_tool_output_event(method, "auto_review", body)
+            .with_item_id(Some(format!("review:{key}"))),
+    )
 }
 
 pub(crate) fn codex_request_transcript_event(method: &str, params: &Value) -> TranscriptEvent {
@@ -549,6 +673,39 @@ mod tests {
             let event = codex_notification_transcript_event(method, &params, raw).unwrap();
             assert_eq!(event.body(), expected);
         }
+    }
+
+    #[test]
+    fn native_approval_never_overturns_provider_blocks() {
+        let mut decisions = ReviewDecisions::default();
+        let method = "item/commandExecution/requestApproval";
+        for status in ["denied", "aborted", "timedOut"] {
+            assert!(decisions.observe(
+                "item/autoApprovalReview/completed",
+                &json!({"reviewId":status,"targetItemId":"parent","review":{"status":status}})
+            ));
+            assert_eq!(
+                decisions.denial(method, &json!({"itemId":"parent","approvalId":status})),
+                Some(json!({"decision":"decline"}))
+            );
+        }
+        assert!(
+            decisions
+                .denial(method, &json!({"itemId":"parent"}))
+                .is_some()
+        );
+        for field in ["approvalId", "reviewId"] {
+            assert!(
+                decisions
+                    .denial(method, &json!({"itemId":"parent",field:"other"}))
+                    .is_none()
+            );
+        }
+        assert!(
+            decisions
+                .denial(method, &json!({"itemId":"unrelated"}))
+                .is_none()
+        );
     }
 
     #[test]

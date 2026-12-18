@@ -11,6 +11,7 @@ struct Workspace {
     root: PathBuf,
     paths: OsString,
     records: PathBuf,
+    edit_before_permission: bool,
 }
 
 impl Workspace {
@@ -48,6 +49,7 @@ impl Workspace {
             root,
             paths,
             records,
+            edit_before_permission: true,
         }
     }
     fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
@@ -56,7 +58,14 @@ impl Workspace {
             .env("PATH", &self.paths)
             .env("FORGRA_FAKE_AGENT_RECORD", &self.records)
             .env("FORGRA_FAKE_AGENT_MODE", "integration")
-            .env("FORGRA_FAKE_ACP_PARTIAL", "1")
+            .env(
+                "FORGRA_FAKE_ACP_PARTIAL",
+                if self.edit_before_permission {
+                    "1"
+                } else {
+                    "no-edit"
+                },
+            )
             .args(args);
         for (key, value) in extra_env {
             cmd.env(key, value);
@@ -278,6 +287,91 @@ fn answer_implementation_permission(ws: &Workspace, id: &str) {
             "--json",
         ],
         None,
+    );
+}
+
+#[test]
+fn native_acp_implementation_uses_manual_mode_to_recover_saved_answer() {
+    let ws = Workspace::with_approval_policy("provider_auto");
+    let paused = pause_implementation(&ws);
+    let id = paused["task_id"].as_str().unwrap();
+    let dir = Path::new(paused["task_dir"].as_str().unwrap());
+    let approval = || {
+        let task: Value =
+            serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+        let execution = task["step_executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s["step_id"] == "implement")
+            .unwrap();
+        let path = dir
+            .join(execution["execution_dir"].as_str().unwrap())
+            .join("harness-invocations.json");
+        let audits: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let audit = audits.last().unwrap();
+        assert_eq!(audit["requested_approval"], "provider_auto");
+        audit["actual"]["approval"].clone()
+    };
+    let first = approval();
+    assert_eq!(first["effective"], "provider_auto", "{first}");
+    assert_eq!(first["provider_setting"], "auto");
+    assert_eq!(first["provider_sandbox"], "--sandbox");
+    answer_implementation_permission(&ws, id);
+    ws.run(&["task", "resume", id, "--json"], None);
+    let recovered = approval();
+    assert_eq!(recovered["effective"], "ask_user", "{recovered}");
+    assert_eq!(recovered["provider_setting"], "default");
+    assert_eq!(recovered["provider_sandbox"], "--sandbox");
+    assert!(recovered.get("review_blocked").is_none());
+}
+
+#[test]
+fn native_acp_saved_denial_without_edits_stops_automatic_repair() {
+    let mut ws = Workspace::with_approval_policy("provider_auto");
+    ws.edit_before_permission = false;
+    let paused = pause_implementation(&ws);
+    let id = paused["task_id"].as_str().unwrap();
+    ws.run(
+        &[
+            "task",
+            "answer",
+            id,
+            "implement",
+            "--answer-json",
+            r#"{"optionId":"deny"}"#,
+            "--json",
+        ],
+        None,
+    );
+    let prompt_count = || {
+        fs::read_to_string(&ws.records)
+            .unwrap()
+            .matches("acp-prompt")
+            .count()
+    };
+    let before = prompt_count();
+    let stopped = ws.run(&["task", "resume", id, "--json"], None);
+    assert_eq!(prompt_count(), before + 1);
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    let dir = Path::new(paused["task_dir"].as_str().unwrap());
+    let task: Value = serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
+    let implement = task["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "implement")
+        .unwrap();
+    assert_eq!(
+        implement["retry_state"]["structured_repair_retries_used"], 0,
+        "{implement}"
+    );
+    assert!(
+        implement["error"]
+            .as_str()
+            .unwrap()
+            .contains("without producing any worktree changes")
     );
 }
 

@@ -121,7 +121,7 @@ impl OnboardingAutomationChoice {
         match self {
             Self::Manual => "Manual",
             Self::SemiAuto => "Semi-auto",
-            Self::Auto => "Auto",
+            Self::Auto => "Full Access",
         }
     }
 
@@ -129,7 +129,7 @@ impl OnboardingAutomationChoice {
         match self {
             Self::Manual => "Best for first tasks or sensitive repos; review every step.",
             Self::SemiAuto => {
-                "Best for most projects; keep key checkpoints, automate routine approvals."
+                "Native Auto can act outside the workspace. Antigravity may edit other repositories."
             }
             Self::Auto => "Best for trusted tasks in disposable branches; let agents proceed.",
         }
@@ -162,7 +162,7 @@ impl OnboardingAutomationChoice {
     fn approval_policy(self) -> ApprovalPolicy {
         match self {
             Self::Manual => ApprovalPolicy::AskUser,
-            Self::SemiAuto => ApprovalPolicy::Auto,
+            Self::SemiAuto => ApprovalPolicy::ProviderAuto,
             Self::Auto => ApprovalPolicy::FullAccess,
         }
     }
@@ -1923,6 +1923,12 @@ impl TuiApp {
 
     fn onboarding_tests_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
         let mut lines = self.onboarding_project_detection_lines(onboarding);
+        for &warning in native_approval_warnings(onboarding) {
+            lines.push(Line::styled(
+                warning,
+                Style::default().fg(self.palette.warning),
+            ));
+        }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Test Commands",
@@ -2206,8 +2212,21 @@ fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String
     }
 }
 
+fn native_approval_warnings(onboarding: &OnboardingWizard) -> &'static [&'static str] {
+    if onboarding.automation == OnboardingAutomationChoice::SemiAuto {
+        &[
+            "Auto (Native) lets providers approve actions outside this workspace.",
+            "Antigravity may edit other repositories.",
+        ]
+    } else {
+        &[]
+    }
+}
+
 fn onboarding_command_body_offset(onboarding: &OnboardingWizard) -> usize {
-    onboarding.notice_rows + onboarding_project_detection_line_count(onboarding).saturating_add(2)
+    onboarding.notice_rows
+        + onboarding_project_detection_line_count(onboarding).saturating_add(2)
+        + native_approval_warnings(onboarding).len()
 }
 
 fn onboarding_project_detection_line_count(onboarding: &OnboardingWizard) -> usize {
@@ -4060,7 +4079,7 @@ mod tests {
         );
         assert_eq!(
             OnboardingAutomationChoice::SemiAuto.approval_policy(),
-            ApprovalPolicy::Auto
+            ApprovalPolicy::ProviderAuto
         );
         assert_eq!(
             OnboardingAutomationChoice::Auto.approval_policy(),

@@ -25,6 +25,7 @@ mod deps {
 pub(crate) const PLAN_DIFFICULTY_INVOCATION: &str = "plan_difficulty";
 
 mod acp_workflow;
+pub(crate) mod approval;
 mod codex_app;
 pub(crate) use codex_app::CodexFinalMessageTracker;
 mod codex_approval;
@@ -2348,6 +2349,55 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tui-harness-tests")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_approval_denial_survives_successful_codex_turn() {
+        let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+        for read_only in [false, true] {
+            let (_temp, cwd) = temp_utf8_dir();
+            fs::write(cwd.join("native-policy"), "ok").unwrap();
+            let mut request = harness_request_for_command_contract(
+                cwd,
+                Some(HarnessRole::WorkflowImplement),
+                HarnessOptions {
+                    approval_policy: Some(ApprovalPolicy::ProviderAuto),
+                    codex_sandbox: read_only.then_some(CodexSandboxMode::ReadOnly),
+                    ..Default::default()
+                },
+                PermissionPosture::WorkspaceWrite,
+                StepArtifactFormat::Markdown,
+            );
+            request.mode = StepMode::Mutating;
+            request.prompt = "native-denial".into();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let (answers, rx) = std::sync::mpsc::channel();
+            if !read_only {
+                answers
+                    .send(HarnessLiveAnswer {
+                        selected_index: 1,
+                        answer: json!({"index":2}),
+                        notes: None,
+                    })
+                    .unwrap();
+            }
+            drop(answers);
+            request.execution = execution_with_event_sender_and_live_answer_receiver(tx, rx);
+            request.execution.workspace.verified_implementation = true;
+            let response = CodexAdapter.execute(request).await.unwrap();
+            let approval = response.actual_invocation.unwrap().approval.unwrap();
+            assert!(approval.review_blocked);
+            assert_eq!(
+                approval.effective == ApprovalPolicy::ProviderAuto,
+                !read_only
+            );
+            let mut asked = false;
+            while let Ok(event) = events.try_recv() {
+                asked |= matches!(event, HarnessStreamEvent::UserQuestion { .. });
+            }
+            assert_eq!(asked, !read_only);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn codex_app_server_grants_requested_permissions_on_approval() {
         let shim = HarnessCliShim::new(ShimMode::RequestPermissionsApproval);
@@ -2387,6 +2437,14 @@ mod tests {
             response.output,
             Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
         );
+        assert!(
+            !response
+                .actual_invocation
+                .unwrap()
+                .approval
+                .unwrap()
+                .review_blocked
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2403,6 +2461,8 @@ mod tests {
             })
             .unwrap();
 
+        let mut execution = execution_with_live_answer_receiver(answer_receiver);
+        let approval = execution.output.track_approval();
         let result = codex
             .execute(HarnessRequest {
                 harness: HarnessKind::Codex,
@@ -2419,11 +2479,12 @@ mod tests {
                 mode: StepMode::ReadOnly,
                 permission: PermissionPosture::ReadOnly,
                 options: HarnessOptions::default(),
-                execution: execution_with_live_answer_receiver(answer_receiver),
+                execution,
             })
             .await;
 
         let error = result.unwrap_err();
+        assert!(approval.borrow().as_ref().unwrap().review_blocked);
         assert!(
             format!("{error:#}")
                 .contains("permission approval response did not include requested permissions"),

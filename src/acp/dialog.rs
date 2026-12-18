@@ -313,6 +313,23 @@ impl AcpDialog {
         }
     }
 
+    pub(super) fn permission_denied(&self, reply: &Value) -> bool {
+        if self.question.kind != HarnessQuestionKind::AcpPermission {
+            return false;
+        }
+        let outcome = &reply["outcome"];
+        outcome["outcome"] == "cancelled"
+            || self.params["options"].as_array().is_some_and(|options| {
+                options.iter().any(|option| {
+                    option["optionId"] == outcome["optionId"]
+                        && matches!(
+                            option["kind"].as_str(),
+                            Some("reject_once" | "reject_always")
+                        )
+                })
+            })
+    }
+
     pub fn reply_permission(&self, selected_index: usize) -> Result<Value> {
         ensure!(
             self.question.kind == HarnessQuestionKind::AcpPermission,
@@ -645,7 +662,10 @@ fn permission_response(
     if read_only && matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
         return Some(decline());
     }
-    if policy == ApprovalPolicy::AskUser {
+    if matches!(
+        policy,
+        ApprovalPolicy::AskUser | ApprovalPolicy::ProviderAuto
+    ) {
         return None;
     }
     if auto_permission_decision(tool, cwd)? {

@@ -2,6 +2,11 @@ use super::*;
 
 pub(super) enum ConversationBlock<'a> {
     Message(usize),
+    Review {
+        key: &'a str,
+        offset: usize,
+        event: usize,
+    },
     JoinedAgent(String),
     Activity(Vec<Call<'a>>),
 }
@@ -61,6 +66,7 @@ pub(in crate::tui) fn is_message(event: &TranscriptEvent) -> bool {
         || context_compaction_notice_body(event).is_some()
         || method.starts_with("workflow/")
         || method.starts_with("harness/")
+        || method.starts_with("item/autoApprovalReview/")
         || method.starts_with("forgra/") && method != "forgra/test-command"
         || method.starts_with("acp/") && method != "acp/tool"
         || method.ends_with("requestApproval")
@@ -335,6 +341,7 @@ fn group_events<'a>(
     let mut blocks: Vec<ConversationBlock> = Vec::new();
     let mut by_id: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut approvals = BTreeMap::new();
+    let mut reviews = BTreeMap::new();
     let mut turn_start = 0;
     let mut folded_update = false;
     for (i, event) in events.iter().enumerate() {
@@ -345,6 +352,30 @@ fn group_events<'a>(
                 && matches!(method, "harness/stdout" | "workflow/stdout")
                 && event.body().lines().count() == 1
         {
+            continue;
+        }
+        if method.starts_with("item/autoApprovalReview/")
+            && let Some(key) = event.item_id()
+        {
+            if let Some(&(block, owner)) = reviews.get(key) {
+                if method.ends_with("/completed")
+                    && let ConversationBlock::Review { event, .. } = &mut blocks[block]
+                {
+                    *event = i;
+                }
+                on_folded_update(i, owner);
+            } else {
+                reviews.insert(key, (blocks.len(), i));
+                blocks.push(ConversationBlock::Review {
+                    key,
+                    offset: offset(i),
+                    event: i,
+                });
+            }
+            continue;
+        }
+        if method == "approval" {
+            blocks.push(ConversationBlock::Message(i));
             continue;
         }
         if is_message(event) {
@@ -448,12 +479,19 @@ impl TranscriptFoldState {
         fn calls<'a>(
             events: &'a [TranscriptEvent],
             offset: impl Fn(usize) -> usize,
+            reviews: &mut BTreeMap<&'a str, usize>,
         ) -> Vec<(usize, Call<'a>)> {
             let mut result = Vec::new();
             for block in conversation_blocks(events, &offset) {
-                if let ConversationBlock::Activity(group) = block {
-                    let first = group[0].offset;
-                    result.extend(group.into_iter().map(|call| (first, call)));
+                match block {
+                    ConversationBlock::Activity(group) => {
+                        let first = group[0].offset;
+                        result.extend(group.into_iter().map(|call| (first, call)));
+                    }
+                    ConversationBlock::Review { key, offset, .. } => {
+                        reviews.insert(key, offset);
+                    }
+                    _ => {}
                 }
             }
             result
@@ -463,12 +501,28 @@ impl TranscriptFoldState {
                 .and_then(semantic_overflow_marker_body)
                 .is_some(),
         );
-        let live = calls(live, |i| dropped + i.saturating_sub(marker));
-        let saved = calls(saved, |i| offsets[i]);
+        let mut live_reviews = BTreeMap::new();
+        let mut saved_reviews = BTreeMap::new();
+        let live = calls(
+            live,
+            |i| dropped + i.saturating_sub(marker),
+            &mut live_reviews,
+        );
+        let saved = calls(saved, |i| offsets[i], &mut saved_reviews);
         let mut state = self.clone();
         state.expanded.retain(|id| id.offset() < dropped);
         state.selected = state.selected.filter(|id| id.offset() < dropped);
         state.pages.retain(|&id, _| id < dropped);
+        for (key, old) in live_reviews {
+            if let Some(&new) = saved_reviews.get(key) {
+                if self.is_expanded(FoldId::Call(old)) {
+                    state.expanded.insert(FoldId::Call(new));
+                }
+                if self.selected == Some(FoldId::Call(old)) {
+                    state.selected = Some(FoldId::Call(new));
+                }
+            }
+        }
         for ((group, call), (target_group, target)) in live.iter().rev().zip(saved.iter().rev()) {
             if call.records[0].item_id() != target.records[0].item_id()
                 || labels(call.records[0]) != labels(target.records[0])

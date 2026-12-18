@@ -55,7 +55,7 @@ use crate::harness_adapters::{
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
     ForgraConfig, HarnessProfile, WorktreeConfig, effective_profile_from_base,
-    load_validated_forgra_config, profile_for_role,
+    load_validated_forgra_config,
 };
 use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
 use crate::line_diff::line_diff_stats;
@@ -666,11 +666,20 @@ fn configured_role_profile(
     run_options: &TaskOptions,
     config: &ForgraConfig,
 ) -> HarnessProfile {
-    run_options
-        .role_override(role)
-        .cloned()
-        .or_else(|| profile_for_role(config, role).cloned())
-        .unwrap_or_else(|| crate::harness_config::default_profile_for_role(role))
+    if let Some(profile) = run_options.role_override(role) {
+        return profile.clone();
+    }
+    let mut profile = crate::harness_config::profile_for_role_or_default(config, role);
+    if let Some(&saved) = run_options.profile_approvals.get(&role.manual_profile()) {
+        use crate::harness_adapters::ApprovalPolicy::{AskUser, FullAccess};
+        // A saved Full Access request still needs the current gated profile.
+        profile.approval_policy = if saved == Some(FullAccess) && profile.approval_policy != saved {
+            Some(AskUser)
+        } else {
+            saved
+        };
+    }
+    profile
 }
 
 fn resolved_role_profile(
@@ -857,6 +866,28 @@ impl GraphExecutionSettings {
     ) -> Result<TaskOptions> {
         options.review_minimum = self.harness_config.review.minimum_impact;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
+        for step in graph.steps() {
+            let Some(role) = step.harness_role else {
+                continue;
+            };
+            let conflict = (role == HarnessRole::Git).then_some(HarnessRole::ConflictResolution);
+            let inherited = options
+                .harness_override_for_step(&step.id)
+                .is_none_or(|o| o.approval_policy.is_none())
+                && options.role_override(role).is_none();
+            let roles = automatic_roles(step, &options)
+                .into_iter()
+                .flatten()
+                .chain([role.manual_profile()])
+                .filter(|_| inherited)
+                .chain(conflict);
+            for role in roles {
+                options.profile_approvals.entry(role).or_insert_with(|| {
+                    crate::harness_config::profile_for_role_or_default(&self.harness_config, role)
+                        .approval_policy
+                });
+            }
+        }
         self.validate_images(metadata, graph, &options)?;
         options.apply_to_fresh_metadata(metadata)?;
         Ok(options)
@@ -1990,6 +2021,7 @@ fn finish_harness_invocation_audit_for_result(
     parent_step_id: &str,
     invocation_index: u32,
     result: &Result<HarnessResponse>,
+    approval: &watch::Receiver<Option<crate::harness_adapters::approval::Resolution>>,
     idle_recovery_notes: Vec<String>,
 ) -> Result<()> {
     match result {
@@ -2021,7 +2053,13 @@ fn finish_harness_invocation_audit_for_result(
             invocation_index,
             HarnessInvocationAuditFinish {
                 status: HarnessInvocationStatus::Failed,
-                actual: None,
+                actual: approval
+                    .borrow()
+                    .clone()
+                    .map(|approval| HarnessInvocationActual {
+                        approval: Some(approval),
+                        ..Default::default()
+                    }),
                 usage: None,
                 request_usage: None,
                 error: Some(format!("{error:#}")),
@@ -3158,6 +3196,8 @@ impl TaskRunner {
                             let message = format!("{error:#}");
                             if control.cancellation_token.is_cancelled()
                                 || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
+                                || error.is::<crate::harness_adapters::LiveAcpPermissionRequired>()
+                                || error.is::<crate::harness_adapters::approval::ApprovalStop>()
                                 || is_user_abort_error(&message)
                             {
                                 fail_step(&store, &mut metadata, &step.id, message)?;
@@ -3744,6 +3784,27 @@ impl TaskRunner {
             request.execution.output.selection = Some(Box::new(selection.clone()));
 
             request.execution.workspace.diagnostic = crate::diagnostic::origin(metadata).is_some();
+            let native_requested = request.codex_approval_policy()
+                == crate::harness_adapters::ApprovalPolicy::ProviderAuto;
+            if native_requested
+                && step.harness_role == Some(HarnessRole::WorkflowImplement)
+                && step.mode == StepMode::Mutating
+                && !request.execution.workspace.diagnostic
+            {
+                retained_worktree_owner(metadata, repo, run_worktree)
+                    .context(crate::harness_adapters::approval::ApprovalStop)?;
+                let root = request
+                    .execution
+                    .workspace
+                    .workspace_writable_root
+                    .as_deref()
+                    .filter(|root| *root == run_worktree)
+                    .context("invalid implementation writable root")
+                    .context(crate::harness_adapters::approval::ApprovalStop)?;
+                crate::harness_adapters::approval::verify_workspace(root, &request.cwd)
+                    .context(crate::harness_adapters::approval::ApprovalStop)?;
+                request.execution.workspace.verified_implementation = true;
+            }
             request.execution.workspace.retain_thread =
                 control.tui_owned && metadata.is_user_ask() && step.id == "ask";
 
@@ -3817,6 +3878,10 @@ impl TaskRunner {
                         .filter(|_| review_effort::rejected(&error));
                     if recovery.is_some()
                         || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
+                        || error.is::<crate::harness_adapters::LiveAcpPermissionRequired>()
+                        || error.is::<crate::harness_adapters::approval::ApprovalStop>()
+                        // A failed native invocation may already have submitted work.
+                        || native_requested
                         || (acp_plan && control.cancellation_token.is_cancelled())
                         || !retry_available(metadata, step, RetryCounter::Process)?
                     {
@@ -3837,6 +3902,13 @@ impl TaskRunner {
                         )?;
                         if let Some(question) = recovery {
                             return persist_user_question(store, metadata, step, question.clone());
+                        }
+                        if native_requested
+                            && !error.is::<crate::harness_adapters::approval::ApprovalStop>()
+                        {
+                            return Err(
+                                error.context(crate::harness_adapters::approval::ApprovalStop)
+                            );
                         }
                         return Err(error);
                     }
@@ -3964,6 +4036,15 @@ impl TaskRunner {
                     return Err(error);
                 }
                 Err(error) if is_running_task_delivery_item_error(&error) => return Err(error),
+                Err(error)
+                    if response
+                        .actual_invocation
+                        .as_ref()
+                        .and_then(|a| a.approval.as_ref())
+                        .is_some_and(|a| a.review_blocked) =>
+                {
+                    return Err(error.context(crate::harness_adapters::approval::ApprovalStop));
+                }
                 Err(error) if retry_available(metadata, step, RetryCounter::StructuredRepair)? => {
                     let mut prompt = if implementation {
                         repair_base.clone()
@@ -4538,9 +4619,18 @@ impl TaskRunner {
         let _live_usage =
             register_live_acp_usage(control, metadata, &step.id, invocation_index, &mut request);
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
+        let approval = request.execution.output.track_approval();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);
-        let response = self.adapters.execute(request);
+        let response = async {
+            self.adapters.execute(request).await.map_err(|error| {
+                if approval.borrow().as_ref().is_some_and(|a| a.review_blocked) {
+                    error.context(crate::harness_adapters::approval::ApprovalStop)
+                } else {
+                    error
+                }
+            })
+        };
         tokio::pin!(response);
         let mut live_answer_sender = Some(live_answer_sender);
         let mut pending_live_question: Option<PendingLiveHarnessQuestion> = None;
@@ -4577,6 +4667,7 @@ impl TaskRunner {
                     &step.id,
                     invocation_index,
                     &result,
+                    &approval,
                     idle_recovery_notes.snapshot(),
                 )?;
                 return self.convert_provider_rate_limit_error(
@@ -4632,6 +4723,7 @@ impl TaskRunner {
                         &step.id,
                         invocation_index,
                         &result,
+                        &approval,
                         idle_recovery_notes.snapshot(),
                     )?;
                     return self.convert_provider_rate_limit_error(
@@ -5651,6 +5743,7 @@ impl TaskRunner {
             &mut request,
         );
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
+        let approval = request.execution.output.track_approval();
         let mut stream_formatter = CodexJsonlDisplayFormatter::for_harness(request.harness);
         let usage_persisted = track_acp_usage_persistence(&mut request);
         let response = async {
@@ -5698,6 +5791,7 @@ impl TaskRunner {
                     parent_step_id,
                     invocation_index,
                     &result,
+                    &approval,
                     idle_recovery_notes.snapshot(),
                 )?;
                 return self.convert_provider_rate_limit_error(
@@ -5753,6 +5847,7 @@ impl TaskRunner {
                         parent_step_id,
                         invocation_index,
                         &result,
+                        &approval,
                         idle_recovery_notes.snapshot(),
                     )?;
                     return self.convert_provider_rate_limit_error(
@@ -9173,6 +9268,16 @@ fn record_and_forward_batched_harness_events(
     for event in events {
         match &event {
             HarnessStreamEvent::SemanticTranscript { event, .. } => {
+                if !control.tui_owned
+                    && let TranscriptEvent::ToolOutput {
+                        method: Some(method),
+                        body,
+                        ..
+                    } = event
+                    && method == "approval"
+                {
+                    eprintln!("{body}");
+                }
                 stream_capture.mark_semantic_seen();
                 let boundary =
                     store.append_attempt_transcript_events(transcript_step_id, attempt, [event])?;
@@ -18708,6 +18813,43 @@ exit 1
     }
 
     #[tokio::test]
+    async fn resume_keeps_profile_approval_across_provider_changes() {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::text("## Plan\n- restored".to_owned())],
+        )]));
+        let runner = fake_runner(Box::new(AskThenPlanWorkflow), fake.clone());
+        let configure = |harness, policy| {
+            crate::harness_config::update_role_profile(&target, HarnessRole::WorkflowPlan, |p| {
+                p.harness = harness;
+                p.approval_policy = Some(policy);
+            })
+            .unwrap();
+        };
+        configure(HarnessKind::Codex, ApprovalPolicy::AskUser);
+        let waiting = runner
+            .start("ask_then_plan", workflow_input(&target, "test"), 1)
+            .await
+            .unwrap();
+        configure(HarnessKind::Antigravity, ApprovalPolicy::ProviderAuto);
+        answer_user_step(
+            &target,
+            waiting.task_id,
+            "confirm",
+            json!({"passed": true, "summary": "continue"}),
+        )
+        .unwrap();
+        runner.resume(&target, waiting.task_id).await.unwrap();
+        let request = fake.requests().pop().unwrap();
+        assert_eq!(request.harness, HarnessKind::Antigravity);
+        assert_eq!(
+            request.options.approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
+    }
+
+    #[tokio::test]
     async fn resume_restores_persisted_runtime_options() {
         let (_temp, target) = temp_git_repo();
         write_test_skill(&target, "runtime-skill");
@@ -19854,6 +19996,19 @@ exit 1
     ) {
         let (_temp, target) = temp_git_repo();
         let expected_request_usage = request_usage.clone();
+        let mut approval = crate::harness_adapters::approval::Resolution::resolve(
+            &HarnessOptions {
+                approval_policy: Some(ApprovalPolicy::ProviderAuto),
+                ..Default::default()
+            },
+            CodexSandboxMode::WorkspaceWrite,
+            true,
+        );
+        approval.provider_sandbox = Some("workspace-write".into());
+        if usage.is_empty() {
+            approval.fallback("Native unavailable");
+        }
+        let negotiated = approval.clone();
         let mut step =
             read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
         step.retries.process_retries = 1;
@@ -19861,6 +20016,7 @@ exit 1
             "plan".into(),
             vec![
                 scripted_action(move |request| {
+                    request.execution.output.record_approval(&negotiated);
                     request
                         .execution
                         .output
@@ -19900,6 +20056,11 @@ exit 1
         let audit = store.read_harness_invocations("plan").unwrap();
         assert_eq!(audit.len(), 2);
         assert_eq!(audit[0].status, HarnessInvocationStatus::Failed);
+        assert_eq!(
+            audit[0].actual.as_ref().unwrap().approval.as_ref(),
+            Some(&approval)
+        );
+        assert!(audit[1].actual.is_none());
         assert_eq!(audit[0].usage, usage);
         assert_eq!(audit[0].request_usage, expected_request_usage);
         assert!(audit[1].request_usage.is_empty());
@@ -30643,6 +30804,7 @@ exit 1
                 TaskOptions::with_step_harness_overrides([(
                     "implement".to_owned(),
                     StepHarnessOverride {
+                        approval_policy: Some(ApprovalPolicy::ProviderAuto),
                         effort: Some("medium".to_owned()),
                         ..Default::default()
                     },
@@ -30698,6 +30860,13 @@ exit 1
         }
         let calls = fake.requests();
         let edit = calls.last().unwrap();
+        for call in calls.iter().filter(|call| call.step_id == "implement") {
+            assert_eq!(
+                call.options.approval_policy,
+                Some(ApprovalPolicy::ProviderAuto)
+            );
+            assert_eq!(call.effective_approval, ApprovalPolicy::ProviderAuto);
+        }
         assert_eq!(edit.options.effort.as_deref(), Some("medium"));
         assert_eq!(edit.harness_role, Some(HarnessRole::ImplementMedium));
         let repair = pending.latest_step_execution("implement").unwrap();

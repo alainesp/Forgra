@@ -234,6 +234,7 @@ pub(super) struct FailedChatInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
+    pub(super) chat_approval: Option<ApprovalPolicy>,
     pub(super) implementation_target: Option<(InteractiveHarness, ComposerTargetConfig)>,
     pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
@@ -280,6 +281,11 @@ fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
 }
 
 impl ComposerState {
+    pub(super) fn chat_selections(&self) -> HarnessOptions {
+        let mut settings = self.active_target_config().harness_options();
+        settings.approval_policy = self.chat_approval;
+        settings
+    }
     pub(super) fn from_config_with_history(
         config: ComposerConfig,
         prompt_history: Vec<String>,
@@ -289,6 +295,7 @@ impl ComposerState {
             cursor: 0,
             selection: None,
             implementation_target: None,
+            chat_approval: None,
             failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
             prompt_render_cache: None,
@@ -887,6 +894,9 @@ pub(super) enum ComposerPopover {
     },
     WorkflowSpeed {
         step_id: String,
+        selected: usize,
+    },
+    ChatApproval {
         selected: usize,
     },
     WorkflowApproval {
@@ -1497,6 +1507,35 @@ impl TuiApp {
                             .to_owned(),
                     );
                 }
+                if let Some(chat) = self.focused_chat()
+                    && chat.ask.is_none()
+                {
+                    let policy = if chat.status.is_running() {
+                        self.interactive_sessions
+                            .iter()
+                            .find(|r| r.id == chat.session_id)
+                            .and_then(|r| {
+                                r.turns
+                                    .iter()
+                                    .find(|t| Some(t.index) == chat.active_turn_index)
+                            })
+                            .and_then(|t| t.approval.as_ref())
+                            .map(|a| a.effective)
+                    } else {
+                        self.composer.chat_approval.filter(|_| {
+                            self.composer.interactive_preset == InteractivePreset::Default
+                        })
+                    };
+                    if let Some(policy) = policy {
+                        self.push_composer_header_separator(&mut spans, &mut x);
+                        push_styled(
+                            &mut spans,
+                            &mut x,
+                            policy.display_label(),
+                            self.palette.muted_style(),
+                        );
+                    }
+                }
             }
         }
 
@@ -2034,6 +2073,26 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerEffortEntry,
+                    },
+                );
+            }
+            ComposerPopover::ChatApproval { selected } => {
+                let labels = std::iter::once("Use profile".to_owned())
+                    .chain(
+                        settings_approval_entries()
+                            .iter()
+                            .map(|p| p.display_label().to_owned()),
+                    )
+                    .collect::<Vec<_>>();
+                self.render_composer_list_popover(
+                    frame,
+                    area,
+                    ComposerChip::Model,
+                    ListPopoverRender {
+                        title: "Approval",
+                        entries: &labels,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ComposerWorkflowApprovalEntry,
                     },
                 );
             }
@@ -3687,6 +3746,9 @@ impl TuiApp {
         {
             let (prefix, _) = split_slash_command_line(line);
             for (name, description, picker) in CHAT_PICKERS {
+                if picker == ChatPicker::Approval && !self.chat_approval_available() {
+                    continue;
+                }
                 if name.starts_with(prefix) {
                     matches.retain(|command| command.name != name);
                     matches.push(SlashCommandMetadata {
@@ -3793,7 +3855,27 @@ impl TuiApp {
         }
     }
 
+    fn chat_approval_available(&self) -> bool {
+        self.composer.interactive_preset == InteractivePreset::Default
+            && self
+                .focused_chat()
+                .is_some_and(|tab| tab.ask.is_none() && (tab.is_draft || !tab.status.is_running()))
+    }
+
+    fn choose_chat_approval(&mut self, index: usize) {
+        if self.chat_approval_available() && self.ensure_workspace_owner("update chat approval") {
+            self.composer.chat_approval = index
+                .checked_sub(1)
+                .and_then(|i| settings_approval_entries().get(i).copied());
+            self.composer.popover = None;
+            self.persist_composer_config();
+        }
+    }
+
     fn open_chat_picker(&mut self, picker: ChatPicker) {
+        if picker == ChatPicker::Approval && !self.chat_approval_available() {
+            return;
+        }
         let end = self.composer.selector_end();
         self.composer.strip_selector(end);
         self.reset_file_mention_candidate_refresh_session();
@@ -3802,6 +3884,12 @@ impl TuiApp {
         self.composer.focus = ComposerFocus::Prompt;
         self.focus_pane = FocusPane::Composer;
         self.composer.popover = match picker {
+            ChatPicker::Approval => Some(ComposerPopover::ChatApproval {
+                selected: settings_approval_entries()
+                    .iter()
+                    .position(|p| Some(*p) == self.composer.chat_approval)
+                    .map_or(0, |i| i + 1),
+            }),
             ChatPicker::Model => Some(self.model_popover(true)),
             ChatPicker::Effort => self.effort_popover(false),
         };
@@ -4281,6 +4369,13 @@ impl TuiApp {
                 }
             }
             PopoverHitKind::ComposerWorkflowApprovalEntry(index) => {
+                if matches!(
+                    self.composer.popover,
+                    Some(ComposerPopover::ChatApproval { .. })
+                ) {
+                    self.choose_chat_approval(index);
+                    return;
+                }
                 let previous = self.composer.popover.clone();
                 let Some(ComposerPopover::WorkflowApproval { step_id, .. }) = previous.clone()
                 else {
@@ -4624,6 +4719,17 @@ impl TuiApp {
                         });
                     }
                 }
+            }
+            ComposerPopover::ChatApproval { mut selected } => {
+                let count = settings_approval_entries().len() + 1;
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => return self.choose_chat_approval(selected),
+                    KeyCode::Down | KeyCode::Tab => selected = next_index(selected, count),
+                    KeyCode::Up | KeyCode::BackTab => selected = previous_index(selected, count),
+                    _ => {}
+                }
+                self.composer.popover = Some(ComposerPopover::ChatApproval { selected });
             }
             ComposerPopover::Speed { mut selected } => {
                 let entries = self.composer_speed_entries();
@@ -7584,7 +7690,11 @@ impl TuiApp {
             .composer_launch_target_config(harness, preset, &config)
             .harness_options();
         let profile = profile_for_role_or_default(&config, interactive_preset_role(preset));
-        options.approval_policy = profile.approval_policy;
+        options.approval_policy = if preset == InteractivePreset::Default {
+            self.composer.chat_approval.or(profile.approval_policy)
+        } else {
+            profile.approval_policy
+        };
         options.codex_sandbox = profile.codex_sandbox;
         if harness == InteractiveHarness::Codex && options.codex_service_tier.is_none() {
             options.codex_service_tier = profile.codex_service_tier;
@@ -7719,7 +7829,7 @@ impl TuiApp {
         if let Some((id, _)) = &self.chat_composer {
             let selections = (
                 self.composer.interactive_preset,
-                self.composer.active_target_config().harness_options(),
+                self.composer.chat_selections(),
             );
             self.update_interactive_session(*id, |record| {
                 record.composer_settings = Some(selections);

@@ -144,26 +144,22 @@ pub(super) async fn answer_async_questions(
     )
 }
 
+pub(super) fn record_denial(request: &HarnessRequest, approval: Option<&mut approval::Resolution>) {
+    if let Some(approval) = approval {
+        approval.review_blocked = true;
+        request.execution.output.record_approval(approval);
+    }
+}
+
 pub(super) async fn handle_codex_server_request(
     client: &mut CodexPooledClient,
     request: &HarnessRequest,
+    approval: Option<&mut approval::Resolution>,
     stderr: &mut BoundedTextTail,
     id: &Value,
     method: &str,
     params: &Value,
 ) -> Result<CodexServerRequestOutcome> {
-    if request.step_id == PLAN_DIFFICULTY_INVOCATION
-        && matches!(
-            method,
-            "item/commandExecution/requestApproval"
-                | "item/fileChange/requestApproval"
-                | "item/permissions/requestApproval"
-                | "mcpServer/elicitation/request"
-        )
-    {
-        client.respond_unsupported(id, method).await?;
-        bail!("unexpected request during Plan classification");
-    }
     match method {
         "item/tool/requestUserInput" => {
             if request.execution.control.live_answer_receiver.is_none() {
@@ -179,18 +175,28 @@ pub(super) async fn handle_codex_server_request(
         }
         "item/commandExecution/requestApproval"
         | "item/fileChange/requestApproval"
-        | "item/permissions/requestApproval" => {
-            let approved = resolve_codex_approval(request, stderr, method, params).await?;
-            let response = codex_approval_response_payload(method, approved, params)
-                .ok_or_else(|| anyhow!("unsupported Codex approval request method '{method}'"))?;
+        | "item/permissions/requestApproval"
+        | "mcpServer/elicitation/request" => {
+            if request.step_id == PLAN_DIFFICULTY_INVOCATION {
+                client.respond_unsupported(id, method).await?;
+                bail!("unexpected request during Plan classification");
+            }
+            let approved = !approval
+                .as_ref()
+                .is_some_and(|a| a.denies_write(method, params))
+                && resolve_codex_approval(request, stderr, method, params).await?;
+            // The decision still applies if the provider disconnects during the reply.
+            if !approved {
+                record_denial(request, approval);
+            }
+            let response = if method == "mcpServer/elicitation/request" {
+                codex_elicitation_response_payload(approved)
+            } else {
+                codex_approval_response_payload(method, approved, params).ok_or_else(|| {
+                    anyhow!("unsupported Codex approval request method '{method}'")
+                })?
+            };
             client.respond_result(id, response).await?;
-            Ok(CodexServerRequestOutcome::Responded)
-        }
-        "mcpServer/elicitation/request" => {
-            let accepted = resolve_codex_approval(request, stderr, method, params).await?;
-            client
-                .respond_result(id, codex_elicitation_response_payload(accepted))
-                .await?;
             Ok(CodexServerRequestOutcome::Responded)
         }
         _ => {
@@ -262,7 +268,9 @@ async fn ask_codex_approval(
         return Ok(prompt_for_cli_answer(&question, &options)?.eq_ignore_ascii_case("approve"));
     }
 
-    bail!("Codex app-server requested approval, but Forgra is not connected to an interactive TTY")
+    Err(crate::harness_adapters::approval::ApprovalStop).context(
+        "Codex app-server requested approval, but Forgra is not connected to an interactive TTY",
+    )
 }
 
 async fn resolve_codex_approval(

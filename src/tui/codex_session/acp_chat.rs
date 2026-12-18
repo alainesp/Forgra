@@ -14,6 +14,15 @@ struct ChatHost<'a> {
     pending_ask: Option<(String, Option<String>)>,
 }
 impl Host for ChatHost<'_> {
+    fn approval(&mut self, approval: &crate::harness_adapters::approval::Resolution) -> Result<()> {
+        self.context
+            .app_tx
+            .send(codex_session_event_message(
+                self.context.identity,
+                CodexSessionEvent::Approval(approval.clone()),
+            ))
+            .context("chat approval receiver closed")
+    }
     async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
         self.context.delivery(id, status).await
     }
@@ -174,11 +183,24 @@ pub(super) async fn run_acp_chat(
         pending_ask: None,
     };
     let mut options = launch.options.clone();
+    let restricted = launch.ask.is_some()
+        || launch.options.preset.read_only_intent()
+        || launch.options.review.is_some();
+    let approval = crate::harness_adapters::approval::Resolution::resolve(
+        &launch.options.harness_options,
+        if restricted {
+            CodexSandboxMode::ReadOnly
+        } else {
+            CodexSandboxMode::WorkspaceWrite
+        },
+        !restricted,
+    );
     let build_turn = |resume, steer| acp::Turn {
+        approval: approval.clone(),
         cwd: &launch.cwd,
         environment: &launch.project_environment,
         options: &launch.options.harness_options,
-        read_only: launch.ask.is_some() || launch.options.preset.read_only_intent(),
+        read_only: restricted || approval.sandbox == CodexSandboxMode::ReadOnly,
         plan: launch.options.preset == InteractivePreset::Plan,
         prompt: "",
         images: &[],
@@ -698,6 +720,7 @@ impl TuiApp {
             self.request_chat_history(id, true);
         }
         if let Some((preset, settings)) = settings {
+            self.composer.chat_approval = settings.approval_policy;
             self.composer.interactive_preset = preset.persistent();
             let target = self.composer.active_target_config_mut();
             target.model = settings.model;

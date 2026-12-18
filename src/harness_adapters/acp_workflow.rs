@@ -15,6 +15,8 @@ use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -196,6 +198,10 @@ struct Pause {
     form_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     permission_options: Option<Value>,
+    // An intervening dialog can pause the same recovery turn again. The
+    // fingerprint includes the session, tool inputs, options and worktree state.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_permissions: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text_options: Option<Vec<UserQuestionOption>>,
     #[serde(default)]
@@ -208,6 +214,11 @@ struct Pause {
 }
 
 impl Pause {
+    fn saved_answer<'a>(&self, recovery: &'a AcpRecovery) -> Option<&'a Value> {
+        let (question, answer) = recovery.answer.as_ref()?;
+        (!self.consumed && question == &self.question).then_some(answer)
+    }
+
     fn consume_answer(&mut self, path: Option<&camino::Utf8Path>) -> Result<()> {
         self.consumed = true;
         if self.permission_options.is_none() {
@@ -225,6 +236,7 @@ impl Pause {
         question: &mut HarnessUserQuestion,
     ) -> Result<String> {
         let token = acp::tag_question_request(&mut question.question);
+        self.consumed = false;
         self.question.clone_from(&question.question);
         self.explain.clone_from(&question.explain);
         if let Some(path) = path {
@@ -317,23 +329,30 @@ impl LiveQuestions {
 
     async fn ask_native(
         &self,
-        mut pause: Pause,
+        pause: Arc<Mutex<Pause>>,
         question: HarnessUserQuestion,
     ) -> Result<HarnessLiveAnswer> {
-        let answer = self.ask(&mut pause, question).await?;
-        pause.consume_answer(self.path.as_deref())?;
+        let answer = self.ask(&pause, question).await?;
+        pause
+            .lock()
+            .expect("ACP pause")
+            .consume_answer(self.path.as_deref())?;
         Ok(answer)
     }
 
     async fn ask(
         &self,
-        pause: &mut Pause,
+        pause: &Mutex<Pause>,
         mut question: HarnessUserQuestion,
     ) -> Result<HarnessLiveAnswer> {
-        let token = pause.save_question(self.path.as_deref(), &mut question)?;
+        let (token, step_id) = {
+            let mut pause = pause.lock().expect("ACP pause");
+            let token = pause.save_question(self.path.as_deref(), &mut question)?;
+            (token, pause.step.clone())
+        };
         self.sender
             .send(HarnessStreamEvent::UserQuestion {
-                step_id: pause.step.clone(),
+                step_id,
                 batch: question.into(),
             })
             .context("workflow question receiver closed")?;
@@ -365,7 +384,9 @@ fn recovery_path(request: &HarnessRequest) -> Option<&camino::Utf8Path> {
 struct WorkflowHost<'a> {
     request: &'a HarnessRequest,
     session: Option<Session>,
-    prior: Option<Pause>,
+    // A reissued permission can arrive while another live dialog is waiting.
+    // Both writers must update the same checkpoint.
+    prior: Option<Arc<Mutex<Pause>>>,
     clarification_sent: bool,
 }
 
@@ -385,7 +406,23 @@ impl WorkflowHost<'_> {
             .session
             .as_ref()
             .context("ACP session has not opened")?;
+        let mut pending_permissions = BTreeMap::new();
+        if let Some(prior) = &self.prior {
+            let prior = prior.lock().expect("ACP pause");
+            if prior.session == session.session_id && prior.workspace == session.cwd {
+                pending_permissions.clone_from(&prior.pending_permissions);
+                if let Some(key) = &prior.fingerprint
+                    && let Some(options) = &prior.permission_options
+                    && let Some(recovery) = &self.request.execution.workspace.acp_recovery
+                    && let Some(answer) = prior.saved_answer(recovery)
+                    && let Some(selection) = permission_selection(options, answer)
+                {
+                    pending_permissions.insert(key.clone(), selection);
+                }
+            }
+        }
         Ok(Pause {
+            pending_permissions,
             session: session.session_id.clone(),
             step: self.request.step_id.clone(),
             workspace: session.cwd.clone(),
@@ -510,6 +547,11 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 }
 
 impl Host for WorkflowHost<'_> {
+    fn approval(&mut self, approval: &super::approval::Resolution) -> Result<()> {
+        self.request.execution.output.record_approval(approval);
+        Ok(())
+    }
+
     fn provider_defaults(&self) -> bool {
         self.request.execution.workspace.provider_defaults
     }
@@ -548,7 +590,7 @@ impl Host for WorkflowHost<'_> {
         harness_idle_recovery_continuation(self.request)
     }
     fn session(&mut self, s: &Session) -> Result<()> {
-        if let Some(pause) = &self.prior
+        if let Some(pause) = self.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
             && (pause.text_options.is_some() || pause.clarification_sent)
         {
             anyhow::ensure!(
@@ -607,7 +649,7 @@ impl Host for WorkflowHost<'_> {
         Ok(())
     }
     async fn prompt_sent(&mut self) -> Result<()> {
-        if let Some(pause) = self.prior.as_mut()
+        if let Some(mut pause) = self.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
             && !pause.consumed
             && pause.text_options.is_some()
         {
@@ -687,16 +729,29 @@ impl Host for WorkflowHost<'_> {
         let recovery = self.request.execution.workspace.acp_recovery.as_ref();
         let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
         if let Some(recovery) = recovery
-            && let Some(prior) = self.prior.as_mut()
-            && !prior.consumed
+            && let Some(mut prior) = self.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
             && prior.session == session.session_id
             && prior.workspace == session.cwd
-            && let Some((question, answer)) = &recovery.answer
-            && question == &prior.question
         {
-            let replay = if permission
-                && prior.fingerprint.is_some()
-                && fingerprint(dialog, self.request) == prior.fingerprint
+            let fingerprint = if permission
+                && (!prior.pending_permissions.is_empty() || prior.fingerprint.is_some())
+            {
+                fingerprint(dialog, self.request)
+            } else {
+                None
+            };
+            if let Some(key) = &fingerprint
+                && let Some(selection) = prior.pending_permissions.remove(key)
+            {
+                let reply = dialog.reply_permission(selection)?;
+                write_json(&recovery.path, &*prior)?;
+                return Ok(Some(reply));
+            }
+            let Some(answer) = prior.saved_answer(recovery) else {
+                return Ok(dialog.automatic.clone());
+            };
+            let replay = if fingerprint.is_some()
+                && fingerprint == prior.fingerprint
                 && let Some(selection) = permission_selection(&dialog.params["options"], answer)
             {
                 Some(dialog.reply_permission(selection)?)
@@ -744,7 +799,8 @@ impl Host for WorkflowHost<'_> {
                 if let Some(path) = recovery_path(self.request) {
                     write_json(path, &pause)?;
                 }
-                self.prior = None;
+                self.prior =
+                    (!pause.pending_permissions.is_empty()).then(|| Arc::new(Mutex::new(pause)));
                 let message = format!(
                     "Your previous reply was unclear. Ask the next necessary question or provide the completed plan. {}",
                     plan::INSTRUCTIONS
@@ -763,11 +819,11 @@ impl Host for WorkflowHost<'_> {
                 if let Some(e) = &mut question.explain {
                     e.origin = Some(self.explain_origin());
                 }
-                self.prior = None;
                 let mut pause = self.pause()?;
                 pause.text_options = Some(question.options.clone());
                 if let Some(live) = LiveQuestions::new(self.request) {
-                    let answer = live.ask(&mut pause, question).await?;
+                    let pause = Arc::new(Mutex::new(pause));
+                    let answer = live.ask(&pause, question).await?;
                     self.prior = Some(pause);
                     Ok(PromptAction::Continue(
                         plan_continuation(&answer.answer),
@@ -800,6 +856,11 @@ impl Host for WorkflowHost<'_> {
                 // The prompt cannot finish until the live form is answered.
                 self.clarification_sent = false;
             }
+            let carry = !pause.pending_permissions.is_empty();
+            let pause = Arc::new(Mutex::new(pause));
+            if carry {
+                self.prior = Some(pause.clone());
+            }
             return Ok(Box::pin(async move {
                 dialog
                     .interact(|mut q| {
@@ -816,6 +877,9 @@ impl Host for WorkflowHost<'_> {
         }
         let mut question = dialog.question.clone();
         pause.save_question(recovery_path(self.request), &mut question)?;
+        if !pause.pending_permissions.is_empty() {
+            self.prior = Some(Arc::new(Mutex::new(pause)));
+        }
         Ok(Box::pin(async move { Ok(DialogAnswer::Pause(question)) }))
     }
 }
@@ -866,6 +930,31 @@ fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, 
         prompt
     };
     Ok((prompt, markdown_plan))
+}
+
+fn workflow_approval(
+    request: &HarnessRequest,
+    prior: Option<&Pause>,
+) -> super::approval::Resolution {
+    let mut approval = super::approval::Resolution::workflow(request);
+    if approval.requested == ApprovalPolicy::ProviderAuto
+        && prior.is_some_and(|p| {
+            !p.pending_permissions.is_empty()
+                || !p.consumed
+                    && p.permission_options.is_some()
+                    && request
+                        .execution
+                        .workspace
+                        .acp_recovery
+                        .as_ref()
+                        .is_some_and(|r| r.answer.is_some())
+        })
+    {
+        approval.effective = ApprovalPolicy::AskUser;
+        approval.reason =
+            Some("Saved permission recovery requires user review for this turn".into());
+    }
+    approval
 }
 
 pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> {
@@ -942,6 +1031,8 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         continuation = Some(plan_continuation(answer));
     }
     let mut options = request.options.clone();
+    let approval = workflow_approval(&request, prior.as_ref());
+    approval.apply(&mut options);
     if resume {
         options.model = None;
         options.effort = None;
@@ -956,14 +1047,16 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         request: &request,
         session: None,
         clarification_sent: prior.as_ref().is_some_and(|p| p.clarification_sent),
-        prior,
+        prior: prior.map(|p| Arc::new(Mutex::new(p))),
     };
     let result = acp::run(
         acp::Turn {
             cwd: &request.cwd,
             environment: &request.execution.workspace.project_environment,
             options: &options,
-            read_only: request.permission == PermissionPosture::ReadOnly,
+            read_only: request.permission == PermissionPosture::ReadOnly
+                || approval.sandbox == CodexSandboxMode::ReadOnly,
+            approval,
             plan: markdown_plan,
             prompt: &prompt,
             images,
@@ -1008,6 +1101,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         user_question: result.question.map(Into::into),
         actual_invocation: host.session.as_ref().map(|s| {
             crate::artifacts::HarnessInvocationActual {
+                approval: result.approval,
                 thread_id: Some(s.session_id.clone()),
                 model: s.model_label(None).map(str::to_owned),
                 effort: s.current_model_selection().1,
@@ -1173,6 +1267,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"keep":{"type":"string"}},"required":["keep"]});
         let pause = Pause {
+            pending_permissions: Default::default(),
             explain: None,
             step: "queue_conflict_resolution".into(),
             session: "s-1".into(),
@@ -1223,11 +1318,29 @@ mod tests {
 
     #[tokio::test]
     async fn acp_full_access_replays_a_saved_read_denial_before_granting_new_requests() {
+        saved_denial(ApprovalPolicy::FullAccess, None).await;
+    }
+
+    #[tokio::test]
+    async fn native_acp_recovery_replays_once_then_asks_for_all_new_permissions() {
+        saved_denial(ApprovalPolicy::ProviderAuto, None).await;
+    }
+
+    #[tokio::test]
+    async fn native_acp_saved_denial_survives_intervening_dialogs() {
+        for interrupt in ["permission", "form", "live"] {
+            saved_denial(ApprovalPolicy::ProviderAuto, Some(interrupt)).await;
+        }
+    }
+
+    async fn saved_denial(policy: ApprovalPolicy, interrupt: Option<&str>) {
         let (_repo, cwd) = crate::test_support::temp_git_repo();
         let (_state, state_dir) = crate::test_support::temp_utf8_dir();
         let pause_path = state_dir.join("step-acp.json");
         let mut request = extraction_request(cwd.clone());
-        request.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        request.options.approval_policy = Some(policy);
+        request.execution.workspace.verified_implementation = true;
+        request.permission = PermissionPosture::WorkspaceWrite;
         request.execution.workspace.workspace_writable_root = Some(cwd.clone());
         request.execution.workspace.acp_recovery = Some(AcpRecovery {
             path: pause_path.clone(),
@@ -1243,22 +1356,21 @@ mod tests {
             commands: Value::Null,
             images: None,
         };
-        let read = |path| {
+        let read = |path, options: &HarnessOptions| {
             AcpDialog::new(
                 &json!({"id":1,"method":"session/request_permission","params":{
                     "sessionId":"s","toolCall":{"kind":"read","rawInput":{"path":path}},
                     "options":[{"name":"Allow","optionId":"once","kind":"allow_once"},
                                {"name":"Deny","optionId":"deny","kind":"reject_once"}]
                 }}),
-                &request.options,
-                true,
+                options,
+                false,
                 &cwd,
             )
             .unwrap()
             .unwrap()
         };
-        let original = read("README.md");
-        let other = read("Cargo.toml");
+        let original = read("README.md", &request.options);
 
         // Earlier versions sent this Full Access read to the workflow question handler.
         let paused = WorkflowHost {
@@ -1283,23 +1395,121 @@ mod tests {
             .as_mut()
             .unwrap()
             .answer = Some((question.question, answer));
+        let approval = workflow_approval(&request, Some(&prior));
+        let mut options = request.options.clone();
+        approval.apply(&mut options);
+        if policy == ApprovalPolicy::ProviderAuto {
+            assert_eq!(options.approval_policy, Some(ApprovalPolicy::AskUser));
+        }
+        let original = read("README.md", &options);
+        let other = read("Cargo.toml", &options);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (answers, rx) = std::sync::mpsc::channel();
+        if interrupt == Some("live") {
+            request.execution.output.event_sender = Some(tx);
+            request.execution.control.live_answer_receiver =
+                Some(HarnessExecutionControl::live_answer_receiver(rx));
+        }
         let mut resumed = WorkflowHost {
             request: &request,
-            session: Some(session),
-            prior: Some(prior),
+            session: Some(session.clone()),
+            prior: Some(Arc::new(Mutex::new(prior))),
             clarification_sent: false,
         };
         let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
-        assert_eq!(resumed.immediate_answer(&other).unwrap(), selected("once"));
+        let new_action = if policy == ApprovalPolicy::ProviderAuto {
+            None
+        } else {
+            selected("once")
+        };
+        assert_eq!(resumed.immediate_answer(&other).unwrap(), new_action);
         assert!(!read_json::<Pause>(&pause_path).unwrap().consumed);
+        if interrupt == Some("live") {
+            let mut pending = resumed.question(&other).unwrap();
+            let event = tokio::select! {
+                _ = &mut pending => panic!("expected a live question"),
+                event = events.recv() => event.unwrap(),
+            };
+            let HarnessStreamEvent::UserQuestion { batch, .. } = event else {
+                panic!()
+            };
+            assert_eq!(
+                resumed.immediate_answer(&original).unwrap(),
+                selected("deny")
+            );
+            answers.send(HarnessLiveAnswer {
+                selected_index: 0,
+                answer: json!({"acpRequest":acp::question_request_token(&batch.first.question)}),
+                notes: None,
+            }).unwrap();
+            assert!(matches!(pending.await.unwrap(), DialogAnswer::Reply(_)));
+            assert!(
+                read_json::<Pause>(&pause_path)
+                    .unwrap()
+                    .pending_permissions
+                    .is_empty()
+            );
+            assert_eq!(resumed.immediate_answer(&original).unwrap(), None);
+            return;
+        }
+        if let Some(interrupt) = interrupt {
+            let (dialog, answer) = if interrupt == "form" {
+                let form = AcpDialog::new(
+                    &json!({"id":2,"method":"elicitation/create","params":{
+                        "sessionId":"s","message":"Form?","requestedSchema":{"type":"object"}
+                    }}),
+                    &options,
+                    false,
+                    &cwd,
+                )
+                .unwrap()
+                .unwrap();
+                (form, json!({"action":"decline"}))
+            } else {
+                (other, json!({"optionId":"once"}))
+            };
+            let DialogAnswer::Pause(q) = resumed.question(&dialog).unwrap().await.unwrap() else {
+                panic!("expected a second pause");
+            };
+            let next: Pause = read_json(&pause_path).unwrap();
+            let mut next_request = request.clone();
+            next_request
+                .execution
+                .workspace
+                .acp_recovery
+                .as_mut()
+                .unwrap()
+                .answer = Some((q.question, next.validate_answer(answer).unwrap()));
+            assert_eq!(
+                workflow_approval(&next_request, Some(&next)).effective,
+                ApprovalPolicy::AskUser
+            );
+            let mut host = WorkflowHost {
+                request: &next_request,
+                session: Some(session),
+                prior: Some(Arc::new(Mutex::new(next))),
+                clarification_sent: false,
+            };
+            assert!(host.immediate_answer(&dialog).unwrap().is_some());
+            assert_eq!(host.immediate_answer(&original).unwrap(), selected("deny"));
+            assert_eq!(host.immediate_answer(&original).unwrap(), None);
+            let saved: Pause = read_json(&pause_path).unwrap();
+            assert!(saved.consumed && saved.pending_permissions.is_empty());
+            assert_eq!(
+                workflow_approval(&next_request, Some(&saved)).effective,
+                policy
+            );
+            return;
+        }
         assert_eq!(
             resumed.immediate_answer(&original).unwrap(),
             selected("deny")
         );
         assert!(read_json::<Pause>(&pause_path).unwrap().consumed);
+        assert_eq!(resumed.immediate_answer(&original).unwrap(), new_action);
         assert_eq!(
-            resumed.immediate_answer(&original).unwrap(),
-            selected("once")
+            workflow_approval(&request, Some(&resumed.prior.unwrap().lock().unwrap())).effective,
+            policy
         );
     }
 
@@ -1310,6 +1520,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]});
         let prior = Pause {
+            pending_permissions: Default::default(),
             explain: None,
             step: "extract".into(),
             session: "s-form".into(),
@@ -1352,7 +1563,7 @@ mod tests {
                 commands: Value::Null,
                 images: None,
             }),
-            prior: Some(prior),
+            prior: Some(Arc::new(Mutex::new(prior))),
             clarification_sent: false,
         };
         let dialog = AcpDialog::new(

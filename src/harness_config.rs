@@ -1458,7 +1458,7 @@ mod tests {
         for primary_harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
             for (automation, approval_policy, expected) in [
                 ("manual", ApprovalPolicy::AskUser, "ask_user"),
-                ("semi-auto", ApprovalPolicy::Auto, "auto"),
+                ("semi-auto", ApprovalPolicy::ProviderAuto, "provider_auto"),
                 ("auto", ApprovalPolicy::FullAccess, "full_access"),
             ] {
                 let (_temp, root) = temp_utf8_dir();

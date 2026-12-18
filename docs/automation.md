@@ -2,6 +2,8 @@
 
 Forgra's automation operator evaluates non-interactive triggers, prepares normal workflow tasks, recovers interrupted launches, and drains the shared queue. It uses the same task, artifact, worktree, and delivery contracts as interactive launches; `src/automation.rs` and `src/automation/` own operator-specific behavior.
 
+[Tool approvals](cli.md#tool-approvals) apply to unattended runs too. Native Auto can authorize work outside the task directory, including Antigravity edits in other repositories. Inspect launch warnings and effective settings in the task transcript. Replayable ACP requests pause for an answer. Live-only approvals require an interactive retry in the TUI. Inspect the retained worktree before retrying. Provider denials and timeouts never authorize another attempt. Queue delivery keeps its existing checks.
+
 ## Configuration
 
 Automation lives in `.forgra/config.json`:

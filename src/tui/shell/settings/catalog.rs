@@ -26,9 +26,10 @@ pub(in crate::tui) fn settings_table_columns(width: u16) -> [Constraint; 6] {
     }
 }
 
-const SETTINGS_APPROVAL_ENTRIES: [ApprovalPolicy; 3] = [
+const SETTINGS_APPROVAL_ENTRIES: [ApprovalPolicy; 4] = [
     ApprovalPolicy::AskUser,
     ApprovalPolicy::Auto,
+    ApprovalPolicy::ProviderAuto,
     ApprovalPolicy::FullAccess,
 ];
 

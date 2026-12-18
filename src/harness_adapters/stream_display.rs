@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::command_display::{
@@ -11,6 +13,9 @@ pub(crate) struct CodexJsonlDisplayFormatter {
     enabled: bool,
     pending: String,
     pending_command: Option<DisplayCommandBlock>,
+    // Text already returned to the caller cannot be replaced. Hold starts
+    // until completion or EOF, and remember completed keys as None.
+    reviews: BTreeMap<String, Option<String>>,
     last_agent_message: Option<String>,
 }
 
@@ -28,6 +33,7 @@ impl CodexJsonlDisplayFormatter {
             enabled,
             pending: String::new(),
             pending_command: None,
+            reviews: BTreeMap::new(),
             last_agent_message: None,
         }
     }
@@ -70,6 +76,9 @@ impl CodexJsonlDisplayFormatter {
             self.last_agent_message = None;
         }
         output.push_str(&command_output);
+        for pending in std::mem::take(&mut self.reviews).into_values().flatten() {
+            output.push_str(&pending);
+        }
         output
     }
 
@@ -81,6 +90,21 @@ impl CodexJsonlDisplayFormatter {
                 suppress_if_adjacent_duplicate,
             } => self.render_agent_message(message, suppress_if_adjacent_duplicate),
             DisplayEvent::Command(command) => self.render_command_event(command),
+            DisplayEvent::Review {
+                key,
+                body,
+                completed,
+            } => {
+                if completed {
+                    if self.reviews.insert(key, None) == Some(None) {
+                        return String::new();
+                    }
+                    self.render_raw(body)
+                } else {
+                    self.reviews.entry(key).or_insert(Some(body));
+                    String::new()
+                }
+            }
             DisplayEvent::Raw(raw) => self.render_raw(raw),
         }
     }
@@ -165,6 +189,11 @@ enum DisplayEvent {
         suppress_if_adjacent_duplicate: bool,
     },
     Command(DisplayCommandBlock),
+    Review {
+        key: String,
+        body: String,
+        completed: bool,
+    },
     Raw(String),
 }
 
@@ -174,6 +203,24 @@ fn classify_display_event(line: &str) -> DisplayEvent {
         return DisplayEvent::Raw(line.to_owned());
     };
 
+    if let Some(method) = event["method"]
+        .as_str()
+        .filter(|m| m.starts_with("item/autoApprovalReview/"))
+    {
+        return crate::codex_semantic::codex_notification_transcript_event(
+            method,
+            &event["params"],
+            "",
+        )
+        .and_then(|review| {
+            Some(DisplayEvent::Review {
+                key: review.item_id()?.to_owned(),
+                body: with_trailing_newline(review.body()),
+                completed: method.ends_with("/completed"),
+            })
+        })
+        .unwrap_or(DisplayEvent::Hidden);
+    }
     let Some(kind) = event.get("type").and_then(Value::as_str) else {
         return DisplayEvent::Raw(line.to_owned());
     };
@@ -349,6 +396,36 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn codex_formatter_correlates_interleaved_reviews_across_chunks() {
+        let event = |thread, turn, phase| {
+            let params = json!({"threadId":thread,"turnId":turn,"reviewId":"r",
+                "review":{"status":"denied","rationale":"API_KEY=secretvalue"},
+                "action":{"command":"cargo test"}});
+            format!(
+                "{}\n",
+                json!({"method":format!("item/autoApprovalReview/{phase}"),"params":params})
+            )
+        };
+        let mut formatter = CodexJsonlDisplayFormatter::enabled();
+        let mut output = String::new();
+        for line in [
+            event("a", "1", "started"),
+            event("a", "2", "started"),
+            event("b", "1", "started"),
+            event("a", "1", "completed"),
+            event("a", "1", "started"),
+            event("a", "1", "completed"),
+        ] {
+            output.push_str(&formatter.format_chunk(&line[..10]));
+            output.push_str(&formatter.format_chunk(&line[10..]));
+        }
+        output.push_str(&formatter.finish());
+        assert_eq!(output.matches("Auto-review denied").count(), 1);
+        assert_eq!(output.matches("Auto-review pending").count(), 2);
+        assert!(!output.contains("secretvalue"));
+    }
 
     #[test]
     fn codex_formatter_hides_lifecycle_and_pretty_prints_agent_json() {

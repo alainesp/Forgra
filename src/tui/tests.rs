@@ -1166,6 +1166,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     record.updated_at = base + time::Duration::seconds(100);
     record.turns = vec![
         InteractiveSessionTurnRecord {
+            approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
             effective_effort: None,
@@ -1186,6 +1187,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
             effective_effort: None,
@@ -1206,6 +1208,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
             effective_effort: None,
@@ -1314,6 +1317,7 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
     record.updated_at = base;
     record.turns = (1..=10)
         .map(|index| InteractiveSessionTurnRecord {
+            approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
             effective_effort: None,
@@ -32204,7 +32208,7 @@ fn onboarding_setup_page_renders_versions_and_states() {
     let codex_row = row_containing(&buffer, "Codex")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("Codex row");
-    let last = row_containing(&buffer, "Antigravity").expect("Antigravity row");
+    let last = row_containing(&buffer, "missing").expect("Antigravity row");
     let body = onboarding_body_hit(&app).body_area;
     let antigravity_row = buffer_row_text(&buffer, last, body.x, body.width);
     assert!(
@@ -34266,14 +34270,14 @@ fn onboarding_overflowing_tests_show_range_and_keep_chrome_visible() {
     let hit = onboarding_body_hit(&app);
 
     assert_eq!(hit.viewport_height, 4);
-    assert_eq!(hit.max_scroll, 16);
+    assert_eq!(hit.max_scroll, 18);
     assert!(text.contains("Step 2 of 2"), "{text}");
     assert!(text.contains("Project Tests"), "{text}");
     assert!(text.contains("Project  Unknown"), "{text}");
     assert!(text.contains("[Backspace Back]"), "{text}");
     assert!(!text.contains("[Esc Dismiss]"), "{text}");
     assert!(!text.contains("[S Skip]"), "{text}");
-    assert!(text.contains("1-4/20"), "{text}");
+    assert!(text.contains("1-4/22"), "{text}");
 
     let header_row = row_containing(&buffer, "Step 2 of 2").expect("header row");
     let first_body_row = row_containing(&buffer, "Project  Unknown").expect("first body row");
@@ -34447,7 +34451,7 @@ fn onboarding_tests_arrows_preserve_selection_and_auto_scroll() {
     }
     render_to_buffer(&mut app, 80, 12);
     let viewport_height = usize::from(onboarding_body_hit(&app).viewport_height);
-    let command_row_offset = 5usize;
+    let command_row_offset = 7usize; // Includes the two Native approval notices.
 
     for _ in 0..6 {
         app.handle_onboarding_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &app_tx)
@@ -34511,7 +34515,7 @@ fn onboarding_test_run_progress_auto_scrolls_to_running_command() {
     ));
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    let running_body_row = 5usize + 14;
+    let running_body_row = 7usize + 14;
     assert!(onboarding.body_scroll > 0);
     assert!(running_body_row >= onboarding.body_scroll);
     assert!(running_body_row < onboarding.body_scroll + viewport_height);
@@ -34565,7 +34569,7 @@ fn onboarding_test_run_failure_selects_and_reveals_first_failed_command() {
     ));
 
     let onboarding = app.onboarding.as_ref().unwrap();
-    let selected_body_row = 5usize + 11;
+    let selected_body_row = 7usize + 11;
     assert!(!onboarding.test_run_pending);
     assert_eq!(onboarding.selected_command, 11);
     assert!(selected_body_row >= onboarding.body_scroll);
@@ -49162,12 +49166,19 @@ fn chat_clear_linked_startup_recovers_images_and_cleanup_discards_hidden_input()
             app.handle_key(enter, &tx, &logs).unwrap();
             app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
             app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+            app.composer.chat_approval = Some(ApprovalPolicy::AskUser);
             app.composer.set_prompt("/fresh second".into());
             app.add_composer_png_attachment(composer_png_attachment("second.png", 2, 1, 8))
                 .unwrap();
             app.handle_key(enter, &tx, &logs).unwrap();
             let linked = app.active_pane_tab_id().unwrap();
             assert_ne!(linked, id, "{:?}", app.error_message);
+            assert_eq!(app.composer.chat_approval, Some(ApprovalPolicy::AskUser));
+            assert_eq!(
+                app.interactive_harness_options(harness, InteractivePreset::Default)
+                    .approval_policy,
+                Some(ApprovalPolicy::AskUser)
+            );
             let session = app.focused_chat().unwrap().session_id;
             app.clear_chat_in_place();
             app.composer.set_prompt("unrelated".into());
@@ -52527,7 +52538,12 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
         .unwrap();
     app.settings.selection = SettingsSelection::Role(review_idx);
     app.settings.selected_column = SettingsColumn::Approval;
-    app.settings.popover = Some(SettingsPopover::Approval { selected: 2 });
+    app.settings.popover = Some(SettingsPopover::Approval {
+        selected: settings_approval_entries()
+            .iter()
+            .position(|p| *p == ApprovalPolicy::FullAccess)
+            .unwrap(),
+    });
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,
@@ -52972,7 +52988,7 @@ fn workflow_composer_approval_picker_persists_and_harness_switches_apply_policy_
 
     render_to_text(&mut app, 180, 24);
     let full_access = popover_hit(&app, |kind| {
-        matches!(kind, PopoverHitKind::ComposerWorkflowApprovalEntry(2))
+        matches!(kind, PopoverHitKind::ComposerWorkflowApprovalEntry(3))
     });
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -52983,7 +52999,7 @@ fn workflow_composer_approval_picker_persists_and_harness_switches_apply_policy_
         app.composer.popover,
         Some(ComposerPopover::WorkflowApproval {
             ref step_id,
-            selected: 2,
+            selected: 3,
         }) if step_id == "plan"
     ));
     assert_eq!(
@@ -71882,4 +71898,224 @@ fn git_diff_unified_recolor_and_resize_keep_source_visible() {
     assert_ne!(marker, "t000");
     let after = render_to_text(&mut app, 156, 18);
     assert!(after.contains(marker), "{marker} {after}");
+}
+
+#[test]
+fn native_approval_chat_picker_cold_and_warm_render_is_disk_free() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        {
+            let _guard = super::guarded_fs::forbid_io();
+            for ch in "/approval".chars() {
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    &tx,
+                    &logs,
+                )
+                .unwrap();
+            }
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let text = render_to_text(&mut app, 120, 30);
+                assert!(
+                    text.contains("Auto (Native)") && text.contains("Use profile"),
+                    "{text}"
+                );
+            }
+        }
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+            app.handle_composer_popover_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        for provider in InteractiveHarness::all() {
+            let opts = app.interactive_harness_options(provider, InteractivePreset::Default);
+            assert_eq!(opts.approval_policy, Some(ApprovalPolicy::ProviderAuto));
+        }
+    }
+}
+
+#[test]
+fn native_approval_review_replay_is_redacted_and_separate_from_execution() {
+    let mut events = vec![];
+    for status in ["inProgress", "approved", "denied", "timedOut", "aborted"] {
+        let phase = if status == "inProgress" {
+            "started"
+        } else {
+            "completed"
+        };
+        let p = json!({"threadId":"t","turnId":"u","reviewId":if status=="inProgress"{"approved"}else{status},"targetItemId":null,
+            "review":{"status":status,"riskLevel":"high","rationale":"API_KEY=secretvalue"},"decisionSource":"policy","action":{"command":"cargo test"}});
+        let raw = crate::codex_app_server::CodexAppServerMessage::parse_raw_json_rpc(
+            json!({"method":format!("item/autoApprovalReview/{phase}"),"params":p}).to_string(),
+        );
+        assert!(!raw.raw().contains("secretvalue"));
+        assert!(
+            crate::harness_adapters::normalize_codex_jsonl_display_text(raw.raw())
+                .unwrap()
+                .contains("Auto-review")
+        );
+        events.push(
+            crate::codex_semantic::codex_notification_transcript_event(
+                &format!("item/autoApprovalReview/{phase}"),
+                &p,
+                "",
+            )
+            .unwrap(),
+        );
+    }
+    let md = events
+        .iter()
+        .map(|event| crate::artifacts::encode_transcript_event(event).unwrap())
+        .collect::<String>();
+    assert!(!md.contains("secretvalue"));
+    let replay = crate::artifacts::decode_transcript_events(&md)
+        .unwrap()
+        .unwrap();
+    let view = render_semantic_transcript_with_options(
+        &replay,
+        &Default::default(),
+        ThemePalette::default(),
+        Default::default(),
+    );
+    assert!(!view.has_running_commands);
+    assert_eq!(view.header_lines.len(), 4);
+    let text = view.text.to_string();
+    for label in ["approved", "denied", "timed out", "aborted"] {
+        assert!(text.contains(&format!("Auto-review {label}")), "{text}");
+    }
+    assert!(!text.contains("pending"));
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    fs::write(&path, md).unwrap();
+    let mut folds = TranscriptFoldState::default();
+    let indexed = super::tasks::indexed_history(&path, &folds, false, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(indexed.events.len(), replay.len());
+    for (loaded, original) in indexed.events.iter().zip(&replay) {
+        assert_eq!(loaded.body(), original.body());
+    }
+    let _guard = super::guarded_fs::forbid_io();
+    let live = |events: &[crate::artifacts::TranscriptEvent], folds: &TranscriptFoldState| {
+        render_semantic_at(
+            events,
+            folds,
+            ThemePalette::default(),
+            Default::default(),
+            |i| 7 + i,
+        )
+    };
+    let pending = live(&events[..1], &folds);
+    folds.toggle(pending.header_lines[0].1);
+    let completed = live(&events, &folds);
+    assert!(completed.text.to_string().contains("Rationale"));
+    assert_eq!(completed.header_lines[0], pending.header_lines[0]);
+    let folds = folds.into_saved(&events, 7, &indexed.events, &indexed.event_offsets);
+    let expanded = render_semantic_at(
+        &indexed.events,
+        &folds,
+        ThemePalette::default(),
+        Default::default(),
+        |i| indexed.event_offsets[i],
+    );
+    assert_eq!(folds.selected, Some(expanded.header_lines[0].1));
+    let text = expanded.text.to_string();
+    assert!(
+        text.contains("Rationale") && text.contains("Risk"),
+        "{text}"
+    );
+    assert!(!text.contains("secretvalue"));
+}
+
+#[tokio::test]
+async fn native_approval_codex_verifies_before_submission_and_resets_reviewer() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for case in [
+        "ok",
+        "missing",
+        "reject",
+        "unsafe",
+        "other-root",
+        "no-roots",
+    ] {
+        let (_temp, root) = temp_root();
+        fs::write(root.join("native-policy"), case).unwrap();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for i in 0..if case == "ok" { 6 } else { 3 } {
+            let mut launch = codex_launch_options("hello");
+            if i == 4 {
+                launch.preset = InteractivePreset::Plan;
+            }
+            launch.harness_options.approval_policy = Some(if i == 2 {
+                ApprovalPolicy::Auto
+            } else {
+                ApprovalPolicy::ProviderAuto
+            });
+            if i == 0 {
+                app.open_native_chat(InteractiveHarness::Codex, launch, &tx, None);
+            } else {
+                assert!(app.submit_focused_codex_session_turn(launch, &tx));
+            }
+            while app.focused_chat().unwrap().status.is_running() {
+                let msg = receive_tui_message(&mut rx).await;
+                app.handle_tui_message_with_sender(msg, &tx);
+            }
+            let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+            if matches!(case, "unsafe" | "other-root" | "no-roots") {
+                assert!(!log.contains("turn/start"));
+                break;
+            }
+            let calls = log
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["method"] == "turn/start")
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), i + 1, "{log}");
+            let native = !matches!(i, 2 | 4) && case == "ok";
+            assert_eq!(
+                calls[i]["params"]["sandboxPolicy"]["type"],
+                if i == 4 { "readOnly" } else { "workspaceWrite" }
+            );
+            assert_eq!(
+                calls[i]["params"]["approvalsReviewer"],
+                if native { "auto_review" } else { "user" }
+            );
+            let approval = app.interactive_sessions[0].turns[i]
+                .approval
+                .as_ref()
+                .unwrap();
+            assert_eq!(approval.effective == ApprovalPolicy::ProviderAuto, native);
+            if case != "ok" && i != 2 {
+                assert!(approval.reason.is_some());
+            }
+        }
+        if case == "ok" {
+            app.composer.chat_approval = Some(ApprovalPolicy::ProviderAuto);
+            app.persist_composer_config();
+            let id = app.interactive_sessions[0].id;
+            drop(app);
+            let mut app = test_app(root.clone());
+            app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+            app.open_interactive_session_card(id);
+            assert_eq!(
+                app.composer.chat_approval,
+                Some(ApprovalPolicy::ProviderAuto)
+            );
+            assert_eq!(
+                app.interactive_sessions[0].turns[0]
+                    .approval
+                    .as_ref()
+                    .unwrap()
+                    .effective,
+                ApprovalPolicy::ProviderAuto
+            );
+        }
+    }
 }

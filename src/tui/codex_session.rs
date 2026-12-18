@@ -9,7 +9,9 @@ use crate::codex_semantic::{
     CodexContextCompactionTracker, codex_notification_transcript_event,
     codex_request_transcript_event,
 };
-use crate::harness_adapters::CodexUsageTracker;
+use crate::harness_adapters::{
+    CodexAsyncQuestions, CodexUsageTracker, HarnessQuestionBatch, HarnessUserQuestion,
+};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3249,7 +3251,7 @@ async fn run_codex_session_turn(
         &mut log_writer,
         CodexProviderTurn {
             thread_id: &thread_id,
-            turn_id: &turn_id,
+            turn_id,
             approval,
             model,
         },
@@ -3369,6 +3371,7 @@ pub(super) struct CodexSessionApprovalRequest<'a> {
 struct CodexSessionLogWriter {
     markdown: BatchedTranscriptWriter,
     jsonl: BatchedTranscriptWriter,
+    sensitive_input: Option<String>,
 }
 
 impl CodexSessionLogWriter {
@@ -3386,6 +3389,7 @@ impl CodexSessionLogWriter {
         Ok(Self {
             markdown: BatchedTranscriptWriter::new(markdown),
             jsonl: BatchedTranscriptWriter::new(jsonl),
+            sensitive_input: None,
         })
     }
 
@@ -3397,8 +3401,15 @@ impl CodexSessionLogWriter {
     }
 
     fn write_raw_message(&mut self, message: &CodexAppServerMessage) -> Result<()> {
+        // Codex echoes turn input in userMessage items, including turn summaries.
+        let mut raw = std::borrow::Cow::Borrowed(message.raw());
+        if let Some(input) = &self.sensitive_input
+            && raw.contains(input)
+        {
+            raw = std::borrow::Cow::Owned(raw.replace(input, r#""[REDACTED]""#));
+        }
         self.jsonl
-            .write_all(message.raw().as_bytes())
+            .write_all(raw.as_bytes())
             .and_then(|_| self.jsonl.write_all(b"\n"))
             .context("writing Codex session JSONL log")
     }
@@ -3535,7 +3546,7 @@ impl AskAnswer {
 
 struct CodexProviderTurn<'a> {
     thread_id: &'a str,
-    turn_id: &'a str,
+    turn_id: String,
     approval: crate::harness_adapters::approval::Resolution,
     model: Option<&'a str>,
 }
@@ -3545,15 +3556,111 @@ async fn wait_for_codex_session_turn(
     mut steer: Option<mpsc::UnboundedReceiver<Steer>>,
     mut context: CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
-    turn: CodexProviderTurn<'_>,
+    mut turn: CodexProviderTurn<'_>,
     usage_tracker: &mut CodexUsageTracker,
 ) -> Result<CodexSessionTurnOutcome> {
-    let CodexProviderTurn {
-        thread_id,
-        turn_id,
-        approval,
-        model,
-    } = turn;
+    loop {
+        let batch = match read_codex_provider_turn(
+            client,
+            &mut steer,
+            &mut context,
+            log_writer,
+            &turn,
+            usage_tracker,
+        )
+        .await?
+        {
+            CodexProviderEnd::Stopped => return Ok(CodexSessionTurnOutcome::Stopped),
+            CodexProviderEnd::Complete(proposal) => {
+                let terminal_event = persist_codex_session_terminal_success(
+                    &context,
+                    log_writer,
+                    usage_tracker.snapshot(),
+                    usage_tracker.request_usage(),
+                    proposal,
+                )?;
+                let _ = context.app_tx.send(codex_session_event_message(
+                    context.identity,
+                    terminal_event,
+                ));
+                return Ok(CodexSessionTurnOutcome::Finished);
+            }
+            CodexProviderEnd::Questions(batch) => *batch,
+        };
+
+        // An async notification has no RPC to answer. Continue on the same thread
+        // only after the previous provider turn has definitively ended.
+        let mut answers = Vec::new();
+        let mut sensitive = false;
+        for question in std::iter::once(batch.first).chain(batch.remaining) {
+            sensitive |= question.explain.as_ref().is_some_and(|e| e.secret);
+            let text = question.question.clone();
+            let answer =
+                record_codex_input(&context, log_writer, usage_tracker, question, &text).await;
+            if context.cancellation_token.is_cancelled() {
+                return Ok(CodexSessionTurnOutcome::Stopped);
+            }
+            answers.push(json!({"question": text, "answer": answer?}));
+        }
+        let mut options = context.options.clone();
+        options.skill = None;
+        options.image_attachments.clear();
+        options.prompt = format!(
+            "My answers to your questions follow. Continue with these decisions.\n{}",
+            serde_json::to_string(&answers)?
+        );
+        log_writer.sensitive_input = sensitive
+            .then(|| serde_json::to_string(&options.prompt))
+            .transpose()?;
+        let mut params =
+            codex_session_turn_start_params(context.base_dir, &options, turn.thread_id)?;
+        if context.ask.is_some() {
+            params["approvalPolicy"] = json!("never");
+        }
+        effort::use_thread_model(&mut params, turn.model);
+        if context.cancellation_token.is_cancelled() {
+            return Ok(CodexSessionTurnOutcome::Stopped);
+        }
+        let _ = context.app_tx.send(codex_session_event_message(
+            context.identity,
+            CodexSessionEvent::Progress(crate::agent_progress::Update::AnswerContinuation),
+        ));
+        let response = client
+            .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
+            .await
+            .map_err(|e| effort::failure(e, turn.model, codex_session_effort(&options)))?;
+        turn.turn_id = response
+            .pointer("/turn/id")
+            .and_then(Value::as_str)
+            .context("Codex answer continuation missing turn.id")?
+            .to_owned();
+        if let Some(evidence) = &mut context.evidence {
+            evidence.continue_with(&response, turn.thread_id);
+        }
+        set_codex_session_usage_context(usage_tracker, &response, &options);
+    }
+}
+
+enum CodexProviderEnd {
+    Stopped,
+    Complete(Option<String>),
+    Questions(Box<HarnessQuestionBatch>),
+}
+
+async fn read_codex_provider_turn(
+    client: &mut CodexPooledClient,
+    steer: &mut Option<mpsc::UnboundedReceiver<Steer>>,
+    context: &mut CodexSessionTurnContext<'_>,
+    log_writer: &mut CodexSessionLogWriter,
+    turn: &CodexProviderTurn<'_>,
+    usage_tracker: &mut CodexUsageTracker,
+) -> Result<CodexProviderEnd> {
+    let thread_id = turn.thread_id;
+    let turn_id = turn.turn_id.as_str();
+    let approval = &turn.approval;
+    let model = turn.model;
+    let mut questions = CodexAsyncQuestions::default();
+    let mut question_deadline = None;
     let mut progress_model = model.map(str::to_owned);
     let progress = |update| {
         let _ = context.app_tx.send(codex_session_event_message(
@@ -3579,7 +3686,7 @@ async fn wait_for_codex_session_turn(
         }
         if interrupt.is_some_and(|(_, deadline)| tokio::time::Instant::now() >= deadline) {
             client.evict();
-            return Ok(CodexSessionTurnOutcome::Stopped);
+            return Ok(CodexProviderEnd::Stopped);
         }
         let now = tokio::time::Instant::now();
         while let Some((&rpc, &(id, deadline))) = pending.first_key_value() {
@@ -3590,20 +3697,16 @@ async fn wait_for_codex_session_turn(
             context.delivery(id, Delivery::Unconfirmed).await?;
         }
         if turn_complete && pending.is_empty() {
-            let terminal_event = persist_codex_session_terminal_success(
-                &context,
-                log_writer,
-                usage_tracker.snapshot(),
-                usage_tracker.request_usage(),
-                proposal,
-            )?;
-            let _ = context.app_tx.send(codex_session_event_message(
-                context.identity,
-                terminal_event,
-            ));
-            return Ok(CodexSessionTurnOutcome::Finished);
+            return Ok(match questions.into_batch() {
+                Some(batch) => CodexProviderEnd::Questions(Box::new(batch)),
+                None => CodexProviderEnd::Complete(proposal),
+            });
+        }
+        if !turn_complete && question_deadline.is_some_and(|deadline| now >= deadline) {
+            bail!("Codex did not confirm the turn ended after asking a question");
         }
         while !turn_complete
+            && !questions.pending()
             && !context.cancellation_token.is_cancelled()
             && let Some(request) = steer.as_mut().and_then(|rx| rx.try_recv().ok())
         {
@@ -3627,7 +3730,7 @@ async fn wait_for_codex_session_turn(
         let message = tokio::select! {
             _ = context.cancellation_token.cancelled(), if context.ask.is_none() => {
                 let _ = client.turn_interrupt(thread_id, turn_id, Duration::from_secs(2)).await;
-                return Ok(CodexSessionTurnOutcome::Stopped);
+                return Ok(CodexProviderEnd::Stopped);
             }
             message = client.read_message(Duration::from_millis(250)) => match message {
                 Ok(message) => message,
@@ -3646,7 +3749,7 @@ async fn wait_for_codex_session_turn(
         };
         log_writer.write_raw_message(&message)?;
         if interrupt.is_some_and(|(id, _)| message.matches_response_id(id)) {
-            return Ok(CodexSessionTurnOutcome::Stopped);
+            return Ok(CodexProviderEnd::Stopped);
         }
         match message {
             CodexAppServerMessage::Notification { method, params, .. } => {
@@ -3659,8 +3762,25 @@ async fn wait_for_codex_session_turn(
                 {
                     continue;
                 }
+                if method == "turn/completed" && params["turn"]["id"] != turn_id {
+                    continue;
+                }
+                if !turn_complete {
+                    questions.observe(&method, &params, |_| {})?;
+                }
+                if !turn_complete
+                    && questions.pending()
+                    && question_deadline.is_none()
+                    && method != "turn/completed"
+                    && !context.cancellation_token.is_cancelled()
+                {
+                    client.begin_turn_interrupt(thread_id, turn_id).await?;
+                    question_deadline =
+                        Some(tokio::time::Instant::now() + CODEX_SESSION_METHOD_TIMEOUT);
+                }
                 reviews.observe(&method, &params);
-                if let Some(plan) = &mut plan
+                if !questions.pending()
+                    && let Some(plan) = &mut plan
                     && let Some(event) = stream.observe(plan, &method, &params, turn_id)
                 {
                     log_writer.write_semantic_event(&event)?;
@@ -3731,8 +3851,19 @@ async fn wait_for_codex_session_turn(
                         event,
                     );
                 }
+                // The dialog records the question and answer together. Ignore
+                // duplicate assistant output while the interrupt is in flight.
+                if questions.pending()
+                    && matches!(
+                        method.as_str(),
+                        "item/agentMessage/delta" | "item/plan/delta"
+                    )
+                {
+                    continue;
+                }
                 let completed = answer
                     .as_mut()
+                    .filter(|_| !questions.pending())
                     .and_then(|a| a.observe(&method, &params, turn_id));
                 if !(plan.is_some() && method == "item/plan/delta")
                     && let Some(event) = completed
@@ -3771,8 +3902,10 @@ async fn wait_for_codex_session_turn(
                                 .take()
                                 .map(|p| p.finish(turn, true))
                                 .filter(|s| !s.is_empty());
-                            ensure_codex_session_turn_succeeded(turn)
-                                .map_err(|error| effort::failure(error, model, requested))?;
+                            if question_deadline.is_none() || turn["status"] != "interrupted" {
+                                ensure_codex_session_turn_succeeded(turn)
+                                    .map_err(|error| effort::failure(error, model, requested))?;
+                            }
                             if let Some(note) = context
                                 .evidence
                                 .as_ref()
@@ -3804,6 +3937,7 @@ async fn wait_for_codex_session_turn(
                 id, method, params, ..
             } => {
                 if interrupt.is_some()
+                    || questions.pending()
                     || params.get("threadId").is_some_and(|id| id != thread_id)
                     || params.get("turnId").is_some_and(|id| id != turn_id)
                 {
@@ -3842,7 +3976,7 @@ async fn wait_for_codex_session_turn(
                 let paused = tokio::time::Instant::now();
                 let result = handle_codex_session_server_request(
                     client,
-                    &context,
+                    context,
                     log_writer,
                     &id,
                     &method,
@@ -4060,6 +4194,36 @@ async fn answer_codex_session_user_input_questions(
     params: &Value,
     usage: &CodexUsageTracker,
 ) -> Result<Value> {
+    let questions = codex_user_input_questions(params)?;
+    let mut answers = serde_json::Map::new();
+    for question in questions {
+        let question_id = codex_user_question_id(question)?;
+        let input = HarnessUserQuestion {
+            explain: Some(crate::user_questions::ExplainIdentity::codex(
+                question,
+                questions.len() > 1,
+            )),
+            question: codex_user_question_text(question),
+            options: codex_user_question_options(question),
+            kind: HarnessQuestionKind::CodexAppServerUserInput,
+        };
+        let answer_text =
+            record_codex_input(context, log_writer, usage, input, question_body(question)).await?;
+        answers.insert(question_id.to_owned(), json!({ "answers": [answer_text] }));
+    }
+    Ok(Value::Object(answers))
+}
+
+async fn record_codex_input(
+    context: &CodexSessionTurnContext<'_>,
+    log_writer: &mut CodexSessionLogWriter,
+    usage: &CodexUsageTracker,
+    mut input: HarnessUserQuestion,
+    body: &str,
+) -> Result<String> {
+    if context.cancellation_token.is_cancelled() {
+        bail!("Codex session canceled");
+    }
     let identity = context.identity;
     let mut resolved = context.options.harness_options.clone();
     usage.apply_question_selection(&mut resolved);
@@ -4074,50 +4238,39 @@ async fn answer_codex_session_user_input_questions(
         );
         Ok(())
     };
-    let questions = codex_user_input_questions(params)?;
-    let mut answers = serde_json::Map::new();
-    for question in questions {
-        if context.cancellation_token.is_cancelled() {
-            bail!("Codex session canceled");
-        }
-        let question_id = codex_user_question_id(question)?;
-        emit(crate::artifacts::TranscriptEvent::agent(format!(
-            "\n\n{}\n\n",
-            question_body(question)
-        )))?;
-        let options = codex_user_question_options(question);
-        let mut explain =
-            crate::user_questions::ExplainIdentity::codex(question, questions.len() > 1);
-        explain.origin = Some((context.base_dir.to_owned(), resolved.clone()));
-        let answer = ask_codex_session_question(
-            Some(explain),
-            identity,
-            codex_user_question_text(question),
-            options.clone(),
-            HarnessQuestionKind::CodexAppServerUserInput,
-            context.cancellation_token.clone(),
-            context.app_tx.clone(),
-        )
-        .await?;
-        let answer_text = codex_live_answer_text(&answer, &options);
-        let display = if secret_question(question) {
-            "[REDACTED]".into()
-        } else if answer
-            .notes
-            .as_deref()
-            .is_some_and(|n| !n.trim().is_empty())
-        {
-            answer_text.clone()
-        } else {
-            crate::user_questions::sanitized_user_question_option_label(&answer_text)
-        };
-        if let Some(marker) = codex_session_answer_marker_event(identity.turn_generation, &display)
-        {
-            emit(marker)?;
-        }
-        answers.insert(question_id.to_owned(), json!({ "answers": [answer_text] }));
+    emit(crate::artifacts::TranscriptEvent::agent(format!(
+        "\n\n{body}\n\n"
+    )))?;
+    let secret = input.explain.as_ref().is_some_and(|e| e.secret);
+    if let Some(explain) = &mut input.explain {
+        explain.origin = Some((context.base_dir.to_owned(), resolved));
     }
-    Ok(Value::Object(answers))
+    let answer = ask_codex_session_question(
+        input.explain,
+        identity,
+        input.question,
+        input.options.clone(),
+        input.kind,
+        context.cancellation_token.clone(),
+        context.app_tx.clone(),
+    )
+    .await?;
+    let answer_text = codex_live_answer_text(&answer, &input.options);
+    let display = if secret {
+        "[REDACTED]".into()
+    } else if answer
+        .notes
+        .as_deref()
+        .is_some_and(|n| !n.trim().is_empty())
+    {
+        answer_text.clone()
+    } else {
+        crate::user_questions::sanitized_user_question_option_label(&answer_text)
+    };
+    if let Some(marker) = codex_session_answer_marker_event(identity.turn_generation, &display) {
+        emit(marker)?;
+    }
+    Ok(answer_text)
 }
 
 async fn ask_codex_session_approval(
@@ -5331,6 +5484,32 @@ mod tests {
             saved.iter().map(|e| e.body().trim()).collect::<Vec<_>>(),
             ["First?", "Go", "Second?", "custom", "Secret?", "[REDACTED]"]
         );
+    }
+
+    #[test]
+    fn codex_async_sensitive_input_is_redacted_in_echoed_items() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("session.md"),
+            jsonl: root.join("session.jsonl"),
+        };
+        let mut writer = CodexSessionLogWriter::open(&paths).unwrap();
+        let input = "Answers\n[{\"answer\":\"private\"}]";
+        writer.sensitive_input = Some(serde_json::to_string(input).unwrap());
+        let params =
+            json!({"item":{"type":"userMessage","content":[{"type":"text","text":input}]}});
+        let method = "item/completed";
+        writer
+            .write_raw_message(&CodexAppServerMessage::Notification {
+                raw: json!({"method":method,"params":params}).to_string(),
+                method: method.to_owned(),
+                params,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(paths.jsonl).unwrap()).unwrap();
+        assert_eq!(saved["params"]["item"]["content"][0]["text"], "[REDACTED]");
     }
 
     #[test]

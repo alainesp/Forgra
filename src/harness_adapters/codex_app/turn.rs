@@ -13,8 +13,7 @@ use super::messages::{
 };
 use super::params::prompt_for_codex_app_server_log;
 use super::requests::{
-    AsyncQuestions, CodexServerRequestOutcome, answer_async_questions, handle_codex_server_request,
-    record_denial,
+    CodexServerRequestOutcome, answer_async_questions, handle_codex_server_request, record_denial,
 };
 use super::usage::{CodexUsageTracker, emit_usage_snapshot};
 use super::{codex_thread_start_params, codex_turn_input, codex_turn_start_params};
@@ -137,7 +136,7 @@ pub(super) async fn run_codex_app_server_turn(
             pending_read: None,
             pending_messages: VecDeque::new(),
             reviews: Default::default(),
-            questions: AsyncQuestions::default(),
+            questions: CodexAsyncQuestions::default(),
             question_interrupt: None,
         };
         let result = wait_for_codex_turn(&mut runtime).await;
@@ -355,7 +354,7 @@ struct CodexTurnRuntime<'a> {
     pending_read: Option<PendingThreadRead>,
     pending_messages: VecDeque<PendingCodexTurnMessage>,
     reviews: crate::codex_semantic::ReviewDecisions,
-    questions: AsyncQuestions,
+    questions: CodexAsyncQuestions,
     question_interrupt: Option<(u64, tokio::time::Instant)>,
 }
 
@@ -384,6 +383,7 @@ impl CodexTurnRuntime<'_> {
     fn take_questions(&mut self) -> Option<HarnessQuestionBatch> {
         let mut batch = std::mem::take(&mut self.questions).into_batch()?;
         for question in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
+            question.explain = question.explain.take().map(|e| e.workflow(self.request));
             if let Some((_, options)) = question.explain.as_mut().and_then(|e| e.origin.as_mut()) {
                 self.apply_question_selection(options);
             }
@@ -711,9 +711,12 @@ async fn handle_codex_turn_message(
                 &raw,
             )
             .await?;
-            runtime
-                .questions
-                .observe(runtime.request, &method, &params)?;
+            runtime.questions.observe(&method, &params, |item| {
+                emit_semantic_transcript_event(
+                    runtime.request,
+                    codex_request_transcript_event("request_user_input_async", item),
+                );
+            })?;
             if method == "turn/completed"
                 && let Some(turn) = params.get("turn")
             {

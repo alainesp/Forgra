@@ -41,9 +41,9 @@ pub(crate) use self::acp_workflow::{AmbiguousAcpPlan, LiveAcpPermissionRequired}
 pub(crate) use self::codex_app::CodexUsageTracker;
 pub(crate) use self::codex_approval::{codex_approval_command_display, codex_approval_decision};
 pub(crate) use self::codex_questions::{
-    codex_answer_text as codex_live_answer_text, codex_approval_answer_approved,
-    codex_approval_answer_text, codex_approval_options, codex_approval_question,
-    codex_approval_response_payload, codex_elicitation_response_payload,
+    CodexAsyncQuestions, codex_answer_text as codex_live_answer_text,
+    codex_approval_answer_approved, codex_approval_answer_text, codex_approval_options,
+    codex_approval_question, codex_approval_response_payload, codex_elicitation_response_payload,
     codex_harness_user_questions, codex_user_input_questions, codex_user_question_id,
     codex_user_question_options, codex_user_question_text,
 };

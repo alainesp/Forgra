@@ -1370,6 +1370,61 @@ async fn failed_resume_replaces_worker_and_interruption_preserves_final_watermar
 }
 
 #[tokio::test]
+async fn codex_async_ask_question_survives_completion_race_and_stays_read_only() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "First result");
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let tab = app.active_tab_id().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.submit_focused_codex_session_turn(codex_launch_options("async-ask-probe"), &tx);
+    let mut answered = false;
+    while codex_session_tab_ref(&app, tab).status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        if let Some(q) = &codex_session_tab_ref(&app, tab).pending_question {
+            assert!(!answered);
+            assert_eq!(q.question, "Which color?");
+            answered = true;
+            let answer = HarnessLiveAnswer {
+                selected_index: 1,
+                notes: None,
+                answer: json!({}),
+            };
+            app.answer_codex_session_user_question(tab, 1, answer, "Green")
+                .unwrap();
+        }
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert!(answered);
+    let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    let turns: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|l| l.contains("turn/start"))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(turns.len(), 2);
+    let params = &turns[1]["params"];
+    assert_eq!(params["approvalPolicy"], "never");
+    assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
+    assert!(params["input"].to_string().contains("Green"));
+    assert!(!params["input"].to_string().contains("First result"));
+    drop(app);
+    let mut reopened = test_app(root);
+    reopened.continue_ask(id);
+    let text = reopened
+        .focused_chat()
+        .unwrap()
+        .semantic_transcript
+        .iter()
+        .map(TranscriptEvent::body)
+        .collect::<String>();
+    for expected in ["Which color?", "Green", "Codex reply"] {
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+    }
+}
+
+#[tokio::test]
 async fn clarification_and_final_answer_survive_restart_for_both_providers() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
     for provider in [HarnessKind::Codex, HarnessKind::Antigravity] {

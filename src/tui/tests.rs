@@ -72593,6 +72593,117 @@ fn interactive_proposal_dialog_and_dispatch() {
 }
 
 #[tokio::test]
+async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    for cancel in [false, true] {
+        let (_tmp, root) = temp_git_root();
+        let mut app = test_app(root.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+        app.composer.set_prompt("probe-async".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        let tab_id = app.active_tab_id().unwrap();
+        let mut seen = Vec::new();
+        while app.focused_chat().unwrap().status.is_running() {
+            app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+            let tab = app.focused_chat().unwrap();
+            let Some(request) = &tab.pending_question else {
+                continue;
+            };
+            assert!(app.pending_user_question_dialog().is_some());
+            assert_eq!(request.kind, HarnessQuestionKind::CodexAppServerUserInput);
+            let generation = tab.active_turn_generation.unwrap();
+            assert_eq!(generation, 1);
+            seen.push(request.question.clone());
+            let (selected_index, notes) = match request.question.as_str() {
+                "Which scope?" => {
+                    assert!(request.options[0].recommended);
+                    assert_eq!(request.options[1].label, "Fix");
+                    assert_eq!(request.options[2].label, "None of the above");
+                    (1, None)
+                }
+                "Anything else?" => (0, Some("Include tests".to_owned())),
+                "Ship now?" => (0, None),
+                other => panic!("unexpected dialog {other}"),
+            };
+            assert!(seen.len() <= 3);
+            if cancel {
+                app.stop_codex_session_turn(tab_id);
+                continue;
+            }
+            app.answer_codex_session_user_question(
+                tab_id,
+                generation,
+                HarnessLiveAnswer {
+                    selected_index,
+                    notes,
+                    answer: json!({}),
+                },
+                "",
+            )
+            .unwrap();
+        }
+        let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        assert_eq!(requests.matches("turn/interrupt").count(), 1);
+        let turns: Vec<serde_json::Value> = requests
+            .lines()
+            .filter(|line| line.contains("turn/start"))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if cancel {
+            assert_eq!(seen, ["Which scope?"]);
+            assert_eq!(turns.len(), 1);
+            assert!(!app.plan_ready());
+            continue;
+        }
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert_eq!(seen, ["Which scope?", "Anything else?", "Ship now?"]);
+        assert!(app.plan_ready());
+        assert_eq!(turns.len(), 3);
+        for turn in &turns[1..] {
+            let params = &turn["params"];
+            for key in [
+                "threadId",
+                "sandboxPolicy",
+                "approvalPolicy",
+                "serviceTier",
+                "effort",
+                "collaborationMode",
+            ] {
+                assert_eq!(params[key], turns[0]["params"][key]);
+            }
+            assert!(!params["input"].to_string().contains("probe-async"));
+        }
+        assert!(
+            turns[1]["params"]["input"]
+                .to_string()
+                .contains("Include tests")
+        );
+        assert!(turns[1]["params"]["input"].to_string().contains("Fix"));
+        assert!(turns[2]["params"]["input"].to_string().contains("Yes"));
+        let transcript =
+            fs::read_to_string(&app.focused_chat().unwrap().markdown_log_path).unwrap();
+        for text in [
+            "Which scope?",
+            "Fix",
+            "Anything else?",
+            "Include tests",
+            "Ship now?",
+            "Yes",
+            "Ship it",
+        ] {
+            assert_eq!(transcript.matches(text).count(), 1, "{transcript}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn interactive_proposal_provider_round_trip() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
     for harness in

@@ -1,9 +1,109 @@
 use super::deps::*;
 use crate::codex_app_server::codex_permission_approval_result;
 use crate::harness_adapters::codex_approval_command_display;
-use crate::harness_adapters::types::{HarnessLiveAnswer, HarnessQuestionKind, HarnessUserQuestion};
+use crate::harness_adapters::types::{
+    HarnessLiveAnswer, HarnessQuestionBatch, HarnessQuestionKind, HarnessUserQuestion,
+};
 use crate::user_questions::{NONE_OF_THE_ABOVE_LABEL, USER_QUESTION_NOTES_DESCRIPTION};
 use serde_json::json;
+
+/// Scoped to the current thread and turn, after the stale-notification check.
+/// Codex repeats the same item at start, completion and in the turn summary.
+#[derive(Default)]
+pub(crate) struct CodexAsyncQuestions {
+    seen: std::collections::BTreeSet<String>,
+    questions: VecDeque<HarnessUserQuestion>,
+}
+
+impl CodexAsyncQuestions {
+    pub(crate) fn observe(
+        &mut self,
+        method: &str,
+        params: &Value,
+        mut on_item: impl FnMut(&Value),
+    ) -> Result<()> {
+        match method {
+            "item/started" | "item/completed" => {
+                if let Some(item) = crate::codex_semantic::codex_notification_item(params) {
+                    self.observe_item(item, &mut on_item)?;
+                }
+            }
+            "turn/completed" => {
+                for item in params["turn"]["items"].as_array().into_iter().flatten() {
+                    self.observe_item(item, &mut on_item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn observe_item(&mut self, item: &Value, on_item: &mut impl FnMut(&Value)) -> Result<()> {
+        let Some(questions) = crate::codex_semantic::codex_async_questions(item) else {
+            // Ordinary asynchronous assistant messages do not request input.
+            return Ok(());
+        };
+        let id = item["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Codex async question missing item id")?;
+        if !self.seen.insert(id.to_owned()) {
+            return Ok(());
+        }
+        for question in questions {
+            let title = question["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .context("Codex async question missing title")?;
+            let mut options = Vec::new();
+            for option in question["options"].as_array().into_iter().flatten() {
+                let label = option
+                    .as_str()
+                    .context("invalid Codex async question option")?;
+                options.push(UserQuestionOption {
+                    label: label.to_owned(),
+                    description: String::new(),
+                    recommended: options.is_empty(),
+                });
+            }
+            options.push(UserQuestionOption {
+                label: NONE_OF_THE_ABOVE_LABEL.to_owned(),
+                description: USER_QUESTION_NOTES_DESCRIPTION.to_owned(),
+                recommended: false,
+            });
+            self.questions.push_back(HarnessUserQuestion {
+                explain: Some(crate::user_questions::ExplainIdentity::codex(
+                    question,
+                    questions.len() > 1,
+                )),
+                question: title.to_owned(),
+                options,
+                kind: HarnessQuestionKind::CodexAppServerUserInput,
+            });
+        }
+        on_item(item);
+        Ok(())
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        !self.questions.is_empty()
+    }
+
+    pub(crate) fn into_batch(mut self) -> Option<HarnessQuestionBatch> {
+        if self.questions.len() > 1 {
+            for question in &mut self.questions {
+                if let Some(e) = &mut question.explain {
+                    e.batch = true;
+                }
+            }
+        }
+        Some(HarnessQuestionBatch {
+            first: self.questions.pop_front()?,
+            remaining: self.questions,
+        })
+    }
+}
 
 pub(crate) fn codex_harness_user_questions(
     params: &Value,

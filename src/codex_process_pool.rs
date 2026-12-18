@@ -1407,6 +1407,38 @@ fn main() {
                     stdout.flush().unwrap();
                     continue;
                 }
+                "turn/start" if line.contains("async-ask-probe") => {
+                    write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"ask-race\"}}");
+                    stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"turnId\":\"ask-race\",\"item\":{\"type\":\"agentMessage\",\"id\":\"async-ask\",\"delivery\":\"async\",\"text\":\"Which color?\",\"questions\":[{\"title\":\"Which color?\",\"options\":[\"Blue\",\"Green\"]}]}}}\n").unwrap();
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"ask-race\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"async-ask\",\"delivery\":\"async\",\"text\":\"Which color?\",\"questions\":[{\"title\":\"Which color?\",\"options\":[\"Blue\",\"Green\"]}]}]}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "turn/start" if line.contains("probe-async") => {
+                    write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"interview\"}}");
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"stale\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"stale\",\"delivery\":\"async\",\"phase\":\"final_answer\",\"text\":\"Which scope?\\n- Audit\\n- Fix\",\"questions\":[{\"title\":\"Which scope?\",\"options\":[\"Audit\",\"Fix\"]},{\"title\":\"Anything else?\"}]}]}}}\n").unwrap();
+                    stdout.write_all(b"{\"method\":\"item/started\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"interview\",\"item\":{\"type\":\"agentMessage\",\"id\":\"call_1\",\"delivery\":\"async\",\"phase\":\"final_answer\",\"text\":\"Which scope?\\n- Audit\\n- Fix\",\"questions\":[{\"title\":\"Which scope?\",\"options\":[\"Audit\",\"Fix\"]},{\"title\":\"Anything else?\"}]}}}\n").unwrap();
+                    stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"interview\",\"item\":{\"type\":\"agentMessage\",\"id\":\"call_1\",\"delivery\":\"async\",\"phase\":\"final_answer\",\"text\":\"Which scope?\\n- Audit\\n- Fix\",\"questions\":[{\"title\":\"Which scope?\",\"options\":[\"Audit\",\"Fix\"]},{\"title\":\"Anything else?\"}]}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "turn/interrupt" if line.contains("interview") => {
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"interview\",\"status\":\"interrupted\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"call_1\",\"delivery\":\"async\",\"phase\":\"final_answer\",\"text\":\"Which scope?\\n- Audit\\n- Fix\",\"questions\":[{\"title\":\"Which scope?\",\"options\":[\"Audit\",\"Fix\"]},{\"title\":\"Anything else?\"}]}]}}}\n").unwrap();
+                    "{}"
+                }
+                "turn/start" if line.contains("Which scope?") => {
+                    write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"followup\"}}");
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"followup\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"call_2\",\"delivery\":\"async\",\"questions\":[{\"title\":\"Ship now?\",\"options\":[\"Yes\",\"No\"]}]}]}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "turn/start" if line.contains("Ship now?") => {
+                    write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"done\"}}");
+                    stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"saved\",\"turnId\":\"done\",\"item\":{\"type\":\"plan\",\"text\":\"Ship it\"}}}\n").unwrap();
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"done\",\"status\":\"completed\",\"items\":[]}}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
                 "turn/interrupt" => {
                     stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":120,\"outputTokens\":8,\"cachedInputTokens\":0}}}}\n").unwrap();
                     "{}"

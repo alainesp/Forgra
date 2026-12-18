@@ -11,11 +11,16 @@ use sha2::{Digest, Sha256};
 use crate::git::GitRepo;
 use crate::workflows::types::HarnessKind;
 
-const PROJECT_SKILL_ROOTS: &[&str] = &[".agents/skills", ".gemini/antigravity-cli/skills"];
+const PROJECT_SKILL_ROOTS: &[&str] = &[
+    ".agents/skills",
+    ".gemini/antigravity-cli/skills",
+    ".opencode/skills",
+];
 const GLOBAL_SKILL_ROOTS: &[&str] = &[
     ".agents/skills",
     ".codex/skills",
     ".gemini/antigravity-cli/skills",
+    ".config/opencode/skills",
 ];
 const SKILL_FILE: &str = "SKILL.md";
 
@@ -214,6 +219,7 @@ pub fn skill_command_token(harness: HarnessKind, skill: &str) -> String {
     match harness.real_kind() {
         HarnessKind::Codex | HarnessKind::FakeCodex => format!("${skill}"),
         HarnessKind::Antigravity | HarnessKind::FakeAntigravity => format!("/{skill}"),
+        HarnessKind::OpenCode | HarnessKind::FakeOpenCode => format!("/{skill}"),
     }
 }
 
@@ -389,7 +395,7 @@ mod tests {
         let registry = SkillRegistry::discover_with_home(&project, Some(home)).unwrap();
         assert_eq!(
             registry.names().collect::<Vec<_>>(),
-            ["agy-skill", "grill-me"]
+            ["agy-skill", "grill-me", "open-skill"]
         );
         assert_eq!(registry.get("grill-me").unwrap().sources.len(), 2);
         assert!(registry.warnings().is_empty());

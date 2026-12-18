@@ -49,6 +49,17 @@ impl ReviewEffortContext {
                         .harness(harness)
                         .antigravity_selection(Some(label), None)
                         .0
+                } else if harness == HarnessKind::OpenCode {
+                    catalog
+                        .models_for_harness(harness)
+                        .into_iter()
+                        .find(|model| {
+                            model.value == label
+                                || model.display.as_deref() == Some(label)
+                                || model.value.eq_ignore_ascii_case(label)
+                        })
+                        .map(|model| model.value)
+                        .or_else(|| Some(label.to_owned()))
                 } else {
                     Some(label.to_owned())
                 }
@@ -85,11 +96,9 @@ impl ReviewEffortContext {
         let baseline = original
             .filter(|_| !pinned && original_model == model)
             .and_then(|i| {
-                i.requested_effort.clone().or_else(|| {
-                    (harness == HarnessKind::Antigravity)
-                        .then(|| i.actual_effort.clone())
-                        .flatten()
-                })
+                i.requested_effort
+                    .clone()
+                    .or_else(|| harness.is_acp().then(|| i.actual_effort.clone()).flatten())
             })
             .or_else(|| {
                 // Legacy executions have no invocation summaries. Keep the baseline

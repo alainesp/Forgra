@@ -1161,6 +1161,7 @@ fn interactive_slash_commands() -> Vec<SlashCommandMetadata> {
 fn interactive_harness_slash_ids(harness: InteractiveHarness) -> Vec<&'static str> {
     match harness {
         InteractiveHarness::Antigravity => vec![harness.id(), "agy"],
+        InteractiveHarness::OpenCode => vec![harness.id()],
         _ => vec![harness.id()],
     }
 }

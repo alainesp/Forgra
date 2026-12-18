@@ -192,14 +192,22 @@ fn collect_config_trust_warnings() -> Vec<String> {
     let Ok(Some(repo)) = GitRepo::discover(&cwd) else {
         return Vec::new();
     };
-    let mut warnings = load_validated_forgra_config(&repo.root)
-        .ok()
+    let config = load_validated_forgra_config(&repo.root).ok();
+    let mut warnings = config
+        .as_ref()
         .and_then(|config| {
-            evaluate_codex_trust(&repo.root, &config)
+            evaluate_codex_trust(&repo.root, config)
                 .map(|evaluation| evaluation.warnings)
                 .ok()
         })
         .unwrap_or_default();
+    if let Some(config) = &config {
+        warnings.extend(
+            crate::opencode_trust::evaluate_opencode_trust(&repo.root, config)
+                .map(|evaluation| evaluation.warnings)
+                .unwrap_or_default(),
+        );
+    }
     warnings.extend(collect_jira_host_trust_warnings(&repo.root));
     warnings
 }
@@ -234,13 +242,22 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
     }
     let name = harness.harness_id();
     let status = command_status(harness.command_name(), VERSION_ARGS);
+    let acp_available = status.version.is_some()
+        && command_status(harness.command_name(), &["acp", "--help"])
+            .version
+            .is_some();
+    let auth = match harness.real_kind() {
+        HarnessKind::OpenCode => {
+            "uses existing OpenCode authentication; run `opencode auth login` if needed"
+        }
+        _ => "managed by the harness CLI; Forgra only checks command availability",
+    };
     HarnessCapability {
         name: name.to_owned(),
-        available: status.version.is_some()
-            && command_status("agy", &["acp", "--help"]).version.is_some(),
+        available: acp_available,
         path: status.path,
         version: status.version,
-        auth: "managed by the harness CLI; Forgra only checks command availability".into(),
+        auth: auth.into(),
         adapter: harness_adapter_detail(harness)
             .expect("real harnesses have adapter metadata")
             .to_owned(),
@@ -294,7 +311,10 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Antigravity => Some(
             "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
         ),
-        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity => None,
+        HarnessKind::OpenCode => Some(
+            "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
+        ),
+        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => None,
     }
 }
 
@@ -472,6 +492,11 @@ mod tests {
                     "antigravity",
                     "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
                 ),
+                (
+                    HarnessKind::OpenCode,
+                    "opencode",
+                    "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
+                ),
             ]
         );
     }
@@ -586,7 +611,11 @@ mod tests {
 
     #[test]
     fn harness_adapter_detail_rejects_fake_harnesses() {
-        for harness in [HarnessKind::FakeCodex, HarnessKind::FakeAntigravity] {
+        for harness in [
+            HarnessKind::FakeCodex,
+            HarnessKind::FakeAntigravity,
+            HarnessKind::FakeOpenCode,
+        ] {
             assert_eq!(harness_adapter_detail(harness), None);
         }
     }

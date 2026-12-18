@@ -12,6 +12,7 @@ const IMPLEMENTATION_CONTENT: &str = "changed by fake harness\n";
 pub(super) fn run(mode: &str, harness: &str, args: &[String], record: &Path) -> Result<()> {
     match (mode, harness, args.first().map(String::as_str)) {
         ("integration", "agy", Some("acp")) => run_fake_acp(record),
+        ("integration", "opencode", Some("acp")) => run_fake_opencode_acp(record),
         ("identity", "codex", Some("--version")) if args.len() == 1 => {
             println!("codex-cli 0.0.0-redaction-test");
             Ok(())
@@ -43,6 +44,103 @@ fn response(root: &Path, schema: Option<&str>, plan: bool) -> Result<String> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionScenario {
+    Inspect,
+    PartialEdit,
+    ResolveConflict,
+    CommitMessage,
+}
+
+impl PermissionScenario {
+    fn from_prompt(prompt: &str, schema: Option<&str>, resumed: bool) -> Result<Option<Self>> {
+        Ok(match schema {
+            Some("ImplementationResult") if env::var_os("FORGRA_FAKE_ACP_PARTIAL").is_some() => {
+                if env::var("FORGRA_FAKE_ACP_PARTIAL").as_deref() != Ok("no-edit") {
+                    if resumed {
+                        anyhow::ensure!(
+                            fs::read_to_string(IMPLEMENTATION_FILE)? == IMPLEMENTATION_CONTENT,
+                            "partial edit was lost"
+                        );
+                    } else {
+                        fs::write(IMPLEMENTATION_FILE, IMPLEMENTATION_CONTENT)?;
+                    }
+                }
+                Some(Self::PartialEdit)
+            }
+            Some("ConflictResolutionResult") => Some(Self::ResolveConflict),
+            Some("CommitMessage") if env::var_os("FORGRA_FAKE_ACP_GIT_PERMISSION").is_some() => {
+                Some(Self::CommitMessage)
+            }
+            _ if prompt.contains("FORGRA_ACP_PERMISSION") => Some(Self::Inspect),
+            _ => None,
+        })
+    }
+
+    fn request(self, session: &str, update: impl Fn(Value)) {
+        let path = env::var("FORGRA_FAKE_ACP_READ_PATH").unwrap_or_else(|_| "README.md".into());
+        let mut edit = json!({"sessionUpdate":"tool_call","toolCallId":"write","kind":"edit",
+            "title":"Edit","status":"in_progress"});
+        let read = if session == "fixture-opencode" {
+            edit["rawInput"] = json!({"filePath":"result.txt"});
+            json!({"filePath":path})
+        } else {
+            json!({"path":path})
+        };
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"read","kind":"read",
+            "rawInput":read,"title":"Inspect","status":"in_progress"}),
+        );
+        update(edit);
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"write","status":"completed",
+            "content":[{"type":"diff","path":"result.txt","oldText":"old","newText":"new"}]}),
+        );
+        if self == Self::Inspect {
+            update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial answer\n"}}),
+            );
+        }
+        println!(
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":"permission-1","method":"session/request_permission",
+                "params":{"sessionId":session,"toolCall":{"toolCallId":"read"},
+                    "options":[
+                        {"optionId":"this-one","kind":"allow_once","name":"Allow once"},
+                        {"optionId":"deny","kind":"reject_once","name":"Deny"}
+                    ]}
+            })
+        );
+    }
+
+    fn answer(self, message: &Value) -> Result<String> {
+        let accepted = message.pointer("/result/outcome/optionId") == Some(&json!("this-one"));
+        Ok(match self {
+            Self::Inspect => "finished".to_owned(),
+            Self::ResolveConflict => {
+                anyhow::ensure!(accepted, "resolver permission declined");
+                fs::write(IMPLEMENTATION_FILE, "resolved fixture change\n")?;
+                anyhow::ensure!(
+                    std::process::Command::new("git")
+                        .args(["add", "--", IMPLEMENTATION_FILE])
+                        .status()?
+                        .success(),
+                    "staging fixture resolution"
+                );
+                json!({"resolved":true,"remaining_paths":[],"summary":"resolved fixture change","blocker":null}).to_string()
+            }
+            Self::PartialEdit => {
+                fake_json_value_for_schema(Some("ImplementationResult")).to_string()
+            }
+            Self::CommitMessage => {
+                anyhow::ensure!(accepted, "commit message permission declined");
+                fake_json_value_for_schema(Some("CommitMessage")).to_string()
+            }
+        })
+    }
+}
+
 fn run_fake_acp(record_path: &Path) -> Result<()> {
     let model = json!({"id":"model","category":"model","type":"select","currentValue":"Gemini 3.5 Flash","options":[{"name":"Gemini 3.5 Flash","value":"Gemini 3.5 Flash"}]});
     let thinking = json!({"id":"thought_level","category":"thought_level","type":"select","currentValue":"High","options":[{"name":"High","value":"High"},{"name":"Low","value":"Low"}]});
@@ -50,9 +148,7 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
     let mut pending = Value::Null;
     let mut resumed = false;
     let mut plan_mode = false;
-    let mut partial_edit = false;
-    let mut resolving_conflict = false;
-    let mut commit_message_permission = false;
+    let mut permission = None;
     let update = |u: Value| {
         println!(
             "{}",
@@ -121,48 +217,9 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
                     pending = id.clone();
                     continue;
                 }
-                partial_edit = schema.as_deref() == Some("ImplementationResult")
-                    && env::var_os("FORGRA_FAKE_ACP_PARTIAL").is_some();
-                resolving_conflict = schema.as_deref() == Some("ConflictResolutionResult");
-                commit_message_permission = schema.as_deref() == Some("CommitMessage")
-                    && env::var_os("FORGRA_FAKE_ACP_GIT_PERMISSION").is_some();
-                if partial_edit && env::var("FORGRA_FAKE_ACP_PARTIAL").as_deref() != Ok("no-edit") {
-                    if resumed {
-                        anyhow::ensure!(
-                            fs::read_to_string(IMPLEMENTATION_FILE)? == IMPLEMENTATION_CONTENT,
-                            "partial edit was lost"
-                        );
-                    } else {
-                        fs::write(IMPLEMENTATION_FILE, IMPLEMENTATION_CONTENT)?;
-                    }
-                }
-                if prompt.contains("FORGRA_ACP_PERMISSION")
-                    || partial_edit
-                    || resolving_conflict
-                    || commit_message_permission
-                {
-                    let path = env::var("FORGRA_FAKE_ACP_READ_PATH")
-                        .unwrap_or_else(|_| "README.md".into());
-                    update(
-                        json!({"sessionUpdate":"tool_call","toolCallId":"read","kind":"read",
-                        "rawInput":{"path":path},"title":"Inspect","status":"in_progress"}),
-                    );
-                    update(
-                        json!({"sessionUpdate":"tool_call","toolCallId":"write","kind":"edit",
-                        "title":"Edit","status":"in_progress"}),
-                    );
-                    update(
-                        json!({"sessionUpdate":"tool_call_update","toolCallId":"write","status":"completed","content":[{"type":"diff","path":"result.txt","oldText":"old","newText":"new"}]}),
-                    );
-                    if !partial_edit && !resolving_conflict && !commit_message_permission {
-                        update(
-                            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial answer\n"}}),
-                        );
-                    }
-                    println!(
-                        "{}",
-                        json!({"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"fixture-acp","toolCall":{"toolCallId":"read"},"options":[{"optionId":"this-one","kind":"allow_once","name":"Allow once"},{"optionId":"deny","kind":"reject_once","name":"Deny"}]}})
-                    );
+                permission = PermissionScenario::from_prompt(prompt, schema.as_deref(), resumed)?;
+                if let Some(scenario) = permission {
+                    scenario.request("fixture-acp", update);
                     pending = id.clone();
                     continue;
                 }
@@ -184,31 +241,9 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
                 continue;
             }
             None if id == "permission-1" => {
-                let text = if resolving_conflict {
-                    anyhow::ensure!(
-                        message.pointer("/result/outcome/optionId") == Some(&json!("this-one")),
-                        "resolver permission declined"
-                    );
-                    fs::write(IMPLEMENTATION_FILE, "resolved fixture change\n")?;
-                    anyhow::ensure!(
-                        std::process::Command::new("git")
-                            .args(["add", "--", IMPLEMENTATION_FILE])
-                            .status()?
-                            .success(),
-                        "staging fixture resolution"
-                    );
-                    json!({"resolved":true,"remaining_paths":[],"summary":"resolved fixture change","blocker":null}).to_string()
-                } else if partial_edit {
-                    fake_json_value_for_schema(Some("ImplementationResult")).to_string()
-                } else if commit_message_permission {
-                    anyhow::ensure!(
-                        message.pointer("/result/outcome/optionId") == Some(&json!("this-one")),
-                        "commit message permission declined"
-                    );
-                    fake_json_value_for_schema(Some("CommitMessage")).to_string()
-                } else {
-                    "finished".to_owned()
-                };
+                let text = permission
+                    .context("missing permission scenario")?
+                    .answer(&message)?;
                 update(
                     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
                 );
@@ -233,6 +268,294 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
                     json!({"jsonrpc":"2.0","id":pending,"result":{"stopReason":"end_turn"}})
                 );
                 continue;
+            }
+            _ => continue,
+        };
+        println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+fn opencode_default_state() -> Value {
+    json!({
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "effort": "default",
+        "mode": "build",
+        "cost": 0.0
+    })
+}
+
+fn opencode_settings(state: &Value) -> Value {
+    let model = state["model"]
+        .as_str()
+        .unwrap_or("opencode/deepseek-v4.1-flash-free");
+    let effort = state["effort"].as_str().unwrap_or("default");
+    let mode = state["mode"].as_str().unwrap_or("build");
+    let model_options = vec![
+        json!({"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}),
+        json!({"value":"opencode/fixture-model","name":"Fixture Model"}),
+        json!({"value":"acme/other-model","name":"Other Model"}),
+    ];
+    let effort_options = vec![
+        json!({"value":"default","name":"Default"}),
+        json!({"value":"low","name":"Low"}),
+        json!({"value":"medium","name":"Medium"}),
+        json!({"value":"high","name":"High"}),
+    ];
+    let mode_options = vec![
+        json!({"value":"build","name":"Build"}),
+        json!({"value":"plan","name":"Plan"}),
+        json!({"value":"forgra-readonly","name":"Forgra Read-only"}),
+    ];
+    json!({
+        "sessionId": "fixture-opencode",
+        "configOptions": [
+            {"id":"model","category":"model","type":"select","currentValue":model,"options":model_options},
+            {"id":"effort","category":"thought_level","type":"select","currentValue":effort,"options":effort_options},
+            {"id":"mode","category":"mode","type":"select","currentValue":mode,"options":mode_options}
+        ]
+    })
+}
+
+fn opencode_response_text(prompt: &str, schema: Option<&str>) -> Result<String> {
+    if schema.is_some() {
+        return response(Path::new("."), schema, false);
+    }
+    if prompt.contains("<proposed_plan>") {
+        return Ok("intro <proposed_plan>\n# OpenCode plan\n</proposed_plan>".into());
+    }
+    if prompt.contains("<forgra_plan>") {
+        return Ok("<forgra_plan>OpenCode ACP response</forgra_plan>".into());
+    }
+    Ok("OpenCode ACP response".into())
+}
+
+fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
+    let state_path = record_path.with_extension("opencode-session.json");
+    let load_state = || -> Value {
+        fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(opencode_default_state)
+    };
+    let save_state = |state: &Value| {
+        let _ = fs::write(&state_path, state.to_string());
+    };
+    let mut state = opencode_default_state();
+    let mut resumed = false;
+    enum WaitingFor {
+        Steering(String, Option<String>),
+        PlanAnswer,
+        Permission(PermissionScenario),
+    }
+    let mut pending = None;
+    let update = |u: Value| {
+        println!(
+            "{}",
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-opencode","update":u}})
+        );
+    };
+    let finish = |state: &mut Value, text: String| {
+        let total = state["cost"].as_f64().unwrap_or(0.0) + 0.20;
+        state["cost"] = json!(total);
+        save_state(state);
+        update(json!({
+            "sessionUpdate":"usage_update",
+            "used":420,
+            "size":1000,
+            "usage":{
+                "inputTokens":10,
+                "outputTokens":4,
+                "cachedReadTokens":2,
+                "cachedWriteTokens":1,
+                "model":state["model"]
+            },
+            "cost":{"currency":"USD","amount":total}
+        }));
+        update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+        );
+        json!({"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}})
+    };
+    let lines = std::io::stdin().lock().lines();
+    for line in lines {
+        let message: Value = serde_json::from_str(&line?)?;
+        let mut id = message["id"].clone();
+        let method = message["method"].as_str();
+        let result = match method {
+            Some("initialize") => json!({
+                "protocolVersion":1,
+                "agentCapabilities":{
+                    "loadSession":true,
+                    "sessionCapabilities":{"resume":{}},
+                    "promptCapabilities":{"image":true}
+                },
+                "_meta":{"steering":{"supported":true}}
+            }),
+            Some("session/new") => {
+                state = opencode_default_state();
+                save_state(&state);
+                resumed = false;
+                opencode_settings(&state)
+            }
+            Some("session/resume" | "session/load") => {
+                state = load_state();
+                resumed = true;
+                if method == Some("session/load") {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAY"}}),
+                    );
+                }
+                opencode_settings(&state)
+            }
+            Some("session/set_config_option") => {
+                let config_id = message["params"]["configId"].as_str().unwrap_or("");
+                let value = message["params"]["value"].clone();
+                match config_id {
+                    "model" => state["model"] = value,
+                    "effort" | "thought_level" => state["effort"] = value,
+                    "mode" => state["mode"] = value,
+                    _ => {}
+                }
+                save_state(&state);
+                opencode_settings(&state)
+            }
+            Some("session/set_mode") => {
+                state["mode"] = message["params"]["modeId"].clone();
+                save_state(&state);
+                opencode_settings(&state)
+            }
+            Some("session/prompt") => {
+                let prompt = message
+                    .pointer("/params/prompt/0/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut record = fs::OpenOptions::new().append(true).open(record_path)?;
+                super::record_invocation(
+                    &mut record,
+                    "opencode",
+                    &env::current_dir()?.display().to_string(),
+                    r#""acp-prompt""#,
+                    Some(prompt),
+                );
+                let schema = schema_title(prompt);
+                if prompt.contains("FORGRA_OPENCODE_WAIT_STEER") {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working\n"}}),
+                    );
+                    pending = Some((id, WaitingFor::Steering(prompt.to_owned(), schema)));
+                    continue;
+                }
+                if (prompt.contains("FORGRA_OPENCODE_PLAN_QUESTION")
+                    || prompt.contains("FORGRA_ACP_PLANNING_QUESTION"))
+                    && schema.is_none()
+                {
+                    println!(
+                        "{}",
+                        json!({
+                            "jsonrpc":"2.0", "id":"plan-question", "method":"elicitation/create",
+                            "params":{"sessionId":"fixture-opencode", "message":"Which file should the plan cover?",
+                                "requestedSchema":{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]}}
+                        })
+                    );
+                    std::io::stdout().flush()?;
+                    pending = Some((id, WaitingFor::PlanAnswer));
+                    continue;
+                }
+                let permission =
+                    PermissionScenario::from_prompt(prompt, schema.as_deref(), resumed)?;
+                if prompt.contains("FORGRA_OPENCODE_COMPACT") || prompt.trim() == "/compact" {
+                    update(json!({
+                        "sessionUpdate":"compaction_update",
+                        "status":"completed",
+                        "compactionId":"opencode-compact-1"
+                    }));
+                }
+                if let Some(scenario) = permission {
+                    scenario.request("fixture-opencode", update);
+                    std::io::stdout().flush()?;
+                    pending = Some((id, WaitingFor::Permission(scenario)));
+                    continue;
+                }
+                let output = opencode_response_text(prompt, schema.as_deref())?;
+                finish(&mut state, output)
+            }
+            Some("_session/steering") => {
+                let Some((prompt_id, WaitingFor::Steering(pending_prompt, pending_schema))) =
+                    &pending
+                else {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"no active turn to steer"}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                };
+                let steering_prompt = message
+                    .pointer("/params/prompt/0/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let outcome = env::var("FORGRA_FAKE_OPENCODE_STEER_OUTCOME")
+                    .unwrap_or_else(|_| "injected".to_owned());
+                if outcome == "decline" {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"no active turn to steer"}})
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
+                    );
+                }
+                std::io::stdout().flush()?;
+                if outcome == "injected" {
+                    let mut record = fs::OpenOptions::new().append(true).open(record_path)?;
+                    super::record_invocation(
+                        &mut record,
+                        "opencode",
+                        &env::current_dir()?.display().to_string(),
+                        r#""acp-steer""#,
+                        Some(steering_prompt),
+                    );
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("steered: {steering_prompt}\n")}}),
+                    );
+                }
+                let output = opencode_response_text(pending_prompt, pending_schema.as_deref())?;
+                id = prompt_id.clone();
+                pending = None;
+                finish(&mut state, output)
+            }
+            Some("session/cancel") => {
+                let Some((prompt_id, _)) = pending.take() else {
+                    continue;
+                };
+                id = prompt_id;
+                json!({"stopReason":"cancelled"})
+            }
+            None if id == "permission-1" => {
+                let Some((prompt_id, WaitingFor::Permission(scenario))) = pending.take() else {
+                    bail!("missing permission scenario");
+                };
+                id = prompt_id;
+                finish(&mut state, scenario.answer(&message)?)
+            }
+            None if id == "plan-question" => {
+                let Some((prompt_id, WaitingFor::PlanAnswer)) = pending.take() else {
+                    bail!("missing planning question");
+                };
+                id = prompt_id;
+                let file = message
+                    .pointer("/result/content/file")
+                    .or_else(|| message.pointer("/result/file"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("README.md");
+                finish(
+                    &mut state,
+                    format!("<forgra_plan>Plan for {file}</forgra_plan>"),
+                )
             }
             _ => continue,
         };

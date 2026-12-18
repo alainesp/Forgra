@@ -715,6 +715,7 @@ fn antigravity_model_chat(root: Utf8PathBuf) -> CodexSessionTab {
     let mut chat = codex_session_stub("AGY");
     chat.harness = InteractiveHarness::Antigravity;
     chat.acp_settings = Some(crate::acp::Session {
+        provider: Some(HarnessKind::Antigravity),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
         cwd: root,
@@ -728,6 +729,7 @@ fn antigravity_model_chat(root: Utf8PathBuf) -> CodexSessionTab {
         ]),
         commands: Default::default(),
         images: None,
+        writable_agent: None,
     });
     chat
 }

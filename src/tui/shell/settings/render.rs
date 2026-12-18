@@ -35,13 +35,18 @@ impl TuiApp {
         profile: &HarnessProfile,
     ) -> String {
         let label = settings_approval_label(profile);
-        if profile.harness == HarnessKind::Codex
-            && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
-            && self
+        let ignored = match profile.harness.real_kind() {
+            HarnessKind::Codex => self
                 .codex_trust_evaluation
                 .as_ref()
-                .is_some_and(|evaluation| evaluation.affects_role(role))
-        {
+                .is_some_and(|evaluation| evaluation.affects_role(role)),
+            HarnessKind::OpenCode => self
+                .opencode_trust_evaluation
+                .as_ref()
+                .is_some_and(|evaluation| evaluation.affects_role(role)),
+            _ => false,
+        };
+        if profile.approval_policy == Some(ApprovalPolicy::FullAccess) && ignored {
             return format!("{label} (ignored)");
         }
         label
@@ -106,10 +111,10 @@ impl TuiApp {
                 let profile = self
                     .effective_role_profile(info.role)
                     .for_display(&self.model_catalog);
-                let unspecified = if profile.harness.real_kind() == HarnessKind::Antigravity {
-                    "Auto"
-                } else {
-                    ""
+                let unspecified = match profile.harness.real_kind() {
+                    HarnessKind::Antigravity => "Auto",
+                    HarnessKind::OpenCode => "Default",
+                    _ => "",
                 };
                 let selected =
                     pane_focused && self.settings.selection == SettingsSelection::Role(index);
@@ -126,7 +131,12 @@ impl TuiApp {
                         self.palette,
                     ),
                     settings_cell(
-                        profile.effort.as_deref().unwrap_or(unspecified).to_owned(),
+                        profile
+                            .effort
+                            .as_deref()
+                            .filter(|effort| !is_default_acp_effort(profile.harness, effort))
+                            .unwrap_or(unspecified)
+                            .to_owned(),
                         selected && self.settings.selected_column == SettingsColumn::Effort,
                         self.palette,
                     ),

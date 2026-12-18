@@ -99,6 +99,10 @@ impl Resolution {
     }
 
     pub fn notice(&self, acp: bool) -> String {
+        self.notice_for_provider(acp, if acp { "Antigravity" } else { "Codex" })
+    }
+
+    pub fn notice_for_provider(&self, acp: bool, provider: &str) -> String {
         let mut text = format!(
             "Approval: {} ({}, {})",
             self.effective.display_label(),
@@ -111,7 +115,13 @@ impl Resolution {
             text.push_str(&format!(". {reason}"));
         }
         if self.effective == Policy::ProviderAuto {
-            text.push_str(if acp {". Warning: Antigravity may approve operations outside the workspace, including edits to other repositories."} else {". Warning: Codex may approve operations outside the workspace."});
+            if acp {
+                text.push_str(&format!(
+                    ". Warning: {provider} may approve operations outside the workspace, including edits to other repositories."
+                ));
+            } else {
+                text.push_str(". Warning: Codex may approve operations outside the workspace.");
+            }
         }
         text
     }

@@ -453,16 +453,24 @@ fn workflow(
     {
         *assistant = recent(None, &source.events, usize::MAX, &q.question);
     }
+    let harness = match q.question_kind {
+        Some(HarnessQuestionKind::AcpQuestion { .. }) => step
+            .latest_harness_invocation
+            .as_ref()
+            .map(|invocation| invocation.harness)
+            .or(step.harness)
+            .map(HarnessKind::real_kind)
+            .filter(|harness| harness.is_acp())
+            .unwrap_or(HarnessKind::Antigravity),
+        _ => HarnessKind::Codex,
+    };
     Ok(Source {
         index: step.attempts,
         cwd,
         options,
         mode: q.step_id.clone(),
         prompt: metadata.prompt,
-        harness: match q.question_kind {
-            Some(HarnessQuestionKind::AcpQuestion { .. }) => HarnessKind::Antigravity,
-            _ => HarnessKind::Codex,
-        },
+        harness,
     })
 }
 

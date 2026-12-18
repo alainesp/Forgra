@@ -1,3 +1,4 @@
+use super::Provider;
 use super::*;
 use crate::harness_adapters::{
     ApprovalPolicy, HarnessLiveAnswer, HarnessQuestionKind, codex_approval_decision,
@@ -94,13 +95,25 @@ impl FormSchema {
 }
 
 impl AcpDialog {
+    #[cfg(test)]
     pub(crate) fn new(
         msg: &Value,
         opts: &HarnessOptions,
         read_only: bool,
         cwd: &Utf8Path,
     ) -> Result<Option<Self>> {
+        Self::new_for(Provider::Antigravity, msg, opts, read_only, cwd)
+    }
+
+    pub(crate) fn new_for(
+        provider: Provider,
+        msg: &Value,
+        opts: &HarnessOptions,
+        read_only: bool,
+        cwd: &Utf8Path,
+    ) -> Result<Option<Self>> {
         let p = &msg["params"];
+        let label = provider.display_name();
         let (question, automatic) = match msg["method"].as_str() {
             Some("session/request_permission") => {
                 let choices = p["options"].as_array().map_or(&[][..], Vec::as_slice);
@@ -120,14 +133,21 @@ impl AcpDialog {
                     crate::log_redaction::redact_secrets(&serde_json::to_string_pretty(tool)?);
                 let question = HarnessUserQuestion {
                     explain: None,
-                    question: format!("Antigravity requests permission\n{action}"),
+                    question: format!("{label} requests permission\n{action}"),
                     kind: HarnessQuestionKind::AcpPermission,
                     options,
                 };
                 let automatic = if question.options.is_empty() {
                     Some(cancelled())
                 } else {
-                    permission_response(opts.codex_approval_policy(), choices, tool, read_only, cwd)
+                    permission_response(
+                        provider,
+                        opts.codex_approval_policy(),
+                        choices,
+                        tool,
+                        read_only,
+                        cwd,
+                    )
                 };
                 (question, automatic)
             }
@@ -136,9 +156,10 @@ impl AcpDialog {
             {
                 let schema = &p["requestedSchema"];
                 FormSchema::compile(schema)?;
+                let default_message = format!("{label} needs input");
                 let question = format!(
                     "{}\nSupply the form as JSON in the answer notes.\n{}",
-                    p["message"].as_str().unwrap_or("Antigravity needs input"),
+                    p["message"].as_str().unwrap_or(default_message.as_str()),
                     serde_json::to_string_pretty(schema)?
                 );
                 (
@@ -203,9 +224,7 @@ impl AcpDialog {
                 }
             }
         };
-        let message = self.params["message"]
-            .as_str()
-            .unwrap_or("Antigravity form");
+        let message = self.params["message"].as_str().unwrap_or("ACP form");
         let mut review_error = None::<String>;
         loop {
             let mut values = json!({});
@@ -638,6 +657,7 @@ fn same_path_in_cwd(cwd: &Utf8Path, left: &str, right: &str) -> bool {
 }
 
 fn permission_response(
+    provider: Provider,
     policy: ApprovalPolicy,
     choices: &[Value],
     tool: &Value,
@@ -652,6 +672,15 @@ fn permission_response(
             .map(selected)
     };
     let decline = || select("reject_once").unwrap_or_else(cancelled);
+    if provider == Provider::OpenCode
+        && read_only
+        && matches!(
+            tool["kind"].as_str(),
+            Some("edit" | "delete" | "move" | "execute")
+        )
+    {
+        return Some(decline());
+    }
     if policy == ApprovalPolicy::FullAccess {
         return Some(
             select("allow_once")
@@ -716,7 +745,7 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
         Some("edit") => {
             let path = action_input(
                 raw,
-                &["Path", "TargetFile", "AbsolutePath", "path"],
+                &["Path", "TargetFile", "AbsolutePath", "path", "filePath"],
                 same_path,
             )?;
             if tool["locations"].as_array().into_iter().flatten().any(|l| {

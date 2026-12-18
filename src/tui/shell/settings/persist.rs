@@ -56,21 +56,30 @@ impl TuiApp {
                 let profile_name = profile_name_for_role_or_default(&config, role);
                 // A model or effort edit must never acknowledge a newly expanded
                 // Full Access mapping. Only the approval picker grants trust.
-                let trust_result = if !approval_selected
-                    && saved.harness == HarnessKind::Codex
-                    && saved.approval_policy == Some(ApprovalPolicy::FullAccess)
-                {
+                let trust_result = (|| -> Result<()> {
+                    let lock_full_access = !approval_selected
+                        && saved.approval_policy == Some(ApprovalPolicy::FullAccess);
+                    if !(lock_full_access && saved.harness == HarnessKind::Codex) {
+                        sync_codex_profile_trust(&self.state_dir, &config, &profile_name)?;
+                    }
+                    if !(lock_full_access && saved.harness.real_kind() == HarnessKind::OpenCode) {
+                        crate::opencode_trust::sync_opencode_profile_trust(
+                            &self.state_dir,
+                            &config,
+                            &profile_name,
+                        )?;
+                    }
                     Ok(())
-                } else {
-                    sync_codex_profile_trust(&self.state_dir, &config, &profile_name)
-                };
+                })();
                 self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
+                self.opencode_trust_evaluation =
+                    crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
                 self.forgra_config = config;
                 match trust_result {
                     Ok(()) => {
                         let cleanup_warning = if self.owns_workspace() {
                             let queue_store = QueueStore::new(self.state_dir.clone());
-                            self.scrub_obsolete_queue_codex_trust_warnings(&queue_store)
+                            self.scrub_obsolete_queue_trust_warnings(&queue_store)
                         } else {
                             None
                         };
@@ -81,7 +90,8 @@ impl TuiApp {
                     Err(error) => {
                         self.status_message =
                             Some(format!("updated {} profile", role_id_label(role)));
-                        self.error_message = Some(format!("Codex trust update failed: {error:#}"));
+                        self.error_message =
+                            Some(format!("Harness trust update failed: {error:#}"));
                     }
                 }
                 self.harness_limits_refresh_due = true;
@@ -102,11 +112,25 @@ impl TuiApp {
                 &self.model_catalog,
                 profile.harness,
                 Some(role),
-                profile
-                    .model
-                    .filter(|_| profile.harness.real_kind() == HarnessKind::Antigravity),
+                profile.model.filter(|_| profile.harness.is_acp()),
             ),
         )
+    }
+
+    pub(in crate::tui) fn settings_model_entries_for_query(
+        &self,
+        role: HarnessRole,
+        query: &str,
+    ) -> Vec<PickerEntry> {
+        filter_picker_entries_for_query(self.settings_model_entries(role), query)
+    }
+
+    pub(in crate::tui) fn settings_effort_entries_for_query(
+        &self,
+        role: HarnessRole,
+        query: &str,
+    ) -> Vec<PickerEntry> {
+        filter_picker_entries_for_query(self.settings_effort_entries(role), query)
     }
 
     pub(in crate::tui) fn settings_effort_entries(&self, role: HarnessRole) -> Vec<PickerEntry> {

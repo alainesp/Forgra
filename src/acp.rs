@@ -1,12 +1,14 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 mod dialog;
 mod modes;
+pub(crate) mod provider;
 use crate::harness_adapters::{ApprovalPolicy, approval::Resolution};
 pub(crate) mod live_usage;
 mod usage;
 pub(crate) use dialog::{
     AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
 };
+use provider::Provider;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -20,7 +22,7 @@ use crate::artifacts::{
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination, configure_async_process_group};
 use crate::harness_adapters::{HarnessOptions, HarnessUserQuestion};
 use crate::harness_catalog::{
-    ANTIGRAVITY_DEFAULT_EFFORT, ANTIGRAVITY_DEFAULT_MODEL, HarnessCatalogEntry,
+    ANTIGRAVITY_DEFAULT_EFFORT, ANTIGRAVITY_DEFAULT_MODEL, HarnessCatalogEntry, HarnessModel,
     antigravity::{effort_name, model_choice},
     is_antigravity_default_model,
 };
@@ -32,13 +34,15 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::workflows::types::HarnessKind>,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub completed_compaction_ids: BTreeSet<String>,
@@ -51,6 +55,10 @@ pub(crate) struct Session {
     pub commands: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<bool>,
+    /// OpenCode primary agent saved before a read-only turn switched the
+    /// session to the temporary read-only agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_agent: Option<String>,
 }
 
 const REQUEST_TOKEN_PREFIX: &str = "Request ";
@@ -110,6 +118,13 @@ fn choice_matches(choice: &Value, matches: impl Fn(&str) -> bool) -> bool {
 }
 
 impl Session {
+    pub(crate) fn provider(&self) -> Provider {
+        Provider::from_harness(
+            self.provider
+                .unwrap_or(crate::workflows::types::HarnessKind::Antigravity),
+        )
+    }
+
     pub(crate) fn config_option(&self, category: &str) -> Option<&Value> {
         find_config_option(&self.config, category)
     }
@@ -132,6 +147,9 @@ impl Session {
 
     pub(crate) fn changes_model(&self, model: Option<&str>) -> bool {
         let Some(model) = model else { return false };
+        if self.provider() == Provider::OpenCode {
+            return self.current_value("model") != Some(model);
+        }
         let Some((id, label)) = self.current_choice("model") else {
             return true;
         };
@@ -162,6 +180,15 @@ impl Session {
     }
 
     pub(crate) fn current_model_selection(&self) -> (Option<String>, Option<String>) {
+        if self.provider() == Provider::OpenCode {
+            // OpenCode selections are persisted as the exact provider/model value.
+            let model = self.current_value("model").map(str::to_owned);
+            let effort = self
+                .current_value("thought_level")
+                .filter(|id| !id.eq_ignore_ascii_case("default"))
+                .map(str::to_owned);
+            return (model, effort);
+        }
         let model = self
             .current_choice("model")
             .map(|(id, label)| model_choice(id, label));
@@ -179,34 +206,50 @@ impl Session {
         &self,
         discovered: &HarnessCatalogEntry,
     ) -> Option<HarnessCatalogEntry> {
+        let provider = self.provider();
         let mut catalog = HarnessCatalogEntry::default();
         for (label, id) in self.select_option_entries("model")? {
-            catalog.add_antigravity_choice(&id, &label);
+            match provider {
+                Provider::Antigravity => catalog.add_antigravity_choice(&id, &label),
+                Provider::OpenCode => catalog.models.push(HarnessModel {
+                    display: Some(label),
+                    ..HarnessModel::plain(id)
+                }),
+            }
         }
         let (current, _) = self.current_model_selection();
         for model in &mut catalog.models {
             if !model.efforts.is_empty() {
                 continue;
             }
-            if Some(&model.value) == current.as_ref() {
-                model.efforts = self
-                    .select_option_entries("thought_level")
+            // ACP reports separate thought levels only for its current model.
+            model.efforts = if Some(&model.value) == current.as_ref() {
+                self.select_option_entries("thought_level")
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(name, id)| effort_name(&id, &name).to_owned())
-                    .collect();
+                    .filter_map(|(name, id)| match provider {
+                        Provider::Antigravity => Some(effort_name(&id, &name).to_owned()),
+                        Provider::OpenCode => (!id.eq_ignore_ascii_case("default")).then_some(id),
+                    })
+                    .collect()
             } else {
-                // ACP reports separate thought levels only for its current model.
-                model.efforts = discovered
-                    .antigravity_model_efforts(&model.value)
-                    .unwrap_or_default();
-            }
+                discovered
+                    .model_efforts(provider.harness_kind(), &model.value)
+                    .unwrap_or_default()
+            };
         }
-        for (id, label) in &discovered.antigravity_model_labels {
-            catalog
-                .antigravity_model_labels
-                .entry(id.clone())
-                .or_insert_with(|| label.clone());
+        match provider {
+            Provider::Antigravity => {
+                for (id, label) in &discovered.antigravity_model_labels {
+                    catalog
+                        .antigravity_model_labels
+                        .entry(id.clone())
+                        .or_insert_with(|| label.clone());
+                }
+            }
+            Provider::OpenCode => catalog
+                .fallback_efforts
+                .clone_from(&discovered.fallback_efforts),
         }
         Some(catalog)
     }
@@ -357,6 +400,12 @@ pub(crate) trait Host {
     fn provider_defaults(&self) -> bool {
         false
     }
+    fn provider(&self) -> Provider {
+        Provider::Antigravity
+    }
+    fn trust_root(&self) -> Option<Utf8PathBuf> {
+        None
+    }
 
     async fn delivery(&mut self, _id: uuid::Uuid, _state: Delivery) -> Result<()> {
         Ok(())
@@ -438,9 +487,11 @@ pub(crate) struct Outcome {
 struct OwnedProcess {
     child: Child,
     tree: AsyncProcessTree,
+    label: &'static str,
 }
 
 struct Connection<W = ChildStdin, R = ChildStdout> {
+    provider: Provider,
     process: Option<OwnedProcess>,
     input: W,
     lines: Lines<BufReader<R>>,
@@ -528,28 +579,29 @@ impl SetupUpdates {
 
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
-        let _ = self.tree.terminate(&mut self.child, "Antigravity ACP");
+        let _ = self.tree.terminate(&mut self.child, self.label);
     }
 }
 
+#[cfg(test)]
 pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'static str> {
-    let mut args = vec!["acp"];
-    if options.full_access_requested() {
-        args.push("--dangerously-skip-permissions");
-    } else if read_only || options.codex_approval_policy() == ApprovalPolicy::ProviderAuto {
-        args.push("--sandbox");
-    }
-    args
+    provider::antigravity_command_args(
+        options.full_access_requested(),
+        read_only || options.codex_approval_policy() == ApprovalPolicy::ProviderAuto,
+    )
 }
 
 impl Connection {
-    fn spawn(turn: &Turn<'_>) -> Result<Self> {
-        let mut command = Command::new(crate::commands::resolve_command("agy")?);
-        command.args(command_args(
-            turn.read_only || turn.approval.requested == ApprovalPolicy::ProviderAuto,
-            turn.options,
-        ));
+    fn spawn(turn: &Turn<'_>, host: &impl Host) -> Result<Self> {
+        let provider = host.provider();
+        let spec = provider::launch_spec(provider, turn, host.trust_root().as_deref())?;
+        let mut command =
+            crate::commands::background_harness_command(provider.harness_kind(), &spec.executable);
+        command.args(&spec.args);
         turn.environment.apply_to_tokio_command(&mut command);
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
         command
             .current_dir(turn.cwd)
             .kill_on_drop(true)
@@ -557,13 +609,19 @@ impl Connection {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
-        let mut child = command.spawn().context("starting agy acp")?;
-        let tree =
-            AsyncProcessTree::attach(&child, "Antigravity ACP", ProcessTermination::ProcessTree);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("starting {} acp", provider.command_name()))?;
+        let label = match provider {
+            Provider::Antigravity => "Antigravity ACP",
+            Provider::OpenCode => "OpenCode ACP",
+        };
+        let tree = AsyncProcessTree::attach(&child, label, ProcessTermination::ProcessTree);
         let input = child.stdin.take().context("opening ACP stdin")?;
         let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
         Ok(Self {
-            process: Some(OwnedProcess { child, tree }),
+            provider,
+            process: Some(OwnedProcess { child, tree, label }),
             input,
             lines,
             next_id: 0,
@@ -582,7 +640,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             self.input.flush().await
         })
         .await
-        .context("agy acp stopped reading requests")??;
+        .with_context(|| {
+            format!(
+                "{} acp stopped reading requests",
+                self.provider.command_name()
+            )
+        })??;
         Ok(())
     }
     async fn start(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -593,11 +656,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         Ok(id)
     }
     async fn read(&mut self) -> Result<Value> {
-        let line = self
-            .lines
-            .next_line()
-            .await?
-            .context("agy acp closed its connection")?;
+        let line = self.lines.next_line().await?.with_context(|| {
+            format!("{} acp closed its connection", self.provider.command_name())
+        })?;
         serde_json::from_str(&line).context("invalid ACP message")
     }
     async fn unsupported(&mut self, id: &Value) -> Result<()> {
@@ -626,7 +687,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             loop {
                 let msg = self.read().await?;
                 if msg.get("method").is_none() && msg["id"] == id {
-                    return response(&msg, method);
+                    return response(&msg, method, self.provider);
                 }
                 if msg.get("method").is_some() && msg.get("id").is_some() {
                     self.unsupported(&msg["id"]).await?;
@@ -641,7 +702,138 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             }
         })
         .await
-        .with_context(|| format!("agy acp timed out during {method}"))?
+        .with_context(|| {
+            format!(
+                "{} acp timed out during {method}",
+                self.provider.command_name()
+            )
+        })?
+    }
+
+    fn apply_config_update(
+        &mut self,
+        session: &mut Session,
+        updated: &Value,
+        mode_updates: &mut Vec<modes::ModeUpdate>,
+    ) -> bool {
+        let mut updates = self.setup.remove(&session.session_id).unwrap_or_default();
+        mode_updates.append(&mut updates.modes);
+        mode_updates.extend(modes::ModeUpdate::from_reply(updated));
+        updates.apply(session, updated)
+    }
+
+    #[cfg(test)]
+    async fn configure_opencode_session(
+        &mut self,
+        turn: &Turn<'_>,
+        session: &mut Session,
+        mode_updates: &mut Vec<modes::ModeUpdate>,
+    ) -> Result<bool> {
+        self.configure_opencode_selection(
+            turn.options.model.as_deref(),
+            turn.options.effort.as_deref(),
+            session,
+            mode_updates,
+        )
+        .await
+    }
+
+    async fn configure_opencode_selection(
+        &mut self,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+        session: &mut Session,
+        mode_updates: &mut Vec<modes::ModeUpdate>,
+    ) -> Result<bool> {
+        let mut changed = false;
+        // Changing the model replaces the advertised variants. Resolve each
+        // selection against the latest session and require confirmation.
+        for (category, label, requested) in [
+            ("model", "model", requested_model),
+            ("thought_level", "effort", requested_effort),
+        ] {
+            let requested = requested.map(str::trim).filter(|s| !s.is_empty());
+            let (option, chosen, selection) = if category == "model" {
+                let option = session
+                    .config_option(category)
+                    .context("OpenCode session does not advertise a model selector")?;
+                let offered = select_options(option);
+                let model = if let Some(requested) = requested {
+                    if offered
+                        .iter()
+                        .any(|choice| choice["value"].as_str() == Some(requested))
+                    {
+                        requested.to_owned()
+                    } else {
+                        let mut matches = offered.iter().copied().filter(|choice| {
+                            choice_matches(choice, |value| value.eq_ignore_ascii_case(requested))
+                        });
+                        match (matches.next(), matches.next()) {
+                            (Some(choice), None) => {
+                                choice["value"].as_str().unwrap_or(requested).to_owned()
+                            }
+                            _ => requested.to_owned(),
+                        }
+                    }
+                } else {
+                    option["currentValue"]
+                        .as_str()
+                        .filter(|model| !model.trim().is_empty())
+                        .context(
+                            "OpenCode session has no selected model; select one before submission",
+                        )?
+                        .to_owned()
+                };
+                ensure!(
+                    offered
+                        .iter()
+                        .any(|choice| choice["value"].as_str() == Some(model.as_str())),
+                    "OpenCode model '{model}' is unavailable. Offered models: {}",
+                    offered_choices(option)
+                );
+                (option, json!(model), format!("model '{model}'"))
+            } else {
+                let Some(effort) = requested else { continue };
+                let model = session.current_value("model").unwrap_or_default();
+                let option = session.config_option(category).with_context(|| {
+                    format!("OpenCode model '{model}' does not offer effort '{effort}'")
+                })?;
+                let choice = select_options(option).into_iter()
+                    .find(|choice| choice_matches(choice, |value| value.eq_ignore_ascii_case(effort)))
+                    .with_context(|| format!(
+                        "OpenCode model '{model}' does not offer effort '{effort}'. Offered variants: {}",
+                        offered_choices(option)
+                    ))?;
+                (
+                    option,
+                    choice["value"].clone(),
+                    format!("effort '{effort}' for model '{model}'"),
+                )
+            };
+            if option["currentValue"] == chosen {
+                continue;
+            }
+            let updated = self
+                .call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session.session_id,
+                        "configId": option["id"],
+                        "value": chosen,
+                    }),
+                )
+                .await
+                .with_context(|| format!("selecting OpenCode {selection}"))?;
+            changed |= self.apply_config_update(session, &updated, mode_updates);
+            let after = session.config_option(category).with_context(|| {
+                format!("OpenCode session omitted its {label} selector after selection")
+            })?;
+            ensure!(
+                after["currentValue"] == chosen,
+                "OpenCode did not confirm {selection} before submission"
+            );
+        }
+        Ok(changed)
     }
 
     async fn open(
@@ -649,6 +841,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         turn: &Turn<'_>,
         host: &mut impl Host,
     ) -> Result<(Session, bool, Resolution)> {
+        let provider = self.provider;
+        if provider == Provider::OpenCode && turn.read_only {
+            provider::validate_opencode_read_only(turn, host.trust_root().as_deref()).await?;
+        }
         let init = self
             .call(
                 "initialize",
@@ -662,7 +858,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 }),
             )
             .await?;
-        ensure!(init["protocolVersion"] == 1, "agy must support ACP v1");
+        ensure!(
+            init["protocolVersion"] == 1,
+            "{} must support ACP v1",
+            provider.command_name()
+        );
         let caps = &init["agentCapabilities"];
         let mut params = json!({"cwd":turn.cwd,"mcpServers":[]});
         let mut prior = turn
@@ -672,6 +872,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .transpose()?;
         let new_session = prior.is_none();
         let (id, config) = if let Some(prior) = &prior {
+            ensure!(
+                prior.provider() == provider,
+                "{} ACP session belongs to a {} provider; start a fresh session in the same workspace",
+                provider.display_name(),
+                prior.provider().display_name()
+            );
             ensure!(
                 prior.cwd == turn.cwd,
                 "ACP session belongs to {}; retry explicitly in the restored workspace",
@@ -686,7 +892,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             } else if caps["loadSession"] == true {
                 "session/load"
             } else {
-                bail!("agy cannot reopen the saved ACP session")
+                bail!(
+                    "{} cannot reopen the saved ACP session",
+                    provider.command_name()
+                )
             };
             let config = self.call(method, params).await.with_context(|| {
                 format!(
@@ -698,11 +907,13 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 config["sessionId"]
                     .as_str()
                     .is_none_or(|id| id == prior.session_id),
-                "agy reopened a different session"
+                "{} reopened a different session",
+                provider.command_name()
             );
             ensure!(
                 config.get("cwd").is_none_or(|cwd| cwd == turn.cwd.as_str()),
-                "agy reopened a different workspace"
+                "{} reopened a different workspace",
+                provider.command_name()
             );
             (prior.session_id.clone(), config)
         } else {
@@ -710,7 +921,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             let id = config["sessionId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .context("agy omitted its session ID")?
+                .with_context(|| format!("{} omitted its session ID", provider.command_name()))?
                 .to_owned();
             (id, config)
         };
@@ -722,6 +933,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let mut opening = self.setup.remove(&id).unwrap_or_default();
         let mut mode_updates = std::mem::take(&mut opening.modes);
         let mut session = Session {
+            provider: Some(provider.harness_kind()),
             last_session_usd: prior.as_ref().map_or(Some(0.0), |s| s.last_session_usd),
             completed_compaction_ids: prior
                 .as_mut()
@@ -732,80 +944,83 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             images: Some(images),
             commands: Value::Null,
             config: Value::Null,
+            writable_agent: prior.as_ref().and_then(|s| s.writable_agent.clone()),
         };
         opening.apply(&mut session, &config);
         // Retain the recovery file immediately, but publish only the configured session.
         if new_session && let Some(path) = turn.session_file {
             write_json(path, &session)?;
         }
-        let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
-        let saved_effort = prior
-            .as_ref()
-            .filter(|s| !s.changes_model(turn.options.model.as_deref()))
-            .and_then(|s| {
-                s.current_choice("model")
-                    .and_then(|(id, name)| model_choice(id, name).1)
-                    .or_else(|| s.current_value("thought_level"))
-            });
         let mut config_changed = false;
-        let mut prefer_neon_high = false;
-        let (model, effort) = session.provider_model_selection(
-            turn.options.model.as_deref().or(saved_model),
-            turn.options.effort.as_deref().or(saved_effort),
-            new_session && !host.provider_defaults(),
-        )?;
-        for (category, explicit) in [
-            ("model", model.as_deref()),
-            ("thought_level", effort.as_deref()),
-        ] {
-            let preference = match category {
-                "thought_level" if prefer_neon_high => Some(ANTIGRAVITY_DEFAULT_EFFORT),
-                _ => None,
-            };
-            let Some(value) = explicit.or(preference) else {
-                continue;
-            };
-            let updated = if let Some(option) = session.config_option(category) {
-                let choices = select_options(option);
-                let chosen = choices
-                    .iter()
-                    .copied()
-                    .find(|choice| choice["value"] == value)
-                    .or_else(|| {
-                        choices.iter().copied().find(|choice| {
-                            choice_matches(choice, |name| name.eq_ignore_ascii_case(value))
-                        })
-                    });
-                let Some(chosen) = chosen else {
-                    if explicit.is_none() {
+        if provider != Provider::OpenCode {
+            let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
+            let saved_effort = prior
+                .as_ref()
+                .filter(|s| !s.changes_model(turn.options.model.as_deref()))
+                .and_then(|s| {
+                    s.current_choice("model")
+                        .and_then(|(id, name)| model_choice(id, name).1)
+                        .or_else(|| s.current_value("thought_level"))
+                });
+            let mut prefer_neon_high = false;
+            let (model, effort) = session.provider_model_selection(
+                turn.options.model.as_deref().or(saved_model),
+                turn.options.effort.as_deref().or(saved_effort),
+                new_session && !host.provider_defaults(),
+            )?;
+            for (category, explicit) in [
+                ("model", model.as_deref()),
+                ("thought_level", effort.as_deref()),
+            ] {
+                let preference = match category {
+                    "thought_level" if prefer_neon_high => Some(ANTIGRAVITY_DEFAULT_EFFORT),
+                    _ => None,
+                };
+                let Some(value) = explicit.or(preference) else {
+                    continue;
+                };
+                let updated = if let Some(option) = session.config_option(category) {
+                    let choices = select_options(option);
+                    let chosen = choices
+                        .iter()
+                        .copied()
+                        .find(|choice| choice["value"] == value)
+                        .or_else(|| {
+                            choices.iter().copied().find(|choice| {
+                                choice_matches(choice, |name| name.eq_ignore_ascii_case(value))
+                            })
+                        });
+                    let Some(chosen) = chosen else {
+                        if explicit.is_none() {
+                            continue;
+                        }
+                        bail!(
+                            "ACP {category} selection '{value}' is unavailable. Offered choices: {}",
+                            option["options"]
+                        );
+                    };
+                    if category == "model" {
+                        let id = chosen["value"].as_str().unwrap_or_default();
+                        let (name, variant) =
+                            model_choice(id, chosen["name"].as_str().unwrap_or(id));
+                        prefer_neon_high = new_session
+                            && variant.is_none()
+                            && (is_antigravity_default_model(name)
+                                || is_antigravity_default_model(id));
+                    }
+                    if chosen["value"] == option["currentValue"] {
                         continue;
                     }
-                    bail!(
-                        "ACP {category} selection '{value}' is unavailable. Offered choices: {}",
-                        option["options"]
-                    );
-                };
-                if category == "model" {
-                    let id = chosen["value"].as_str().unwrap_or_default();
-                    let (name, variant) = model_choice(id, chosen["name"].as_str().unwrap_or(id));
-                    prefer_neon_high = new_session
-                        && variant.is_none()
-                        && (is_antigravity_default_model(name) || is_antigravity_default_model(id));
-                }
-                if chosen["value"] == option["currentValue"] {
+                    let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
+                    self.call("session/set_config_option", selection).await?
+                } else if explicit.is_some() {
+                    bail!("ACP session does not offer {category} '{value}'");
+                } else {
                     continue;
-                }
-                let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
-                self.call("session/set_config_option", selection).await?
-            } else if explicit.is_some() {
-                bail!("ACP session does not offer {category} '{value}'");
-            } else {
-                continue;
-            };
-            let mut updates = self.setup.remove(&session.session_id).unwrap_or_default();
-            mode_updates.append(&mut updates.modes);
-            mode_updates.extend(modes::ModeUpdate::from_reply(&updated));
-            config_changed |= updates.apply(&mut session, &updated);
+                };
+                config_changed |=
+                    self.apply_config_update(&mut session, &updated, &mut mode_updates);
+            }
         }
         // ACP may advertise commands immediately after the resume response.
         if host.is_compaction() && session.commands.is_null() {
@@ -827,15 +1042,58 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 }
             }
         }
+        let opencode_selection = (provider == Provider::OpenCode).then(|| {
+            let model = turn
+                .options
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned)
+                .or_else(|| session.current_value("model").map(str::to_owned));
+            let effort = turn
+                .options
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    session
+                        .config_option("thought_level")
+                        .and_then(|_| session.current_value("thought_level"))
+                        .map(str::to_owned)
+                });
+            (model, effort)
+        });
         let approval = self
             .configure_mode(turn, &mut session, &config, &mode_updates)
             .await?;
+        if let Some((model, effort)) = opencode_selection {
+            // Agent selection can replace the advertised model and variant.
+            // Resolve and confirm them only after the final agent is selected.
+            config_changed |= self
+                .configure_opencode_selection(
+                    model.as_deref(),
+                    effort.as_deref(),
+                    &mut session,
+                    &mut mode_updates,
+                )
+                .await?;
+        }
         host.approval(&approval)?;
+        if provider == Provider::OpenCode && !turn.read_only {
+            host.event(TranscriptEvent::tool_output(
+                Some("approval".into()),
+                Some("opencode".into()),
+                "Warning: OpenCode uses its configured primary agent and local permissions. Locally allowed actions can bypass Forgra approval dialogs.".to_owned(),
+            ))?;
+        }
         if approval.requested == ApprovalPolicy::ProviderAuto {
             host.event(TranscriptEvent::tool_output(
                 Some("approval".into()),
-                Some("agy".into()),
-                approval.notice(true),
+                Some(provider.command_name().into()),
+                approval.notice_for_provider(true, provider.display_name()),
             ))?;
         }
         if config_changed || !new_session || session.config_option("mode").is_some() {
@@ -847,13 +1105,46 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
     }
 }
 
-fn response(msg: &Value, method: &str) -> Result<Value> {
+fn offered_choices(option: &Value) -> String {
+    let values = select_options(option)
+        .into_iter()
+        .filter_map(|choice| {
+            choice["value"]
+                .as_str()
+                .map(|value| match choice["name"].as_str() {
+                    Some(name) if name != value => format!("{value} ({name})"),
+                    _ => value.to_owned(),
+                })
+        })
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        "none".to_owned()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
     if let Some(error) = msg.get("error") {
-        if error["code"] == -32000 {
-            bail!("Antigravity authentication required. Sign in using agy acp --login");
+        let message = error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if error["code"] == -32000 || message.contains("authentication required") {
+            match provider {
+                Provider::Antigravity => {
+                    bail!("Antigravity authentication required. Sign in using agy acp --login");
+                }
+                Provider::OpenCode => {
+                    bail!(
+                        "OpenCode authentication required. Run `opencode auth login` in the terminal"
+                    );
+                }
+            }
         }
         bail!(
-            "agy {method}: {}",
+            "{} {method}: {}",
+            provider.command_name(),
             crate::log_redaction::redact_secrets(&error.to_string())
         );
     }
@@ -884,7 +1175,7 @@ pub(crate) struct Prepared {
 }
 
 pub(crate) async fn prepare(turn: Turn<'_>, host: &mut impl Host) -> Result<Box<Prepared>> {
-    let mut client = Connection::spawn(&turn)?;
+    let mut client = Connection::spawn(&turn, host)?;
     let opened = client.open(&turn, host).await?;
     Ok(Box::new(Prepared { client, opened }))
 }
@@ -905,7 +1196,7 @@ pub(crate) async fn run_prepared(
 ) -> Result<Outcome> {
     let (mut client, opened) = match prepared {
         Some(prepared) => (prepared.client, Some(prepared.opened)),
-        None => (Connection::spawn(&turn)?, None),
+        None => (Connection::spawn(&turn, host)?, None),
     };
     let result = run_connected_with_session(&mut client, turn, host, timeout, opened).await;
     let _ = client.input.shutdown().await;
@@ -966,13 +1257,14 @@ async fn run_connected_with_session<
     opened: Option<(Session, bool, Resolution)>,
 ) -> Result<Outcome> {
     let mut pending_text = String::new();
+    let provider = host.provider();
     let prompt = run_prompt(client, turn, &mut pending_text, host, opened);
     let result = if timeout.is_zero() {
         prompt.await
     } else {
         tokio::time::timeout(timeout, prompt)
             .await
-            .context("Antigravity ACP step timed out")
+            .with_context(|| format!("{} ACP step timed out", provider.display_name()))
             .and_then(|r| r)
     };
     flush_agent_text(host, &mut pending_text)?;
@@ -1027,9 +1319,10 @@ async fn handle_compaction(
         return Ok(());
     }
     if host.is_compaction() && update["sessionUpdate"] == "compaction_update" {
+        let provider = host.provider().display_name();
         match update["status"].as_str() {
-            Some("failed") => bail!("Antigravity compaction failed"),
-            Some("cancelled" | "canceled") => bail!("Antigravity compaction cancelled"),
+            Some("failed") => bail!("{provider} compaction failed"),
+            Some("cancelled" | "canceled") => bail!("{provider} compaction cancelled"),
             _ => {}
         }
     }
@@ -1057,6 +1350,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     host: &mut impl Host,
     opened: Option<(Session, bool, Resolution)>,
 ) -> Result<Outcome> {
+    let provider = client.provider;
     let token = turn.cancellation.clone();
     let (mut session, image_cap, approval) = tokio::select! {
         biased;
@@ -1107,12 +1401,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         .map(str::to_owned);
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut steers = BTreeMap::new();
+    let mut steering_requests = BTreeMap::new();
     let mut idle_recoveries = 0;
     let idle_timeout = host.idle_timeout();
     let mut last_activity = tokio::time::Instant::now();
     loop {
         // Once the last RPC completes, late submissions belong to the TUI queue.
-        let finished = outstanding_prompts.is_empty() && pending.is_none() && dialogs.is_empty();
+        let finished = outstanding_prompts.is_empty()
+            && steering_requests.is_empty()
+            && pending.is_none()
+            && dialogs.is_empty();
         if finished {
             flush_agent_text(host, pending_text)?;
             result.usage.tool_calls = calls.len() as u64;
@@ -1159,7 +1457,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 },
             _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && idle_deadline.is_some() && pending.is_none() => {
                 if result.approval.as_ref().is_some_and(|a| a.review_blocked) {
-                    bail!("Antigravity permission declined. Inspect the transcript before continuing");
+                    bail!(
+                        "{} permission declined. Inspect the transcript before continuing",
+                        provider.display_name()
+                    );
                 }
                 let continuation = host.recover_idle(idle_recoveries)?;
                 idle_recoveries += 1;
@@ -1180,6 +1481,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 invalidate_balance(&turn, host, &mut session)?;
                 if let Some(id) = submission {
                     host.delivery(id, Delivery::Dispatched).await?;
+                }
+                if kind == PromptKind::Steer && provider == Provider::OpenCode {
+                    let Some(submission) = submission else {
+                        bail!("missing ACP steering submission")
+                    };
+                    let params = json!({"sessionId":session.session_id,"prompt":blocks});
+                    let id = client.start("_session/steering", params).await?;
+                    steering_requests.insert(id, submission);
+                    continue;
                 }
                 let params = json!({"sessionId":session.session_id,"prompt":blocks});
                 let id = client.start("session/prompt", params).await?;
@@ -1204,7 +1514,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             TurnEvent::Cancel => {
                 let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                while !outstanding_prompts.is_empty()
+                while (!outstanding_prompts.is_empty() || !steering_requests.is_empty())
                     && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
                 {
                     handle_compaction(
@@ -1221,6 +1531,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if message.get("method").is_none()
                         && let Some(id) = message["id"].as_u64()
                     {
+                        if let Some(submission) = steering_requests.remove(&id) {
+                            let state = if message["error"].is_object() {
+                                Delivery::rejection(&message["error"])
+                            } else {
+                                Delivery::Unconfirmed
+                            };
+                            host.delivery(submission, state).await?;
+                        }
                         outstanding_prompts.remove(&id);
                     }
                     usage
@@ -1257,6 +1575,32 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 usage.observe_message(&msg, &outstanding_prompts, &session);
                 let Some(method) = msg["method"].as_str() else {
                     if let Some(reply_id) = msg["id"].as_u64()
+                        && let Some(submission) = steering_requests.remove(&reply_id)
+                    {
+                        if msg["error"].is_object() {
+                            let state = Delivery::rejection(&msg["error"]);
+                            host.delivery(submission, state).await?;
+                            if state == Delivery::Queued {
+                                host.event(TranscriptEvent::tool_output(
+                                    Some("acp/steer".into()),
+                                    Some("Steer".into()),
+                                    format!(
+                                        "Steering input was declined: {}",
+                                        response(&msg, "_session/steering", provider).unwrap_err()
+                                    ),
+                                ))?;
+                            }
+                        } else {
+                            let state = match msg["result"]["outcome"].as_str() {
+                                Some("injected") => Delivery::Accepted,
+                                Some("promptRequired") => Delivery::Queued,
+                                _ => Delivery::Unconfirmed,
+                            };
+                            host.delivery(submission, state).await?;
+                        }
+                        continue;
+                    }
+                    if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
                         let state = if msg["error"].is_object() {
@@ -1271,7 +1615,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         } else if kind == PromptKind::Primary {
                             host.primary_response(state).await?;
                         }
-                        let done = match response(&msg, "session/prompt") {
+                        let done = match response(&msg, "session/prompt", provider) {
                             Err(error) if kind == PromptKind::Steer => {
                                 usage
                                     .publish(&mut result, &turn, &mut session, host)
@@ -1325,7 +1669,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             usage.observe_tool(tool, &outstanding_prompts, id, tool);
                         }
                     }
-                    match AcpDialog::new(&msg, &dialog_options, turn.read_only, turn.cwd) {
+                    match AcpDialog::new_for(
+                        provider,
+                        &msg,
+                        &dialog_options,
+                        turn.read_only,
+                        turn.cwd,
+                    ) {
                         Ok(Some(dialog)) => {
                             if let Some(value) = host.immediate_answer(&dialog)? {
                                 client
@@ -1355,7 +1705,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(mode) = modes::reported_mode(u) {
                         ensure!(
                             mode == approval.provider_setting.as_str(),
-                            "Antigravity changed permission mode during the turn. Inspect saved work before continuing"
+                            "{} changed permission mode during the turn. Inspect saved work before continuing",
+                            provider.display_name()
                         );
                     }
                     if current {

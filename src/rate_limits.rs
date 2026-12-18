@@ -146,14 +146,16 @@ pub(crate) async fn read_provider_rate_limit(
 
     match request.harness.real_kind() {
         HarnessKind::Codex => read_codex_provider_rate_limit(request).await,
-        HarnessKind::Antigravity => ProviderRateLimitCheck::Unknown {
+        HarnessKind::Antigravity | HarnessKind::OpenCode => ProviderRateLimitCheck::Unknown {
             provider: request.harness,
             reason: "no verified non-interactive rate-limit reader".to_owned(),
         },
-        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity => ProviderRateLimitCheck::Unknown {
-            provider: request.harness,
-            reason: "fake harness".to_owned(),
-        },
+        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => {
+            ProviderRateLimitCheck::Unknown {
+                provider: request.harness,
+                reason: "fake harness".to_owned(),
+            }
+        }
     }
 }
 

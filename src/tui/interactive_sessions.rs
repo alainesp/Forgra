@@ -315,7 +315,7 @@ impl InteractiveSessionRecord {
         let now = OffsetDateTime::now_utc();
         Self {
             ask: None,
-            acp: (harness == InteractiveHarness::Antigravity).then_some(true),
+            acp: harness.is_acp().then_some(true),
             empty_review: false,
             composer_settings: None,
             linked_session: None,
@@ -700,7 +700,7 @@ fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord>
             crate::artifacts::UnsupportedRecord(format!("{path}: session ID mismatch")).into(),
         );
     }
-    if record.acp != (record.harness == InteractiveHarness::Antigravity).then_some(true) {
+    if record.acp != record.harness.is_acp().then_some(true) {
         return Err(crate::artifacts::UnsupportedRecord(format!(
             "{path}: invalid acp marker for {}",
             record.harness.id()
@@ -1716,6 +1716,7 @@ mod tests {
         let chat_path = interactive_session_metadata_path(&root, chat_id);
         let mut legacy_chat = serde_json::to_value(&chat).unwrap();
         legacy_chat["harness"] = serde_json::json!("opencode");
+        legacy_chat.as_object_mut().unwrap().remove("acp");
         legacy_chat["id"] = serde_json::json!(chat_id);
         legacy_chat["transcript_path"] = serde_json::json!(transcript);
         crate::artifacts::write_json(&chat_path, &legacy_chat).unwrap();

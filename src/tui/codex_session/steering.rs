@@ -168,7 +168,7 @@ impl TuiApp {
             );
             restrict_ask(&mut launch.harness_options);
             launch.preset = InteractivePreset::Default;
-        } else if tab.harness == InteractiveHarness::Antigravity {
+        } else if tab.harness.is_acp() {
             let session = tab.acp_settings.as_ref();
             let (model, effort) = session
                 .map(|s| s.current_model_selection())

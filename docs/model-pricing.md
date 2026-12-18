@@ -4,7 +4,11 @@
 
 Rates are USD per million text tokens. Pairs give input/output. [Forgra’s estimator](../src/tui/task_cost.rs) uses bundled rates effective **when the estimate is displayed**, so even an old task can change price or become unpriced. It uses the observed provider, model, service tier, request input size and cache categories where available. Missing request boundaries imply short context. Missing or automatic OpenAI tiers use Standard with an uncertainty marker. Unknown tiers can leave a request unpriced.
 
-See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals, live estimates and reported Antigravity charges. A published API price does not establish harness access, subscription cost or quota. Tool fees, regional adjustments, non-text modalities and storage time are outside this estimate.
+See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals, live estimates, reported Antigravity charges, and provider-reported OpenCode charges. A published API price does not establish harness access, subscription cost or quota. Tool fees, regional adjustments, non-text modalities and storage time are outside this estimate.
+
+## OpenCode
+
+Forgra does not bundle speculative pricing or quota tables for OpenCode. OpenCode `provider/model` identifiers can route through OpenCode's own providers or gateways with plans and billing that Forgra cannot establish from model names. When the OpenCode ACP session reports a USD session cost in a `usage_update`, Forgra records the attributable turn change as the reported USD amount and displays it only where the provider reported it. Usage without a reported USD balance stays unknown (`$--`) rather than being estimated from text or catalog rates. Provider accounts, model access, and any quota remain authoritative in OpenCode.
 
 ## OpenAI
 

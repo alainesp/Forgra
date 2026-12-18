@@ -10,7 +10,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | --- | --- | --- |
 | Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry | [Workflows](workflows.md) |
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
-| Harness integration | Codex app-server, Antigravity ACP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md) |
+| Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md) |
 | Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, and Charts | [TUI](tui.md) |
 | Interactive chats | In-memory drafts, live steering, queued follow-ups, grouped tool activity and read-only continuations of completed Ask answers | [Composer](tui.md#composer-workflows), [Steering](tui.md#steering-and-recovering-chat-messages) |
 | Live progress | Turn-scoped checklist and context readings on cards and in open tabs | [Agent Progress](tui.md#agent-progress) |
@@ -18,7 +18,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Editable prompt catalog | Project-scoped strict templates for workflow, lifecycle, queue, context, transport, automation, and TUI prompts, with independent fallback and reproducible snapshots | [TUI](tui.md), [Workflows](workflows.md) |
 | Tracker and code-host integration | GitHub, Linear, and Jira issue sync; trusted task preparation; GitHub branch and pull-request publication | [Connectors](connectors.md) |
 | Non-interactive operation | Schedule and tracker triggers with durable locks, state, recovery, concurrency, and queue draining | [Automation](automation.md) |
-| Diagnostics and operations | Doctor checks, crash reports, repository-local trust, cleanup, queue recovery, and profiling | [CLI](cli.md), [Profiling](profiling.md) |
+| Diagnostics and operations | Doctor checks, crash reports, repository-local trust for Codex, OpenCode, and Jira, cleanup, queue recovery, and profiling | [CLI](cli.md), [Profiling](profiling.md) |
 
 ## Durable system boundaries
 
@@ -29,6 +29,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 - The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
 - A completed Ask can continue read-only in the original target checkout. Its conversation belongs to the selected answer execution and survives worktree release.
 - Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).
+- OpenCode runs only through its ACP interface. Read-only roles validate a Forgra-managed `forgra-readonly` agent before submission; writable runs require explicit repository trust via `forgra trust opencode`, and Full Access profiles require separate trusted fingerprints.
 - `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
 - Failed and waiting runs retain their checkouts. For blocked work, find the editable snapshot or retained checkout in [recovery guidance](worktrees.md#refresh-and-replay).
 - Automation action templates and `/for-each` use the shared strict prompt renderer and require canonical `{{name}}` placeholders.

@@ -23,10 +23,20 @@ impl Host for ChatHost<'_> {
             ))
             .context("chat approval receiver closed")
     }
+    fn provider(&self) -> crate::acp::provider::Provider {
+        crate::acp::provider::Provider::from_harness(self.context.harness.harness_kind())
+    }
+    fn trust_root(&self) -> Option<Utf8PathBuf> {
+        Some(self.context.base_dir.to_path_buf())
+    }
     async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
         self.context.delivery(id, status).await
     }
     fn session(&mut self, session: &Session) -> Result<()> {
+        let _ = crate::harness_catalog::persist_opencode_session_catalog(
+            self.context.state_dir,
+            session,
+        );
         self.context
             .app_tx
             .send(codex_session_event_message(
@@ -48,7 +58,8 @@ impl Host for ChatHost<'_> {
                     .available_commands()
                     .iter()
                     .any(|(name, _)| name == "compact"),
-            "The resumed Antigravity session does not advertise /compact"
+            "The resumed {} session does not advertise /compact",
+            self.context.harness.label()
         );
         if let Some(id) = self.fallback {
             self.context.delivery(id, Delivery::Dispatched).await?;
@@ -161,6 +172,7 @@ pub(super) async fn run_acp_chat(
     let writer = CodexSessionLogWriter::open(&launch.log_paths)?;
     let context = CodexSessionTurnContext {
         evidence: None,
+        harness: launch.harness,
         ask: launch.ask,
         identity: launch.identity,
         base_dir: &launch.cwd,
@@ -251,7 +263,7 @@ pub(super) async fn run_acp_chat(
         "/compact".to_owned()
     } else {
         crate::skills::apply_skill_prompt(
-            HarnessKind::Antigravity,
+            launch.harness.harness_kind(),
             options.skill.as_deref(),
             &options.prompt,
         )
@@ -292,7 +304,7 @@ impl TuiApp {
         else {
             return false;
         };
-        if tab.harness != InteractiveHarness::Antigravity && tab.ask.is_none() {
+        if !tab.harness.is_acp() && tab.ask.is_none() {
             return false;
         }
         if let Some(generation) = tab.active_turn_generation {
@@ -313,11 +325,7 @@ impl TuiApp {
     pub(in crate::tui) fn focused_acp_session(&self) -> Option<&CodexSessionTab> {
         let tab = self.tab_by_id(self.active_pane_tab_id()?)?;
         match &tab.kind {
-            MainTabKind::CodexSession(s)
-                if !s.is_draft && s.harness == InteractiveHarness::Antigravity =>
-            {
-                Some(s)
-            }
+            MainTabKind::CodexSession(s) if !s.is_draft && s.harness.is_acp() => Some(s),
             _ => None,
         }
     }
@@ -327,7 +335,7 @@ impl TuiApp {
     }
     pub(in crate::tui) fn focused_acp_session_mut(&mut self) -> Option<&mut CodexSessionTab> {
         self.codex_session_tab_mut_by_id(self.active_pane_tab_id()?)
-            .filter(|tab| tab.harness == InteractiveHarness::Antigravity)
+            .filter(|tab| tab.harness.is_acp())
     }
     pub(in crate::tui) fn read_chat_replay(
         &self,

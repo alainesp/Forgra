@@ -168,15 +168,14 @@ pub(in crate::tui) fn is_detachable_running_acp_tab(tab: &MainTab) -> bool {
     matches!(
         &tab.kind,
         MainTabKind::CodexSession(session)
-            if session.harness == InteractiveHarness::Antigravity && session.status.is_running()
+            if session.harness.is_acp() && session.status.is_running()
     )
 }
 
 fn tab_close_guard(tab: &MainTab) -> Option<TabCloseGuard> {
     match &tab.kind {
         MainTabKind::CodexSession(session)
-            if session.status.is_running()
-                && session.harness != InteractiveHarness::Antigravity =>
+            if session.status.is_running() && !session.harness.is_acp() =>
         {
             Some(TabCloseGuard::CodexSession)
         }

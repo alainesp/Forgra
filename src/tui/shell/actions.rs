@@ -751,9 +751,10 @@ impl TuiApp {
                 warnings.push(format!("Backlog load failed: {error}"));
             }
         }
-        if let Some((config, trust)) = snapshot.forgra_config {
+        if let Some((config, trust, opencode_trust)) = snapshot.forgra_config {
             self.forgra_config = config;
             self.codex_trust_evaluation = trust;
+            self.opencode_trust_evaluation = opencode_trust;
         }
         if let Some(cached) = snapshot.workflow_target_settings
             && self.workflow_target_git_root.as_deref() == Some(cached.root.as_path())
@@ -895,6 +896,7 @@ fn load_project_refresh_snapshot(
     crate::tui::projections::record_projection_load();
     let (config, _) = load_forgra_config(state_dir);
     let trust = evaluate_codex_trust(state_dir, &config).ok();
+    let opencode_trust = crate::opencode_trust::evaluate_opencode_trust(state_dir, &config).ok();
     ProjectRefreshSnapshot {
         explorer_rows: load_explorer_rows(explorer_root, explorer_expanded)
             .map_err(|error| format!("{error:#}")),
@@ -906,7 +908,7 @@ fn load_project_refresh_snapshot(
         worktrees: crate::git::worktree_inventory(state_dir, true)
             .map(WorktreeSnapshot::from)
             .map_err(|error| format!("{error:#}")),
-        forgra_config: Some((config, trust)),
+        forgra_config: Some((config, trust, opencode_trust)),
         workflow_target_settings: load_workflow_target_settings(
             state_dir,
             workflow_target_git_root,

@@ -256,6 +256,7 @@ pub(crate) enum ComposerModeId {
 pub(crate) enum InteractiveHarnessId {
     Codex,
     Antigravity,
+    OpenCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -756,6 +757,7 @@ fn parse_interactive_harness(value: &str, label: &str) -> Result<InteractiveHarn
     match value {
         "codex" => Ok(InteractiveHarnessId::Codex),
         "antigravity" | "agy" => Ok(InteractiveHarnessId::Antigravity),
+        "opencode" => Ok(InteractiveHarnessId::OpenCode),
         value => bail!("unknown {label} '{value}'"),
     }
 }

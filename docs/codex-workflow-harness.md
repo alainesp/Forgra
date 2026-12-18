@@ -31,11 +31,11 @@ The integration has two ownership levels.
 
 Keep a fix at the observed boundary. Protocol framing or method support belongs in `codex_app_server.rs`; worker reuse in `codex_process_pool.rs`; workflow-turn semantics in `codex_app.rs`; approval classification in `codex_approval.rs`; interactive-only behavior in `tui/codex_session.rs`; display cleanup in `stream_display.rs`.
 
-Antigravity uses the ACP client in `src/acp.rs` and a separate [Plan interview](workflows.md#antigravity-plan-interview).
+Antigravity and OpenCode use the shared ACP client in `src/acp.rs`, with provider-specific launch/read-only/trust handling in `src/acp/provider.rs` and `src/opencode_trust.rs`, and a separate [Plan interview](workflows.md#antigravity-plan-interview). OpenCode runs only through `opencode acp`; pre-removal OpenCode records without current ACP markers are left untouched and reported as unsupported.
 
 ### Workflow reviews
 
-Codex starts an ephemeral thread for each workflow Review, including manual reviews and reviews that reach the automatic rework limit. For both Codex and Antigravity, [Rework](tui.md#review-checkpoint) sends feedback to Implement. The runner uses the [frozen rework prompt](workflows.md#implementation-and-review-prompts) and the configured Implement profile. The next Review starts fresh.
+Codex starts an ephemeral thread for each workflow Review, including manual reviews and reviews that reach the automatic rework limit. For every harness, [Rework](tui.md#review-checkpoint) sends feedback to Implement. The runner uses the [frozen rework prompt](workflows.md#implementation-and-review-prompts) and the configured Implement profile. The next Review starts fresh.
 
 ### Provider contract
 
@@ -142,7 +142,7 @@ Without a live answer channel, or if the interrupt fails, Forgra saves the batch
 
 ## Deterministic fixtures
 
-Library tests install the dependency-free executable built by [build.rs](../tests/fixtures/build.rs) and embedded in the test binary. The Cargo binary uses the same source with `cli-integration-tests` for ACP and Doctor. Set `FORGRA_FAKE_AGENT_RECORD` to the invocation log path and select behavior with `FORGRA_FAKE_AGENT_MODE`. Prefer the fake adapter for task-runner unit tests.
+Library tests install the dependency-free executable built by [build.rs](../tests/fixtures/build.rs) and embedded in the test binary. The Cargo binary uses the same source with `cli-integration-tests` for ACP and Doctor. The fixture also serves deterministic OpenCode CLI and ACP responses (`opencode models --standalone`, `debug agents --standalone`, session config options, steering, usage, compaction, and Plan proposals). Set `FORGRA_FAKE_AGENT_RECORD` to the invocation log path and select behavior with `FORGRA_FAKE_AGENT_MODE`. Prefer the fake adapter for task-runner unit tests.
 
 Run focused protocol regressions and use `cargo test-tui` for TUI changes. Broad live-session changes require `cargo test-full`, which includes the gated suites. Follow the [scheduled Tests guidance](../AGENTS.md#validation).
 
@@ -164,4 +164,4 @@ Do not fix only the fake. When fake and real Codex differ, first make the produc
 
 Review repair records keep the selection source, original Implement baseline, model and decision reason. The Implement execution links to the numbered repair. Retries reuse the decision. A changed model triggers a fresh Auto calculation. An unavailable manual level prompts for Auto or an available level without adding the answer to the implementation prompt.
 
-The invocation audit records the request separately from provider evidence. Codex still needs turn-specific confirmation. Antigravity uses its reported active selection when available, including for an implicit original effort. Missing evidence displays as Unconfirmed.
+The invocation audit records the request separately from provider evidence. Codex still needs turn-specific confirmation. Antigravity uses its reported active selection when available, including for an implicit original effort. OpenCode records exact provider/model selections, reports omitted effort as provider-defaulted, and records provider-reported USD when the ACP usage update supplies it; unspecified costs remain unknown. Missing evidence displays as Unconfirmed.

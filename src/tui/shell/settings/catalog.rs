@@ -116,11 +116,68 @@ pub(in crate::tui) fn preference_row_style(selected: bool, palette: ThemePalette
     }
 }
 
-fn automatic_acp_entry(harness: HarnessKind) -> Option<PickerEntry> {
+fn automatic_acp_model_entry(harness: HarnessKind) -> Option<PickerEntry> {
     (harness.real_kind() == HarnessKind::Antigravity).then(|| PickerEntry {
         label: "Automatic".to_owned(),
         value: String::new(),
     })
+}
+
+fn automatic_acp_effort_entry(harness: HarnessKind) -> Option<PickerEntry> {
+    match harness.real_kind() {
+        HarnessKind::Antigravity => Some(PickerEntry {
+            label: "Automatic".to_owned(),
+            value: String::new(),
+        }),
+        HarnessKind::OpenCode => Some(PickerEntry {
+            label: "Default".to_owned(),
+            value: "default".to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+pub(in crate::tui) fn is_default_acp_effort(harness: HarnessKind, effort: &str) -> bool {
+    harness.real_kind() == HarnessKind::OpenCode && effort.eq_ignore_ascii_case("default")
+}
+
+pub(in crate::tui) fn effort_picker_value(harness: HarnessKind, effort: Option<&str>) -> String {
+    match effort.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if is_default_acp_effort(harness, value) => "default".to_owned(),
+        Some(value) => value.to_owned(),
+        None if harness.real_kind() == HarnessKind::OpenCode => "default".to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Narrow the picker while the user types a search query. When the text is an
+/// exact entry ID (for example when opened on the current selection) or matches
+/// nothing, keep the full list so custom values remain possible.
+pub(in crate::tui) fn filter_picker_entries_for_query(
+    entries: Vec<PickerEntry>,
+    query: &str,
+) -> Vec<PickerEntry> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty()
+        || entries
+            .iter()
+            .any(|entry| entry.value.eq_ignore_ascii_case(query.as_str()))
+    {
+        return entries;
+    }
+    let filtered = entries
+        .iter()
+        .filter(|entry| {
+            entry.value.to_lowercase().contains(&query)
+                || entry.label.to_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if filtered.is_empty() {
+        entries
+    } else {
+        filtered
+    }
 }
 
 pub(in crate::tui) fn model_picker_entries(
@@ -145,14 +202,20 @@ pub(in crate::tui) fn picker_entries_for_models(
     for preset in presets {
         push_picker_value(&mut values, preset);
     }
-    let automatic = automatic_acp_entry(harness);
-    // Reserve the action's label while keeping its empty selection value.
-    let labels = model_labels(
-        values
-            .iter()
-            .map(String::as_str)
-            .chain(automatic.iter().map(|entry| entry.label.as_str())),
-    );
+    let automatic = automatic_acp_model_entry(harness);
+    // OpenCode model IDs are provider-qualified; keep that identity visible in
+    // the picker instead of shortening it to an ambiguous model name.
+    let labels = if harness.real_kind() == HarnessKind::OpenCode {
+        values.clone()
+    } else {
+        // Reserve the action's label while keeping its empty selection value.
+        model_labels(
+            values
+                .iter()
+                .map(String::as_str)
+                .chain(automatic.iter().map(|entry| entry.label.as_str())),
+        )
+    };
     automatic
         .into_iter()
         .chain(
@@ -182,14 +245,26 @@ pub(in crate::tui) fn picker_entries_for_efforts(
     efforts: Vec<String>,
     saved_effort: Option<&str>,
 ) -> Vec<PickerEntry> {
+    let automatic = automatic_acp_effort_entry(harness);
+    let automatic_value = automatic
+        .as_ref()
+        .map(|entry| entry.value.as_str())
+        .filter(|value| !value.is_empty());
+    let is_duplicate = |value: &str| {
+        automatic_value.is_some_and(|automatic| automatic.eq_ignore_ascii_case(value.trim()))
+    };
     let mut values = Vec::new();
     for effort in efforts {
-        push_picker_value(&mut values, effort);
+        if !is_duplicate(&effort) {
+            push_picker_value(&mut values, effort);
+        }
     }
-    if let Some(saved) = saved_effort {
+    if let Some(saved) = saved_effort
+        && !is_duplicate(saved)
+    {
         push_picker_value(&mut values, saved.to_owned());
     }
-    automatic_acp_entry(harness)
+    automatic
         .into_iter()
         .chain(values.into_iter().map(|value| PickerEntry {
             label: value.clone(),

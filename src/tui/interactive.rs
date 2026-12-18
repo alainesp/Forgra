@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum InteractiveHarness {
     Codex,
     Antigravity,
+    OpenCode,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +23,10 @@ const INTERACTIVE_AGENT_INFOS: &[InteractiveHarnessInfo] = &[
         harness: InteractiveHarness::Antigravity,
         kind: HarnessKind::Antigravity,
     },
+    InteractiveHarnessInfo {
+        harness: InteractiveHarness::OpenCode,
+        kind: HarnessKind::OpenCode,
+    },
 ];
 
 impl InteractiveHarness {
@@ -34,6 +39,7 @@ impl InteractiveHarness {
         match id {
             "codex" => Some(Self::Codex),
             "antigravity" | "agy" => Some(Self::Antigravity),
+            "opencode" => Some(Self::OpenCode),
             _ => None,
         }
     }
@@ -53,6 +59,10 @@ impl InteractiveHarness {
 
     pub(super) fn harness_kind(self) -> HarnessKind {
         self.info().kind
+    }
+
+    pub(super) fn is_acp(self) -> bool {
+        self.harness_kind().is_acp()
     }
 
     fn info(self) -> &'static InteractiveHarnessInfo {

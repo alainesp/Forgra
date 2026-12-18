@@ -68,6 +68,7 @@ pub(super) enum OnboardingSetupFocus {
     #[default]
     Automation,
     Harnesses,
+    OpenCodeModel,
     MaxActive,
     Review,
     Effort,
@@ -278,6 +279,37 @@ enum CommandSource {
 }
 
 #[derive(Debug, Clone)]
+struct OpenCodePicker {
+    query: String,
+    selected: Option<usize>,
+}
+
+impl OpenCodePicker {
+    fn choices<'a>(&self, models: &'a [HarnessModel]) -> Vec<&'a HarnessModel> {
+        let query = self.query.trim().to_lowercase();
+        models
+            .iter()
+            .filter(|model| {
+                query.is_empty()
+                    || model.value.to_lowercase().contains(&query)
+                    || model
+                        .display
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+}
+
+// OpenCode has no static fallback models. Borrow the last published catalog.
+fn opencode_models(catalog: &HarnessCatalog) -> &[HarnessModel] {
+    catalog
+        .harnesses
+        .get(&HarnessKind::OpenCode)
+        .map_or(&[], |entry| entry.models.as_slice())
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct OnboardingWizard {
     pub(super) max_active: Option<usize>,
     pub(super) effort: ReviewReworkEffort,
@@ -296,6 +328,8 @@ pub(super) struct OnboardingWizard {
     pub(super) selected_harness: usize,
     manual_primary: bool,
     pub(super) primary_harness: Option<HarnessKind>,
+    pub(super) opencode_model: Option<String>,
+    opencode_picker: Option<OpenCodePicker>,
     pub(super) detection_pending: bool,
     pub(super) detection_started: bool,
     pub(super) detection_request_id: u64,
@@ -362,6 +396,8 @@ impl OnboardingWizard {
             selected_harness: 0,
             manual_primary: false,
             primary_harness: None,
+            opencode_model: None,
+            opencode_picker: None,
             detection_pending: false,
             detection_started: false,
             detection_request_id: 0,
@@ -433,8 +469,36 @@ impl OnboardingWizard {
             .collect()
     }
 
+    fn enables(&self, harness: HarnessKind) -> bool {
+        let kind = harness.real_kind();
+        self.harnesses
+            .iter()
+            .any(|choice| choice.harness.real_kind() == kind && choice.available && choice.enabled)
+    }
+
+    fn uses_opencode(&self) -> bool {
+        self.enables(HarnessKind::OpenCode)
+    }
+
+    fn focus_order(&self) -> Vec<OnboardingSetupFocus> {
+        let mut order = vec![
+            OnboardingSetupFocus::Automation,
+            OnboardingSetupFocus::Harnesses,
+        ];
+        if self.uses_opencode() {
+            order.push(OnboardingSetupFocus::OpenCodeModel);
+        }
+        order.extend([
+            OnboardingSetupFocus::MaxActive,
+            OnboardingSetupFocus::Review,
+            OnboardingSetupFocus::Effort,
+        ]);
+        order
+    }
+
     fn apply_enabled(&self) -> bool {
         self.enabled_primary_harness_exists()
+            && (!self.uses_opencode() || self.opencode_model.is_some())
             && self
                 .test_commands
                 .iter()
@@ -472,9 +536,13 @@ impl OnboardingWizard {
     }
 
     fn move_focus(&mut self, delta: isize) {
-        use OnboardingSetupFocus::*;
-        let order = [Automation, Harnesses, MaxActive, Review, Effort];
-        self.setup_focus = order[offset_index(self.setup_focus as usize, order.len(), delta)];
+        let order = self.focus_order();
+        let current = order
+            .iter()
+            .position(|focus| *focus == self.setup_focus)
+            .unwrap_or(0);
+        self.setup_focus = order[offset_index(current, order.len(), delta)];
+        self.opencode_picker = None;
     }
 
     fn adjust(&mut self, delta: isize) {
@@ -487,6 +555,7 @@ impl OnboardingWizard {
                 }
             }
             OnboardingSetupFocus::Harnesses => self.move_selected_harness(delta),
+            OnboardingSetupFocus::OpenCodeModel => {}
             OnboardingSetupFocus::MaxActive => {
                 self.max_active = Some(
                     self.active_count()
@@ -690,6 +759,62 @@ impl OnboardingWizard {
             return;
         }
         self.selected_harness = offset_index(self.selected_harness, self.harnesses.len(), delta);
+    }
+
+    fn handle_opencode_picker_key(&mut self, key: KeyEvent, models: &[HarnessModel]) {
+        let typed = match key.code {
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            {
+                Some(ch)
+            }
+            _ => None,
+        };
+        let Some(picker) = &mut self.opencode_picker else {
+            self.opencode_picker = match key.code {
+                KeyCode::Enter | KeyCode::Char(' ') => Some(OpenCodePicker {
+                    query: String::new(),
+                    selected: models
+                        .iter()
+                        .position(|model| Some(&model.value) == self.opencode_model.as_ref())
+                        .or_else(|| (!models.is_empty()).then_some(0)),
+                }),
+                _ => typed.map(|ch| OpenCodePicker {
+                    query: ch.to_string(),
+                    selected: None,
+                }),
+            };
+            return;
+        };
+        let choices = picker.choices(models);
+        match key.code {
+            KeyCode::Esc => self.opencode_picker = None,
+            KeyCode::Up => {
+                picker.selected = previous_optional_index(picker.selected, choices.len())
+            }
+            KeyCode::Down => picker.selected = next_optional_index(picker.selected, choices.len()),
+            KeyCode::Enter => {
+                let selected = picker
+                    .selected
+                    .and_then(|index| choices.get(index).map(|model| model.value.clone()))
+                    .or_else(|| normalized_optional_value(Some(&picker.query)));
+                if selected.is_some() {
+                    self.opencode_model = selected;
+                    self.opencode_picker = None;
+                }
+            }
+            _ => {
+                if key.code == KeyCode::Backspace {
+                    picker.query.pop();
+                } else if let Some(ch) = typed {
+                    picker.query.push(ch);
+                } else {
+                    return;
+                }
+                picker.selected = (!choices.is_empty()).then_some(0);
+            }
+        }
     }
 
     fn move_selected_command(&mut self, delta: isize) {
@@ -1051,7 +1176,10 @@ impl TuiApp {
                 return Ok(());
             }
 
-            if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            let opencode_picker_open = onboarding.step == OnboardingStep::Setup
+                && onboarding.setup_focus == OnboardingSetupFocus::OpenCodeModel
+                && onboarding.opencode_picker.is_some();
+            if key.code == KeyCode::Esc && key.modifiers.is_empty() && !opencode_picker_open {
                 if self.workspace_owner.is_some() {
                     self.skip_onboarding();
                 } else {
@@ -1076,6 +1204,10 @@ impl TuiApp {
                             1
                         })
                     }
+                    _ if onboarding.setup_focus == OnboardingSetupFocus::OpenCodeModel => {
+                        onboarding
+                            .handle_opencode_picker_key(key, opencode_models(&self.model_catalog));
+                    }
                     KeyCode::Left | KeyCode::Up => onboarding.adjust(-1),
                     KeyCode::Right | KeyCode::Down => onboarding.adjust(1),
                     KeyCode::Char(' ') => match onboarding.setup_focus {
@@ -1089,7 +1221,7 @@ impl TuiApp {
                         OnboardingSetupFocus::Effort => {
                             onboarding.effort = ReviewReworkEffort::Adaptive
                         }
-                        OnboardingSetupFocus::Automation => {}
+                        OnboardingSetupFocus::Automation | OnboardingSetupFocus::OpenCodeModel => {}
                     },
                     KeyCode::Char('p') | KeyCode::Char('P')
                         if onboarding.setup_focus == OnboardingSetupFocus::Harnesses =>
@@ -1357,7 +1489,11 @@ impl TuiApp {
             };
             if !onboarding.apply_enabled() {
                 self.error_message = Some(
-                    "enable at least one available harness and finish command edits".to_owned(),
+                    if onboarding.uses_opencode() && onboarding.opencode_model.is_none() {
+                        "select one explicit OpenCode starting model before applying".to_owned()
+                    } else {
+                        "enable at least one available harness and finish command edits".to_owned()
+                    },
                 );
                 return;
             }
@@ -1462,6 +1598,28 @@ impl TuiApp {
         let primary_harness = onboarding
             .primary_harness
             .expect("apply_enabled checked primary harness");
+        let uses_opencode = onboarding.uses_opencode();
+        let opencode_model = if uses_opencode {
+            onboarding.opencode_model.clone().or_else(|| {
+                // Preserve a previously configured OpenCode model if the
+                // primary harness did not require a new selection.
+                self.forgra_config
+                    .harness_profiles
+                    .get(&profile_name_for_role_or_default(
+                        &self.forgra_config,
+                        HarnessRole::WorkflowPlan,
+                    ))
+                    .filter(|profile| profile.harness.real_kind() == HarnessKind::OpenCode)
+                    .and_then(|profile| profile.model.clone())
+            })
+        } else {
+            None
+        };
+        if uses_opencode && opencode_model.is_none() {
+            return Err(
+                "Select one explicit OpenCode starting model before applying onboarding.".into(),
+            );
+        }
         let automation = onboarding.automation;
         let approval_policy = automation.approval_policy();
         let max_active = onboarding.max_active;
@@ -1470,10 +1628,13 @@ impl TuiApp {
         .then_some(commands);
         let minimum = onboarding.minimum;
         let effort = onboarding.effort;
-        let previous_review = apply_onboarding_config(
+        let previous_review = crate::harness_config::apply_onboarding_config(
             &self.state_dir,
             &enabled_harnesses,
             primary_harness,
+            (primary_harness.real_kind() == HarnessKind::OpenCode)
+                .then_some(opencode_model.as_deref())
+                .flatten(),
             approval_policy,
             commands,
             onboarding.detection_result.environment_setup.as_ref(),
@@ -1490,8 +1651,24 @@ impl TuiApp {
             if primary_harness == HarnessKind::Codex
                 && approval_policy == ApprovalPolicy::FullAccess
             {
-                trust_onboarding_codex_profiles(&self.state_dir, &config)
-                    .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
+                trust_onboarding_profiles(&config, |name| {
+                    trust_codex_profile(&self.state_dir, &config, name)
+                })
+                .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
+            }
+            if uses_opencode {
+                crate::opencode_trust::trust_opencode_repository_only(&self.state_dir)
+                    .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
+                if approval_policy == ApprovalPolicy::FullAccess {
+                    trust_onboarding_profiles(&config, |name| {
+                        crate::opencode_trust::sync_opencode_profile_trust(
+                            &self.state_dir,
+                            &config,
+                            name,
+                        )
+                    })
+                    .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
+                }
             }
             let (current, warning) = load_tui_config(&self.state_dir);
             if let Some(error) = warning {
@@ -1512,6 +1689,15 @@ impl TuiApp {
             };
             save_tui_onboarding_apply_config(&self.state_dir, marker, &overrides, git, max_active)
                 .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+            if let Some(model) = &opencode_model {
+                self.composer
+                    .targets
+                    .entry(InteractiveHarness::OpenCode)
+                    .or_default()
+                    .model = Some(model.clone());
+            }
+            save_tui_composer_config(&self.state_dir, &self.composer.config())
+                .map_err(|error| format!("TUI config save failed: {error:#}"))?;
             Ok::<_, String>((config, overrides))
         })()
         .map_err(|error| {
@@ -1526,6 +1712,8 @@ impl TuiApp {
         })?;
 
         self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
+        self.opencode_trust_evaluation =
+            crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
         self.max_active_tasks_config = max_active;
         self.max_active_tasks = effective_max_active_tasks(max_active);
         self.forgra_config = config;
@@ -1639,6 +1827,7 @@ impl TuiApp {
                 let hint = match onboarding.setup_focus {
                     OnboardingSetupFocus::Automation => "[Arrows Mode] ",
                     OnboardingSetupFocus::Harnesses => "[Arrows] [Space Toggle] [P Primary] ",
+                    OnboardingSetupFocus::OpenCodeModel => "[Enter Search] [Type Filter] ",
                     OnboardingSetupFocus::MaxActive => "[Arrows Count] [Space Default] ",
                     OnboardingSetupFocus::Effort => "[Arrows Effort] [Space Default] ",
                     OnboardingSetupFocus::Review => "[Arrows Impact] [Space Default] ",
@@ -1696,6 +1885,90 @@ impl TuiApp {
         Line::from(spans)
     }
 
+    fn onboarding_describe(&self, lines: &mut Vec<Line<'static>>, width: usize, text: &str) {
+        for row in wrap_display_columns(text, width.saturating_sub(4).max(1)) {
+            lines.push(Line::styled(
+                format!("    {row}"),
+                self.palette.muted_style(),
+            ));
+        }
+    }
+
+    fn push_onboarding_opencode_model_lines(
+        &self,
+        onboarding: &OnboardingWizard,
+        width: usize,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let model_focused = onboarding.setup_focus == OnboardingSetupFocus::OpenCodeModel;
+        let value = onboarding
+            .opencode_model
+            .as_deref()
+            .unwrap_or("Select model (required)");
+        let marker = if model_focused { ">" } else { " " };
+        lines.push(Line::styled(
+            format!("{marker} {:<25}{value}", "OpenCode model"),
+            if model_focused {
+                self.palette.selection_style()
+            } else if onboarding.opencode_model.is_some() {
+                self.palette.text_style()
+            } else {
+                Style::default().fg(self.palette.warning)
+            },
+        ));
+        self.onboarding_describe(
+            lines,
+            width,
+            "One explicit starting model seeds OpenCode chats and assigned roles. You can change it later.",
+        );
+        if model_focused && let Some(picker) = &onboarding.opencode_picker {
+            lines.push(Line::from(vec![
+                Span::styled("    Search  ", self.palette.muted_style()),
+                Span::styled(
+                    picker.query.clone(),
+                    Style::default().fg(self.palette.accent),
+                ),
+                Span::styled("▌", Style::default().fg(self.palette.accent)),
+            ]));
+            let choices = picker.choices(opencode_models(&self.model_catalog));
+            if choices.is_empty() {
+                lines.push(Line::styled(
+                    "    No matching OpenCode models. Type provider/model and press Enter.",
+                    self.palette.muted_style(),
+                ));
+            } else {
+                let selected = picker.selected.unwrap_or(0).min(choices.len() - 1);
+                for (index, model) in choices
+                    .iter()
+                    .enumerate()
+                    .skip(selected.saturating_sub(4))
+                    .take(10)
+                {
+                    let active = index == selected;
+                    let label = match model.display.as_deref() {
+                        Some(display) if display != model.value => {
+                            format!("{} ({display})", model.value)
+                        }
+                        _ => model.value.clone(),
+                    };
+                    lines.push(Line::styled(
+                        format!("    {} {label}", if active { ">" } else { " " }),
+                        if active {
+                            self.palette.selection_style()
+                        } else {
+                            self.palette.text_style()
+                        },
+                    ));
+                }
+            }
+        } else if model_focused {
+            lines.push(Line::styled(
+                "    Press Enter to search provider/model choices.",
+                self.palette.muted_style(),
+            ));
+        }
+    }
+
     fn onboarding_setup_lines(
         &self,
         onboarding: &OnboardingWizard,
@@ -1703,14 +1976,6 @@ impl TuiApp {
         lines: &mut Vec<Line<'static>>,
     ) -> std::ops::Range<usize> {
         let mut focused = lines.len()..lines.len() + 1;
-        let describe = |lines: &mut Vec<Line<'static>>, text: &str| {
-            for row in wrap_display_columns(text, width.saturating_sub(4).max(1)) {
-                lines.push(Line::styled(
-                    format!("    {row}"),
-                    self.palette.muted_style(),
-                ));
-            }
-        };
         let automation_focused = onboarding.setup_focus == OnboardingSetupFocus::Automation;
         let choices = [
             OnboardingAutomationChoice::Manual,
@@ -1743,7 +2008,7 @@ impl TuiApp {
                 Span::styled(if selected { "> " } else { "  " }, style),
                 Span::styled(choice.label(), style),
             ]));
-            describe(lines, choice.subtitle());
+            self.onboarding_describe(lines, width, choice.subtitle());
             if selected && automation_focused {
                 focused = start..lines.len();
             }
@@ -1831,6 +2096,14 @@ impl TuiApp {
             )));
         }
         lines.push(Line::from(""));
+        if onboarding.uses_opencode() {
+            let start = lines.len();
+            self.push_onboarding_opencode_model_lines(onboarding, width, lines);
+            if onboarding.setup_focus == OnboardingSetupFocus::OpenCodeModel {
+                focused = start..lines.len();
+            }
+            lines.push(Line::from(""));
+        }
         let suffix = if onboarding.max_active.is_none() {
             "  default"
         } else {
@@ -1890,7 +2163,7 @@ impl TuiApp {
                     self.palette.text_style()
                 },
             ));
-            describe(lines, description);
+            self.onboarding_describe(lines, width, description);
             if selected {
                 focused = start..lines.len();
             }
@@ -2245,13 +2518,23 @@ fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String
 }
 
 fn native_approval_warnings(onboarding: &OnboardingWizard) -> &'static [&'static str] {
-    if onboarding.automation == OnboardingAutomationChoice::SemiAuto {
-        &[
-            "Auto (Native) lets providers approve actions outside this workspace.",
-            "Antigravity may edit other repositories.",
-        ]
-    } else {
-        &[]
+    const WARNING: &str = "Auto (Native) lets providers approve actions outside this workspace.";
+    if onboarding.automation != OnboardingAutomationChoice::SemiAuto {
+        return &[];
+    }
+    match (
+        onboarding.uses_opencode(),
+        onboarding.enables(HarnessKind::Antigravity),
+    ) {
+        (true, false) => &[
+            WARNING,
+            "OpenCode uses its configured primary agent and local permissions.",
+        ],
+        (true, true) => &[
+            WARNING,
+            "Antigravity may edit other repositories; OpenCode uses its local permissions.",
+        ],
+        (false, _) => &[WARNING, "Antigravity may edit other repositories."],
     }
 }
 
@@ -2501,11 +2784,41 @@ impl TuiApp {
             return None;
         }
         let (config, _) = load_forgra_config(&self.state_dir);
+        let configured_role_profile =
+            crate::harness_config::profile_for_role(&config, HarnessRole::WorkflowPlan).is_some();
+        let selected_opencode_model = self
+            .onboarding
+            .as_ref()
+            .and_then(|onboarding| onboarding.opencode_model.clone());
+        let onboarding_opencode = self.onboarding.as_ref().is_some_and(|onboarding| {
+            onboarding
+                .primary_harness
+                .is_some_and(|primary| primary.real_kind() == HarnessKind::OpenCode)
+        });
         let mut profile =
             effective_profile_for_role(&config, &self.model_catalog, HarnessRole::WorkflowPlan);
-        if profile.harness == HarnessKind::Codex {
-            profile.model = Some("gpt-6.2-sol".to_owned());
-            profile.effort = Some("high".to_owned());
+        if !configured_role_profile
+            && onboarding_opencode
+            && profile.harness.real_kind() != HarnessKind::OpenCode
+        {
+            profile.harness = HarnessKind::OpenCode;
+            profile.model = None;
+            profile.effort = None;
+            profile.codex_service_tier = None;
+            profile.codex_sandbox = None;
+        }
+        match profile.harness.real_kind() {
+            HarnessKind::Codex => {
+                profile.model = Some("gpt-6.2-sol".to_owned());
+                profile.effort = Some("high".to_owned());
+            }
+            HarnessKind::OpenCode => {
+                if let Some(model) = selected_opencode_model {
+                    profile.model = Some(model);
+                    profile.effort = None;
+                }
+            }
+            _ => {}
         }
         Some(profile)
     }
@@ -3573,13 +3886,16 @@ fn apply_onboarding_workflow_overrides(
     Ok(())
 }
 
-fn trust_onboarding_codex_profiles(base: &Utf8Path, config: &ForgraConfig) -> Result<()> {
-    let mut profile_names = BTreeSet::new();
-    for info in HARNESS_ROLE_INFOS {
-        profile_names.insert(profile_name_for_role_or_default(config, info.role));
-    }
+fn trust_onboarding_profiles(
+    config: &ForgraConfig,
+    sync: impl Fn(&str) -> Result<bool>,
+) -> Result<()> {
+    let profile_names = HARNESS_ROLE_INFOS
+        .iter()
+        .map(|info| profile_name_for_role_or_default(config, info.role))
+        .collect::<BTreeSet<_>>();
     for profile_name in profile_names {
-        let _ = trust_codex_profile(base, config, &profile_name)?;
+        sync(&profile_name)?;
     }
     Ok(())
 }
@@ -4082,7 +4398,10 @@ mod tests {
             );
         }
         wizard.apply_doctor_report(&report);
-        assert_eq!(wizard.enabled_harnesses(), HarnessKind::REAL_HARNESSES);
+        assert_eq!(
+            wizard.enabled_harnesses(),
+            vec![HarnessKind::Codex, HarnessKind::Antigravity]
+        );
         let mut automatic = OnboardingWizard::new(&root, Some(&report));
         report.harnesses[1].auth = "signed in".into();
         automatic.apply_doctor_report(&report);

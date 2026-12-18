@@ -970,6 +970,7 @@ fn interactive_harness_from_id(harness: InteractiveHarnessId) -> InteractiveHarn
     match harness {
         InteractiveHarnessId::Codex => InteractiveHarness::Codex,
         InteractiveHarnessId::Antigravity => InteractiveHarness::Antigravity,
+        InteractiveHarnessId::OpenCode => InteractiveHarness::OpenCode,
     }
 }
 

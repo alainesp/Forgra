@@ -12,10 +12,10 @@ use crate::harness_catalog::{
 use crate::workflows::types::{HarnessKind, HarnessRole, StepKind, ToolSpec};
 
 fn provider(kind: HarnessKind) -> &'static str {
-    if kind.real_kind() == HarnessKind::Antigravity {
-        "AGY"
-    } else {
-        "Codex"
+    match kind.real_kind() {
+        HarnessKind::Antigravity => "AGY",
+        HarnessKind::OpenCode => "OpenCode",
+        _ => "Codex",
     }
 }
 fn model(kind: HarnessKind, value: &str) -> String {

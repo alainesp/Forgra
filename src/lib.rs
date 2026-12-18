@@ -30,6 +30,7 @@ pub(crate) mod labels;
 pub(crate) mod launch_manifest;
 pub(crate) mod line_diff;
 pub(crate) mod log_redaction;
+pub(crate) mod opencode_trust;
 pub(crate) mod path_containment;
 pub(crate) mod project_environment;
 pub mod prompt_catalog;
@@ -48,6 +49,7 @@ pub(crate) mod task_tests;
 pub(crate) mod task_titles;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod trust_store;
 pub mod tui;
 pub(crate) mod user_questions;
 pub mod workflows;

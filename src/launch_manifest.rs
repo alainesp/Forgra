@@ -51,6 +51,8 @@ impl LaunchStorageError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuiLaunchManifest {
     version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    acp_backed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     serial_predecessors: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,12 +86,21 @@ impl TuiLaunchOperation {
 
 impl TuiLaunchManifest {
     fn new(operation: TuiLaunchOperation) -> Self {
-        Self {
+        let mut manifest = Self {
             version: TUI_LAUNCH_MANIFEST_VERSION,
+            acp_backed: false,
             serial_predecessors: Vec::new(),
             audit_codebase: None,
             operation,
-        }
+        };
+        manifest.refresh_acp_backed();
+        manifest
+    }
+
+    fn refresh_acp_backed(&mut self) {
+        self.acp_backed = self.workflow_options().is_some_and(|options| {
+            options.uses_harness_kind(crate::workflows::types::HarnessKind::OpenCode)
+        });
     }
 
     pub fn start_workflow(
@@ -112,6 +123,7 @@ impl TuiLaunchManifest {
 
     pub(crate) fn into_resume_workflow(mut self, options: TaskOptions) -> Self {
         self.operation = TuiLaunchOperation::Resume { options };
+        self.refresh_acp_backed();
         self
     }
 
@@ -366,8 +378,19 @@ pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest
     {
         return Err(NewerLaunchManifest(version).into());
     }
+    let legacy_opencode =
+        crate::artifacts::pre_removal_opencode_harness_id(value.get("options").unwrap_or(&value))
+            .map(str::to_owned);
     let manifest: TuiLaunchManifest =
         serde_json::from_value(value).with_context(|| format!("parsing {path}"))?;
+    if !manifest.acp_backed
+        && let Some(id) = legacy_opencode
+    {
+        return Err(crate::artifacts::UnsupportedRecord(format!(
+            "{path}: unsupported harness '{id}' in pre-removal OpenCode launch manifest"
+        ))
+        .into());
+    }
     if manifest.version != TUI_LAUNCH_MANIFEST_VERSION {
         bail!(
             "unsupported TUI launch manifest version {}",

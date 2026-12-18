@@ -71,17 +71,7 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
         (
             "config.json",
             "harnesses.enabled[0]",
-            r#"{"harnesses":{"enabled":["opencode"]}}"#,
-        ),
-        (
-            "config.json",
-            "harnesses.enabled[0]",
             r#"{"harnesses":{"enabled":["claude"]}}"#,
-        ),
-        (
-            "config.json",
-            "harness_profiles.quick.harness",
-            r#"{"harness_profiles":{"quick":{"harness":"opencode"}}}"#,
         ),
         (
             "config.json",
@@ -91,27 +81,12 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
         (
             "tui.json",
             "composer.interactive_harness",
-            r#"{"composer":{"interactive_harness":"opencode"}}"#,
-        ),
-        (
-            "tui.json",
-            "composer.interactive_harness",
             r#"{"composer":{"interactive_harness":"claude"}}"#,
-        ),
-        (
-            "tui.json",
-            "composer.targets.opencode",
-            r#"{"composer":{"targets":{"opencode":{}}}}"#,
         ),
         (
             "tui.json",
             "composer.targets.claude",
             r#"{"composer":{"targets":{"claude":{}}}}"#,
-        ),
-        (
-            "tui.json",
-            "workflow_overrides.ask.ask.harness",
-            r#"{"workflow_overrides":{"ask":{"ask":{"harness":"opencode"}}}}"#,
         ),
         (
             "tui.json",
@@ -175,6 +150,74 @@ fn removed_harness_saved_runs_reject_resume_and_retry_in_place() {
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
+}
+
+#[test]
+fn trust_opencode_records_repository_and_full_access_profiles() {
+    let workspace = CliWorkspace::with_git();
+    std::fs::create_dir_all(workspace.root().join(".forgra")).unwrap();
+    std::fs::write(
+        workspace.root().join(".forgra/config.json"),
+        r#"{
+            "harness_profiles": {
+                "danger": {
+                    "harness": "opencode",
+                    "model": "opencode/deepseek-v4.1-flash-free",
+                    "approval_policy": "full_access"
+                }
+            },
+            "roles": { "plan": "danger" }
+        }"#,
+    )
+    .unwrap();
+    let first = workspace
+        .command()
+        .args(["trust", "opencode", "--target", ".", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(report["repository_trusted"], true, "{report}");
+    assert_eq!(report["full_access"], true, "{report}");
+    assert_eq!(
+        report["full_access_profiles"],
+        serde_json::json!(["danger"])
+    );
+    assert_eq!(report["written"], true);
+    let trust_path = workspace
+        .root()
+        .join(".git/info/forgra-opencode-trust.json");
+    assert!(trust_path.is_file());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&trust_path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["full_access"], true);
+    assert!(saved["full_access_profiles"]["danger"].is_string());
+
+    workspace
+        .command()
+        .args(["trust", "opencode", "--target", "."])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already trusted"))
+        .stdout(predicate::str::contains(
+            "Full Access profiles acknowledged: danger",
+        ));
+    std::fs::write(&trust_path, r#"{"version":99}"#).unwrap();
+    workspace
+        .command()
+        .args(["trust", "opencode", "--target", "."])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "unsupported OpenCode trust record version",
+        ));
+    assert_eq!(
+        std::fs::read_to_string(&trust_path).unwrap(),
+        r#"{"version":99}"#
+    );
 }
 
 #[test]

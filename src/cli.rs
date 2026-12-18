@@ -30,6 +30,7 @@ use crate::harness_adapters::HarnessAdapterMap;
 use crate::labels::{
     add_labels, clear_labels, display_labels, normalize_labels, remove_labels, set_labels,
 };
+use crate::opencode_trust::{OpenCodeTrustCommandReport, trust_opencode_config};
 use crate::queue::{QueueItem, QueueStore, enqueue_task_pr, queue_recovery_detail_lines};
 use crate::task_runner::{
     TaskOptions, TaskOutcome, TaskRunner, accept_plan_approval, answer_user_step, cleanup_task,
@@ -155,6 +156,7 @@ enum WorktreeCommand {
 #[derive(Debug, Subcommand)]
 enum TrustCommand {
     Codex(TrustCodexArgs),
+    Opencode(TrustOpencodeArgs),
     #[command(name = "jira-host")]
     JiraHost(TrustJiraHostArgs),
 }
@@ -412,6 +414,14 @@ struct WorktreePruneArgs {
 
 #[derive(Debug, Args)]
 struct TrustCodexArgs {
+    #[arg(long)]
+    target: Option<Utf8PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TrustOpencodeArgs {
     #[arg(long)]
     target: Option<Utf8PathBuf>,
     #[arg(long)]
@@ -882,6 +892,14 @@ fn run_trust_command(command: TrustCommand) -> Result<()> {
             let report = trust_codex_config(&repo.root, &config)?;
             print_value_or_text(args.json, &report, || format_codex_trust_report(&report))
         }
+        TrustCommand::Opencode(args) => {
+            let target = args.target.unwrap_or(current_utf8_dir()?);
+            let repo = GitRepo::require(&target)?;
+            let config = crate::harness_config::load_validated_forgra_config(&repo.root)
+                .with_context(|| format!("loading Forgra config from git root '{}'", repo.root))?;
+            let report = trust_opencode_config(&repo.root, &config)?;
+            print_value_or_text(args.json, &report, || format_opencode_trust_report(&report))
+        }
         TrustCommand::JiraHost(args) => {
             let target = args.target.unwrap_or(current_utf8_dir()?);
             let repo = GitRepo::require(&target)?;
@@ -1187,6 +1205,28 @@ fn format_codex_trust_report(report: &CodexTrustCommandReport) -> String {
             report.trust_path
         )
     }
+}
+
+fn format_opencode_trust_report(report: &OpenCodeTrustCommandReport) -> String {
+    let status = if report.written {
+        "trusted repository OpenCode configuration"
+    } else if report.repository_trusted {
+        "repository OpenCode configuration already trusted"
+    } else {
+        "OpenCode trust was not written"
+    };
+    let mut text = status.to_owned();
+    if !report.full_access_profiles.is_empty() {
+        text.push_str(&format!(
+            "\nFull Access profiles acknowledged: {}",
+            report.full_access_profiles.join(", ")
+        ));
+    }
+    for entry in &report.dangerous_entries {
+        text.push_str(&format!("\nwarning: {entry}"));
+    }
+    text.push_str(&format!("\npath: {}", report.trust_path));
+    text
 }
 
 fn format_jira_host_trust_report(report: &JiraHostTrustCommandReport) -> String {

@@ -1,20 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, TryLockError};
-use std::io;
-use std::time::{Duration, Instant};
+use std::{fs, io};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 use time::OffsetDateTime;
 
-use crate::artifacts::{read_json, write_json};
-use crate::git::run_git_at;
+use crate::artifacts::write_json;
 use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
 use crate::harness_config::{ForgraConfig, HarnessProfile, parse_harness_role, role_id};
+use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
 use crate::workflows::types::{HarnessKind, HarnessRole};
 
 const FINGERPRINT_VERSION: u8 = 2;
@@ -163,16 +160,7 @@ impl DangerousCodexConfig {
 }
 
 pub fn trust_path_for_repo(repo_root: &Utf8Path) -> Result<Utf8PathBuf> {
-    let path_text = run_git_at(
-        repo_root,
-        ["rev-parse", "--git-path", "info/forgra-codex-trust.json"],
-    )
-    .with_context(|| format!("resolving Codex trust path for '{repo_root}'"))?;
-    let mut path = Utf8PathBuf::from(path_text.trim());
-    if path.is_relative() {
-        path = repo_root.join(path);
-    }
-    Ok(path)
+    trust_path(repo_root, HarnessKind::Codex)
 }
 
 pub fn evaluate_codex_trust(
@@ -244,7 +232,7 @@ pub fn trust_codex_config(
         .map(|(name, profile)| Ok((name.clone(), profile.fingerprint()?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let acknowledgement = CodexTrustAcknowledgement { profiles };
-    let _lock = lock_codex_trust(&trust_path)?;
+    let _lock = lock_trust(&trust_path, "Codex")?;
     let written = read_codex_trust_acknowledgement(&trust_path)?.as_ref() != Some(&acknowledgement);
     if written {
         write_json(&trust_path, &acknowledgement)?;
@@ -271,7 +259,7 @@ pub fn trust_codex_profile(
         return Ok(false);
     };
     let fingerprint = profile.fingerprint()?;
-    let _lock = lock_codex_trust(&trust_path)?;
+    let _lock = lock_trust(&trust_path, "Codex")?;
     let mut acknowledgement = read_codex_trust_acknowledgement(&trust_path)?.unwrap_or_default();
     if acknowledgement.profiles.get(profile_name) == Some(&fingerprint) {
         return Ok(false);
@@ -285,7 +273,7 @@ pub fn trust_codex_profile(
 
 pub fn revoke_codex_profile_trust(repo_root: &Utf8Path, profile_name: &str) -> Result<bool> {
     let trust_path = trust_path_for_repo(repo_root)?;
-    let _lock = lock_codex_trust(&trust_path)?;
+    let _lock = lock_trust(&trust_path, "Codex")?;
     let Some(mut acknowledgement) = read_codex_trust_acknowledgement(&trust_path)? else {
         return Ok(false);
     };
@@ -354,48 +342,9 @@ fn downgrade_untrusted_codex_profile(profile: &mut HarnessProfile) {
     }
 }
 
-// Atomic replacement changes the data file's identity. All writers lock the same
-// persistent sibling across the entire read, update and replacement or removal.
-fn lock_codex_trust(path: &Utf8Path) -> Result<File> {
-    let lock_path = path.with_extension("lock");
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {parent}"))?;
-    }
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("opening Codex trust lock at {lock_path}"))?;
-    let deadline = Instant::now() + Duration::from_millis(250);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    bail!("Codex trust is busy at {lock_path}, retry the update");
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {lock_path}"));
-            }
-        }
-    }
-}
-
 fn read_codex_trust_acknowledgement(path: &Utf8Path) -> Result<Option<CodexTrustAcknowledgement>> {
-    let value: Value = match read_json(path) {
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(None);
-        }
-        result => result?,
+    let Some(value) = read_trust_json(path)? else {
+        return Ok(None);
     };
     if !value.get("profiles").is_some_and(Value::is_object) {
         anyhow::bail!("unsupported trust record at {path}");
@@ -460,16 +409,6 @@ fn affected_roles_for_untrusted_profiles(
     roles
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
-
 fn untrusted_codex_warning(role: Option<HarnessRole>, trust_path: &Utf8Path) -> String {
     let scope = role
         .map(|role| format!(" for role '{}'", role_id(role)))
@@ -480,6 +419,7 @@ fn untrusted_codex_warning(role: Option<HarnessRole>, trust_path: &Utf8Path) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::read_json;
     use crate::harness_config::parse_forgra_config;
     use crate::test_support::temp_git_repo;
 
@@ -873,7 +813,7 @@ mod tests {
         let path = trust_path_for_repo(&repo_root).unwrap();
         trust_codex_profile(&repo_root, &config, "plan-danger").unwrap();
         let original = fs::read(&path).unwrap();
-        let lock = lock_codex_trust(&path).unwrap();
+        let lock = lock_trust(&path, "Codex").unwrap();
         for error in [
             trust_codex_config(&repo_root, &config).unwrap_err(),
             trust_codex_profile(&repo_root, &config, "review-danger").unwrap_err(),

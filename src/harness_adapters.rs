@@ -48,7 +48,7 @@ pub(crate) use self::codex_questions::{
     codex_user_question_options, codex_user_question_text,
 };
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
-pub use self::routing::{AntigravityAdapter, CodexAdapter};
+pub use self::routing::{AntigravityAdapter, CodexAdapter, OpenCodeAdapter};
 pub(crate) use self::stream_display::{
     CodexJsonlDisplayFormatter, normalize_codex_jsonl_display_text,
 };
@@ -57,7 +57,7 @@ pub use self::types::*;
 use self::codex_app::*;
 use self::common::*;
 #[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) use tests::streaming_acp_shim;
+pub(crate) use tests::{opencode_acp_shim, streaming_acp_shim};
 
 #[cfg(test)]
 mod tests {
@@ -93,6 +93,8 @@ mod tests {
     enum ShimMode {
         SuccessJson,
         AcpQuestions,
+        #[cfg(feature = "tui-harness-tests")]
+        OpenCodeAcp,
         AsyncInterrupt,
         AsyncWorkflow,
         AsyncRepair,
@@ -137,6 +139,8 @@ mod tests {
             match self {
                 Self::SuccessJson => "success-json",
                 Self::AcpQuestions => "acp-questions",
+                #[cfg(feature = "tui-harness-tests")]
+                Self::OpenCodeAcp => "opencode-acp",
                 Self::AsyncInterrupt => "async-interrupt",
                 Self::AsyncWorkflow => "async-workflow",
                 Self::AsyncRepair => "async-repair",
@@ -284,11 +288,20 @@ mod tests {
         shim
     }
 
+    #[cfg(feature = "tui-harness-tests")]
+    pub(crate) fn opencode_acp_shim() -> impl Sized {
+        HarnessCliShim::new(ShimMode::OpenCodeAcp)
+    }
+
     impl HarnessCliShim {
         fn new(mode: ShimMode) -> Self {
             let temp = tempdir().unwrap();
             for name in ["codex", "agy"] {
                 expose_fake_harness(temp.path(), name);
+            }
+            #[cfg(feature = "tui-harness-tests")]
+            if matches!(mode, ShimMode::OpenCodeAcp) {
+                expose_fake_harness(temp.path(), "opencode");
             }
             let record_path = temp.path().join("records.jsonl");
             let env_guard = PathEnvGuard::prepend(temp.path(), &record_path, mode);
@@ -2026,7 +2039,15 @@ mod tests {
                 metadata.step("implement")
             );
             assert_eq!(store.step_user_answers("plan")?.len(), 2);
-            assert_eq!(metadata.runtime_options.as_ref(), Some(&options));
+            let mut saved_options = metadata.runtime_options.clone().expect("runtime options");
+            assert!(
+                saved_options
+                    .profile_approvals
+                    .values()
+                    .all(Option::is_none)
+            );
+            saved_options.profile_approvals.clear();
+            assert_eq!(&saved_options, &options);
         }
         Ok(())
     }

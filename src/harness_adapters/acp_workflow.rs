@@ -27,7 +27,7 @@ pub(crate) struct LiveAcpPermissionRequired;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Antigravity returned neither a completed <forgra_plan> nor a clear question after clarification. Retry the Plan step to continue."
+    "The ACP agent returned neither a completed <forgra_plan> nor a clear question after clarification. Retry the Plan step to continue."
 )]
 pub(crate) struct AmbiguousAcpPlan;
 
@@ -76,7 +76,8 @@ impl AcpRecovery {
         step: &str,
         retry: Option<&str>,
     ) -> Result<Option<Self>> {
-        (harness.real_kind() == HarnessKind::Antigravity)
+        harness
+            .is_acp()
             .then(|| Self::for_step(store, step, retry == Some(step)))
             .transpose()
     }
@@ -186,6 +187,8 @@ struct QueueAnswer {
 #[serde(deny_unknown_fields)]
 struct Pause {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<HarnessKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     step: String,
     session: String,
@@ -214,6 +217,16 @@ struct Pause {
 }
 
 impl Pause {
+    fn provider_kind(&self) -> HarnessKind {
+        self.provider
+            .unwrap_or(HarnessKind::Antigravity)
+            .real_kind()
+    }
+
+    fn belongs_to_provider(&self, harness: HarnessKind) -> bool {
+        self.provider_kind() == harness.real_kind()
+    }
+
     fn saved_answer<'a>(&self, recovery: &'a AcpRecovery) -> Option<&'a Value> {
         let (question, answer) = recovery.answer.as_ref()?;
         (!self.consumed && question == &self.question).then_some(answer)
@@ -422,6 +435,7 @@ impl WorkflowHost<'_> {
             }
         }
         Ok(Pause {
+            provider: Some(self.request.harness.real_kind()),
             pending_permissions,
             session: session.session_id.clone(),
             step: self.request.step_id.clone(),
@@ -465,7 +479,7 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
         "move" => &[],
         // A shell command can reach beyond its declared cwd and locations.
         "execute" => return None,
-        "read" | "edit" | "delete" => &["Path", "TargetFile", "AbsolutePath", "path"],
+        "read" | "edit" | "delete" => &["Path", "TargetFile", "AbsolutePath", "path", "filePath"],
         _ => return None,
     };
     if move_paths.is_none()
@@ -487,17 +501,25 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
         "ACP workspace",
     )])
     .ok()?;
-    let scoped_paths = ["Path", "TargetFile", "AbsolutePath", "path", "Cwd", "cwd"]
-        .into_iter()
-        .filter_map(|key| action["rawInput"][key].as_str())
-        .chain(move_paths.into_iter().flatten())
-        .chain(
-            action["locations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|location| location["path"].as_str().unwrap_or("")),
-        );
+    let scoped_paths = [
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "path",
+        "filePath",
+        "Cwd",
+        "cwd",
+    ]
+    .into_iter()
+    .filter_map(|key| action["rawInput"][key].as_str())
+    .chain(move_paths.into_iter().flatten())
+    .chain(
+        action["locations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|location| location["path"].as_str().unwrap_or("")),
+    );
     for path in scoped_paths {
         let path = camino::Utf8Path::new(path);
         let absolute = request.cwd.join(path);
@@ -552,6 +574,26 @@ impl Host for WorkflowHost<'_> {
         Ok(())
     }
 
+    fn provider(&self) -> crate::acp::provider::Provider {
+        crate::acp::provider::Provider::from_harness(self.request.harness)
+    }
+
+    fn trust_root(&self) -> Option<Utf8PathBuf> {
+        self.request
+            .execution
+            .workspace
+            .catalog_root
+            .clone()
+            .or_else(|| {
+                self.request
+                    .execution
+                    .workspace
+                    .workspace_writable_root
+                    .clone()
+            })
+            .or(Some(self.request.cwd.clone()))
+    }
+
     fn provider_defaults(&self) -> bool {
         self.request.execution.workspace.provider_defaults
     }
@@ -590,6 +632,9 @@ impl Host for WorkflowHost<'_> {
         harness_idle_recovery_continuation(self.request)
     }
     fn session(&mut self, s: &Session) -> Result<()> {
+        if let Some(root) = self.trust_root() {
+            let _ = crate::harness_catalog::persist_opencode_session_catalog(&root, s);
+        }
         if let Some(pause) = self.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
             && (pause.text_options.is_some() || pause.clarification_sent)
         {
@@ -600,19 +645,22 @@ impl Host for WorkflowHost<'_> {
         }
         if let Some(sender) = &self.request.execution.output.event_sender {
             let (model, effort) = s.current_model_selection();
+            let antigravity = self.request.harness.real_kind() == HarnessKind::Antigravity;
             let automatic = self.request.options.model.is_none() && self.prior.is_none();
             let choices = s.select_option_entries("model").unwrap_or_default();
-            let offers_neon = choices.iter().any(|(label, id)| {
-                crate::harness_catalog::is_antigravity_default_model(
-                    crate::harness_catalog::antigravity::model_choice(id, label).0,
-                ) || crate::harness_catalog::is_antigravity_default_model(id)
-            });
+            let offers_neon = antigravity
+                && choices.iter().any(|(label, id)| {
+                    crate::harness_catalog::is_antigravity_default_model(
+                        crate::harness_catalog::antigravity::model_choice(id, label).0,
+                    ) || crate::harness_catalog::is_antigravity_default_model(id)
+                });
             let fallback = if automatic
                 && !choices.is_empty()
                 && !offers_neon
                 && model
                     .as_deref()
                     .is_some_and(|v| !crate::harness_catalog::is_antigravity_default_model(v))
+                && antigravity
             {
                 Some("Preferred model unavailable".into())
             } else if automatic
@@ -626,15 +674,16 @@ impl Host for WorkflowHost<'_> {
             } else {
                 None
             };
-            let managed = model
-                .as_deref()
-                .is_some_and(|m| m.starts_with("Orchestrator ("))
+            let managed = antigravity
+                && model
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("Orchestrator ("))
                 && effort.is_none()
                 && s.config_option("thought_level").is_none();
             let _ = sender.send(HarnessStreamEvent::Selection {
                 step_id: self.request.step_id.clone(),
                 evidence: Box::new(crate::artifacts::SelectionEvidence {
-                    provider: Some(crate::workflows::types::HarnessKind::Antigravity),
+                    provider: Some(self.request.harness.real_kind()),
                     turn: Some(s.session_id.clone()),
                     model,
                     model_id: s.current_value("model").map(str::to_owned),
@@ -973,6 +1022,16 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     }
     let session_file = recovery.map(|r| r.path.with_extension("session.json"));
     let prior = prior.filter(|p| !p.completed && p.step == request.step_id);
+    if let Some(prior) = &prior
+        && !prior.belongs_to_provider(request.harness)
+    {
+        bail!(
+            "ACP recovery record belongs to {}; retry step '{}' explicitly to start a fresh {} session",
+            prior.provider_kind().display_name(),
+            request.step_id,
+            request.harness.display_name()
+        );
+    }
     let resume = prior.is_some();
     let mut prompt = prompt_with_requested_skill(&request)?;
     if let Some(pause) = prior.as_ref().filter(|p| {
@@ -1100,11 +1159,13 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         output,
         user_question: result.question.map(Into::into),
         actual_invocation: host.session.as_ref().map(|s| {
+            let (model, effort) = s.current_model_selection();
             crate::artifacts::HarnessInvocationActual {
                 approval: result.approval,
                 thread_id: Some(s.session_id.clone()),
-                model: s.model_label(None).map(str::to_owned),
-                effort: s.current_model_selection().1,
+                model,
+                effort,
+                provider: Some(s.provider().command_name().to_owned()),
                 ..Default::default()
             }
         }),
@@ -1149,6 +1210,7 @@ mod tests {
             clarification_sent: false,
         };
         let mut s = Session {
+            provider: Some(HarnessKind::Antigravity),
             completed_compaction_ids: Default::default(),
             last_session_usd: None,
             session_id: "s".into(),
@@ -1156,6 +1218,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            writable_agent: None,
         };
         let mut observe = |config| {
             s.config = config;
@@ -1267,6 +1330,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"keep":{"type":"string"}},"required":["keep"]});
         let pause = Pause {
+            provider: None,
             pending_permissions: Default::default(),
             explain: None,
             step: "queue_conflict_resolution".into(),
@@ -1348,6 +1412,7 @@ mod tests {
             fresh: false,
         });
         let session = Session {
+            provider: Some(HarnessKind::Antigravity),
             completed_compaction_ids: Default::default(),
             last_session_usd: None,
             session_id: "s".into(),
@@ -1355,6 +1420,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            writable_agent: None,
         };
         let read = |path, options: &HarnessOptions| {
             AcpDialog::new(
@@ -1520,6 +1586,7 @@ mod tests {
         let schema =
             json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]});
         let prior = Pause {
+            provider: Some(HarnessKind::Antigravity),
             pending_permissions: Default::default(),
             explain: None,
             step: "extract".into(),
@@ -1555,6 +1622,7 @@ mod tests {
         let mut host = WorkflowHost {
             request: &request,
             session: Some(Session {
+                provider: Some(HarnessKind::Antigravity),
                 completed_compaction_ids: Default::default(),
                 last_session_usd: None,
                 session_id: "s-form".into(),
@@ -1562,6 +1630,7 @@ mod tests {
                 config: Value::Null,
                 commands: Value::Null,
                 images: None,
+                writable_agent: None,
             }),
             prior: Some(Arc::new(Mutex::new(prior))),
             clarification_sent: false,

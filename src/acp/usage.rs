@@ -254,13 +254,14 @@ impl TurnUsage {
                 .into(),
             );
         }
+        let provider = session.provider().harness_kind().harness_id().to_owned();
         self.prompts.insert(
             id,
             PromptUsage {
                 segments: vec![RequestUsageRecord {
                     thread_id: Some(session.session_id.clone()),
                     turn_id: Some(self.turn_id.clone()),
-                    provider: Some("antigravity".into()),
+                    provider: Some(provider),
                     model: confirmed.or(requested).map(str::to_owned),
                     model_id: choice
                         .filter(|(id, label)| id != label)

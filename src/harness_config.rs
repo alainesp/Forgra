@@ -135,11 +135,8 @@ impl HarnessProfile {
         if model.is_some() || harness_changed {
             self.model.clone_from(model);
         }
-        // An explicit AGY model with no effort uses the provider default.
-        if effort.is_some()
-            || harness_changed
-            || (next.real_kind() == HarnessKind::Antigravity && model.is_some())
-        {
+        // An explicit ACP model with no effort uses the provider default.
+        if effort.is_some() || harness_changed || (next.real_kind().is_acp() && model.is_some()) {
             self.effort.clone_from(effort);
         }
         self.harness = next;
@@ -637,6 +634,7 @@ pub fn update_onboarding_forgra_config(
         base,
         enabled_harnesses,
         primary_harness,
+        None,
         approval_policy,
         Some(queue_tests),
         project_environment_setup,
@@ -645,10 +643,12 @@ pub fn update_onboarding_forgra_config(
     .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_onboarding_config(
     base: &Utf8Path,
     enabled_harnesses: &[HarnessKind],
     primary_harness: HarnessKind,
+    primary_model: Option<&str>,
     approval_policy: ApprovalPolicy,
     queue_tests: Option<&[Vec<String>]>,
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
@@ -667,6 +667,15 @@ pub(crate) fn apply_onboarding_config(
                 harness.display_name()
             );
         }
+    }
+    let primary_model = normalized_optional_value(primary_model);
+    if primary_harness == HarnessKind::OpenCode && primary_model.is_none() {
+        bail!(
+            "onboarding requires one explicit OpenCode starting model when OpenCode is the primary harness"
+        );
+    }
+    if primary_harness != HarnessKind::OpenCode && primary_model.is_some() {
+        bail!("an explicit onboarding model is only supported for OpenCode");
     }
     let path = config_path(base);
     let (mut root, config) = read_mutable_config_root(&path)?;
@@ -694,6 +703,10 @@ pub(crate) fn apply_onboarding_config(
             profile.effort = None;
         }
         profile.harness = primary_harness;
+        if primary_harness == HarnessKind::OpenCode {
+            profile.model.clone_from(&primary_model);
+            profile.effort = None;
+        }
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
         write_role_profile_to_root(&mut root, info.role, &profile_name, &profile)?;
@@ -957,6 +970,13 @@ pub fn effective_profile_from_base(
         (profile.model, profile.effort) = catalog
             .harness(profile.harness)
             .antigravity_selection(profile.model.as_deref(), profile.effort.as_deref());
+        return profile;
+    }
+    if profile.harness.real_kind() == HarnessKind::OpenCode {
+        // Omitted model or effort is negotiated with the ACP session instead
+        // of inventing a catalog default for the user.
+        profile.model = normalized_optional_value(profile.model.as_deref());
+        profile.effort = normalized_optional_value(profile.effort.as_deref());
         return profile;
     }
     let explicit_effort = normalized_optional_value(profile.effort.as_deref());

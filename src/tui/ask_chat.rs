@@ -80,8 +80,7 @@ impl AskKey {
         let mut record: InteractiveSessionRecord = read_json(&path)?;
         anyhow::ensure!(
             record.ask.as_ref().map(|a| a.key) == Some(self)
-                && record.acp
-                    == (record.harness == InteractiveHarness::Antigravity).then_some(true),
+                && record.acp == record.harness.is_acp().then_some(true),
             "Invalid Ask chat identity in {path}"
         );
         record.live_tab_id = None;
@@ -582,7 +581,14 @@ fn initial_settings(
 ) -> HarnessOptions {
     let mut options = HarnessOptions::default();
     if let Some(s) = summary {
-        options.model = s.actual_model.clone().or_else(|| s.requested_model.clone());
+        options.model = if harness == InteractiveHarness::OpenCode {
+            // OpenCode requires exact provider/model identifiers. Prefer the
+            // saved request when an older record stored a display label as the
+            // observed model.
+            s.requested_model.clone().or_else(|| s.actual_model.clone())
+        } else {
+            s.actual_model.clone().or_else(|| s.requested_model.clone())
+        };
         options.effort = if harness == InteractiveHarness::Codex {
             s.requested_effort.clone()
         } else {
@@ -774,6 +780,7 @@ impl TuiApp {
             .real_kind()
         {
             HarnessKind::Antigravity => InteractiveHarness::Antigravity,
+            HarnessKind::OpenCode => InteractiveHarness::OpenCode,
             _ => InteractiveHarness::Codex,
         };
         let cwd = metadata.target.clone();
@@ -846,7 +853,7 @@ impl TuiApp {
         tab.ask = Some(key);
         tab.saved_ask_turns = record.turns.len();
         tab.thread_id = record.ask.as_ref().and_then(|a| a.thread_id.clone());
-        if harness == InteractiveHarness::Antigravity {
+        if harness.is_acp() {
             tab.acp_settings = read_json(dir.join("acp.json")).ok();
         }
         tab.turn_generation = record
@@ -1042,6 +1049,7 @@ impl AskKey {
     pub fn acp_resume(self, base: &Utf8Path, cwd: &Utf8Path) -> Result<bool> {
         let path = self.dir(base).join("acp.json");
         let record = self.load(base)?.context("Missing Ask session")?;
+        let harness = record.harness;
         let ask = record.ask.context("Missing Ask link")?;
         // A prepared ACP session can exist before its first prompt is sent.
         // Only the committed identity may authorize resuming that local file.
@@ -1059,7 +1067,9 @@ impl AskKey {
             read_json::<crate::acp::Session>(saved).ok()
         };
         let Some(session) = prior.filter(|s| {
-            s.cwd == cwd && ask.thread_id.as_ref().is_none_or(|id| id == &s.session_id)
+            s.cwd == cwd
+                && s.provider().harness_kind() == harness.harness_kind()
+                && ask.thread_id.as_ref().is_none_or(|id| id == &s.session_id)
         }) else {
             return Ok(false);
         };

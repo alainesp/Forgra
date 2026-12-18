@@ -76,10 +76,10 @@ mod deps {
     };
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,
-        ProjectEnvironmentSetup, apply_onboarding_config, default_effort_for_harness_role,
-        default_profile_for_role, effective_profile_for_role, load_forgra_config,
-        load_validated_forgra_config, normalized_optional_value, profile_for_role_or_default,
-        profile_name_for_role_or_default, update_role_profile,
+        ProjectEnvironmentSetup, default_effort_for_harness_role, default_profile_for_role,
+        effective_profile_for_role, load_forgra_config, load_validated_forgra_config,
+        normalized_optional_value, profile_for_role_or_default, profile_name_for_role_or_default,
+        update_role_profile,
     };
     pub(super) use crate::labels::{
         ConfiguredLabel, configured_label_color, display_label, display_labels, labels_match_text,

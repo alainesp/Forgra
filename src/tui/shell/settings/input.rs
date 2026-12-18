@@ -312,7 +312,7 @@ impl TuiApp {
                 mut selected_entry,
             } => {
                 let role = self.selected_settings_role();
-                let entries = self.settings_model_entries(role);
+                let entries = self.settings_model_entries_for_query(role, &value);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Backspace => {
@@ -387,7 +387,7 @@ impl TuiApp {
                 mut selected_entry,
             } => {
                 let role = self.selected_settings_role();
-                let entries = self.settings_effort_entries(role);
+                let entries = self.settings_effort_entries_for_query(role, &value);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Backspace => {
@@ -435,7 +435,9 @@ impl TuiApp {
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
-                        profile.effort = normalized_optional_value(Some(&effort));
+                        let harness = profile.harness;
+                        profile.effort = normalized_optional_value(Some(&effort))
+                            .filter(|effort| !is_default_acp_effort(harness, effort));
                         self.save_role_profile(role, profile, false);
                     }
                     _ => {

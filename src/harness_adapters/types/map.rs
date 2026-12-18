@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
-use crate::harness_adapters::routing::{AntigravityAdapter, CodexAdapter};
+use crate::harness_adapters::routing::{AntigravityAdapter, CodexAdapter, OpenCodeAdapter};
 use crate::workflows::types::HarnessKind;
 
 #[async_trait]
@@ -27,6 +27,7 @@ impl HarnessAdapterMap {
         let mut map = Self::new();
         map.insert(HarnessKind::Codex, Arc::new(CodexAdapter));
         map.insert(HarnessKind::Antigravity, Arc::new(AntigravityAdapter));
+        map.insert(HarnessKind::OpenCode, Arc::new(OpenCodeAdapter));
         map
     }
 

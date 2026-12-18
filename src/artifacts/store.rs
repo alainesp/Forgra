@@ -163,7 +163,9 @@ impl ArtifactStore {
         };
         let _lock = store.acquire_metadata_write_lock()?;
         store.ensure_metadata_matches_store(metadata)?;
-        if !write_json_noclobber(store.metadata_path(), metadata)? {
+        let mut saved = metadata.clone();
+        saved.sync_acp_backed_marker();
+        if !write_json_noclobber(store.metadata_path(), &saved)? {
             // Preserve identity and transcript-format diagnostics on a collision.
             store.read_metadata()?;
             bail!(
@@ -545,7 +547,9 @@ impl ArtifactStore {
 
     fn persist_metadata(&self, metadata: &TaskMetadata) -> Result<()> {
         self.ensure_metadata_matches_store(metadata)?;
-        write_json(self.metadata_path(), metadata)
+        let mut saved = metadata.clone();
+        saved.sync_acp_backed_marker();
+        write_json(self.metadata_path(), &saved)
     }
 
     pub fn replace_metadata(&self, metadata: &TaskMetadata) -> Result<()> {

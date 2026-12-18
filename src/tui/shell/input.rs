@@ -311,19 +311,21 @@ impl TuiApp {
         if self.live_process_count() > 0 {
             sessions.push("terminal");
         }
-        let live_codex = self
-            .tabs
-            .iter()
-            .any(|tab| matches!(&tab.kind, MainTabKind::CodexSession(s) if s.status.is_running() && s.harness == InteractiveHarness::Codex));
-        let live_antigravity = self
-            .tabs
-            .iter()
-            .any(|tab| matches!(&tab.kind, MainTabKind::CodexSession(s) if s.status.is_running() && s.harness == InteractiveHarness::Antigravity));
-        if live_codex {
-            sessions.push("Codex");
-        }
-        if live_antigravity {
-            sessions.push("Antigravity");
+        for harness in [
+            InteractiveHarness::Codex,
+            InteractiveHarness::Antigravity,
+            InteractiveHarness::OpenCode,
+        ] {
+            let live = self.tabs.iter().any(|tab| {
+                matches!(
+                    &tab.kind,
+                    MainTabKind::CodexSession(s)
+                        if s.status.is_running() && s.harness == harness
+                )
+            });
+            if live {
+                sessions.push(harness.label());
+            }
         }
 
         match sessions.as_slice() {

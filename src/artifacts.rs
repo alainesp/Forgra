@@ -26,9 +26,9 @@ mod store;
 mod transcript;
 
 pub(crate) use self::json::{
-    UnsupportedRecord, quarantine_corrupt_json, read_execution_task_metadata_or_quarantine,
-    read_json_or_quarantine, read_task_dependency_metadata, read_task_for_scan,
-    write_json_noclobber,
+    UnsupportedRecord, pre_removal_opencode_harness_id, quarantine_corrupt_json,
+    read_execution_task_metadata_or_quarantine, read_json_or_quarantine,
+    read_task_dependency_metadata, read_task_for_scan, write_json_noclobber,
 };
 pub use self::json::{insert_patch_output_fields, read_json, validate_json, write_json};
 pub use self::metadata::*;

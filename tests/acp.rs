@@ -6,11 +6,35 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+fn read_json_file(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn task_metadata(dir: &Path) -> Value {
+    read_json_file(&dir.join("task.json"))
+}
+
+fn saved_acp_session(dir: &Path) -> Value {
+    let path = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".session.json")
+        })
+        .expect("saved ACP session");
+    read_json_file(&path)
+}
+
 struct Workspace {
     _temp: TempDir,
     root: PathBuf,
     paths: OsString,
     records: PathBuf,
+    profile_name: &'static str,
     edit_before_permission: bool,
 }
 
@@ -20,14 +44,58 @@ impl Workspace {
     }
 
     fn with_approval_policy(policy: &str) -> Self {
+        Self::with_profile(
+            "agy",
+            "gemini",
+            json!({"harness":"agy","approval_policy":policy,"model":"Gemini 3.5 Flash"}),
+        )
+    }
+
+    fn opencode() -> Self {
+        Self::opencode_with_profile(json!({
+            "harness": "opencode",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "approval_policy": "ask_user"
+        }))
+    }
+
+    fn opencode_with_approval_policy(policy: &str) -> Self {
+        Self::opencode_with_profile(json!({
+            "harness": "opencode",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "approval_policy": policy
+        }))
+    }
+
+    fn opencode_with_profile(profile: Value) -> Self {
+        Self::with_profile("opencode", "ocode", profile)
+    }
+
+    fn with_profile(harness_id: &'static str, profile_name: &'static str, profile: Value) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         let bin = temp.path().join("bin");
         fs::create_dir_all(root.join(".forgra")).unwrap();
         fs::create_dir(&bin).unwrap();
-        let paths = support::install(&bin, &["agy"]);
+        let paths = support::install(&bin, &[harness_id]);
         let records = temp.path().join("calls.jsonl");
-        fs::write(root.join(".forgra/config.json"),json!({"harnesses":{"enabled":["agy"]},"harness_profiles":{"gemini":{"harness":"agy","approval_policy":policy,"model":"Gemini 3.5 Flash"}},"roles":{"ask":"gemini","plan":"gemini","implement":"gemini","review":"gemini","git":"gemini","git_conflict_resolution":"gemini"}}).to_string()).unwrap();
+        let mut config = json!({
+            "harnesses": {"enabled": [harness_id]},
+            "harness_profiles": {},
+            "roles": {}
+        });
+        config["harness_profiles"][profile_name] = profile;
+        for role in [
+            "ask",
+            "plan",
+            "implement",
+            "review",
+            "git",
+            "git_conflict_resolution",
+        ] {
+            config["roles"][role] = json!(profile_name);
+        }
+        fs::write(root.join(".forgra/config.json"), config.to_string()).unwrap();
         for args in [
             &["init", "-q"][..],
             &["config", "core.autocrlf", "false"],
@@ -49,10 +117,12 @@ impl Workspace {
             root,
             paths,
             records,
+            profile_name,
             edit_before_permission: true,
         }
     }
-    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
+
+    fn command(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgra"));
         cmd.current_dir(&self.root)
             .env("PATH", &self.paths)
@@ -70,20 +140,299 @@ impl Workspace {
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
-        let out = cmd.output().unwrap();
+        cmd
+    }
+
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
+        let out = self.command(args, extra_env).output().unwrap();
         assert!(
             out.status.success(),
-            "{}",
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
     }
+
     fn run(&self, args: &[&str], action: Option<&str>) -> Value {
         let extra = action
             .map(|a| vec![("FORGRA_FAKE_ACP_READ_PATH", a)])
             .unwrap_or_default();
         self.run_with_env(args, &extra)
     }
+
+    fn run_json(&self, args: &[&str]) -> Value {
+        self.run_with_env(args, &[])
+    }
+
+    fn trust_opencode(&self) -> Value {
+        self.run_json(&["trust", "opencode", "--target", ".", "--json"])
+    }
+
+    fn rewrite_profile(&self, profile: Value) {
+        let path = self.root.join(".forgra/config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["harness_profiles"][self.profile_name] = profile;
+        fs::write(&path, config.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn opencode_ask_uses_read_only_agent_and_records_provider_usage() {
+    let ws = Workspace::opencode();
+    let answer = ws.run_json(&["ask", "Explain the repository", "--json"]);
+    assert_eq!(answer["status"], "completed", "{answer}");
+    assert_eq!(answer["answer"], "OpenCode ACP response");
+    let dir = Path::new(answer["task_dir"].as_str().unwrap());
+    let metadata = task_metadata(dir);
+    assert_eq!(metadata["acp_backed"], true, "{metadata}");
+    assert_eq!(metadata["steps"][0]["harness"], "opencode");
+    let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["provider"], "opencode");
+    assert_eq!(reports[0]["model_id"], "opencode/deepseek-v4.1-flash-free");
+    assert_eq!(reports[0]["reported_turn_usd"], 0.20);
+    assert_eq!(metadata["steps"][0]["usage"]["tokens_read"], 10);
+    assert_eq!(metadata["steps"][0]["usage"]["tokens_written"], 4);
+    let session = saved_acp_session(dir);
+    assert_eq!(session["provider"], "opencode");
+    let options = session["config"].as_array().unwrap();
+    let mode = options
+        .iter()
+        .find(|option| option["category"] == "mode")
+        .unwrap();
+    assert_eq!(mode["currentValue"], "forgra-readonly");
+}
+
+#[test]
+fn opencode_model_and_effort_selection_uses_acp_config_options() {
+    let ws = Workspace::opencode();
+    ws.rewrite_profile(json!({
+        "harness": "opencode",
+        "model": "opencode/fixture-model",
+        "effort": "high",
+        "approval_policy": "ask_user"
+    }));
+    let answer = ws.run_json(&["ask", "Explain the repository", "--json"]);
+    assert_eq!(answer["status"], "completed", "{answer}");
+    let dir = Path::new(answer["task_dir"].as_str().unwrap());
+    let session = saved_acp_session(dir);
+    let options = session["config"].as_array().unwrap();
+    let model = options
+        .iter()
+        .find(|option| option["category"] == "model")
+        .unwrap();
+    let effort = options
+        .iter()
+        .find(|option| option["category"] == "thought_level")
+        .unwrap();
+    assert_eq!(model["currentValue"], "opencode/fixture-model");
+    assert_eq!(effort["currentValue"], "high");
+}
+
+#[test]
+fn opencode_unavailable_model_stops_before_submission() {
+    let ws = Workspace::opencode();
+    ws.rewrite_profile(json!({
+        "harness": "opencode",
+        "model": "opencode/missing-model",
+        "approval_policy": "ask_user"
+    }));
+    let out = ws
+        .command(&["ask", "Explain the repository", "--json"], &[])
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("\"task_dir\""), "{combined}");
+    let outcome: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = Path::new(outcome["task_dir"].as_str().unwrap());
+    let metadata = task_metadata(dir);
+    let error = metadata["steps"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("opencode/missing-model"), "{error}");
+    assert!(error.contains("unavailable"), "{error}");
+    let records = fs::read_to_string(&ws.records).unwrap_or_default();
+    assert!(!records.contains("acp-prompt"), "{records}");
+}
+
+#[test]
+fn opencode_plan_interview_pauses_for_form_and_resumes() {
+    let ws = Workspace::opencode();
+    let first = ws.run_json(&[
+        "task",
+        "run",
+        "plan_implement_review",
+        "--target",
+        ".",
+        "--user-prompt",
+        "FORGRA_OPENCODE_PLAN_QUESTION",
+        "--json",
+    ]);
+    assert_eq!(first["status"], "waiting_for_user", "{first}");
+    let id = first["task_id"].as_str().unwrap();
+    let dir = Path::new(first["task_dir"].as_str().unwrap());
+    let before = task_metadata(dir);
+    assert_eq!(before["acp_backed"], true);
+    let step = &before["steps"][0];
+    assert_eq!(step["harness"], "opencode");
+    let pending: Value = serde_json::from_slice(
+        &fs::read(dir.join(step["pending_question"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["question_kind"], "acp_form");
+    assert!(
+        pending["question"]
+            .as_str()
+            .unwrap()
+            .contains("Which file should the plan cover?")
+    );
+    ws.run_json(&[
+        "task",
+        "answer",
+        id,
+        "plan",
+        "--answer-json",
+        r#"{"file":"README.md"}"#,
+        "--json",
+    ]);
+    let resumed = ws.run_json(&["task", "resume", id, "--json"]);
+    assert_eq!(resumed["status"], "waiting_for_user", "{resumed}");
+    let after = task_metadata(dir);
+    let plan = &after["steps"][0];
+    assert_eq!(
+        plan["latest_harness_invocation"]["status"], "completed",
+        "{plan}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(plan["artifact"].as_str().unwrap()))
+            .unwrap()
+            .trim(),
+        "Plan for README.md"
+    );
+    assert_eq!(
+        after["step_executions"].as_array().unwrap().last().unwrap()["difficulty"]["difficulty"],
+        "low"
+    );
+}
+
+#[test]
+fn opencode_invalid_read_only_agent_stops_before_submission() {
+    let ws = Workspace::opencode();
+    let invalid = json!([{
+        "id":"forgra-readonly",
+        "mode":"primary",
+        "hidden":false,
+        "permissions":[{"action":"*","resource":"*","effect":"allow"}]
+    }])
+    .to_string();
+    let out = ws
+        .command(
+            &["ask", "Explain the repository", "--json"],
+            &[("FORGRA_FAKE_OPENCODE_AGENTS_JSON", invalid.as_str())],
+        )
+        .output()
+        .unwrap();
+    let outcome: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = Path::new(outcome["task_dir"].as_str().unwrap());
+    let metadata = task_metadata(dir);
+    assert_ne!(outcome["status"], "completed", "{outcome} {metadata}");
+    let error = metadata["steps"][0]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("forgra-readonly") && error.contains("stop before submitting"),
+        "{error}"
+    );
+    let records = fs::read_to_string(&ws.records).unwrap_or_default();
+    assert!(!records.contains("acp-prompt"), "{records}");
+}
+
+#[test]
+fn opencode_writable_requires_repository_trust_and_full_access() {
+    let ws = Workspace::opencode_with_approval_policy("full_access");
+    let first = ws.run_json(&[
+        "task",
+        "run",
+        "plan_implement_review",
+        "--target",
+        ".",
+        "--user-prompt",
+        "Implement the fixture change",
+        "--json",
+    ]);
+    assert_eq!(first["status"], "waiting_for_user", "{first}");
+    let id = first["task_id"].as_str().unwrap();
+    ws.run_json(&["task", "answer", id, "plan", "--accept", "--json"]);
+    let untrusted = ws.run_json(&["task", "resume", id, "--json"]);
+    let untrusted_dir = Path::new(untrusted["task_dir"].as_str().unwrap());
+    let untrusted_meta = task_metadata(untrusted_dir);
+    let untrusted_error = untrusted_meta["steps"][1]["error"]
+        .as_str()
+        .or_else(|| untrusted_meta["steps"][0]["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        untrusted_error.contains("requires repository trust")
+            || untrusted_error.contains("requires separate explicit trust"),
+        "{untrusted_error} {untrusted_meta}"
+    );
+    assert!(
+        !ws.root
+            .join(".git/info/forgra-opencode-trust.json")
+            .exists(),
+        "writable launch must not create trust"
+    );
+    let report = ws.trust_opencode();
+    assert_eq!(report["repository_trusted"], true);
+    assert_eq!(report["full_access"], true, "{report}");
+    assert!(
+        report["full_access_profiles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ocode"))
+    );
+    assert!(
+        ws.root
+            .join(".git/info/forgra-opencode-trust.json")
+            .is_file()
+    );
+    // Rewrite the profile back to ask_user and confirm repository-only trust
+    // does not permit a later Full Access profile.
+    ws.rewrite_profile(json!({
+        "harness": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "approval_policy": "full_access"
+    }));
+    // A fresh trust record without full_access is enough for repository trust
+    // but must not silently grant Full Access to a changed profile.
+    let trust_path = ws.root.join(".git/info/forgra-opencode-trust.json");
+    fs::write(&trust_path, r#"{"version":1,"full_access":false}"#).unwrap();
+    let second = ws.run_json(&[
+        "task",
+        "run",
+        "plan_implement_review",
+        "--target",
+        ".",
+        "--user-prompt",
+        "Implement another fixture change",
+        "--json",
+    ]);
+    assert_eq!(second["status"], "waiting_for_user", "{second}");
+    let second_id = second["task_id"].as_str().unwrap();
+    ws.run_json(&["task", "answer", second_id, "plan", "--accept", "--json"]);
+    let denied = ws.run_json(&["task", "resume", second_id, "--json"]);
+    assert_eq!(denied["status"], "waiting_for_user", "{denied}");
+    let denied_dir = Path::new(denied["task_dir"].as_str().unwrap());
+    let denied_meta = task_metadata(denied_dir);
+    assert!(denied_meta["steps"][1]["error"].is_null(), "{denied_meta}");
+    assert_eq!(
+        denied_meta["runtime_options"]["profile_approvals"]["implement_low"], "ask_user",
+        "{denied_meta}"
+    );
+    assert!(
+        denied_meta["steps"][1]["pending_question"].is_string(),
+        "{denied_meta}"
+    );
 }
 
 #[test]

@@ -248,6 +248,18 @@ impl TaskOptions {
         self.step_harness_overrides.get(step_id)
     }
 
+    pub(crate) fn uses_harness_kind(&self, kind: HarnessKind) -> bool {
+        let kind = kind.real_kind();
+        self.step_harness_overrides.values().any(|override_| {
+            override_
+                .harness
+                .is_some_and(|harness| harness.real_kind() == kind)
+        }) || self
+            .role_overrides
+            .values()
+            .any(|profile| profile.harness.real_kind() == kind)
+    }
+
     pub fn run_test_commands_for_step(&self, step_id: &str) -> Option<&[Vec<String>]> {
         self.run_test_commands.get(step_id).map(Vec::as_slice)
     }

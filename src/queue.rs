@@ -61,9 +61,7 @@ use crate::workflows::types::{
     CommitMessage, ConflictBlockerKind, ConflictResolutionResult, FinalWorkflowResult,
     RunTestsResult, StepKind, TestCommandResult, ToolSpec, validate_conflict_resolution_contract,
 };
-use crate::workflows::types::{
-    HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
-};
+use crate::workflows::types::{HarnessRole, PermissionPosture, StepArtifactFormat, StepMode};
 
 pub const QUEUE_DIR: &str = "queue";
 const LOGS_DIR: &str = "logs";
@@ -1124,6 +1122,28 @@ impl QueueStore {
         &self,
         evaluation: &CodexTrustEvaluation,
     ) -> Result<usize> {
+        self.scrub_obsolete_trust_warnings(|warnings| {
+            filter_obsolete_trust_warnings(warnings, |warning| {
+                codex_trust_warning_is_obsolete(warning, evaluation)
+            })
+        })
+    }
+
+    pub fn scrub_obsolete_opencode_trust_warnings(
+        &self,
+        evaluation: &crate::opencode_trust::OpenCodeTrustEvaluation,
+    ) -> Result<usize> {
+        self.scrub_obsolete_trust_warnings(|warnings| {
+            filter_obsolete_trust_warnings(warnings, |warning| {
+                crate::opencode_trust::opencode_trust_warning_is_obsolete(warning, evaluation)
+            })
+        })
+    }
+
+    fn scrub_obsolete_trust_warnings(
+        &self,
+        filter: impl Fn(&[String]) -> Vec<String>,
+    ) -> Result<usize> {
         self.ensure()?;
         let _drain_lock = match QueueDrainLock::acquire(self)? {
             QueueDrainLockAttempt::Acquired(acquired) => acquired.lock,
@@ -1131,7 +1151,7 @@ impl QueueStore {
         };
         let mut changed = 0;
         for mut item in self.list_items_for_drain()? {
-            let warnings = filter_obsolete_codex_trust_warnings(&item.warnings, evaluation);
+            let warnings = filter(&item.warnings);
             if warnings == item.warnings {
                 continue;
             }
@@ -2446,23 +2466,31 @@ fn task_delivery_step_warnings(base: &Utf8Path, task_id: Uuid) -> Result<Vec<Str
     if warnings.is_empty() {
         return Ok(warnings);
     }
-    Ok(
-        match load_validated_forgra_config(base)
-            .and_then(|config| evaluate_codex_trust(base, &config))
-        {
-            Ok(evaluation) => filter_obsolete_codex_trust_warnings(&warnings, &evaluation),
-            Err(_error) => warnings,
-        },
-    )
+    let Ok(config) = load_validated_forgra_config(base) else {
+        return Ok(warnings);
+    };
+    let warnings = match evaluate_codex_trust(base, &config) {
+        Ok(evaluation) => filter_obsolete_trust_warnings(&warnings, |warning| {
+            codex_trust_warning_is_obsolete(warning, &evaluation)
+        }),
+        Err(_error) => warnings,
+    };
+    let warnings = match crate::opencode_trust::evaluate_opencode_trust(base, &config) {
+        Ok(evaluation) => filter_obsolete_trust_warnings(&warnings, |warning| {
+            crate::opencode_trust::opencode_trust_warning_is_obsolete(warning, &evaluation)
+        }),
+        Err(_error) => warnings,
+    };
+    Ok(warnings)
 }
 
-fn filter_obsolete_codex_trust_warnings(
+fn filter_obsolete_trust_warnings(
     warnings: &[String],
-    evaluation: &CodexTrustEvaluation,
+    obsolete: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     warnings
         .iter()
-        .filter(|warning| !codex_trust_warning_is_obsolete(warning, evaluation))
+        .filter(|warning| !obsolete(warning.as_str()))
         .cloned()
         .collect()
 }
@@ -5510,6 +5538,7 @@ impl QueueExecutor {
         crate::runtime_config::check_repo_launch_harness_settings(&repo.root, self.store.base())?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(&repo.root);
         let config = load_validated_forgra_config(&repo.root)?;
+        let (config, _) = crate::opencode_trust::gate_repo_opencode_config(&repo.root, config)?;
         let project_environment =
             self.project_environment_for_config(process_cwd, &config, item.id)?;
         let profile = self.profile_for_role_or_default(
@@ -5521,16 +5550,15 @@ impl QueueExecutor {
             .conflict_resolution
             .as_ref()
             .and_then(|c| c.question_answer.as_deref());
-        let (acp_recovery, clarification) =
-            if profile.harness.real_kind() == HarnessKind::Antigravity {
-                let (recovery, clarification) = crate::harness_adapters::AcpRecovery::for_queue(
-                    self.store.logs_dir().join(format!("{}-acp.json", item.id)),
-                    answer,
-                )?;
-                (Some(recovery), clarification)
-            } else {
-                (None, answer.map(str::to_owned))
-            };
+        let (acp_recovery, clarification) = if profile.harness.is_acp() {
+            let (recovery, clarification) = crate::harness_adapters::AcpRecovery::for_queue(
+                self.store.logs_dir().join(format!("{}-acp.json", item.id)),
+                answer,
+            )?;
+            (Some(recovery), clarification)
+        } else {
+            (None, answer.map(str::to_owned))
+        };
         let source_context = context.source.clone()
             + &clarification
                 .map(|answer| {
@@ -10139,20 +10167,16 @@ mod tests {
         queue.recover_interrupted().unwrap();
         let executor = QueueExecutor::new(root.clone(), adapters);
         let path = crate::runtime_config::tui_document::tui_config_path(&root);
-        for removed in ["opencode", "claude"] {
-            let stale = format!(
-                r#"{{"workflow_overrides":{{"ask":{{"ask":{{"harness":"{removed}"}}}}}}}}"#
-            );
-            fs::write(&path, &stale).unwrap();
-            let error = executor.drain().await.unwrap_err();
-            assert!(format!("{error:#}").contains("workflow_overrides.ask.ask.harness"));
-            assert_eq!(
-                queue.read_item(id).unwrap().status,
-                QueueItemStatus::Pending
-            );
-            assert_eq!(fs::read_to_string(&path).unwrap(), stale);
-            assert!(fake.requests().is_empty());
-        }
+        let stale = r#"{"workflow_overrides":{"ask":{"ask":{"harness":"claude"}}}}"#;
+        fs::write(&path, stale).unwrap();
+        let error = executor.drain().await.unwrap_err();
+        assert!(format!("{error:#}").contains("workflow_overrides.ask.ask.harness"));
+        assert_eq!(
+            queue.read_item(id).unwrap().status,
+            QueueItemStatus::Pending
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+        assert!(fake.requests().is_empty());
         fs::write(path, "{}").unwrap();
         executor.drain().await.unwrap();
         let log = crate::git::run_git_at(&root, ["log", "-1", "--pretty=%s"]).unwrap();
@@ -13518,15 +13542,24 @@ mod tests {
         fs::create_dir_all(patch_path.parent().unwrap()).unwrap();
         fs::write(&patch_path, "diff --git a/README.md b/README.md\n").unwrap();
 
+        let task_id = Uuid::new_v4();
+        let mut metadata = crate::artifacts::TaskMetadata::new(
+            "ask",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        metadata.id = task_id;
+        metadata.status = crate::artifacts::TaskStatus::Completed;
+        crate::artifacts::ArtifactStore::create(&root, &metadata).unwrap();
         let mut item = QueueItem::new(
             QueueItemKind::TaskDelivery {
-                task_id: Uuid::new_v4(),
+                task_id,
                 step: crate::artifacts::FINAL_PATCH_SELECTOR.to_owned(),
                 destination: QueueTaskDeliveryDestination::CurrentBranch { push: None },
             },
-            QueueItemSource::Task {
-                task_id: Uuid::new_v4(),
-            },
+            QueueItemSource::Task { task_id },
         );
         item.status = QueueItemStatus::Blocked;
         item.phase = QueuePhase::Staging;

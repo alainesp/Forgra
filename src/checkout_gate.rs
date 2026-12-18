@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -47,9 +47,26 @@ struct Gate {
     workspace: Utf8PathBuf,
 }
 
+fn required_repo_for_target(target: &Utf8Path) -> Result<GitRepo> {
+    let mut candidate = target.to_path_buf();
+    loop {
+        if let Some(repo) = GitRepo::discover(&candidate)? {
+            return Ok(repo);
+        }
+        let Some(parent) = candidate.parent() else {
+            break;
+        };
+        if parent == candidate {
+            break;
+        }
+        candidate = parent.to_path_buf();
+    }
+    bail!("target '{}' is not a git repository", target)
+}
+
 impl Gate {
     fn new(base: &Utf8Path, target: &Utf8Path) -> Result<Self> {
-        let repo = GitRepo::require(target)?;
+        let repo = required_repo_for_target(target)?;
         Ok(Self {
             root: repo.root.canonicalize_utf8()?,
             workspace: base.canonicalize_utf8()?,
@@ -111,14 +128,16 @@ impl Gate {
                 break;
             }
         }
-        Ok(GitRepo::require(target)?.root.canonicalize_utf8()? == self.root)
+        Ok(required_repo_for_target(target)?.root.canonicalize_utf8()? == self.root)
     }
 
     fn migrate(&self, base: &Utf8Path) -> Result<()> {
         if self.update(|l| Ok(l.migrated.contains(&self.workspace)))? {
             return Ok(());
         }
-        let items = QueueStore::new(base.to_owned()).list_items_for_drain()?;
+        let items = QueueStore::new(base.to_owned())
+            .list_items_for_drain()
+            .context("reading queue while discovering checkout owners")?;
         let mut candidates = vec![];
         let dir = tasks_root(base);
         if dir.try_exists()? {
@@ -239,6 +258,11 @@ pub(crate) fn reconcile(
                         && delivery_queue_status_is_outstanding(i.status)
                 })))
     {
+        ensure!(
+            m.target.try_exists()?,
+            "task target '{}' no longer exists",
+            m.target
+        );
         Gate::new(base, &m.target)?.migrate(base)?;
     }
     Ok(())
@@ -544,7 +568,9 @@ pub(crate) fn admit(store: &ArtifactStore, m: &TaskMetadata, control: &TaskContr
             let queue = QueueStore::new(base.clone());
             let pending = {
                 let _claim = queue.acquire_task_delivery_enqueue_lock()?;
-                let items = queue.list_items_for_drain()?;
+                let items = queue
+                    .list_items_for_drain()
+                    .context("reading queue for checkout admission")?;
                 let mut deliveries = items.iter().filter(|item| {
                     delivery_queue_item_matches(item, m.id)
                         && delivery_queue_status_is_outstanding(item.status)

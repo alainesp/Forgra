@@ -11,6 +11,7 @@ fn wire(stream: DuplexStream) -> Wire {
         lines: BufReader::new(read).lines(),
         process: None,
         next_id: 0,
+        provider: Provider::Antigravity,
         setup: Default::default(),
     }
 }
@@ -33,6 +34,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         snapshots: vec![],
         counts: vec![],
         usage_receipts: None,
+        deliveries: None,
         events: vec![],
         questions,
     };
@@ -65,6 +67,7 @@ fn test_turn<'a>(
 }
 
 type ReplySender = oneshot::Sender<Value>;
+type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
     provider_defaults: bool,
     continuation: Option<String>,
@@ -76,12 +79,20 @@ struct TestHost {
     snapshots: Vec<Vec<RequestUsageRecord>>,
     counts: Vec<u64>,
     usage_receipts: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    deliveries: Option<DeliveryLog>,
     events: Vec<TranscriptEvent>,
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
     fn provider_defaults(&self) -> bool {
         self.provider_defaults
+    }
+
+    async fn delivery(&mut self, id: uuid::Uuid, state: Delivery) -> Result<()> {
+        if let Some(deliveries) = &self.deliveries {
+            deliveries.lock().unwrap().push((id, state));
+        }
+        Ok(())
     }
 
     async fn finish_prompt(&mut self, _: &mut String) -> Result<PromptAction> {
@@ -379,6 +390,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
     write_json(
         &path,
         &Session {
+            provider: None,
             completed_compaction_ids: Default::default(),
             last_session_usd: None,
             session_id: "s".into(),
@@ -386,6 +398,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
             commands: Value::Null,
             images: None,
             config: Value::Null,
+            writable_agent: None,
         },
     )
     .unwrap();
@@ -537,6 +550,319 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
 }
 
 #[tokio::test]
+async fn opencode_steering_uses_extension_and_preserves_delivery_states() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let (mut host, _qrx) = test_host();
+    let deliveries: DeliveryLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    host.deliveries = Some(deliveries.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        model: Some("opencode/deepseek-v4.1-flash-free".into()),
+        ..Default::default()
+    };
+    let turn = Turn {
+        read_only: false,
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let init = server.read().await.unwrap();
+        assert_eq!(init["method"], "initialize");
+        server
+            .send(json!({
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": true},
+                    "_meta": {"steering": {"supported": true}}
+                }
+            }))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        assert_eq!(new["method"], "session/new");
+        let settings = json!({
+            "sessionId": "s",
+            "configOptions": [
+                {"id":"model","category":"model","currentValue":"opencode/deepseek-v4.1-flash-free","options":[
+                    {"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}
+                ]},
+                {"id":"effort","category":"thought_level","currentValue":"default","options":[
+                    {"value":"default","name":"Default"},
+                    {"value":"high","name":"High"}
+                ]},
+                {"id":"mode","category":"mode","currentValue":"build","options":[
+                    {"value":"build","name":"Build"},
+                    {"value":"forgra-readonly","name":"Forgra Read-only"}
+                ]}
+            ]
+        });
+        server
+            .send(json!({"id": new["id"], "result": settings}))
+            .await
+            .unwrap();
+        let primary = server.read().await.unwrap();
+        assert_eq!(primary["method"], "session/prompt");
+
+        let request = Steer::from("injected");
+        let injected_id = request.id;
+        steer.send(request).unwrap();
+        let injected = server.read().await.unwrap();
+        assert_eq!(injected["method"], "_session/steering");
+        assert_eq!(injected["params"]["prompt"][0]["text"], "injected");
+        server
+            .send(json!({"id": injected["id"], "result": {"outcome": "injected"}}))
+            .await
+            .unwrap();
+
+        let request = Steer::from("queued");
+        let queued_id = request.id;
+        steer.send(request).unwrap();
+        let queued = server.read().await.unwrap();
+        assert_eq!(queued["method"], "_session/steering");
+        server
+            .send(json!({
+                "id": queued["id"],
+                "error": {"code": -32602, "message": "no active turn to steer"}
+            }))
+            .await
+            .unwrap();
+
+        let request = Steer::from("uncertain");
+        let uncertain_id = request.id;
+        steer.send(request).unwrap();
+        let uncertain = server.read().await.unwrap();
+        assert_eq!(uncertain["method"], "_session/steering");
+        server
+            .send(json!({
+                "id": uncertain["id"],
+                "error": {"code": -32603, "message": "could not determine whether steering was accepted"}
+            }))
+            .await
+            .unwrap();
+
+        let gone = tokio::time::timeout(Duration::from_millis(200), server.read()).await;
+        assert!(gone.is_err(), "uncertain steering must not be auto-resent");
+        server
+            .send(json!({
+                "id": primary["id"],
+                "result": {"stopReason": "end_turn", "usage": {"inputTokens": 4, "outputTokens": 2}}
+            }))
+            .await
+            .unwrap();
+        (injected_id, queued_id, uncertain_id)
+    };
+    let (result, (injected_id, queued_id, uncertain_id)) =
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script
+            )
+        })
+        .await
+        .unwrap();
+    result.unwrap();
+    let deliveries = deliveries.lock().unwrap().clone();
+    let statuses = |id| {
+        deliveries
+            .iter()
+            .filter(|(delivery_id, _)| *delivery_id == id)
+            .map(|(_, state)| *state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        statuses(injected_id),
+        [Delivery::Dispatched, Delivery::Accepted]
+    );
+    assert_eq!(
+        statuses(queued_id),
+        [Delivery::Dispatched, Delivery::Queued]
+    );
+    assert_eq!(
+        statuses(uncertain_id),
+        [Delivery::Dispatched, Delivery::Unconfirmed]
+    );
+    assert!(host.events.iter().any(|event| {
+        event
+            .body()
+            .contains("Warning: OpenCode uses its configured primary agent")
+    }));
+}
+
+#[tokio::test]
+async fn opencode_resolves_display_model_and_resets_default_effort() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        model: Some("DeepSeek V4.1 Flash Free".into()),
+        effort: Some("default".into()),
+        ..Default::default()
+    };
+    let turn = test_turn(&root, &env, &opts);
+    let config = |model: &str, effort: &str| {
+        json!([
+            {"id":"model","category":"model","currentValue":model,"options":[
+                {"value":"opencode/other","name":"Other"},
+                {"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}
+            ]},
+            {"id":"effort","category":"thought_level","currentValue":effort,"options":[
+                {"value":"default","name":"Default"},
+                {"value":"high","name":"High"}
+            ]}
+        ])
+    };
+    let mut session = Session {
+        provider: Some(crate::workflows::types::HarnessKind::OpenCode),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        session_id: "s".into(),
+        cwd: root.clone(),
+        config: config("opencode/other", "high"),
+        commands: Value::Null,
+        images: Some(false),
+        writable_agent: None,
+    };
+    let script = async {
+        let model = server.read().await.unwrap();
+        assert_eq!(model["method"], "session/set_config_option");
+        assert_eq!(model["params"]["configId"], "model");
+        assert_eq!(
+            model["params"]["value"],
+            "opencode/deepseek-v4.1-flash-free"
+        );
+        server
+            .send(json!({
+                "id": model["id"],
+                "result": {"configOptions": config("opencode/deepseek-v4.1-flash-free", "high")}
+            }))
+            .await
+            .unwrap();
+        let effort = server.read().await.unwrap();
+        assert_eq!(effort["method"], "session/set_config_option");
+        assert_eq!(effort["params"]["configId"], "effort");
+        assert_eq!(effort["params"]["value"], "default");
+        server
+            .send(json!({
+                "id": effort["id"],
+                "result": {"configOptions": config("opencode/deepseek-v4.1-flash-free", "default")}
+            }))
+            .await
+            .unwrap();
+    };
+    let mut updates = Vec::new();
+    let (result, ()) = tokio::join!(
+        client.configure_opencode_session(&turn, &mut session, &mut updates),
+        script
+    );
+    result.unwrap();
+    assert_eq!(
+        session.current_value("model"),
+        Some("opencode/deepseek-v4.1-flash-free")
+    );
+    assert_eq!(session.current_value("thought_level"), Some("default"));
+}
+
+#[tokio::test]
+async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let config = |mode: &str| {
+        json!([
+            {"id":"model","category":"model","currentValue":"opencode/deepseek-v4.1-flash-free","options":[
+                {"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek"}
+            ]},
+            {"id":"mode","category":"mode","currentValue":mode,"options":[
+                {"value":"custom-primary","name":"Custom primary"},
+                {"value":"build","name":"Build"},
+                {"value":"forgra-readonly","name":"Read-only"}
+            ]}
+        ])
+    };
+    let mut session = Session {
+        provider: Some(crate::workflows::types::HarnessKind::OpenCode),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        session_id: "s".into(),
+        cwd: root.clone(),
+        config: config("custom-primary"),
+        commands: Value::Null,
+        images: Some(false),
+        writable_agent: None,
+    };
+    let read_only_turn = Turn {
+        read_only: true,
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let select = server.read().await.unwrap();
+        assert_eq!(select["method"], "session/set_config_option");
+        assert_eq!(select["params"]["configId"], "mode");
+        assert_eq!(select["params"]["value"], "forgra-readonly");
+        server
+            .send(json!({
+                "id": select["id"],
+                "result": {"configOptions": config("forgra-readonly")}
+            }))
+            .await
+            .unwrap();
+    };
+    let current_config = session.config.clone();
+    let (resolution, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            client.configure_mode(&read_only_turn, &mut session, &current_config, &[]),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let resolution = resolution.unwrap();
+    assert_eq!(resolution.provider_setting, "forgra-readonly");
+    assert_eq!(session.writable_agent.as_deref(), Some("custom-primary"));
+
+    let writable_turn = Turn {
+        read_only: false,
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let select = server.read().await.unwrap();
+        assert_eq!(select["method"], "session/set_config_option");
+        assert_eq!(select["params"]["configId"], "mode");
+        assert_eq!(select["params"]["value"], "custom-primary");
+        server
+            .send(json!({
+                "id": select["id"],
+                "result": {"configOptions": config("custom-primary")}
+            }))
+            .await
+            .unwrap();
+    };
+    let current_config = session.config.clone();
+    let (resolution, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            client.configure_mode(&writable_turn, &mut session, &current_config, &[]),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let resolution = resolution.unwrap();
+    assert_eq!(resolution.provider_setting, "custom-primary");
+    assert_eq!(
+        resolution.provider_sandbox.as_deref(),
+        Some("provider local permissions")
+    );
+    assert_eq!(session.current_value("mode"), Some("custom-primary"));
+}
+
+#[tokio::test]
 async fn cancel_with_pending_permission_discards_its_reply() {
     let (mut c, mut s) = wires();
     let (_tmp, root) = crate::test_support::temp_utf8_dir();
@@ -597,6 +923,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
             write_json(
                 &path,
                 &Session {
+                    provider: None,
                     completed_compaction_ids: Default::default(),
                     last_session_usd: None,
                     session_id: "missing".into(),
@@ -604,6 +931,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
                     config: Value::Null,
                     commands: Value::Null,
                     images: None,
+                    writable_agent: None,
                 },
             )
             .unwrap();
@@ -1493,6 +1821,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
             write_json(
                 &path,
                 &Session {
+                    provider: None,
                     completed_compaction_ids: Default::default(),
                     last_session_usd: None,
                     session_id: "s".into(),
@@ -1500,6 +1829,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
                     commands: Value::Null,
                     config: json!([model(true), effort(true)]),
                     images: None,
+                    writable_agent: None,
                 },
             )
             .unwrap();
@@ -1635,6 +1965,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_default_mode() {
         }
     ]);
     let session = Session {
+        provider: None,
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s".into(),
@@ -1642,6 +1973,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_default_mode() {
         config: config_options.clone(),
         commands: json!([{"name": "/compact", "description": "Compact context"}]),
         images: Some(true),
+        writable_agent: None,
     };
     assert_eq!(
         session.select_option_entries("model").unwrap(),
@@ -1736,12 +2068,14 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_default_mode() {
 #[test]
 fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
     let session = Session {
+        provider: None,
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s".into(),
         cwd: ".".into(),
         images: None,
         commands: Value::Null,
+        writable_agent: None,
         config: json!([{"id":"model","currentValue":"opaque-high","options":[
             {"value":"opaque-high","name":"Gemini 4 Neon (High)"},
             {"value":"opaque-extra","name":"Gemini 4 Neon (XHigh)"},
@@ -2255,6 +2589,7 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
     crate::artifacts::write_json(
         &path,
         &Session {
+            provider: None,
             session_id: "s".into(),
             cwd: root.clone(),
             images: Some(false),
@@ -2262,6 +2597,7 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             config: json!([]),
             completed_compaction_ids: Default::default(),
             last_session_usd: saved,
+            writable_agent: None,
         },
     )
     .unwrap();

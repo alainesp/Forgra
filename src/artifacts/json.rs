@@ -74,7 +74,73 @@ pub(super) fn try_read_json_or_quarantine<T: DeserializeOwned>(
 #[error("unsupported record {0}")]
 pub(crate) struct UnsupportedRecord(pub String);
 
+pub(crate) fn pre_removal_opencode_harness_id(value: &Value) -> Option<&str> {
+    fn legacy(entry: &Value) -> Option<&str> {
+        entry["harness"]
+            .as_str()
+            .filter(|id| matches!(*id, "opencode" | "fake_opencode" | "fake-opencode"))
+    }
+
+    for step in value["steps"].as_array().into_iter().flatten() {
+        if let Some(id) = legacy(step)
+            .or_else(|| legacy(&step["latest_harness_invocation"]))
+            .or_else(|| {
+                step["explanation_usage"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(legacy)
+            })
+        {
+            return Some(id);
+        }
+    }
+    for execution in value["step_executions"].as_array().into_iter().flatten() {
+        if let Some(id) = legacy(&execution["invocation"])
+            .or_else(|| {
+                execution["forecast"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(legacy)
+            })
+            .or_else(|| {
+                execution["requests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|request| legacy(&request["selection"]))
+            })
+        {
+            return Some(id);
+        }
+    }
+    if let Some(steps) = value["graph"]["steps"].as_array()
+        && let Some(id) = steps.iter().find_map(legacy)
+    {
+        return Some(id);
+    }
+    for options in [&value["runtime_options"], value] {
+        for key in ["step_harness_overrides", "role_overrides"] {
+            if let Some(profiles) = options[key].as_object()
+                && let Some(id) = profiles.values().find_map(legacy)
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 fn parse_task_metadata(path: &camino::Utf8Path, value: Value) -> Result<TaskMetadata> {
+    if value.get("acp_backed").and_then(Value::as_bool) != Some(true)
+        && let Some(id) = pre_removal_opencode_harness_id(&value)
+    {
+        return Err(UnsupportedRecord(format!(
+            "{path}: unsupported harness '{id}' in pre-removal OpenCode record"
+        ))
+        .into());
+    }
     let metadata: TaskMetadata = serde_json::from_value(value)
         .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
     if let Some(dir) = path.parent()

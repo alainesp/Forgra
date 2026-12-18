@@ -27,11 +27,14 @@ impl QuotaModel {
         })
     }
 
-    pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Self {
-        if harness.real_kind() == HarnessKind::Codex {
-            Self::Codex
-        } else {
-            Self::Antigravity(model)
+    pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Option<Self> {
+        match harness.real_kind() {
+            HarnessKind::Codex => Some(Self::Codex),
+            HarnessKind::Antigravity => Some(Self::Antigravity(model)),
+            HarnessKind::OpenCode => None,
+            HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => {
+                unreachable!("real_kind normalizes fake harness variants")
+            }
         }
     }
 }
@@ -94,13 +97,13 @@ fn workflow_models(
         .flat_map(|step| {
             possible_step_profiles(step, options, config, catalog)
                 .into_iter()
-                .map(move |(role, profile)| {
+                .filter_map(move |(role, profile)| {
                     let profile = profile.for_display(catalog);
-                    StepQuota {
+                    QuotaModel::new(profile.harness, profile.model).map(|model| StepQuota {
                         step: step.id.clone(),
                         role,
-                        model: QuotaModel::new(profile.harness, profile.model),
-                    }
+                        model,
+                    })
                 })
         })
         .collect()
@@ -145,8 +148,10 @@ impl RecentTaskCache {
 impl TuiApp {
     fn composer_quota_models(&mut self) -> Vec<QuotaModel> {
         if self.composer.mode == ComposerMode::Interactive {
-            if self.composer.interactive_harness != InteractiveHarness::Antigravity {
-                return vec![QuotaModel::Codex];
+            match self.composer.interactive_harness {
+                InteractiveHarness::Codex => return vec![QuotaModel::Codex],
+                InteractiveHarness::OpenCode => return Vec::new(),
+                InteractiveHarness::Antigravity => {}
             }
             // The turn below owns the active model, including usage-only changes.
             if let Some(tab) = self.focused_acp_session()
@@ -199,7 +204,7 @@ impl TuiApp {
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
                     .flat_map(|step| profiles.candidates(step))
-                    .map(|profile| QuotaModel::new(profile.harness, profile.model))
+                    .filter_map(|profile| QuotaModel::new(profile.harness, profile.model))
                     .collect()
             })
             .unwrap_or_default()
@@ -300,6 +305,9 @@ impl TuiApp {
             }
         }
         for session in &self.interactive_sessions {
+            if session.harness == InteractiveHarness::OpenCode {
+                continue;
+            }
             let chat = session
                 .live_tab_id
                 .and_then(|id| self.tab_by_id(id))

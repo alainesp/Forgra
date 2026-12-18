@@ -72,7 +72,8 @@ impl TuiApp {
                 value,
                 selected_entry,
             } => {
-                let entries = self.settings_model_entries(self.selected_settings_role());
+                let entries =
+                    self.settings_model_entries_for_query(self.selected_settings_role(), value);
                 self.render_settings_editor_popover(
                     frame,
                     area,
@@ -89,7 +90,8 @@ impl TuiApp {
                 value,
                 selected_entry,
             } => {
-                let entries = self.settings_effort_entries(self.selected_settings_role());
+                let entries =
+                    self.settings_effort_entries_for_query(self.selected_settings_role(), value);
                 self.render_settings_editor_popover(
                     frame,
                     area,
@@ -329,7 +331,7 @@ impl TuiApp {
                 })
             }
             SettingsColumn::Effort => {
-                let value = profile.effort.unwrap_or_default();
+                let value = effort_picker_value(profile.harness, profile.effort.as_deref());
                 let entries = self.settings_effort_entries(role);
                 let selected_entry = matching_picker_entry(&value, &entries);
                 Some(SettingsPopover::Effort {

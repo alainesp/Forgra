@@ -20,3 +20,13 @@ impl HarnessAdapter for AntigravityAdapter {
         acp_workflow::execute(request).await
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpenCodeAdapter;
+
+#[async_trait]
+impl HarnessAdapter for OpenCodeAdapter {
+    async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+        acp_workflow::execute(request).await
+    }
+}

@@ -129,7 +129,7 @@ Queued `/git`, selected-path commits, `RemoteSync`, and `RemotePush` operate dir
 
 ### Conflict recovery
 
-Inspect `forgra queue show <item_id>` and `forgra queue logs <item_id>` before editing anything. For `WaitingForUser`, answer the current question with `forgra queue answer <item_id> <answer>...`. Supply clarification text for an intent question. For a saved Antigravity permission request, supply an offered option ID. For a structured form, quote the JSON object for your shell and follow the requested schema. The `--json` flag controls command output.
+Inspect `forgra queue show <item_id>` and `forgra queue logs <item_id>` before editing anything. For `WaitingForUser`, answer the current question with `forgra queue answer <item_id> <answer>...`. Supply clarification text for an intent question. For a saved ACP permission request (Antigravity or OpenCode), supply an offered option ID. For a structured form, quote the JSON object for your shell and follow the requested schema. The `--json` flag controls command output.
 
 In this state `queue confirm` submits fixed text confirming a retry. That text fails validation for permission requests and structured forms. A batch stays waiting until the last valid answer. The next worker drain supplies the collected answers to the resolver.
 

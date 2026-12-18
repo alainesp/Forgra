@@ -466,7 +466,7 @@ impl TuiApp {
         let mut draft =
             self.new_chat_draft(id, self.composer.interactive_harness, chat.cwd.clone());
         let mut config = self.composer.config();
-        if chat.harness == InteractiveHarness::Antigravity && chat.acp_settings.is_some() {
+        if chat.harness.is_acp() && chat.acp_settings.is_some() {
             config.targets.insert(
                 chat.harness,
                 self.effective_composer_target_config(chat.harness, config.interactive_preset),
@@ -748,7 +748,7 @@ impl TuiApp {
             );
             return true;
         }
-        if harness == InteractiveHarness::Antigravity && (tab.thread_id.is_some() || is_running) {
+        if harness.is_acp() && (tab.thread_id.is_some() || is_running) {
             if !tab.resolve_acp_defaults || tab.acp_edits.model.is_some() {
                 options.harness_options.model = tab.acp_edits.model.clone();
             }
@@ -1448,7 +1448,7 @@ impl TuiApp {
             if pending.cleared {
                 self.failed_chat_drafts.insert(id, draft_id);
             } else if self.pane_tree.pane_for_tab(tab_id).is_none() {
-                // A running Antigravity tab can have been closed before startup failed.
+                // A running ACP tab can have been closed before startup failed.
                 let active = self.active_pane_tab_id();
                 self.pane_tree.insert_tab(self.active_pane_id, tab_id, None);
                 if active.is_some() {
@@ -2539,13 +2539,13 @@ impl TuiApp {
             && crate::acp::question_request_token(&request.question)
                 != answer.answer["acpRequest"].as_str()
         {
-            bail!("Antigravity question has changed");
+            bail!("ACP question has changed");
         }
         // The Codex reader owns both sides of an input exchange, including Ask.
         let recorded_by_reader = tab.harness == InteractiveHarness::Codex
             && request.kind == HarnessQuestionKind::CodexAppServerUserInput;
         if !recorded_by_reader
-            && (tab.ask.is_some() || tab.harness == InteractiveHarness::Antigravity)
+            && (tab.ask.is_some() || tab.harness.is_acp())
             && let Some(marker) = codex_session_answer_marker_event(turn_generation, answer_text)
         {
             let mut writer = CodexSessionLogWriter::open(&CodexSessionLogPaths {
@@ -2650,7 +2650,7 @@ impl TuiApp {
         let session_id = tab.session_id;
         let harness = tab.harness.label();
         tab.cancellation_token.cancel();
-        if tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some() {
+        if tab.harness.is_acp() || tab.ask.is_some() {
             // Keep this generation attached until the provider finishes cancellation.
             // Its last usage snapshot must reach this turn before a follow-up can resume.
             tab.steer = None;
@@ -2659,7 +2659,7 @@ impl TuiApp {
             stop_active_codex_session_turn(tab);
         }
         tab.follow_tail = true;
-        let stopping = tab.harness == InteractiveHarness::Antigravity || tab.ask.is_some();
+        let stopping = tab.harness.is_acp() || tab.ask.is_some();
         if let Some(key) = key {
             self.clear_codex_session_question_dialog_state(&key);
         }
@@ -2851,7 +2851,7 @@ fn spawn_codex_session_turn(
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) {
     let identity = launch.identity;
-    if launch.harness == InteractiveHarness::Antigravity {
+    if launch.harness.is_acp() {
         let _ = app_tx.send(codex_session_event_message(
             identity,
             CodexSessionEvent::AcpLaunchStarted,
@@ -2949,7 +2949,7 @@ async fn run_codex_session_turn(
     if let Some(key) = launch.ask {
         key.checkout(&launch.state_dir, &launch.cwd)?;
     }
-    if launch.harness == InteractiveHarness::Antigravity {
+    if launch.harness.is_acp() {
         return run_acp_chat(launch, app_tx).await;
     }
     let CodexSessionTurnLaunch {
@@ -3231,6 +3231,7 @@ async fn run_codex_session_turn(
         steer,
         CodexSessionTurnContext {
             evidence: Some(effort::Evidence::started(&turn, &thread_id)),
+            harness: InteractiveHarness::Codex,
             ask,
             identity,
             base_dir: &cwd,
@@ -3321,6 +3322,7 @@ pub(super) fn project_saved_commands(
 
 struct CodexSessionTurnContext<'a> {
     evidence: Option<effort::Evidence>,
+    harness: InteractiveHarness,
     ask: Option<AskKey>,
     identity: CodexSessionTurnIdentity,
     base_dir: &'a Utf8Path,
@@ -4865,8 +4867,7 @@ pub(super) fn conversation_events(
             }
             _ if native_prompt_text(event).is_some() => secret_answers = 0,
             TranscriptEvent::Agent { body }
-                if harness == InteractiveHarness::Antigravity
-                    && acp_chat::proposed_plan(body).is_some() =>
+                if harness.is_acp() && acp_chat::proposed_plan(body).is_some() =>
             {
                 projected.to_mut()[index] = TranscriptEvent::agent(
                     body.replace("<proposed_plan>", "")
@@ -5104,8 +5105,11 @@ mod tests {
         let events = decode_transcript_events(&fs::read_to_string(paths.markdown).unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(events.first().unwrap().body(), "early");
-        assert_eq!(events.last().unwrap().body(), "late");
+        assert_eq!(events.len(), 1);
+        let body = events.first().unwrap().body();
+        assert!(body.starts_with("early"));
+        assert!(body.contains(&padding));
+        assert!(body.trim_end().ends_with("late"));
         let raw = fs::read_to_string(paths.jsonl).unwrap();
         assert_eq!(raw.lines().next(), Some(r#"{"text":"early"}"#));
         assert_eq!(raw.lines().next_back(), Some(r#"{"text":"late"}"#));
@@ -5248,6 +5252,7 @@ mod tests {
         let options = test_codex_launch_options("question");
         let context = CodexSessionTurnContext {
             evidence: None,
+            harness: InteractiveHarness::Codex,
             ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 7,
@@ -5348,6 +5353,7 @@ mod tests {
                 &json!({"turn":{"id":"t","effort":"low"}}),
                 "thread",
             )),
+            harness: InteractiveHarness::Codex,
             ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 7,
@@ -5425,6 +5431,7 @@ mod tests {
         let options = test_codex_launch_options("checkpoint failure");
         let context = CodexSessionTurnContext {
             evidence: Some(effort::Evidence::default()),
+            harness: InteractiveHarness::Codex,
             ask: None,
             identity: CodexSessionTurnIdentity {
                 tab_id: 9,

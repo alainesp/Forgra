@@ -31,6 +31,38 @@ fn models_footer(app: &mut TuiApp, now: i64) -> Vec<String> {
 }
 
 #[test]
+fn opencode_never_adds_codex_or_antigravity_quota_models() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.agy_limits.finish(Ok(snapshot()), 100);
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::OpenCode;
+    assert!(models_footer(&mut app, 100).is_empty());
+    assert!(!app.limit_relevance.codex);
+
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::OpenCode,
+        "Chat".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.push_running_turn(Some("anthropic/claude-sonnet-5-5".into()), None);
+    app.interactive_sessions.push(record);
+    assert!(models_footer(&mut app, 100).is_empty());
+    assert!(!app.limit_relevance.codex);
+    assert!(
+        crate::tui::harness_limits::QuotaModel::new(
+            HarnessKind::OpenCode,
+            Some("anthropic/claude-sonnet-5-5".into())
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn difficulty_quota_and_preview_follow_possible_providers_without_io() {
     let (_temp, root) = temp_root();
     write_forgra_config(
@@ -142,10 +174,11 @@ fn harness_limits_draft_survives_tab_switch_until_acp_reports_model() {
     app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
     app.handle_codex_session_event(id, CodexSessionEvent::AcpOpened {
         session: crate::acp::Session {
+            provider: Some(HarnessKind::Antigravity),
             completed_compaction_ids: Default::default(), last_session_usd: None,
             session_id: "s".into(), cwd: root,
             config: json!([{"category":"model","currentValue":"other","options":[{"value":"other","name":"Claude Opus 5.5"}]}]),
-            commands: json!([]), images: None,
+            commands: json!([]), images: None, writable_agent: None,
         }
     });
     assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
@@ -235,6 +268,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
     let mut tab = codex_session_stub("Antigravity chat");
     tab.harness = InteractiveHarness::Antigravity;
     tab.acp_settings = Some(crate::acp::Session {
+        provider: Some(HarnessKind::Antigravity),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s-1".into(),
@@ -243,6 +277,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
             "options": [{"value":"provider-id", "name":"Orchestrator (Argon)"}]}]),
         commands: json!([]),
         images: None,
+        writable_agent: None,
     });
     let session_id = tab.session_id;
     let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));

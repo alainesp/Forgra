@@ -2,6 +2,7 @@ mod antigravity;
 mod antigravity_limits;
 mod ask_chat;
 mod banked_reset;
+mod opencode;
 mod question_dialogs;
 mod step_preview;
 
@@ -641,6 +642,7 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
     tab.harness = InteractiveHarness::Antigravity;
     tab.status = CodexSessionStatus::Idle;
     tab.acp_settings = Some(crate::acp::Session {
+        provider: Some(HarnessKind::Antigravity),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s-1".into(),
@@ -652,6 +654,7 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
             {"name": "exit", "description": "Provider exit"}
         ]),
         images: Some(true),
+        writable_agent: None,
     });
     let _tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
 
@@ -9766,6 +9769,7 @@ fn apply_shortcut_blocks_existing_task_delivery_items() {
 fn apply_shortcut_allows_cancelled_and_reworked_apply_items() {
     for status in [QueueItemStatus::Cancelled, QueueItemStatus::Reworked] {
         let (_temp, root) = temp_root();
+        init_git_repo(&root);
         let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
         let run = persist_dashboard_recent_task(
             &root,
@@ -32227,7 +32231,9 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
     app.start_onboarding_from_settings();
     let wizard = app.onboarding.as_ref().unwrap();
     assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
-    assert!(wizard.harnesses.iter().all(|choice| choice.enabled));
+    assert!(wizard.harnesses.iter().all(|choice| {
+        choice.enabled || (choice.harness == HarnessKind::OpenCode && !choice.available)
+    }));
     app.skip_onboarding();
     assert!(app.onboarding.is_none());
     assert_eq!(fs::read(path).unwrap(), saved);
@@ -32597,21 +32603,24 @@ fn onboarding_setup_page_renders_versions_and_states() {
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
         .expect("Codex row");
     let last = row_containing(&buffer, "missing").expect("Antigravity row");
+    let opencode_row = buffer_row_text(&buffer, last + 1, 0, buffer.area.width);
     let body = onboarding_body_hit(&app).body_area;
     let antigravity_row = buffer_row_text(&buffer, last, body.x, body.width);
+    assert!(opencode_row.contains("OpenCode"), "{opencode_row}");
+    assert!(opencode_row.contains("missing"), "{opencode_row}");
     assert!(
-        buffer_row_text(&buffer, last + 1, body.x, body.width)
+        buffer_row_text(&buffer, last + 2, body.x, body.width)
             .trim()
             .is_empty()
     );
-    assert_eq!(row_containing(&buffer, "Max active tasks"), Some(last + 2));
+    assert_eq!(row_containing(&buffer, "Max active tasks"), Some(last + 3));
     assert_eq!(
         row_containing(&buffer, "Minimum review impact"),
-        Some(last + 4)
+        Some(last + 5)
     );
     assert_eq!(
         row_containing(&buffer, "Review rework effort"),
-        Some(last + 6)
+        Some(last + 7)
     );
 
     assert!(text.contains("Version"), "{text}");
@@ -32866,7 +32875,7 @@ async fn onboarding_stop_during_detection_cancels_harness_and_keeps_local_comman
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     let config_path = crate::harness_config::config_path(&root);
-    let stale = r#"{"harness_profiles":{"plan":{"harness":"opencode"}}}"#;
+    let stale = r#"{"harness_profiles":{"plan":{"harness":"claude"}}}"#;
     fs::write(&config_path, stale).unwrap();
     app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters.clone());
     assert!(
@@ -33603,6 +33612,250 @@ async fn onboarding_apply_leaves_installed_grill_me_unselected() {
             .get("skill")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn onboarding_opencode_requires_model_and_records_trust_and_composer_target() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let check = passing_onboarding_test_command(&root, "onboarding-opencode-trust");
+    app.model_catalog.harnesses.insert(
+        HarnessKind::OpenCode,
+        HarnessCatalogEntry {
+            models: vec![
+                HarnessModel::plain("opencode/deepseek-v4.1-flash-free"),
+                HarnessModel::plain("acme/other-model"),
+            ],
+            ..Default::default()
+        },
+    );
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::OpenCode,
+        true,
+    )));
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        assert_eq!(onboarding.primary_harness, Some(HarnessKind::OpenCode));
+        assert!(
+            onboarding
+                .harnesses
+                .iter()
+                .any(|choice| choice.harness == HarnessKind::OpenCode && choice.enabled)
+        );
+        onboarding.automation = OnboardingAutomationChoice::Auto;
+        onboarding.test_commands = vec![check];
+        onboarding.setup_focus = OnboardingSetupFocus::OpenCodeModel;
+    }
+
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    assert!(app.onboarding.is_some());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("OpenCode starting model")),
+        "{:?}",
+        app.error_message
+    );
+    assert!(
+        !crate::opencode_trust::trust_path_for_repo(&root)
+            .unwrap()
+            .exists()
+    );
+
+    app.error_message = None;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+            .unwrap();
+        let cold = render_to_text(&mut app, 120, 40);
+        assert!(cold.contains("opencode/deepseek-v4.1-flash-free"), "{cold}");
+        for ch in "acme".chars() {
+            app.handle_onboarding_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &app_tx,
+            )
+            .unwrap();
+        }
+        let picker = render_to_text(&mut app, 120, 40);
+        assert!(picker.contains("acme/other-model"), "{picker}");
+        assert!(
+            !picker.contains("opencode/deepseek-v4.1-flash-free"),
+            "{picker}"
+        );
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+            .unwrap();
+    }
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().opencode_model.as_deref(),
+        Some("acme/other-model")
+    );
+
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let (config, warning) = crate::harness_config::load_forgra_config(&root);
+    assert_eq!(warning, None);
+    for info in crate::harness_config::HARNESS_ROLE_INFOS {
+        let profile = crate::harness_config::profile_for_role(&config, info.role).unwrap();
+        assert_eq!(profile.harness, HarnessKind::OpenCode);
+        assert_eq!(profile.model.as_deref(), Some("acme/other-model"));
+        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
+    }
+    let trust_path = crate::opencode_trust::trust_path_for_repo(&root).unwrap();
+    let trust: serde_json::Value = serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
+    assert_eq!(trust["version"], 1);
+    assert_eq!(trust["full_access"], true);
+    let plan_profile =
+        crate::harness_config::profile_name_for_role_or_default(&config, HarnessRole::WorkflowPlan);
+    assert!(
+        trust["full_access_profiles"][plan_profile].is_string(),
+        "{trust}"
+    );
+    assert_eq!(
+        app.composer
+            .targets
+            .get(&InteractiveHarness::OpenCode)
+            .and_then(|target| target.model.as_deref()),
+        Some("acme/other-model")
+    );
+    let tui: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        tui["composer"]["targets"]["opencode"]["model"],
+        "acme/other-model"
+    );
+
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 120, 44);
+    assert!(text.contains("OpenCode"), "{text}");
+    assert!(text.contains("Full Access"), "{text}");
+    assert!(!text.contains("Full Access (ignored)"), "{text}");
+}
+
+#[test]
+fn settings_opencode_full_access_requires_trust_and_reselecting_grants_it() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "danger": {
+                    "harness": "opencode",
+                    "model": "opencode/deepseek-v4.1-flash-free",
+                    "approval_policy": "full_access"
+                }
+            },
+            "roles": { "plan": "danger" }
+        }"#,
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.open_core_tab(MainView::Settings);
+
+    let text = render_to_text(&mut app, 120, 44);
+    assert!(text.contains("OpenCode"), "{text}");
+    assert!(text.contains("Full Access (ignored)"), "{text}");
+
+    app.settings.selection = SettingsSelection::Role(
+        settings_roles()
+            .iter()
+            .position(|info| info.role == HarnessRole::WorkflowPlan)
+            .unwrap(),
+    );
+    app.settings.selected_column = SettingsColumn::Approval;
+    app.settings.popover = Some(SettingsPopover::Approval {
+        selected: settings_approval_entries()
+            .iter()
+            .position(|policy| *policy == ApprovalPolicy::FullAccess)
+            .unwrap(),
+    });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    let text = render_to_text(&mut app, 120, 44);
+    assert!(!text.contains("Full Access (ignored)"), "{text}");
+    let (config, warning) = crate::harness_config::load_forgra_config(&root);
+    assert_eq!(warning, None);
+    let evaluation = crate::opencode_trust::evaluate_opencode_trust(&root, &config).unwrap();
+    assert!(evaluation.repository_trusted);
+    assert!(!evaluation.has_untrusted_full_access());
+    let trust_path = crate::opencode_trust::trust_path_for_repo(&root).unwrap();
+    let trust: serde_json::Value = serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
+    assert_eq!(trust["full_access"], true);
+    assert!(trust["full_access_profiles"]["danger"].is_string());
+}
+
+#[test]
+fn opencode_composer_picker_keeps_provider_qualified_ids_and_clears_effort() {
+    let (_temp, root) = temp_root();
+    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root);
+    app.model_catalog.harnesses.insert(
+        HarnessKind::OpenCode,
+        HarnessCatalogEntry {
+            models: vec![
+                HarnessModel::plain("opencode/deepseek-v4.1-flash-free"),
+                HarnessModel::plain("acme/other-model"),
+            ],
+            ..Default::default()
+        },
+    );
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::OpenCode;
+    app.composer.targets.insert(
+        InteractiveHarness::OpenCode,
+        ComposerTargetConfig {
+            model: Some("opencode/deepseek-v4.1-flash-free".into()),
+            effort: Some("high".into()),
+            codex_service_tier: None,
+            model_presets: Vec::new(),
+        },
+    );
+    let entries = app.composer_model_entries();
+    assert!(entries.iter().any(|entry| {
+        entry.value == "opencode/deepseek-v4.1-flash-free"
+            && entry.label.ends_with("opencode/deepseek-v4.1-flash-free")
+    }));
+    assert!(
+        filter_picker_entries_for_query(app.composer_model_entries(), "acme")
+            .iter()
+            .all(|entry| entry.value == "acme/other-model")
+    );
+
+    app.composer.popover = Some(ComposerPopover::Model {
+        open_effort_after_selection: false,
+        value: String::new(),
+        selected_preset: None,
+    });
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let cold = render_to_text(&mut app, 120, 30);
+        assert!(cold.contains("acme/other-model"), "{cold}");
+        for ch in "acme/other-model".chars() {
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let text = render_to_text(&mut app, 120, 30);
+        assert!(text.contains("acme/other-model"), "{text}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+    let target = app
+        .composer
+        .targets
+        .get(&InteractiveHarness::OpenCode)
+        .unwrap();
+    assert_eq!(target.model.as_deref(), Some("acme/other-model"));
+    assert_eq!(target.effort, None);
+    let options =
+        app.interactive_harness_options(InteractiveHarness::OpenCode, InteractivePreset::Default);
+    assert_eq!(options.model.as_deref(), Some("acme/other-model"));
+    assert_eq!(options.codex_service_tier, None);
+    assert_eq!(options.codex_sandbox, None);
 }
 
 #[tokio::test]
@@ -44766,7 +45019,7 @@ fn composer_slash_commands_filter_and_complete() {
     .unwrap();
     let matches = slash_command_matches(&app.composer.prompt, &app.workflows);
     let workflow_slash_count = app.workflows.len();
-    assert_eq!(matches.len(), workflow_slash_count + 19);
+    assert_eq!(matches.len(), workflow_slash_count + 22);
     assert_eq!(matches[0].name, format!("/{}", app.workflows[0].id));
     assert!(!app.workflows.iter().any(|workflow| workflow.id == "triage"));
     assert!(!matches.iter().any(|command| command.name == "/triage"));
@@ -44787,45 +45040,55 @@ fn composer_slash_commands_filter_and_complete() {
     assert_eq!(matches[interactive_start + 5].name, "/antigravity-review");
     assert_eq!(matches[interactive_start + 6].name, "/agy");
     assert_eq!(matches[interactive_start + 8].name, "/agy-review");
-    assert_eq!(matches[interactive_start + 9].name, "/audit-codebase");
+    assert_eq!(matches[interactive_start + 9].name, "/opencode");
+    assert_eq!(matches[interactive_start + 10].name, "/opencode-plan");
+    assert_eq!(matches[interactive_start + 11].name, "/opencode-review");
     assert!(matches!(
-        matches[interactive_start + 9].kind,
+        &matches[interactive_start + 11].kind,
+        SlashCommandKind::InteractiveSelector {
+            harness: InteractiveHarness::OpenCode,
+            preset: InteractivePreset::Review,
+        }
+    ));
+    assert_eq!(matches[interactive_start + 12].name, "/audit-codebase");
+    assert!(matches!(
+        matches[interactive_start + 12].kind,
         SlashCommandKind::AuditCodebase
     ));
-    assert_eq!(matches[interactive_start + 10].name, "/backlog");
-    assert_eq!(matches[interactive_start + 11].name, "/exit");
-    assert_eq!(matches[interactive_start + 12].name, "/for-each --items");
+    assert_eq!(matches[interactive_start + 13].name, "/backlog");
+    assert_eq!(matches[interactive_start + 14].name, "/exit");
+    assert_eq!(matches[interactive_start + 15].name, "/for-each --items");
     assert!(matches!(
-        &matches[interactive_start + 12].kind,
+        &matches[interactive_start + 15].kind,
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::Items
         }
     ));
     assert_eq!(
-        matches[interactive_start + 13].name,
+        matches[interactive_start + 16].name,
         "/for-each --from-prompt"
     );
     assert!(matches!(
-        &matches[interactive_start + 13].kind,
+        &matches[interactive_start + 16].kind,
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::FromPrompt
         }
     ));
     assert!(!matches.iter().any(|command| command.name == "/for-each"));
-    assert_eq!(matches[interactive_start + 14].name, "/git");
+    assert_eq!(matches[interactive_start + 17].name, "/git");
     assert!(
         !matches
             .iter()
             .any(|command| command.name == "/plan-subtasks")
     );
-    assert_eq!(matches[interactive_start + 15].name, "/quit");
-    assert_eq!(matches[interactive_start + 16].name, "/serial");
-    assert_eq!(matches[interactive_start + 17].name, "/suggest-features");
+    assert_eq!(matches[interactive_start + 18].name, "/quit");
+    assert_eq!(matches[interactive_start + 19].name, "/serial");
+    assert_eq!(matches[interactive_start + 20].name, "/suggest-features");
     assert!(matches!(
-        matches[interactive_start + 17].kind,
+        matches[interactive_start + 20].kind,
         SlashCommandKind::SuggestFeatures
     ));
-    assert_eq!(matches[interactive_start + 18].name, "/terminal");
+    assert_eq!(matches[interactive_start + 21].name, "/terminal");
     assert_eq!(
         app.composer.slash_completion,
         Some(SlashCommandCompletion { selected: 0 })
@@ -49198,6 +49461,7 @@ fn chat_draft_first_send_and_queued_followup() {
             let command = if harness == InteractiveHarness::Antigravity {
                 app.codex_session_tab_mut_by_id(id).unwrap().acp_settings =
                     Some(crate::acp::Session {
+                        provider: Some(HarnessKind::Antigravity),
                         completed_compaction_ids: Default::default(),
                         last_session_usd: None,
                         session_id: "s-1".into(),
@@ -49205,6 +49469,7 @@ fn chat_draft_first_send_and_queued_followup() {
                         config: serde_json::Value::Null,
                         commands: json!([{"name": "example", "description": "Provider command"}]),
                         images: Some(true),
+                        writable_agent: None,
                     });
                 "/example"
             } else {
@@ -52046,7 +52311,8 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
         let codex = popover_hit(app, |kind| {
             matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(0))
         });
-        let popup = anchored_rect(anchor, 24, 4, Rect::new(0, 0, width, 30));
+        let picker_height = (HarnessKind::REAL_HARNESSES.len() as u16 + 2).clamp(4, 10);
+        let popup = anchored_rect(anchor, 24, picker_height, Rect::new(0, 0, width, 30));
         assert_eq!(codex.area, Rect::new(popup.x + 1, popup.y + 1, 22, 1));
         codex
     };
@@ -54195,12 +54461,14 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
     session.harness = InteractiveHarness::Antigravity;
     session.cwd = root.clone();
     session.acp_settings = Some(crate::acp::Session {
+        provider: Some(HarnessKind::Antigravity),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
         session_id: "s".into(),
         cwd: root,
         commands: serde_json::Value::Null,
         images: None,
+        writable_agent: None,
         config: json!([
             {"id":"model","currentValue":"other","options":[{"value":"other","name":"Another model"},{"value":"gemini-4-argon","name":"Gemini 4 Argon"}]},
             {"id":"thought_level","currentValue":"xhigh","options":[{"value":"xhigh","name":"Extra"}]}
@@ -54746,10 +55014,7 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
     adapters.insert(HarnessKind::Antigravity, fake.clone());
 
     let path = tui_config_path(&root);
-    for stale in [
-        r#"{"composer":{"interactive_harness":"opencode"}}"#,
-        r#"{"composer":{"interactive_harness":"claude"}}"#,
-    ] {
+    for stale in [r#"{"composer":{"interactive_harness":"claude"}}"#] {
         fs::write(&path, stale).unwrap();
         let error = generate_git_commit_prefill(&root, adapters.clone(), CancellationToken::new())
             .await
@@ -55713,17 +55978,7 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         (
             crate::harness_config::config_path(&root),
             "harness_profiles.plan.harness",
-            r#"{"harness_profiles":{"plan":{"harness":"opencode"}}}"#,
-        ),
-        (
-            crate::harness_config::config_path(&root),
-            "harness_profiles.plan.harness",
             r#"{"harness_profiles":{"plan":{"harness":"claude"}}}"#,
-        ),
-        (
-            tui_config_path(&root),
-            "composer.interactive_harness",
-            r#"{"composer":{"interactive_harness":"opencode"}}"#,
         ),
         (
             tui_config_path(&root),
@@ -61130,6 +61385,7 @@ fn steering_survives_stop_and_picker_protects_draft() {
                 id,
                 CodexSessionEvent::AcpOpened {
                     session: crate::acp::Session {
+                        provider: Some(HarnessKind::Antigravity),
                         session_id: "test".into(),
                         cwd: app.state_dir.clone(),
                         config: serde_json::json!([
@@ -61138,6 +61394,7 @@ fn steering_survives_stop_and_picker_protects_draft() {
                         ]),
                         commands: Default::default(),
                         images: None,
+                        writable_agent: None,
                         last_session_usd: None,
                         completed_compaction_ids: Default::default(),
                     },
@@ -70798,10 +71055,12 @@ fn review_inherits_negotiated_antigravity_settings() {
         id,
         CodexSessionEvent::AcpOpened {
             session: crate::acp::Session {
+                provider: Some(HarnessKind::Antigravity),
                 session_id: "original".into(),
                 cwd: root,
                 images: None,
                 commands: serde_json::Value::Null,
+                writable_agent: None,
                 last_session_usd: None,
                 completed_compaction_ids: Default::default(),
                 config: json!([
@@ -71185,7 +71444,9 @@ async fn review_git_targets_clear_on_final_selection_and_restore_command_on_fail
 #[tokio::test]
 async fn review_provider_replay_and_default_permissions() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
-    for harness in InteractiveHarness::all() {
+    for harness in
+        InteractiveHarness::all().filter(|harness| *harness != InteractiveHarness::OpenCode)
+    {
         let (_tmp, root) = temp_git_root();
         fs::write(root.join("tracked.txt"), "changed").unwrap();
         fs::write(root.join("review-test"), "").unwrap();
@@ -71680,7 +71941,9 @@ fn interactive_proposal_dialog_and_dispatch() {
 #[tokio::test]
 async fn interactive_proposal_provider_round_trip() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
-    for harness in InteractiveHarness::all() {
+    for harness in
+        InteractiveHarness::all().filter(|harness| *harness != InteractiveHarness::OpenCode)
+    {
         for clear in [false, true] {
             let (_tmp, root) = temp_git_root();
             fs::write(root.join("proposal-test"), "").unwrap();

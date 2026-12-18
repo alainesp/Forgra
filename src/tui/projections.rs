@@ -622,21 +622,19 @@ fn load_dashboard_task_projection(
                         .live_quota_keys
                         .insert(execution.step_id.clone(), key.clone());
                 }
-                if let Some(model) = actual {
-                    projection.step_quota_models.insert(
-                        execution.step_id.clone(),
-                        QuotaModel::new(invocation.harness, Some(model)),
-                    );
+                if let Some(model) = actual
+                    && let Some(quota) = QuotaModel::new(invocation.harness, Some(model))
+                {
+                    projection
+                        .step_quota_models
+                        .insert(execution.step_id.clone(), quota);
                 }
-            } else {
+            } else if let Some(quota) = QuotaModel::new(
+                invocation.harness,
+                actual.or_else(|| invocation.requested_model.clone()),
+            ) {
                 // Resolver and estimate invocations have their own quota sources.
-                projection.auxiliary_quotas.insert(
-                    key.clone(),
-                    QuotaModel::new(
-                        invocation.harness,
-                        actual.or_else(|| invocation.requested_model.clone()),
-                    ),
-                );
+                projection.auxiliary_quotas.insert(key.clone(), quota);
             }
             let cost =
                 estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);

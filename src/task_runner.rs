@@ -60,6 +60,7 @@ use crate::harness_config::{
 use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
 use crate::line_diff::line_diff_stats;
 use crate::log_redaction::{redact_command_args, redact_secrets};
+use crate::opencode_trust::{OpenCodeTrustEvaluation, gate_repo_opencode_config};
 use crate::path_containment::ContainmentRoots;
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptValues};
@@ -841,6 +842,7 @@ struct GraphExecutionOptions {
     run_options: TaskOptions,
     harness_config: ForgraConfig,
     codex_trust: CodexTrustEvaluation,
+    opencode_trust: Option<OpenCodeTrustEvaluation>,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
     project_environment: ProjectCommandEnvironment,
@@ -851,6 +853,7 @@ struct GraphExecutionSettings {
     catalog_root: Utf8PathBuf,
     harness_config: ForgraConfig,
     codex_trust: CodexTrustEvaluation,
+    opencode_trust: Option<OpenCodeTrustEvaluation>,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
 }
@@ -916,12 +919,14 @@ fn load_graph_execution_settings(
     let harness_config = load_validated_forgra_config(config_base)
         .with_context(|| format!("loading Forgra config from git root '{config_base}'"))?;
     let (harness_config, codex_trust) = gate_repo_codex_config(config_base, harness_config)?;
+    let (harness_config, opencode_trust) = gate_repo_opencode_config(config_base, harness_config)?;
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
     Ok(GraphExecutionSettings {
         catalog_root: config_base.to_owned(),
         harness_config,
         codex_trust,
+        opencode_trust: Some(opencode_trust),
         model_catalog,
         worktrees,
     })
@@ -1833,7 +1838,7 @@ fn register_live_acp_usage(
     request: &mut HarnessRequest,
 ) -> Option<crate::acp::live_usage::LiveRegistration> {
     let store = control.live_acp_usage.as_ref()?;
-    if request.harness.real_kind() != HarnessKind::Antigravity {
+    if !request.harness.is_acp() {
         return None;
     }
     let key = crate::acp::live_usage::InvocationKey {
@@ -1848,7 +1853,7 @@ fn register_live_acp_usage(
 }
 
 fn track_acp_usage_persistence(request: &mut HarnessRequest) -> Option<watch::Sender<()>> {
-    (request.harness.real_kind() == HarnessKind::Antigravity).then(|| {
+    request.harness.is_acp().then(|| {
         let (sender, receiver) = watch::channel(());
         request.execution.output.usage_persisted = Some(receiver);
         sender
@@ -2274,6 +2279,7 @@ impl TaskRunner {
                     run_options: options,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -2682,6 +2688,7 @@ impl TaskRunner {
                     run_options,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -2830,6 +2837,7 @@ impl TaskRunner {
                     run_options,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -2941,6 +2949,7 @@ impl TaskRunner {
                     run_options,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
+                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -3494,7 +3503,7 @@ impl TaskRunner {
         // Preserve the exact state against which a paused ACP action was reviewed.
         let continuing_acp = resume_running_step
             && delivery_rework.is_none()
-            && harness.real_kind() == HarnessKind::Antigravity
+            && harness.is_acp()
             && crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?
             // An interrupted reset can already be at target HEAD while apply is still pending.
             && !store.latest_execution(&step.id)?.root().join(RETRY_PREFLIGHT_PATCH).try_exists()?
@@ -3506,7 +3515,7 @@ impl TaskRunner {
         let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
         let mut effort_recovery = None;
         let mut step_started = false;
-        let acp_plan = harness.real_kind() == HarnessKind::Antigravity
+        let acp_plan = harness.is_acp()
             && step.harness_role == Some(HarnessRole::WorkflowPlan)
             && step.artifact_format == StepArtifactFormat::Markdown;
 
@@ -5689,10 +5698,7 @@ impl TaskRunner {
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(event_sender);
         let (live_sender, live_receiver) = std::sync::mpsc::channel();
-        if interactive
-            && request.harness.real_kind() == HarnessKind::Antigravity
-            && control.live_answer_receiver.is_some()
-        {
+        if interactive && request.harness.is_acp() && control.live_answer_receiver.is_some() {
             request.execution.control.live_answer_receiver =
                 Some(Arc::new(std::sync::Mutex::new(live_receiver)));
         }
@@ -5906,7 +5912,7 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.real_kind() == HarnessKind::Antigravity {
+                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.is_acp() {
                         let step = metadata.graph.as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
                         let pending = start_live_harness_question(
                             store,
@@ -8726,20 +8732,26 @@ fn record_codex_trust_warning_for_role(
     {
         return Ok(());
     }
-    let Some(warning) = options.codex_trust.role_warning(role) else {
-        return Ok(());
-    };
-    let step = metadata.step_mut(step_id)?;
-    if !step.warnings.iter().any(|existing| existing == &warning) {
-        step.warnings.push(warning.clone());
-        let attempt = step.attempts.max(1);
-        store.write_runtime_metadata_preserving_user_fields(metadata)?;
-        store.append_attempt_transcript_segment(
-            step_id,
-            attempt,
-            TranscriptStreamKind::Stderr,
-            &format!("warning: {warning}\n"),
-        )?;
+    let warnings = [
+        options.codex_trust.role_warning(role),
+        options
+            .opencode_trust
+            .as_ref()
+            .and_then(|trust| trust.role_warning(role)),
+    ];
+    for warning in warnings.into_iter().flatten() {
+        let step = metadata.step_mut(step_id)?;
+        if !step.warnings.iter().any(|existing| existing == &warning) {
+            step.warnings.push(warning.clone());
+            let attempt = step.attempts.max(1);
+            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+            store.append_attempt_transcript_segment(
+                step_id,
+                attempt,
+                TranscriptStreamKind::Stderr,
+                &format!("warning: {warning}\n"),
+            )?;
+        }
     }
     Ok(())
 }
@@ -17956,7 +17968,7 @@ mod tests {
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn subtask_parent_delivery_queue_failure_leaves_parent_pending() {
+    async fn subtask_child_start_defers_when_queue_is_unreadable() {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -18024,7 +18036,7 @@ mod tests {
         let queue_items_path = forgra_root(&target).join("queue").join("items");
         fs::create_dir_all(queue_items_path.parent().unwrap()).unwrap();
         fs::write(&queue_items_path, "not a directory").unwrap();
-        let second = runner
+        let error = runner
             .start_prepared_with_options(
                 &target,
                 prepared.children[1].task_id,
@@ -18032,21 +18044,13 @@ mod tests {
                 TaskOptions::default(),
             )
             .await
-            .unwrap();
-
-        assert_eq!(second.status, TaskStatus::Completed);
-        let parent_store = ArtifactStore::open(&target, prepared.parent.task_id).unwrap();
-        let parent = parent_store.read_metadata().unwrap();
-        assert_eq!(parent.status, TaskStatus::CompletedPendingDelivery);
-        assert!(parent_store.final_patch_path().exists());
-        let event: crate::artifacts::TaskHistoryEvent =
-            read_json(parent_store.root().join("history/event-0001.json")).unwrap();
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("launch deferred"), "{message}");
         assert!(
-            event
-                .message
-                .contains("enqueueing delivery for completed task")
+            message.contains("reading queue for checkout admission"),
+            "{message}"
         );
-        assert!(event.message.contains("failed"));
     }
 
     fn create_run_with_status(
@@ -31593,7 +31597,7 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
-    async fn mutating_completion_queue_write_failure_leaves_delivery_pending() {
+    async fn mutating_start_defers_when_queue_is_unreadable() {
         let (_temp, target) = temp_git_repo();
         let queue_items_path = forgra_root(&target).join("queue").join("items");
         fs::create_dir_all(queue_items_path.parent().unwrap()).unwrap();
@@ -31624,33 +31628,20 @@ exit 1
         ]));
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
 
-        let outcome = runner
+        let error = runner
             .start("mutating", workflow_input(&target, "test"), 1)
             .await
-            .unwrap();
-
-        assert_eq!(outcome.status, TaskStatus::CompletedPendingDelivery);
-        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-        assert!(store.final_patch_path().exists());
-        let metadata = store.read_metadata().unwrap();
-        assert_eq!(metadata.status, TaskStatus::CompletedPendingDelivery);
-        let event = fs::read_dir(store.root().join("history"))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| read_json::<crate::artifacts::TaskHistoryEvent>(entry.path()).ok())
-            .find(|event| {
-                event
-                    .message
-                    .contains("enqueueing delivery for completed task")
-            })
-            .expect("delivery failure history event");
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("launch deferred"), "{message}");
         assert!(
-            event
-                .message
-                .contains("enqueueing delivery for completed task")
+            message.contains("reading queue for checkout admission"),
+            "{message}"
         );
-        assert!(event.message.contains("failed"));
-        assert!(QueueStore::new(target).list_items().is_err());
+        assert_eq!(
+            fs::read_to_string(&queue_items_path).unwrap(),
+            "not a directory"
+        );
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -34097,29 +34088,27 @@ exit 1
             )
             .unwrap();
         let path = crate::runtime_config::tui_document::tui_config_path(&target);
-        for removed in ["opencode", "claude"] {
-            let stale = format!(r#"{{"composer":{{"interactive_harness":"{removed}"}}}}"#);
-            fs::write(&path, &stale).unwrap();
-            // A cancelled wait would immediately return Stopped if start entered polling.
-            let control = TaskControl::default();
-            control.cancellation_token.cancel();
-            let error = runner
-                .start_prepared(&target, prepared.task_id, control)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("composer.interactive_harness"));
-            assert!(error.to_string().contains("tui.json"));
-            assert!(fake.requests().is_empty());
-            assert_eq!(fs::read_to_string(&path).unwrap(), stale);
-            assert_eq!(
-                ArtifactStore::open(&target, prepared.task_id)
-                    .unwrap()
-                    .read_metadata()
-                    .unwrap()
-                    .status,
-                TaskStatus::Backlog
-            );
-        }
+        let stale = r#"{"composer":{"interactive_harness":"claude"}}"#;
+        fs::write(&path, stale).unwrap();
+        // A cancelled wait would immediately return Stopped if start entered polling.
+        let control = TaskControl::default();
+        control.cancellation_token.cancel();
+        let error = runner
+            .start_prepared(&target, prepared.task_id, control)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("composer.interactive_harness"));
+        assert!(error.to_string().contains("tui.json"));
+        assert!(fake.requests().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+        assert_eq!(
+            ArtifactStore::open(&target, prepared.task_id)
+                .unwrap()
+                .read_metadata()
+                .unwrap()
+                .status,
+            TaskStatus::Backlog
+        );
     }
 
     #[tokio::test]
@@ -34151,12 +34140,7 @@ exit 1
         tokio::pin!(run);
 
         let task_id = tokio::select! {
-            event = event_rx.recv() => {
-                match event.expect("started event") {
-                    TaskEvent::Started { task_id, .. } => task_id,
-                    other => panic!("unexpected event before start: {other:?}"),
-                }
-            }
+            task_id = wait_for_waiting_dependency_task(&target, dependency_id) => task_id,
             result = &mut run => panic!("run completed before dependency satisfied: {result:?}"),
         };
 
@@ -34202,6 +34186,37 @@ exit 1
         assert_eq!(outcome.status, TaskStatus::Completed);
         assert_eq!(fake.requests().len(), 1);
         assert!(store.try_acquire_execution_lock().unwrap().is_some());
+        match event_rx
+            .try_recv()
+            .expect("started event after dependency applied")
+        {
+            TaskEvent::Started {
+                task_id: started, ..
+            } => assert_eq!(started, task_id),
+            other => panic!("unexpected first event: {other:?}"),
+        }
+    }
+
+    async fn wait_for_waiting_dependency_task(base: &Utf8Path, dependency_id: Uuid) -> Uuid {
+        loop {
+            if let Ok(entries) = fs::read_dir(tasks_root(base)) {
+                for entry in entries.flatten() {
+                    let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
+                        continue;
+                    };
+                    if id == dependency_id {
+                        continue;
+                    }
+                    if let Ok(metadata) =
+                        ArtifactStore::open(base, id).and_then(|store| store.read_metadata())
+                        && metadata.status == TaskStatus::WaitingForDependencies
+                    {
+                        return id;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

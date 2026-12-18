@@ -6,7 +6,7 @@ This page indexes the public command surface by purpose, side effects, and recov
 
 Install Git and Rust 1.92 or newer with Cargo. In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.
 
-Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/).
+Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/). For OpenCode 2, install `opencode` and run `opencode acp --help`; authenticate with `opencode auth login` if your configured provider requires it. Forgra discovers OpenCode models with `opencode models --standalone`. Read-only OpenCode runs validate a Forgra-managed `forgra-readonly` agent before submission and do not require repository trust; untrusted repositories disable OpenCode project config and plugins. Writable OpenCode runs require `forgra trust opencode` in the target repository. Onboarding requires an explicit starting OpenCode model whenever OpenCode is enabled.
 
 Change to the Git checkout you want to inspect, with at least one commit. If using Antigravity, run `forgra tui` there and select Antigravity for the Ask role in [Settings](tui.md#configuration-boundaries). **Opening the owning TUI can start existing tasks and drain the queue immediately**, including commits and pushes. Check the selected harness and discover the public workflows.
 
@@ -40,6 +40,8 @@ Set `approval_policy` on a role profile in `.forgra/config.json`. Existing profi
 
 See [workflow restrictions and recovery](workflows.md#harness-and-runtime-resolution). Check the transcript for the launch warning and any fallback before retrying a stopped step.
 
+OpenCode writable execution requires repository trust before Forgra launches it. It uses OpenCode's configured primary agent and local permissions; the transcript warns that locally allowed actions can bypass Forgra approval dialogs. Auto (Native) forwards provider permission requests to Forgra dialogs, but OpenCode can still allow local actions without asking. Full Access additionally requires separate explicit trust for the matching profile fingerprint. Read-only OpenCode roles use a managed read-only agent validated with `opencode debug agents --standalone` and require the confirmed ACP `forgra-readonly` mode before submitting a prompt.
+
 ## Side-effect classes
 
 | Class | Meaning |
@@ -67,7 +69,7 @@ Task, queue item and Backlog IDs are UUIDs. Step IDs such as `plan` come from th
 
 ## Workflows and tasks
 
-For Antigravity, doctor checks that `agy acp --help` succeeds. This capability check does not verify authentication. See [First run](#first-run).
+For Antigravity, doctor checks that `agy acp --help` succeeds. For OpenCode, doctor checks `opencode acp --help`, reports its ACP adapter detail, and includes repository OpenCode trust warnings. These capability checks do not verify authentication. See [First run](#first-run).
 
 Codex availability and sign-in are separate. When `account/read` returns no account and `requiresOpenaiAuth` is false, the configuration can run without an OpenAI account. Inconclusive checks show unknown readiness. The owning TUI also uses the bounded `agy usage --json` quota check during onboarding and **Refresh providers**. See [Provider readiness](tui.md#provider-readiness).
 
@@ -121,7 +123,7 @@ New task records use the execution-v1 layout: required root `task.json`, optiona
 | `forgra queue show <item_id>` | Shows persisted queue state. **Inspect.** | Text output includes blocked/conflict recovery guidance; JSON is the raw item. |
 | `forgra queue logs <item_id>` | Prints retained queue logs. **Inspect.** | No JSON form. |
 | `forgra queue retry <item_id>` | Returns an item to pending. **Local.** | Does not drain it; the TUI queue worker or automation operator performs execution. |
-| `forgra queue confirm <item_id>` | Approves a high-risk Git operation in `ConfirmationRequired`. **Local.** | In `WaitingForUser` it submits fixed confirmation text. Use it only when that text answers the question. Saved Antigravity permissions and structured forms require `queue answer`. |
+| `forgra queue confirm <item_id>` | Approves a high-risk Git operation in `ConfirmationRequired`. **Local.** | In `WaitingForUser` it submits fixed confirmation text. Use it only when that text answers the question. Saved ACP permissions (Antigravity or OpenCode) and structured forms require `queue answer`. |
 | `forgra queue answer [--json] <ITEM_ID> <ANSWER>...` | Answers the current question in `WaitingForUser`. **Local.** | Supply non-empty text, an offered permission ID or schema-valid JSON for a form. Only the last answer returns the item to pending. Neither answer nor confirm drains it. See [conflict recovery](worktrees.md#conflict-recovery). |
 | `forgra queue cancel <item_id>` | Cancels a non-running item. **Local.** | Preserves audit metadata and performs the queue store's retained conflict-lease cleanup. |
 | `forgra worktree list` | Inventories pooled and per-task worktrees. **Inspect.** | Reports active, retained, idle, and reclaimable idle state. |
@@ -134,6 +136,7 @@ Queue execution is intentionally not exposed as a general manual drain command. 
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
 | `forgra trust codex` | Acknowledges each dangerous Codex repository profile. **Local.** | Replaces `.git/info/forgra-codex-trust.json` with a `profiles` map of current dangerous profile fingerprints, removing stale entries. Safe configurations do nothing. Only matching fingerprints grant trust. Unsupported or malformed records block updates and remain intact. CLI and TUI writers share a persistent `.git/info/forgra-codex-trust.lock` file and retry for up to 250 ms before reporting a busy writer. |
+| `forgra trust opencode` | Trusts repository OpenCode configuration/plugins and acknowledges current Full Access OpenCode profiles in mapped roles. **Local.** | Writes `.git/info/forgra-opencode-trust.json` with `version: 1`, `full_access`, and per-profile `full_access_profiles` fingerprints. The record's presence grants repository trust for project config and plugins. Full Access requires a matching explicitly acknowledged fingerprint; stale profile entries are dropped. Unsupported or malformed records fail closed and remain intact. Writers share `.git/info/forgra-opencode-trust.lock` and retry for up to 250 ms before reporting a busy writer. |
 | `forgra trust jira-host <site_url>` | Trusts a custom Jira HTTPS origin for this repository. **Local.** | Atlassian Cloud tenant origins are pre-trusted. Custom origins are normalized and stored in `.git/info/forgra-jira-host-trust.json` before credentials are read. |
 | `forgra github sync` | Syncs the configured GitHub tracker connector. **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without reading a token. Enabled sync can update Backlog state and prepare trusted auto-start tasks. TUI sync covers all enabled tracker providers. |
 | `forgra github issue create --backlog-id <id>` | Creates or returns a GitHub issue for a local Backlog item. **Remote mutation / Local.** | The CLI constructs the authenticated client even for an existing GitHub link. It reuses that link and refuses a different provider’s link. See [concurrent creation](connectors.md#concurrent-changes). |

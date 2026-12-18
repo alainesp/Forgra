@@ -15,6 +15,7 @@ enum Provider {
     Anthropic,
     Google,
     Antigravity,
+    OpenCode,
     Unknown,
 }
 
@@ -139,7 +140,7 @@ impl UsageCostResult {
             sources.push("≈ estimates missing usage at one token per four Unicode characters. The final cost may change or disappear.");
         }
         if self.reported_usd {
-            sources.push("USD reported by agy");
+            sources.push("USD reported by provider");
         }
         for reason in &self.incomplete_reasons {
             match reason.as_str() {
@@ -528,7 +529,8 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
     match harness.real_kind() {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
-        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity => None,
+        HarnessKind::OpenCode => Some(Provider::OpenCode),
+        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => None,
     }
 }
 
@@ -538,6 +540,7 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
         "openai" | "codex" => Some(Provider::OpenAi),
         "anthropic" => Some(Provider::Anthropic),
         "antigravity" | "agy" => Some(Provider::Antigravity),
+        "opencode" | "opencode-go" | "opencode-go/" => Some(Provider::OpenCode),
         _ => None,
     }
 }
@@ -628,6 +631,10 @@ fn lookup_provider(
     invocation_harness: Option<HarnessKind>,
     step_harness: Option<HarnessKind>,
 ) -> Option<Provider> {
+    let harness = invocation_harness.or(step_harness);
+    if harness.is_some_and(|harness| harness.real_kind() == HarnessKind::OpenCode) {
+        return Some(Provider::OpenCode);
+    }
     if let Some(provider) = actual_provider {
         return Some(provider_from_id(provider).unwrap_or(Provider::Unknown));
     }
@@ -837,11 +844,18 @@ fn estimate_request_cost(
         .iter()
         .any(|reason| reason == "request_boundaries_unknown"))
     .then_some(request.input_tokens);
-    let provider = request
-        .provider
-        .as_deref()
-        .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
-        .unwrap_or(fallback_provider);
+    let provider = if fallback_provider == Provider::OpenCode {
+        // Older OpenCode records used the upstream model prefix as the
+        // provider. Never reinterpret those upstream IDs as direct billing
+        // providers or infer bundled rates for OpenCode.
+        Provider::OpenCode
+    } else {
+        request
+            .provider
+            .as_deref()
+            .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
+            .unwrap_or(fallback_provider)
+    };
     let same_provider = provider == fallback_provider;
     let observed_model = if request
         .incomplete_reasons
@@ -1013,6 +1027,8 @@ fn text_model_rates(
         return anthropic::rates(&model, tier, input).map(|rates| (provider, rates));
     }
     if !matches!(provider, Provider::Antigravity | Provider::Google) {
+        // OpenCode reports provider-attributed USD when available; never infer
+        // speculative pricing for its many upstream providers.
         return None;
     }
     // Historical agy selections sometimes stored the CLI's entire ID and label column.
@@ -2357,5 +2373,40 @@ mod tests {
         );
         assert_cost(result.amount(), 0.75);
         assert_eq!(result.text().as_deref(), Some("~$0.75"));
+    }
+
+    #[test]
+    fn opencode_upstream_prefix_never_uses_direct_rates_or_hides_reported_usd() {
+        let mut record = request_usage(
+            "anthropic/claude-sonnet-5-5",
+            "standard",
+            1_000_000,
+            0,
+            Some(0),
+            0,
+        );
+        record.provider = Some("anthropic".into());
+        record.thread_id = Some("thread".into());
+        record.turn_id = Some("turn".into());
+        record.reported_turn_usd = serde_json::Number::from_f64(0.42);
+        let direct = estimate_request_cost(
+            &record,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_eq!(direct.amount(), None);
+        let result = estimate_cost_result(
+            aggregate_request_usage(std::slice::from_ref(&record)),
+            std::slice::from_ref(&record),
+            Provider::OpenCode,
+            Some("anthropic/claude-sonnet-5-5"),
+            None,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_eq!(result.text().as_deref(), Some("$0.42"));
+        assert!(result.reported_usd);
     }
 }

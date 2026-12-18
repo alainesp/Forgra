@@ -1,6 +1,6 @@
 # Forgra Maintainer Guide
 
-Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex and Antigravity. This file is the repository entrypoint; topic guides own detailed behavior.
+Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Antigravity, and OpenCode. This file is the repository entrypoint; topic guides own detailed behavior.
 
 ## Architecture
 
@@ -55,7 +55,7 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Ask and chat input | `src/tui/ask_chat.rs` binds continuations to answer executions. `src/tui/composer.rs` owns drafts and `src/tui/codex_session/steering.rs` handles corrections and recovery. |
 | Agent progress | `src/agent_progress.rs`, `src/tui/shell/progress.rs`, `src/tui/dashboard.rs` |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
-| Antigravity ACP | `src/acp.rs` owns the connection. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
+| ACP (Antigravity and OpenCode) | `src/acp.rs` owns the shared connection. `src/acp/provider.rs` owns provider launch specs, OpenCode read-only config/validation, and trust gating; `src/opencode_trust.rs` owns repository and Full Access trust records. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
 | Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs` |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | Background reads and writes | `src/tui/projections.rs` owns generation checks and snapshots. `src/tui/runtime.rs` services refreshes and drains the `src/tui/workspace_state.rs` writer at shutdown. |
@@ -74,7 +74,8 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. Ask uses the dedicated `ask` role. Require current formats recursively, including Tests identifiers, ReviewResultV3 and readable v3 transcripts. Unsupported records stay untouched. Block unsafe launches, recovery and delivery, and report skipped paths.
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
-- Do not add dangerous harness permission bypasses by default. Repository-local trust gates remain explicit.
+- Keep pre-removal OpenCode records (tasks or launch manifests without `acp_backed`, interactive chats without the `acp` marker) untouched and excluded as unsupported; keep rejecting retired Claude records.
+- Do not add dangerous harness permission bypasses by default. Repository-local trust gates remain explicit. OpenCode writable runs require repository trust; Full Access requires separate explicit profile trust; read-only OpenCode runs must validate the managed `forgra-readonly` agent and capture incomplete permission or trust failures before submission.
 - Do not require live harness or service credentials in automated tests. Use deterministic fake adapters and APIs. For a Codex-only regression, confirm real credentialed behavior first, then encode it in fakes.
 - Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
 - Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.

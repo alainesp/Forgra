@@ -1,0 +1,517 @@
+use anyhow::{Context, Result, bail};
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::artifacts::write_json;
+use crate::harness_adapters::ApprovalPolicy;
+use crate::harness_config::{ForgraConfig, parse_harness_role, role_id};
+use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
+use crate::workflows::types::{HarnessKind, HarnessRole};
+
+const TRUST_VERSION: u8 = 1;
+pub(crate) const UNTRUSTED_OPENCODE_WARNING_PREFIX: &str =
+    "untrusted repository OpenCode project configuration";
+pub(crate) const UNTRUSTED_OPENCODE_WARNING_SUFFIX: &str =
+    " disabled; run `forgra trust opencode` from this repository to include it";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenCodeTrustRecord {
+    version: u8,
+    #[serde(default)]
+    full_access: bool,
+    #[serde(default)]
+    full_access_profiles: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeTrustEvaluation {
+    pub trust_path: Utf8PathBuf,
+    pub repository_trusted: bool,
+    pub warnings: Vec<String>,
+    pub untrusted_full_access_profiles: BTreeSet<String>,
+    pub affected_roles: BTreeSet<HarnessRole>,
+}
+
+impl OpenCodeTrustEvaluation {
+    pub fn has_untrusted_full_access(&self) -> bool {
+        !self.untrusted_full_access_profiles.is_empty()
+    }
+
+    pub fn affects_role(&self, role: HarnessRole) -> bool {
+        self.affected_roles.contains(&role)
+    }
+
+    pub fn role_warning(&self, role: HarnessRole) -> Option<String> {
+        self.affects_role(role)
+            .then(|| untrusted_opencode_warning(Some(role), &self.trust_path))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenCodeTrustCommandReport {
+    pub trust_path: Utf8PathBuf,
+    pub repository_trusted: bool,
+    pub full_access: bool,
+    pub full_access_profiles: Vec<String>,
+    pub written: bool,
+    pub dangerous_entries: Vec<String>,
+}
+
+impl OpenCodeTrustCommandReport {
+    fn trusted(
+        trust_path: Utf8PathBuf,
+        record: &OpenCodeTrustRecord,
+        written: bool,
+        dangerous_entries: Vec<String>,
+    ) -> Self {
+        Self {
+            trust_path,
+            repository_trusted: true,
+            full_access: record.full_access,
+            full_access_profiles: record.full_access_profiles.keys().cloned().collect(),
+            written,
+            dangerous_entries,
+        }
+    }
+}
+
+impl OpenCodeTrustRecord {
+    fn empty() -> Self {
+        Self {
+            version: TRUST_VERSION,
+            full_access: false,
+            full_access_profiles: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OpenCodeLaunchTrust {
+    pub repository: bool,
+    pub full_access: bool,
+}
+
+pub fn trust_path_for_repo(repo_root: &Utf8Path) -> Result<Utf8PathBuf> {
+    let root = crate::git::GitRepo::discover(repo_root)
+        .ok()
+        .flatten()
+        .map(|repo| repo.root)
+        .unwrap_or_else(|| repo_root.to_owned());
+    trust_path(&root, HarnessKind::OpenCode)
+}
+
+fn read_trust_record(path: &Utf8Path) -> Result<Option<OpenCodeTrustRecord>> {
+    let Some(value) = read_trust_json(path)? else {
+        return Ok(None);
+    };
+    let record: OpenCodeTrustRecord = serde_json::from_value(value)
+        .with_context(|| format!("parsing OpenCode trust acknowledgement at {path}"))?;
+    if record.version != TRUST_VERSION {
+        bail!("unsupported OpenCode trust record version at {path}");
+    }
+    Ok(Some(record))
+}
+
+fn full_access_profiles(config: &ForgraConfig) -> BTreeMap<String, (String, Vec<HarnessRole>)> {
+    let mut profiles = BTreeMap::<String, (String, Vec<HarnessRole>)>::new();
+    for (name, profile) in &config.harness_profiles {
+        if profile.harness.real_kind() != HarnessKind::OpenCode
+            || profile.approval_policy != Some(ApprovalPolicy::FullAccess)
+        {
+            continue;
+        }
+        let roles = config
+            .roles
+            .iter()
+            .filter_map(|(role, profile_name)| (profile_name == name).then_some(*role))
+            .collect::<Vec<_>>();
+        if roles.is_empty() {
+            continue;
+        }
+        let value = serde_json::json!({
+            "version": 1,
+            "name": name,
+            "approval_policy": "full_access",
+            "roles": roles,
+        });
+        let fingerprint = sha256_hex(value.to_string().as_bytes());
+        profiles.insert(name.clone(), (fingerprint, roles));
+    }
+    profiles
+}
+
+fn dangerous_entries(profiles: &BTreeMap<String, (String, Vec<HarnessRole>)>) -> Vec<String> {
+    let mut entries = profiles
+        .keys()
+        .map(|name| format!("OpenCode profile '{name}' sets approval_policy=full_access"))
+        .collect::<Vec<_>>();
+    let mut role_entries = profiles
+        .iter()
+        .flat_map(|(name, (_, roles))| roles.iter().map(move |role| (*role, name.clone())))
+        .collect::<Vec<_>>();
+    role_entries.sort();
+    entries.extend(role_entries.into_iter().map(|(role, name)| {
+        format!(
+            "role '{}' maps to dangerous OpenCode profile '{name}'",
+            role_id(role)
+        )
+    }));
+    entries
+}
+
+pub fn evaluate_opencode_trust(
+    repo_root: &Utf8Path,
+    config: &ForgraConfig,
+) -> Result<OpenCodeTrustEvaluation> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let record = read_trust_record(&trust_path).ok().flatten();
+    let repository_trusted = record.is_some();
+    let profiles = full_access_profiles(config);
+    let mut untrusted = BTreeSet::new();
+    let mut affected_roles = BTreeSet::new();
+    for (name, (fingerprint, roles)) in &profiles {
+        let trusted = record.as_ref().is_some_and(|record| {
+            record.full_access && record.full_access_profiles.get(name) == Some(fingerprint)
+        });
+        if !trusted {
+            untrusted.insert(name.clone());
+            affected_roles.extend(roles.iter().copied());
+        }
+    }
+    let mut warnings = Vec::new();
+    if !repository_trusted {
+        warnings.push(format!(
+            "{UNTRUSTED_OPENCODE_WARNING_PREFIX}{UNTRUSTED_OPENCODE_WARNING_SUFFIX}"
+        ));
+    } else if !untrusted.is_empty() {
+        warnings.push(untrusted_opencode_warning(None, &trust_path));
+    }
+    Ok(OpenCodeTrustEvaluation {
+        trust_path,
+        repository_trusted,
+        warnings,
+        untrusted_full_access_profiles: untrusted,
+        affected_roles,
+    })
+}
+
+pub fn gate_repo_opencode_config(
+    repo_root: &Utf8Path,
+    config: ForgraConfig,
+) -> Result<(ForgraConfig, OpenCodeTrustEvaluation)> {
+    let evaluation = evaluate_opencode_trust(repo_root, &config)?;
+    let mut gated = config;
+    // Evaluation only includes mapped OpenCode profiles requesting Full Access.
+    for name in &evaluation.untrusted_full_access_profiles {
+        if let Some(profile) = gated.harness_profiles.get_mut(name) {
+            profile.approval_policy = Some(ApprovalPolicy::AskUser);
+        }
+    }
+    Ok((gated, evaluation))
+}
+
+pub fn sync_opencode_profile_trust(
+    repo_root: &Utf8Path,
+    config: &ForgraConfig,
+    profile_name: &str,
+) -> Result<bool> {
+    let should_trust = config
+        .harness_profiles
+        .get(profile_name)
+        .is_some_and(|profile| {
+            profile.harness.real_kind() == HarnessKind::OpenCode
+                && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
+        });
+    if should_trust {
+        trust_opencode_full_access(repo_root, config, profile_name)
+    } else {
+        revoke_opencode_profile_trust(repo_root, profile_name)
+    }
+}
+
+pub fn repo_is_trusted(repo_root: &Utf8Path) -> bool {
+    launch_trust_for_repo(repo_root).repository
+}
+
+pub fn launch_trust_for_repo(repo_root: &Utf8Path) -> OpenCodeLaunchTrust {
+    let record = trust_path_for_repo(repo_root)
+        .ok()
+        .and_then(|path| read_trust_record(&path).ok().flatten());
+    OpenCodeLaunchTrust {
+        repository: record.is_some(),
+        full_access: record.as_ref().is_some_and(|record| record.full_access),
+    }
+}
+
+pub fn trust_opencode_config(
+    repo_root: &Utf8Path,
+    config: &ForgraConfig,
+) -> Result<OpenCodeTrustCommandReport> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let profiles = full_access_profiles(config);
+    let full_access_entries = profiles
+        .iter()
+        .map(|(name, (fingerprint, _))| (name.clone(), fingerprint.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let record = OpenCodeTrustRecord {
+        version: TRUST_VERSION,
+        full_access: !full_access_entries.is_empty(),
+        full_access_profiles: full_access_entries,
+    };
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let written = read_trust_record(&trust_path)?.as_ref() != Some(&record);
+    if written {
+        write_json(&trust_path, &record)?;
+    }
+    Ok(OpenCodeTrustCommandReport::trusted(
+        trust_path,
+        &record,
+        written,
+        dangerous_entries(&profiles),
+    ))
+}
+
+/// Record TUI consent for the repository without granting Full Access unless a
+/// Full Access OpenCode profile is explicitly requested.
+pub fn trust_opencode_repository_only(repo_root: &Utf8Path) -> Result<OpenCodeTrustCommandReport> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let existing = read_trust_record(&trust_path)?;
+    let written = existing.is_none();
+    let record = existing.unwrap_or_else(OpenCodeTrustRecord::empty);
+    if written {
+        write_json(&trust_path, &record)?;
+    }
+    Ok(OpenCodeTrustCommandReport::trusted(
+        trust_path,
+        &record,
+        written,
+        Vec::new(),
+    ))
+}
+
+pub fn trust_opencode_full_access(
+    repo_root: &Utf8Path,
+    config: &ForgraConfig,
+    profile_name: &str,
+) -> Result<bool> {
+    let profiles = full_access_profiles(config);
+    let Some((fingerprint, _)) = profiles.get(profile_name) else {
+        return Ok(false);
+    };
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let mut record = read_trust_record(&trust_path)?.unwrap_or_else(OpenCodeTrustRecord::empty);
+    if record.full_access && record.full_access_profiles.get(profile_name) == Some(fingerprint) {
+        return Ok(false);
+    }
+    record.full_access = true;
+    record
+        .full_access_profiles
+        .insert(profile_name.to_owned(), fingerprint.clone());
+    write_json(&trust_path, &record)?;
+    Ok(true)
+}
+
+pub fn revoke_opencode_profile_trust(repo_root: &Utf8Path, profile_name: &str) -> Result<bool> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    if !trust_path.try_exists()? {
+        return Ok(false);
+    }
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let Some(mut record) = read_trust_record(&trust_path)? else {
+        return Ok(false);
+    };
+    let removed = record.full_access_profiles.remove(profile_name).is_some();
+    if removed {
+        record.full_access = !record.full_access_profiles.is_empty();
+        write_json(&trust_path, &record)?;
+    }
+    Ok(removed)
+}
+
+fn untrusted_opencode_warning(role: Option<HarnessRole>, trust_path: &Utf8Path) -> String {
+    let scope = role
+        .map(|role| format!(" for role '{}'", role_id(role)))
+        .unwrap_or_default();
+    format!(
+        "{UNTRUSTED_OPENCODE_WARNING_PREFIX}{scope}{UNTRUSTED_OPENCODE_WARNING_SUFFIX} at {trust_path}"
+    )
+}
+
+fn parse_warning_scope(warning: &str) -> Option<Option<HarnessRole>> {
+    let rest = warning.strip_prefix(UNTRUSTED_OPENCODE_WARNING_PREFIX)?;
+    let (scope, path) = rest.split_once(UNTRUSTED_OPENCODE_WARNING_SUFFIX)?;
+    match path.strip_prefix(" at ") {
+        Some(path) if !path.trim().is_empty() => {}
+        None if scope.is_empty() && path.is_empty() => {}
+        _ => return None,
+    }
+    if scope.is_empty() {
+        return Some(None);
+    }
+    scope
+        .strip_prefix(" for role '")?
+        .strip_suffix('\'')
+        .and_then(|role| parse_harness_role(role).ok())
+        .map(Some)
+}
+
+pub(crate) fn opencode_trust_warning_is_obsolete(
+    warning: &str,
+    evaluation: &OpenCodeTrustEvaluation,
+) -> bool {
+    let Some(scope) = parse_warning_scope(warning) else {
+        return false;
+    };
+    match scope {
+        None => evaluation.repository_trusted && !evaluation.has_untrusted_full_access(),
+        Some(role) => !evaluation.affects_role(role),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness_config::parse_forgra_config;
+    use crate::test_support::temp_git_repo;
+    use serde_json::Value;
+    use std::fs;
+
+    fn config() -> ForgraConfig {
+        parse_forgra_config(
+            r#"{
+                "harness_profiles": {
+                    "code": {"harness":"opencode","model":"opencode/free","approval_policy":"ask_user"},
+                    "danger": {"harness":"opencode","model":"opencode/free","approval_policy":"full_access"}
+                },
+                "roles": {"plan":"code"}
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn trust_path_lives_under_git_info_and_is_atomic_and_idempotent() {
+        let (_temp, root) = temp_git_repo();
+        let path = trust_path_for_repo(&root).unwrap();
+        assert!(
+            path.as_str()
+                .replace('\\', "/")
+                .contains(".git/info/forgra-opencode-trust.json")
+        );
+        let report = trust_opencode_config(&root, &config()).unwrap();
+        assert!(report.written);
+        assert!(report.repository_trusted);
+        assert!(!report.full_access);
+        assert_eq!(report.full_access_profiles, Vec::<String>::new());
+
+        let before = fs::read(&path).unwrap();
+        let second = trust_opencode_config(&root, &config()).unwrap();
+        assert!(!second.written);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(repo_is_trusted(&root));
+    }
+
+    #[test]
+    fn full_access_requires_separate_explicit_trust() {
+        let (_temp, root) = temp_git_repo();
+        let mut config = config();
+        config
+            .roles
+            .insert(HarnessRole::WorkflowReview, "danger".to_owned());
+        assert!(!launch_trust_for_repo(&root).repository);
+        trust_opencode_repository_only(&root).unwrap();
+        let trust = launch_trust_for_repo(&root);
+        assert!(trust.repository);
+        assert!(!trust.full_access);
+        let evaluation = evaluate_opencode_trust(&root, &config).unwrap();
+        assert!(evaluation.repository_trusted);
+        assert!(evaluation.has_untrusted_full_access());
+        assert!(evaluation.affects_role(HarnessRole::WorkflowReview));
+
+        assert!(trust_opencode_full_access(&root, &config, "danger").unwrap());
+        let trust = launch_trust_for_repo(&root);
+        assert!(trust.full_access);
+        assert!(
+            !evaluate_opencode_trust(&root, &config)
+                .unwrap()
+                .has_untrusted_full_access()
+        );
+    }
+
+    #[test]
+    fn cli_trust_acknowledges_full_access_profiles_and_rejects_corrupt_records() {
+        let (_temp, root) = temp_git_repo();
+        let mut config = config();
+        config
+            .roles
+            .insert(HarnessRole::WorkflowReview, "danger".to_owned());
+        let report = trust_opencode_config(&root, &config).unwrap();
+        assert!(report.full_access);
+        assert_eq!(report.full_access_profiles, vec!["danger"]);
+        assert_eq!(report.dangerous_entries.len(), 2);
+
+        write_json(&report.trust_path, &Value::String("bad".into())).unwrap();
+        let before = fs::read(&report.trust_path).unwrap();
+        assert!(trust_opencode_config(&root, &config).is_err());
+        assert_eq!(fs::read(&report.trust_path).unwrap(), before);
+        assert!(!repo_is_trusted(&root));
+    }
+
+    #[test]
+    fn malformed_records_fail_closed_without_writing() {
+        let (_temp, root) = temp_git_repo();
+        let path = trust_path_for_repo(&root).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"version":99}"#).unwrap();
+        assert!(!repo_is_trusted(&root));
+        assert!(trust_opencode_repository_only(&root).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"version":99}"#);
+    }
+
+    #[test]
+    fn gate_downgrades_untrusted_full_access_profiles_and_keeps_warnings() {
+        let (_temp, root) = temp_git_repo();
+        let mut config = config();
+        config
+            .roles
+            .insert(HarnessRole::WorkflowReview, "danger".to_owned());
+        trust_opencode_full_access(&root, &config, "danger").unwrap();
+        config.harness_profiles.insert(
+            "new-danger".to_owned(),
+            crate::harness_config::HarnessProfile {
+                harness: HarnessKind::OpenCode,
+                model: Some("opencode/free".to_owned()),
+                codex_service_tier: None,
+                codex_sandbox: None,
+                effort: None,
+                approval_policy: Some(ApprovalPolicy::FullAccess),
+            },
+        );
+        config
+            .roles
+            .insert(HarnessRole::WorkflowAsk, "new-danger".to_owned());
+        let (gated, evaluation) = gate_repo_opencode_config(&root, config.clone()).unwrap();
+        assert!(!evaluation.untrusted_full_access_profiles.contains("danger"));
+        assert!(
+            evaluation
+                .untrusted_full_access_profiles
+                .contains("new-danger")
+        );
+        assert_eq!(
+            gated.harness_profiles["danger"].approval_policy,
+            Some(ApprovalPolicy::FullAccess)
+        );
+        assert_eq!(
+            gated.harness_profiles["new-danger"].approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
+        assert_eq!(
+            config.harness_profiles["new-danger"].approval_policy,
+            Some(ApprovalPolicy::FullAccess)
+        );
+    }
+}

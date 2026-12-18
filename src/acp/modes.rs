@@ -1,3 +1,4 @@
+use super::provider::{OPENCODE_READONLY_AGENT, Provider};
 use super::*;
 
 pub(super) struct ModeUpdate {
@@ -51,6 +52,13 @@ pub(super) fn reported_mode(update: &Value) -> Option<&Value> {
     }
 }
 
+fn offers_agent(choices: &[&Value], agent: &str, allow_empty: bool) -> bool {
+    (allow_empty && choices.is_empty())
+        || choices
+            .iter()
+            .any(|choice| choice["value"].as_str() == Some(agent))
+}
+
 impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connection<W, R> {
     pub(super) async fn configure_mode(
         &mut self,
@@ -59,6 +67,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         config: &Value,
         updates: &[ModeUpdate],
     ) -> Result<Resolution> {
+        if self.provider == Provider::OpenCode {
+            return self.configure_opencode_mode(turn, session).await;
+        }
         let mut approval = turn.approval.clone();
         let native = approval.requested == ApprovalPolicy::ProviderAuto;
         let mut desired = if turn.plan {
@@ -92,6 +103,111 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .into(),
         );
         Ok(approval)
+    }
+
+    async fn configure_opencode_mode(
+        &mut self,
+        turn: &Turn<'_>,
+        session: &mut Session,
+    ) -> Result<Resolution> {
+        let mut approval = turn.approval.clone();
+        let option = session.config_option("mode").cloned();
+        if turn.read_only {
+            let option = option.with_context(|| {
+                format!(
+                    "OpenCode read-only agent '{OPENCODE_READONLY_AGENT}' is unavailable because the session advertises no agent selector"
+                )
+            })?;
+            let choices = select_options(&option);
+            ensure!(
+                offers_agent(&choices, OPENCODE_READONLY_AGENT, false),
+                "OpenCode read-only agent '{OPENCODE_READONLY_AGENT}' is unavailable. Offered agents: {}",
+                option["options"]
+            );
+            let current = option["currentValue"].as_str().unwrap_or_default();
+            if !current.trim().is_empty() && current != OPENCODE_READONLY_AGENT {
+                session.writable_agent = Some(current.to_owned());
+            }
+            if option["currentValue"] != OPENCODE_READONLY_AGENT {
+                self.set_opencode_agent(session, &option, OPENCODE_READONLY_AGENT)
+                    .await?;
+                ensure!(
+                    session.current_value("mode") == Some(OPENCODE_READONLY_AGENT),
+                    "OpenCode did not confirm read-only agent '{OPENCODE_READONLY_AGENT}' before submission"
+                );
+            }
+            approval.provider_setting = OPENCODE_READONLY_AGENT.into();
+            approval.provider_sandbox = Some("OPENCODE_CONFIG_CONTENT".into());
+        } else {
+            let option =
+                option.context("OpenCode session does not advertise its selected primary agent")?;
+            let choices = select_options(&option);
+            let mut current = option["currentValue"]
+                .as_str()
+                .filter(|agent| !agent.trim().is_empty())
+                .map(str::to_owned)
+                .context(
+                    "OpenCode session has no selected primary agent; select one before submission",
+                )?;
+            if current == OPENCODE_READONLY_AGENT {
+                let target = session
+                    .writable_agent
+                    .clone()
+                    .filter(|agent| !agent.trim().is_empty() && agent != OPENCODE_READONLY_AGENT)
+                    .context(
+                        "OpenCode session has no saved writable primary agent to restore after read-only mode. Start a fresh chat or choose the configured primary agent in OpenCode",
+                    )?;
+                ensure!(
+                    offers_agent(&choices, &target, true),
+                    "OpenCode saved primary agent '{target}' is unavailable. Offered agents: {}",
+                    option["options"]
+                );
+                self.set_opencode_agent(session, &option, &target).await?;
+                current = session
+                    .current_value("mode")
+                    .filter(|value| !value.trim().is_empty())
+                    .context("OpenCode session omitted its selected primary agent after selection")?
+                    .to_owned();
+                ensure!(
+                    current == target,
+                    "OpenCode did not restore writable primary agent '{target}' before submission"
+                );
+            }
+            ensure!(
+                offers_agent(&choices, &current, true),
+                "OpenCode selected primary agent '{current}' is unavailable. Offered agents: {}",
+                option["options"]
+            );
+            session.writable_agent = Some(current.clone());
+            approval.provider_setting = current;
+            approval.provider_sandbox = Some("provider local permissions".into());
+        }
+        Ok(approval)
+    }
+
+    async fn set_opencode_agent(
+        &mut self,
+        session: &mut Session,
+        option: &Value,
+        agent: &str,
+    ) -> Result<()> {
+        let id = option["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("missing OpenCode mode option ID")?;
+        let updated = self
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session.session_id,
+                    "configId": id,
+                    "value": agent,
+                }),
+            )
+            .await?;
+        let updates = self.setup.remove(&session.session_id).unwrap_or_default();
+        let _ = updates.apply(session, &updated);
+        Ok(())
     }
 
     async fn select_mode(

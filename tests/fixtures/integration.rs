@@ -426,6 +426,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                 save_state(&state);
                 opencode_settings(&state)
             }
+            Some("session/delete") => json!({}),
             Some("session/prompt") => {
                 let prompt = message
                     .pointer("/params/prompt/0/text")

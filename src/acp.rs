@@ -628,6 +628,339 @@ impl Connection {
             setup: BTreeMap::new(),
         })
     }
+
+    fn spawn_opencode_discovery(base: &Utf8Path) -> Result<Self> {
+        let provider = Provider::OpenCode;
+        let executable = crate::commands::resolve_command(provider.command_name())?;
+        let mut command =
+            crate::commands::background_harness_command(provider.harness_kind(), executable);
+        command
+            .args(["acp"])
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+            .current_dir(base)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if !crate::opencode_trust::repo_is_trusted(base) {
+            command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
+        }
+        configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("starting {} acp", provider.command_name()))?;
+        let label = "OpenCode ACP";
+        let tree = AsyncProcessTree::attach(&child, label, ProcessTermination::ProcessTree);
+        let input = child.stdin.take().context("opening ACP stdin")?;
+        let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
+        Ok(Self {
+            provider,
+            process: Some(OwnedProcess { child, tree, label }),
+            input,
+            lines,
+            next_id: 0,
+            setup: BTreeMap::new(),
+        })
+    }
+}
+
+const OPENCODE_EFFORT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+const OPENCODE_SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+pub(crate) struct OpenCodeEffortDiscovery {
+    pub(crate) efforts: BTreeMap<String, Vec<String>>,
+    pub(crate) warnings: Vec<String>,
+}
+
+struct OpenCodeEffortCollection {
+    efforts: BTreeMap<String, Vec<String>>,
+    warnings: Vec<String>,
+    timed_out: bool,
+}
+
+struct OpenCodeEffortProbe {
+    discovery: OpenCodeEffortDiscovery,
+    cleanup_error: Option<anyhow::Error>,
+    timed_out: bool,
+}
+
+fn opencode_effort_values(config: &Value) -> Vec<String> {
+    find_config_option(config, "thought_level")
+        .map(select_options)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|choice| choice["value"].as_str())
+        .filter(|value| !value.eq_ignore_ascii_case("default"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn opencode_selected_model_config(
+    updated: &Value,
+    setup: Option<SetupUpdates>,
+    model: &str,
+) -> Result<Value> {
+    let config = updated
+        .get("configOptions")
+        .filter(|value| value.is_array())
+        .cloned()
+        .or_else(|| setup.and_then(|setup| setup.config))
+        .with_context(|| {
+            format!("OpenCode omitted config options after selecting model '{model}'")
+        })?;
+    let confirmed =
+        find_config_option(&config, "model").and_then(|option| option["currentValue"].as_str());
+    ensure!(
+        confirmed == Some(model),
+        "OpenCode did not confirm model '{model}' before effort discovery (reported '{}')",
+        confirmed.unwrap_or("<none>")
+    );
+    Ok(config)
+}
+
+async fn collect_opencode_model_efforts<
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+>(
+    client: &mut Connection<W, R>,
+    session_id: &str,
+    opened: &Value,
+    models: &[String],
+    deadline: tokio::time::Instant,
+) -> Result<OpenCodeEffortCollection> {
+    let setup = client.setup.remove(session_id);
+    let initial_config = opened
+        .get("configOptions")
+        .filter(|value| value.is_array())
+        .cloned()
+        .or_else(|| setup.and_then(|setup| setup.config))
+        .context("OpenCode discovery session omitted config options")?;
+    let offered: BTreeSet<String> = find_config_option(&initial_config, "model")
+        .map(select_options)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|choice| choice["value"].as_str().map(str::to_owned))
+        .collect();
+    let config_id = find_config_option(&initial_config, "model")
+        .and_then(|option| option["id"].as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("model")
+        .to_owned();
+    let mut collection = OpenCodeEffortCollection {
+        efforts: BTreeMap::new(),
+        warnings: Vec::new(),
+        timed_out: false,
+    };
+    for model in models {
+        if !offered.contains(model) {
+            continue;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            collection.warnings.push(format!(
+                "OpenCode effort discovery timed out before probing model '{model}'"
+            ));
+            collection.timed_out = true;
+            break;
+        }
+        let updated = match tokio::time::timeout_at(
+            deadline,
+            client.call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": model,
+                }),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(updated)) => updated,
+            Ok(Err(error)) => {
+                collection.warnings.push(format!(
+                    "OpenCode effort discovery failed for model '{model}': {error:#}"
+                ));
+                continue;
+            }
+            Err(_) => {
+                collection.warnings.push(format!(
+                    "OpenCode effort discovery timed out while probing model '{model}'"
+                ));
+                collection.timed_out = true;
+                break;
+            }
+        };
+        let setup = client.setup.remove(session_id);
+        let config = match opencode_selected_model_config(&updated, setup, model) {
+            Ok(config) => config,
+            Err(error) => {
+                collection.warnings.push(format!(
+                    "OpenCode effort discovery failed for model '{model}': {error:#}"
+                ));
+                continue;
+            }
+        };
+        collection
+            .efforts
+            .insert(model.clone(), opencode_effort_values(&config));
+    }
+    Ok(collection)
+}
+
+async fn delete_opencode_discovery_session<W, R>(
+    client: &mut Connection<W, R>,
+    session_id: &str,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout(
+        OPENCODE_SESSION_DELETE_TIMEOUT,
+        client.call("session/delete", json!({"sessionId": session_id})),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("OpenCode discovery session '{session_id}' delete timed out"))?
+    .with_context(|| format!("deleting OpenCode discovery session '{session_id}'"))?;
+    Ok(())
+}
+
+async fn probe_opencode_model_efforts_outcome<W, R>(
+    client: &mut Connection<W, R>,
+    base: &Utf8Path,
+    models: &[String],
+) -> Result<OpenCodeEffortProbe>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + OPENCODE_EFFORT_DISCOVERY_TIMEOUT;
+    let init = tokio::time::timeout_at(
+        deadline,
+        client.call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientInfo": {"name": "Forgra", "version": env!("CARGO_PKG_VERSION")},
+                "clientCapabilities": {
+                    "elicitation": {"form": {}},
+                    "session": {"compaction": {}}
+                }
+            }),
+        ),
+    )
+    .await
+    .context("OpenCode effort discovery timed out during initialize")??;
+    ensure!(init["protocolVersion"] == 1, "OpenCode must support ACP v1");
+    let opened = tokio::time::timeout_at(
+        deadline,
+        client.call(
+            "session/new",
+            json!({"cwd": base.as_str(), "mcpServers": []}),
+        ),
+    )
+    .await
+    .context("OpenCode effort discovery timed out opening a session")??;
+    let session_id = opened["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .context("OpenCode omitted its discovery session ID")?
+        .to_owned();
+    // Cleanup runs outside the discovery deadline so a timed-out probe still
+    // deletes the provider session it opened.
+    let collected =
+        collect_opencode_model_efforts(client, &session_id, &opened, models, deadline).await;
+    let cleanup_error = delete_opencode_discovery_session(client, &session_id)
+        .await
+        .err();
+    match collected {
+        Ok(collection) => {
+            let mut warnings = collection.warnings;
+            if let Some(error) = &cleanup_error {
+                warnings.push(format!(
+                    "OpenCode discovery session '{session_id}' cleanup failed: {error:#}"
+                ));
+            }
+            Ok(OpenCodeEffortProbe {
+                discovery: OpenCodeEffortDiscovery {
+                    efforts: collection.efforts,
+                    warnings,
+                },
+                cleanup_error,
+                timed_out: collection.timed_out,
+            })
+        }
+        Err(error) => {
+            if let Some(cleanup_error) = cleanup_error {
+                Err(error.context(format!(
+                    "OpenCode discovery session '{session_id}' cleanup also failed: {cleanup_error:#}"
+                )))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+async fn probe_opencode_model_efforts<W, R>(
+    client: &mut Connection<W, R>,
+    base: &Utf8Path,
+    models: &[String],
+) -> Result<BTreeMap<String, Vec<String>>>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let probe = probe_opencode_model_efforts_outcome(client, base, models).await?;
+    if let Some(error) = probe.cleanup_error {
+        return Err(error);
+    }
+    if probe.timed_out {
+        bail!("OpenCode effort discovery timed out");
+    }
+    Ok(probe.discovery.efforts)
+}
+
+async fn shutdown_opencode_discovery(client: &mut Connection) {
+    let _ = client.input.shutdown().await;
+    if let Some(process) = client.process.as_mut()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await,
+            Ok(Ok(_))
+        )
+    {
+        let _ = process.tree.root_exited();
+    }
+}
+
+pub(crate) async fn discover_opencode_model_efforts_report(
+    base: &Utf8Path,
+    models: &[String],
+) -> Result<OpenCodeEffortDiscovery> {
+    let mut client = Connection::spawn_opencode_discovery(base)?;
+    let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
+    shutdown_opencode_discovery(&mut client).await;
+    result.map(|probe| probe.discovery)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn discover_opencode_model_efforts(
+    base: &Utf8Path,
+    models: &[String],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut client = Connection::spawn_opencode_discovery(base)?;
+    let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
+    shutdown_opencode_discovery(&mut client).await;
+    let probe = result?;
+    if let Some(error) = probe.cleanup_error {
+        return Err(error);
+    }
+    if probe.timed_out {
+        bail!("OpenCode effort discovery timed out");
+    }
+    Ok(probe.discovery.efforts)
 }
 
 impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connection<W, R> {

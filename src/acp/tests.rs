@@ -768,6 +768,392 @@ async fn opencode_resolves_display_model_and_resets_default_effort() {
 }
 
 #[tokio::test]
+async fn opencode_effort_discovery_learns_each_offered_model_and_deletes_session() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let config = |model: &str| {
+        let mut options = vec![json!({
+            "id": "model",
+            "category": "model",
+            "currentValue": model,
+            "options": [
+                {"value": "p/one", "name": "One"},
+                {"value": "p/two", "name": "Two"},
+                {"value": "p/plain", "name": "Plain"}
+            ]
+        })];
+        let efforts = match model {
+            "p/one" => Some(json!([
+                {"value": "low", "name": "Low"},
+                {"value": "default", "name": "Default"}
+            ])),
+            "p/two" => Some(json!([
+                {"value": "none", "name": "None"},
+                {"value": "low", "name": "Low"},
+                {"value": "default", "name": "Default"}
+            ])),
+            _ => None,
+        };
+        if let Some(efforts) = efforts {
+            options.push(json!({
+                "id": "effort",
+                "category": "thought_level",
+                "currentValue": "default",
+                "options": efforts
+            }));
+        }
+        Value::Array(options)
+    };
+    let models = vec![
+        "p/one".to_owned(),
+        "p/two".to_owned(),
+        "p/plain".to_owned(),
+        "missing".to_owned(),
+    ];
+    let script = async {
+        let init = server.read().await.unwrap();
+        assert_eq!(init["method"], "initialize");
+        server
+            .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        assert_eq!(new["method"], "session/new");
+        server
+            .send(json!({
+                "id": new["id"],
+                "result": {"sessionId": "probe", "configOptions": config("p/one")}
+            }))
+            .await
+            .unwrap();
+        for model in ["p/one", "p/two", "p/plain"] {
+            let select = server.read().await.unwrap();
+            assert_eq!(select["method"], "session/set_config_option");
+            assert_eq!(select["params"]["sessionId"], "probe");
+            assert_eq!(select["params"]["configId"], "model");
+            assert_eq!(select["params"]["value"], model);
+            server
+                .send(json!({
+                    "id": select["id"],
+                    "result": {"configOptions": config(model)}
+                }))
+                .await
+                .unwrap();
+        }
+        let delete = server.read().await.unwrap();
+        assert_eq!(delete["method"], "session/delete");
+        assert_eq!(delete["params"]["sessionId"], "probe");
+        server
+            .send(json!({"id": delete["id"], "result": {}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        probe_opencode_model_efforts(&mut client, &root, &models),
+        script
+    );
+    let efforts = result.unwrap();
+    assert_eq!(efforts["p/one"], ["low"]);
+    assert_eq!(efforts["p/two"], ["none", "low"]);
+    assert!(efforts["p/plain"].is_empty());
+    assert!(!efforts.contains_key("missing"));
+}
+
+#[tokio::test]
+async fn opencode_effort_discovery_continues_after_per_model_failures() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let config = |model: &str| {
+        let efforts = match model {
+            "p/one" => json!([{"value":"low","name":"Low"},{"value":"default","name":"Default"}]),
+            "p/two" => json!([{"value":"high","name":"High"},{"value":"default","name":"Default"}]),
+            _ => json!([{"value":"default","name":"Default"}]),
+        };
+        json!([
+            {"id":"model","category":"model","currentValue":model,"options":[
+                {"value":"p/one","name":"One"},
+                {"value":"p/bad","name":"Bad"},
+                {"value":"p/no-config","name":"No Config"},
+                {"value":"p/two","name":"Two"}
+            ]},
+            {"id":"effort","category":"thought_level","currentValue":"default","options":efforts}
+        ])
+    };
+    let models = vec![
+        "p/one".to_owned(),
+        "p/bad".to_owned(),
+        "p/no-config".to_owned(),
+        "p/two".to_owned(),
+    ];
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        server
+            .send(json!({
+                "id": new["id"],
+                "result": {"sessionId": "probe", "configOptions": config("p/one")}
+            }))
+            .await
+            .unwrap();
+        for model in ["p/one", "p/bad", "p/no-config", "p/two"] {
+            let select = server.read().await.unwrap();
+            assert_eq!(select["params"]["value"], model);
+            match model {
+                "p/bad" => server
+                    .send(json!({
+                        "id": select["id"],
+                        "error": {"code": -32603, "message": "model selection failed"}
+                    }))
+                    .await
+                    .unwrap(),
+                "p/no-config" => server
+                    .send(json!({"id": select["id"], "result": {}}))
+                    .await
+                    .unwrap(),
+                _ => server
+                    .send(json!({
+                        "id": select["id"],
+                        "result": {"configOptions": config(model)}
+                    }))
+                    .await
+                    .unwrap(),
+            }
+        }
+        let delete = server.read().await.unwrap();
+        assert_eq!(delete["method"], "session/delete");
+        server
+            .send(json!({"id": delete["id"], "result": {}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        probe_opencode_model_efforts_outcome(&mut client, &root, &models),
+        script
+    );
+    let probe = result.unwrap();
+    assert_eq!(probe.discovery.efforts["p/one"], ["low"]);
+    assert_eq!(probe.discovery.efforts["p/two"], ["high"]);
+    assert!(!probe.discovery.efforts.contains_key("p/bad"));
+    assert!(!probe.discovery.efforts.contains_key("p/no-config"));
+    assert!(
+        probe
+            .discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("p/bad") && warning.contains("model selection failed")),
+        "{:?}",
+        probe.discovery.warnings
+    );
+    assert!(
+        probe
+            .discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("p/no-config")
+                && warning.contains("omitted config options")),
+        "{:?}",
+        probe.discovery.warnings
+    );
+}
+
+#[tokio::test]
+async fn opencode_effort_discovery_rejects_unconfirmed_model_selection() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let config = |model: &str, effort: &str| {
+        json!([
+            {"id":"model","category":"model","currentValue":model,"options":[
+                {"value":"p/one","name":"One"},
+                {"value":"p/two","name":"Two"}
+            ]},
+            {"id":"effort","category":"thought_level","currentValue":"default","options":[
+                {"value":effort,"name":effort},
+                {"value":"default","name":"Default"}
+            ]}
+        ])
+    };
+    let models = vec!["p/one".to_owned(), "p/two".to_owned()];
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        server
+            .send(json!({
+                "id": new["id"],
+                "result": {"sessionId": "probe", "configOptions": config("p/one", "low")}
+            }))
+            .await
+            .unwrap();
+        let first = server.read().await.unwrap();
+        assert_eq!(first["params"]["value"], "p/one");
+        server
+            .send(json!({
+                "id": first["id"],
+                "result": {"configOptions": config("p/one", "low")}
+            }))
+            .await
+            .unwrap();
+        let second = server.read().await.unwrap();
+        assert_eq!(second["params"]["value"], "p/two");
+        server
+            .send(json!({
+                "id": second["id"],
+                "result": {"configOptions": config("p/one", "high")}
+            }))
+            .await
+            .unwrap();
+        let delete = server.read().await.unwrap();
+        assert_eq!(delete["method"], "session/delete");
+        server
+            .send(json!({"id": delete["id"], "result": {}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        probe_opencode_model_efforts_outcome(&mut client, &root, &models),
+        script
+    );
+    let probe = result.unwrap();
+    assert_eq!(probe.discovery.efforts["p/one"], ["low"]);
+    assert!(!probe.discovery.efforts.contains_key("p/two"));
+    assert!(
+        probe
+            .discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("p/two") && warning.contains("did not confirm")),
+        "{:?}",
+        probe.discovery.warnings
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_effort_discovery_timeout_still_deletes_session() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let config = json!([
+        {"id":"model","category":"model","currentValue":"p/one","options":[
+            {"value":"p/one","name":"One"}
+        ]},
+        {"id":"effort","category":"thought_level","currentValue":"default","options":[
+            {"value":"low","name":"Low"}
+        ]}
+    ]);
+    let models = vec!["p/one".to_owned()];
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        server
+            .send(json!({
+                "id": new["id"],
+                "result": {"sessionId": "probe", "configOptions": config}
+            }))
+            .await
+            .unwrap();
+        let select = server.read().await.unwrap();
+        assert_eq!(select["method"], "session/set_config_option");
+        // Leave the selection unanswered until the discovery deadline expires.
+        let delete = server.read().await.unwrap();
+        assert_eq!(delete["method"], "session/delete");
+        assert_eq!(delete["params"]["sessionId"], "probe");
+        server
+            .send(json!({"id": delete["id"], "result": {}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        probe_opencode_model_efforts_outcome(&mut client, &root, &models),
+        script
+    );
+    let probe = result.unwrap();
+    assert!(probe.timed_out);
+    assert!(probe.cleanup_error.is_none());
+    assert!(probe.discovery.efforts.is_empty());
+    assert!(
+        probe
+            .discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("timed out")),
+        "{:?}",
+        probe.discovery.warnings
+    );
+}
+
+#[tokio::test]
+async fn opencode_effort_discovery_reports_session_delete_failure() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let config = json!([
+        {"id":"model","category":"model","currentValue":"p/one","options":[
+            {"value":"p/one","name":"One"}
+        ]},
+        {"id":"effort","category":"thought_level","currentValue":"default","options":[
+            {"value":"low","name":"Low"}
+        ]}
+    ]);
+    let models = vec!["p/one".to_owned()];
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        server
+            .send(json!({
+                "id": new["id"],
+                "result": {"sessionId": "probe", "configOptions": config}
+            }))
+            .await
+            .unwrap();
+        let select = server.read().await.unwrap();
+        server
+            .send(json!({
+                "id": select["id"],
+                "result": {"configOptions": config}
+            }))
+            .await
+            .unwrap();
+        let delete = server.read().await.unwrap();
+        assert_eq!(delete["method"], "session/delete");
+        server
+            .send(json!({
+                "id": delete["id"],
+                "error": {"code": -32603, "message": "delete failed"}
+            }))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        probe_opencode_model_efforts(&mut client, &root, &models),
+        script
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("deleting OpenCode discovery session"),
+        "{error}"
+    );
+    assert!(error.contains("delete failed"), "{error}");
+}
+
+#[tokio::test]
 async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
     let (mut client, mut server) = wires();
     client.provider = Provider::OpenCode;

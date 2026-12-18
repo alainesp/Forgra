@@ -387,6 +387,11 @@ pub struct HarnessCatalogEntry {
     pub fallback_efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub antigravity_model_labels: BTreeMap<String, String>,
+    /// Models whose effort list came from an authoritative probe during the
+    /// current discovery pass. Merge must not restore stale cached variants
+    /// for these entries, even when the discovered list is empty.
+    #[serde(skip)]
+    pub(crate) discovered_effort_models: BTreeSet<String>,
 }
 
 impl HarnessCatalogEntry {
@@ -451,11 +456,15 @@ impl CodexFastCapability {
 impl HarnessModel {
     // Discovery and ACP can each omit details known to the other source.
     fn fill_missing_details(&mut self, previous: &Self) {
-        if self.display.is_none() {
-            self.display.clone_from(&previous.display);
-        }
+        self.fill_missing_metadata(previous);
         if self.efforts.is_empty() {
             self.efforts.clone_from(&previous.efforts);
+        }
+    }
+
+    fn fill_missing_metadata(&mut self, previous: &Self) {
+        if self.display.is_none() {
+            self.display.clone_from(&previous.display);
         }
         if self.default_effort.is_none() {
             self.default_effort.clone_from(&previous.default_effort);
@@ -539,6 +548,9 @@ impl HarnessCatalog {
     /// this preserves learned display names and variant ordering for later
     /// previews and pickers.
     pub(crate) fn learn_opencode_session(&mut self, session: &crate::acp::Session) -> bool {
+        if session.provider() != crate::acp::provider::Provider::OpenCode {
+            return false;
+        }
         let discovered = self.harness(HarnessKind::OpenCode);
         let Some(learned) = session.model_catalog(&discovered) else {
             return false;
@@ -561,7 +573,7 @@ impl HarnessCatalog {
                 default_effort: model.default_effort,
                 ..existing.clone()
             };
-            updated.fill_missing_details(existing);
+            updated.fill_missing_metadata(existing);
             changed |= updated != *existing;
             *existing = updated;
         }
@@ -599,28 +611,36 @@ pub async fn refresh_tui_model_catalog(
             warnings: vec![error.to_string()],
         };
     }
-    let mut results = Vec::new();
     let (codex, agy, opencode) = tokio::join!(
         discover_harness_catalog(&base, HarnessKind::Codex),
         discover_harness_catalog(&base, HarnessKind::Antigravity),
         discover_harness_catalog(&base, HarnessKind::OpenCode),
     );
+    let mut results = Vec::new();
+    let mut discovered_warnings = Vec::new();
     for (harness, result) in [
         (HarnessKind::Codex, codex),
         (HarnessKind::Antigravity, agy),
         (HarnessKind::OpenCode, opencode),
     ] {
-        let result = result.and_then(|entry| {
+        let result = result.and_then(|(entry, warnings)| {
             anyhow::ensure!(!entry.models.is_empty(), "empty model list");
-            Ok(entry)
+            Ok((entry, warnings))
         });
-        results.push((harness, result));
+        match result {
+            Ok((entry, warnings)) => {
+                discovered_warnings.extend(warnings);
+                results.push((harness, Ok(entry)));
+            }
+            Err(error) => results.push((harness, Err(error))),
+        }
     }
     let mut fresh: Vec<_> = results
         .iter()
         .filter_map(|(kind, result)| result.is_ok().then_some(*kind))
         .collect();
     let (catalog, mut warnings) = merge_catalog_results(cached, results);
+    warnings.extend(discovered_warnings);
     if fresh.is_empty() {
         return CatalogRefresh {
             fresh,
@@ -662,18 +682,24 @@ pub fn merge_catalog_results(
                         harness.display_name()
                     ));
                 }
-                if harness.real_kind() == HarnessKind::OpenCode
-                    && let Some(previous) = cached.harnesses.get(&harness.real_kind())
-                {
-                    // Model listing does not include variants; retain the last
-                    // successfully learned display names and effort ordering.
-                    for model in &mut catalog.models {
-                        if let Some(old) =
-                            previous.models.iter().find(|old| old.value == model.value)
-                        {
-                            model.fill_missing_details(old);
+                if harness.real_kind() == HarnessKind::OpenCode {
+                    if let Some(previous) = cached.harnesses.get(&harness.real_kind()) {
+                        // Model listing does not include variants; retain the last
+                        // successfully learned display names and effort ordering
+                        // only for models the current effort probe did not observe.
+                        for model in &mut catalog.models {
+                            if let Some(old) =
+                                previous.models.iter().find(|old| old.value == model.value)
+                            {
+                                if catalog.discovered_effort_models.contains(&model.value) {
+                                    model.fill_missing_metadata(old);
+                                } else {
+                                    model.fill_missing_details(old);
+                                }
+                            }
                         }
                     }
+                    catalog.discovered_effort_models.clear();
                 }
                 cached.harnesses.insert(harness.real_kind(), catalog);
             }
@@ -789,20 +815,21 @@ fn parse_harness_models(
 async fn discover_harness_catalog(
     base: &Utf8Path,
     harness: HarnessKind,
-) -> Result<HarnessCatalogEntry> {
+) -> Result<(HarnessCatalogEntry, Vec<String>)> {
     let harness = harness.real_kind();
     match harness {
-        HarnessKind::Codex => discover_codex_catalog(base).await,
-        HarnessKind::Antigravity => {
+        HarnessKind::Codex => Ok((discover_codex_catalog(base).await?, Vec::new())),
+        HarnessKind::Antigravity => Ok((
             discover_command_catalog(harness, ANTIGRAVITY_CATALOG_ARGS, parse_antigravity_models)
-                .await
-        }
+                .await?,
+            Vec::new(),
+        )),
         HarnessKind::OpenCode => discover_opencode_catalog(base).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
 
-async fn discover_opencode_catalog(base: &Utf8Path) -> Result<HarnessCatalogEntry> {
+async fn discover_opencode_catalog(base: &Utf8Path) -> Result<(HarnessCatalogEntry, Vec<String>)> {
     let harness = HarnessKind::OpenCode;
     let mut attempt = 1;
     loop {
@@ -812,16 +839,52 @@ async fn discover_opencode_catalog(base: &Utf8Path) -> Result<HarnessCatalogEntr
         }
         let output = run_catalog_command_with_env(harness, OPENCODE_CATALOG_ARGS, &env).await?;
         if !output.trim().is_empty() || attempt == OPENCODE_DISCOVERY_ATTEMPTS {
-            return parse_opencode_models(&output).with_context(|| {
+            let mut entry = parse_opencode_models(&output).with_context(|| {
                 format!(
                     "parsing `{}`",
                     catalog_command_label(harness, OPENCODE_CATALOG_ARGS)
                 )
-            });
+            })?;
+            let models: Vec<String> = entry
+                .models
+                .iter()
+                .map(|model| model.value.clone())
+                .collect();
+            let mut warnings = Vec::new();
+            match crate::acp::discover_opencode_model_efforts_report(base, &models).await {
+                Ok(discovery) => {
+                    apply_opencode_efforts(&mut entry, &discovery.efforts);
+                    warnings.extend(
+                        discovery
+                            .warnings
+                            .into_iter()
+                            .map(|warning| crate::log_redaction::redact_secrets(&warning)),
+                    );
+                }
+                Err(error) => warnings.push(format!(
+                    "OpenCode effort discovery failed. Effort variants may be incomplete. {}",
+                    crate::log_redaction::redact_secrets(&format!("{error:#}"))
+                )),
+            }
+            return Ok((entry, warnings));
         }
         attempt += 1;
         tokio::time::sleep(OPENCODE_DISCOVERY_RETRY_DELAY).await;
     }
+}
+
+fn apply_opencode_efforts(
+    entry: &mut HarnessCatalogEntry,
+    efforts: &BTreeMap<String, Vec<String>>,
+) {
+    let mut discovered = BTreeSet::new();
+    for model in &mut entry.models {
+        if let Some(values) = efforts.get(&model.value) {
+            model.efforts = values.clone();
+            discovered.insert(model.value.clone());
+        }
+    }
+    entry.discovered_effort_models.extend(discovered);
 }
 
 async fn discover_command_catalog(
@@ -2585,6 +2648,25 @@ mod tests {
     }
 
     #[test]
+    fn opencode_discovered_efforts_apply_to_matching_models_only() {
+        let mut entry = parse_opencode_models("opencode/one\nopencode/two\n").unwrap();
+        let efforts = BTreeMap::from([
+            (
+                "opencode/one".to_owned(),
+                vec!["low".to_owned(), "high".to_owned()],
+            ),
+            ("opencode/two".to_owned(), Vec::new()),
+            ("opencode/missing".to_owned(), vec!["max".to_owned()]),
+        ]);
+
+        apply_opencode_efforts(&mut entry, &efforts);
+
+        assert_eq!(entry.models[0].efforts, ["low", "high"]);
+        assert!(entry.models[1].efforts.is_empty());
+        assert_eq!(entry.models.len(), 2);
+    }
+
+    #[test]
     fn opencode_merge_preserves_learned_variants_and_cold_start_cache() {
         let cached = HarnessCatalog {
             harnesses: BTreeMap::from([(
@@ -2628,6 +2710,49 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Retaining previous choices"));
+    }
+
+    #[test]
+    fn opencode_merge_keeps_discovered_empty_efforts_and_only_preserves_unprobed_models() {
+        let cached = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::OpenCode,
+                HarnessCatalogEntry {
+                    models: vec![
+                        HarnessModel {
+                            value: "opencode/one".into(),
+                            display: Some("One".into()),
+                            efforts: vec!["low".into(), "high".into()],
+                            default_effort: None,
+                            ..HarnessModel::plain("opencode/one")
+                        },
+                        HarnessModel {
+                            value: "opencode/two".into(),
+                            display: Some("Two".into()),
+                            efforts: vec!["medium".into()],
+                            default_effort: None,
+                            ..HarnessModel::plain("opencode/two")
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )]),
+        };
+        let mut discovered = parse_opencode_models("opencode/one\nopencode/two\n").unwrap();
+        let efforts = BTreeMap::from([("opencode/one".to_owned(), Vec::new())]);
+        apply_opencode_efforts(&mut discovered, &efforts);
+
+        let (merged, warnings) =
+            merge_catalog_results(cached, [(HarnessKind::OpenCode, Ok(discovered))]);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let models = merged.models_for_harness(HarnessKind::OpenCode);
+        assert_eq!(models[0].value, "opencode/one");
+        assert_eq!(models[0].display.as_deref(), Some("One"));
+        assert!(models[0].efforts.is_empty());
+        assert_eq!(models[1].value, "opencode/two");
+        assert_eq!(models[1].display.as_deref(), Some("Two"));
+        assert_eq!(models[1].efforts, ["medium"]);
     }
 
     #[test]
@@ -2761,6 +2886,14 @@ if "%1"=="models" if "%2"=="--standalone" (
   echo opencode/shim-model
   exit /b 0
 )
+if "%1"=="acp" (
+  echo {"id":1,"result":{"protocolVersion":1}}
+  echo {"id":2,"result":{"sessionId":"probe","configOptions":[{"id":"model","category":"model","currentValue":"opencode/shim-model","options":[{"value":"opencode/shim-model","name":"Shim Model"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"low","name":"Low"},{"value":"default","name":"Default"}]}]}}
+  echo {"id":3,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"opencode/shim-model","options":[{"value":"opencode/shim-model","name":"Shim Model"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"low","name":"Low"},{"value":"default","name":"Default"}]}]}}
+  echo {"id":4,"result":{}}
+  more > nul
+  exit /b 0
+)
 echo bad args %* 1>&2
 exit /b 7
 "#
@@ -2835,6 +2968,14 @@ exit 7
                     r#"#!/bin/sh
 if [ "$1" = "models" ] && [ "$2" = "--standalone" ]; then
   printf '%s\n' 'opencode/shim-model'
+  exit 0
+fi
+if [ "$1" = "acp" ]; then
+  printf '%s\n' '{"id":1,"result":{"protocolVersion":1}}'
+  printf '%s\n' '{"id":2,"result":{"sessionId":"probe","configOptions":[{"id":"model","category":"model","currentValue":"opencode/shim-model","options":[{"value":"opencode/shim-model","name":"Shim Model"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"low","name":"Low"},{"value":"default","name":"Default"}]}]}}'
+  printf '%s\n' '{"id":3,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"opencode/shim-model","options":[{"value":"opencode/shim-model","name":"Shim Model"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"low","name":"Low"},{"value":"default","name":"Default"}]}]}}'
+  printf '%s\n' '{"id":4,"result":{}}'
+  cat >/dev/null
   exit 0
 fi
 echo "bad args $*" >&2

@@ -1161,6 +1161,9 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                     &opencode_acp_config(&model, &effort, &mode),
                 )?;
             }
+            Some("session/delete") => {
+                send_result(&mut stdout, &id, "{}")?;
+            }
             Some("session/prompt") => {
                 if line.contains("WAIT_STEER") {
                     send_chunk(&mut stdout, "working\n")?;

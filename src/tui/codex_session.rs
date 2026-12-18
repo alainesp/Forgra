@@ -1091,8 +1091,13 @@ impl TuiApp {
                 {
                     tab.active_quota_model = Some(model.to_owned());
                 }
+                let opencode =
+                    (tab.harness == InteractiveHarness::OpenCode).then(|| session.clone());
                 tab.acp_settings = Some(session);
                 tab.acp_settings_live = true;
+                if let Some(session) = opencode {
+                    self.model_catalog.learn_opencode_session(&session);
+                }
             }
             CodexSessionEvent::Approval(approval) => {
                 let session_id = tab.session_id;

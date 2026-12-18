@@ -242,7 +242,7 @@ Discovery runs independently for each provider. Chat, workflow and role model pi
 
 If Forgra finds `agy` but cannot verify its version or ACP support, Doctor shows **ACP unverified** alongside the independent account check. A successful account check alone leaves readiness unknown. In a reopened Antigravity chat, saved ACP model choices stay labeled **cached** until the session supplies live choices. Refreshing the global catalog does not refresh the session.
 
-OpenCode discovery runs `opencode models --standalone` with project configuration disabled until the repository is trusted. Empty or failed cold-start discoveries retry and then preserve the previous cached catalog; ACP session config options remain authoritative for validation and newly learned variants. OpenCode model pickers keep the status and catalog source while showing provider-qualified IDs. OpenCode has no quota windows or speculative price estimates; only provider-reported USD appears (see [API-equivalent cost estimates](#api-equivalent-cost-estimates)).
+OpenCode discovery runs `opencode models --standalone` with project configuration disabled until the repository is trusted, then probes an ephemeral, deleted ACP session to learn each model's effort variants for the cached catalog. Empty or failed cold-start discoveries retry and then preserve the previous cached catalog; ACP session config options remain authoritative for validation and newly learned variants. OpenCode model pickers keep the status and catalog source while showing provider-qualified IDs. OpenCode has no quota windows or speculative price estimates; only provider-reported USD appears (see [API-equivalent cost estimates](#api-equivalent-cost-estimates)).
 
 ### Agent Progress
 

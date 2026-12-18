@@ -267,7 +267,6 @@ impl TaskStepDialogButtonHit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct DialogReading {
     width: Option<u16>,
-    inline_forecast: bool,
     desired: usize,
     column: usize,
     pub(super) rendered: usize,
@@ -995,15 +994,8 @@ pub(in crate::tui) fn render_completion_result_dialog(
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
-            let body = completion_body(
-                &dialog.result,
-                model,
-                body_width,
-                palette,
-                icon_mode,
-                &dialog.plan_reading,
-            );
-            Reading {
+            let body = completion_body(&dialog.result, model, body_width, palette, icon_mode);
+            let layout = Reading {
                 rows: body.row_count(),
                 chrome: 6 + u16::from(stacked) + model_height(body_width),
                 baseline: completion_result_popup_rect(
@@ -1015,27 +1007,57 @@ pub(in crate::tui) fn render_completion_result_dialog(
                 title: UnicodeWidthStr::width(dialog.title.as_str()),
                 model: (body, stacked),
                 progress: |(body, _), n| body_progress(body, n),
+            };
+            match &dialog.result {
+                CompletionResult::Plan(plan) => {
+                    plan.fit_rating(&dialog.plan_reading, w, area, (palette, icon_mode), layout)
+                }
+                _ => layout,
             }
         },
     );
     let rendered_row_count = body.row_count();
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
+    let mut selection = selection;
+    let popup = if let CompletionResult::Plan(plan) = &dialog.result {
+        let Some(lower) = plan.split(
+            frame,
+            (popup, 7 + u16::from(stacked)),
+            &mut dialog.plan_reading,
+            &mut selection,
+            (palette, icon_mode),
+        ) else {
+            return CompletionResultDialogHits::default();
+        };
+        lower
+    } else {
+        popup
+    };
 
     let inner = inset_rect(
         inner_panel_rect(popup),
         padding,
         u16::from(popup.height >= 7),
     );
-    if inner.width == 0 || inner.height < 3 {
+    let hide_buttons = inner.height < 3 && matches!(dialog.result, CompletionResult::Plan(_));
+    if inner.width == 0 || (inner.height < 3 && !hide_buttons) {
         return CompletionResultDialogHits::default();
     }
 
-    let button_y = inner.bottom() - 1 - u16::from(stacked);
-    let body_height = button_y
-        .saturating_sub(inner.y)
-        .saturating_sub(u16::from(button_y.saturating_sub(inner.y) > 1))
-        .max(1);
+    let button_y = if hide_buttons {
+        inner.bottom()
+    } else {
+        inner.bottom() - 1 - u16::from(stacked)
+    };
+    let body_height = if hide_buttons {
+        inner.height
+    } else {
+        button_y
+            .saturating_sub(inner.y)
+            .saturating_sub(u16::from(button_y.saturating_sub(inner.y) > 1))
+            .max(1)
+    };
     let height = model_height(inner.width).min(body_height.saturating_sub(1));
     let header = Rect::new(inner.x, inner.y, inner.width, height);
     if let Some(m) = model {
@@ -1055,21 +1077,11 @@ pub(in crate::tui) fn render_completion_result_dialog(
         );
     }
     let content_area = Rect::new(inner.x, inner.y + height, inner.width, body_height - height);
-    let mut selection = selection;
     reflow_reading(
         reading,
         content_area.width,
         &body,
-        |w| {
-            completion_body(
-                &dialog.result,
-                model,
-                w,
-                palette,
-                icon_mode,
-                &dialog.plan_reading,
-            )
-        },
+        |w| completion_body(&dialog.result, model, w, palette, icon_mode),
         &mut dialog.body_scroll,
         selection.as_deref_mut(),
     );
@@ -1114,6 +1126,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
 
     let mut x = centered_paragraph_x(inner.x, inner.width, row_width);
     let mut buttons = Vec::new();
+    let labels = if hide_buttons { &[][..] } else { labels };
     for (index, (&button, &label)) in dialog.buttons().iter().zip(labels).enumerate() {
         let mut y = button_y;
         if stacked {
@@ -1765,9 +1778,8 @@ fn completion_body(
     width: u16,
     palette: ThemePalette,
     icons: IconMode,
-    plan: &PlanReading,
 ) -> SelectableDialogBody {
-    let mut body = result.body(width, palette, icons, plan);
+    let mut body = result.body(width, palette, icons);
     if let Some(m) = model.filter(|m| m.saved_scroll.is_some()) {
         body.prepend_details(model_execution::ascii(&m.body, icons), width as usize);
     }
@@ -1872,15 +1884,17 @@ fn completion_markdown_body(
 }
 
 fn difficulty_body(
-    mut source: String,
+    standalone: bool,
     reason: &str,
     forecast: &model_execution::Forecast,
-    markdown: &str,
     width: u16,
     palette: ThemePalette,
     icons: IconMode,
 ) -> SelectableDialogBody {
-    source.push_str("## Why this rating?\n\n");
+    let mut source = String::new();
+    if standalone {
+        source.push_str("## Why this rating?\n\n");
+    }
     for line in reason.trim().lines() {
         source.push_str("> ");
         source.push_str(line);
@@ -1906,7 +1920,6 @@ fn difficulty_body(
         }
         source.push('\n');
     }
-    source.push_str(markdown);
     let mut preview = completion_markdown_preview(&source, width, palette, icons);
     // Keep the renderer's table source span for selection in either layout.
     if let Some(start) = table_start
@@ -4994,20 +5007,18 @@ pub(in crate::tui) fn render_approval_dialog(
         .min(area.width);
     let show_question = approval_dialog_shows_footer_question(question);
     let checklist = review_checklist(question);
-    let expected = question.plan().and_then(|p| p.expected.as_deref());
     let repair = state
         .as_deref()
         .and_then(|s| s.review.as_ref())
         .and_then(model_execution::repair_preview);
-    let summary = expected
-        .or(repair.as_deref())
+    let summary = repair
+        .as_deref()
         .map(|t| model_execution::ascii(t, icon_mode));
     let available = width
         .saturating_sub(2 + APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN * 2)
         .max(1);
     let inline = summary.as_deref().is_some_and(|text| {
-        (expected.is_some() && (area.height < 22 || area.width < 60))
-            || area.height < 18
+        area.height < 18
             || SelectableDialogBody::from_exact_text(
                 Text::from(text.to_owned()),
                 available as usize,
@@ -5016,21 +5027,8 @@ pub(in crate::tui) fn render_approval_dialog(
                 > usize::from(area.height.saturating_sub(12))
     });
     let mut selection = selection;
-    if let Some(state) = state.as_deref_mut() {
-        if let Some(plan) = question.plan() {
-            let draft = &mut state.draft;
-            draft.plan_reading.reflow_forecast(
-                plan,
-                expected.is_some() && inline,
-                palette,
-                icon_mode,
-                &mut draft.approval_body_scroll,
-                selection.as_deref_mut(),
-            );
-        }
-        if let Some(draft) = state.review.as_mut() {
-            draft.inline_repair = inline;
-        }
+    if let Some(draft) = state.as_deref_mut().and_then(|s| s.review.as_mut()) {
+        draft.inline_repair = inline;
     }
     let pinned = summary.filter(|_| !inline);
     let pinned_body = |w: u16| {
@@ -5077,13 +5075,19 @@ pub(in crate::tui) fn render_approval_dialog(
             .saturating_sub(4)
             .clamp(1, APPROVAL_DIALOG_MAX_HEIGHT);
         let height = desired_height.min(available_height);
-        Reading {
+        let layout = Reading {
             rows: wrapped_body_row_count,
             chrome: footer_height + 4,
             baseline: height,
             title: 0,
             model: (body, review_checkbox_rows, button_rows, footer_height),
             progress: |(body, ..), n| body_progress(body, n),
+        };
+        match question.plan().zip(state.as_deref()) {
+            Some((plan, s)) => {
+                plan.fit_rating(&s.plan_reading, width, area, (palette, icon_mode), layout)
+            }
+            None => layout,
         }
     };
     let mut layout = fit_reading(
@@ -5109,6 +5113,24 @@ pub(in crate::tui) fn render_approval_dialog(
     let wrapped_body_row_count = body.row_count();
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
+    let popup = if let (Some(plan), Some(s)) = (question.plan(), state.as_deref_mut()) {
+        let Some(lower) = plan.split(
+            frame,
+            (popup, footer_height + 5),
+            &mut s.plan_reading,
+            &mut selection,
+            (palette, icon_mode),
+        ) else {
+            return ApprovalDialogRenderResult {
+                approval_buttons: vec![],
+                approval_body: None,
+                cursor_target: None,
+            };
+        };
+        lower
+    } else {
+        popup
+    };
     let inner = inner_panel_rect(popup);
     let content = inset_rect(
         inner,
@@ -5143,6 +5165,8 @@ pub(in crate::tui) fn render_approval_dialog(
         // Keep the plan's reading position independent of the temporary error message.
         if let Some(state) = state.as_deref_mut() {
             state.plan_reading.button = None;
+            state.plan_reading.hit = None;
+            state.plan_reading.focus_rating = false;
         }
         0
     } else if let Some(state) = state.as_deref_mut() {
@@ -5317,7 +5341,13 @@ pub(in crate::tui) fn render_approval_dialog(
             height: DIALOG_TEXT_BOX_ROWS
                 .min(chunks[1].bottom().saturating_sub(label_y.saturating_add(1))),
         };
-        let cursor_target = render_dialog_text_box(frame, input_area, feedback, None, palette);
+        let mut cursor_target = render_dialog_text_box(frame, input_area, feedback, None, palette);
+        if state
+            .as_deref()
+            .is_some_and(|s| s.plan_reading.focus_rating)
+        {
+            cursor_target = None;
+        }
         return ApprovalDialogRenderResult {
             approval_buttons: Vec::new(),
             approval_body,
@@ -5608,12 +5638,7 @@ fn approval_dialog_body(
         Some(CheckpointBody::Plan {
             document: Some(plan),
             ..
-        }) => plan.body(
-            &state.map_or(PlanReading::default(), |s| s.plan_reading),
-            body_width,
-            palette,
-            icon_mode,
-        ),
+        }) => plan.body(body_width, palette, icon_mode),
         Some(CheckpointBody::Implementation(result)) => SelectableDialogBody::from_exact_text(
             implementation_checkpoint_body_text(result, palette),
             body_width as usize,
@@ -6331,7 +6356,7 @@ impl TuiApp {
         if self
             .dialog_body_selection
             .as_ref()
-            .is_some_and(|selection| &selection.target == target)
+            .is_some_and(|selection| &selection.target == target || matches!(&selection.target,DialogBodySelectionTarget::Rating(t) if t.as_ref()==target))
         {
             self.dialog_body_selection = None;
         }
@@ -6514,6 +6539,21 @@ impl TuiApp {
             }
             TaskStepDialogKind::CompletionResult => {
                 let dialog = self.pending_completion_result_dialog()?;
+                if let CompletionResult::Plan(plan) = &dialog.result
+                    && dialog.plan_reading.focus_rating
+                {
+                    let hit = dialog.plan_reading.hit.as_ref()?;
+                    let body = plan.rating_body(hit.text_area.width, self.palette, self.icon_mode);
+                    return Some((
+                        dialog
+                            .plan_reading
+                            .target(completion_result_body_selection_target(dialog)),
+                        body,
+                        hit.text_area,
+                        hit.scroll,
+                        hit.row_count,
+                    ));
+                }
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
                 let target = task_step_body_selection_target(kind, &identity);
@@ -6523,7 +6563,6 @@ impl TuiApp {
                     hit.text_area.width,
                     self.palette,
                     self.icon_mode,
-                    &dialog.plan_reading,
                 );
                 let row_count = body.row_count();
                 Some((target, body, hit.text_area, hit.scroll, row_count))
@@ -6553,8 +6592,23 @@ impl TuiApp {
                             | UserQuestionPresentation::GitConflictResolution { .. }
                     )
                 {
-                    let hit = self.layout.approval_body_hit.as_ref()?;
                     let target = approval_body_selection_target(&question);
+                    if let Some(plan) = question.plan()
+                        && let Some(r) = self.user_question_state.as_ref().map(|s| &s.plan_reading)
+                        && r.focus_rating
+                    {
+                        let hit = r.hit.as_ref()?;
+                        let body =
+                            plan.rating_body(hit.text_area.width, self.palette, self.icon_mode);
+                        return Some((
+                            r.target(target),
+                            body,
+                            hit.text_area,
+                            hit.scroll,
+                            hit.row_count,
+                        ));
+                    }
+                    let hit = self.layout.approval_body_hit.as_ref()?;
                     let (body, _) = approval_dialog_body(
                         &question,
                         hit.text_area.width,
@@ -7334,6 +7388,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
+        if self.plan_dialog_key(true, key) {
+            return;
+        }
         if matches!(key.code, KeyCode::Char('m' | 'M')) && self.toggle_model_details(None) {
             return;
         }
@@ -8417,6 +8474,10 @@ impl TuiApp {
                 draft.editing_notes = true;
             }
             draft.plan_reading.execution = execution;
+            draft.plan_reading.focus_rating = false;
+            if saved.is_none() {
+                draft.plan_reading.expanded = true;
+            }
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() {
                 draft.review = review.map(|checkpoint| ReviewDraft {
@@ -9515,6 +9576,9 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return Ok(());
         };
+        if question.plan().is_some() && self.plan_dialog_key(false, key) {
+            return Ok(());
+        }
         if let Some(id) = question.explain_id()
             && !self.user_question_submission_pending_for(&question.key)
         {
@@ -9847,6 +9911,13 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_user_question_paste(&mut self, text: &str) {
+        if self
+            .user_question_state
+            .as_ref()
+            .is_some_and(|s| s.plan_reading.focus_rating)
+        {
+            return;
+        }
         let Some(question) = self.pending_user_question_dialog() else {
             return;
         };
@@ -10370,16 +10441,7 @@ impl TuiApp {
             None
         };
         let current = Self::prepare_question_dialog(&run, &displayed.step_id, recovery.as_ref());
-        if current.is_some_and(|mut current| {
-            // The forecast is projected from current settings, outside the saved question.
-            if let Some(CheckpointBody::Plan {
-                document: Some(plan),
-                ..
-            }) = &mut current.checkpoint_body
-                && let Some(displayed) = displayed.plan()
-            {
-                plan.expected.clone_from(&displayed.expected);
-            }
+        if current.is_some_and(|current| {
             current.key == displayed.key
                 && current.question_path == displayed.question_path
                 && current.question == displayed.question

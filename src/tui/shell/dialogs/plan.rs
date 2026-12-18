@@ -5,7 +5,6 @@ use crate::tui::dashboard::difficulty_style;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
     markdown: String,
-    pub(in crate::tui) expected: Option<String>,
     forecast: model_execution::Forecast,
     unavailable: Option<String>,
     classification: Option<(Difficulty, String)>,
@@ -51,11 +50,12 @@ impl PlanDocument {
             _ => None,
         });
         let unavailable = execution.and_then(|e| match &e.difficulty {
-            Some(PlanClassification::Skipped { warning }) => Some(warning.clone()),
+            Some(PlanClassification::Skipped { warning }) if !warning.trim().is_empty() => {
+                Some(warning.clone())
+            }
             _ => None,
         });
         Self {
-            expected: None,
             forecast: model_execution::Forecast::new(execution),
             unavailable,
             markdown,
@@ -65,81 +65,199 @@ impl PlanDocument {
 
     pub(super) fn body(
         &self,
-        reading: &PlanReading,
         width: u16,
         palette: ThemePalette,
         icons: IconMode,
     ) -> SelectableDialogBody {
-        let reason = self
-            .classification
+        let mut body = completion_markdown_body(&self.markdown, width, palette, icons);
+        body.preserve_markdown_on_select_all();
+        body
+    }
+
+    fn reason(&self) -> Option<&str> {
+        self.classification
             .as_ref()
-            .map(|(_, reason)| reason)
-            .or(self.unavailable.as_ref());
-        let prefix = self
-            .expected
-            .as_ref()
-            .filter(|_| reading.current.inline_forecast)
-            .map(|expected| {
-                format!(
-                    "{}\n\n",
-                    model_execution::ascii(expected, icons).replace('\n', "\n\n")
+            .map(|(_, r)| r.as_str())
+            .or(self.unavailable.as_deref())
+    }
+
+    pub(super) fn rating_body(
+        &self,
+        width: u16,
+        palette: ThemePalette,
+        icons: IconMode,
+    ) -> SelectableDialogBody {
+        difficulty_body(
+            false,
+            self.reason().unwrap_or_default(),
+            &self.forecast,
+            width,
+            palette,
+            icons,
+        )
+    }
+
+    pub(super) fn fit_rating<T>(
+        &self,
+        reading: &PlanReading,
+        width: u16,
+        area: Rect,
+        theme: (ThemePalette, IconMode),
+        mut layout: Reading<T>,
+    ) -> Reading<T> {
+        if reading.expanded && self.reason().is_some() {
+            let body = self.rating_body(width.saturating_sub(4).max(1), theme.0, theme.1);
+            let limit = usize::from(area.height) * 9 / 10;
+            let upper = (body.row_count() + 2).min(limit * 2 / 5);
+            // A short plan can leave room to show more of the rating.
+            layout.baseline = layout.baseline.max((upper * 5).div_ceil(2) as u16);
+            layout.chrome += upper as u16;
+        }
+        layout
+    }
+
+    pub(super) fn split(
+        &self,
+        frame: &mut Frame<'_>,
+        layout: (Rect, u16),
+        reading: &mut PlanReading,
+        selection: &mut Option<&mut DialogBodySelectionState>,
+        theme: (ThemePalette, IconMode),
+    ) -> Option<Rect> {
+        let (popup, minimum) = layout;
+        let (palette, icons) = theme;
+        reading.hit = None;
+        reading.button = None;
+        let cap =
+            ((u32::from(popup.height) * 2 / 5) as u16).min(popup.height.saturating_sub(minimum));
+        if cap < 3 && !reading.compact && reading.focus_rating {
+            selection.take();
+            reading.focus_rating = false;
+        }
+        reading.compact = cap < 3;
+        let visible = if reading.compact {
+            reading.focus_rating
+        } else {
+            reading.expanded
+        };
+        if !visible || self.reason().is_none() {
+            if reading.focus_rating {
+                selection.take();
+            }
+            reading.focus_rating = false;
+            return Some(popup);
+        }
+        let width = popup.width.saturating_sub(4).max(1);
+        let body = self.rating_body(width, palette, icons);
+        let height = if reading.compact {
+            popup.height
+        } else {
+            (body.row_count() + 2).min(cap as usize) as u16
+        };
+        let upper = Rect { height, ..popup };
+        let text_area = inset_rect(inner_panel_rect(upper), 1, 0);
+        let mut selected = if reading.focus_rating {
+            selection.take()
+        } else {
+            None
+        };
+        reflow_reading(
+            &mut reading.rating,
+            width,
+            &body,
+            |w| self.rating_body(w, palette, icons),
+            &mut reading.scroll,
+            selected.as_deref_mut(),
+        );
+        let max_scroll = body.max_scroll(text_area.height);
+        reading.scroll = reading.scroll.min(max_scroll);
+        reading.rating.rendered = reading.scroll;
+        reading.hit = Some(DialogBodyHit {
+            dialog_area: upper,
+            content_area: text_area,
+            text_area,
+            viewport_height: text_area.height,
+            scroll: reading.scroll,
+            row_count: body.row_count(),
+            max_scroll,
+        });
+        let mut border = Block::default()
+            .borders(Borders::ALL)
+            .border_style(reading.style(true, palette));
+        if max_scroll > 0 {
+            border = border.title_bottom(
+                Line::styled(
+                    format!(
+                        " {}-{}/{} ",
+                        reading.scroll + 1,
+                        (reading.scroll + text_area.height as usize).min(body.row_count()),
+                        body.row_count()
+                    ),
+                    palette.muted_style(),
                 )
-            })
-            .unwrap_or_default();
-        if reading.expanded()
-            && let Some(reason) = reason
-        {
-            return difficulty_body(
-                prefix,
-                reason,
-                &self.forecast,
-                &self.markdown,
-                width,
-                palette,
-                icons,
+                .right_aligned(),
             );
         }
-        completion_markdown_body(&(prefix + &self.markdown), width, palette, icons)
+        let title = Line::styled("Why this rating?", palette.text_style());
+        frame.render_widget(
+            self.title(border, title, upper, reading, palette, icons),
+            upper,
+        );
+        render_selectable_body(
+            frame,
+            text_area,
+            &body,
+            reading.scroll,
+            selected.as_deref(),
+            palette,
+        );
+        (!reading.compact).then_some(Rect {
+            y: upper.bottom(),
+            height: popup.height - height,
+            ..popup
+        })
     }
 
     pub(super) fn title(
         &self,
-        border: Block<'static>,
+        mut border: Block<'static>,
         mut left: Line<'static>,
         popup: Rect,
         reading: &mut PlanReading,
         palette: ThemePalette,
         icons: IconMode,
     ) -> Block<'static> {
-        reading.button = None;
-        let Some((rating, _)) = self.classification else {
-            if self.unavailable.is_some() {
-                let available =
-                    usize::from(popup.width.saturating_sub(3)).saturating_sub(left.width());
-                if let Some(name) = ["Difficulty unavailable", "Unavailable", "?"]
-                    .into_iter()
-                    .find(|n| n.len() <= available)
-                {
-                    let width = name.len() as u16;
-                    reading.button = Some(Rect::new(popup.right() - 1 - width, popup.y, width, 1));
-                    return border.title(left).title_top(
-                        Line::from(Span::styled(name, palette.text_style())).right_aligned(),
-                    );
-                }
-            }
+        if reading
+            .hit
+            .as_ref()
+            .is_some_and(|hit| hit.dialog_area != popup)
+        {
+            return border
+                .border_style(reading.style(false, palette))
+                .title(left);
+        }
+        if self.reason().is_none() {
             return border.title(left);
-        };
+        }
+        if reading.hit.is_none() {
+            border = border.border_style(reading.style(false, palette));
+        }
         let inner = usize::from(popup.width.saturating_sub(2));
-        let expanded = reading.expanded();
+        let expanded = reading.hit.is_some();
         let arrow = match (icons == IconMode::Ascii, expanded) {
             (true, false) => ">",
             (true, true) => "v",
             (false, false) => "▸",
             (false, true) => "▾",
         };
-        let name = format!("{rating:?}");
+        let rating = self.classification.as_ref().map(|(d, _)| *d);
+        let name = rating.map_or_else(|| "unavailable".to_owned(), |d| format!("{d:?}"));
         let available = inner.saturating_sub(left.width() + 1);
-        let prefix = "Difficulty: ";
+        let prefix = if rating.is_some() {
+            "Difficulty: "
+        } else {
+            "Difficulty "
+        };
         let (label, show_rating) = if available >= 2 + prefix.len() + name.len() {
             (format!("{arrow} {prefix}"), true)
         } else if !expanded && available >= prefix.len() + name.len() {
@@ -148,7 +266,7 @@ impl PlanDocument {
             (format!("{arrow} "), true)
         } else if !expanded && available >= name.len() {
             (String::new(), true)
-        } else if expanded && inner > 0 {
+        } else if inner > 0 {
             // Plan titles have a single name span and an optional counter.
             // Reserve the last cell for collapse even at tiny widths.
             let limit = inner.saturating_sub(2);
@@ -174,9 +292,10 @@ impl PlanDocument {
         };
         let mut right = Line::from(Span::styled(label, palette.text_style()));
         if show_rating {
-            right
-                .spans
-                .push(Span::styled(name, difficulty_style(rating, palette)));
+            right.spans.push(Span::styled(
+                name,
+                rating.map_or(palette.text_style(), |d| difficulty_style(d, palette)),
+            ));
         }
         let width = right.width() as u16;
         reading.button = Some(Rect::new(popup.right() - 1 - width, popup.y, width, 1));
@@ -184,98 +303,158 @@ impl PlanDocument {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct PlanReading {
     pub(super) execution: Option<u32>,
     pub(super) current: DialogReading,
-    saved: Option<DialogReading>,
+    rating: DialogReading,
+    scroll: usize,
+    pub(super) expanded: bool,
+    pub(in crate::tui) focus_rating: bool,
+    compact: bool,
+    pub(in crate::tui) hit: Option<DialogBodyHit>,
     pub(super) button: Option<Rect>,
 }
 
 impl PlanReading {
-    pub(super) fn reflow_forecast(
-        &mut self,
-        plan: &PlanDocument,
-        inline: bool,
-        palette: ThemePalette,
-        icons: IconMode,
-        scroll: &mut usize,
-        selection: Option<&mut DialogBodySelectionState>,
-    ) {
-        let previous = *self;
-        self.current.inline_forecast = inline;
-        let Some(width) = previous.current.width else {
-            return;
-        };
-        if previous.current.inline_forecast == inline {
-            return;
-        }
-        // Shift positions at the old width first. Normal reflow can then map
-        // between two bodies with identical Markdown source lines.
-        let before = plan.body(&previous, width, palette, icons).row_count();
-        let after = plan.body(self, width, palette, icons).row_count();
-        let shift = |row: usize| row.saturating_add(after).saturating_sub(before);
-        if *scroll != self.current.rendered {
-            self.current.desired = *scroll;
-            self.current.column = 0;
-        }
-        self.current.desired = shift(self.current.desired);
-        *scroll = self.current.desired;
-        self.current.rendered = *scroll;
-        if let Some(selection) = selection {
-            selection.anchor.row = shift(selection.anchor.row);
-            selection.focus.row = shift(selection.focus.row);
-        }
+    pub(in crate::tui) fn focused_hit(&self) -> Option<(Rect, usize, usize)> {
+        let hit = self.hit.as_ref()?;
+        self.focus_rating
+            .then_some((hit.text_area, hit.scroll, hit.row_count))
     }
 
-    fn expanded(&self) -> bool {
-        self.saved.is_some()
-    }
-
-    fn toggle(&mut self, x: u16, y: u16, scroll: &mut usize) -> bool {
-        if !self.button.is_some_and(|area| point_in_rect(x, y, area)) {
-            return false;
-        }
-        if let Some(saved) = self.saved.take() {
-            self.current = saved;
-            *scroll = saved.rendered;
+    fn style(&self, rating: bool, palette: ThemePalette) -> Style {
+        let style = palette.border_style();
+        if self.focus_rating == rating {
+            style.fg(palette.accent)
         } else {
-            if *scroll != self.current.rendered {
-                self.current.desired = *scroll;
-                self.current.rendered = *scroll;
-                self.current.column = 0;
-            }
-            self.saved = Some(std::mem::take(&mut self.current));
-            *scroll = 0;
+            style
         }
-        true
+    }
+
+    fn toggle(&mut self) {
+        if self.compact {
+            self.focus_rating = !self.focus_rating;
+        } else {
+            self.expanded = !self.expanded;
+            self.focus_rating = false;
+        }
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        if let Some(hit) = &self.hit {
+            self.scroll = self.scroll.saturating_add_signed(delta).min(hit.max_scroll);
+        }
+    }
+
+    pub(in crate::tui) fn target(
+        &self,
+        target: DialogBodySelectionTarget,
+    ) -> DialogBodySelectionTarget {
+        if self.focus_rating {
+            DialogBodySelectionTarget::Rating(Box::new(target))
+        } else {
+            target
+        }
     }
 }
 
 impl TuiApp {
-    pub(in crate::tui) fn toggle_approval_difficulty(&mut self, x: u16, y: u16) -> bool {
-        let Some(state) = self.user_question_state.as_mut() else {
-            return false;
-        };
-        let draft = &mut state.draft;
-        if draft
-            .plan_reading
-            .toggle(x, y, &mut draft.approval_body_scroll)
-        {
-            self.clear_dialog_body_selection();
-            return true;
+    fn plan_state_mut(&mut self, preview: bool) -> Option<&mut PlanReading> {
+        if preview {
+            Some(&mut self.pending_completion_result_dialog_mut()?.plan_reading)
+        } else {
+            Some(&mut self.user_question_state.as_mut()?.plan_reading)
         }
-        false
     }
 
-    pub(in crate::tui) fn toggle_preview_difficulty(&mut self, x: u16, y: u16) -> bool {
-        if let Some(dialog) = self.pending_completion_result_dialog_mut()
-            && dialog.plan_reading.toggle(x, y, &mut dialog.body_scroll)
-        {
-            self.clear_dialog_body_selection();
-            return true;
+    pub(in crate::tui) fn plan_dialog_mouse(
+        &mut self,
+        preview: bool,
+        x: u16,
+        y: u16,
+        delta: Option<isize>,
+    ) -> bool {
+        let in_plan = if preview {
+            self.layout
+                .completion_result_body_hit
+                .as_ref()
+                .is_some_and(|h| point_in_rect(x, y, h.dialog_area))
+        } else {
+            self.layout
+                .approval_body_hit
+                .as_ref()
+                .is_some_and(|h| point_in_rect(x, y, h.dialog_area))
+        };
+        let Some(r) = self.plan_state_mut(preview) else {
+            return false;
+        };
+        let rating = r
+            .hit
+            .as_ref()
+            .is_some_and(|h| point_in_rect(x, y, h.dialog_area));
+        if let Some(delta) = delta {
+            if rating {
+                r.scroll_by(delta.saturating_mul(3));
+            }
+            if in_plan && r.button.is_some() {
+                if preview {
+                    self.scroll_completion_result_dialog_by_rows(delta.saturating_mul(3));
+                } else {
+                    self.scroll_approval_body_by_mouse(delta);
+                }
+                return true;
+            }
+            return rating;
         }
-        false
+        let toggle = r.button.is_some_and(|area| point_in_rect(x, y, area));
+        if toggle {
+            r.toggle();
+        } else if (rating || in_plan) && rating != r.focus_rating && !r.compact {
+            r.focus_rating = rating;
+        } else {
+            return false;
+        }
+        self.clear_dialog_body_selection();
+        toggle
+    }
+
+    pub(super) fn plan_dialog_key(&mut self, preview: bool, key: KeyEvent) -> bool {
+        let editing = !preview && self.plan_approval_feedback.is_some();
+        let Some(r) = self.plan_state_mut(preview) else {
+            return false;
+        };
+        let mods = key.modifiers - KeyModifiers::SHIFT;
+        if (matches!(key.code, KeyCode::Char('d' | 'D'))
+            && r.button.is_some()
+            && (mods == KeyModifiers::ALT || (!editing && mods.is_empty())))
+            || (key.code == KeyCode::Esc && r.compact && r.focus_rating)
+        {
+            r.toggle();
+        } else if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && !r.compact
+            && r.hit.is_some()
+        {
+            r.focus_rating = !r.focus_rating;
+        } else if r.focus_rating && key.code != KeyCode::Esc {
+            let page = r.hit.as_ref().map_or(1, |h| h.viewport_height as isize);
+            match key.code {
+                KeyCode::Up => r.scroll_by(-1),
+                KeyCode::Down => r.scroll_by(1),
+                KeyCode::PageUp => r.scroll_by(-page),
+                KeyCode::PageDown => r.scroll_by(page),
+                KeyCode::Home => r.scroll_by(isize::MIN),
+                KeyCode::End => r.scroll_by(isize::MAX),
+                _ => {
+                    self.handle_dialog_body_selection_key(key);
+                }
+            }
+            return true;
+        } else {
+            return false;
+        }
+        self.clear_dialog_body_selection();
+        true
     }
 }
 
@@ -286,7 +465,6 @@ mod tests {
     #[test]
     fn plan_difficulty_narrow_titles_keep_a_collapse_target() {
         let plan = PlanDocument {
-            expected: None,
             unavailable: None,
             forecast: Default::default(),
             markdown: "# Plan".into(),
@@ -296,7 +474,7 @@ mod tests {
             (25, false, "▸ Difficulty: High"),
             (24, false, "Difficulty: High"),
             (22, false, "High"),
-            (10, false, ""),
+            (10, false, "▸"),
             (19, true, "▾ High"),
             (14, true, "▾"),
             (10, true, "▾"),
@@ -304,7 +482,15 @@ mod tests {
         ] {
             let area = Rect::new(2, 3, width, 4);
             let mut reading = PlanReading {
-                saved: expanded.then(DialogReading::default),
+                hit: expanded.then_some(DialogBodyHit {
+                    dialog_area: area,
+                    content_area: area,
+                    text_area: area,
+                    viewport_height: 2,
+                    scroll: 0,
+                    row_count: 1,
+                    max_scroll: 0,
+                }),
                 ..Default::default()
             };
             let mut left = Line::from("Plan");
@@ -332,9 +518,8 @@ mod tests {
                 (size > 0).then_some(Rect::new(start, area.y, size, 1))
             );
             for x in area.x..area.right() {
-                let mut test = reading;
                 assert_eq!(
-                    test.toggle(x, area.y, &mut 0),
+                    reading.button.is_some_and(|a| point_in_rect(x, area.y, a)),
                     (start..start + size).contains(&x)
                 );
             }

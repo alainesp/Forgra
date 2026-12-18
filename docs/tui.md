@@ -514,13 +514,15 @@ Use **Left** and **Right** to jump between attempts. Navigation stops at either 
 
 ### Plan difficulty
 
-**Expected execution** above the approval buttons shows the current Implement and Review choices and any changes from the original forecast. Short terminals place it at the beginning of the plan. Antigravity Automatic shows Neon / High with **If available** until the session negotiates a choice.
+Plan approvals and rework checkpoints open with **Why this rating?** above the plan, including when you resume a stopped checkpoint. A revised plan starts expanded. Completed Plan previews on Dashboard and Archived Tasks start collapsed. The plan has focus first. The accent border marks the focused dialog.
 
-Workflow Plan approvals, including reopened stopped checkpoints, and completed Plan previews on the Dashboard and in Archived Tasks show the saved difficulty at the right of the title when available. Click the label to read **Why this rating?** above the plan. Click it again to return to your previous passage. On narrow screens the label can shrink to the rating or disappear. An expanded explanation keeps a clickable collapse arrow.
+Click the difficulty label or press **D** to expand or collapse the explanation. The label moves between the two title bars and shortens on narrow screens. While editing feedback, use **Alt+D** so you can type either case of **d**. Toggling keeps your text and cursor position. A failed assessment shows **Difficulty unavailable** and the saved warning. Without an assessment or warning there is no toggle.
 
-In approvals, completed Plan previews and standalone Difficulty popups, **Why this rating?** precedes **Original forecast** when the Plan saved a forecast. The table lists each step’s provider, model, effort and profile as originally planned. When the table is too wide, each step stacks all five labeled values vertically. Copying preserves the Markdown table in either layout.
+The upper dialog uses up to 40% of the combined height. When available, **Original forecast** lists each step’s saved provider, model, effort and profile. Narrow tables stack the five fields for each step. Copying preserves the Markdown table in either layout.
 
-Toggling clears the text selection and keeps any feedback draft. While expanded, Select All and Copy include the heading, quoted explanation and plan. Hiding and reopening the same pending approval during a session preserves expansion and scroll position. A new attempt or newly opened preview starts collapsed.
+Use **Tab**, **Shift+Tab** or a click to switch focus. **Up**, **Down**, **Page Up**, **Page Down**, **Home** and **End** scroll the focused dialog, with editing keys reserved for feedback. The mouse wheel scrolls under the pointer without moving focus. **Ctrl+A** and **Ctrl+C** select and copy Markdown only in the focused dialog. Switching focus or toggling clears the selection. While the rating has focus, use the visible action buttons or switch back to the plan before using keyboard actions.
+
+**Esc** closes a preview or hides an approval and keeps its draft. Reopening the same pending approval in the session restores expansion and both reading positions. On short terminals the plan appears alone. Toggle to the read-only rating and use **Esc** or the toggle to return. Resizing restores the requested layout and reading positions.
 
 ### Review checkpoint
 

@@ -141,20 +141,11 @@ impl CompletionResult {
         width: u16,
         palette: ThemePalette,
         icon_mode: IconMode,
-        reading: &PlanReading,
     ) -> SelectableDialogBody {
         let text = match self {
-            Self::Plan(plan) => return plan.body(reading, width, palette, icon_mode),
+            Self::Plan(plan) => return plan.body(width, palette, icon_mode),
             Self::Difficulty(reason, forecast) => {
-                return difficulty_body(
-                    String::new(),
-                    reason,
-                    forecast,
-                    "",
-                    width,
-                    palette,
-                    icon_mode,
-                );
+                return difficulty_body(true, reason, forecast, width, palette, icon_mode);
             }
             Self::Markdown(markdown) => {
                 return completion_markdown_body(markdown, width, palette, icon_mode);

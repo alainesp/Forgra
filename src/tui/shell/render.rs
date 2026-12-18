@@ -134,6 +134,31 @@ pub(in crate::tui) fn push_doctor_status(
 }
 
 impl TuiApp {
+    fn finish_plan_selection(
+        &mut self,
+        target: DialogBodySelectionTarget,
+        mut reading: DialogReading,
+        selection: Option<DialogBodySelectionState>,
+        rating: Option<(Rect, usize, usize)>,
+        lower: Option<(Rect, usize, usize)>,
+    ) {
+        if let Some((area, scroll, rows)) = rating.or(lower) {
+            if rating.is_none() {
+                if matches!(target, DialogBodySelectionTarget::Rating(_)) {
+                    // Resizing to a single dialog returned focus to the plan.
+                    self.clear_dialog_body_selection();
+                    return;
+                }
+                reading.rendered = scroll;
+                self.dialog_reading = Some((target.clone(), reading));
+            }
+            self.dialog_body_selection = selection;
+            self.sync_dialog_body_selection_geometry(target, area, scroll, rows);
+        } else {
+            self.clear_dialog_body_selection_target(&target);
+        }
+    }
+
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
         self.prune_explanations();
         self.finish_commit_generation_for_frame();
@@ -171,8 +196,10 @@ impl TuiApp {
         ) && let Some(question) = self.protected_user_question_dialog()
         {
             self.clear_transient_overlays();
-            self.ensure_user_question_state(&question);
-            let selection_target = approval_body_selection_target(&question);
+            let selection_target = self
+                .ensure_user_question_state(&question)
+                .plan_reading
+                .target(approval_body_selection_target(&question));
             let mut reading = self
                 .dialog_reading
                 .as_ref()
@@ -228,19 +255,18 @@ impl TuiApp {
             self.layout
                 .displayed_question_path
                 .clone_from(&question.question_path);
-            if let Some(hit) = self.layout.approval_body_hit.as_ref() {
-                reading.rendered = hit.scroll;
-                self.dialog_reading = Some((selection_target.clone(), reading));
-                self.dialog_body_selection = dialog_selection;
-                self.sync_dialog_body_selection_geometry(
-                    selection_target,
-                    hit.text_area,
-                    hit.scroll,
-                    hit.wrapped_row_count,
-                );
-            } else {
-                self.clear_dialog_body_selection_target(&selection_target);
-            }
+            self.finish_plan_selection(
+                selection_target,
+                reading,
+                dialog_selection,
+                self.user_question_state
+                    .as_ref()
+                    .and_then(|s| s.plan_reading.focused_hit()),
+                self.layout
+                    .approval_body_hit
+                    .as_ref()
+                    .map(|hit| (hit.text_area, hit.scroll, hit.wrapped_row_count)),
+            );
             return;
         } else if self.protected_user_question_key.is_some() {
             self.protected_user_question_key = None;
@@ -293,8 +319,10 @@ impl TuiApp {
         {
             self.clear_transient_overlays();
             self.protect_user_question_dialog(&question);
-            self.ensure_user_question_state(&question);
-            let selection_target = approval_body_selection_target(&question);
+            let selection_target = self
+                .ensure_user_question_state(&question)
+                .plan_reading
+                .target(approval_body_selection_target(&question));
             let mut reading = self
                 .dialog_reading
                 .as_ref()
@@ -350,19 +378,18 @@ impl TuiApp {
             self.layout
                 .displayed_question_path
                 .clone_from(&question.question_path);
-            if let Some(hit) = self.layout.approval_body_hit.as_ref() {
-                reading.rendered = hit.scroll;
-                self.dialog_reading = Some((selection_target.clone(), reading));
-                self.dialog_body_selection = dialog_selection;
-                self.sync_dialog_body_selection_geometry(
-                    selection_target,
-                    hit.text_area,
-                    hit.scroll,
-                    hit.wrapped_row_count,
-                );
-            } else {
-                self.clear_dialog_body_selection_target(&selection_target);
-            }
+            self.finish_plan_selection(
+                selection_target,
+                reading,
+                dialog_selection,
+                self.user_question_state
+                    .as_ref()
+                    .and_then(|s| s.plan_reading.focused_hit()),
+                self.layout
+                    .approval_body_hit
+                    .as_ref()
+                    .map(|hit| (hit.text_area, hit.scroll, hit.wrapped_row_count)),
+            );
             return;
         } else if matches!(visible_modal_dialog, Some(VisibleModalDialog::StepFailure))
             && self.pending_step_failure_dialog().is_some()
@@ -506,7 +533,10 @@ impl TuiApp {
             let focused_button = self.focused_completion_result_dialog_button();
             let selection_target = self
                 .pending_completion_result_dialog()
-                .map(completion_result_body_selection_target)
+                .map(|d| {
+                    d.plan_reading
+                        .target(completion_result_body_selection_target(d))
+                })
                 .expect("completion dialog existed");
             let mut reading = self
                 .dialog_reading
@@ -541,19 +571,17 @@ impl TuiApp {
             };
             self.layout.completion_result_button_hits = hits.buttons;
             self.layout.completion_result_body_hit = hits.body;
-            if let Some(hit) = self.layout.completion_result_body_hit.as_ref() {
-                reading.rendered = hit.scroll;
-                self.dialog_reading = Some((selection_target.clone(), reading));
-                self.dialog_body_selection = dialog_selection;
-                self.sync_dialog_body_selection_geometry(
-                    selection_target,
-                    hit.text_area,
-                    hit.scroll,
-                    hit.row_count,
-                );
-            } else {
-                self.clear_dialog_body_selection_target(&selection_target);
-            }
+            self.finish_plan_selection(
+                selection_target,
+                reading,
+                dialog_selection,
+                self.pending_completion_result_dialog()
+                    .and_then(|s| s.plan_reading.focused_hit()),
+                self.layout
+                    .completion_result_body_hit
+                    .as_ref()
+                    .map(|hit| (hit.text_area, hit.scroll, hit.row_count)),
+            );
             return;
         }
         if self.active_codex_session_has_pending_request()

@@ -935,7 +935,7 @@ impl TuiApp {
                         return Ok(Some(false));
                     }
                 }
-                if self.toggle_approval_difficulty(column, row)
+                if self.plan_dialog_mouse(false, column, row, None)
                     || self.handle_review_checkbox_mouse_down(column, row)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
@@ -978,7 +978,7 @@ impl TuiApp {
             VisibleModalDialog::CompletionResult => {
                 self.clear_transient_overlays();
                 if self.toggle_model_details(Some((column, row)))
-                    || self.toggle_preview_difficulty(column, row)
+                    || self.plan_dialog_mouse(true, column, row, None)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
                     self.sync_modal_dialog_reveal_override();
@@ -1425,6 +1425,9 @@ impl TuiApp {
                         panel.scroll(delta);
                         return;
                     }
+                    if self.plan_dialog_mouse(false, column, row, Some(delta)) {
+                        return;
+                    }
                     if self.approval_body_hit_at(column, row).is_some() {
                         self.scroll_approval_body_by_mouse(delta);
                         return;
@@ -1441,6 +1444,9 @@ impl TuiApp {
                 }
                 VisibleModalDialog::CompletionResult => {
                     self.clear_transient_overlays();
+                    if self.plan_dialog_mouse(true, column, row, Some(delta)) {
+                        return;
+                    }
                     if self.scroll_completion_result_dialog_by_mouse(column, row, delta) {
                         return;
                     }

@@ -148,33 +148,6 @@ fn planned_values(s: &ModelSelection) -> ([String; 3], bool) {
     }
     (fields, conditional)
 }
-fn planned(s: &ModelSelection) -> String {
-    let (fields, conditional) = planned_values(s);
-    format!(
-        "{} · Planned{}",
-        fields.join(" / "),
-        if conditional { " · If available" } else { "" }
-    )
-}
-pub(super) fn expectations(current: &[ModelSelection], original: &[ModelSelection]) -> String {
-    let mut lines = vec!["Expected execution".to_owned()];
-    for s in current {
-        lines.push(format!(
-            "{}  {} · {}",
-            title(&s.step),
-            planned(s),
-            profile(s)
-        ));
-        if let Some(old) = original.iter().find(|o| o.step == s.step && *o != s) {
-            lines.push(format!(
-                "Original forecast  {} · {}",
-                planned(old),
-                profile(old)
-            ));
-        }
-    }
-    lines.join("\n")
-}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Forecast(Vec<[String; 5]>);
 

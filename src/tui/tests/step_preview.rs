@@ -72,9 +72,18 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                 for _ in 0..2 {
                     let buffer = render_to_buffer(&mut app, 140, 44);
                     let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
-                    let area = hit.dialog_area;
+                    let upper = app
+                        .pending_completion_result_dialog()
+                        .unwrap()
+                        .plan_reading
+                        .hit
+                        .as_ref();
+                    let area = upper.map_or(hit.dialog_area, |h| h.dialog_area);
                     let x = area.right() - 1 - label.chars().count() as u16;
-                    assert_eq!(buffer_row_text(&buffer, area.y, area.x + 1, 4), "Plan");
+                    assert_eq!(
+                        buffer_row_text(&buffer, hit.dialog_area.y, area.x + 1, 4),
+                        "Plan"
+                    );
                     for (i, ch) in label.chars().enumerate() {
                         let cell = &buffer[(x + i as u16, area.y)];
                         let value = i >= "▸ Difficulty: ".chars().count();
@@ -82,12 +91,17 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                         assert_eq!(cell.fg, if value { expected } else { app.palette.text });
                         assert_eq!(cell.modifier.contains(Modifier::BOLD), value);
                     }
-                    let text = buffer_area_text(&buffer, hit.text_area);
+                    let text = buffer_area_text(&buffer, area);
                     assert_eq!(text.contains("Why this rating?"), expanded);
                     assert_eq!(text.contains("Several subsystems."), expanded);
                 }
                 if expanded {
+                    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+                        .unwrap();
                     for width in [48, 140] {
+                        render_to_text(&mut app, width, 44);
+                        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &logs)
+                            .unwrap();
                         let frame = render_to_text(&mut app, width, 44);
                         assert!(
                             frame.contains(if width == 48 {
@@ -104,23 +118,34 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                             copy.contains("| Implement | Codex | Astra 6.3 | High | Medium |"),
                             "{copy}"
                         );
-                        assert!(!copy.contains("Hidden explanation"));
+                        assert!(!copy.contains("Hidden explanation") && !copy.contains("My plan"));
                     }
+                    app.handle_key(
+                        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
                 }
                 app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
                 app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
                 let copied = take_test_clipboard_text().unwrap();
                 assert!(copied.contains("## My plan"));
-                assert_eq!(
-                    copied.contains("> Several subsystems.\n> Test recovery carefully."),
-                    expanded
-                );
+                assert!(!copied.contains("Several subsystems"));
                 let area = app
-                    .layout
-                    .completion_result_body_hit
-                    .as_ref()
+                    .pending_completion_result_dialog()
                     .unwrap()
-                    .dialog_area;
+                    .plan_reading
+                    .hit
+                    .as_ref()
+                    .map_or(
+                        app.layout
+                            .completion_result_body_hit
+                            .as_ref()
+                            .unwrap()
+                            .dialog_area,
+                        |h| h.dialog_area,
+                    );
                 click_title(&mut app, area, if expanded { "x" } else { &label });
                 assert!(app.dialog_body_selection.is_none());
             }
@@ -171,14 +196,18 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     for _ in 0..2 {
         let text = render_to_text(&mut app, 110, 24);
         assert!(text.contains("Plan Checkpoint 1-"));
-        assert!(text.contains("▸ Difficulty: High"));
-        assert!(!text.contains("Why this rating?"));
+        assert!(text.contains("▾ Difficulty: High"));
+        assert!(text.contains("Why this rating?"));
     }
     key(&mut app, KeyCode::PageDown);
     render_to_text(&mut app, 110, 24);
     let row = approval_body_scroll(&app);
     assert!(row > 0);
-    let passage = format!("Passage {:03}", row + 1);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.pending_user_question_dialog().is_some());
+    assert!(app.plan_approval_feedback.is_none());
+    render_to_text(&mut app, 110, 24);
     let retry = approval_button_hit(&app, ApprovalButton::Retry);
     drop(guard);
     app.handle_mouse_event_with_channels(
@@ -193,7 +222,13 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     .unwrap();
     let guard = crate::tui::guarded_fs::forbid_io();
     key(&mut app, KeyCode::Char('x'));
-    render_to_text(&mut app, 110, 24);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(!render_to_text(&mut app, 110, 24).contains("Why this rating?"));
     app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
     assert!(app.dialog_body_selection.is_some());
     let popup = area(&app);
@@ -203,24 +238,48 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
         let text = render_to_text(&mut app, 110, 24);
         assert!(text.contains("Why this rating?"));
         assert!(text.contains("▾ Difficulty: High"));
-        assert_eq!(approval_body_scroll(&app), 0);
+        assert_eq!(approval_body_scroll(&app), row);
         assert_eq!(app.plan_approval_feedback.as_ref().unwrap().edit.text, "x");
     }
     app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
     app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
     let copied = take_test_clipboard_text().unwrap();
-    assert!(copied.contains("Why this rating?"));
+    assert!(copied.contains("- Passage 001") && !copied.contains("Original forecast"));
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.plan_approval_feedback.is_some());
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    render_to_text(&mut app, 110, 24);
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let copied = take_test_clipboard_text().unwrap();
     assert!(
         copied
             .contains("> Several subsystems.\n> Test recovery carefully.\n\n## Original forecast")
     );
     assert!(copied.contains("| Implement | Codex |"));
-    assert!(copied.contains("- Passage 001"));
-    assert!(copied.contains("Passage 100"));
+    assert!(!copied.contains("Passage"));
+    key(&mut app, KeyCode::Tab);
     key(&mut app, KeyCode::PageDown);
     render_to_text(&mut app, 110, 24);
     let expanded_scroll = approval_body_scroll(&app);
     assert!(expanded_scroll > 0);
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Char('D'));
+    for expanded in [false, true] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert_eq!(
+            render_to_text(&mut app, 110, 24).contains("Why this rating?"),
+            expanded
+        );
+        let edit = &app.plan_approval_feedback.as_ref().unwrap().edit;
+        assert_eq!((edit.text.as_str(), edit.cursor), ("dDx", 2));
+    }
     drop(guard);
 
     // A failed refresh can show a placeholder at a different width for the same attempt.
@@ -238,7 +297,10 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     let guard = crate::tui::guarded_fs::forbid_io();
     assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: High"));
     assert_eq!(approval_body_scroll(&app), expanded_scroll);
-    assert_eq!(app.plan_approval_feedback.as_ref().unwrap().edit.text, "x");
+    assert_eq!(
+        app.plan_approval_feedback.as_ref().unwrap().edit.text,
+        "dDx"
+    );
     key(&mut app, KeyCode::Esc);
     drop(guard);
     let entry = app
@@ -250,19 +312,19 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: High"));
     assert_eq!(approval_body_scroll(&app), expanded_scroll);
     render_to_text(&mut app, 52, 24);
-    let popup = area(&app);
-    click_title(&mut app, popup, "x");
-    let buffer = render_to_buffer(&mut app, 52, 24);
-    let hit = app.layout.approval_body_hit.as_ref().unwrap();
-    let first = buffer_row_text(
-        &buffer,
-        hit.text_area.y,
-        hit.text_area.x,
-        hit.text_area.width,
-    );
-    assert!(first.contains(&passage), "{passage} vs {first}");
-    assert!(hit.scroll > row);
+    key(&mut app, KeyCode::Char('d'));
+    render_to_buffer(&mut app, 52, 24);
+    render_to_buffer(&mut app, 110, 24);
+    assert_eq!(approval_body_scroll(&app), expanded_scroll);
     assert!(app.dialog_body_selection.is_none());
+    assert!(!render_to_text(&mut app, 65, 9).contains("Why this rating?"));
+    key(&mut app, KeyCode::Char('d'));
+    assert!(render_to_text(&mut app, 65, 9).contains("Why this rating?"));
+    assert!(app.layout.approval_button_hits.is_empty());
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    assert!(render_to_text(&mut app, 110, 24).contains("Plan Checkpoint"));
+    assert_eq!(approval_body_scroll(&app), expanded_scroll);
 }
 
 #[test]
@@ -304,7 +366,7 @@ fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
     {
         let _guard = crate::tui::guarded_fs::forbid_io();
         let frame = render_to_text(&mut app, 110, 32);
-        assert!(frame.contains("planned-model"), "{frame}");
+        assert!(!frame.contains("planned-model"), "{frame}");
         app.handle_key(
             KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
             &tx,
@@ -334,7 +396,7 @@ fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
     app.refresh_tasks();
     let frame = render_to_text(&mut app, 110, 32);
     assert!(
-        frame.contains("planned-model") && frame.contains("Configuration unavailable"),
+        !frame.contains("planned-model") && !frame.contains("Configuration unavailable"),
         "{frame}"
     );
     let retry = |app: &mut TuiApp| {
@@ -363,7 +425,7 @@ fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
     fs::write(config, "{}").unwrap();
     app.refresh_tasks();
     let frame = render_to_text(&mut app, 110, 32);
-    assert!(frame.contains("Expected execution") && !frame.contains("planned-model"));
+    assert!(!frame.contains("Expected execution") && !frame.contains("planned-model"));
     retry(&mut app);
     assert!(app.plan_approval_feedback.is_some());
     app.max_active_tasks = 0;
@@ -380,6 +442,101 @@ fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
             .feedback,
         "x"
     );
+}
+
+#[test]
+fn plan_preview_difficulty_focus_scroll_and_compact_resize() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", &numbered_plan_lines(80));
+    run.metadata.step_executions[0].difficulty = Some(PlanClassification::Skipped {
+        warning: "Saved warning.\n".repeat(60),
+    });
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "plan",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let rating = |app: &TuiApp| {
+        app.pending_completion_result_dialog()
+            .unwrap()
+            .plan_reading
+            .hit
+            .clone()
+            .unwrap()
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 100, 30).contains("Difficulty unavailable"));
+    key(&mut app, KeyCode::Char('d'));
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    let upper = rating(&app);
+    let lower = app.layout.completion_result_body_hit.clone().unwrap();
+    assert_eq!(upper.dialog_area.bottom(), lower.dialog_area.y);
+    assert_eq!(upper.dialog_area.width, lower.dialog_area.width);
+    assert!(
+        upper.dialog_area.height * 5 <= (upper.dialog_area.height + lower.dialog_area.height) * 2
+    );
+    assert_eq!(
+        buffer[(lower.dialog_area.x, lower.dialog_area.y)].fg,
+        app.palette.accent
+    );
+    assert!(buffer_area_text(&buffer, upper.text_area).contains("Saved warning"));
+    let (x, y) = (upper.text_area.x, upper.text_area.y);
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, x, y));
+    key(&mut app, KeyCode::Down);
+    render_to_text(&mut app, 100, 30);
+    assert!(rating(&app).scroll > 0);
+    assert_eq!(
+        app.layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        1
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    key(&mut app, KeyCode::End);
+    let buffer = render_to_buffer(&mut app, 100, 30);
+    assert_eq!(
+        buffer[(upper.dialog_area.x, upper.dialog_area.y)].fg,
+        app.palette.accent
+    );
+    assert_eq!(rating(&app).scroll, upper.max_scroll);
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains("Saved warning") && !copied.contains("Original forecast"));
+    key(&mut app, KeyCode::Char('d'));
+    assert!(app.dialog_body_selection.is_none());
+    render_to_text(&mut app, 100, 30);
+    key(&mut app, KeyCode::Char('d'));
+    render_to_text(&mut app, 100, 30);
+    assert_eq!(rating(&app).scroll, upper.max_scroll);
+    assert!(!render_to_text(&mut app, 60, 9).contains("Why this rating?"));
+    key(&mut app, KeyCode::Char('d'));
+    assert!(render_to_text(&mut app, 60, 9).contains("Why this rating?"));
+    assert!(app.layout.completion_result_button_hits.is_empty());
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    assert!(!render_to_text(&mut app, 60, 9).contains("Why this rating?"));
+    assert!(render_to_text(&mut app, 100, 30).contains("Why this rating?"));
+    assert_eq!(rating(&app).scroll, upper.max_scroll);
+    for h in [4, 6, 8] {
+        render_to_text(&mut app, 32, h);
+        key(&mut app, KeyCode::Char('d'));
+        render_to_text(&mut app, 32, h);
+        assert_eq!(rating(&app).dialog_area.height, h);
+        key(&mut app, KeyCode::Esc);
+        render_to_text(&mut app, 32, h);
+        assert!(app.layout.completion_result_body_hit.is_some());
+    }
 }
 
 #[test]
@@ -417,8 +574,7 @@ fn plan_preview_difficulty_is_pinned_and_reopens_collapsed() {
     let area = popup(&app);
     click_title(&mut app, area, "Low");
     assert!(render_to_text(&mut app, 110, 28).contains("Why this rating?"));
-    let area = popup(&app);
-    click_title(&mut app, area, "Low");
+    key(&mut app, KeyCode::Char('D'));
     render_to_text(&mut app, 110, 28);
     assert_eq!(
         app.layout
@@ -473,9 +629,17 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
             let text = render_to_text(&mut app, 140, 44);
             assert!(text.contains("Difficulty: Medium"), "{text}");
         }
-        let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        let popup = app
+            .user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .hit
+            .as_ref()
+            .unwrap()
+            .dialog_area;
         click_title(&mut app, popup, "Medium");
-        assert!(render_to_text(&mut app, 140, 44).contains("Why this rating?"));
+        assert!(!render_to_text(&mut app, 140, 44).contains("Why this rating?"));
     }
     let run = &mut app.recent_tasks[0];
     let now = OffsetDateTime::now_utc();
@@ -496,7 +660,7 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
         text.contains("Difficulty: Low") && text.contains("Revised"),
         "{text}"
     );
-    assert!(!text.contains("Why this rating?"));
+    assert!(text.contains("Why this rating?"));
     for unavailable in [
         None,
         Some(PlanClassification::Pending),
@@ -1319,11 +1483,6 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     request.selection.effort = None;
     request.selection.role = Some(HarnessRole::ImplementHigh);
     request.selection.plan = Some(1);
-    let expected = model_execution::expectations(std::slice::from_ref(&request.selection), &[]);
-    assert!(
-        expected.contains("Neon / High · Planned · If available")
-            && expected.contains("High profile · Difficulty unavailable")
-    );
     request.selection.model = Some("gemini-4-neon-high".into());
     let evidence = request.evidence.as_mut().unwrap();
     evidence.provider = Some(HarnessKind::Antigravity);
@@ -1665,9 +1824,7 @@ fn saved_forecast_across_difficulty_views() {
                     assert!(!frame.contains("Latest attempt"));
                 }
             };
-            render_to_text(&mut app, 120, 44);
-            let area = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
-            click_title(&mut app, area, &label);
+
             check(&mut app);
             for standalone in [false, true] {
                 let mut app = test_app(root.clone());

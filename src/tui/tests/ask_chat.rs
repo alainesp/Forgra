@@ -19,7 +19,12 @@ fn indexed_transcript_ask_partial_replies_reach_earlier_sections_and_failed_tail
         format!(
             "{}{}{}",
             event("first"),
-            event("middle").repeat(256),
+            encoded_transcript(&TranscriptEvent::tool_output(
+                Some("warning".into()),
+                None,
+                "middle",
+            ))
+            .repeat(256),
             event("last")
         ),
     )
@@ -62,7 +67,7 @@ fn indexed_transcript_ask_partial_replies_reach_earlier_sections_and_failed_tail
 }
 
 #[test]
-fn indexed_transcript_ask_streamed_answer_spans_sections() {
+fn indexed_transcript_ask_streamed_answer_stays_together() {
     let (_temp, root) = temp_root();
     let (id, dir) = write_completed_ask_task(&root, "ask", "Original", "Unique answer");
     let row = |s: &str| encode_transcript_event(&TranscriptEvent::agent(s)).unwrap();
@@ -82,7 +87,251 @@ fn indexed_transcript_ask_streamed_answer_spans_sections() {
     let (_, source) =
         crate::tui::ask_chat::indexed_ask_history(&root, &record, &Default::default(), false)
             .unwrap();
-    assert_eq!(source.events, [TranscriptEvent::agent("answer")]);
+    assert!(source.page_counts.is_empty());
+    assert_eq!(source.events.last().unwrap().body().trim(), "Unique answer");
+    assert_eq!(source.events[1].body(), "x".repeat(255));
+}
+
+#[test]
+fn indexed_transcript_ask_oversized_original_deduplicates_across_parts() {
+    let (_temp, root) = temp_root();
+    let answer = "opening ".to_owned() + &"abc ".repeat(33_000) + "ending";
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", &answer);
+    let mut log = String::new();
+    for chunk in answer.as_bytes().chunks(211) {
+        log.push_str(&encoded_transcript(&TranscriptEvent::agent(
+            std::str::from_utf8(chunk).unwrap(),
+        )));
+    }
+    fs::write(dir.join("01-ask/transcript.md"), log).unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let record = app.focused_ask().unwrap().load(&root).unwrap().unwrap();
+    let mut folds = TranscriptFoldState::default();
+    let mut joined = String::new();
+    let (_, tail) =
+        crate::tui::ask_chat::indexed_ask_history(&root, &record, &folds, false).unwrap();
+    let reads = || {
+        tail.indexes[0]
+            .body_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let limit = answer.len() - 128 * 1024 + 1024;
+    assert!(reads() <= limit, "{} bytes read", reads());
+    let before = reads();
+    let _ = crate::tui::ask_chat::indexed_ask_history(&root, &record, &folds, false).unwrap();
+    assert_eq!(reads(), before);
+    for section in 0..3 {
+        folds.section = Some(section);
+        let (_, source) =
+            crate::tui::ask_chat::indexed_ask_history(&root, &record, &folds, false).unwrap();
+        assert_eq!(source.page_counts[&usize::MAX], 3);
+        assert!(source.answer_part.is_some());
+        assert_eq!(
+            native_prompt_text(&source.events[0]).is_some(),
+            section == 0
+        );
+        for event in source.events {
+            if native_prompt_text(&event).is_none() {
+                joined.push_str(event.body());
+            }
+        }
+    }
+    assert_eq!(joined, answer);
+    let (_, copied) =
+        crate::tui::ask_chat::indexed_ask_history(&root, &record, &folds, true).unwrap();
+    assert!(copied.answer_part.is_none());
+    assert_eq!(copied.events.last().unwrap().body().trim(), answer);
+}
+
+#[test]
+fn indexed_transcript_ask_final_part_uses_lookback_and_preserves_fallback() {
+    let (_temp, root) = temp_root();
+    let answer = "a".repeat(128 * 1024);
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", &answer);
+    fs::write(dir.join("01-ask/output.md"), format!("{answer}\r\n")).unwrap();
+    let path = dir.join("01-ask/transcript.md");
+    fs::write(&path, encoded_transcript(&TranscriptEvent::agent(&answer))).unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let record = app.focused_ask().unwrap().load(&root).unwrap().unwrap();
+    let other = "b".repeat(answer.len());
+    for (body, tail, fallback) in [(&answer, "\n", false), (&other, "a", true)] {
+        let text = format!("{body}{tail}");
+        fs::write(&path, encoded_transcript(&TranscriptEvent::agent(text))).unwrap();
+        let (_, source) =
+            crate::tui::ask_chat::indexed_ask_history(&root, &record, &Default::default(), false)
+                .unwrap();
+        assert_eq!(source.events[0].body(), tail);
+        assert_eq!(source.events.len(), 1 + usize::from(fallback));
+        if fallback {
+            assert_eq!(source.events[1].body().trim(), answer);
+        }
+    }
+}
+
+#[test]
+fn indexed_transcript_continue_keeps_three_streamed_tables_and_follows_tail() {
+    let (_temp, root) = temp_root();
+    let fixtures = [
+        ("OriginalWord", 350, 11_659),
+        ("FirstWord", 455, 1_972),
+        ("SecondWord", 757, 3_010),
+    ];
+    let answer = |word: &str, size: usize| {
+        let header = format!("{word}\n\n|Column|Value|\n|---|---|\n|a|42|\n\n");
+        let tail = format!("\n\nEnd-{size}");
+        let n = size - header.len() - tail.len();
+        header + &"padding ".repeat(n.div_ceil(8))[..n] + &tail
+    };
+    let stream = |word: &str, count: usize, size: usize| {
+        let text = answer(word, size);
+        let command = |method: &str| {
+            encoded_transcript(
+                &TranscriptEvent::tool_output(
+                    Some(method.into()),
+                    Some("command".into()),
+                    "hidden",
+                )
+                .with_item_id(Some(word.into())),
+            )
+        };
+        let mut log = command("item/started");
+        for i in 0..count {
+            let chunk = &text[i * size / count..(i + 1) * size / count];
+            log.push_str(&encoded_transcript(&TranscriptEvent::agent(chunk)));
+            if i % 7 == 0 {
+                log.push_str(&command("item/commandExecution/outputDelta"));
+            }
+        }
+        log
+    };
+    let (word, count, size) = fixtures[0];
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", &answer(word, size));
+    fs::write(dir.join("01-ask/transcript.md"), stream(word, count, size)).unwrap();
+    let mut setup = test_app(root.clone());
+    setup.continue_ask(id);
+    let key = setup.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    for &(word, count, size) in &fixtures[1..] {
+        let index = record.push_running_turn(None, None);
+        record
+            .ask
+            .as_mut()
+            .unwrap()
+            .launches
+            .insert(index, codex_launch_options("Next"));
+        fs::write(
+            ask_turn_paths(&key.dir(&root), index).markdown,
+            stream(word, count, size),
+        )
+        .unwrap();
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+    }
+    save_interactive_session(&root, &record).unwrap();
+    drop(setup);
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    app.continue_ask(id);
+    let tab = app.active_tab_id().unwrap();
+    let message = loop {
+        let message = rx.blocking_recv().unwrap();
+        if matches!(message, TuiMessage::ChatHistory(..)) {
+            break message;
+        }
+        app.handle_tui_message(message);
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for width in [120, 120, 110] {
+        assert!(render_to_text(&mut app, width, 24).contains("Loading transcript"));
+    }
+    app.handle_tui_message(message);
+    let tail = render_to_text(&mut app, 120, 24);
+    assert!(tail.contains("End-3010"), "{tail}");
+    let chat = codex_session_tab_ref(&app, tab);
+    assert!(chat.follow_tail && chat.scroll > 0);
+    let history = &chat.history.as_ref().unwrap().1;
+    assert!(history.page_counts.is_empty());
+    let joined = history
+        .events
+        .iter()
+        .map(TranscriptEvent::body)
+        .collect::<String>();
+    for (word, _, size) in fixtures {
+        assert_eq!(joined.matches(&answer(word, size)).count(), 1);
+    }
+    app.scroll_codex_session_by_id(tab, -100_000);
+    let all = render_to_text(&mut app, 120, 400);
+    for (word, _, _) in fixtures {
+        assert_eq!(all.matches(word).count(), 1, "{word}");
+    }
+    assert_eq!(all.matches("| a      | 42    |").count(), 3);
+    assert!(!all.contains("Answer part"));
+    assert!(codex_session_tab_ref(&app, tab).history_request.is_none());
+}
+
+#[test]
+fn indexed_transcript_ask_combines_only_within_all_three_limits() {
+    let (_temp, root) = temp_root();
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", "A");
+    fs::write(
+        dir.join("01-ask/transcript.md"),
+        encoded_transcript(&TranscriptEvent::agent("A")),
+    )
+    .unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let key = app.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    let index = record.push_running_turn(None, None);
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    let path = ask_turn_paths(&key.dir(&root), index).markdown;
+    let load = |record: &InteractiveSessionRecord, folds: &TranscriptFoldState| {
+        crate::tui::ask_chat::indexed_ask_history(&root, record, folds, false)
+            .unwrap()
+            .1
+    };
+    let notice = encoded_transcript(&TranscriptEvent::tool_output(
+        Some("warning".into()),
+        None,
+        "x",
+    ));
+    for (log, combined) in [
+        (notice.repeat(255), true),
+        (notice.repeat(256), false),
+        (
+            encoded_transcript(&TranscriptEvent::agent("x".repeat(131071))),
+            true,
+        ),
+        (
+            encoded_transcript(&TranscriptEvent::agent("x".repeat(131072))),
+            false,
+        ),
+    ] {
+        fs::write(&path, log).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let last = load(&record, &folds);
+        assert_eq!(last.page_counts.is_empty(), combined);
+        if !combined {
+            assert_eq!(last.page_counts[&usize::MAX], 2);
+            assert!(folds.change_page(&[], &[], &last.page_counts, 1, 0..1, -1));
+            let first = load(&record, &folds);
+            assert_eq!(first.events.last().unwrap().body().trim(), "A");
+            assert!(folds.change_page(&[], &[], &first.page_counts, 1, 0..1, 1));
+            assert_eq!(load(&record, &folds).events, last.events);
+        }
+    }
+    fs::write(path, &notice).unwrap();
+    for logs in 3..=17 {
+        let index = record.push_running_turn(None, None);
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        fs::write(ask_turn_paths(&key.dir(&root), index).markdown, &notice).unwrap();
+        if logs >= 16 {
+            let source = load(&record, &Default::default());
+            assert_eq!(source.page_counts.is_empty(), logs == 16);
+        }
+    }
 }
 
 #[test]

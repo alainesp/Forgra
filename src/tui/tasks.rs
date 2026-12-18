@@ -619,6 +619,7 @@ impl TuiApp {
             self.task_artifact_preview_cache.insert(
                 tab_id,
                 TaskArtifactPreviewCache {
+                    answer_part: render.answer_part,
                     call_rows: render.calls,
                     key,
                     text,
@@ -1222,6 +1223,14 @@ impl TuiApp {
                 frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
             }
             (TaskOutputEntry::LiveTranscript { .. }, Some(task_key)) => {
+                if let Some(part) = self
+                    .active_tasks
+                    .get(&task_key)
+                    .and_then(|active| active.semantic_transcript.history.as_ref())
+                    .and_then(|history| history.answer_part)
+                {
+                    part.render(frame, area, self.palette);
+                }
                 self.render_active_task_transcript(
                     frame,
                     inner,
@@ -1323,6 +1332,9 @@ impl TuiApp {
                     content_scroll.min(max_scroll)
                 };
                 let preview = self.task_artifact_preview_cache.get(&tab_id).unwrap();
+                if let Some(part) = preview.answer_part {
+                    part.render(frame, area, self.palette);
+                }
                 let mut text =
                     artifact_preview_viewport_text(&preview.text, content_scroll, inner.height);
                 let headers = &preview.semantic_header_lines;

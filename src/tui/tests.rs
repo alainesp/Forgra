@@ -20775,7 +20775,11 @@ fn indexed_transcript_steering_uses_turn_relative_positions() {
         position: 256,
     });
     let prompt = codex_session_prompt_marker_event(1, "start").unwrap();
-    let filler = encoded_transcript(&TranscriptEvent::agent("x"));
+    let filler = encoded_transcript(&TranscriptEvent::tool_output(
+        Some("warning".into()),
+        None,
+        "x",
+    ));
     fs::write(
         &path,
         format!(
@@ -20801,6 +20805,223 @@ fn indexed_transcript_steering_uses_turn_relative_positions() {
             assert_eq!(source.events[2].body(), "b");
         }
     }
+}
+
+#[test]
+fn indexed_transcript_steering_splits_original_and_sanitized_spans_in_order() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "test".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.push_running_turn(None, None);
+    record.turns[0].turn_generation = Some(1);
+    for prefix in ["".to_owned(), "x".repeat(128 * 1024)] {
+        for (middle, expected) in [("cd", "cd"), ("cd\r\n", "cd\n"), ("\u{7}cd", "cd")] {
+            let events = [
+                codex_session_prompt_marker_event(1, "start").unwrap(),
+                TranscriptEvent::agent(format!("{prefix}ab")),
+                TranscriptEvent::agent(middle),
+                TranscriptEvent::agent("ef"),
+            ];
+            fs::write(
+                &path,
+                events.iter().map(encoded_transcript).collect::<String>(),
+            )
+            .unwrap();
+            record.turns[0].steering = [2, 2 + middle.len()]
+                .map(|position| SteeringSubmission {
+                    id: uuid::Uuid::new_v4(),
+                    status: crate::acp::Delivery::Accepted,
+                    launch: codex_launch_options("edit"),
+                    original: "edit".into(),
+                    fallback_turn: None,
+                    queued_before: 0,
+                    position: prefix.len() + position,
+                })
+                .into();
+            let mut source = super::tasks::indexed_history(&path, &Default::default(), false, None)
+                .unwrap()
+                .unwrap();
+            super::tasks::restore_preview_steering(&mut source, &record);
+            let parts = &source.events[usize::from(prefix.is_empty())..];
+            assert_eq!(parts.len(), 5, "{parts:?}");
+            assert_eq!(parts[0].body(), "ab");
+            assert!(is_steering_event(&parts[1]));
+            assert_eq!(parts[2].body(), expected);
+            assert!(is_steering_event(&parts[3]));
+            assert_eq!(parts[4].body(), "ef");
+        }
+    }
+}
+
+#[test]
+fn indexed_transcript_steering_uses_actual_part_edges_and_empty_records() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "test".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.push_running_turn(None, None);
+    record.turns[0].turn_generation = Some(1);
+    let head = "a".repeat(65_000) + "\n";
+    let events = [
+        codex_session_prompt_marker_event(1, "start").unwrap(),
+        TranscriptEvent::agent(&head),
+        TranscriptEvent::agent(""),
+        TranscriptEvent::agent("ab"),
+        TranscriptEvent::agent("c".repeat(70_000)),
+    ];
+    fs::write(
+        &path,
+        events.iter().map(encoded_transcript).collect::<String>(),
+    )
+    .unwrap();
+    record.turns[0].steering.push(SteeringSubmission {
+        id: uuid::Uuid::new_v4(),
+        status: crate::acp::Delivery::Accepted,
+        launch: codex_launch_options("edit"),
+        original: "edit".into(),
+        fallback_turn: None,
+        queued_before: 0,
+        position: head.len() + 2,
+    });
+    let mut folds = TranscriptFoldState::default();
+    for section in 0..4 {
+        folds.section = Some(section);
+        let mut source = super::tasks::indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        super::tasks::restore_preview_steering(&mut source, &record);
+        if section == 2 {
+            assert_eq!(source.preceding_bytes, head.len());
+            assert_eq!(source.events[0].body(), "a");
+            assert!(is_steering_event(&source.events[1]));
+            assert!(source.events[2].body().starts_with("bc"));
+        } else {
+            assert!(!source.events.iter().any(is_steering_event));
+        }
+    }
+}
+
+#[test]
+fn indexed_transcript_chat_parts_stay_out_of_selectable_text() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    fs::write(
+        &path,
+        encoded_transcript(&TranscriptEvent::agent("x".repeat(131_072) + "tail")),
+    )
+    .unwrap();
+    let history = super::tasks::indexed_history(&path, &Default::default(), false, None)
+        .unwrap()
+        .unwrap();
+    for harness in [InteractiveHarness::Codex, InteractiveHarness::Antigravity] {
+        let mut app = test_app(root.clone());
+        clear_startup_tab(&mut app);
+        let mut chat = codex_session_stub("parts");
+        chat.harness = harness;
+        chat.history = Some((1, history.clone()));
+        let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+        app.activate_tab_by_id(id);
+        let _guard = super::guarded_fs::forbid_io();
+        for width in [100, 100, 90] {
+            let text = render_to_text(&mut app, width, 24);
+            assert!(text.contains("Answer part 3 of 3"), "{text}");
+            let body = &codex_session_tab_ref(&app, id)
+                .render_cache
+                .as_ref()
+                .unwrap()
+                .body;
+            let (anchor, focus) = body.select_all_positions().unwrap();
+            assert_eq!(
+                body.selected_text(super::SelectableTextRange { anchor, focus })
+                    .unwrap(),
+                "tail"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_transcript_published_part_stays_on_the_border_during_resize_and_loading() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    fs::write(
+        &path,
+        encoded_transcript(&TranscriptEvent::agent("x".repeat(131_072) + "tail")),
+    )
+    .unwrap();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    let id = app.push_tab(MainTabKind::File(read_only_file_tab(
+        &root,
+        path.clone(),
+        0,
+        0,
+    )));
+    app.activate_tab_by_id(id);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let render = |app: &mut TuiApp, width| {
+        let _guard = super::guarded_fs::forbid_io();
+        render_to_text(app, width, 24)
+    };
+    let publish = |app: &mut TuiApp, rx: &mut mpsc::UnboundedReceiver<TuiMessage>| {
+        loop {
+            let message = rx.blocking_recv().unwrap();
+            let loaded = matches!(message, TuiMessage::TranscriptLoaded(..));
+            app.handle_tui_message(message);
+            if loaded {
+                break;
+            }
+        }
+    };
+    assert!(render(&mut app, 120).contains("Loading transcript"));
+    assert!(!render(&mut app, 100).contains("Answer part"));
+    publish(&mut app, &mut rx);
+    for width in [100, 100, 120] {
+        let text = render(&mut app, width);
+        assert!(text.contains("Answer part 3 of 3"), "{text}");
+        assert!(text.contains("tail"));
+        assert!(
+            !app.task_artifact_preview_cache[&id]
+                .text
+                .to_string()
+                .contains("Answer part")
+        );
+    }
+    let part = app.task_artifact_preview_cache[&id].answer_part.unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        terminal
+            .draw(|frame| part.render(frame, frame.area(), ThemePalette::default()))
+            .unwrap();
+    }
+    assert!(buffer_row_text(terminal.backend().buffer(), 3, 0, 10).contains("3/3"));
+    app.task_artifact_views
+        .get_mut(&id)
+        .unwrap()
+        .get_mut(&path)
+        .unwrap()
+        .folds
+        .section = Some(1);
+    assert!(render(&mut app, 120).contains("Answer part 3 of 3"));
+    publish(&mut app, &mut rx);
+    assert!(render(&mut app, 120).contains("Answer part 2 of 3"));
 }
 
 #[test]
@@ -60384,15 +60605,20 @@ async fn steering_correlates_reversed_replies_and_orders_the_fallback() {
     assert_eq!(live, replay);
     let rendered = fully_expanded_semantic_transcript_text(&live);
     assert!(rendered.contains("> Queued - hold-first"), "{rendered}");
-    assert!(rendered.contains("↪ second\n↪ line"), "{rendered}");
+    assert!(rendered.contains("↪ second\nline"), "{rendered}");
     {
         let _guard = super::guarded_fs::forbid_io();
         for (mode, marker) in [(IconMode::Ascii, "->"), (IconMode::Unicode, "↪")] {
             app.icon_mode = mode;
             for _ in 0..2 {
-                let screen = buffer_to_text(&render_to_buffer(&mut app, 120, 60));
-                assert!(screen.contains(&format!("{marker} second")), "{screen}");
-                assert!(screen.contains(&format!("{marker} line")), "{screen}");
+                let buffer = render_to_buffer(&mut app, 120, 60);
+                let (x, y) = buffer_fragment_position(&buffer, &format!("{marker} second"), marker);
+                let padding = " ".repeat(UnicodeWidthStr::width(marker) + 1);
+                let expected = format!("{padding}line");
+                assert_eq!(
+                    buffer_row_text(&buffer, y + 1, x, expected.len() as u16),
+                    expected
+                );
             }
         }
     }

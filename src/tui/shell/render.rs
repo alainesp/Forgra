@@ -1219,6 +1219,9 @@ impl TuiApp {
                     )),
                     area,
                 );
+                if let Some(part) = preview.answer_part {
+                    part.render(frame, area, palette);
+                }
                 self.push_transcript_fold_hits(inner, tab_id, scroll, &headers);
                 return;
             }

@@ -452,10 +452,10 @@ impl InteractiveSessionTurnRecord {
     pub(in crate::tui) fn section_steering(
         &self,
         before: usize,
-        lengths: &[usize],
+        lengths: &[tasks::SteeringSpan],
         continues: bool,
     ) -> Self {
-        let end = before + lengths.iter().sum::<usize>();
+        let end = before + lengths.iter().map(|s| s.len).sum::<usize>();
         let mut turn = self.clone();
         turn.steering.retain_mut(|item| {
             if item.position < before || (continues && item.position >= end) {
@@ -471,32 +471,44 @@ impl InteractiveSessionTurnRecord {
         &self,
         events: &mut Vec<TranscriptEvent>,
         start: usize,
-        lengths: &[usize],
+        lengths: &[tasks::SteeringSpan],
         render: impl Fn(&SteeringSubmission) -> Option<TranscriptEvent>,
     ) {
+        // Resolve every offset against the original events. Splitting a body
+        // for a later correction would invalidate its span for earlier ones.
+        let mut insertions = Vec::new();
         for item in self.steering.iter().rev() {
             let Some(event) = render(item) else {
                 continue;
             };
             let mut at = start;
+            let mut cut = None;
             let mut remaining = item.position;
             while remaining > 0 && at < events.len() && native_prompt_text(&events[at]).is_none() {
-                let len = lengths
-                    .get(at)
-                    .copied()
-                    .unwrap_or_else(|| events[at].body().len().max(1));
+                let span = lengths.get(at);
+                let len = span.map_or_else(|| events[at].body().len().max(1), |s| s.len);
                 if remaining < len {
-                    if len != events[at].body().len().max(1) {
+                    let split = span.map_or(remaining, |s| s.text_offset(remaining));
+                    let visible = span.map_or(len, |s| s.text_offset(len));
+                    if visible != events[at].body().len() || split == visible {
                         at += 1;
-                    } else if events[at].body().is_char_boundary(remaining) {
-                        let mut tail = events[at].clone();
-                        *tail.body_mut() = events[at].body_mut().split_off(remaining);
-                        events.insert(at + 1, tail);
-                        at += 1;
+                    } else if split != 0 && events[at].body().is_char_boundary(split) {
+                        cut = Some(split);
                     }
                     break;
                 }
                 remaining -= len;
+                at += 1;
+            }
+            insertions.push((at, cut, event));
+        }
+        for (mut at, cut, event) in insertions {
+            if let Some(split) = cut {
+                if split < events[at].body().len() {
+                    let mut tail = events[at].clone();
+                    *tail.body_mut() = events[at].body_mut().split_off(split);
+                    events.insert(at + 1, tail);
+                }
                 at += 1;
             }
             events.insert(at, event);
@@ -512,7 +524,7 @@ impl InteractiveSessionRecord {
     pub(in crate::tui) fn replay_indexed_steering(
         &self,
         events: &mut Vec<TranscriptEvent>,
-        lengths: &[usize],
+        lengths: &[tasks::SteeringSpan],
         preceding_prompt: Option<&str>,
         preceding_bytes: usize,
         continues: bool,

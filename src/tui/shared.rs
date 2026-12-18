@@ -46,6 +46,13 @@ pub(in crate::tui) fn normalize_single_line_paste(text: &str) -> String {
 }
 
 pub(in crate::tui) fn sanitize_plain_text(text: &str) -> String {
+    sanitize_plain_text_with_skips(text, |_| {})
+}
+
+pub(in crate::tui) fn sanitize_plain_text_with_skips(
+    text: &str,
+    mut skip: impl FnMut(std::ops::Range<usize>),
+) -> String {
     let mut sanitized = String::with_capacity(text.len());
     let mut index = 0;
 
@@ -57,6 +64,7 @@ pub(in crate::tui) fn sanitize_plain_text(text: &str) -> String {
             .expect("index always points at a character boundary");
 
         if let Some(len) = terminal_control_sequence_len(rest) {
+            skip(index..index + len);
             index += len;
             continue;
         }
@@ -65,6 +73,7 @@ pub(in crate::tui) fn sanitize_plain_text(text: &str) -> String {
             '\r' => {
                 index += ch.len_utf8();
                 if text[index..].starts_with('\n') {
+                    skip(index..index + 1);
                     index += '\n'.len_utf8();
                 }
                 sanitized.push('\n');
@@ -74,6 +83,7 @@ pub(in crate::tui) fn sanitize_plain_text(text: &str) -> String {
                 index += ch.len_utf8();
             }
             ch if ch.is_control() => {
+                skip(index..index + ch.len_utf8());
                 index += ch.len_utf8();
             }
             ch => {

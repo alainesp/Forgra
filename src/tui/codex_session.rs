@@ -1755,6 +1755,12 @@ impl TuiApp {
             Paragraph::new("").block(block).style(palette.text),
             session_area,
         );
+        if let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|tab| &tab.kind)
+            && let Some((_, history)) = &tab.history
+            && let Some(part) = history.answer_part
+        {
+            part.render(frame, session_area, palette);
+        }
         render_selectable_text_body(frame, inner, &body, scroll, selection_range, palette);
         if inner.height > 1
             && let Some(row) = body.pinned_call_row(scroll)
@@ -3935,7 +3941,7 @@ async fn handle_codex_session_server_request(
     Ok(())
 }
 
-const PLAN_STREAM: &str = "forgra/codex-session-plan";
+pub(super) const PLAN_STREAM: &str = "forgra/codex-session-plan";
 
 // Keep deltas identifiable in the append-only transcript. A revised completion
 // supersedes just this turn's earlier plan, never adjacent assistant messages.

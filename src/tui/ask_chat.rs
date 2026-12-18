@@ -248,6 +248,7 @@ pub(super) fn bounded_ask_history(
     }
     let mut files = BTreeMap::new();
     let mut sections = Vec::new();
+    let mut totals = tasks::TranscriptTotals::default();
     for (turn, path) in paths {
         let mut count = 1;
         if path.try_exists()? {
@@ -260,6 +261,7 @@ pub(super) fn bounded_ask_history(
             if !copying && size > 0 {
                 let index = tasks::IndexedFile::open(&file, &path, size)?;
                 count = index.section_count();
+                totals.include(index.totals());
                 combined.indexes.push(index);
             }
             files.insert(path, (size, offset));
@@ -270,7 +272,7 @@ pub(super) fn bounded_ask_history(
         sections.extend((0..count).map(|section| (turn, section, count)));
     }
     let mut local = folds.clone();
-    let selected = if !copying && (sections.len() > 16 || sections.iter().any(|s| s.2 > 1)) {
+    let selected = if !copying && (sections.len() > 16 || !totals.fits()) {
         let last = sections.len() - 1;
         let (turn, section, count) = sections[folds.section.unwrap_or(last).min(last)];
         local.section = Some(section);
@@ -281,12 +283,8 @@ pub(super) fn bounded_ask_history(
     };
     let first = selected.is_none_or(|(_, section, _)| section == 0);
     let last = selected.is_none_or(|(_, section, count)| section + 1 == count);
-    let streamed = matches!(selected, Some((None, _, count)) if count > 1)
-        && last
-        && combined.indexes[0].streamed_answer(
-            &store.execution(key.sequence)?.transcript_path(),
-            &key.answer(&store)?,
-        )?;
+    let paged_original = matches!(selected, Some((None, _, count)) if count > 1)
+        .then(|| combined.indexes[0].as_ref());
     let before = std::cell::Cell::new(0);
     let mut remaining = 16 * 1024 * 1024usize;
     let mut tools = Vec::new();
@@ -313,12 +311,13 @@ pub(super) fn bounded_ask_history(
                     .context("transcript copy exceeds 16 MiB")?;
             }
         }
+        combined.answer_part = source.answer_part;
         before.set(source.preceding_bytes);
         *lengths.borrow_mut() = source
             .events
             .iter()
-            .zip(&source.body_lengths)
-            .filter_map(|(e, &n)| native_prompt_text(e).is_none().then_some(n))
+            .zip(source.body_lengths)
+            .filter_map(|(e, n)| native_prompt_text(e).is_none().then_some(n))
             .collect();
         tools.extend(
             source
@@ -342,8 +341,8 @@ pub(super) fn bounded_ask_history(
             &store,
             &metadata,
             &mut read,
-            first,
-            last && !streamed,
+            (first, last),
+            paged_original,
         )?;
     }
     if let Some((Some(index), _, _)) = selected {
@@ -377,16 +376,37 @@ pub(super) fn bounded_ask_history(
     Ok((offset as u64, combined))
 }
 
+// A final answer part already contains the streamed tail. Compare just its
+// overlap with the saved Markdown, allowing commentary before the answer.
+fn matches_answer_tail(path: &Utf8Path, message_bytes: usize, tail: &[u8]) -> Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let size = usize::try_from(file.metadata()?.len())?;
+    let trimmed = tail.trim_ascii_end();
+    let message_bytes = message_bytes - (tail.len() - trimmed.len());
+    // Leave room for a final CRLF in an existing Markdown file without
+    // reducing the amount of streamed text available for comparison.
+    let start = size.saturating_sub(trimmed.len() + 2);
+    file.seek(SeekFrom::Start(start as u64))?;
+    let mut bytes = vec![0; size - start];
+    file.read_exact(&mut bytes)?;
+    let saved = bytes.trim_ascii_end();
+    let overlap = saved.len().min(trimmed.len());
+    if start + saved.len() > message_bytes || overlap == 0 {
+        return Ok(false);
+    }
+    Ok(trimmed.ends_with(&saved[saved.len() - overlap..]))
+}
+
 fn replay_original(
     base: &Utf8Path,
     key: AskKey,
     store: &ArtifactStore,
     metadata: &TaskMetadata,
     read: &mut impl FnMut(&Utf8Path) -> Result<Vec<TranscriptEvent>>,
-    include_prompt: bool,
-    include_answer: bool,
+    (include_prompt, include_answer): (bool, bool),
+    paged: Option<&tasks::IndexedFile>,
 ) -> Result<Vec<TranscriptEvent>> {
-    let answer = key.answer(store)?;
     let count = metadata
         .input
         .as_ref()
@@ -415,10 +435,27 @@ fn replay_original(
     if !include_prompt {
         result.clear();
     }
-    let mut activity = read(&store.execution(key.sequence)?.transcript_path())?;
+    let execution = store.execution(key.sequence)?;
+    let mut activity = read(&execution.transcript_path())?;
+    let answer = if !include_answer {
+        None
+    } else if let Some((size, tail)) = paged.and_then(tasks::IndexedFile::final_answer_tail) {
+        let path = execution.output_path(StepArtifactFormat::Markdown);
+        (!matches_answer_tail(&path, size, tail)?)
+            .then(|| key.answer(store))
+            .transpose()?
+    } else {
+        let answer = key.answer(store)?;
+        let streamed = if let Some(index) = paged {
+            index.streamed_answer(&execution.transcript_path(), &answer)?
+        } else {
+            false
+        };
+        (!streamed).then_some(answer)
+    };
     let mut keep_streamed_answer = false;
     // The last agent message can contain both commentary and the streamed answer.
-    if include_answer
+    if let Some(answer) = &answer
         && let Some(index) = activity
             .iter()
             .rposition(|event| matches!(event, TranscriptEvent::Agent { .. }))
@@ -458,7 +495,9 @@ fn replay_original(
             .into_iter()
             .filter(|e| native_prompt_text(e).is_none()),
     );
-    if include_answer && !keep_streamed_answer {
+    if let Some(answer) = answer
+        && !keep_streamed_answer
+    {
         result.push(TranscriptEvent::agent(format!("\n\n{answer}")));
     }
     Ok(result)
@@ -475,7 +514,7 @@ fn replay_replies(
     record: &InteractiveSessionRecord,
     dir: &Utf8Path,
     read: &mut impl FnMut(&Utf8Path) -> Result<Vec<TranscriptEvent>>,
-    lengths: &std::cell::RefCell<Vec<usize>>,
+    lengths: &std::cell::RefCell<Vec<tasks::SteeringSpan>>,
     (first, last, before): (bool, bool, &std::cell::Cell<usize>),
 ) -> Result<Vec<TranscriptEvent>> {
     let ask = record.ask.as_ref().context("Missing Ask link")?;
@@ -714,7 +753,15 @@ impl TuiApp {
         let original = if background {
             Vec::new()
         } else {
-            replay_original(base, key, &store, &metadata, &mut events, true, true)?
+            replay_original(
+                base,
+                key,
+                &store,
+                &metadata,
+                &mut events,
+                (true, true),
+                None,
+            )?
         };
         let saved = key.load(base)?;
         let summary = key.invocation(&store, &metadata)?;

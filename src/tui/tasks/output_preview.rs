@@ -1,5 +1,23 @@
 use super::*;
 
+impl AnswerPart {
+    pub(in crate::tui) fn render(self, frame: &mut Frame<'_>, area: Rect, palette: ThemePalette) {
+        if area.height < 2 {
+            return;
+        }
+        let available = usize::from(area.width.saturating_sub(2));
+        let mut label = format!(" Answer part {} of {} ", self.number, self.count);
+        if label.len() > available {
+            label = format!("{}/{}", self.number, self.count);
+        }
+        if label.len() <= available {
+            let width = label.len() as u16;
+            let border = Rect::new(area.right() - 1 - width, area.bottom() - 1, width, 1);
+            frame.render_widget(Span::styled(label, palette.muted_style()), border);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::tui) struct TaskArtifactView {
     pub(super) retry_after: Option<std::time::Instant>,
@@ -82,6 +100,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct TaskArtifactPreviewCache {
+    pub(in crate::tui) answer_part: Option<AnswerPart>,
     pub(in crate::tui) call_rows: Vec<std::ops::Range<usize>>,
     pub(in crate::tui) key: TaskArtifactPreviewCacheKey,
     pub(in crate::tui) text: Text<'static>,
@@ -92,6 +111,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
+    pub(super) answer_part: Option<AnswerPart>,
     pub(super) calls: Vec<std::ops::Range<usize>>,
     pub(super) messages: Vec<UserMessage>,
     pub(in crate::tui::tasks) text: Text<'static>,
@@ -186,6 +206,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
 ) -> ArtifactPreviewRender {
     fn plain(text: Text<'static>) -> ArtifactPreviewRender {
         ArtifactPreviewRender {
+            answer_part: None,
             text,
             calls: Vec::new(),
             messages: Vec::new(),
@@ -230,6 +251,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {
+                answer_part: semantic.answer_part,
                 calls: rendered.call_lines,
                 messages: rendered.messages,
                 text: rendered.text,
@@ -311,6 +333,7 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     });
     assert!(record.needs_transcript_replay());
     let mut source = SemanticTranscriptSource {
+        answer_part: None,
         preceding_prompt: None,
         preceding_bytes: 0,
         continues: false,
@@ -348,7 +371,8 @@ pub(in crate::tui) fn restore_preview_steering(
         .events
         .iter()
         .zip(&source.body_lengths)
-        .filter_map(|(e, &n)| (!is_steering_event(e)).then_some(n))
+        .filter(|(e, _)| !is_steering_event(e))
+        .map(|(_, n)| n.clone())
         .collect::<Vec<_>>();
     source.events.retain(|event| !is_steering_event(event));
     record.replay_indexed_steering(

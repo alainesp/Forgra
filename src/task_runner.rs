@@ -3211,6 +3211,7 @@ impl TaskRunner {
                     }
                 };
 
+                send_step_finished(&control, &metadata, step);
                 let restore_after_this_step = strict_read_only_step(step);
                 match disposition {
                     StepDisposition::Continue => {
@@ -7561,6 +7562,23 @@ fn send_step_started(
             transcript_path: Some(path),
         });
     }
+}
+
+fn send_step_finished(control: &TaskControl, metadata: &TaskMetadata, step: &Step) {
+    let Some(sender) = &control.event_sender else {
+        return;
+    };
+    let Some(step_meta) = metadata.step(&step.id) else {
+        return;
+    };
+    if !matches!(step_meta.status, StepStatus::Completed | StepStatus::Failed) {
+        return;
+    }
+    let _ = sender.send(TaskEvent::StepFinished {
+        task_id: metadata.id,
+        step_id: step.id.clone(),
+        harness: step_meta.harness,
+    });
 }
 
 fn run_outcome_from_base(base: &Utf8Path, metadata: &TaskMetadata) -> Result<TaskOutcome> {

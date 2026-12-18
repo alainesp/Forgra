@@ -1027,6 +1027,112 @@ fn agy_quota_probe(args: &[String], record: &Path) {
     std::process::exit(2);
 }
 
+fn opencode_usage_limits_envelope(data: &str) -> String {
+    format!("{{\"location\":{{\"directory\":\"fixture\"}},\"data\":{data}}}")
+}
+
+fn opencode_usage_limits_default_data() -> &'static str {
+    r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"go":{"rolling":{"percent":15,"limited":false,"resetsAt":1792890000000},"weekly":{"percent":30,"limited":false,"resetsAt":1793232000000},"monthly":{"percent":40,"limited":false,"resetsAt":1793491200000}},"budgets":[{"id":"rule_fixture_private","limit":20,"spent":7.6,"scope":"combined","per":"set","coverage":"all","models":[],"vendors":[],"picked":false,"shared":true,"resetsAt":1793491200000}]}"#
+}
+
+fn opencode_usage_limits_scenario(scenario: &str) -> Option<Result<String, String>> {
+    let response = match scenario {
+        "null" => opencode_usage_limits_envelope("null"),
+        "go-only" => opencode_usage_limits_envelope(
+            r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"go":{"rolling":{"percent":15,"limited":false,"resetsAt":1792890000000},"weekly":{"percent":30,"limited":false,"resetsAt":1793232000000},"monthly":{"percent":40,"limited":false,"resetsAt":1793491200000}},"budgets":[]}"#,
+        ),
+        "budget-only" => opencode_usage_limits_envelope(
+            r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"budgets":[{"id":"rule_fixture_private","limit":20,"spent":12.4,"scope":"combined","per":"set","coverage":"all","models":[],"vendors":[],"picked":false,"shared":true,"resetsAt":1793491200000}]}"#,
+        ),
+        "combined" => opencode_usage_limits_envelope(opencode_usage_limits_default_data()),
+        "limited" => opencode_usage_limits_envelope(
+            r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"go":{"rolling":{"percent":12,"limited":true,"resetsAt":1792890000000},"weekly":{"percent":100,"limited":true,"resetsAt":1793232000000},"monthly":{"percent":40,"limited":false,"resetsAt":1793491200000}},"budgets":[]}"#,
+        ),
+        "reached" => opencode_usage_limits_envelope(
+            r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"budgets":[{"id":"rule_fixture_private","limit":20,"spent":20,"scope":"combined","per":"set","coverage":"all","models":[],"vendors":[],"picked":false,"shared":true,"resetsAt":1793491200000}]}"#,
+        ),
+        "zero-limit" => opencode_usage_limits_envelope(
+            r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"budgets":[{"id":"rule_fixture_private","limit":0,"spent":0,"scope":"each","per":"set","coverage":"models","models":[{"providerID":"opencode","modelID":"fixture-model","name":"Fixture Model"}],"vendors":[],"picked":false,"shared":false,"resetsAt":1793491200000}]}"#,
+        ),
+        "partial-malformed" => opencode_usage_limits_envelope(
+            r#"{"workspace":{"id":"wrk_fixture_private","name":"private@example.com","usageURL":"https://private.example/console"},"go":{"rolling":{"percent":"private","limited":false,"resetsAt":1792890000000},"weekly":{"percent":30,"limited":false,"resetsAt":1793232000000}},"budgets":[{"id":"rule_fixture_private","limit":20,"spent":7.6,"scope":"combined","per":"set","coverage":"all","models":[],"vendors":[],"picked":false,"shared":true,"resetsAt":1793491200000}]}"#,
+        ),
+        "unsupported" => r#"{"unexpected":true}"#.to_owned(),
+        "unsupported-version" => {
+            return Some(Err("HTTP 404 Not Found: private@example.com".to_owned()));
+        }
+        "failed" => {
+            return Some(Err(
+                "HTTP 503 private@example.com wrk_fixture_private".to_owned()
+            ));
+        }
+        "slow" => {
+            thread::sleep(Duration::from_secs(30));
+            opencode_usage_limits_envelope(opencode_usage_limits_default_data())
+        }
+        _ => return None,
+    };
+    Some(Ok(response))
+}
+
+fn opencode_usage_limits_probe(args: &[String], record: &Path) {
+    #[cfg(windows)]
+    windows_console::record_console(record, &args[0]);
+    if args == ["api-child"] {
+        let lock = std::fs::File::create(record.with_extension("opencode-limits-lock")).unwrap();
+        lock.lock().unwrap();
+        std::fs::write(record.with_extension("opencode-limits-ready"), []).unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let auto_update = env::var("OPENCODE_DISABLE_AUTOUPDATE").ok();
+    let project_config = env::var("OPENCODE_DISABLE_PROJECT_CONFIG").ok();
+    let json_option = |value: Option<String>| {
+        value.map_or_else(|| "null".to_owned(), |value| json_string(&value))
+    };
+    std::fs::write(
+        record.with_extension("opencode-limits-env"),
+        format!(
+            "{{\"OPENCODE_DISABLE_AUTOUPDATE\":{},\"OPENCODE_DISABLE_PROJECT_CONFIG\":{}}}",
+            json_option(auto_update),
+            json_option(project_config)
+        ),
+    )
+    .unwrap();
+    assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    let scenario = env::var("FORGRA_FAKE_OPENCODE_USAGE_LIMITS")
+        .or_else(|_| env::var("FORGRA_FAKE_OPENCODE_USAGE_LIMITS_JSON"))
+        .or_else(|_| env::var("FORGRA_FAKE_OPENCODE_LIMITS"))
+        .or_else(|_| env::var("FORGRA_FAKE_OPENCODE_LIMITS_SCENARIO"))
+        .ok()
+        .or_else(|| std::fs::read_to_string(record.with_extension("opencode-limits-scenario")).ok())
+        .or_else(|| std::fs::read_to_string(record.with_extension("scenario")).ok())
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|| "combined".to_owned());
+    if scenario == "hang" {
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .arg("api-child")
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    if scenario.starts_with('{') || scenario.starts_with('[') {
+        print!("{scenario}");
+        return;
+    }
+    let outcome = match opencode_usage_limits_scenario(&scenario) {
+        Some(outcome) => outcome,
+        None => Err(format!("{scenario} private@example.com")),
+    };
+    match outcome {
+        Ok(response) => print!("{response}"),
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn opencode_acp_config(model: &str, effort: &str, mode: &str) -> String {
     let model = json_string(model);
     let effort = json_string(effort);
@@ -1340,6 +1446,15 @@ fn main() {
 
     if harness == "opencode" {
         let opencode_args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        if opencode_args == ["api-child"]
+            || (opencode_args.first() == Some(&"api")
+                && opencode_args.iter().any(|arg| {
+                    *arg == "/api/experimental/usage/limits" || *arg == "experimental.usage.limits"
+                }))
+        {
+            opencode_usage_limits_probe(&args, Path::new(&record_path));
+            return;
+        }
         match opencode_args.as_slice() {
             ["--version"] => {
                 println!("opencode 2.6.3-fixture");

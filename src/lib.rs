@@ -30,6 +30,7 @@ pub(crate) mod labels;
 pub(crate) mod launch_manifest;
 pub(crate) mod line_diff;
 pub(crate) mod log_redaction;
+mod opencode_limits;
 pub(crate) mod opencode_trust;
 pub(crate) mod path_containment;
 pub(crate) mod project_environment;

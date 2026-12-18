@@ -451,6 +451,7 @@ impl TuiApp {
         }
         self.config_warning = warning;
         self.harness_limits_refresh_due = true;
+        self.invalidate_opencode_limits();
     }
 
     pub(in crate::tui) fn start_model_catalog_refresh(
@@ -773,9 +774,14 @@ impl TuiApp {
             }
         }
         if let Some((config, trust, opencode_trust)) = snapshot.forgra_config {
+            let changed =
+                self.forgra_config != config || self.opencode_trust_evaluation != opencode_trust;
             self.forgra_config = config;
             self.codex_trust_evaluation = trust;
             self.opencode_trust_evaluation = opencode_trust;
+            if changed {
+                self.invalidate_opencode_limits();
+            }
         }
         if let Some(cached) = snapshot.workflow_target_settings
             && self.workflow_target_git_root.as_deref() == Some(cached.root.as_path())

@@ -168,6 +168,10 @@ impl TuiApp {
                 "Antigravity Harness Limits",
                 PaletteEntryKind::HarnessLimits(LimitsView::Antigravity),
             ),
+            PaletteEntry::new(
+                "OpenCode Harness Limits",
+                PaletteEntryKind::HarnessLimits(LimitsView::OpenCode),
+            ),
             PaletteEntry::new("Split pane right", PaletteEntryKind::SplitRight),
             PaletteEntry::new("Split pane down", PaletteEntryKind::SplitDown),
             PaletteEntry::new(
@@ -292,6 +296,7 @@ impl TuiApp {
         match entry.kind {
             PaletteEntryKind::BrowseOpenCode => self.browse_sessions(_app_tx),
             PaletteEntryKind::RefreshProviders => {
+                self.invalidate_opencode_limits();
                 if self.ensure_workspace_owner("refresh providers")
                     && tokio::runtime::Handle::try_current().is_ok()
                 {

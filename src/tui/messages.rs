@@ -122,6 +122,7 @@ pub(super) enum TuiSessionOutputTarget {
 pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
     HarnessLimits(u64, HarnessLimitsRefresh),
+    OpenCodeLimits(u64, Result<crate::opencode_limits::LimitsOutcome, String>),
     AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
     BankedResetOutcome {
         message: String,
@@ -286,7 +287,8 @@ fn task_event_message_effects(event: &TaskEvent) -> TuiMessageEffects {
             | crate::harness_adapters::HarnessStreamEvent::RateLimit { .. },
         )
         | TaskEvent::Started { .. }
-        | TaskEvent::StepStarted { .. } => TuiMessageEffects::redraw(),
+        | TaskEvent::StepStarted { .. }
+        | TaskEvent::StepFinished { .. } => TuiMessageEffects::redraw(),
     }
 }
 
@@ -874,6 +876,14 @@ impl TuiApp {
                 if self.model_catalog_warning.is_none() {
                     self.status_message = Some("model catalog refreshed".to_owned());
                 }
+            }
+            TuiRefreshMessage::OpenCodeLimits(generation, result) => {
+                self.opencode_limits.finish(
+                    generation,
+                    result,
+                    Instant::now(),
+                    OffsetDateTime::now_utc().unix_timestamp(),
+                );
             }
             TuiRefreshMessage::AntigravityLimits(result) => {
                 self.agy_limits

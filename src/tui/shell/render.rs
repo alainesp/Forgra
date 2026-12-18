@@ -1656,10 +1656,24 @@ impl TuiApp {
             area,
         );
 
-        let agy = self
-            .agy_limits
-            .footer_lines(OffsetDateTime::now_utc().unix_timestamp(), self.palette);
-        let minimum = self.agy_limits.minimum_footer_width(&agy);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let agy = self.agy_limits.footer_lines(now, self.palette);
+        let agy_minimum = self.agy_limits.minimum_footer_width(&agy);
+        let opencode_minimum = if self.limit_relevance.opencode {
+            self.opencode_limits
+                .minimum_footer_width(&self.limit_relevance.opencode_models)
+        } else {
+            0
+        };
+        let separator = self.footer_separator_span().width() as u16;
+        let minimum = match (agy_minimum > 0, opencode_minimum > 0) {
+            (true, true) => agy_minimum
+                .saturating_add(opencode_minimum)
+                .saturating_add(separator),
+            (false, true) => opencode_minimum,
+            (true, false) => agy_minimum,
+            (false, false) => 0,
+        };
         let mut right_budget = area.width;
         if self
             .footer_config
@@ -1676,7 +1690,8 @@ impl TuiApp {
             &self.footer_config.right_fields,
             right_budget,
             &agy,
-            minimum,
+            agy_minimum,
+            opencode_minimum,
         );
         let mut right_spans = self.footer_spans_from_rendered_fields(&right_fields);
         let right_width = spans_width(&right_spans).min(right_budget);
@@ -1706,8 +1721,13 @@ impl TuiApp {
         if left_width == 0 {
             return;
         }
-        let left_fields =
-            self.footer_rendered_fields(&self.footer_config.fields, left_width, &agy, minimum);
+        let left_fields = self.footer_rendered_fields(
+            &self.footer_config.fields,
+            left_width,
+            &agy,
+            agy_minimum,
+            opencode_minimum,
+        );
         let spans = truncate_spans_to_width(
             self.footer_spans_from_rendered_fields(&left_fields),
             left_width,
@@ -1768,9 +1788,11 @@ impl TuiApp {
         fields: &[FooterField],
         width: u16,
         agy: &[Line<'static>],
-        minimum: u16,
+        agy_minimum: u16,
+        opencode_minimum: u16,
     ) -> Vec<FooterRenderedField> {
         let mut rendered = Vec::new();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         for &field in fields {
             if field != FooterField::HarnessLimits {
                 if let Some(spans) = self.footer_field_spans(field) {
@@ -1791,13 +1813,23 @@ impl TuiApp {
                     view: LimitsView::Codex,
                 });
             }
-            if agy.is_empty() {
+            let opencode_present = opencode_minimum > 0;
+            let agy_present = !agy.is_empty();
+            if !agy_present && !opencode_present {
                 rendered.extend(providers);
                 continue;
             }
 
             let separator = self.footer_separator_span().width() as u16;
-            let prefix_budget = width.saturating_sub(minimum).saturating_sub(separator);
+            let reserved_min = match (agy_present, opencode_present) {
+                (true, true) => agy_minimum
+                    .saturating_add(opencode_minimum)
+                    .saturating_add(separator),
+                (true, false) => agy_minimum,
+                (false, true) => opencode_minimum,
+                (false, false) => 0,
+            };
+            let prefix_budget = width.saturating_sub(reserved_min).saturating_sub(separator);
             let mut prior_budget = prefix_budget;
             if !providers.is_empty() {
                 prior_budget = prior_budget.saturating_sub(
@@ -1811,16 +1843,54 @@ impl TuiApp {
             if !rendered.is_empty() {
                 available = available.saturating_sub(separator);
             }
+            let opencode_reserve = if agy_present && opencode_present {
+                separator.saturating_add(agy_minimum)
+            } else {
+                0
+            };
+            let opencode_max = if opencode_present {
+                available.saturating_sub(opencode_reserve)
+            } else {
+                0
+            };
+            let opencode_line = if opencode_present {
+                self.opencode_limits.footer_line(
+                    &self.limit_relevance.opencode_models,
+                    now,
+                    self.palette,
+                    usize::from(opencode_max),
+                )
+            } else {
+                None
+            };
+            let opencode_width = opencode_line
+                .as_ref()
+                .map(|spans| spans.iter().map(Span::width).sum::<usize>() as u16)
+                .unwrap_or(0);
+            let mut agy_available = available;
+            if opencode_line.is_some() {
+                agy_available =
+                    agy_available.saturating_sub(opencode_width.saturating_add(separator));
+            }
             let style = self.palette.footer_style(FooterTone::Muted);
-            rendered.extend(
-                fit_agy_entries(agy, available, separator, style)
-                    .into_iter()
-                    .map(|entry| FooterRenderedField {
-                        field,
-                        view: LimitsView::Antigravity,
-                        spans: entry.spans,
-                    }),
-            );
+            if agy_present {
+                rendered.extend(
+                    fit_agy_entries(agy, agy_available, separator, style)
+                        .into_iter()
+                        .map(|entry| FooterRenderedField {
+                            field,
+                            view: LimitsView::Antigravity,
+                            spans: entry.spans,
+                        }),
+                );
+            }
+            if let Some(spans) = opencode_line {
+                rendered.push(FooterRenderedField {
+                    field,
+                    view: LimitsView::OpenCode,
+                    spans,
+                });
+            }
         }
         rendered
     }
@@ -1924,35 +1994,67 @@ impl TuiApp {
             self.harness_limits_overlay = Some(overlay);
             return;
         }
-        let entries = if overlay.view == LimitsView::Codex {
-            self.harness_limits
-                .iter()
-                .find(|e| e.harness == HarnessKind::Codex)
-                .map(std::slice::from_ref)
-                .unwrap_or_default()
-        } else {
-            &self.harness_limits
+        let now_epoch = OffsetDateTime::now_utc().unix_timestamp();
+        let view = overlay.view;
+        let mut detail = Vec::new();
+        let codex_shows = match view {
+            LimitsView::Codex => true,
+            LimitsView::Overview => {
+                self.limit_relevance.codex
+                    || self
+                        .harness_limits
+                        .iter()
+                        .any(|entry| entry.harness.real_kind() == HarnessKind::Codex)
+                    || self.harness_limits_pending
+                    || self.codex_limits_warning.is_some()
+            }
+            LimitsView::Antigravity | LimitsView::OpenCode => false,
         };
-        let mut detail = if overlay.view == LimitsView::Antigravity {
-            Vec::new()
-        } else {
-            harness_limits_detail_rows(
+        if codex_shows {
+            let entries = if view == LimitsView::Codex {
+                self.harness_limits
+                    .iter()
+                    .find(|entry| entry.harness.real_kind() == HarnessKind::Codex)
+                    .map(std::slice::from_ref)
+                    .unwrap_or_default()
+            } else {
+                self.harness_limits.as_slice()
+            };
+            let mut codex_rows = harness_limits_detail_rows(
                 entries,
                 self.harness_limits_pending,
                 self.harness_limits_last_refresh
                     .map(|last_refresh| last_refresh.elapsed()),
                 self.harness_limits_warning.as_deref(),
-            )
-        };
-        if self.agy_limits.shows_in(overlay.view) {
-            if !detail.is_empty() {
-                detail.push(HarnessLimitsDetailRow::Text(String::new()));
-                detail.push(HarnessLimitsDetailRow::Text("Antigravity".to_owned()));
-            }
-            detail.extend(
-                self.agy_limits
-                    .detail_rows(OffsetDateTime::now_utc().unix_timestamp()),
             );
+            if !entries
+                .iter()
+                .any(|entry| entry.harness.real_kind() == HarnessKind::Codex)
+            {
+                codex_rows.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
+            }
+            detail.extend(codex_rows);
+        }
+        if self.agy_limits.shows_in(view) {
+            let rows = self.agy_limits.detail_rows(now_epoch);
+            if !rows.is_empty() {
+                if view == LimitsView::Overview || !detail.is_empty() {
+                    detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                    detail.push(HarnessLimitsDetailRow::Text("Antigravity".to_owned()));
+                }
+                detail.extend(rows);
+            }
+        }
+        if self.opencode_limits.shows_in(view) {
+            let rows = self
+                .opencode_limits
+                .detail_rows(&self.limit_relevance.opencode_models, now_epoch);
+            if !rows.is_empty() {
+                if !detail.is_empty() {
+                    detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                }
+                detail.extend(rows);
+            }
         }
         let reset_index = detail
             .iter()
@@ -2022,6 +2124,7 @@ impl TuiApp {
             LimitsView::Overview => "Harness Limits",
             LimitsView::Codex => "Codex Harness Limits",
             LimitsView::Antigravity => "Antigravity Harness Limits",
+            LimitsView::OpenCode => "OpenCode Harness Limits",
         });
         if overlay.max_scroll > 0 {
             let start = overlay.scroll.saturating_add(1);

@@ -1,5 +1,6 @@
 use super::*;
 mod antigravity;
+mod opencode;
 mod relevance;
 use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
 use crate::codex_process_pool::CodexProcessPool;
@@ -10,6 +11,7 @@ use crate::rate_limits::{
     read_codex_rate_limits,
 };
 pub(super) use antigravity::AntigravityLimits;
+pub(super) use opencode::OpenCodeLimits;
 pub(super) use relevance::{LimitRelevance, QuotaModel, StepQuota};
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
@@ -175,8 +177,18 @@ pub(super) fn harness_limits_footer_spans_at(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetailTextStyle {
+    Normal,
+    Muted,
+    Heading,
+    Warning,
+    Error,
+}
+
 pub(super) enum HarnessLimitsDetailRow {
     Text(String),
+    Styled(Vec<(String, DetailTextStyle)>),
     ResetCredits { known_empty: bool },
 }
 
@@ -194,6 +206,21 @@ impl HarnessLimitsDetailRow {
                 Span::raw("  "),
                 Span::styled(BANKED_RESET_BUTTON, button_style),
             ]),
+            Self::Styled(segments) => Line::from(
+                segments
+                    .into_iter()
+                    .map(|(text, style)| {
+                        let style = match style {
+                            DetailTextStyle::Normal => palette.text_style(),
+                            DetailTextStyle::Muted => palette.footer_style(FooterTone::Muted),
+                            DetailTextStyle::Heading => heading,
+                            DetailTextStyle::Warning => palette.footer_style(FooterTone::Warning),
+                            DetailTextStyle::Error => palette.footer_style(FooterTone::Error),
+                        };
+                        Span::styled(text, style)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             Self::Text(text) => {
                 let style = if text.is_empty() {
                     Style::default()
@@ -264,12 +291,6 @@ fn harness_limits_detail_rows_at(
             lines.push(Text(String::new()));
         }
         lines.extend(harness_limit_detail_rows_for_entry(entry, now_epoch_secs));
-    }
-    if !entries
-        .iter()
-        .any(|entry| entry.harness == HarnessKind::Codex)
-    {
-        lines.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
     }
     lines
 }
@@ -355,7 +376,7 @@ impl TuiApp {
         let Some(overlay) = &mut self.harness_limits_overlay else {
             return;
         };
-        if overlay.view == LimitsView::Antigravity {
+        if !matches!(overlay.view, LimitsView::Codex | LimitsView::Overview) {
             return;
         }
         let expiry = match credit.expiry {

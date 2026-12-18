@@ -5,6 +5,7 @@ use crate::task_runner::{possible_step_profiles, selected_role};
 pub(in crate::tui) enum QuotaModel {
     Codex,
     Antigravity(Option<String>),
+    OpenCode(Option<String>),
 }
 
 impl QuotaModel {
@@ -27,14 +28,51 @@ impl QuotaModel {
         })
     }
 
+    pub(in crate::tui) fn confirmed_opencode_usage(
+        records: &[RequestUsageRecord],
+    ) -> Option<String> {
+        records.iter().rev().find_map(|record| {
+            if record.incomplete_reasons.iter().any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "requested_model_assumed" | "observed_model_missing"
+                )
+            }) {
+                return None;
+            }
+            // OpenCode selections are provider-qualified IDs. Prefer the
+            // selection ID when the display label differs from it.
+            record
+                .model_id
+                .as_ref()
+                .or(record.model.as_ref())
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+                .cloned()
+        })
+    }
+
+    fn active_opencode_model(model: Option<String>) -> Option<String> {
+        model
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("auto"))
+    }
+
     pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Option<Self> {
         match harness.real_kind() {
             HarnessKind::Codex => Some(Self::Codex),
             HarnessKind::Antigravity => Some(Self::Antigravity(model)),
-            HarnessKind::OpenCode => None,
+            HarnessKind::OpenCode => Some(Self::OpenCode(Self::active_opencode_model(model))),
             HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => {
                 unreachable!("real_kind normalizes fake harness variants")
             }
+        }
+    }
+
+    fn with_model(&self, model: String) -> Self {
+        match self {
+            Self::Codex => Self::Codex,
+            Self::Antigravity(_) => Self::Antigravity(Some(model)),
+            Self::OpenCode(_) => Self::OpenCode(Self::active_opencode_model(Some(model))),
         }
     }
 }
@@ -73,6 +111,8 @@ impl StepQuota {
 pub(in crate::tui) struct LimitRelevance {
     pub(in crate::tui) codex: bool,
     pub(in crate::tui) codex_read_due: bool,
+    pub(in crate::tui) opencode: bool,
+    pub(in crate::tui) opencode_models: Vec<String>,
     composer_graph: Option<ComposerGraph>,
     running: BTreeMap<Uuid, Vec<StepQuota>>,
 }
@@ -150,7 +190,16 @@ impl TuiApp {
         if self.composer.mode == ComposerMode::Interactive {
             match self.composer.interactive_harness {
                 InteractiveHarness::Codex => return vec![QuotaModel::Codex],
-                InteractiveHarness::OpenCode => return Vec::new(),
+                InteractiveHarness::OpenCode => {
+                    let target = self.effective_composer_target_config(
+                        InteractiveHarness::OpenCode,
+                        self.composer.interactive_preset,
+                    );
+                    return vec![
+                        QuotaModel::new(HarnessKind::OpenCode, target.model)
+                            .unwrap_or(QuotaModel::OpenCode(None)),
+                    ];
+                }
                 InteractiveHarness::Antigravity => {}
             }
             // The turn below owns the active model, including usage-only changes.
@@ -237,6 +286,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn sync_limit_relevance(&mut self) {
+        self.sync_opencode_limits_context();
         let mut models = self.composer_quota_models();
         let mut running: BTreeSet<_> = self
             .active_tasks
@@ -290,7 +340,7 @@ impl TuiApp {
                     let live = projection
                         .and_then(|p| p.live_quota_keys.get(step))
                         .and_then(|key| self.live_acp_usage.confirmed_model(key))
-                        .map(|model| QuotaModel::Antigravity(Some(model)));
+                        .map(|model| preview.with_model(model));
                     let actual = projection.and_then(|p| p.step_quota_models.get(step));
                     models.push(live.unwrap_or_else(|| actual.unwrap_or(preview).clone()));
                 }
@@ -299,15 +349,12 @@ impl TuiApp {
                 models.extend(projection.auxiliary_quotas.iter().map(|(key, model)| {
                     self.live_acp_usage
                         .confirmed_model(key)
-                        .map(|name| QuotaModel::Antigravity(Some(name)))
+                        .map(|name| model.with_model(name))
                         .unwrap_or_else(|| model.clone())
                 }));
             }
         }
         for session in &self.interactive_sessions {
-            if session.harness == InteractiveHarness::OpenCode {
-                continue;
-            }
             let chat = session
                 .live_tab_id
                 .and_then(|id| self.tab_by_id(id))
@@ -319,27 +366,24 @@ impl TuiApp {
             let active = chat
                 .filter(|tab| tab.active_turn_generation.is_some())
                 .and_then(|tab| tab.active_turn_index);
-            if session.status.is_running() || active.is_some() {
+            if !(session.status.is_running() || active.is_some()) {
+                continue;
+            }
+            if session.harness == InteractiveHarness::OpenCode {
+                let mut pushed = false;
                 for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
                     t.status.is_running() || (t.status.is_pending() && Some(t.index) == active)
                 }) {
-                    if session.harness == InteractiveHarness::Codex {
-                        models.push(QuotaModel::Codex);
-                        break;
-                    }
-                    if let Some(model) = QuotaModel::confirmed_usage(&turn.request_usage) {
-                        models.push(QuotaModel::Antigravity(Some(model)));
-                        continue;
-                    }
-                    if let Some(tab) = chat.filter(|_| Some(turn.index) == active) {
-                        models.push(QuotaModel::Antigravity(tab.active_quota_model.clone()));
-                        continue;
-                    }
-                    let requested = turn.requested_model.as_deref();
-                    let model = chat
-                        .and_then(|tab| tab.acp_settings.as_ref())
-                        .and_then(|s| s.model_label(requested))
-                        .or(requested)
+                    let chat_model = chat.filter(|_| Some(turn.index) == active).and_then(|tab| {
+                        tab.acp_edits.model.clone().or_else(|| {
+                            tab.acp_settings
+                                .as_ref()
+                                .and_then(|session| session.current_model_selection().0)
+                        })
+                    });
+                    let model = QuotaModel::confirmed_opencode_usage(&turn.request_usage)
+                        .or(chat_model)
+                        .or_else(|| turn.requested_model.clone())
                         .or_else(|| {
                             session.turns[..index]
                                 .iter()
@@ -347,12 +391,72 @@ impl TuiApp {
                                 .filter(|prior| {
                                     prior.status == InteractiveSessionTurnStatus::Completed
                                 })
-                                .find_map(|prior| prior.requested_model.as_deref())
+                                .find_map(|prior| prior.requested_model.clone())
                         });
-                    models.push(QuotaModel::Antigravity(model.map(str::to_owned)));
+                    models.push(
+                        QuotaModel::new(HarnessKind::OpenCode, model)
+                            .unwrap_or(QuotaModel::OpenCode(None)),
+                    );
+                    pushed = true;
                 }
+                if !pushed {
+                    models.push(QuotaModel::OpenCode(None));
+                }
+                continue;
+            }
+            for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
+                t.status.is_running() || (t.status.is_pending() && Some(t.index) == active)
+            }) {
+                if session.harness == InteractiveHarness::Codex {
+                    models.push(QuotaModel::Codex);
+                    break;
+                }
+                if let Some(model) = QuotaModel::confirmed_usage(&turn.request_usage) {
+                    models.push(QuotaModel::Antigravity(Some(model)));
+                    continue;
+                }
+                if let Some(tab) = chat.filter(|_| Some(turn.index) == active) {
+                    models.push(QuotaModel::Antigravity(tab.active_quota_model.clone()));
+                    continue;
+                }
+                let requested = turn.requested_model.as_deref();
+                let model = chat
+                    .and_then(|tab| tab.acp_settings.as_ref())
+                    .and_then(|s| s.model_label(requested))
+                    .or(requested)
+                    .or_else(|| {
+                        session.turns[..index]
+                            .iter()
+                            .rev()
+                            .filter(|prior| prior.status == InteractiveSessionTurnStatus::Completed)
+                            .find_map(|prior| prior.requested_model.as_deref())
+                    });
+                models.push(QuotaModel::Antigravity(model.map(str::to_owned)));
             }
         }
+        let opencode_configured = HARNESS_ROLE_INFOS.iter().any(|info| {
+            profile_for_role_or_default(&self.forgra_config, info.role)
+                .harness
+                .real_kind()
+                == HarnessKind::OpenCode
+        });
+        let opencode = opencode_configured
+            || models
+                .iter()
+                .any(|model| matches!(model, QuotaModel::OpenCode(_)));
+        if opencode && !self.limit_relevance.opencode {
+            self.opencode_limits.on_became_relevant();
+        }
+        self.limit_relevance.opencode = opencode;
+        let mut opencode_models = Vec::new();
+        for model in &models {
+            if let QuotaModel::OpenCode(Some(model)) = model
+                && !opencode_models.contains(model)
+            {
+                opencode_models.push(model.clone());
+            }
+        }
+        self.limit_relevance.opencode_models = opencode_models;
         let codex = models.contains(&QuotaModel::Codex);
         if codex != self.limit_relevance.codex {
             self.limit_relevance.codex = codex;
@@ -372,7 +476,7 @@ impl TuiApp {
         self.agy_limits.models = models
             .into_iter()
             .filter_map(|model| match model {
-                QuotaModel::Codex => None,
+                QuotaModel::Codex | QuotaModel::OpenCode(_) => None,
                 QuotaModel::Antigravity(name) => Some(name),
             })
             .collect();

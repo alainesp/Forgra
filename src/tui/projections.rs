@@ -744,12 +744,17 @@ fn load_dashboard_task_projection(
             };
             let running_acp = invocation.harness.real_kind() == HarnessKind::Antigravity
                 && invocation.status == crate::artifacts::HarnessInvocationStatus::Running;
+            let confirmed = if invocation.harness.real_kind() == HarnessKind::OpenCode {
+                QuotaModel::confirmed_opencode_usage(&invocation.request_usage)
+            } else {
+                QuotaModel::confirmed_usage(&invocation.request_usage)
+            };
             let actual = invocation
                 .actual
                 .as_ref()
                 .and_then(|a| a.model.clone())
                 .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
-                .or_else(|| QuotaModel::confirmed_usage(&invocation.request_usage));
+                .or(confirmed);
             if invocation.step_id == execution.step_id {
                 projection.step_quota_models.remove(&execution.step_id);
                 projection.live_quota_keys.remove(&execution.step_id);

@@ -95,6 +95,11 @@ pub enum TaskEvent {
         transcript_path: Option<Utf8PathBuf>,
         transcript_boundary: u64,
     },
+    StepFinished {
+        task_id: Uuid,
+        step_id: String,
+        harness: Option<crate::workflows::types::HarnessKind>,
+    },
     Harness(HarnessStreamEvent),
 }
 

@@ -3691,6 +3691,12 @@ impl TuiApp {
                 self.request_workflow_refresh(worktree.is_some());
                 return;
             }
+            TaskEvent::StepFinished { harness, .. } => {
+                if harness.is_some_and(|harness| harness.real_kind() == HarnessKind::OpenCode) {
+                    self.note_opencode_activity();
+                }
+                return;
+            }
             TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Progress {
                 step_id,
                 update,
@@ -4441,7 +4447,8 @@ fn task_event_batch_bytes(event: &TaskEvent) -> usize {
         | TaskEvent::TranscriptAdvanced { .. }
         | TaskEvent::Started { .. }
         | TaskEvent::Harness(crate::harness_adapters::HarnessStreamEvent::Selection { .. })
-        | TaskEvent::StepStarted { .. } => 0,
+        | TaskEvent::StepStarted { .. }
+        | TaskEvent::StepFinished { .. } => 0,
     }
 }
 

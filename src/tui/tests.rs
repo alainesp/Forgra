@@ -3,6 +3,7 @@ mod antigravity_limits;
 mod ask_chat;
 mod banked_reset;
 mod opencode;
+mod opencode_limits;
 mod question_dialogs;
 mod step_preview;
 
@@ -41245,6 +41246,7 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Settings",
             "Harness Limits",
             "Antigravity Harness Limits",
+            "OpenCode Harness Limits",
             "Split pane right",
             "Split pane down",
             "Focus pane left",

@@ -198,7 +198,7 @@ impl AntigravityLimits {
                 self.is_relevant() || self.pending || self.sample.is_some() || self.error.is_some()
             }
             LimitsView::Antigravity => true,
-            LimitsView::Codex => false,
+            LimitsView::Codex | LimitsView::OpenCode => false,
         }
     }
 
@@ -375,6 +375,7 @@ impl TuiApp {
         tx: &mpsc::UnboundedSender<TuiMessage>,
         shutdown: &CancellationToken,
     ) {
+        self.invalidate_opencode_limits();
         if self.owns_workspace() && !self.agy_limits.pending {
             self.agy_limits.next_refresh = None;
             self.request_agy_limits(tx, Instant::now(), shutdown, true);

@@ -366,6 +366,7 @@ impl TuiApp {
         }
     }
     pub(super) fn check_opencode(&mut self, tx: &Tx) {
+        self.invalidate_opencode_limits();
         self.start_model_catalog_refresh(tx);
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {

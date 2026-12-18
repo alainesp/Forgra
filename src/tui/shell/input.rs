@@ -1085,6 +1085,10 @@ impl TuiApp {
         if self.agy_limits.shows_in(view) {
             self.agy_limits.on_open();
         }
+        if self.opencode_limits.shows_in(view) {
+            self.opencode_limits
+                .on_open(OffsetDateTime::now_utc().unix_timestamp());
+        }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {
             anchor,
             view,

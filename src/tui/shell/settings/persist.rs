@@ -95,6 +95,7 @@ impl TuiApp {
                     }
                 }
                 self.harness_limits_refresh_due = true;
+                self.invalidate_opencode_limits();
             }
             Err(error) => {
                 self.error_message = Some(format!("Forgra config save failed: {error:#}"));

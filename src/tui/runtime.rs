@@ -620,6 +620,7 @@ struct RedrawDeadlines {
     active_task_refresh: Option<Instant>,
     queue_refresh: Option<Instant>,
     harness_limits_refresh: Option<Instant>,
+    opencode_limits_refresh: Option<Instant>,
     github_sync: Option<Instant>,
     pending_quit: Option<Instant>,
     composer_paste_enter_guard: Option<Instant>,
@@ -633,6 +634,7 @@ impl RedrawDeadlines {
             self.active_task_refresh,
             self.queue_refresh,
             self.harness_limits_refresh,
+            self.opencode_limits_refresh,
             self.github_sync,
             self.pending_quit,
             self.composer_paste_enter_guard,
@@ -1332,6 +1334,9 @@ async fn run_loop(
             if app.service_antigravity_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            if app.service_opencode_limits(&app_tx, now, &probe_shutdown) {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
             if app.service_pending_user_question_submission(now, &app_tx, &log_tx)? {
                 redraw.request(RedrawRequest::StateRefresh);
             }
@@ -1420,6 +1425,7 @@ async fn run_loop(
             active_task_refresh: (!app.active_tasks.is_empty()).then_some(next_active_task_refresh),
             queue_refresh: Some(next_queue_refresh),
             harness_limits_refresh: Some(next_harness_limits_refresh),
+            opencode_limits_refresh: app.next_opencode_limits_deadline(now),
             github_sync: next_connector_sync,
             pending_quit: app.pending_quit_deadline(),
             composer_paste_enter_guard: composer_paste_enter_guard.pending_deadline(),

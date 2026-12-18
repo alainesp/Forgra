@@ -1596,6 +1596,7 @@ impl TuiApp {
         self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
         self.config_warning = None;
         self.harness_limits_refresh_due = true;
+        self.invalidate_opencode_limits();
         self.onboarding = None;
         self.status_message = Some("onboarding applied".to_owned());
         Ok(())

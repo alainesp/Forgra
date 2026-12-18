@@ -31,7 +31,7 @@ fn models_footer(app: &mut TuiApp, now: i64) -> Vec<String> {
 }
 
 #[test]
-fn opencode_never_adds_codex_or_antigravity_quota_models() {
+fn opencode_tracks_only_opencode_quota_models() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     app.agy_limits.finish(Ok(snapshot()), 100);
@@ -53,12 +53,14 @@ fn opencode_never_adds_codex_or_antigravity_quota_models() {
     app.interactive_sessions.push(record);
     assert!(models_footer(&mut app, 100).is_empty());
     assert!(!app.limit_relevance.codex);
-    assert!(
+    assert_eq!(
         crate::tui::harness_limits::QuotaModel::new(
             HarnessKind::OpenCode,
             Some("anthropic/claude-sonnet-5-5".into())
-        )
-        .is_none()
+        ),
+        Some(crate::tui::harness_limits::QuotaModel::OpenCode(Some(
+            "anthropic/claude-sonnet-5-5".into()
+        )))
     );
 }
 

@@ -1002,6 +1002,7 @@ impl TuiApp {
         );
         let mut clear_transcript_selection = false;
         let harness = tab.harness.label();
+        let opencode_turn = tab.harness == InteractiveHarness::OpenCode;
         match event {
             CodexSessionEvent::Delivery {
                 session,
@@ -1355,6 +1356,9 @@ impl TuiApp {
             }
         }
         if terminal {
+            if opencode_turn {
+                self.note_opencode_activity();
+            }
             if self.runtime_tx.is_some()
                 && let Some(MainTabKind::CodexSession(tab)) =
                     self.tab_by_id(tab_id).map(|t| &t.kind)

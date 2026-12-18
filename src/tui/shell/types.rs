@@ -729,6 +729,7 @@ pub(in crate::tui) enum LimitsView {
     Overview,
     Codex,
     Antigravity,
+    OpenCode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

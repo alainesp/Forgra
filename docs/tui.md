@@ -57,7 +57,7 @@ The repository projection owns one file index for the project for the TUI lifeti
 
 Persisted task-detail tabs build their Artifacts tree from recorded execution directories. Fileless executions are omitted; each remaining execution appears once in sequence order with canonical user-facing prompt, transcript, output, patch, and explicit diagnostic files. Raw logs, harness audits, questions, answers, and control records remain hidden, and separate step-metadata folders are not rendered.
 
-On Dashboard and Archived Tasks, click **Difficulty: High**, **Medium** or **Low** on the bottom border to read the displayed task’s Plan assessment. Scroll the explanation and press Escape or click Close to return. The badge follows the displayed child in a group and disappears during revisions. A failed assessment shows a neutral, clickable **Difficulty unavailable** badge. The explanation includes the original forecast and differences in the latest Implement and Review attempts. Narrow cards shorten the badge and omit progress readings that would overlap it. Difficulty is independent of editable labels.
+On Dashboard and Archived Tasks, click **Difficulty: High**, **Medium** or **Low** on the bottom border to read the displayed task’s Plan assessment. Scroll the explanation and press Escape or click Close to return. The badge follows the displayed child in a group and disappears during revisions. A failed assessment shows a neutral, clickable **Difficulty unavailable** badge. The explanation includes the saved Plan forecast when available. Narrow cards shorten the badge and omit progress readings that would overlap it. Difficulty is independent of editable labels.
 
 The Dashboard shows **Queued**, **Active**, **Favorite**, and **Done** in that order and hides empty sections. Press `f` or click the star on a card in the Dashboard or Archived Tasks. A star applies to the parent of a folded group. Starred tasks stay in Queued or Active until they qualify for Done, including while delivery is pending or an Ask reply is running.
 
@@ -500,7 +500,7 @@ If a workflow resolver needs additional files, the dialog shows the resolution s
 
 ### Workflow model details
 
-The live transcript shows the workflow provider, model and reasoning effort under its header. Completed step previews on Dashboard and Archived Tasks show the same summary. Click it or press **M** to read **Model details**. Toggle it again to return to the result. The details compare requested and confirmed values, show full model identifiers and backend names, and explain the profile, overrides and repair policy.
+The live transcript shows the workflow provider, model and reasoning effort under its header. Completed step previews on Dashboard and Archived Tasks show the same summary except for Plan and Git. These two previews use the full body for the result or unavailable message and ignore model expansion by click or **M**. Click it or press **M** to read **Model details**. Toggle it again to return to the result. The details compare requested and confirmed values, show full model identifiers and backend names, and explain the profile, overrides and repair policy.
 
 **Planned** describes a forecast. **Requested** means a running request is awaiting confirmation. **Unconfirmed** means the request ended without evidence for that field. Confirmed values have no suffix. A warning mark indicates a confirmed difference. **Provider managed** identifies effort controlled by the provider.
 
@@ -513,6 +513,8 @@ Use **Left** and **Right** to jump between attempts. Navigation stops at either 
 **Expected execution** above the approval buttons shows the current Implement and Review choices and any changes from the original forecast. Short terminals place it at the beginning of the plan. Antigravity Automatic shows Neon / High with **If available** until the session negotiates a choice.
 
 Workflow Plan approvals, including reopened stopped checkpoints, and completed Plan previews on the Dashboard and in Archived Tasks show the saved difficulty at the right of the title when available. Click the label to read **Why this rating?** above the plan. Click it again to return to your previous passage. On narrow screens the label can shrink to the rating or disappear. An expanded explanation keeps a clickable collapse arrow.
+
+In approvals, completed Plan previews and standalone Difficulty popups, **Why this rating?** precedes **Original forecast** when the Plan saved a forecast. The table lists each step’s provider, model, effort and profile as originally planned. When the table is too wide, each step stacks all five labeled values vertically. Copying preserves the Markdown table in either layout.
 
 Toggling clears the text selection and keeps any feedback draft. While expanded, Select All and Copy include the heading, quoted explanation and plan. Hiding and reopening the same pending approval during a session preserves expansion and scroll position. A new attempt or newly opened preview starts collapsed.
 

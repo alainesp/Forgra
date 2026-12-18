@@ -1976,16 +1976,12 @@ impl TuiApp {
                             scope: hit.scope,
                             selection,
                         }),
-                        result: CompletionResult::Markdown(format!(
-                            "{reason}{}",
-                            run.metadata.latest_step_execution("plan").map_or_else(
-                                String::new,
-                                |e| model_execution::ascii(
-                                    &model_execution::forecast(&run.metadata, e),
-                                    self.icon_mode
-                                )
-                            )
-                        )),
+                        result: CompletionResult::Difficulty(
+                            reason.to_owned(),
+                            model_execution::Forecast::new(
+                                run.metadata.latest_step_execution("plan"),
+                            ),
+                        ),
                         plan_reading: PlanReading::default(),
                         body_scroll: 0,
                     });

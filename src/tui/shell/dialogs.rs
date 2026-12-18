@@ -1865,18 +1865,99 @@ fn completion_markdown_body(
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> SelectableDialogBody {
-    let lines = markdown.lines().map(str::to_owned).collect::<Vec<_>>();
     SelectableDialogBody::from_markdown_preview(
-        markdown_preview_text_with_source_map(
-            &lines,
-            palette,
-            MarkdownPreviewOptions {
-                max_width: Some(body_width.saturating_sub(2).max(1) as usize),
-                ascii: icon_mode == IconMode::Ascii,
-                ..Default::default()
-            },
-        ),
+        completion_markdown_preview(markdown, body_width, palette, icon_mode),
         body_width as usize,
+    )
+}
+
+fn difficulty_body(
+    mut source: String,
+    reason: &str,
+    forecast: &model_execution::Forecast,
+    markdown: &str,
+    width: u16,
+    palette: ThemePalette,
+    icons: IconMode,
+) -> SelectableDialogBody {
+    source.push_str("## Why this rating?\n\n");
+    for line in reason.trim().lines() {
+        source.push_str("> ");
+        source.push_str(line);
+        source.push('\n');
+    }
+    source.push('\n');
+    let headers = model_execution::Forecast::HEADERS;
+    let mut table_start = None;
+    if !forecast.rows().is_empty() {
+        source.push_str("## Original forecast\n\n");
+        table_start = Some(source.lines().count());
+        source.push_str(&format!(
+            "| {} |\n|---|---|---|---|---|\n",
+            headers.join(" | ")
+        ));
+        for row in forecast.rows() {
+            let cells = row.each_ref().map(|cell| {
+                cell.replace(['\r', '\n'], " ")
+                    .replace('\\', "\\\\")
+                    .replace('|', "\\|")
+            });
+            source.push_str(&format!("| {} |\n", cells.join(" | ")));
+        }
+        source.push('\n');
+    }
+    source.push_str(markdown);
+    let mut preview = completion_markdown_preview(&source, width, palette, icons);
+    // Keep the renderer's table source span for selection in either layout.
+    if let Some(start) = table_start
+        && let Some(index) = preview
+            .line_source_spans
+            .iter()
+            .position(|span| span.is_some_and(|s| s.start == start))
+        && preview.text.lines[index].width() > usize::from(width)
+    {
+        let span = preview.line_source_spans[index];
+        let count = preview.line_source_spans[index..]
+            .iter()
+            .take_while(|s| **s == span)
+            .count();
+        let mut lines = Vec::new();
+        for row in forecast.rows() {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            for (label, value) in headers.into_iter().zip(row) {
+                lines.push(Line::styled(
+                    format!("{label}: {value}"),
+                    palette.text_style(),
+                ));
+            }
+        }
+        preview
+            .line_source_spans
+            .splice(index..index + count, std::iter::repeat_n(span, lines.len()));
+        preview.text.lines.splice(index..index + count, lines);
+    }
+    let mut body = SelectableDialogBody::from_markdown_preview(preview, width.into());
+    body.preserve_markdown_on_select_all();
+    body
+}
+
+fn completion_markdown_preview(
+    markdown: &str,
+    body_width: u16,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> crate::tui::markdown::MarkdownPreviewText {
+    let lines = markdown.lines().map(str::to_owned).collect::<Vec<_>>();
+    markdown_preview_text_with_source_map(
+        &lines,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(body_width.saturating_sub(2).max(1) as usize),
+            ascii: icon_mode == IconMode::Ascii,
+            ..Default::default()
+        },
     )
 }
 

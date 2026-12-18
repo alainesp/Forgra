@@ -105,9 +105,9 @@ pub(super) fn compact(r: &ModelRequest, running: bool, icons: IconMode) -> Strin
     }
     text
 }
-fn profile(s: &ModelSelection) -> String {
+fn profile_label(s: &ModelSelection) -> &'static str {
     use HarnessRole::*;
-    let rating = match s.role {
+    match s.role {
         Some(ImplementHigh | ReviewHigh) => "High",
         Some(ImplementMedium | ReviewMedium) => "Medium",
         Some(ImplementLow | ReviewLow) => "Low",
@@ -116,7 +116,11 @@ fn profile(s: &ModelSelection) -> String {
         Some(WorkflowAsk) => "Ask",
         Some(WorkflowPlan) => "Plan",
         _ => "Workflow",
-    };
+    }
+}
+
+fn profile(s: &ModelSelection) -> String {
+    let rating = profile_label(s);
     let mut why = format!("{rating} profile");
     if s.manual {
         why.push_str(" · Manually selected");
@@ -169,38 +173,36 @@ pub(super) fn expectations(current: &[ModelSelection], original: &[ModelSelectio
     }
     lines.join("\n")
 }
-pub(super) fn forecast(meta: &TaskMetadata, plan: &Execution) -> String {
-    if plan.forecast.is_empty() {
-        return String::new();
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Forecast(Vec<[String; 5]>);
+
+impl Forecast {
+    pub(in crate::tui) const HEADERS: [&'static str; 5] =
+        ["Step", "Provider", "Model", "Effort", "Profile"];
+
+    pub(in crate::tui) fn new(plan: Option<&Execution>) -> Self {
+        Self(
+            plan.into_iter()
+                .flat_map(|e| &e.forecast)
+                .map(|s| {
+                    let [provider, model, effort] = planned_values(s).0;
+                    [
+                        title(&s.step),
+                        provider,
+                        model,
+                        effort,
+                        profile_label(s).into(),
+                    ]
+                })
+                .collect(),
+        )
     }
-    let mut text = "\n\nOriginal forecast".to_owned();
-    for s in &plan.forecast {
-        text.push_str(&format!(
-            "\n\n{}  {} · {}",
-            title(&s.step),
-            planned(s),
-            profile(s)
-        ));
-        if let Some(exec) = meta.step_executions.iter().rev().find(|e| {
-            e.step_id == s.step
-                && e.sequence > plan.sequence
-                && main(meta, e).is_some_and(|r| r.selection.plan == Some(plan.sequence))
-        }) && let Some(r) = main(meta, exec)
-            && (requested(s) != requested(&r.selection)
-                || confirmed(r)
-                    .iter()
-                    .zip(planned_values(s).0)
-                    .any(|(a, b)| a.as_ref().is_some_and(|a| !same(a, &b))))
-        {
-            text.push_str(&format!(
-                "\n\nLatest attempt {}  {}",
-                exec.attempt,
-                compact(r, is_running(meta, exec, r), IconMode::Unicode)
-            ));
-        }
+
+    pub(in crate::tui) fn rows(&self) -> &[[String; 5]] {
+        &self.0
     }
-    text
 }
+
 fn title(id: &str) -> String {
     let mut chars = id.chars();
     chars.next().map_or_else(String::new, |c| {

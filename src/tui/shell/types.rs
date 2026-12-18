@@ -350,6 +350,7 @@ pub(in crate::tui) struct CompletionResultDialogHits {
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum CompletionResult {
     Plan(PlanDocument),
+    Difficulty(String, crate::tui::model_execution::Forecast),
     Markdown(String),
     Implementation(ImplementationResult),
     Tests(RunTestsResult),

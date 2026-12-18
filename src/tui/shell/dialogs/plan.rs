@@ -6,7 +6,7 @@ use crate::tui::dashboard::difficulty_style;
 pub(in crate::tui) struct PlanDocument {
     markdown: String,
     pub(in crate::tui) expected: Option<String>,
-    forecast: String,
+    forecast: model_execution::Forecast,
     unavailable: Option<String>,
     classification: Option<(Difficulty, String)>,
 }
@@ -35,17 +35,13 @@ impl CheckpointBody {
             execution: execution.map(|e| e.sequence),
             document: fs::read_to_string(path)
                 .ok()
-                .map(|markdown| PlanDocument::new(markdown, execution, &run.metadata)),
+                .map(|markdown| PlanDocument::new(markdown, execution)),
         }
     }
 }
 
 impl PlanDocument {
-    pub(super) fn new(
-        markdown: String,
-        execution: Option<&StepExecutionRecord>,
-        meta: &crate::artifacts::TaskMetadata,
-    ) -> Self {
+    pub(super) fn new(markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
         let classification = execution.and_then(|e| match &e.difficulty {
             Some(PlanClassification::Classified { difficulty, reason })
                 if e.step_id == "plan" && !reason.trim().is_empty() =>
@@ -60,7 +56,7 @@ impl PlanDocument {
         });
         Self {
             expected: None,
-            forecast: execution.map_or_else(String::new, |e| model_execution::forecast(meta, e)),
+            forecast: model_execution::Forecast::new(execution),
             unavailable,
             markdown,
             classification,
@@ -79,45 +75,31 @@ impl PlanDocument {
             .as_ref()
             .map(|(_, reason)| reason)
             .or(self.unavailable.as_ref());
-        let mut expanded;
-        let source = if reading.expanded()
+        let prefix = self
+            .expected
+            .as_ref()
+            .filter(|_| reading.current.inline_forecast)
+            .map(|expected| {
+                format!(
+                    "{}\n\n",
+                    model_execution::ascii(expected, icons).replace('\n', "\n\n")
+                )
+            })
+            .unwrap_or_default();
+        if reading.expanded()
             && let Some(reason) = reason
         {
-            expanded = String::from("## Why this rating?\n\n");
-            for line in reason.trim().lines() {
-                expanded.push_str("> ");
-                expanded.push_str(line);
-                expanded.push('\n');
-            }
-            expanded.push('\n');
-            if !self.forecast.is_empty() {
-                expanded.push_str(model_execution::ascii(&self.forecast, icons).trim_start());
-                expanded.push_str("\n\n");
-            }
-            expanded.push_str(&self.markdown);
-            &expanded
-        } else {
-            &self.markdown
-        };
-        let combined;
-        let source = if reading.current.inline_forecast
-            && let Some(expected) = &self.expected
-        {
-            combined = format!(
-                "{}\n\n{source}",
-                model_execution::ascii(expected, icons).replace('\n', "\n\n")
+            return difficulty_body(
+                prefix,
+                reason,
+                &self.forecast,
+                &self.markdown,
+                width,
+                palette,
+                icons,
             );
-            &combined
-        } else {
-            source
-        };
-        let mut body = completion_markdown_body(source, width, palette, icons);
-        if reading.expanded() {
-            // Keep the blank line that ends the quote even if the preview
-            // represents it as generated whitespace without a source span.
-            body.preserve_markdown_on_select_all();
         }
-        body
+        completion_markdown_body(&(prefix + &self.markdown), width, palette, icons)
     }
 
     pub(super) fn title(
@@ -306,7 +288,7 @@ mod tests {
         let plan = PlanDocument {
             expected: None,
             unavailable: None,
-            forecast: String::new(),
+            forecast: Default::default(),
             markdown: "# Plan".into(),
             classification: Some((Difficulty::High, "reason".into())),
         };

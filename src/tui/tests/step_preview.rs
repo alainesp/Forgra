@@ -24,6 +24,13 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
             let (mut run, _) =
                 single_artifact_recent_task(&root, "plan", "plan.md", "## My plan\n\nDo work.");
             run.metadata.step_executions[0].difficulty = Some(classification(rating));
+            let execution = &mut run.metadata.step_executions[0];
+            execution.requests.push(recorded_request());
+            let mut selection = recorded_request().selection;
+            selection.step = "implement".into();
+            selection.role = Some(HarnessRole::ImplementMedium);
+            selection.fallback = Some("Hidden explanation".into());
+            execution.forecast.push(selection);
             let card = TaskCardSelection::Recent(run.metadata.id);
             app.palette.error = Color::Rgb(212, 1, 2);
             app.palette.warning = Color::Rgb(213, 3, 4);
@@ -48,6 +55,12 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
             app.recent_tasks = vec![run];
             click_step(&mut app, scope, card);
             let _guard = crate::tui::guarded_fs::forbid_io();
+            assert!(
+                app.pending_completion_result_dialog()
+                    .unwrap()
+                    .model
+                    .is_none()
+            );
             for expanded in [false, true] {
                 let arrow = match (archived, expanded) {
                     (true, true) => "v",
@@ -72,6 +85,27 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                     let text = buffer_area_text(&buffer, hit.text_area);
                     assert_eq!(text.contains("Why this rating?"), expanded);
                     assert_eq!(text.contains("Several subsystems."), expanded);
+                }
+                if expanded {
+                    for width in [48, 140] {
+                        let frame = render_to_text(&mut app, width, 44);
+                        assert!(
+                            frame.contains(if width == 48 {
+                                "Step: Implement"
+                            } else {
+                                "| Provider "
+                            }),
+                            "{frame}"
+                        );
+                        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+                        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                        let copy = take_test_clipboard_text().unwrap();
+                        assert!(
+                            copy.contains("| Implement | Codex | Astra 6.3 | High | Medium |"),
+                            "{copy}"
+                        );
+                        assert!(!copy.contains("Hidden explanation"));
+                    }
                 }
                 app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
                 app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
@@ -114,6 +148,11 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
         .collect::<String>();
     fs::write(step_artifact_path(&run, "plan"), &plan).unwrap();
     run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    let mut saved = recorded_request().selection;
+    saved.step = "implement".into();
+    saved.role = Some(HarnessRole::ImplementHigh);
+    saved.model = Some("long-model-name".repeat(10));
+    run.metadata.step_executions[0].forecast.push(saved);
     ArtifactStore::find_from(&root, run.metadata.id)
         .unwrap()
         .replace_metadata(&run.metadata)
@@ -171,7 +210,12 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
     let copied = take_test_clipboard_text().unwrap();
     assert!(copied.contains("Why this rating?"));
-    assert!(copied.contains("> Several subsystems.\n> Test recovery carefully.\n\n- Passage 001"));
+    assert!(
+        copied
+            .contains("> Several subsystems.\n> Test recovery carefully.\n\n## Original forecast")
+    );
+    assert!(copied.contains("| Implement | Codex |"));
+    assert!(copied.contains("- Passage 001"));
     assert!(copied.contains("Passage 100"));
     key(&mut app, KeyCode::PageDown);
     render_to_text(&mut app, 110, 24);
@@ -779,6 +823,10 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             difficulty: rating,
             reason: "Verify the cache. Exercise restart.\n\n".repeat(60),
         });
+        let mut saved = recorded_request().selection;
+        saved.step = "review".into();
+        saved.role = Some(HarnessRole::ReviewHigh);
+        run.metadata.step_executions[0].forecast.push(saved);
         app.palette.success = Color::Rgb(1, 2, 3);
         app.palette.warning = Color::Rgb(4, 5, 6);
         app.palette.error = Color::Rgb(7, 8, 9);
@@ -834,6 +882,9 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             }
             let buffer = render_to_buffer(&mut app, 160, 44);
             assert!(buffer_to_text(&buffer).contains("Verify the cache"));
+            if scrolled {
+                assert!(buffer_to_text(&buffer).contains("Original forecast"));
+            }
             let body = app.layout.completion_result_body_hit.as_ref().unwrap();
             let y = body.dialog_area.y;
             let scroll = app.pending_completion_result_dialog().unwrap().body_scroll;
@@ -952,9 +1003,12 @@ fn model_details_cold_warm_copy_toggle_and_history() {
     for archived in [false, true] {
         let (_temp, root) = temp_root();
         let (mut app, tx, logs) = test_app_with_channels(root.clone());
-        let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original result");
+        let (mut run, _) =
+            single_artifact_recent_task(&root, "ask", "output.md", "Original result");
         let card = TaskCardSelection::Recent(run.metadata.id);
         let mut request = recorded_request();
+        request.selection.step = "ask".into();
+        request.selection.role = Some(HarnessRole::WorkflowAsk);
         run.metadata.step_executions[0]
             .requests
             .push(request.clone());
@@ -1018,7 +1072,7 @@ fn model_details_cold_warm_copy_toggle_and_history() {
             .push(request.clone());
         let now = OffsetDateTime::now_utc();
         run.metadata.record_step_execution_start("review", 1, now);
-        run.metadata.record_step_execution_start("plan", 2, now);
+        run.metadata.record_step_execution_start("ask", 2, now);
         request.owner = 3;
         request.index = 1;
         request.selection.effort = Some("high".into());
@@ -1480,4 +1534,176 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
         .unwrap()
         .body;
     assert!(details.contains("Classification 2 · Interrupted"));
+}
+
+#[test]
+fn plan_and_git_results_ignore_model_expansion() {
+    for step in ["plan", "git"] {
+        for content in ["", "Original result"] {
+            let (_temp, root) = temp_root();
+            let mut app = test_app(root.clone());
+            let file = if step == "plan" {
+                "plan.md"
+            } else {
+                "output.md"
+            };
+            let (mut run, _) = single_artifact_recent_task(&root, step, file, content);
+            let mut request = recorded_request();
+            request.selection.step = step.into();
+            run.metadata.step_executions[0].requests.push(request);
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            app.recent_tasks = vec![run];
+            app.open_core_tab(MainView::Dashboard);
+            click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for key in ['m', 'M'] {
+                app.handle_completion_result_dialog_key(KeyEvent::new(
+                    KeyCode::Char(key),
+                    KeyModifiers::NONE,
+                ));
+                let buffer = render_to_buffer(&mut app, 120, 40);
+                let dialog = app
+                    .layout
+                    .completion_result_body_hit
+                    .as_ref()
+                    .unwrap()
+                    .dialog_area;
+                let frame = buffer_area_text(&buffer, dialog);
+                let area = app
+                    .layout
+                    .completion_result_body_hit
+                    .as_ref()
+                    .unwrap()
+                    .text_area;
+                assert!(!app.toggle_model_details(Some((area.x, area.y))));
+                assert!(
+                    app.pending_completion_result_dialog()
+                        .unwrap()
+                        .model
+                        .is_none()
+                );
+                assert!(!frame.contains("Astra"), "{frame}");
+                assert!(
+                    frame.contains(if content.is_empty() {
+                        "Result unavailable"
+                    } else {
+                        content
+                    }),
+                    "{frame}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_forecast_across_difficulty_views() {
+    for rating in [
+        Some(Difficulty::High),
+        Some(Difficulty::Medium),
+        Some(Difficulty::Low),
+        None,
+    ] {
+        for saved in [true, false] {
+            let (_temp, root) = temp_root();
+            let label = rating.map_or_else(
+                || "Difficulty unavailable".into(),
+                |r| format!("Difficulty: {r:?}"),
+            );
+            let mut approval = waiting_question_task_with_id(
+                &root,
+                None,
+                "checkpoint",
+                "approval",
+                "Approve?",
+                UserQuestionPresentation::PlanApproval {
+                    plan_step: "plan".into(),
+                },
+                OffsetDateTime::now_utc(),
+            );
+            fs::write(step_artifact_path(&approval, "plan"), "Plan body").unwrap();
+            let (mut completed, _) =
+                single_artifact_recent_task(&root, "plan", "plan.md", "Plan body");
+            for run in [&mut approval, &mut completed] {
+                let plan = &mut run.metadata.step_executions[0];
+                plan.difficulty = Some(rating.map_or_else(
+                    || PlanClassification::Skipped {
+                        warning: "Assessment failed".into(),
+                    },
+                    classification,
+                ));
+                if saved {
+                    let mut selection = recorded_request().selection;
+                    selection.step = "implement".into();
+                    selection.role = Some(HarnessRole::ImplementMedium);
+                    selection.model = Some("long-model-name".repeat(12));
+                    plan.forecast.push(selection);
+                }
+            }
+            completed.metadata.record_step_execution_start(
+                "implement",
+                1,
+                OffsetDateTime::now_utc(),
+            );
+            let mut later = recorded_request();
+            later.owner = 2;
+            later.selection.step = "implement".into();
+            later.selection.plan = Some(1);
+            completed.metadata.step_executions[1].requests.push(later);
+            ArtifactStore::find_from(&root, approval.metadata.id)
+                .unwrap()
+                .replace_metadata(&approval.metadata)
+                .unwrap();
+            let mut app = test_app(root.clone());
+            app.selected_task_card = Some(TaskCardSelection::Recent(approval.metadata.id));
+            app.recent_tasks = vec![approval];
+            project_fixture_tasks(&mut app);
+            let check = |app: &mut TuiApp| {
+                let _guard = crate::tui::guarded_fs::forbid_io();
+                for _ in 0..2 {
+                    let frame = render_to_text(app, 120, 44);
+                    assert!(frame.contains("Why this rating?"), "{frame}");
+                    assert_eq!(frame.contains("Original forecast"), saved, "{frame}");
+                    assert_eq!(frame.contains("Step: Implement"), saved, "{frame}");
+                    assert!(!frame.contains("Latest attempt"));
+                }
+            };
+            render_to_text(&mut app, 120, 44);
+            let area = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+            click_title(&mut app, area, &label);
+            check(&mut app);
+            for standalone in [false, true] {
+                let mut app = test_app(root.clone());
+                app.open_core_tab(MainView::Dashboard);
+                app.recent_tasks = vec![completed.clone()];
+                if standalone {
+                    render_to_text(&mut app, 160, 44);
+                    let area = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                        matches!(kind, MainContentHitKind::Difficulty(..))
+                    })
+                    .area;
+                    app.handle_mouse_event(mouse(
+                        MouseEventKind::Down(MouseButton::Left),
+                        area.x,
+                        area.y,
+                    ));
+                } else {
+                    click_step(
+                        &mut app,
+                        TaskDetailHitScope::Dashboard,
+                        TaskCardSelection::Recent(completed.metadata.id),
+                    );
+                    render_to_text(&mut app, 120, 44);
+                    let area = app
+                        .layout
+                        .completion_result_body_hit
+                        .as_ref()
+                        .unwrap()
+                        .dialog_area;
+                    click_title(&mut app, area, &label);
+                }
+                check(&mut app);
+            }
+        }
+    }
 }

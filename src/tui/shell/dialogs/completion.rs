@@ -26,6 +26,7 @@ impl CompletionResultDialog {
             });
         Self {
             model: execution
+                .filter(|_| !matches!(step_id, "plan" | "git"))
                 .and_then(|e| model_execution::details(&run.metadata, e))
                 .map(Box::new),
             task_id: run.metadata.id,
@@ -73,11 +74,7 @@ impl CompletionResult {
             bail!("Result artifact '{relative}' is empty.");
         }
         if markdown && id == "plan" {
-            return Ok(Self::Plan(PlanDocument::new(
-                text,
-                Some(execution),
-                &run.metadata,
-            )));
+            return Ok(Self::Plan(PlanDocument::new(text, Some(execution))));
         }
         if markdown {
             return Ok(Self::Markdown(text));
@@ -148,6 +145,17 @@ impl CompletionResult {
     ) -> SelectableDialogBody {
         let text = match self {
             Self::Plan(plan) => return plan.body(reading, width, palette, icon_mode),
+            Self::Difficulty(reason, forecast) => {
+                return difficulty_body(
+                    String::new(),
+                    reason,
+                    forecast,
+                    "",
+                    width,
+                    palette,
+                    icon_mode,
+                );
+            }
             Self::Markdown(markdown) => {
                 return completion_markdown_body(markdown, width, palette, icon_mode);
             }

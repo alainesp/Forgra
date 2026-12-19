@@ -619,6 +619,15 @@ impl TuiApp {
             self.set_cursor_target(None);
             self.render_branch_picker(frame, root);
         }
+        self.layout.project_picker_area = None;
+        self.layout.project_picker_row_hits.clear();
+        if self.project_picker.is_some()
+            && !self.project_picker_suppressed()
+            && self.branch_picker.is_none()
+        {
+            self.set_cursor_target(None);
+            self.render_project_picker(frame, root);
+        }
         if self.settings.popover.is_some() {
             self.set_cursor_target(None);
             self.render_settings_popover(frame, root);
@@ -655,11 +664,29 @@ impl TuiApp {
             || self.task_label_editor.is_some()
             || self.review_picker.is_some()
             || self.branch_picker.is_some()
+            || self.project_picker.is_some()
             || self.settings.popover.is_some()
             || self.charts.picker.is_some()
             || self.composer.popover.is_some()
             || self.composer.slash_completion.is_some()
             || self.composer.file_completion.is_some()
+    }
+
+    fn project_picker_suppressed(&self) -> bool {
+        self.modal_dialogs_visible()
+            || self.onboarding.is_some()
+            || self.opencode_view.is_some()
+            || self.progress_dialog.is_some()
+            || self.command_palette.is_some()
+            || self.task_label_editor.is_some()
+            || self.review_picker.is_some()
+            || self.branch_picker.is_some()
+            || self.settings.popover.is_some()
+            || self.charts.picker.is_some()
+            || self.composer.popover.is_some()
+            || self.composer.slash_completion.is_some()
+            || self.composer.file_completion.is_some()
+            || self.harness_limits_overlay.is_some()
     }
 
     pub(in crate::tui) fn visible_dashboard_user_question_dialog_owner(
@@ -1790,6 +1817,7 @@ impl TuiApp {
             self.task_recovery_warning.as_deref().map(Plain),
             self.projection_warning.as_deref().map(Plain),
             self.project_warning.as_deref().map(Plain),
+            self.project_registry_warning.as_deref().map(Plain),
             queue.filter(|_| view != MainView::Dashboard).map(Plain),
             self.backlog_warning.as_deref().map(Plain),
             self.interactive_session_warning.as_deref().map(Plain),
@@ -1955,7 +1983,10 @@ impl TuiApp {
             let field_width = spans_width(&field.spans);
             if matches!(
                 field.field,
-                FooterField::HarnessLimits | FooterField::GitBranch | FooterField::Worktrees
+                FooterField::HarnessLimits
+                    | FooterField::GitBranch
+                    | FooterField::Worktrees
+                    | FooterField::Workspace
             ) && cursor < rendered_width
                 && field_width > 0
             {

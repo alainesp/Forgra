@@ -4,6 +4,7 @@ mod ask_chat;
 mod banked_reset;
 mod opencode;
 mod opencode_limits;
+mod project_picker;
 mod question_dialogs;
 mod settings_trust;
 mod step_preview;

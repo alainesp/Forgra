@@ -48,6 +48,7 @@ pub(super) enum TuiMessage {
     Refresh(TuiRefreshMessage),
     Projection(TuiProjectionMessage),
     Backlog(TuiBacklogMessage),
+    Project(TuiProjectMessage),
     GeneratedCommitMessage {
         id: Uuid,
         result: Result<GeneratedGitCommitPrefill, String>,
@@ -56,6 +57,21 @@ pub(super) enum TuiMessage {
         result: Result<WorktreePruneReport, String>,
     },
     Onboarding(TuiOnboardingMessage),
+}
+
+pub(super) enum TuiProjectMessage {
+    Registered {
+        generation: u64,
+        result: Result<Vec<ProjectRow>, String>,
+    },
+    Refreshed {
+        generation: u64,
+        result: Result<Vec<ProjectRow>, String>,
+    },
+    LaunchFinished {
+        target: ProjectLaunchTarget,
+        result: Result<(), String>,
+    },
 }
 
 pub(super) enum TuiProjectionMessage {
@@ -226,6 +242,7 @@ impl TuiMessage {
             Self::DoctorFinished(_)
             | Self::Refresh(_)
             | Self::Projection(_)
+            | Self::Project(_)
             | Self::GeneratedCommitMessage { .. }
             | Self::WorktreePruneFinished { .. }
             | Self::ExplanationTranscript
@@ -455,6 +472,7 @@ impl TuiApp {
                 self.handle_projection_message(message, app_tx);
             }
             TuiMessage::Backlog(message) => self.handle_backlog_message(message),
+            TuiMessage::Project(message) => self.handle_project_message(message, app_tx),
             TuiMessage::GeneratedCommitMessage { id, result } => {
                 // The loop still drains input for the spinner before the next draw.
                 if let Some(request) = &mut self.commit_generation

@@ -115,6 +115,18 @@ pub struct TuiApp {
     pub(super) pending_user_question_submission: Option<PendingUserQuestionSubmission>,
     pub(super) saved_user_question_drafts: BTreeMap<UserQuestionKey, UserQuestionDraftState>,
     pub(super) branch_picker: Option<BranchPickerState>,
+    pub(super) project_registry_path: Option<std::path::PathBuf>,
+    pub(super) project_launcher: Arc<dyn ProjectLauncher>,
+    pub(super) project_snapshot: Vec<ProjectRow>,
+    pub(super) project_generation: u64,
+    pub(super) project_loaded: bool,
+    pub(super) project_registry_refresh_pending: bool,
+    pub(super) project_registry_refresh_queued: bool,
+    pub(super) project_registration_started: bool,
+    pub(super) project_registry_warning: Option<String>,
+    pub(super) project_picker: Option<ProjectPickerState>,
+    pub(super) project_launch_pending: Option<ProjectLaunchTarget>,
+    pub(super) project_launch_outcome: Option<ProjectLaunchOutcome>,
     pub(super) onboarding: Option<OnboardingWizard>,
     pub(super) onboarding_request_id: u64,
     pub(super) settings: SettingsState,
@@ -220,6 +232,33 @@ pub struct TuiApp {
     pub(super) run_action_errors: BTreeMap<Uuid, String>,
 }
 
+fn default_project_launcher() -> Arc<dyn ProjectLauncher> {
+    #[cfg(test)]
+    {
+        Arc::new(TestDisabledProjectLauncher)
+    }
+    #[cfg(not(test))]
+    {
+        Arc::new(RealProjectLauncher::default())
+    }
+}
+
+#[cfg(test)]
+fn default_project_registry_path() -> (Option<std::path::PathBuf>, Option<String>) {
+    (None, None)
+}
+
+#[cfg(not(test))]
+fn default_project_registry_path() -> (Option<std::path::PathBuf>, Option<String>) {
+    match crate::runtime_config::projects::path() {
+        Ok(path) => (Some(path), None),
+        Err(error) => (
+            None,
+            Some(format!("Project registry unavailable: {error:#}")),
+        ),
+    }
+}
+
 impl TuiApp {
     pub fn new(current_dir: Utf8PathBuf) -> Result<Self> {
         #[cfg(test)]
@@ -232,6 +271,23 @@ impl TuiApp {
     pub(super) fn new_with_defaults(
         current_dir: Utf8PathBuf,
         defaults_path: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let (project_registry_path, project_registry_warning) = default_project_registry_path();
+        Self::new_with_injected(
+            current_dir,
+            defaults_path,
+            project_registry_path,
+            project_registry_warning,
+            default_project_launcher(),
+        )
+    }
+
+    pub(super) fn new_with_injected(
+        current_dir: Utf8PathBuf,
+        defaults_path: Option<std::path::PathBuf>,
+        project_registry_path: Option<std::path::PathBuf>,
+        project_registry_warning: Option<String>,
+        project_launcher: Arc<dyn ProjectLauncher>,
     ) -> Result<Self> {
         let workflows = tui_workflow_list(built_in_registry()?.list());
         let base_dir = current_dir.clone();
@@ -387,6 +443,7 @@ impl TuiApp {
             }
             wizard
         });
+        let project_loaded = project_registry_path.is_none();
         let restored_workspace = restore_workspace_state(
             &ui_state,
             &base_dir,
@@ -523,6 +580,18 @@ impl TuiApp {
             pending_user_question_submission: None,
             saved_user_question_drafts: BTreeMap::new(),
             branch_picker: None,
+            project_registry_path,
+            project_launcher,
+            project_snapshot: Vec::new(),
+            project_generation: 0,
+            project_loaded,
+            project_registry_refresh_pending: false,
+            project_registry_refresh_queued: false,
+            project_registration_started: false,
+            project_registry_warning,
+            project_picker: None,
+            project_launch_pending: None,
+            project_launch_outcome: None,
             onboarding,
             onboarding_request_id: 0,
             settings: SettingsState::default(),

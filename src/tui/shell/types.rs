@@ -785,6 +785,12 @@ pub(in crate::tui) struct BranchPickerRowHit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ProjectPickerRowHit {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) area: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum PopoverMouseResult {
     None,
     Dismissed,
@@ -886,6 +892,8 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) footer_field_hits: Vec<FooterFieldHit>,
     pub(in crate::tui) branch_picker_area: Option<Rect>,
     pub(in crate::tui) branch_picker_row_hits: Vec<BranchPickerRowHit>,
+    pub(in crate::tui) project_picker_area: Option<Rect>,
+    pub(in crate::tui) project_picker_row_hits: Vec<ProjectPickerRowHit>,
     pub(in crate::tui) confirmation_button_hits: Vec<ConfirmationButtonHit>,
     pub(in crate::tui) why_popup: Option<(Rect, crate::diagnostic::Origin)>,
     pub(in crate::tui) step_failure_button_hits: Vec<StepFailureDialogButtonHit>,

@@ -111,6 +111,10 @@ impl TuiApp {
             self.handle_branch_picker_key(key, app_tx);
             return Ok(false);
         }
+        if self.project_picker.is_some() {
+            self.handle_project_picker_key(key, app_tx);
+            return Ok(false);
+        }
         if self.handle_harness_limits_overlay_key(key, app_tx) {
             return Ok(false);
         }
@@ -223,6 +227,14 @@ impl TuiApp {
         }
         if let Some(p) = &mut self.review_picker {
             p.filter(text);
+            return Ok(());
+        }
+        if self.project_picker.is_some() {
+            let rows = &self.project_snapshot;
+            if let Some(p) = self.project_picker.as_mut() {
+                p.query.push_str(text);
+                p.clamp_for_filter(rows);
+            }
             return Ok(());
         }
         if self.onboarding.is_some() {
@@ -959,6 +971,10 @@ impl TuiApp {
             self.handle_branch_picker_mouse_down(column, row, app_tx);
             return Ok(false);
         }
+        if self.project_picker.is_some() {
+            self.handle_project_picker_mouse_down(column, row, app_tx);
+            return Ok(false);
+        }
 
         if self.handle_footer_field_mouse_down(column, row, app_tx) {
             return Ok(false);
@@ -1180,6 +1196,11 @@ impl TuiApp {
             && hit.field == FooterField::HarnessLimits
         {
             self.open_limits_view(hit.area, hit.view);
+            return true;
+        } else if let Some(hit) = self.footer_field_hit_at(column, row)
+            && hit.field == FooterField::Workspace
+        {
+            self.open_project_picker(hit.area, app_tx);
             return true;
         } else if let Some(hit) = self.footer_field_hit_at(column, row)
             && hit.field == FooterField::GitBranch
@@ -1635,6 +1656,9 @@ impl TuiApp {
             return;
         }
         if self.handle_branch_picker_scroll(delta) {
+            return;
+        }
+        if self.handle_project_picker_scroll(delta) {
             return;
         }
         if let Some(pane) = self.pane_tab_strip_at(column, row) {

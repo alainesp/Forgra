@@ -10177,6 +10177,7 @@ impl TuiApp {
         self.command_palette = None;
         self.review_picker = None;
         self.branch_picker = None;
+        self.project_picker = None;
         self.settings.popover = None;
         self.charts.picker = None;
         self.composer.popover = None;

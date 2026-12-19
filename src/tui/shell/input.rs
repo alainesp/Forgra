@@ -673,9 +673,22 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
-        if self.pending_quit.is_some()
-            || (self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none())
-        {
+        if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && let Some(crate::tui::opencode::View::AgentApproval { selected, rows, .. }) =
+                    &mut self.opencode_view
+                && point_in_rect(mouse.column, mouse.row, *rows)
+            {
+                *selected = usize::from(mouse.row - rows.y);
+                return self.handle_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    app_tx,
+                    log_tx,
+                );
+            }
             return Ok(false);
         }
         if self.plan_mouse(mouse, app_tx)? {
@@ -1940,8 +1953,13 @@ impl TuiApp {
                 }
             }
             PopoverHitKind::SettingsHarnessEntry(index) => {
-                self.settings.popover = Some(SettingsPopover::Harness { selected: index });
-                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                if let Some(SettingsPopover::Harness { selected }) = &mut self.settings.popover {
+                    *selected = index;
+                    self.handle_settings_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
             }
             PopoverHitKind::SettingsModelEntry(index) => {
                 if let Some(SettingsPopover::Model { value, .. }) = self.settings.popover.clone() {

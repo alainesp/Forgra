@@ -309,6 +309,13 @@ impl FilePicker {
 pub(super) enum View {
     Loading(Uuid),
     Agent(Option<HarnessRole>, Vec<String>, String, usize, String),
+    AgentApproval {
+        role: HarnessRole,
+        agent: Option<String>,
+        unverified: bool,
+        selected: usize,
+        rows: Rect,
+    },
     Files(FilePicker),
     Range(String, String, usize),
     Preview(Snapshot, bool, u16),
@@ -372,7 +379,7 @@ impl View {
             0,
         )
     }
-    pub(super) fn render(&self, frame: &mut Frame<'_>) {
+    pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
         let root = frame.area();
         let area = Rect::new(
             root.width / 10,
@@ -387,6 +394,57 @@ impl View {
                 format!("{state}\n{}", choices(&filter(ids, q), q, *i)),
                 0,
             ),
+            Self::AgentApproval {
+                agent,
+                unverified,
+                selected,
+                rows,
+                ..
+            } => {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title("OpenCode primary agent · Esc cancels");
+                let inner = block.inner(area);
+                let mut lines = Vec::new();
+                for (index, label) in ["Trust Full Access", "Use Ask the User", "Cancel"]
+                    .iter()
+                    .enumerate()
+                {
+                    let marker = if *selected == index { "›" } else { " " };
+                    lines.push(Line::from(format!("{marker} {label}")));
+                }
+                let prefix = if *unverified {
+                    "Unverified agent: "
+                } else {
+                    "Agent: "
+                };
+                let id = agent.as_deref().unwrap_or("Provider default");
+                let fits = lines
+                    .iter()
+                    .all(|line| line.width() <= usize::from(inner.width));
+                lines.extend(soft_wrap_line(
+                    &Line::from(format!("{prefix}{id}")),
+                    inner.width,
+                ));
+                lines.extend(soft_wrap_line(
+                    &Line::from("Trust also authorizes repository configuration and plugins."),
+                    inner.width,
+                ));
+                frame.render_widget(Clear, area);
+                frame.render_widget(block, area);
+                if fits && lines.len() <= usize::from(inner.height) {
+                    *rows = Rect { height: 3, ..inner };
+                    frame.render_widget(Paragraph::new(lines), inner);
+                } else {
+                    *rows = Rect::default();
+                    frame.render_widget(
+                        Paragraph::new("Resize to confirm · Esc cancels")
+                            .wrap(Wrap { trim: false }),
+                        inner,
+                    );
+                }
+                return;
+            }
             Self::Files(picker) => (
                 "Text files · Enter preview · Ctrl+L select lines · Delete remove",
                 picker.visible(usize::from(area.height)),
@@ -662,6 +720,38 @@ impl TuiApp {
             return Ok(());
         }
         match &mut view {
+            View::AgentApproval {
+                role,
+                agent,
+                selected,
+                rows,
+                ..
+            } => match key.code {
+                KeyCode::Enter if rows.is_empty() && *selected != 2 => {
+                    self.opencode_view = Some(view);
+                    return Ok(());
+                }
+                KeyCode::Down | KeyCode::Tab => *selected = (*selected + 1) % 3,
+                KeyCode::Up | KeyCode::BackTab => *selected = (*selected + 2) % 3,
+                KeyCode::Enter => {
+                    if *selected == 2 {
+                        return Ok(());
+                    }
+                    let mut profile = profile_for_role_or_default(&self.forgra_config, *role);
+                    ensure!(
+                        profile.harness == HarnessKind::OpenCode
+                            && profile.approval_policy == Some(ApprovalPolicy::FullAccess),
+                        "Role changed. Select the agent again."
+                    );
+                    profile.opencode_agent = agent.take();
+                    if *selected == 1 {
+                        profile.approval_policy = Some(ApprovalPolicy::AskUser);
+                    }
+                    self.save_role_profile(*role, profile, TrustIntent::Authorize);
+                    return Ok(());
+                }
+                _ => {}
+            },
             View::Trust(t, i) => match key.code {
                 KeyCode::Down => *i = (*i + 1).min(2),
                 KeyCode::Up => *i = i.saturating_sub(1),
@@ -739,11 +829,24 @@ impl TuiApp {
                     "Invalid primary agent"
                 );
                 let inherit = role.is_none() && value == "Inherit role";
-                let agent = (!inherit && value != "Provider default").then_some(value);
+                let agent = (!inherit && (ctrl || value != "Provider default")).then_some(value);
                 if let Some(role) = *role {
                     let mut p = profile_for_role_or_default(&self.forgra_config, role);
+                    if p.harness != HarnessKind::OpenCode || p.opencode_agent == agent {
+                        return Ok(());
+                    }
+                    if p.approval_policy == Some(ApprovalPolicy::FullAccess) {
+                        self.opencode_view = Some(View::AgentApproval {
+                            role,
+                            agent,
+                            unverified: ctrl,
+                            selected: 2,
+                            rows: Rect::default(),
+                        });
+                        return Ok(());
+                    }
                     p.opencode_agent = agent;
-                    self.save_role_profile(role, p, false);
+                    self.save_role_profile(role, p, TrustIntent::Preserve);
                 } else {
                     self.composer.active_target_config_mut().agent_selection = if inherit {
                         AgentSelection::Inherit

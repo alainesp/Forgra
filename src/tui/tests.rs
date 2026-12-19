@@ -5,6 +5,7 @@ mod banked_reset;
 mod opencode;
 mod opencode_limits;
 mod question_dialogs;
+mod settings_trust;
 mod step_preview;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42733,6 +42734,7 @@ fn settings_harness_change_clears_codex_sandbox_and_keeps_approval_policy() {
     app.settings.selection = SettingsSelection::Role(0);
     app.settings.selected_column = SettingsColumn::Harness;
     app.settings.popover = Some(SettingsPopover::Harness { selected: 1 });
+    assert!(render_to_text(&mut app, 140, 44).contains("Codex · Trust Full Access"));
 
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -42765,6 +42767,7 @@ fn settings_harness_change_clears_codex_sandbox_and_keeps_approval_policy() {
 
     app.settings.selected_column = SettingsColumn::Harness;
     app.settings.popover = Some(SettingsPopover::Harness { selected: 0 });
+    assert!(render_to_text(&mut app, 140, 44).contains("Codex · Trust Full Access"));
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &app_tx,

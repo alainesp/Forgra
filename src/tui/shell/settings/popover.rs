@@ -53,20 +53,50 @@ impl TuiApp {
             SettingsPopover::Harness { selected } => {
                 let profile = self.effective_role_profile(self.selected_settings_role());
                 let entries = self.harness_picker_entries(profile.harness);
+                let full = profile.approval_policy == Some(ApprovalPolicy::FullAccess);
                 let labels = entries
                     .iter()
-                    .map(|harness| harness.display_name().to_owned())
+                    .map(|harness| {
+                        let name = harness.display_name();
+                        if full && matches!(harness, HarnessKind::Codex | HarnessKind::OpenCode) {
+                            format!("{name} · Trust Full Access")
+                        } else {
+                            name.to_owned()
+                        }
+                    })
                     .collect::<Vec<_>>();
-                self.render_settings_list_popover(
+                let title = if full && entries.contains(&HarnessKind::OpenCode) {
+                    "Harness · OpenCode trusts repository config and plugins"
+                } else {
+                    "Harness"
+                };
+                let (inner, offset) = self.render_settings_list_popover(
                     frame,
                     area,
                     ListPopoverRender {
-                        title: "Harness",
+                        title,
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsHarnessEntry,
                     },
                 );
+                self.settings.rendered_full_access = full.then(|| {
+                    let width = usize::from(inner.width);
+                    let visible = offset..offset + usize::from(inner.height);
+                    let shown = entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, harness)| {
+                            // The list reserves two cells for the selection marker.
+                            (visible.contains(&index)
+                                && display_width(&labels[index]) + 2 <= width
+                                && (harness != HarnessKind::OpenCode
+                                    || display_width(title) <= width))
+                                .then_some(harness)
+                        })
+                        .collect();
+                    (self.selected_settings_role(), shown)
+                });
             }
             SettingsPopover::Model {
                 value,
@@ -121,19 +151,21 @@ impl TuiApp {
                     },
                 );
             }
-            SettingsPopover::Approval { selected } => self.render_settings_list_popover(
-                frame,
-                area,
-                ListPopoverRender {
-                    title: "Approval",
-                    entries: &settings_approval_entries()
-                        .iter()
-                        .map(|policy| policy.display_label().to_owned())
-                        .collect::<Vec<_>>(),
-                    selected: *selected,
-                    hit_kind: PopoverHitKind::SettingsApprovalEntry,
-                },
-            ),
+            SettingsPopover::Approval { selected } => {
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Approval",
+                        entries: &settings_approval_entries()
+                            .iter()
+                            .map(|policy| policy.display_label().to_owned())
+                            .collect::<Vec<_>>(),
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::SettingsApprovalEntry,
+                    },
+                );
+            }
             SettingsPopover::LabelDefinitions { edit } => {
                 self.render_settings_text_editor_popover(
                     frame,
@@ -182,7 +214,7 @@ impl TuiApp {
         frame: &mut Frame<'_>,
         area: Rect,
         render: ListPopoverRender<'_>,
-    ) {
+    ) -> (Rect, usize) {
         let height = (render.entries.len() as u16).saturating_add(2).clamp(4, 10);
         let width = render
             .entries
@@ -190,6 +222,7 @@ impl TuiApp {
             .map(|entry| display_width(entry).min(usize::from(u16::MAX)) as u16)
             .max()
             .unwrap_or(12)
+            .max(display_width(render.title) as u16)
             .saturating_add(8)
             .clamp(24, 110);
         let popup = self.settings_popover_rect(width, height, area);
@@ -217,6 +250,7 @@ impl TuiApp {
             0,
             render.hit_kind,
         );
+        (inner_panel_rect(popup), state.offset())
     }
 
     pub(in crate::tui) fn render_settings_editor_popover(
@@ -314,6 +348,7 @@ impl TuiApp {
         let profile = self.effective_role_profile(role);
         self.settings.popover = match self.settings.selected_column {
             SettingsColumn::Harness => {
+                self.settings.rendered_full_access = None;
                 let entries = self.harness_picker_entries(profile.harness);
                 let selected = entries
                     .iter()

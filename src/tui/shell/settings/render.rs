@@ -46,11 +46,11 @@ impl TuiApp {
             HarnessKind::Codex => self
                 .codex_trust_evaluation
                 .as_ref()
-                .is_some_and(|evaluation| evaluation.affects_role(role)),
+                .is_none_or(|evaluation| evaluation.affects_role(role)),
             HarnessKind::OpenCode => self
                 .opencode_trust_evaluation
                 .as_ref()
-                .is_some_and(|evaluation| evaluation.affects_role(role)),
+                .is_none_or(|evaluation| evaluation.affects_role(role)),
             _ => false,
         };
         if profile.approval_policy == Some(ApprovalPolicy::FullAccess) && ignored {

@@ -180,7 +180,7 @@ impl TuiApp {
         self.render_recovery_picker(frame, chunks[0]);
         if self.opencode_view.is_some()
             && self.select_visible_modal_dialog().is_none()
-            && let Some(view) = &self.opencode_view
+            && let Some(view) = &mut self.opencode_view
         {
             view.render(frame);
             return;

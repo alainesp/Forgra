@@ -278,7 +278,7 @@ impl TuiApp {
                 let entries = self.harness_picker_entries(profile.harness);
                 let count = entries.len();
                 match key.code {
-                    KeyCode::Esc => {}
+                    KeyCode::Esc => self.settings.rendered_full_access = None,
                     KeyCode::Down | KeyCode::Tab => {
                         selected = next_index(selected, count);
                         self.settings.popover = Some(SettingsPopover::Harness { selected });
@@ -294,6 +294,18 @@ impl TuiApp {
                         }
                         if let Some(harness) = entries.get(selected).copied() {
                             let mut profile = self.settings_edit_profile(role);
+                            if profile.approval_policy == Some(ApprovalPolicy::FullAccess)
+                                && !self.settings.rendered_full_access.take().is_some_and(
+                                    |(shown_role, shown)| {
+                                        shown_role == role
+                                            && shown.get(selected) == Some(&Some(harness))
+                                    },
+                                )
+                            {
+                                self.error_message =
+                                    Some("Show the full provider details and select again.".into());
+                                return;
+                            }
                             let harness_changed = profile.harness != harness;
                             if harness_changed {
                                 profile.model = None;
@@ -312,7 +324,7 @@ impl TuiApp {
                                     .apply(&mut profile);
                             }
                             profile.harness = harness;
-                            self.save_role_profile(role, profile, false);
+                            self.save_role_profile(role, profile, TrustIntent::Authorize);
                         }
                     }
                     _ => self.settings.popover = Some(SettingsPopover::Harness { selected }),
@@ -391,7 +403,7 @@ impl TuiApp {
                         ) {
                             profile.codex_service_tier = Some(speed);
                         }
-                        self.save_role_profile(role, profile, false);
+                        self.save_role_profile(role, profile, TrustIntent::Preserve);
                     }
                     _ => {
                         self.settings.popover = Some(SettingsPopover::Model {
@@ -461,7 +473,7 @@ impl TuiApp {
                         }
                         profile.effort = normalized_optional_value(Some(&effort))
                             .filter(|effort| !is_default_acp_effort(harness, effort));
-                        self.save_role_profile(role, profile, false);
+                        self.save_role_profile(role, profile, TrustIntent::Preserve);
                     }
                     _ => {
                         self.settings.popover = Some(SettingsPopover::Effort {
@@ -493,7 +505,7 @@ impl TuiApp {
                             let mut profile = self.settings_edit_profile(role);
                             if profile.harness.real_kind() == HarnessKind::Codex {
                                 profile.codex_service_tier = *tier;
-                                self.save_role_profile(role, profile, false);
+                                self.save_role_profile(role, profile, TrustIntent::Preserve);
                             }
                         } else {
                             self.settings.popover = Some(SettingsPopover::Speed { selected });
@@ -523,7 +535,7 @@ impl TuiApp {
                             let role = self.selected_settings_role();
                             let mut profile = self.settings_edit_profile(role);
                             profile.approval_policy = Some(policy);
-                            self.set_role_profile(role, profile);
+                            self.save_role_profile(role, profile, TrustIntent::Authorize);
                         }
                     }
                     _ => self.settings.popover = Some(SettingsPopover::Approval { selected }),

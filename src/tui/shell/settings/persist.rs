@@ -1,5 +1,10 @@
 use super::*;
-use crate::harness_config::ForgraConfig;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum TrustIntent {
+    Authorize,
+    Preserve,
+}
 
 impl TuiApp {
     pub(in crate::tui) fn selected_settings_role(&self) -> HarnessRole {
@@ -34,40 +39,103 @@ impl TuiApp {
         profile_for_role_or_default(&self.forgra_config, role)
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(in crate::tui) fn set_role_profile(&mut self, role: HarnessRole, profile: HarnessProfile) {
-        self.save_role_profile(role, profile, true);
+        self.save_role_profile(role, profile, TrustIntent::Authorize);
     }
 
     pub(in crate::tui) fn save_role_profile(
         &mut self,
         role: HarnessRole,
         profile: HarnessProfile,
-        approval_selected: bool,
+        intent: TrustIntent,
     ) {
         if !self.ensure_workspace_owner("update settings profile") {
             return;
         }
-        match update_role_profile(&self.state_dir, role, |current| {
-            *current = profile;
-        }) {
+        let previous_name = profile_name_for_role_or_default(&self.forgra_config, role);
+        let previous = self.settings_edit_profile(role);
+        match update_role_profile_with_split(
+            &self.state_dir,
+            role,
+            |current| *current = profile,
+            |name, saved| {
+                // A free name can still have a matching grant from a deleted profile.
+                // Revoke it before publishing the split.
+                if intent == TrustIntent::Preserve
+                    && saved.approval_policy == Some(ApprovalPolicy::FullAccess)
+                {
+                    if saved.harness == HarnessKind::Codex {
+                        revoke_codex_profile_trust(&self.state_dir, name)?;
+                    } else if saved.harness.real_kind() == HarnessKind::OpenCode {
+                        crate::opencode_trust::revoke_opencode_profile_trust(
+                            &self.state_dir,
+                            name,
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        ) {
             Ok(saved) => {
                 self.invalidate_pending_project_refresh();
                 let (config, _warning) = load_forgra_config(&self.state_dir);
                 let profile_name = profile_name_for_role_or_default(&config, role);
                 // A model or effort edit must never acknowledge a newly expanded
-                // Full Access mapping. Only the approval picker grants trust.
+                // Full Access mapping. Only explicit consent grants trust.
                 let trust_result = (|| -> Result<()> {
-                    let lock_full_access = !approval_selected
-                        && saved.approval_policy == Some(ApprovalPolicy::FullAccess);
-                    if !(lock_full_access && saved.harness == HarnessKind::Codex) {
-                        sync_codex_profile_trust(&self.state_dir, &config, &profile_name)?;
+                    if config.harness_profiles.get(&profile_name) != Some(&saved)
+                        || config.roles.iter().any(|(other, name)| {
+                            *other != role.manual_profile() && name == &profile_name
+                        })
+                    {
+                        anyhow::bail!(
+                            "Saved profile changed or is still shared. Reselect the provider."
+                        );
                     }
-                    if !(lock_full_access && saved.harness.real_kind() == HarnessKind::OpenCode) {
-                        crate::opencode_trust::sync_opencode_profile_trust(
-                            &self.state_dir,
-                            &config,
-                            &profile_name,
-                        )?;
+                    let full = saved.approval_policy == Some(ApprovalPolicy::FullAccess);
+                    let codex = full && saved.harness == HarnessKind::Codex;
+                    let opencode = full && saved.harness.real_kind() == HarnessKind::OpenCode;
+                    // Attempt every revocation before reporting errors or granting trust.
+                    let mut errors = Vec::new();
+                    let mut revoke = |name: &str, harness| {
+                        let result = if harness == HarnessKind::Codex {
+                            revoke_codex_profile_trust(&self.state_dir, name)
+                        } else {
+                            crate::opencode_trust::revoke_opencode_profile_trust(
+                                &self.state_dir,
+                                name,
+                            )
+                        };
+                        if let Err(error) = result {
+                            errors.push(format!("{error:#}"));
+                        }
+                    };
+                    if previous_name != profile_name
+                        && previous.approval_policy == Some(ApprovalPolicy::FullAccess)
+                        && matches!(previous.harness, HarnessKind::Codex | HarnessKind::OpenCode)
+                    {
+                        revoke(&previous_name, previous.harness);
+                    }
+                    if !codex {
+                        revoke(&profile_name, HarnessKind::Codex);
+                    }
+                    if !opencode {
+                        revoke(&profile_name, HarnessKind::OpenCode);
+                    }
+                    if !errors.is_empty() {
+                        anyhow::bail!("{}", errors.join("; "));
+                    }
+                    if intent == TrustIntent::Authorize {
+                        if codex {
+                            trust_codex_profile(&self.state_dir, &config, &profile_name)?;
+                        } else if opencode {
+                            crate::opencode_trust::trust_opencode_full_access(
+                                &self.state_dir,
+                                &config,
+                                &profile_name,
+                            )?;
+                        }
                     }
                     Ok(())
                 })();
@@ -370,24 +438,4 @@ pub(in crate::tui) fn parse_label_definition_tokens(
         definitions.push(ConfiguredLabel { name, color });
     }
     Ok(definitions)
-}
-
-pub(in crate::tui) fn sync_codex_profile_trust(
-    base: &Utf8Path,
-    config: &ForgraConfig,
-    profile_name: &str,
-) -> Result<()> {
-    let should_trust = config
-        .harness_profiles
-        .get(profile_name)
-        .is_some_and(|profile| {
-            profile.harness == HarnessKind::Codex
-                && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
-        });
-    if should_trust {
-        let _ = trust_codex_profile(base, config, profile_name)?;
-    } else {
-        let _ = revoke_codex_profile_trust(base, profile_name)?;
-    }
-    Ok(())
 }

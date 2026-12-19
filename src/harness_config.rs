@@ -637,6 +637,15 @@ pub fn update_role_profile(
     role: HarnessRole,
     update: impl FnOnce(&mut HarnessProfile),
 ) -> Result<HarnessProfile> {
+    update_role_profile_with_split(base, role, update, |_, _| Ok(()))
+}
+
+pub(crate) fn update_role_profile_with_split(
+    base: &Utf8Path,
+    role: HarnessRole,
+    update: impl FnOnce(&mut HarnessProfile),
+    before_split: impl FnOnce(&str, &HarnessProfile) -> Result<()>,
+) -> Result<HarnessProfile> {
     if role == HarnessRole::Fast {
         return Err(anyhow!("cannot configure the retired fast role"));
     }
@@ -657,7 +666,9 @@ pub fn update_role_profile(
         .iter()
         .any(|(other, name)| *other != role && name == &profile_name)
     {
-        unused_profile_name(&config.harness_profiles, role)
+        let name = unused_profile_name(&config.harness_profiles, role);
+        before_split(&name, &profile)?;
+        name
     } else {
         profile_name
     };

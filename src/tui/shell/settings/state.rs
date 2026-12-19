@@ -93,6 +93,7 @@ pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) selection: SettingsSelection,
     pub(in crate::tui) selected_column: SettingsColumn,
     pub(in crate::tui) popover: Option<SettingsPopover>,
+    pub(super) rendered_full_access: Option<(HarnessRole, Vec<Option<HarnessKind>>)>,
     pub(in crate::tui) prompts: PromptSettingsState,
 }
 
@@ -106,6 +107,7 @@ impl Default for SettingsState {
             selection: SettingsSelection::Role(0),
             selected_column: SettingsColumn::Harness,
             popover: None,
+            rendered_full_access: None,
             prompts: PromptSettingsState::default(),
         }
     }

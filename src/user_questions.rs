@@ -81,6 +81,8 @@ pub(crate) struct QueuedUserQuestion {
     pub(crate) resolver_invocation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) options: Vec<UserQuestionOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) restored_indices: Vec<usize>,
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     pub(crate) remaining: std::collections::VecDeque<HarnessUserQuestion>,
     pub(crate) output_schema: Value,

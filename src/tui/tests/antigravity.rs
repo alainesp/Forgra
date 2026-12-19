@@ -120,6 +120,7 @@ async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_re
             sender
                 .send(HarnessLiveAnswer {
                     selected_index: 0,
+                    selected_indices: Vec::new(),
                     answer,
                     notes: None,
                 })
@@ -336,7 +337,11 @@ fn acp_plan_decision_scrolls_and_keeps_custom_input_visible_across_questions() {
                         explain: None,
                         question,
                         options,
-                        kind: HarnessQuestionKind::AcpQuestion { other_index },
+                        kind: HarnessQuestionKind::AcpQuestion {
+                            other_index: Some(other_index),
+                            multi: false,
+                        },
+                        restored_indices: Vec::new(),
                     }
                     .into(),
                 },

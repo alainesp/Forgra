@@ -200,6 +200,7 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
                 answers
                     .send(HarnessLiveAnswer {
                         selected_index: index,
+                        selected_indices: Vec::new(),
                         answer: payload.clone(),
                         notes: notes.clone(),
                     })

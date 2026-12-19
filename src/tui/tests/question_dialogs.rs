@@ -25,13 +25,14 @@ fn show_question(
             question: question.into(),
             kind,
             options,
+            restored_indices: Vec::new(),
         },
     );
     task_key
 }
 
 #[test]
-fn reopened_acp_question_hides_only_actions_after_recorded_other() {
+fn reopened_acp_question_preserves_recorded_options_and_file() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
         &root,
@@ -44,7 +45,10 @@ fn reopened_acp_question_hides_only_actions_after_recorded_other() {
     );
     let path = pending_question_path(&run, "confirm");
     let mut saved: serde_json::Value = read_json(&path).unwrap();
-    saved["question_kind"] = serde_json::json!(HarnessQuestionKind::AcpQuestion { other_index: 2 });
+    saved["question_kind"] = serde_json::json!(HarnessQuestionKind::AcpQuestion {
+        other_index: Some(2),
+        multi: false
+    });
     saved["options"] = serde_json::json!([
         {"label":"Skip","recommended":true}, {"label":"Decline"}, {"label":"Other"},
         {"label":"Skip"}, {"label":"Cancel form"}, {"label":"Decline"}
@@ -58,7 +62,7 @@ fn reopened_acp_question_hides_only_actions_after_recorded_other() {
         text.contains("Question") && text.contains("Choose an answer"),
         "{text}"
     );
-    assert!(!text.contains("Cancel form"));
+    assert!(text.contains("Cancel form"), "{text}");
     let dialog = app.pending_user_question_dialog().unwrap();
     assert_eq!(
         dialog
@@ -66,7 +70,7 @@ fn reopened_acp_question_hides_only_actions_after_recorded_other() {
             .iter()
             .map(|o| o.label.as_str())
             .collect::<Vec<_>>(),
-        ["Skip", "Decline", "Other"]
+        ["Skip", "Decline", "Other", "Skip", "Cancel form", "Decline"]
     );
     assert!(dialog.options[0].recommended);
     assert_eq!(
@@ -75,7 +79,7 @@ fn reopened_acp_question_hides_only_actions_after_recorded_other() {
             .iter()
             .map(|hit| hit.option_index)
             .collect::<Vec<_>>(),
-        [0, 1, 2]
+        [0, 1, 2, 3, 4, 5]
     );
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
@@ -94,8 +98,10 @@ fn reopened_opencode_question_uses_title_first_text_and_other_actions() {
     );
     let path = pending_question_path(&run, "confirm");
     let mut saved: serde_json::Value = read_json(&path).unwrap();
-    saved["question_kind"] =
-        serde_json::json!(HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 });
+    saved["question_kind"] = serde_json::json!(HarnessQuestionKind::AcpOpenCodeQuestion {
+        other_index: Some(2),
+        multi: false
+    });
     saved["question"] = serde_json::json!("How to read limits\nChoose how limits are reported.");
     saved["options"] = serde_json::json!([
         {"label":"Status bar","recommended":true}, {"label":"Report"}, {"label":"Other"},
@@ -109,11 +115,14 @@ fn reopened_opencode_question_uses_title_first_text_and_other_actions() {
     assert!(text.contains("How to read limits"), "{text}");
     assert!(text.contains("Choose how limits are reported."), "{text}");
     assert!(!text.contains("Question"), "{text}");
-    assert!(!text.contains("Cancel form"));
+    assert!(text.contains("Cancel form"), "{text}");
     let dialog = app.pending_user_question_dialog().unwrap();
     assert_eq!(
         dialog.question_kind,
-        Some(HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 })
+        Some(HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(2),
+            multi: false
+        })
     );
     assert_eq!(
         dialog
@@ -121,7 +130,14 @@ fn reopened_opencode_question_uses_title_first_text_and_other_actions() {
             .iter()
             .map(|o| o.label.as_str())
             .collect::<Vec<_>>(),
-        ["Status bar", "Report", "Other"]
+        [
+            "Status bar",
+            "Report",
+            "Other",
+            "Skip",
+            "Cancel form",
+            "Decline"
+        ]
     );
     assert!(dialog.options[0].recommended);
     assert_eq!(
@@ -130,7 +146,7 @@ fn reopened_opencode_question_uses_title_first_text_and_other_actions() {
             .iter()
             .map(|hit| hit.option_index)
             .collect::<Vec<_>>(),
-        [0, 1, 2]
+        [0, 1, 2, 3, 4, 5]
     );
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
@@ -154,13 +170,17 @@ fn opencode_choice_question_renders_title_body_other_selection_and_explain() {
         HarnessUserQuestion {
             explain: Some(identity),
             question,
-            kind: HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 2 },
+            kind: HarnessQuestionKind::AcpOpenCodeQuestion {
+                other_index: Some(2),
+                multi: false,
+            },
             options: ["Status bar", "Report", "Other"]
                 .map(|label| UserQuestionOption {
                     label: label.into(),
                     ..Default::default()
                 })
                 .to_vec(),
+            restored_indices: Vec::new(),
         },
     );
     let text = render_to_text(&mut app, 100, 28);
@@ -193,7 +213,10 @@ fn opencode_choice_question_shows_progress_custom_draft_and_validation_lines() {
     let mut app = test_app(root);
     show_question(
         &mut app,
-        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 },
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(1),
+            multi: false,
+        },
         "First\nQuestion 1 of 2\nFirst description\nCustom answer · draft\nChoose a value allowed by this field.",
         &["Choice", "Other"],
     );
@@ -215,7 +238,10 @@ fn opencode_choice_question_opens_custom_notes_when_other_is_first() {
     let mut app = test_app(root);
     show_question(
         &mut app,
-        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 0 },
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
         "Write an answer\nType the missing value.",
         &["Other"],
     );
@@ -305,8 +331,14 @@ fn harness_questions_wrap_oversized_titles_and_show_the_last_line() {
         HarnessQuestionKind::CodexAppServerApproval,
         HarnessQuestionKind::AcpForm,
         HarnessQuestionKind::AcpPermission,
-        HarnessQuestionKind::AcpQuestion { other_index: 1 },
-        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(1),
+            multi: false,
+        },
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(1),
+            multi: false,
+        },
     ] {
         let (_temp, root) = temp_root();
         let mut app = test_app(root);
@@ -410,12 +442,15 @@ fn short_dialog_keeps_selection_and_editor_visible() {
 fn pages_and_wheel_reach_both_ends_while_editing() {
     for kind in [
         HarnessQuestionKind::CodexAppServerUserInput,
-        HarnessQuestionKind::AcpForm,
+        HarnessQuestionKind::AcpFormQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
     ] {
         let (_temp, root) = temp_root();
         let (mut app, app_tx, log_tx) = test_app_with_channels(root);
         let question = format!("Header\nFirst\n{}Last", "Info\n".repeat(22));
-        let choices = ["Enter value", "None of the above"];
+        let choices = ["Other", "None of the above"];
         show_question(&mut app, kind, &question, &choices);
         let key = |app: &mut TuiApp, code| {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
@@ -744,8 +779,14 @@ async fn explain_header_fallback_and_retry_restore_the_original_popup() {
 #[test]
 fn explain_saved_questions_require_safe_provider_metadata() {
     for kind in [
-        HarnessQuestionKind::AcpQuestion { other_index: 1 },
-        HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(1),
+            multi: false,
+        },
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(1),
+            multi: false,
+        },
         HarnessQuestionKind::CodexAppServerUserInput,
     ] {
         let (_temp, root) = temp_root();
@@ -807,6 +848,7 @@ fn show_live_acp_question(
             question,
             kind,
             options,
+            restored_indices: Vec::new(),
         },
     );
     (task_key, token, answer_rx)
@@ -845,7 +887,8 @@ fn show_chat_acp_question(
                 })
                 .collect(),
             kind: HarnessQuestionKind::AcpQuestion {
-                other_index: choices.len() - 1,
+                other_index: Some(choices.len() - 1),
+                multi: false,
             },
             answer_sender,
         },
@@ -859,7 +902,10 @@ fn live_acp_question_non_default_digit_choice_holds_visible_selection_before_sen
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (_task_key, token, mut answers) = show_live_acp_question(
         &mut app,
-        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: false,
+        },
         "Choose an ACP option?",
         &["First", "Second", "Other"],
     );
@@ -924,7 +970,10 @@ fn live_acp_question_non_default_mouse_choice_holds_before_sending() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (_task_key, token, mut answers) = show_live_acp_question(
         &mut app,
-        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: false,
+        },
         "Choose an ACP option?",
         &["First", "Second", "Other"],
     );
@@ -995,7 +1044,10 @@ fn live_acp_question_default_choice_submits_immediately() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (_task_key, token, mut answers) = show_live_acp_question(
         &mut app,
-        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: false,
+        },
         "Choose an ACP option?",
         &["First", "Second", "Other"],
     );
@@ -1024,8 +1076,11 @@ fn acp_permission_and_form_action_non_default_choices_submit_immediately() {
             ["Allow once", "Deny"].as_slice(),
         ),
         (
-            HarnessQuestionKind::AcpForm,
-            ["Enter value", "Decline", "Cancel"].as_slice(),
+            HarnessQuestionKind::AcpFormQuestion {
+                other_index: Some(2),
+                multi: false,
+            },
+            ["First", "Second", "Other"].as_slice(),
         ),
     ] {
         let (_temp, root) = temp_root();
@@ -1168,7 +1223,10 @@ fn acp_live_question_replaced_during_hold_does_not_answer_replacement() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (task_key, token, mut answers) = show_live_acp_question(
         &mut app,
-        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: false,
+        },
         "Original ACP question?",
         &["First", "Second", "Other"],
     );
@@ -1221,7 +1279,10 @@ fn acp_live_question_dismissal_during_hold_does_not_answer_queued_replacement() 
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (task_key, token, mut answers) = show_live_acp_question(
         &mut app,
-        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: false,
+        },
         "Original ACP question?",
         &["First", "Second", "Other"],
     );
@@ -1255,7 +1316,11 @@ fn acp_live_question_dismissal_during_hold_does_not_answer_queued_replacement() 
                             ..Default::default()
                         })
                         .to_vec(),
-                    kind: HarnessQuestionKind::AcpQuestion { other_index: 2 },
+                    kind: HarnessQuestionKind::AcpQuestion {
+                        other_index: Some(2),
+                        multi: false,
+                    },
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -1325,7 +1390,7 @@ fn persisted_workflow_acp_question_records_encoded_selection_only_after_deadline
                 "step_id": "ask",
                 "question": question,
                 "presentation": UserQuestionPresentation::Question,
-                "question_kind": json!(HarnessQuestionKind::AcpQuestion { other_index: 2 }),
+                "question_kind": json!(HarnessQuestionKind::AcpQuestion { other_index: Some(2), multi: false }),
                 "options": [
                     {"label": "Proceed", "description": "", "recommended": true},
                     {"label": "Wait", "description": "", "recommended": false},
@@ -1336,7 +1401,7 @@ fn persisted_workflow_acp_question_records_encoded_selection_only_after_deadline
         )
         .unwrap();
     write_json(
-        &crate::harness_adapters::AcpRecovery::path(&store, "ask"),
+        crate::harness_adapters::AcpRecovery::path(&store, "ask"),
         &json!({
             "step": "ask",
             "session": "session",
@@ -1413,7 +1478,10 @@ fn acp_question_other_choice_opens_notes_editor_immediately() {
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let (_task_key, token, mut answers) = show_live_acp_question(
         &mut app,
-        HarnessQuestionKind::AcpQuestion { other_index: 2 },
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(2),
+            multi: false,
+        },
         "Choose an ACP option?",
         &["First", "Second", "Other"],
     );
@@ -1466,7 +1534,10 @@ fn explain_chat_repeated_questions_replace_identity() {
                     kind: if harness == InteractiveHarness::Codex {
                         HarnessQuestionKind::CodexAppServerUserInput
                     } else {
-                        HarnessQuestionKind::AcpQuestion { other_index: 1 }
+                        HarnessQuestionKind::AcpQuestion {
+                            other_index: Some(1),
+                            multi: false,
+                        }
                     },
                     options: ["Continue", "Wait"]
                         .map(|label| UserQuestionOption {
@@ -1493,6 +1564,543 @@ fn explain_chat_repeated_questions_replace_identity() {
             }
         }
     }
+}
+
+#[test]
+fn acp_multiselect_space_and_enter_toggle_and_confirm_checked_indices() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(2),
+            multi: true,
+        },
+        "Select colors",
+        &["Red", "Green", "Other"],
+    );
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Space toggles · Enter confirms"), "{text}");
+    assert!(
+        text.contains("[ ] Red") && text.contains("[ ] Green"),
+        "{text}"
+    );
+    assert!(!text.contains("Confirm selection"), "{text}");
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+
+    key(&mut app, KeyCode::Enter);
+    assert!(answers.try_recv().is_err());
+    assert!(app.pending_user_question_dialog().is_some());
+
+    key(&mut app, KeyCode::Char(' '));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("[x] Red") && text.contains("[ ] Green"),
+        "{text}"
+    );
+    assert!(answers.try_recv().is_err());
+
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char(' '));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("[x] Red") && text.contains("[x] Green"),
+        "{text}"
+    );
+    assert!(answers.try_recv().is_err());
+
+    key(&mut app, KeyCode::Enter);
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_indices, vec![0, 1]);
+    assert_eq!(answer.selected_index, 0);
+    assert_eq!(answer.answer["indices"], json!([1, 2]));
+    assert_eq!(answer.answer["answers"], json!(["Red", "Green"]));
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(answer.notes.is_none());
+    assert!(app.pending_user_question_dialog().is_none());
+}
+
+#[test]
+fn acp_multiselect_mouse_toggles_and_other_commits_custom_with_checked_choices() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(2),
+            multi: true,
+        },
+        "Select colors",
+        &["Red", "Green", "Other"],
+    );
+    render_to_text(&mut app, 100, 30);
+    let green = app
+        .layout
+        .user_question_option_hits
+        .iter()
+        .find(|hit| hit.option_index == 1)
+        .cloned()
+        .expect("green hit");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            green.area.x,
+            green.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(answers.try_recv().is_err());
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("[x] Green"), "{text}");
+    let other = app
+        .layout
+        .user_question_option_hits
+        .iter()
+        .find(|hit| hit.option_index == 2)
+        .cloned()
+        .expect("other hit");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            other.area.x,
+            other.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
+    app.handle_user_question_paste("custom");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_indices, vec![1]);
+    assert_eq!(answer.notes.as_deref(), Some("custom"));
+    assert_eq!(answer.answer["indices"], json!([2]));
+    assert_eq!(answer.answer["answers"], json!(["Green"]));
+    assert_eq!(answer.answer["notes"], "custom");
+    assert_eq!(answer.answer["acpRequest"], token);
+}
+
+#[test]
+fn acp_single_select_keeps_number_and_enter_behavior_and_real_action_labels() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion {
+            other_index: None,
+            multi: false,
+        },
+        "Choose an action",
+        &["Skip", "Cancel form", "Submit"],
+    );
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Skip") && text.contains("Cancel form") && text.contains("Submit"));
+    assert!(!text.contains("[ ]"), "{text}");
+    assert!(!text.contains("Space toggles"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let deadline = app
+        .pending_user_question_submission_deadline()
+        .expect("held selection");
+    app.service_pending_user_question_submission(deadline, &app_tx, &log_tx)
+        .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 1);
+    assert_eq!(answer.answer["answer"], "Cancel form");
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(answer.selected_indices.is_empty());
+}
+
+#[test]
+fn acp_multiselect_escape_hides_dialog_without_responding_and_preserves_request() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(2),
+            multi: true,
+        },
+        "Select colors",
+        &["Red", "Green", "Other"],
+    );
+    let _ = render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.pending_user_question_dialog().is_none());
+    assert!(answers.try_recv().is_err());
+    assert_eq!(
+        app.active_tasks
+            .values()
+            .find_map(|active| active.pending_live_question.as_ref())
+            .and_then(|question| crate::acp::question_request_token(&question.question)),
+        Some(token.as_str())
+    );
+    let dialog = app
+        .active_tasks
+        .values()
+        .find_map(|active| active.pending_live_question.as_ref())
+        .map(|question| question.question.clone())
+        .expect("pending question preserved");
+    assert!(dialog.contains("Select colors"));
+}
+
+#[test]
+fn acp_multiselect_rendering_and_checks_do_not_touch_disk() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task_key, _token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(2),
+            multi: true,
+        },
+        "Select colors",
+        &["Red", "Green", "Other"],
+    );
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    let _guard = super::super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Space toggles · Enter confirms"), "{text}");
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char(' '));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("[x] Red") && text.contains("[x] Green"),
+        "{text}"
+    );
+    assert!(answers.try_recv().is_err());
+}
+
+#[test]
+fn acp_restored_draft_selection_initializes_tui_state() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut question = "Select colors".to_owned();
+    let _ = crate::acp::tag_question_request(&mut question);
+    seed_live_harness_question(
+        &mut app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        tx,
+        HarnessUserQuestion {
+            explain: None,
+            question,
+            kind: HarnessQuestionKind::AcpOpenCodeQuestion {
+                other_index: Some(2),
+                multi: true,
+            },
+            options: ["Red", "Green", "Other"]
+                .map(|label| UserQuestionOption {
+                    label: label.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            restored_indices: vec![0, 1],
+        },
+    );
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("[x] Red") && text.contains("[x] Green"),
+        "{text}"
+    );
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .checked_options
+            .contains(&0)
+    );
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .checked_options
+            .contains(&1)
+    );
+    let _ = (app_tx, log_tx);
+}
+
+#[test]
+fn acp_restored_single_choice_selects_previous_option() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (task_key, _) = seed_active_task_tab(&mut app, "test");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut question = "Choose one".to_owned();
+    let _ = crate::acp::tag_question_request(&mut question);
+    seed_live_harness_question(
+        &mut app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        tx,
+        HarnessUserQuestion {
+            explain: None,
+            question,
+            kind: HarnessQuestionKind::AcpOpenCodeQuestion {
+                other_index: None,
+                multi: false,
+            },
+            options: ["First", "Second"]
+                .map(|label| UserQuestionOption {
+                    label: label.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            restored_indices: vec![1],
+        },
+    );
+    let text = render_to_text(&mut app, 100, 30);
+    let state = app.user_question_state.as_ref().unwrap();
+    assert_eq!(state.selected_option, 1);
+    assert!(state.checked_options.is_empty());
+    assert!(text.contains("> 2. Second"), "{text}");
+    let _ = (app_tx, log_tx);
+}
+
+#[test]
+fn acp_short_multiselect_keeps_options_above_footer_hint() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let _ = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(5),
+            multi: true,
+        },
+        "Select one",
+        &["One", "Two", "Three", "Four", "Five", "Other"],
+    );
+    let _ = render_to_text(&mut app, 80, 8);
+    for _ in 0..4 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    let text = render_to_text(&mut app, 80, 8);
+    let hint_rows = text
+        .lines()
+        .filter(|line| line.contains("Space toggles · Enter confirms"))
+        .count();
+    assert_eq!(hint_rows, 1, "{text}");
+    let hint_row = text
+        .lines()
+        .position(|line| line.contains("Space toggles · Enter confirms"))
+        .unwrap();
+    for hit in &app.layout.user_question_option_hits {
+        let top = hit.area.y as usize;
+        let bottom = top + hit.area.height as usize;
+        assert!(
+            !(top..bottom).contains(&hint_row),
+            "option row overlaps hint: {:?} at {hint_row}\n{text}",
+            hit.area
+        );
+    }
+    assert!(text.contains("Five"), "{text}");
+}
+
+#[test]
+fn persisted_acp_multiselect_answer_uses_additive_indices_shape() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "persisted ACP multi question",
+        "ask",
+        "Choose options.",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let task_id = run.metadata.id;
+    let store = ArtifactStore::find_from(&root, task_id).unwrap();
+    let step = Step::ask_user::<serde_json::Value>("ask", "Choose options.", Vec::new()).unwrap();
+    let graph = WorkflowGraph::builder()
+        .steps([step])
+        .final_step("ask")
+        .build()
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.set_test_graph(graph);
+    store.replace_metadata(&metadata).unwrap();
+    let mut question = "Choose ACP options?".to_owned();
+    let token = crate::acp::tag_question_request(&mut question);
+    store
+        .write_question(
+            "ask",
+            &json!({
+                "task_id": metadata.id,
+                "step_id": "ask",
+                "question": question,
+                "presentation": UserQuestionPresentation::Question,
+                "question_kind": json!(HarnessQuestionKind::AcpOpenCodeQuestion {
+                    other_index: Some(2),
+                    multi: true,
+                }),
+                "options": [
+                    {"label": "A", "description": "", "recommended": false},
+                    {"label": "B", "description": "", "recommended": false},
+                    {"label": "Other", "description": "", "recommended": false}
+                ],
+                "output_schema": {"type": "object"}
+            }),
+        )
+        .unwrap();
+    write_json(
+        crate::harness_adapters::AcpRecovery::path(&store, "ask"),
+        &json!({
+            "step": "ask",
+            "session": "session",
+            "workspace": root.as_str(),
+            "question": question,
+            "consumed": false,
+            "completed": false
+        }),
+    )
+    .unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(task_id));
+    let _ = render_to_text(&mut app, 100, 30);
+    for code in [
+        KeyCode::Char(' '),
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+    ] {
+        app.handle_user_question_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    let answers = store.step_user_answers("ask").unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].answer,
+        json!([
+            "forgra/acp-selection",
+            {
+                "index": 1,
+                "answer": "A",
+                "description": "",
+                "indices": [1, 2],
+                "answers": ["A", "B"],
+                "acpRequest": token
+            }
+        ])
+    );
+}
+
+#[test]
+fn legacy_acp_form_submit_opens_notes_and_accepts_json() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "legacy ACP form",
+        "ask",
+        "Supply the form as JSON.",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let task_id = run.metadata.id;
+    let store = ArtifactStore::find_from(&root, task_id).unwrap();
+    let step =
+        Step::ask_user::<serde_json::Value>("ask", "Supply the form as JSON.", Vec::new()).unwrap();
+    let graph = WorkflowGraph::builder()
+        .steps([step])
+        .final_step("ask")
+        .build()
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.set_test_graph(graph);
+    store.replace_metadata(&metadata).unwrap();
+    let question = "Supply the form as JSON.".to_owned();
+    store
+        .write_question(
+            "ask",
+            &json!({
+                "task_id": metadata.id,
+                "step_id": "ask",
+                "question": question,
+                "presentation": UserQuestionPresentation::Question,
+                "question_kind": json!(HarnessQuestionKind::AcpForm),
+                "options": [
+                    {"label": "Submit form", "description": "Enter a JSON object in the notes", "recommended": false},
+                    {"label": "Decline", "description": "Decline the form", "recommended": false},
+                    {"label": "Cancel", "description": "Dismiss the request", "recommended": false}
+                ],
+                "output_schema": {"type": "object"}
+            }),
+        )
+        .unwrap();
+    write_json(
+        crate::harness_adapters::AcpRecovery::path(&store, "ask"),
+        &json!({
+            "step": "ask",
+            "session": "session",
+            "workspace": root.as_str(),
+            "question": question,
+            "form": {
+                "type": "object",
+                "properties": {"note": {"type": "string"}},
+                "required": ["note"]
+            },
+            "consumed": false,
+            "completed": false
+        }),
+    )
+    .unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(task_id));
+    let _ = render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
+    assert!(store.step_user_answers("ask").unwrap().is_empty());
+    app.handle_user_question_paste(r#"{"note":"hello"}"#);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answers = store.step_user_answers("ask").unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].answer,
+        json!({"action": "accept", "content": {"note": "hello"}})
+    );
 }
 
 #[test]
@@ -1604,7 +2212,7 @@ fn acp_permission_without_usable_title_keeps_json_body_and_hides_toggle() {
 }
 
 #[test]
-fn acp_permission_details_toggle_mouse_notes_and_pending_lock() {
+fn acp_permission_details_toggle_mouse_and_pending_lock() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     let raw = serde_json::to_string_pretty(&json!({
@@ -1617,7 +2225,7 @@ fn acp_permission_details_toggle_mouse_notes_and_pending_lock() {
         &mut app,
         HarnessQuestionKind::AcpPermission,
         &prompt,
-        &["Allow once", "None of the above"],
+        &["Allow once", "Deny"],
     );
     render_to_text(&mut app, 100, 30);
     let toggle = app.layout.details_toggle_hit.as_ref().unwrap().area;
@@ -1656,36 +2264,6 @@ fn acp_permission_details_toggle_mouse_notes_and_pending_lock() {
     assert!(!app.user_question_state.as_ref().unwrap().details_expanded);
     assert!(answers.try_recv().is_err());
 
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
-    for (ch, modifiers) in [('d', KeyModifiers::NONE), ('D', KeyModifiers::SHIFT)] {
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char(ch), modifiers),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-    }
-    let state = app.user_question_state.as_ref().unwrap();
-    assert_eq!(state.notes.text, "dD");
-    assert!(!state.details_expanded);
-    let text = render_to_text(&mut app, 100, 30);
-    assert!(!text.contains("rawInput"), "{text}");
-    assert!(answers.try_recv().is_err());
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(!app.user_question_state.as_ref().unwrap().editing_notes);
-    render_to_text(&mut app, 100, 30);
     let question = app.pending_user_question_dialog().unwrap();
     app.pending_user_question_submission = Some(PendingUserQuestionSubmission {
         question_id: None,
@@ -1694,6 +2272,7 @@ fn acp_permission_details_toggle_mouse_notes_and_pending_lock() {
         selected_option: 0,
         deadline: Instant::now() + Duration::from_secs(5),
     });
+    render_to_text(&mut app, 100, 30);
     app.handle_key(
         KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
         &app_tx,
@@ -1709,13 +2288,14 @@ fn acp_permission_details_toggle_mouse_notes_and_pending_lock() {
     )
     .unwrap();
     assert!(!app.user_question_state.as_ref().unwrap().details_expanded);
+    assert_eq!(app.user_question_state.as_ref().unwrap().selected_option, 0);
     assert!(
         app.user_question_state
             .as_ref()
             .unwrap()
             .notes
             .text
-            .eq("dD")
+            .is_empty()
     );
     assert!(answers.try_recv().is_err());
 }

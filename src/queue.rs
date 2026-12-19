@@ -10994,6 +10994,7 @@ mod tests {
             kind: crate::harness_adapters::HarnessQuestionKind::CodexAppServerUserInput,
             question: text.to_owned(),
             options: vec![],
+            restored_indices: Vec::new(),
         };
         let fake = Arc::new(FakeHarnessAdapter::with_actions([(
             "queue_conflict_resolution".to_owned(),
@@ -11085,6 +11086,7 @@ mod tests {
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
                     question: "Keep the remote wording?".into(),
                     options: vec![],
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::json_with_effects(
                     resolved_response(case.label()),
@@ -11540,6 +11542,7 @@ mod tests {
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
                     question: "Which wording?".into(),
                     options: vec![],
+                    restored_indices: Vec::new(),
                 },
             )],
         )]));

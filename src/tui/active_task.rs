@@ -68,6 +68,7 @@ pub(super) struct LiveUserQuestion {
     pub(super) question: String,
     pub(super) options: Vec<UserQuestionOption>,
     pub(super) kind: HarnessQuestionKind,
+    pub(super) restored_indices: Vec<usize>,
 }
 
 pub(super) fn active_task_parser(size: HarnessTerminalSize) -> vt100::Parser {

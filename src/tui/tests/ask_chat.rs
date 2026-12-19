@@ -1388,6 +1388,7 @@ async fn codex_async_ask_question_survives_completion_race_and_stays_read_only()
             answered = true;
             let answer = HarnessLiveAnswer {
                 selected_index: 1,
+                selected_indices: Vec::new(),
                 notes: None,
                 answer: json!({}),
             };
@@ -1487,6 +1488,7 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
             if let Some(q) = &codex_session_tab_ref(&app, tab).pending_question {
                 let answer = HarnessLiveAnswer {
                     selected_index: 0,
+                    selected_indices: Vec::new(),
                     notes: Some(r#"{"choice":"blue"}"#.into()),
                     answer: json!({"acpRequest":crate::acp::question_request_token(&q.question), "answer":"blue"}),
                 };

@@ -3218,6 +3218,7 @@ mod tests {
             checkpoint_body: None,
             live_task_key: None,
             question_kind: None,
+            restored_indices: Vec::new(),
         };
         let size = |question: &UserQuestionDialog| {
             let layout = ordinary_question_layout(
@@ -3229,6 +3230,9 @@ mod tests {
                     compact: false,
                     header_action: 0,
                     panel_rows: 0,
+                    multi: false,
+                    other_index: None,
+                    checked_options: &std::collections::BTreeSet::new(),
                 },
                 ThemePalette::default(),
                 IconMode::Ascii,
@@ -3735,6 +3739,16 @@ pub(in crate::tui) fn render_user_question_dialog(
         0
     };
     let header_gap = u16::from(panel_header_action > 0 && details_header_action > 0);
+    let multi = question
+        .question_kind
+        .is_some_and(HarnessQuestionKind::is_multi_select);
+    let other_index = question
+        .question_kind
+        .and_then(HarnessQuestionKind::other_option_index);
+    let checked_options = state
+        .as_deref()
+        .map(|state| state.checked_options.clone())
+        .unwrap_or_default();
     let layout = ordinary_question_layout(
         area,
         question,
@@ -3746,6 +3760,9 @@ pub(in crate::tui) fn render_user_question_dialog(
                 .saturating_add(details_header_action)
                 .saturating_add(header_gap),
             panel_rows: extra,
+            multi,
+            other_index,
+            checked_options: &checked_options,
         },
         palette,
         icon_mode,
@@ -3978,7 +3995,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 
     let mut option_hits = Vec::new();
     let mut y = question_area.bottom().saturating_add(layout.question_gap);
-    let content_bottom = inner.bottom();
+    let content_bottom = inner.bottom().saturating_sub(layout.hint_height);
     let mut cursor_target = None;
     if question.options.is_empty() {
         if y < content_bottom {
@@ -4102,6 +4119,20 @@ pub(in crate::tui) fn render_user_question_dialog(
             );
         }
     }
+    if layout.hint_height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Space toggles · Enter confirms",
+                palette.muted_style(),
+            ))),
+            Rect {
+                x: inner.x,
+                y: inner.bottom().saturating_sub(layout.hint_height),
+                width: inner.width,
+                height: layout.hint_height,
+            },
+        );
+    }
     UserQuestionDialogHits {
         approval_buttons: Vec::new(),
         approval_body,
@@ -4124,12 +4155,15 @@ pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
     pub(in crate::tui) focused_approval_button: Option<ApprovalButton>,
 }
 
-struct QuestionControls {
+struct QuestionControls<'a> {
     selected: usize,
     editing: bool,
     compact: bool,
     header_action: u16,
     panel_rows: u16,
+    multi: bool,
+    other_index: Option<usize>,
+    checked_options: &'a std::collections::BTreeSet<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4149,12 +4183,13 @@ struct OrdinaryQuestionLayout<'a> {
     question_gap: u16,
     editor_height: u16,
     editor_gap: u16,
+    hint_height: u16,
 }
 
 fn ordinary_question_layout<'a>(
     area: Rect,
     question: &'a UserQuestionDialog,
-    controls: QuestionControls,
+    controls: QuestionControls<'_>,
     palette: ThemePalette,
     icon_mode: IconMode,
     card: Option<&DialogAnchor>,
@@ -4166,6 +4201,9 @@ fn ordinary_question_layout<'a>(
         compact,
         panel_rows,
         header_action,
+        multi,
+        other_index,
+        checked_options,
     } = controls;
     let (title, body) = ordinary_question_title_and_body(question);
     let body_sources = ordinary_question_body_sources(details, body);
@@ -4202,25 +4240,34 @@ fn ordinary_question_layout<'a>(
             wrap(1, "", false);
         }
 
-        let option_layout = question_option_layout(&question.options, content_width, icon_mode);
+        let option_layout = question_option_layout(
+            &question.options,
+            content_width,
+            icon_mode,
+            multi,
+            other_index,
+        );
         let options = question
             .options
             .iter()
             .enumerate()
             .map(|(i, option)| {
-                question_option_lines(i, option, i == selected, palette, option_layout)
+                let checkbox =
+                    (multi && other_index != Some(i)).then_some(checked_options.contains(&i));
+                question_option_lines(i, option, i == selected, checkbox, palette, option_layout)
             })
             .collect::<Vec<_>>();
         let option_rows = options.iter().map(Vec::len).sum::<usize>().max(1);
         let editor_rows = if editing { 1 + DIALOG_TEXT_BOX_ROWS } else { 0 };
-        let content_rows = lines.len() + option_rows + usize::from(editor_rows);
+        let hint_rows = usize::from(multi);
+        let content_rows = lines.len() + option_rows + hint_rows + usize::from(editor_rows);
         let (rows, chrome, baseline) = if compact {
             // The explanation replaces the question and uses the full height.
             (0, area.height, area.height)
         } else {
             let panel_rows = usize::from(panel_rows);
             let desired = (content_rows + 6 + usize::from(editing)).max(8) + panel_rows;
-            let fixed = 2 + option_rows + usize::from(editor_rows) + panel_rows;
+            let fixed = 2 + option_rows + hint_rows + usize::from(editor_rows) + panel_rows;
             (
                 lines.len(),
                 u16::try_from(fixed).unwrap_or(u16::MAX),
@@ -4251,6 +4298,8 @@ fn ordinary_question_layout<'a>(
     let editor_gap = u16::from(editing && spare > 1);
     let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
 
+    let hint_height = u16::from(multi).min(rows);
+    let rows = rows.saturating_sub(hint_height);
     // Keep a question row and the selected option even in a reduced editor.
     let option_rows = u16::try_from(option_rows).unwrap_or(u16::MAX);
     let editor_height = editor_rows
@@ -4272,6 +4321,7 @@ fn ordinary_question_layout<'a>(
         question_gap,
         editor_height,
         editor_gap,
+        hint_height,
     }
 }
 
@@ -4408,6 +4458,8 @@ fn question_option_layout(
     options: &[UserQuestionOption],
     width: u16,
     icon_mode: IconMode,
+    multi: bool,
+    other_index: Option<usize>,
 ) -> QuestionOptionLayout {
     let width = usize::from(width);
     let recommended_marker = options
@@ -4430,6 +4482,7 @@ fn question_option_layout(
                 index,
                 &label,
                 recommended_marker_prefix_width,
+                multi && other_index != Some(index),
             ))
         })
         .max()
@@ -4449,9 +4502,14 @@ fn question_option_layout(
 fn question_option_label_lines(
     index: usize,
     label: &str,
+    has_checkbox: bool,
     layout: QuestionOptionLayout,
 ) -> Vec<String> {
-    let prefix = question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
+    let prefix = question_option_marker_prefix_width(
+        index,
+        layout.recommended_marker_prefix_width,
+        has_checkbox,
+    );
     dialog_wrap_plain_lines(label, layout.width.saturating_sub(prefix))
 }
 
@@ -4459,6 +4517,7 @@ fn question_option_lines(
     index: usize,
     option: &UserQuestionOption,
     selected: bool,
+    checkbox: Option<bool>,
     palette: ThemePalette,
     layout: QuestionOptionLayout,
 ) -> Vec<Line<'static>> {
@@ -4487,6 +4546,13 @@ fn question_option_lines(
         Span::styled(question_option_marker(index), marker_style),
         Span::styled(" ", label_style),
     ];
+    let has_checkbox = checkbox.is_some();
+    if let Some(checked) = checkbox {
+        spans.push(Span::styled(
+            if checked { "[x] " } else { "[ ] " },
+            label_style,
+        ));
+    }
     if let Some(recommended_marker) = layout.recommended_marker {
         if user_question_option_is_recommended(option) {
             let recommended_marker_style = if selected {
@@ -4506,11 +4572,14 @@ fn question_option_lines(
         }
         spans.push(Span::styled(" ", label_style));
     }
-    let marker_width =
-        question_option_marker_prefix_width(index, layout.recommended_marker_prefix_width);
+    let marker_width = question_option_marker_prefix_width(
+        index,
+        layout.recommended_marker_prefix_width,
+        has_checkbox,
+    );
     let (body_lines, indent) = if description.is_empty() {
         (
-            question_option_label_lines(index, &label, layout),
+            question_option_label_lines(index, &label, has_checkbox, layout),
             marker_width,
         )
     } else {
@@ -4564,8 +4633,9 @@ fn question_option_prefix_width(
     index: usize,
     label: &str,
     recommended_marker_prefix_width: usize,
+    has_checkbox: bool,
 ) -> usize {
-    question_option_marker_prefix_width(index, recommended_marker_prefix_width)
+    question_option_marker_prefix_width(index, recommended_marker_prefix_width, has_checkbox)
         + UnicodeWidthStr::width(label)
         + 2
 }
@@ -4573,9 +4643,11 @@ fn question_option_prefix_width(
 fn question_option_marker_prefix_width(
     index: usize,
     recommended_marker_prefix_width: usize,
+    has_checkbox: bool,
 ) -> usize {
     2 + UnicodeWidthStr::width(question_option_marker(index).as_str())
         + 1
+        + usize::from(has_checkbox) * 4
         + recommended_marker_prefix_width
 }
 
@@ -4695,6 +4767,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
         checkpoint_body: None,
         live_task_key: Some(task_key),
         question_kind: Some(question.kind),
+        restored_indices: question.restored_indices.clone(),
     })
 }
 
@@ -4995,6 +5068,7 @@ fn holds_user_question_option_for_feedback(kind: Option<HarnessQuestionKind>) ->
             HarnessQuestionKind::CodexAppServerApproval
                 | HarnessQuestionKind::AcpPermission
                 | HarnessQuestionKind::AcpForm
+                | HarnessQuestionKind::AcpFormQuestion { .. }
         )
     )
 }
@@ -5004,16 +5078,21 @@ fn option_opens_notes(
     index: usize,
     option: &UserQuestionOption,
 ) -> bool {
-    if let Some(other_index) = question
+    if question
         .question_kind
-        .and_then(HarnessQuestionKind::other_option_index)
+        .is_some_and(HarnessQuestionKind::is_acp)
     {
-        return index == other_index;
+        if let Some(other_index) = question
+            .question_kind
+            .and_then(HarnessQuestionKind::other_option_index)
+        {
+            return index == other_index;
+        }
+        return question.question_kind == Some(HarnessQuestionKind::AcpForm)
+            && index == 0
+            && matches!(option.label.as_str(), "Enter value" | "Submit form");
     }
     is_none_of_the_above(option)
-        || (question.question_kind == Some(HarnessQuestionKind::AcpForm)
-            && index == 0
-            && matches!(option.label.as_str(), "Enter value" | "Submit form"))
 }
 
 fn ordinary_question_title_and_body(question: &UserQuestionDialog) -> (&str, &str) {
@@ -5027,7 +5106,13 @@ fn ordinary_question_title_and_body(question: &UserQuestionDialog) -> (&str, &st
         if let Some((title, body)) = text.trim().split_once('\n') {
             return (title.trim(), body.trim());
         }
-        if matches!(kind, Some(HarnessQuestionKind::AcpOpenCodeQuestion { .. })) {
+        if matches!(
+            kind,
+            Some(
+                HarnessQuestionKind::AcpOpenCodeQuestion { .. }
+                    | HarnessQuestionKind::AcpFormQuestion { .. }
+            )
+        ) {
             return (text.trim(), "");
         }
     }
@@ -8633,13 +8718,33 @@ impl TuiApp {
                 self.clear_dialog_body_selection_target(&approval_body_selection_target(question));
             }
             let mut draft = saved.clone().unwrap_or_else(UserQuestionDraftState::new);
-            if saved.is_none()
-                && question
+            if saved.is_none() {
+                if question
                     .question_kind
                     .and_then(HarnessQuestionKind::other_option_index)
                     == Some(0)
-            {
-                draft.editing_notes = true;
+                {
+                    draft.editing_notes = true;
+                }
+                let len = question.options.len();
+                let other = question
+                    .question_kind
+                    .and_then(HarnessQuestionKind::other_option_index);
+                if question
+                    .question_kind
+                    .is_some_and(HarnessQuestionKind::is_multi_select)
+                {
+                    draft.checked_options = question
+                        .restored_indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| index < len && Some(index) != other)
+                        .collect();
+                } else if let Some(&index) = question.restored_indices.first()
+                    && index < len
+                {
+                    draft.selected_option = index;
+                }
             }
             draft.plan_reading.execution = execution;
             draft.plan_reading.focus_rating = false;
@@ -8707,6 +8812,20 @@ impl TuiApp {
             state.selected_option = state
                 .selected_option
                 .min(question.options.len().saturating_sub(1));
+        }
+        if question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_multi_select)
+        {
+            let other = question
+                .question_kind
+                .and_then(HarnessQuestionKind::other_option_index);
+            let len = question.options.len();
+            state
+                .checked_options
+                .retain(|&index| index < len && Some(index) != other);
+        } else {
+            state.checked_options.clear();
         }
         state
     }
@@ -9195,6 +9314,7 @@ impl TuiApp {
                 checkpoint_body: None,
                 live_task_key: None,
                 question_kind: Some(pending.kind),
+                restored_indices: Vec::new(),
             })
         })
     }
@@ -9426,7 +9546,7 @@ impl TuiApp {
                     .transpose()
                     .ok()
                     .flatten();
-                let mut options = value
+                let options = value
                     .get("options")
                     .cloned()
                     .map(serde_json::from_value::<Vec<UserQuestionOption>>)
@@ -9434,12 +9554,6 @@ impl TuiApp {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                // Older ACP questions stored extra actions after the custom answer.
-                if let Some(other_index) =
-                    question_kind.and_then(HarnessQuestionKind::other_option_index)
-                {
-                    options.truncate(other_index.saturating_add(1));
-                }
                 Some((question, presentation, question_kind, options, Some(value)))
             }
             TaskStatus::Blocked => {
@@ -9460,6 +9574,15 @@ impl TuiApp {
             _ => None,
         }?;
         let (question, presentation, question_kind, options, value) = persisted;
+        let restored_indices = value
+            .as_ref()
+            .and_then(|value| value.get("restored_indices"))
+            .cloned()
+            .map(serde_json::from_value::<Vec<usize>>)
+            .transpose()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let checkpoint_body = match &presentation {
             UserQuestionPresentation::Checkpoint { step } => {
                 let artifact_path = checkpoint_artifact_path(run, step);
@@ -9555,6 +9678,7 @@ impl TuiApp {
             checkpoint_body,
             live_task_key: None,
             question_kind,
+            restored_indices,
         })
     }
 
@@ -10145,6 +10269,19 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_acp)
+            && !self.question_matches_display(question)
+        {
+            return Ok(());
+        }
+        let multi = question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_multi_select);
+        let other_index = question
+            .question_kind
+            .and_then(HarnessQuestionKind::other_option_index);
         let state = self.ensure_user_question_state(question);
         match key.code {
             KeyCode::Esc if state.editing_notes => state.editing_notes = false,
@@ -10155,13 +10292,58 @@ impl TuiApp {
                 state.selected_option =
                     move_index(state.selected_option, question.options.len(), delta);
             }
+            KeyCode::Char(' ') if multi && !state.editing_notes => {
+                let index = state.selected_option;
+                if other_index != Some(index) && index < question.options.len() {
+                    state.editing_notes = false;
+                    if !state.checked_options.insert(index) {
+                        state.checked_options.remove(&index);
+                    }
+                }
+            }
             _ if state.editing_notes => {
                 if handle_dialog_text_edit_key(&mut state.notes, key)
                     == DialogTextEditKeyAction::Submit
                 {
                     let index = state.selected_option;
                     let notes = state.notes.text.clone();
-                    self.answer_user_question_option(question, index, Some(notes), app_tx, log_tx)?;
+                    let checked = state.checked_options.iter().copied().collect::<Vec<_>>();
+                    if multi {
+                        if notes.trim().is_empty() {
+                            return Ok(());
+                        }
+                        self.answer_user_question_selection(
+                            question,
+                            index,
+                            checked,
+                            Some(notes),
+                            app_tx,
+                            log_tx,
+                        )?;
+                    } else {
+                        self.answer_user_question_option(
+                            question,
+                            index,
+                            Some(notes),
+                            app_tx,
+                            log_tx,
+                        )?;
+                    }
+                }
+            }
+            KeyCode::Enter if multi => {
+                let index = state.selected_option;
+                if other_index == Some(index) {
+                    state.editing_notes = true;
+                } else {
+                    let checked = state.checked_options.iter().copied().collect::<Vec<_>>();
+                    if checked.is_empty() {
+                        return Ok(());
+                    }
+                    let index = checked[0];
+                    self.answer_user_question_selection(
+                        question, index, checked, None, app_tx, log_tx,
+                    )?;
                 }
             }
             KeyCode::Enter => {
@@ -10351,6 +10533,15 @@ impl TuiApp {
         state.selected_option = index;
         if option_opens_notes(question, index, option) {
             state.editing_notes = true;
+            return Ok(());
+        }
+        if question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_multi_select)
+        {
+            if !state.checked_options.remove(&index) {
+                state.checked_options.insert(index);
+            }
             return Ok(());
         }
         if index != state.initial_selected_option
@@ -10699,6 +10890,7 @@ impl TuiApp {
                 && current.options == displayed.options
                 && current.presentation == displayed.presentation
                 && current.checkpoint_body == displayed.checkpoint_body
+                && current.restored_indices == displayed.restored_indices
         }) {
             return Ok(true);
         }
@@ -10726,33 +10918,69 @@ impl TuiApp {
         index: usize,
         notes: Option<String>,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
+    ) -> Result<()> {
+        self.answer_user_question_selection(question, index, Vec::new(), notes, app_tx, log_tx)
+    }
+
+    fn answer_user_question_selection(
+        &mut self,
+        question: &UserQuestionDialog,
+        index: usize,
+        selected_indices: Vec<usize>,
+        notes: Option<String>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
         _log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
         if !self.ensure_workspace_owner("answer task questions") {
             return Ok(());
         }
+        let multi = question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_multi_select);
+        let other_index = question
+            .question_kind
+            .and_then(HarnessQuestionKind::other_option_index);
         let Some(option) = question.options.get(index) else {
             return Ok(());
         };
         let notes = notes
             .map(|notes| notes.trim().to_owned())
             .filter(|notes| !notes.is_empty());
-        if question
-            .question_kind
-            .and_then(HarnessQuestionKind::other_option_index)
-            == Some(index)
-            && notes.is_none()
-        {
+        if other_index == Some(index) && notes.is_none() {
             return Ok(());
         }
         let key_id = user_question_key(question);
-        let mut answer_payload = user_question_answer_payload(index, option, notes.as_deref());
+        let primary_index = if multi && notes.is_some() {
+            other_index.unwrap_or(index)
+        } else {
+            index
+        };
+        let primary_option = question.options.get(primary_index).unwrap_or(option);
+        let mut answer_payload =
+            user_question_answer_payload(primary_index, primary_option, notes.as_deref());
+        if multi {
+            answer_payload["indices"] = serde_json::json!(
+                selected_indices
+                    .iter()
+                    .map(|index| index + 1)
+                    .collect::<Vec<_>>()
+            );
+            answer_payload["answers"] = serde_json::json!(
+                selected_indices
+                    .iter()
+                    .filter_map(|&index| question.options.get(index))
+                    .map(|option| sanitized_user_question_label(&option.label))
+                    .collect::<Vec<_>>()
+            );
+        }
         if !self.question_matches_display(question) {
             return Ok(());
         }
         if let Some(token) = &self.layout.displayed_acp_request {
             answer_payload["acpRequest"] = serde_json::json!(token);
         }
+        let selected_indices = if multi { selected_indices } else { Vec::new() };
         if let Some((tab_id, turn_generation)) = key_id.codex_session_identity() {
             let session_label = self
                 .tab_by_id(tab_id)
@@ -10762,7 +10990,8 @@ impl TuiApp {
                 })
                 .unwrap_or("Codex");
             let answer = HarnessLiveAnswer {
-                selected_index: index,
+                selected_index: primary_index,
+                selected_indices,
                 answer: answer_payload,
                 notes,
             };
@@ -10795,7 +11024,8 @@ impl TuiApp {
             };
             if let Some(active) = self.active_tasks.get_mut(&task_key) {
                 let answer = HarnessLiveAnswer {
-                    selected_index: index,
+                    selected_index: primary_index,
+                    selected_indices,
                     answer: answer_payload,
                     notes,
                 };

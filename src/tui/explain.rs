@@ -537,10 +537,13 @@ fn prepare(
         ));
         let description =
             user_questions::sanitized_user_question_option_description(&option.description);
-        let custom = user_questions::is_none_of_the_above_option(option)
-            || q.question_kind
+        let custom = if q.question_kind.is_some_and(HarnessQuestionKind::is_acp) {
+            q.question_kind
                 .and_then(HarnessQuestionKind::other_option_index)
-                == Some(index);
+                == Some(index)
+        } else {
+            user_questions::is_none_of_the_above_option(option)
+        };
         choices.push(json!({
             "custom_answer": custom,
             "label": label,
@@ -1142,7 +1145,10 @@ mod tests {
             question_path: None,
             question,
             presentation: UserQuestionPresentation::Question,
-            question_kind: Some(HarnessQuestionKind::AcpQuestion { other_index: 1 }),
+            question_kind: Some(HarnessQuestionKind::AcpQuestion {
+                other_index: Some(1),
+                multi: false,
+            }),
             options: vec![
                 UserQuestionOption {
                     label: "SQL (Recommended)".into(),
@@ -1155,6 +1161,7 @@ mod tests {
             ],
             live_task_key: None,
             checkpoint_body: None,
+            restored_indices: Vec::new(),
         }
     }
 
@@ -1174,7 +1181,10 @@ mod tests {
             q.question_kind = Some(kind);
             assert_eq!(q.explain_id(), None);
         }
-        q.question_kind = Some(HarnessQuestionKind::AcpOpenCodeQuestion { other_index: 1 });
+        q.question_kind = Some(HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(1),
+            multi: false,
+        });
         assert!(q.explain_id().is_some());
         let legacy: HarnessUserQuestion = serde_json::from_value(
             json!({"question":"?","kind":"codex_app_server_user_input","options":[]}),
@@ -1241,6 +1251,7 @@ mod tests {
                             kind: HarnessQuestionKind::AcpPermission,
                             question: "Allow?".into(),
                             options: vec![],
+                            restored_indices: Vec::new(),
                         }),
                         success().with_usage(7, 9),
                         success().with_usage(10, 25_000),

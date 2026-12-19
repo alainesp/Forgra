@@ -40,8 +40,12 @@ pub(super) fn classify(text: &str) -> Reply<'_> {
         return Reply::Question(HarnessUserQuestion {
             explain: Some(crate::user_questions::ExplainIdentity::new(false)),
             question,
-            kind: HarnessQuestionKind::AcpQuestion { other_index },
+            kind: HarnessQuestionKind::AcpQuestion {
+                other_index: Some(other_index),
+                multi: false,
+            },
             options,
+            restored_indices: Vec::new(),
         });
     }
     match body {
@@ -374,7 +378,13 @@ mod tests {
                     panic!("missed decision in {reply}")
                 };
                 assert!(q.question.starts_with(decision), "{}", q.question);
-                assert_eq!(q.kind, HarnessQuestionKind::AcpQuestion { other_index: 0 });
+                assert_eq!(
+                    q.kind,
+                    HarnessQuestionKind::AcpQuestion {
+                        other_index: Some(0),
+                        multi: false
+                    }
+                );
             }
         }
     }
@@ -411,7 +421,13 @@ mod tests {
                 let Reply::Question(q) = classify(reply) else {
                     panic!("missed decision in {reply}")
                 };
-                assert_eq!(q.kind, HarnessQuestionKind::AcpQuestion { other_index: 0 });
+                assert_eq!(
+                    q.kind,
+                    HarnessQuestionKind::AcpQuestion {
+                        other_index: Some(0),
+                        multi: false
+                    }
+                );
                 assert!(q.question.contains(text));
             }
         }

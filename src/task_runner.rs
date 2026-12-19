@@ -6643,6 +6643,7 @@ fn queue_failure_checkpoint(
         options: Vec::new(),
         remaining: Default::default(),
         output_schema: step.output_schema.clone(),
+        restored_indices: Vec::new(),
     };
     let question_path = store.write_question(&step.id, &queued)?;
     metadata.update_step(&step.id, |step_meta| {
@@ -6689,6 +6690,7 @@ fn queue_harness_user_question(
         options: batch.first.options,
         remaining: batch.remaining,
         output_schema: step.output_schema.clone(),
+        restored_indices: batch.first.restored_indices,
     };
     persist_user_question(store, metadata, step, queued)
 }
@@ -6711,6 +6713,7 @@ fn queue_user_question(
         options: Vec::new(),
         remaining: Default::default(),
         output_schema: step.output_schema.clone(),
+        restored_indices: Vec::new(),
     };
     persist_user_question(store, metadata, step, queued)
 }
@@ -6906,20 +6909,57 @@ fn format_harness_answer_quote(source: HarnessAnswerQuoteSource<'_>) -> String {
 }
 
 fn harness_answer_text(source: HarnessAnswerQuoteSource<'_>) -> String {
-    if let Some(notes) = source
+    let notes = source
         .notes
         .map(str::trim)
         .filter(|notes| !notes.is_empty())
-    {
-        return notes.to_owned();
+        .or_else(|| {
+            source
+                .answer
+                .get("notes")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|notes| !notes.is_empty())
+        });
+    let mut selected = Vec::new();
+    if let Some(answers) = source.answer.get("answers").and_then(Value::as_array) {
+        selected.extend(
+            answers
+                .iter()
+                .filter_map(|answer| match answer {
+                    Value::String(label) => Some(label.trim()),
+                    Value::Object(answer) => {
+                        answer.get("answer").and_then(Value::as_str).map(str::trim)
+                    }
+                    _ => None,
+                })
+                .filter(|label| !label.is_empty()),
+        );
+    } else if let Some(indices) = source.answer.get("indices").and_then(Value::as_array) {
+        selected.extend(
+            indices
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|index| {
+                    let option_index = if index == 0 {
+                        0
+                    } else {
+                        usize::try_from(index).ok()? - 1
+                    };
+                    source.options.get(option_index)
+                })
+                .map(|option| option.label.trim())
+                .filter(|label| !label.is_empty()),
+        );
     }
-    if let Some(notes) = source
-        .answer
-        .get("notes")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|notes| !notes.is_empty())
-    {
+    if !selected.is_empty() {
+        let selected = selected.join(", ");
+        return match notes {
+            Some(notes) => format!("{selected}\n{notes}"),
+            None => selected,
+        };
+    }
+    if let Some(notes) = notes {
         return notes.to_owned();
     }
     if let Some(answer) = source
@@ -7050,6 +7090,7 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
     match kind {
         HarnessQuestionKind::Clarification
         | HarnessQuestionKind::AcpForm
+        | HarnessQuestionKind::AcpFormQuestion { .. }
         | HarnessQuestionKind::AcpQuestion { .. }
         | HarnessQuestionKind::AcpOpenCodeQuestion { .. }
         | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
@@ -9860,9 +9901,9 @@ pub(crate) fn answer_user_step_if_current(
                 _ if control => StepUserAnswerKind::ReviewEffort,
                 Some(HarnessQuestionKind::AcpPermission) => StepUserAnswerKind::TerminalControl,
                 // Replay full form answers only after matching the elicitation identity.
-                Some(HarnessQuestionKind::AcpForm) if answer["action"].is_string() => {
-                    StepUserAnswerKind::TerminalControl
-                }
+                Some(
+                    HarnessQuestionKind::AcpForm | HarnessQuestionKind::AcpFormQuestion { .. },
+                ) if answer["action"].is_string() => StepUserAnswerKind::TerminalControl,
                 _ if queued.resolver_invocation.is_some() => {
                     StepUserAnswerKind::ResolverClarification
                 }
@@ -9903,6 +9944,7 @@ pub(crate) fn answer_user_step_if_current(
                 queued.options = next.options;
                 queued.explain = next.explain;
                 queued.question_kind = Some(next.kind);
+                queued.restored_indices = next.restored_indices;
                 persist_user_question(&store, &mut metadata, step, queued)?;
                 return Ok(Some(TaskOutcome::from_store(&store, &metadata)));
             }
@@ -12441,6 +12483,52 @@ mod tests {
 
     const TEST_STEP_TIMEOUT: Duration = Duration::from_secs(1);
 
+    #[test]
+    fn harness_answer_text_quotes_all_multi_selected_choices_and_notes() {
+        let answer = json!({
+            "index": 1,
+            "answer": "A",
+            "indices": [1, 2],
+            "answers": ["A", "B"],
+            "notes": "custom"
+        });
+        assert_eq!(
+            harness_answer_text(HarnessAnswerQuoteSource {
+                answer: &answer,
+                notes: Some("custom"),
+                selected_index: Some(0),
+                options: &[],
+            }),
+            "A, B\ncustom"
+        );
+        let answer = json!({"index": 1, "answer": "A", "indices": [1, 2], "answers": ["A", "B"]});
+        assert_eq!(
+            harness_answer_text(HarnessAnswerQuoteSource {
+                answer: &answer,
+                notes: None,
+                selected_index: Some(0),
+                options: &[],
+            }),
+            "A, B"
+        );
+        let legacy = json!({"index": 1, "answer": "A", "indices": [1, 2]});
+        let options = ["A", "B"]
+            .map(|label| UserQuestionOption {
+                label: label.into(),
+                ..Default::default()
+            })
+            .to_vec();
+        assert_eq!(
+            harness_answer_text(HarnessAnswerQuoteSource {
+                answer: &legacy,
+                notes: None,
+                selected_index: Some(0),
+                options: &options,
+            }),
+            "A, B"
+        );
+    }
+
     fn write_untracked_paths_with_measured_size(root: &Utf8Path, measured_bytes: usize) {
         const PATH_CONTRIBUTION: usize = 96;
         let mut remaining = measured_bytes;
@@ -13476,6 +13564,7 @@ mod tests {
                     question: "Continue?".to_owned(),
                     options: Vec::new(),
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -13501,6 +13590,7 @@ mod tests {
                     question: "Continue?".to_owned(),
                     options: Vec::new(),
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             })
@@ -18879,6 +18969,7 @@ mod tests {
                             },
                         ],
                         kind: HarnessQuestionKind::Clarification,
+                        restored_indices: Vec::new(),
                     }
                     .into(),
                 })
@@ -19061,6 +19152,7 @@ mod tests {
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             ),
@@ -21282,6 +21374,7 @@ exit 1
                     question: "Which file?".into(),
                     options: vec![],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::fail("subprocess interrupted".into()),
                 FakeAction::json_with_effects(
@@ -22949,6 +23042,7 @@ exit 1
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::text("## Plan\n- use delete/discard".into()),
             ],
@@ -23038,6 +23132,7 @@ exit 1
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::text("## Plan\n- recovered".into()),
             ],
@@ -23106,6 +23201,7 @@ exit 1
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::text("## Plan\n- proceeded".into()),
             ],
@@ -23202,6 +23298,7 @@ exit 1
                     options: Vec::new(),
                     remaining: Default::default(),
                     output_schema: step.output_schema.clone(),
+                    restored_indices: Vec::new(),
                 },
             )
             .unwrap();
@@ -23259,6 +23356,7 @@ exit 1
                     options: Vec::new(),
                     remaining: Default::default(),
                     output_schema: step.output_schema.clone(),
+                    restored_indices: Vec::new(),
                 },
             )
             .unwrap();
@@ -23306,6 +23404,7 @@ exit 1
                     options: vec![],
                     remaining: Default::default(),
                     output_schema: json!({}),
+                    restored_indices: Vec::new(),
                 },
             )
             .unwrap();
@@ -23334,6 +23433,7 @@ exit 1
                     recommended: true,
                 }],
                 kind: HarnessQuestionKind::Clarification,
+                restored_indices: Vec::new(),
             })],
         )]));
         let runner = fake_runner(
@@ -23415,6 +23515,7 @@ exit 1
         answer_sender
             .send(HarnessLiveAnswer {
                 selected_index: 1,
+                selected_indices: Vec::new(),
                 answer: json!({}),
                 notes: Some("Use semantic answer\nsecond line".to_owned()),
             })
@@ -25666,6 +25767,7 @@ exit 1
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::text("## Plan\n- use delete/discard".into()),
             ],
@@ -27585,6 +27687,7 @@ exit 1
                             question: "[acp:1] Allow command?".to_owned(),
                             options: vec![],
                             kind: HarnessQuestionKind::AcpPermission,
+                            restored_indices: Vec::new(),
                         }
                         .into(),
                     })
@@ -29134,6 +29237,7 @@ exit 1
                         question: "Confirm README resolution".into(),
                         options: vec![],
                         kind: HarnessQuestionKind::Clarification,
+                        restored_indices: Vec::new(),
                     }),
                     FakeAction::json_with_effects(
                         json!({
@@ -33838,6 +33942,7 @@ exit 1
                     question: "Which module?".into(),
                     options: vec![],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }),
                 FakeAction::text("# Draft".into()),
                 FakeAction::text("# Answer".into()),
@@ -34311,6 +34416,7 @@ exit 1
                 recommended: true,
             }],
             kind: HarnessQuestionKind::Clarification,
+            restored_indices: Vec::new(),
         }));
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(HarnessKind::Codex, fake.clone());

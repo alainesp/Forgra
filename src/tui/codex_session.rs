@@ -2467,6 +2467,7 @@ impl TuiApp {
             checkpoint_body: None,
             live_task_key: None,
             question_kind: Some(pending.kind),
+            restored_indices: Vec::new(),
         })
     }
 
@@ -4223,6 +4224,7 @@ async fn answer_codex_session_user_input_questions(
             question: codex_user_question_text(question),
             options: codex_user_question_options(question),
             kind: HarnessQuestionKind::CodexAppServerUserInput,
+            restored_indices: Vec::new(),
         };
         let answer_text =
             record_codex_input(context, log_writer, usage, input, question_body(question)).await?;
@@ -5472,6 +5474,7 @@ mod tests {
                         answer_sender
                             .send(HarnessLiveAnswer {
                                 selected_index: 0,
+                                selected_indices: Vec::new(),
                                 notes: notes.map(str::to_owned),
                                 answer: json!({}),
                             })

@@ -521,6 +521,7 @@ pub(super) struct UserQuestionDraftState {
     pub(super) editing_notes: bool,
     pub(super) details_expanded: bool,
     pub(super) notes: DialogTextEditState,
+    pub(super) checked_options: std::collections::BTreeSet<usize>,
     pub(super) review: Option<ReviewDraft>,
 }
 
@@ -598,6 +599,7 @@ impl UserQuestionDraftState {
             editing_notes: false,
             details_expanded: false,
             notes: DialogTextEditState::new(),
+            checked_options: std::collections::BTreeSet::new(),
             review: None,
         }
     }

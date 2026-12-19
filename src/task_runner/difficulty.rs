@@ -912,6 +912,7 @@ mod tests {
                     question: "secret question payload".into(),
                     options: vec![],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into()
             }),

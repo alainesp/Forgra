@@ -61,7 +61,8 @@ impl AcpDialog {
         id: &str,
         generation: Option<u64>,
     ) -> Result<()> {
-        if self.question.kind != HarnessQuestionKind::AcpForm {
+        if !self.question.kind.is_acp() || self.question.kind == HarnessQuestionKind::AcpPermission
+        {
             return Ok(());
         }
         if let Some(path) = session_file {
@@ -210,6 +211,7 @@ where
     ensure!(values.is_object(), "Invalid OpenCode form draft");
     let mut index = 0;
     let mut error = String::new();
+    let mut revalidate = false;
     let message = dialog.params["message"].as_str().unwrap_or_default();
     let sensitive = [
         "password",
@@ -227,88 +229,59 @@ where
     });
     loop {
         if index == fields.len() {
-            if fields.len() > 1 {
-                let mut options = vec![option("Submit answers", "")];
-                options.extend(
-                    fields
-                        .iter()
-                        .map(|f| option(&format!("Edit {}", f.key), "")),
-                );
-                options.push(option("Cancel form", ""));
-                let a = ask(HarnessUserQuestion {
-                    question: format!(
-                        "Review answers\n{}",
-                        if sensitive {
-                            "Sensitive answers hidden".into()
-                        } else {
-                            crate::log_redaction::redact_secrets(&values.to_string())
-                        }
-                    ),
-                    explain: None,
-                    kind: HarnessQuestionKind::AcpForm,
-                    options,
-                })
-                .await?;
-                if a.selected_index > fields.len() {
-                    return Ok(DialogAnswer::Reply(json!({"action":"cancel"})));
+            match form.validator.validate(&values) {
+                Ok(()) => {
+                    return Ok(DialogAnswer::Reply(
+                        json!({"action":"accept","content":values}),
+                    ));
                 }
-                if a.selected_index > 0 {
-                    index = a.selected_index - 1;
+                Err(validation) => {
+                    let offending = fields
+                        .iter()
+                        .position(|field| validation_error_matches_field(&validation, &field.key));
+                    error = format!("Form validation failed: {validation}");
+                    index = offending.unwrap_or(0);
+                    revalidate = true;
                     continue;
                 }
             }
-            if form.validator.is_valid(&values) {
-                return Ok(DialogAnswer::Reply(
-                    json!({"action":"accept","content":values}),
-                ));
-            }
-            error = "Check the form constraints and edit your answers.".into();
-            index = 0;
         }
         let f = &fields[index];
         let custom = format!("{}_custom", f.key);
-        let mut selected = values[&f.key].as_array().cloned().unwrap_or_default();
+        let restored_indices: Vec<usize> = match values.get(&f.key) {
+            Some(Value::Array(selected)) if f.multi => f
+                .choices
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, value))| selected.contains(value).then_some(index))
+                .collect(),
+            Some(value) if !f.multi => f
+                .choices
+                .iter()
+                .position(|(_, choice)| value == choice)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut typed = values[&custom].as_str().unwrap_or_default().to_owned();
         let mut candidate = values.clone();
         let obj = candidate.as_object_mut().unwrap();
         obj.remove(&f.key);
         obj.remove(&custom);
+        let next_values;
         loop {
             let mut options = f
                 .choices
                 .iter()
-                .map(|(name, v)| {
-                    let checked = selected.contains(v) || values[&f.key] == *v;
-                    option(
-                        &format!(
-                            "{}{}",
-                            if f.multi {
-                                if checked { "[x] " } else { "[ ] " }
-                            } else if checked {
-                                "✓ "
-                            } else {
-                                ""
-                            },
-                            name
-                        ),
-                        "",
-                    )
-                })
+                .map(|(name, _)| option(name, ""))
                 .collect::<Vec<_>>();
-            let done = options.len();
-            if f.multi {
-                options.push(option("Confirm selection", ""))
-            }
-            let skip = options.len();
-            if !f.required {
-                options.push(option("Skip", ""))
-            }
-            let cancel = options.len();
-            options.push(option("Cancel form", ""));
-            let other_index = options.len();
-            if f.custom {
-                options.push(option("Other", "Write a custom answer"))
-            }
+            let other_index = if f.custom {
+                let index = options.len();
+                options.push(option("Other", "Write a custom answer"));
+                Some(index)
+            } else {
+                None
+            };
             let mut extra = Vec::new();
             if !typed.is_empty() && !sensitive {
                 extra.push(format!(
@@ -331,58 +304,76 @@ where
                 options,
                 explain: (!sensitive)
                     .then(|| crate::user_questions::ExplainIdentity::new(fields.len() > 1)),
-                kind: HarnessQuestionKind::AcpOpenCodeQuestion { other_index },
+                kind: HarnessQuestionKind::AcpOpenCodeQuestion {
+                    other_index,
+                    multi: f.multi,
+                },
+                restored_indices: restored_indices.clone(),
             })
             .await?;
-            let n = answer.selected_index;
-            if n == cancel {
-                return Ok(DialogAnswer::Reply(json!({"action":"cancel"})));
-            }
-            if !f.required && n == skip {
-                break;
-            }
-            if let Some((_, v)) = f.choices.get(n) {
-                if f.multi {
-                    if let Some(i) = selected.iter().position(|x| x == v) {
-                        selected.remove(i);
-                    } else {
-                        selected.push(v.clone());
+            let mut next = candidate.clone();
+            if f.multi {
+                let notes = answer
+                    .notes
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let mut indices = answer.selected_indices.clone();
+                if indices.is_empty() && notes.is_empty() {
+                    error = "Choose a value allowed by this field.".into();
+                    continue;
+                }
+                if !notes.is_empty() && !f.custom {
+                    error = "Choose a value allowed by this field.".into();
+                    continue;
+                }
+                let mut selected = Vec::with_capacity(indices.len());
+                for index in indices.drain(..) {
+                    let Some((_, value)) = f.choices.get(index) else {
+                        bail!("Invalid OpenCode choice");
+                    };
+                    selected.push(value.clone());
+                }
+                next[&f.key] = json!(selected);
+                typed = notes;
+                if !typed.is_empty() {
+                    next[&custom] = json!(typed);
+                }
+            } else {
+                let n = answer.selected_index;
+                if let Some((_, value)) = f.choices.get(n) {
+                    next[&f.key] = value.clone();
+                } else if f.custom && Some(n) == other_index {
+                    typed = answer
+                        .notes
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    if typed.is_empty() {
+                        continue;
                     }
-                    continue;
+                    if f.required {
+                        next[&f.key] = f.choices[0].1.clone();
+                    }
+                    next[&custom] = json!(typed);
+                } else {
+                    bail!("Invalid OpenCode choice");
                 }
-                candidate[&f.key] = v.clone();
-                break;
             }
-            if f.custom && n == other_index {
-                typed = answer.notes.unwrap_or_default().trim().to_owned();
-                if typed.is_empty() {
-                    continue;
-                }
-                if f.multi {
-                    continue;
-                }
-                if f.required {
-                    candidate[&f.key] = f.choices[0].1.clone();
-                }
-                candidate[&custom] = json!(typed);
-                break;
+            if form
+                .validator
+                .iter_errors(&next)
+                .any(|e| e.schema_path.as_str().starts_with("/properties/"))
+            {
+                error = "Choose a value allowed by this field.".into();
+                continue;
             }
-            ensure!(f.multi && n == done, "Invalid OpenCode choice");
-            candidate[&f.key] = json!(selected);
-            if !typed.is_empty() {
-                candidate[&custom] = json!(typed);
-            }
+            next_values = next;
             break;
         }
-        if form
-            .validator
-            .iter_errors(&candidate)
-            .any(|e| e.schema_path.as_str().starts_with("/properties/"))
-        {
-            error = "Choose a value allowed by this field.".into();
-            continue;
-        }
-        values = candidate;
+        values = next_values;
         error.clear();
         let serialized = values.to_string();
         if !sensitive
@@ -391,6 +382,41 @@ where
         {
             write_json(path, &values)?;
         }
-        index += 1;
+        if revalidate {
+            revalidate = false;
+            index = fields.len();
+        } else {
+            index += 1;
+        }
     }
+}
+
+fn validation_error_matches_field(error: &jsonschema::ValidationError<'_>, key: &str) -> bool {
+    let instance = error.instance_path.as_str();
+    if let Some(property) = instance
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .filter(|property| !property.is_empty())
+    {
+        let property = property.strip_suffix("_custom").unwrap_or(property);
+        if property == key {
+            return true;
+        }
+    }
+    let mut path = error
+        .schema_path
+        .as_str()
+        .trim_start_matches('/')
+        .split('/');
+    while let Some(part) = path.next() {
+        if part == "properties"
+            && path
+                .next()
+                .is_some_and(|property| property.strip_suffix("_custom").unwrap_or(property) == key)
+        {
+            return true;
+        }
+    }
+    false
 }

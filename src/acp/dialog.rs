@@ -164,6 +164,7 @@ impl AcpDialog {
                     question: format!("{label}{child} requests permission\n{action}"),
                     kind: HarnessQuestionKind::AcpPermission,
                     options,
+                    restored_indices: Vec::new(),
                 };
                 let automatic = if question.options.is_empty() {
                     Some(cancelled())
@@ -204,12 +205,12 @@ impl AcpDialog {
                     HarnessUserQuestion {
                         explain: None,
                         question,
-                        kind: HarnessQuestionKind::AcpForm,
-                        options: vec![
-                            option("Submit form", "Enter a JSON object in the notes"),
-                            option("Decline", "Decline the form"),
-                            option("Cancel", "Dismiss the request"),
-                        ],
+                        kind: HarnessQuestionKind::AcpFormQuestion {
+                            other_index: Some(0),
+                            multi: false,
+                        },
+                        options: vec![option("Other", "Write the form as a JSON object")],
+                        restored_indices: Vec::new(),
                     },
                     None,
                 )
@@ -254,6 +255,7 @@ impl AcpDialog {
             return answer_ask_questions(validator, questions, ask).await;
         }
         let Some(properties) = schema["properties"].as_object().filter(|p| !p.is_empty()) else {
+            let base_question = self.question.clone();
             let mut question = self.question.clone();
             loop {
                 let answer = ask(question.clone()).await?;
@@ -265,7 +267,7 @@ impl AcpDialog {
                     Err(error) => {
                         question.question = format!(
                             "{}\nForm validation failed: {error}",
-                            self.question.question
+                            base_question.question
                         );
                     }
                 }
@@ -273,54 +275,76 @@ impl AcpDialog {
         };
         let message = self.params["message"].as_str().unwrap_or("ACP form");
         let opencode_message = self.params["message"].as_str().unwrap_or_default();
-        let field_count = properties.len();
-        let mut review_error = None::<String>;
+        let entries = properties
+            .iter()
+            .filter(|(id, _)| {
+                !self.opencode
+                    || id.strip_suffix("_custom").is_none_or(|parent| {
+                        opencode_custom_companion(parent, properties, &form).is_none()
+                    })
+            })
+            .collect::<Vec<_>>();
+        let field_count = entries.len();
+        let mut values = json!({});
+        let mut index = 0;
+        let mut error = String::new();
+        let mut revalidate = false;
         loop {
-            let mut values = json!({});
-            for (field_index, (id, field)) in properties.iter().enumerate() {
-                let required = schema["required"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|name| name == id);
-                // Use a referenced field's presentation hints. Validation below
-                // always uses the complete schema, including any sibling constraints.
-                let definition = form.definitions(field).last().unwrap_or(field);
-                let choices = form_choices(definition, &form);
-                let alternatives = definition.get("oneOf").or_else(|| definition.get("anyOf"));
-                let typed = choices.is_empty()
-                    || alternatives
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| a.len() > choices.len());
-                let mut options = Vec::new();
-                if typed {
-                    options.push(option("Enter value", "Use the answer notes"));
-                }
-                let first_choice = options.len();
-                options.extend(choices.iter().map(|(label, _)| option(label, "")));
-                let skip = if !required {
-                    let n = options.len();
-                    options.push(option("Skip", "Leave the optional field empty"));
-                    Some(n)
-                } else {
-                    None
-                };
-                let cancel = options.len();
-                options.push(option("Cancel form", "Dismiss this request"));
-                let hint = |key: &str| field[key].as_str().or_else(|| definition[key].as_str());
-                let heading = hint("title").unwrap_or(id);
-                let description = hint("description").unwrap_or("");
-                let field_type = hint("type");
-                let opencode_prompt = |validation: Option<String>| {
-                    let mut extra = Vec::new();
-                    if typed {
-                        extra.push(format!(
-                            "Enter a JSON {} ({}).",
-                            field_type.unwrap_or("value"),
-                            if required { "required" } else { "optional" }
+            if index == field_count {
+                match validator.validate(&values) {
+                    Ok(()) => {
+                        return Ok(DialogAnswer::Reply(
+                            json!({"action":"accept","content":values}),
                         ));
                     }
-                    extra.extend(validation);
+                    Err(validation) => {
+                        error = format!("Form validation failed: {validation}");
+                        index = form_validation_property_index(&entries, &validation).unwrap_or(0);
+                        revalidate = true;
+                        continue;
+                    }
+                }
+            }
+            let field_index = index;
+            let (id, field) = entries[field_index];
+            // Use a referenced field's presentation hints. Validation below
+            // always uses the complete schema, including any sibling constraints.
+            let definition = form.definitions(field).last().unwrap_or(field);
+            let companion = self
+                .opencode
+                .then(|| opencode_custom_companion(id, properties, &form))
+                .flatten()
+                .map(|key| key.as_str());
+            let mut presentation = form_field_presentation(field, definition, &form);
+            if companion.is_some() {
+                presentation.custom = true;
+            }
+            let choices = presentation.choices;
+            let mut options = choices
+                .iter()
+                .map(|(label, _)| option(label, ""))
+                .collect::<Vec<_>>();
+            let other_index = presentation.custom.then(|| {
+                let index = options.len();
+                options.push(option("Other", "Write a custom answer"));
+                index
+            });
+            let hint = |key: &str| field[key].as_str().or_else(|| definition[key].as_str());
+            let heading = hint("title").unwrap_or(id);
+            let description = hint("description").unwrap_or("");
+            let field_type = hint("type");
+            let prompt = |error: Option<&str>| {
+                if self.opencode {
+                    let mut extra = Vec::new();
+                    if presentation.custom {
+                        extra.push(format!(
+                            "Enter a JSON {} (required).",
+                            field_type.unwrap_or("value"),
+                        ));
+                    }
+                    if let Some(error) = error {
+                        extra.push(error.to_owned());
+                    }
                     opencode::compose_question(
                         hint("title"),
                         hint("description"),
@@ -329,85 +353,149 @@ impl AcpDialog {
                         (field_count > 1).then_some((field_index + 1, field_count)),
                         extra,
                     )
-                };
-                let review_failure = review_error
-                    .take()
-                    .map(|error| format!("Form validation failed: {error}"));
-                let mut prompt = if self.opencode {
-                    opencode_prompt(review_failure)
                 } else {
                     let mut prompt = format!(
-                        "{message}\n{heading} ({id}, {}{})\n{description}",
+                        "{message}\n{heading} ({id}, {}, required)\n{description}",
                         field_type.unwrap_or("choice"),
-                        if required { ", required" } else { "" }
                     );
-                    if let Some(error) = review_failure {
-                        prompt = format!("{prompt}\n{error}");
+                    if let Some(error) = error {
+                        prompt.push('\n');
+                        prompt.push_str(error);
                     }
                     prompt
-                };
-                loop {
-                    let answer = ask(HarnessUserQuestion {
-                        explain: None,
-                        kind: HarnessQuestionKind::AcpForm,
-                        question: prompt.clone(),
-                        options: options.clone(),
-                    })
-                    .await?;
-                    let n = answer.selected_index;
-                    if n == cancel {
-                        return Ok(DialogAnswer::Reply(json!({"action":"cancel"})));
+                }
+            };
+            let field_error = if error.is_empty() {
+                None
+            } else {
+                Some(error.as_str())
+            };
+            let mut current_prompt = prompt(field_error);
+            loop {
+                let answer = ask(HarnessUserQuestion {
+                    explain: None,
+                    restored_indices: Vec::new(),
+                    kind: HarnessQuestionKind::AcpFormQuestion {
+                        other_index,
+                        multi: presentation.multi,
+                    },
+                    question: current_prompt.clone(),
+                    options: options.clone(),
+                })
+                .await?;
+                let mut candidate = values.clone();
+                if let Some(companion) = companion {
+                    candidate.as_object_mut().unwrap().remove(companion);
+                }
+                let accepted = if presentation.multi {
+                    let mut indices = answer.selected_indices.clone();
+                    if indices.is_empty()
+                        && answer.selected_index != other_index.unwrap_or(usize::MAX)
+                        && answer.selected_index < choices.len()
+                    {
+                        indices.push(answer.selected_index);
                     }
-                    if skip == Some(n) {
-                        break;
+                    let notes = answer.notes.as_deref().unwrap_or_default().trim();
+                    let mut selected = Vec::with_capacity(indices.len());
+                    let mut valid = true;
+                    for index in indices {
+                        let Some((_, value)) = choices.get(index) else {
+                            valid = false;
+                            break;
+                        };
+                        selected.push(value.clone());
                     }
-                    let value = if n < first_choice {
-                        let text = answer.notes.as_deref().unwrap_or_default();
-                        if field_type == Some("string") {
-                            Some(json!(text))
-                        } else {
-                            Some(serde_json::from_str(text).unwrap_or_else(|_| json!(text)))
+                    if !valid
+                        || (selected.is_empty() && notes.is_empty())
+                        || (!notes.is_empty() && !presentation.custom)
+                    {
+                        false
+                    } else if let Some(companion) = companion {
+                        let object = candidate.as_object_mut().unwrap();
+                        object.insert(id.clone(), json!(selected));
+                        if !notes.is_empty() {
+                            object.insert(companion.to_owned(), json!(notes));
+                        }
+                        true
+                    } else if !notes.is_empty() {
+                        match parse_form_custom_value(notes, presentation.string_custom) {
+                            Ok(custom) => {
+                                selected.push(custom);
+                                candidate
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .insert(id.clone(), json!(selected));
+                                true
+                            }
+                            Err(_) => false,
                         }
                     } else {
-                        choices.get(n - first_choice).map(|(_, v)| v.clone())
-                    };
-                    // Keep the root schema in scope for local references. Leave
-                    // missing fields and cross-field constraints to final review.
-                    if let Some(v) = value
-                        && !validator
-                            .iter_errors(&json!({(id): &v}))
-                            .any(|error| error.schema_path.as_str().starts_with("/properties/"))
-                    {
-                        values[id] = v;
-                        break;
+                        candidate
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(id.clone(), json!(selected));
+                        true
                     }
-                    prompt = if self.opencode {
-                        opencode_prompt(Some(format!("Enter a value matching {field}.")))
+                } else {
+                    let n = answer.selected_index;
+                    if n < choices.len() && other_index != Some(n) {
+                        candidate
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(id.clone(), choices[n].1.clone());
+                        true
+                    } else if presentation.custom && other_index == Some(n) {
+                        let notes = answer.notes.as_deref().unwrap_or_default().trim();
+                        if notes.is_empty() {
+                            false
+                        } else if let Some(companion) = companion {
+                            let required = schema["required"].as_array().is_some_and(|required| {
+                                required
+                                    .iter()
+                                    .any(|value| value.as_str() == Some(id.as_str()))
+                            });
+                            let object = candidate.as_object_mut().unwrap();
+                            object.remove(id);
+                            if required && let Some((_, first)) = choices.first() {
+                                object.insert(id.clone(), first.clone());
+                            }
+                            object.insert(companion.to_owned(), json!(notes));
+                            true
+                        } else {
+                            match parse_form_custom_value(notes, presentation.string_custom) {
+                                Ok(value) => {
+                                    candidate.as_object_mut().unwrap().insert(id.clone(), value);
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        }
                     } else {
-                        format!("{heading} ({id})\nEnter a value matching {}.", field)
-                    };
-                }
-            }
-            let review = HarnessUserQuestion {
-                explain: None,
-                kind: HarnessQuestionKind::AcpForm,
-                question: format!("{message}\n{}", serde_json::to_string_pretty(&values)?),
-                options: vec![
-                    option("Submit", "Send these values"),
-                    option("Edit", "Review the fields again"),
-                    option("Decline", "Decline this request"),
-                ],
-            };
-            match ask(review).await?.selected_index {
-                0 => match accept_form(validator, values) {
-                    Ok(reply) => return Ok(DialogAnswer::Reply(reply)),
-                    Err(error) => {
-                        review_error = Some(error.to_string());
-                        continue;
+                        false
                     }
-                },
-                1 => continue,
-                _ => return Ok(DialogAnswer::Reply(json!({"action":"decline"}))),
+                };
+                if !accepted {
+                    current_prompt = prompt(Some(&format!("Enter a value matching {field}.")));
+                    continue;
+                }
+                // Keep the root schema in scope for local references. Leave
+                // cross-field constraints to the whole-form validation below.
+                if validator
+                    .iter_errors(&candidate)
+                    .any(|error| error.schema_path.as_str().starts_with("/properties/"))
+                {
+                    current_prompt = prompt(Some(&format!("Enter a value matching {field}.")));
+                    continue;
+                }
+                values = candidate;
+                error.clear();
+                break;
+            }
+            if revalidate {
+                revalidate = false;
+                index = field_count;
+            } else {
+                index += 1;
             }
         }
     }
@@ -627,9 +715,13 @@ where
         let mut question = HarnessUserQuestion {
             explain: (!field.sensitive)
                 .then(|| crate::user_questions::ExplainIdentity::new(fields.len() > 1)),
-            kind: HarnessQuestionKind::AcpQuestion { other_index },
+            kind: HarnessQuestionKind::AcpQuestion {
+                other_index: Some(other_index),
+                multi: false,
+            },
             question: field.prompt.to_owned(),
             options,
+            restored_indices: Vec::new(),
         };
         if let Some(error) = validation_error {
             question
@@ -706,6 +798,35 @@ fn form_reply(validator: &jsonschema::Validator, answer: Value) -> Result<Value>
         return Ok(answer);
     }
     accept_form(validator, answer)
+}
+
+#[cfg(test)]
+#[test]
+fn saved_protocol_form_answers_keep_accept_decline_cancel_and_single_index_decoding() {
+    let schema =
+        json!({"type":"object","properties":{"note":{"type":"string"}},"required":["note"]});
+    assert_eq!(
+        validate_form_answer(
+            &schema,
+            encode_dialog_selection(json!({"index":1,"notes":r#"{"note":"saved"}"#}))
+        )
+        .unwrap(),
+        json!({"action":"accept","content":{"note":"saved"}})
+    );
+    for (index, action) in [(2, "decline"), (3, "cancel")] {
+        assert_eq!(
+            validate_form_answer(&schema, encode_dialog_selection(json!({"index":index}))).unwrap(),
+            json!({"action":action})
+        );
+    }
+    assert_eq!(
+        validate_form_answer(&schema, json!({"action":"decline"})).unwrap(),
+        json!({"action":"decline"})
+    );
+    assert_eq!(
+        validate_form_answer(&schema, json!({"action":"cancel"})).unwrap(),
+        json!({"action":"cancel"})
+    );
 }
 
 #[cfg(test)]
@@ -853,6 +974,187 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+struct FormFieldPresentation {
+    choices: Vec<(String, Value)>,
+    custom: bool,
+    string_custom: bool,
+    multi: bool,
+}
+
+fn form_field_presentation(
+    field: &Value,
+    definition: &Value,
+    form: &FormSchema,
+) -> FormFieldPresentation {
+    let is_array = definition["type"] == "array" || field["type"] == "array";
+    let item_definition = is_array.then(|| {
+        definition
+            .get("items")
+            .map(|items| form.definitions(items).last().unwrap_or(items))
+            .unwrap_or(definition)
+    });
+    let source = item_definition.unwrap_or(definition);
+    let choices = form_choices(source, form);
+    let has_custom_alternative = source
+        .get("oneOf")
+        .or_else(|| source.get("anyOf"))
+        .and_then(Value::as_array)
+        .is_some_and(|alternatives| alternatives.len() > choices.len());
+    let multi = is_array && !choices.is_empty();
+    let custom = if multi {
+        has_custom_alternative
+    } else {
+        choices.is_empty() || has_custom_alternative
+    };
+    // A custom value replaces an array property as a whole unless choices are
+    // being collected for its items. Do not parse item-level strings as the
+    // property value.
+    let custom_value_schema = if multi { source } else { definition };
+    let string_custom =
+        custom && form_custom_accepts_string(field, definition, custom_value_schema, form);
+    FormFieldPresentation {
+        choices,
+        custom,
+        string_custom,
+        multi,
+    }
+}
+
+fn opencode_custom_companion<'a>(
+    id: &str,
+    properties: &'a serde_json::Map<String, Value>,
+    form: &FormSchema,
+) -> Option<&'a String> {
+    let (companion_key, companion) = properties.get_key_value(&format!("{id}_custom"))?;
+    if companion["type"] != "string" {
+        return None;
+    }
+    let field = properties.get(id)?;
+    let definition = form.definitions(field).last().unwrap_or(field);
+    let is_array = definition["type"] == "array" || field["type"] == "array";
+    let source = if is_array {
+        definition
+            .get("items")
+            .map(|items| form.definitions(items).last().unwrap_or(items))
+            .unwrap_or(definition)
+    } else {
+        definition
+    };
+    (!form_choices(source, form).is_empty()).then_some(companion_key)
+}
+
+fn form_custom_accepts_string(
+    field: &Value,
+    definition: &Value,
+    source: &Value,
+    form: &FormSchema,
+) -> bool {
+    for schema in [field, definition, source] {
+        match schema.get("type") {
+            Some(Value::String(kind)) if kind == "string" => return true,
+            Some(Value::Array(kinds)) if kinds.iter().any(|kind| kind == "string") => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let Some(alternatives) = source
+        .get("oneOf")
+        .or_else(|| source.get("anyOf"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut found = false;
+    for alternative in alternatives {
+        if form_alternative_is_choice(alternative, form) {
+            continue;
+        }
+        found = true;
+        if !form_schema_accepts_string(alternative, form) {
+            return false;
+        }
+    }
+    found
+}
+
+fn form_alternative_is_choice(alternative: &Value, form: &FormSchema) -> bool {
+    let hint = |key: &str| {
+        form.definitions(alternative)
+            .find_map(|value| value.get(key))
+    };
+    hint("title").and_then(Value::as_str).is_some() && hint("const").is_some()
+}
+
+fn form_schema_accepts_string(value: &Value, form: &FormSchema) -> bool {
+    let resolved = form.definitions(value).last().unwrap_or(value);
+    match resolved.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "string"),
+        None => {
+            !resolved.is_object()
+                || resolved.as_object().is_some_and(|object| {
+                    !object.keys().any(|key| {
+                        matches!(
+                            key.as_str(),
+                            "properties"
+                                | "items"
+                                | "enum"
+                                | "const"
+                                | "oneOf"
+                                | "anyOf"
+                                | "allOf"
+                                | "not"
+                                | "prefixItems"
+                        )
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn parse_form_custom_value(text: &str, string_value: bool) -> Result<Value> {
+    ensure!(!text.trim().is_empty(), "Enter a value");
+    if string_value {
+        Ok(json!(text))
+    } else {
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+fn form_validation_property_index(
+    entries: &[(&String, &Value)],
+    validation: &jsonschema::ValidationError<'_>,
+) -> Option<usize> {
+    let instance = validation.instance_path.as_str();
+    if let Some(property) = instance
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .filter(|property| !property.is_empty())
+        && let Some(index) = entries.iter().position(|(id, _)| id.as_str() == property)
+    {
+        return Some(index);
+    }
+    let mut path = validation
+        .schema_path
+        .as_str()
+        .trim_start_matches('/')
+        .split('/');
+    while let Some(part) = path.next() {
+        if part == "properties" {
+            if let Some(property) = path.next()
+                && let Some(index) = entries.iter().position(|(id, _)| id.as_str() == property)
+            {
+                return Some(index);
+            }
+            break;
+        }
+    }
+    None
 }
 
 fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value)> {

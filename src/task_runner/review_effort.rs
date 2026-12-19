@@ -330,6 +330,7 @@ impl ReviewEffortContext {
                 })
                 .collect(),
             output_schema: serde_json::json!({"title":"ReviewEffortControl","type":"string"}),
+            restored_indices: Vec::new(),
         }
     }
 

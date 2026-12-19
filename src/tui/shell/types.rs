@@ -689,6 +689,7 @@ pub(in crate::tui) struct UserQuestionDialog {
     pub(in crate::tui) checkpoint_body: Option<CheckpointBody>,
     pub(in crate::tui) live_task_key: Option<TaskKey>,
     pub(in crate::tui) question_kind: Option<HarnessQuestionKind>,
+    pub(in crate::tui) restored_indices: Vec<usize>,
 }
 
 impl UserQuestionDialog {

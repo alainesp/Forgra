@@ -6543,6 +6543,7 @@ mod tests {
             question: "Continue?".to_owned(),
             options: Vec::new(),
             kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+            restored_indices: Vec::new(),
         }
     }
 

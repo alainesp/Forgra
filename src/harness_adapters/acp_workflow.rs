@@ -1086,8 +1086,10 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
                 question: pause.question.clone(),
                 options: options.clone(),
                 kind: HarnessQuestionKind::AcpQuestion {
-                    other_index: options.len().saturating_sub(1),
+                    other_index: options.len().saturating_sub(1).into(),
+                    multi: false,
                 },
+                restored_indices: Vec::new(),
             };
             return Ok(HarnessResponse {
                 stdout: String::new(),
@@ -1435,6 +1437,7 @@ mod tests {
                         question: "Move file".into(),
                         kind: HarnessQuestionKind::AcpPermission,
                         options: vec![],
+                        restored_indices: Vec::new(),
                     },
                     automatic: None,
                 },
@@ -1633,6 +1636,7 @@ mod tests {
             );
             answers.send(HarnessLiveAnswer {
                 selected_index: 0,
+                selected_indices: Vec::new(),
                 answer: json!({"acpRequest":acp::question_request_token(&batch.first.question)}),
                 notes: None,
             }).unwrap();

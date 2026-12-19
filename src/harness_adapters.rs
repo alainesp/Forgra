@@ -404,6 +404,7 @@ mod tests {
                     answers
                         .send(HarnessLiveAnswer {
                             selected_index: index,
+                            selected_indices: Vec::new(),
                             answer: answer.clone(),
                             notes: None,
                         })
@@ -2132,6 +2133,7 @@ mod tests {
                         answers
                             .send(HarnessLiveAnswer {
                                 selected_index: 0,
+                                selected_indices: Vec::new(),
                                 answer: json!({"answer": text}),
                                 notes: None,
                             })
@@ -2233,6 +2235,7 @@ mod tests {
                         answers
                             .send(HarnessLiveAnswer {
                                 selected_index: index,
+                                selected_indices: Vec::new(),
                                 answer: crate::user_questions::user_question_answer_payload(
                                     index,
                                     &q.options[index],
@@ -2402,6 +2405,7 @@ mod tests {
                 answers
                     .send(HarnessLiveAnswer {
                         selected_index: 1,
+                        selected_indices: Vec::new(),
                         answer: json!({"index":2}),
                         notes: None,
                     })
@@ -2434,6 +2438,7 @@ mod tests {
         answer_sender
             .send(HarnessLiveAnswer {
                 selected_index: 0,
+                selected_indices: Vec::new(),
                 answer: json!({"index": 1, "answer": "Deny"}),
                 notes: Some("freeform approval notes".to_owned()),
             })
@@ -2483,6 +2488,7 @@ mod tests {
         answer_sender
             .send(HarnessLiveAnswer {
                 selected_index: 1,
+                selected_indices: Vec::new(),
                 answer: json!({"index": 2, "answer": "Approve"}),
                 notes: Some("approve".to_owned()),
             })
@@ -2567,6 +2573,7 @@ mod tests {
         answer_sender
             .send(HarnessLiveAnswer {
                 selected_index: 0,
+                selected_indices: Vec::new(),
                 answer: json!({"index": 1, "answer": "Approve"}),
                 notes: None,
             })
@@ -3007,6 +3014,7 @@ mod tests {
             answer_sender
                 .send(HarnessLiveAnswer {
                     selected_index: 0,
+                    selected_indices: Vec::new(),
                     answer: json!({"answer": answer}),
                     notes: None,
                 })
@@ -3173,6 +3181,7 @@ mod tests {
             answers
                 .send(HarnessLiveAnswer {
                     selected_index: 1,
+                    selected_indices: Vec::new(),
                     answer: json!({"answer": "Second"}),
                     notes: None,
                 })
@@ -3270,6 +3279,7 @@ mod tests {
                     answers
                         .send(HarnessLiveAnswer {
                             selected_index: 0,
+                            selected_indices: Vec::new(),
                             answer: json!({"index": 0, "answer": "First"}),
                             notes: None,
                         })
@@ -3568,6 +3578,7 @@ mod tests {
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 })],
             ),
         ]);

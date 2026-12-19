@@ -80,6 +80,7 @@ impl CodexAsyncQuestions {
                 question: title.to_owned(),
                 options,
                 kind: HarnessQuestionKind::CodexAppServerUserInput,
+                restored_indices: Vec::new(),
             });
         }
         on_item(item);
@@ -118,6 +119,7 @@ pub(crate) fn codex_harness_user_questions(
         question: codex_user_question_text(question),
         options: codex_user_question_options(question),
         kind: HarnessQuestionKind::CodexAppServerUserInput,
+        restored_indices: Vec::new(),
     });
     Ok(crate::harness_adapters::HarnessQuestionBatch {
         first: batch
@@ -405,6 +407,7 @@ mod tests {
         let options = approval_options();
         let answer = HarnessLiveAnswer {
             selected_index: 1,
+            selected_indices: Vec::new(),
             answer: json!({ "index": 2, "answer": "Approve" }),
             notes: Some("approve".to_owned()),
         };
@@ -421,6 +424,7 @@ mod tests {
         let options = approval_options();
         let answer = HarnessLiveAnswer {
             selected_index: 0,
+            selected_indices: Vec::new(),
             answer: json!({ "index": 1, "answer": "Deny" }),
             notes: Some("run it".to_owned()),
         };
@@ -437,6 +441,7 @@ mod tests {
         let options = approval_options();
         let answer = HarnessLiveAnswer {
             selected_index: 99,
+            selected_indices: Vec::new(),
             answer: json!({ "answer": "Approve" }),
             notes: Some("approve".to_owned()),
         };
@@ -453,6 +458,7 @@ mod tests {
         let options = approval_options();
         let answer = HarnessLiveAnswer {
             selected_index: 99,
+            selected_indices: Vec::new(),
             answer: json!({ "index": 1, "answer": "Deny" }),
             notes: None,
         };

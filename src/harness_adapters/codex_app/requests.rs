@@ -149,6 +149,7 @@ async fn ask_codex_approval(
                     question: question.clone(),
                     options: options.clone(),
                     kind: HarnessQuestionKind::CodexAppServerApproval,
+                    restored_indices: Vec::new(),
                 }.into(),
             })
             .map_err(|_| {
@@ -226,6 +227,7 @@ async fn ask_codex_question(
                     question: question.clone(),
                     options: options.clone(),
                     kind,
+                    restored_indices: Vec::new(),
                 }.into(),
             })
             .map_err(|_| {

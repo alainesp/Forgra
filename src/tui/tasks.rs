@@ -3778,6 +3778,7 @@ impl TuiApp {
                         question: user_question.question,
                         options: user_question.options,
                         kind: user_question.kind,
+                        restored_indices: user_question.restored_indices,
                     };
                     if let Some(task_id) = active.task_id {
                         let key = UserQuestionKey::question(task_id, question.step_id.clone());
@@ -4728,6 +4729,7 @@ mod task_event_batching_tests {
                 question: "continue?".to_owned(),
                 options: Vec::new(),
                 kind: HarnessQuestionKind::Clarification,
+                restored_indices: Vec::new(),
             }
             .into(),
         })

@@ -66,6 +66,10 @@ pub enum HarnessStreamEvent {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -76,8 +80,24 @@ pub enum HarnessQuestionKind {
     CodexAppServerApproval,
     AcpPermission,
     AcpForm,
-    AcpQuestion { other_index: usize },
-    AcpOpenCodeQuestion { other_index: usize },
+    AcpFormQuestion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        multi: bool,
+    },
+    AcpQuestion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        multi: bool,
+    },
+    AcpOpenCodeQuestion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        multi: bool,
+    },
 }
 
 impl HarnessQuestionKind {
@@ -86,16 +106,30 @@ impl HarnessQuestionKind {
     }
 
     pub fn is_acp_question(self) -> bool {
-        self.other_option_index().is_some()
+        matches!(
+            self,
+            Self::AcpFormQuestion { .. }
+                | Self::AcpQuestion { .. }
+                | Self::AcpOpenCodeQuestion { .. }
+        )
     }
 
     pub fn other_option_index(self) -> Option<usize> {
         match self {
-            Self::AcpQuestion { other_index } | Self::AcpOpenCodeQuestion { other_index } => {
-                Some(other_index)
-            }
+            Self::AcpFormQuestion { other_index, .. }
+            | Self::AcpQuestion { other_index, .. }
+            | Self::AcpOpenCodeQuestion { other_index, .. } => other_index,
             _ => None,
         }
+    }
+
+    pub fn is_multi_select(self) -> bool {
+        matches!(
+            self,
+            Self::AcpFormQuestion { multi: true, .. }
+                | Self::AcpQuestion { multi: true, .. }
+                | Self::AcpOpenCodeQuestion { multi: true, .. }
+        )
     }
 
     pub fn is_titled(self) -> bool {
@@ -105,6 +139,7 @@ impl HarnessQuestionKind {
                 | Self::CodexAppServerApproval
                 | Self::AcpPermission
                 | Self::AcpForm
+                | Self::AcpFormQuestion { .. }
                 | Self::AcpOpenCodeQuestion { .. }
         )
     }
@@ -113,6 +148,8 @@ impl HarnessQuestionKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarnessLiveAnswer {
     pub selected_index: usize,
+    /// Ordered checked option indices for multi-select questions.
+    pub selected_indices: Vec<usize>,
     pub answer: Value,
     pub notes: Option<String>,
 }
@@ -127,6 +164,8 @@ pub struct HarnessUserQuestion {
     pub question: String,
     pub options: Vec<UserQuestionOption>,
     pub kind: HarnessQuestionKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) restored_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

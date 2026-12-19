@@ -513,19 +513,15 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
         CodexSessionEvent::UserQuestion {
             explain: None,
             question: form_question,
-            options: vec![
-                UserQuestionOption {
-                    label: "Enter value".to_owned(),
-                    description: "Use the answer notes".to_owned(),
-                    recommended: false,
-                },
-                UserQuestionOption {
-                    label: "Cancel form".to_owned(),
-                    description: "Dismiss this request".to_owned(),
-                    recommended: false,
-                },
-            ],
-            kind: HarnessQuestionKind::AcpForm,
+            options: vec![UserQuestionOption {
+                label: "Other".to_owned(),
+                description: "Write a custom answer".to_owned(),
+                recommended: false,
+            }],
+            kind: HarnessQuestionKind::AcpFormQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
             answer_sender: form_tx,
         },
     );
@@ -539,17 +535,11 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
     .unwrap();
     assert!(form_rx.try_recv().is_err());
     let _ = render_to_text(&mut app, 110, 30);
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
     assert!(
         app.user_question_state
             .as_ref()
             .is_some_and(|state| state.editing_notes),
-        "activating ACP form Enter value must open notes input"
+        "the sole recorded ACP Other row opens notes input"
     );
     assert!(form_rx.try_recv().is_err());
 
@@ -964,6 +954,7 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
             question: "Continue?".into(),
             options: Vec::new(),
             kind: HarnessQuestionKind::Clarification,
+            restored_indices: Vec::new(),
         });
     for _ in 0..2 {
         let _guard = super::guarded_fs::forbid_io();
@@ -8033,6 +8024,7 @@ fn running_step_dashboard_shows_idle_without_a_pending_prompt() {
         question: "Continue?".to_owned(),
         options: Vec::new(),
         kind: HarnessQuestionKind::Clarification,
+        restored_indices: Vec::new(),
     });
     let cards = app.dashboard_cards();
     let debug = format!("{cards:?}");
@@ -8061,6 +8053,7 @@ fn dismissing_live_approval_with_esc_keeps_prompt_pending_without_idle() {
                 recommended: true,
             }],
             kind: HarnessQuestionKind::CodexAppServerApproval,
+            restored_indices: Vec::new(),
         },
     );
     app.recent_tasks = vec![run];
@@ -8113,6 +8106,7 @@ fn final_live_answer_restarts_idle_countdown() {
                 recommended: true,
             }],
             kind: HarnessQuestionKind::Clarification,
+            restored_indices: Vec::new(),
         },
     );
     app.recent_tasks = vec![run];
@@ -10301,6 +10295,7 @@ fn live_codex_user_question_uses_first_line_as_title() {
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::CodexAppServerUserInput,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -10342,6 +10337,7 @@ fn live_codex_approval_uses_first_line_as_title() {
                         recommended: true,
                     }],
                     kind: HarnessQuestionKind::CodexAppServerApproval,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -15060,6 +15056,7 @@ fn same_step_live_question_waits_behind_visible_live_question() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -15128,6 +15125,7 @@ fn dismissed_live_question_promotes_queued_live_question() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -24209,6 +24207,7 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -25326,6 +25325,7 @@ fn promoted_queued_user_question_accepts_input_immediately() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -25452,6 +25452,7 @@ fn dashboard_context_survives_live_questions() {
                         description: String::new(),
                         recommended: true,
                     }],
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             }),
@@ -25531,6 +25532,7 @@ fn live_user_question_repeated_same_step_reopens_dialog() {
                         recommended: true,
                     }],
                     kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
                 }
                 .into(),
             },
@@ -25598,6 +25600,7 @@ fn dismissed_live_question_does_not_hide_next_question_on_same_or_different_step
                             recommended: true,
                         }],
                         kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+                        restored_indices: Vec::new(),
                     }
                     .into(),
                 },
@@ -63987,6 +63990,7 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
     answer_sender
         .send(HarnessLiveAnswer {
             selected_index: 0,
+            selected_indices: Vec::new(),
             answer: json!({ "answer": "Approve" }),
             notes: None,
         })
@@ -64047,6 +64051,7 @@ async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_com
     answer_sender
         .send(HarnessLiveAnswer {
             selected_index: 1,
+            selected_indices: Vec::new(),
             answer: json!({ "index": 2, "answer": "Approve" }),
             notes: Some("approve".to_owned()),
         })
@@ -64100,6 +64105,7 @@ async fn codex_session_approval_approves_selected_approve_with_notes() {
     answer_sender
         .send(HarnessLiveAnswer {
             selected_index: 0,
+            selected_indices: Vec::new(),
             answer: json!({ "index": 1, "answer": "Deny" }),
             notes: Some("freeform notes".to_owned()),
         })
@@ -64144,6 +64150,7 @@ fn codex_session_approval_display_includes_decision_and_notes() {
     );
     let answer = HarnessLiveAnswer {
         selected_index: 0,
+        selected_indices: Vec::new(),
         answer: json!({ "index": 1, "answer": "Deny" }),
         notes: Some("freeform notes".to_owned()),
     };
@@ -69715,6 +69722,7 @@ fn seed_live_user_question(
             question: question.to_owned(),
             options,
             kind: HarnessQuestionKind::CodexUpdate,
+            restored_indices: Vec::new(),
         },
     );
 }
@@ -71397,6 +71405,7 @@ fn live_antigravity_native_chat_lifecycle() {
             }
             let answer = HarnessLiveAnswer {
                 selected_index: index,
+                selected_indices: Vec::new(),
                 notes: None,
                 answer: json!({"acpRequest":crate::acp::question_request_token(&request.question).unwrap()}),
             };
@@ -72842,6 +72851,7 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
                 generation,
                 HarnessLiveAnswer {
                     selected_index,
+                    selected_indices: Vec::new(),
                     notes,
                     answer: json!({}),
                 },

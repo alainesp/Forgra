@@ -700,6 +700,9 @@ impl TuiApp {
                 .onboarding_body_hit
                 .is_some_and(|hit| point_in_rect(mouse.column, mouse.row, hit.body_area));
             match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.click_onboarding(mouse.column, mouse.row, app_tx)?
+                }
                 MouseEventKind::ScrollDown if over_body => {
                     self.scroll_onboarding_body_by_mouse(1);
                 }

@@ -1,0 +1,953 @@
+use super::*;
+use OnboardingAction as Action;
+use OnboardingSetupFocus as Focus;
+use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum OnboardingAction {
+    Key(KeyCode),
+    Automation(OnboardingAutomationChoice),
+    Harness(usize, KeyCode),
+    Setting(Focus, KeyCode),
+    Command(usize),
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn click_onboarding(
+        &mut self,
+        x: u16,
+        y: u16,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some(&(_, action)) = self
+            .layout
+            .onboarding_actions
+            .iter()
+            .find(|(rect, _)| point_in_rect(x, y, *rect))
+        else {
+            return Ok(());
+        };
+        let Some(w) = self.onboarding.as_mut() else {
+            return Ok(());
+        };
+        let key = match action {
+            Action::Key(key) => key,
+            Action::Command(i) => {
+                if w.step == OnboardingStep::Tests
+                    && !w.busy()
+                    && w.editing_command.is_none()
+                    && i < w.test_commands.len()
+                {
+                    w.selected_command = i;
+                }
+                return Ok(());
+            }
+            _ if w.step != OnboardingStep::Setup => return Ok(()),
+            Action::Automation(choice) => {
+                w.setup_focus = Focus::Automation;
+                w.automation = choice;
+                w.reveal_focus = true;
+                return Ok(());
+            }
+            Action::Harness(i, key) => {
+                w.setup_focus = Focus::Harnesses;
+                w.selected_harness = i;
+                key
+            }
+            Action::Setting(focus, key) => {
+                w.setup_focus = focus;
+                key
+            }
+        };
+        self.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), tx)
+    }
+}
+
+impl OnboardingWizard {
+    fn busy(&self) -> bool {
+        self.test_run_pending || self.detection_pending
+    }
+}
+
+// Controls retain their display columns until the viewport is known.
+#[derive(Default)]
+struct Row {
+    line: Line<'static>,
+    controls: Vec<(Range<usize>, Action)>,
+    focused: bool,
+}
+
+impl Row {
+    fn push(&mut self, text: impl Into<String>, style: Style) {
+        self.line.spans.push(Span::styled(text.into(), style));
+    }
+    fn pad(&mut self, col: usize) {
+        self.push(
+            " ".repeat(col.saturating_sub(self.line.width())),
+            Style::default(),
+        );
+    }
+    fn control(&mut self, text: &str, style: Style, action: Option<Action>) {
+        let start = self.line.width();
+        self.push(text, style);
+        if let Some(action) = action {
+            self.controls.push((start..self.line.width(), action));
+        }
+    }
+    fn draw(
+        mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        p: ThemePalette,
+        hits: &mut Vec<(Rect, Action)>,
+    ) {
+        if area.is_empty() {
+            return;
+        }
+        for (cols, action) in self.controls {
+            if cols.end <= usize::from(area.width) && !cols.is_empty() {
+                hits.push((
+                    Rect::new(area.x + cols.start as u16, area.y, cols.len() as u16, 1),
+                    action,
+                ));
+            }
+        }
+        let style = if self.focused {
+            for span in &mut self.line.spans {
+                span.style = p.selection_style();
+            }
+            p.selection_style()
+        } else {
+            p.text_style()
+        };
+        frame.render_widget(Paragraph::new(self.line).style(style), area);
+    }
+}
+
+struct Body {
+    width: usize,
+    ascii: bool,
+    p: ThemePalette,
+    rows: Vec<Row>,
+    focus: Range<usize>,
+    commands: Vec<Range<usize>>,
+}
+impl Body {
+    fn marker(&self, selected: bool) -> &'static str {
+        match (self.ascii, selected) {
+            (true, true) => "(*)",
+            (true, false) => "( )",
+            (false, true) => "●",
+            (false, false) => "○",
+        }
+    }
+    fn row(&self, focused: bool) -> Row {
+        let mut row = Row {
+            focused,
+            ..Row::default()
+        };
+        row.push(
+            if !focused {
+                "  "
+            } else if self.ascii {
+                "> "
+            } else {
+                "› "
+            },
+            self.p.text_style(),
+        );
+        row
+    }
+    fn heading(&mut self, title: &str) {
+        if !self.rows.is_empty() {
+            self.rows.push(Row::default())
+        }
+        self.rows.push(Row {
+            line: Line::styled(title.to_owned(), primary_dialog_button_style(self.p)),
+            ..Row::default()
+        });
+    }
+    fn wrap(&mut self, indent: usize, text: &str, style: Style) {
+        let indent = indent.min(self.width / 2);
+        for s in wrap_display_columns(text, self.width.saturating_sub(indent).max(1)) {
+            let mut row = Row::default();
+            row.pad(indent);
+            row.push(s, style);
+            self.rows.push(row);
+        }
+    }
+    fn warning(&mut self, text: &str) {
+        self.wrap(0, text, Style::default().fg(self.p.warning))
+    }
+    fn permissions(&mut self, w: &OnboardingWizard) {
+        match w.automation {
+            OnboardingAutomationChoice::SemiAuto => {
+                self.warning(
+                    "Auto (Native) lets providers approve actions outside this workspace.",
+                );
+                if w.enables(HarnessKind::Antigravity) {
+                    self.warning("Antigravity may edit other repositories.")
+                }
+                if w.enables(HarnessKind::OpenCode) {
+                    self.warning("OpenCode uses local permissions. F7 copy opencode auth login  F6 Check again.")
+                }
+            }
+            OnboardingAutomationChoice::Auto => {
+                self.warning("Full Access allows actions outside this workspace without approval. Use only in trusted projects.");
+            }
+            _ => {}
+        }
+    }
+    fn setup(&mut self, w: &OnboardingWizard, app: &TuiApp) {
+        let p = self.p;
+        self.heading("Automation");
+        use OnboardingAutomationChoice::*;
+        for (choice, description) in [
+            (Manual, "Review each step before continuing."),
+            (SemiAuto, "Use native approvals and workflow defaults."),
+            (
+                Auto,
+                "Allow agents to proceed automatically on trusted tasks.",
+            ),
+        ] {
+            let start = self.rows.len();
+            let selected = choice == w.automation;
+            let focused = selected && w.setup_focus == Focus::Automation;
+            let mut row = self.row(focused);
+            row.control(
+                &format!("{} {}", self.marker(selected), choice.label()),
+                if selected {
+                    primary_dialog_button_style(p)
+                } else {
+                    p.text_style()
+                },
+                Some(Action::Automation(choice)),
+            );
+            self.rows.push(row);
+            self.wrap(if self.ascii { 6 } else { 4 }, description, p.muted_style());
+            if focused {
+                self.focus = start..self.rows.len()
+            }
+        }
+        self.permissions(w);
+        self.heading("Harnesses");
+        let narrow = self.width < 55;
+        let on = if narrow { 14 } else { 17 };
+        let primary = on + if narrow { 4 } else { 6 };
+        let ready = primary + if narrow { 5 } else { 10 };
+        let version = ready + 15;
+        let mut header = Row::default();
+        for (col, label) in [
+            (2, "Harness"),
+            (on, "On"),
+            (primary, if narrow { "Main" } else { "Primary" }),
+            (ready, "Readiness"),
+            (version, "Version"),
+        ] {
+            if col + label.len() <= self.width {
+                header.pad(col);
+                header.push(label, p.muted_style())
+            }
+        }
+        self.rows.push(header);
+        for (i, h) in w.harnesses.iter().enumerate() {
+            let focused = w.setup_focus == Focus::Harnesses && w.selected_harness == i;
+            let main = w.primary_harness == Some(h.harness);
+            let style = if main {
+                primary_dialog_button_style(p)
+            } else if h.available {
+                p.text_style()
+            } else {
+                p.muted_style()
+            };
+            let mut row = self.row(focused);
+            row.push(h.harness.display_name(), style);
+            if self.width < primary + 4 {
+                self.rows.push(row);
+                row = Row::default();
+                row.pad(2)
+            } else {
+                row.pad(on)
+            }
+            row.control(
+                if h.enabled { "[x]" } else { "[ ]" },
+                style,
+                h.available
+                    .then_some(Action::Harness(i, KeyCode::Char(' '))),
+            );
+            if self.width < primary + 4 {
+                row.pad(6)
+            } else {
+                row.pad(
+                    primary
+                        + if narrow {
+                            0
+                        } else if self.ascii {
+                            2
+                        } else {
+                            3
+                        },
+                )
+            }
+            row.control(
+                self.marker(main),
+                style,
+                h.available
+                    .then_some(Action::Harness(i, KeyCode::Char('p'))),
+            );
+            if focused {
+                self.focus = self.rows.len()..self.rows.len() + 1
+            }
+            use crate::doctor::Readiness;
+            let (state, color) = if !h.available {
+                if h.version == "detecting" {
+                    ("Detecting", p.muted_style())
+                } else {
+                    ("Missing", Style::default().fg(p.error))
+                }
+            } else {
+                match app
+                    .doctor_report
+                    .as_ref()
+                    .and_then(|report| {
+                        report
+                            .harnesses
+                            .iter()
+                            .find(|c| c.name == h.harness.harness_id())
+                    })
+                    .map(|c| c.readiness())
+                {
+                    Some(Readiness::Ready) => ("Ready", Style::default().fg(p.success)),
+                    Some(Readiness::Attention) => ("Check Doctor", Style::default().fg(p.warning)),
+                    _ => ("Unknown", p.muted_style()),
+                }
+            };
+            if self.width < ready + state.len() {
+                self.rows.push(row);
+                row = Row::default();
+                row.pad(2)
+            } else {
+                row.pad(ready)
+            }
+            row.push(state, color);
+            if self.width >= version + 7 {
+                row.pad(version);
+                row.push(if h.available { &h.version } else { "-" }, p.muted_style())
+            } else if h.available {
+                row.push(format!("  {}", h.version), p.muted_style())
+            }
+            self.rows.push(row);
+        }
+        self.heading("Task & review settings");
+        let count = w.active_count();
+        let noun = if count == 1 { "task" } else { "tasks" };
+        let limit = if w.max_active.is_none() {
+            format!(
+                "Up to {count} {noun} at once, based on half the available CPUs, rounded down (minimum 1)."
+            )
+        } else {
+            format!("Up to {count} {noun} at once. This limit stays fixed.")
+        };
+        for (focus, label, short, value, description) in [
+            (
+                Focus::MaxActive,
+                "Max active tasks",
+                "Tasks",
+                if w.max_active.is_none() {
+                    format!("{count} (auto)")
+                } else {
+                    count.to_string()
+                },
+                limit.as_str(),
+            ),
+            (
+                Focus::Review,
+                "Minimum review impact",
+                "Impact",
+                format!("{:?}", w.minimum),
+                match w.minimum {
+                    ReviewImpact::Low => "All review findings block progress.",
+                    ReviewImpact::Medium => "Medium and High findings block progress.",
+                    ReviewImpact::High => "Only High findings block progress.",
+                },
+            ),
+            (
+                Focus::Effort,
+                "Review rework effort",
+                "Effort",
+                w.effort.label().to_owned(),
+                match w.effort {
+                    ReviewReworkEffort::Same => {
+                        "Uses the original implementation effort for every repair."
+                    }
+                    ReviewReworkEffort::Adaptive => {
+                        "Raises effort when possible for 2+ High findings, 5+ High or Medium findings combined, or a repeated High finding."
+                    }
+                    ReviewReworkEffort::AlwaysHigher => {
+                        "Raises effort by one supported level for every repair, up to the limit."
+                    }
+                },
+            ),
+        ] {
+            let focused = focus == w.setup_focus;
+            let mut row = self.row(focused);
+            row.push(if self.width < 59 { short } else { label }, p.text_style());
+            if self.width < 43 {
+                self.rows.push(row);
+                row = Row::default();
+                row.pad(2)
+            } else {
+                row.pad(if self.width < 59 { 10 } else { 27 })
+            }
+            let start = self.rows.len();
+            let (prev, next) = match (focus, self.ascii) {
+                (Focus::MaxActive, true) => ("[-]", "[+]"),
+                (Focus::MaxActive, false) => ("[−]", "[+]"),
+                (_, true) => ("[<]", "[>]"),
+                _ => ("[‹]", "[›]"),
+            };
+            let col = row.line.width();
+            row.control(
+                prev,
+                primary_dialog_button_style(p),
+                Some(Action::Setting(focus, KeyCode::Left)),
+            );
+            row.pad(col + 5);
+            row.push(value, p.text_style());
+            row.pad(col + 19);
+            row.control(
+                next,
+                primary_dialog_button_style(p),
+                Some(Action::Setting(focus, KeyCode::Right)),
+            );
+            row.pad(col + 24);
+            row.control(
+                "[Reset]",
+                p.text_style(),
+                Some(Action::Setting(focus, KeyCode::Char(' '))),
+            );
+            self.rows.push(row);
+            self.wrap(4, description, p.muted_style());
+            if focused {
+                self.focus = start..self.rows.len()
+            }
+        }
+    }
+
+    fn tests(&mut self, w: &OnboardingWizard, app: &TuiApp, commands: &[String]) {
+        let p = self.p;
+        let d = &w.detection_result;
+        let indent = if d.environment_setup.is_some() {
+            13
+        } else {
+            10
+        };
+        let mut defaults = onboarding_detection_defaults_status(w);
+        if w.detection_pending {
+            defaults = format!(
+                "{} {defaults}",
+                tui_running_status_icon(app.icon_mode, tui_running_status_frame())
+            );
+        }
+        let environment = d
+            .environment_setup
+            .as_ref()
+            .map(|s| s.display_label().to_string())
+            .unwrap_or_default();
+        for (label, value) in [
+            ("Project", &d.project_type_label),
+            ("Defaults", &defaults),
+            ("Source", &d.source),
+            ("Environment", &environment),
+            ("Reason", &d.rationale),
+        ] {
+            if value.trim().is_empty() {
+                continue;
+            }
+            if self.width < indent + 8 {
+                self.wrap(0, label, p.muted_style());
+                self.wrap(2, value, p.text_style());
+                continue;
+            }
+            for (i, part) in wrap_display_columns(value, self.width - indent)
+                .into_iter()
+                .enumerate()
+            {
+                let mut row = Row::default();
+                if i == 0 {
+                    row.push(label, p.muted_style())
+                }
+                row.pad(indent);
+                row.push(part, p.text_style());
+                self.rows.push(row)
+            }
+        }
+        if let Some(message) = &w.detection_warning {
+            self.warning(message)
+        }
+        self.permissions(w);
+        self.heading("Test Commands");
+        if commands.is_empty() {
+            self.wrap(
+                2,
+                if w.command_source == CommandSource::Omitted {
+                    "Existing tests will be preserved unless you edit this list."
+                } else {
+                    "No commands configured"
+                },
+                p.muted_style(),
+            );
+        }
+        for (i, text) in commands.iter().enumerate() {
+            let start = self.rows.len();
+            let selected = i == w.selected_command && !w.busy();
+            let editing = selected && w.editing_command.is_some();
+            let status = w
+                .test_commands
+                .get(i)
+                .and_then(|cmd| onboarding_command_status(w, i, cmd));
+            let (icon, style) = app.onboarding_command_status_icon(if editing {
+                OnboardingCommandStatus::NotStarted
+            } else {
+                status.unwrap_or(OnboardingCommandStatus::NotStarted)
+            });
+            let indent = if self.width > 6 { 4 } else { 0 };
+            for (j, part) in
+                command_parts(text, self.width.saturating_sub(indent).max(1)).enumerate()
+            {
+                let mut row = if j == 0 && indent > 0 {
+                    self.row(selected)
+                } else {
+                    Row {
+                        focused: selected,
+                        ..Row::default()
+                    }
+                };
+                if j == 0 && indent > 0 {
+                    row.push(icon, style)
+                }
+                row.pad(indent);
+                row.control(
+                    part,
+                    if w.detection_pending {
+                        p.muted_style()
+                    } else {
+                        p.text_style()
+                    },
+                    (!w.busy() && w.editing_command.is_none()).then_some(Action::Command(i)),
+                );
+                self.rows.push(row);
+            }
+            if selected {
+                self.focus = start..self.rows.len()
+            }
+            if !editing && status == Some(OnboardingCommandStatus::Failed) {
+                let detail = w
+                    .failure_detail
+                    .as_ref()
+                    .filter(|(index, _)| *index == i)
+                    .map(|(_, s)| s.clone())
+                    .or_else(|| {
+                        w.last_test_result
+                            .as_ref()?
+                            .commands
+                            .get(i)
+                            .and_then(failure_detail)
+                    });
+                if let Some(detail) = detail {
+                    self.wrap(4, &detail, Style::default().fg(p.error))
+                }
+            }
+            self.commands.push(start..self.rows.len());
+        }
+    }
+}
+
+fn command_parts(mut text: &str, width: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let mut cols = 0;
+        let mut end = 0;
+        for (i, ch) in text.char_indices() {
+            cols += char_display_width(ch);
+            if cols > width && i > 0 {
+                break;
+            }
+            end = i + ch.len_utf8();
+        }
+        let (part, rest) = text.split_at(end);
+        text = rest;
+        Some(part)
+    })
+}
+
+pub(super) fn failure_detail(result: &TestCommandResult) -> Option<String> {
+    first_output_line(&result.stderr)
+        .or_else(|| first_output_line(&result.stdout))
+        .map(|s| truncate_for_prompt(s, 160))
+        .or_else(|| result.status_code.map(|code| format!("Exit status {code}")))
+}
+
+fn feedback(w: &OnboardingWizard) -> Option<String> {
+    if w.editing_command.is_some() {
+        return w.edit_error.clone();
+    }
+    if w.step != OnboardingStep::Tests {
+        return None;
+    }
+    if w.detection_pending {
+        return Some("[Detecting]".into());
+    }
+    if w.test_run_pending {
+        return Some(match w.test_run_phase {
+            Some(OnboardingTestRunPhase::CargoTestFallback) => {
+                "nextest unavailable, retrying tests with cargo test...".into()
+            }
+            Some(OnboardingTestRunPhase::HarnessRepair) => format!(
+                "asking {} to revise tests and retrying once...",
+                w.primary_harness
+                    .map(|h| h.display_name())
+                    .unwrap_or("primary harness")
+            ),
+            _ => "running test commands before saving onboarding...".into(),
+        });
+    }
+    w.test_run_error
+        .clone()
+        .or_else(|| w.last_test_result.as_ref().map(|r| r.summary.clone()))
+}
+
+fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> Vec<Row> {
+    use KeyCode::*;
+    let mut left = Row::default();
+    let mut right = Row::default();
+    let button = |row: &mut Row, label: &str, key, enabled: bool, primary: bool| {
+        if row.line.width() > 0 {
+            row.push(" ", p.muted_style())
+        }
+        let style = if !enabled {
+            p.muted_style()
+        } else if primary {
+            primary_dialog_button_style(p)
+        } else {
+            p.text_style()
+        };
+        row.control(label, style, enabled.then_some(Action::Key(key)));
+    };
+    let small = width < 42;
+    if w.step == OnboardingStep::Setup {
+        if w.detection_pending {
+            button(&mut left, "[S Stop]", Char('s'), true, true);
+        } else {
+            left.push(
+                if small {
+                    "Tab  Arrows"
+                } else {
+                    match w.setup_focus {
+                        Focus::Harnesses => "Tab Focus  Arrows Move  Space Toggle  P Primary",
+                        Focus::Automation => "Tab Focus  Arrows Change",
+                        _ => "Tab Focus  Arrows Change  Space Reset",
+                    }
+                },
+                p.muted_style(),
+            );
+        }
+        button(
+            &mut right,
+            if small { "[Next]" } else { "[Enter Next]" },
+            Enter,
+            w.enabled_primary_harness_exists(),
+            true,
+        );
+    } else if w.editing_command.is_some() {
+        button(&mut left, "[Esc Cancel]", Esc, true, false);
+        button(&mut right, "[Enter Accept]", Enter, true, true);
+    } else {
+        if w.busy() {
+            button(&mut left, "[S Stop]", Char('s'), true, true)
+        } else {
+            let any = !w.test_commands.is_empty();
+            button(
+                &mut left,
+                if small { "[Edit]" } else { "[E Edit]" },
+                Char('e'),
+                any,
+                false,
+            );
+            button(
+                &mut left,
+                if small { "[Add]" } else { "[A Add]" },
+                Char('a'),
+                true,
+                false,
+            );
+            button(
+                &mut left,
+                if small { "[Remove]" } else { "[D Remove]" },
+                Delete,
+                any,
+                false,
+            );
+        }
+        if !w.test_run_pending {
+            button(
+                &mut right,
+                if small { "[Back]" } else { "[Backspace Back]" },
+                Backspace,
+                true,
+                false,
+            );
+            let save = if small {
+                "[Save]"
+            } else if w.test_commands.is_empty() {
+                "[P Save setup]"
+            } else {
+                "[P Run tests & save]"
+            };
+            button(
+                &mut right,
+                save,
+                Char('p'),
+                owner && w.apply_enabled(),
+                true,
+            );
+        }
+    }
+    let offset = width.saturating_sub(right.line.width());
+    let mut rows = vec![];
+    if right.line.width() > 0 && left.line.width() + 3 > offset {
+        rows.push(std::mem::take(&mut left))
+    }
+    left.pad(offset);
+    left.line.spans.extend(right.line.spans);
+    for (cols, action) in right.controls {
+        left.controls
+            .push((cols.start + offset..cols.end + offset, action))
+    }
+    rows.push(left);
+    rows
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn render_onboarding(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.layout.onboarding_actions.clear();
+        self.layout.onboarding_body_hit = None;
+        let Some(w) = self.onboarding.as_ref() else {
+            return;
+        };
+        let p = self.palette;
+        let owner = self.owns_workspace();
+        let ascii = self.icon_mode == IconMode::Ascii;
+        let mut commands = Vec::new();
+        if w.step == OnboardingStep::Tests {
+            commands.extend(w.test_commands.iter().map(|c| command_line(c)));
+            if let Some(draft) = &w.editing_command {
+                let text = format!("{draft}{}", if ascii { "|" } else { "▏" });
+                if let Some(row) = commands.get_mut(w.selected_command) {
+                    *row = text
+                } else {
+                    commands.push(text)
+                }
+            }
+        }
+        let longest = commands
+            .iter()
+            .map(|s| display_width(s))
+            .max()
+            .unwrap_or_default();
+        let outer = if area.width >= 90 { 4 } else { 0 };
+        let popup_width = area
+            .width
+            .saturating_sub(outer)
+            .min((longest + 10).clamp(100, 65535) as u16);
+        let inset = if popup_width >= 90 {
+            3
+        } else if popup_width >= 60 {
+            2
+        } else {
+            1
+        };
+        let width = usize::from(popup_width.saturating_sub(2 * inset));
+        if width == 0 || area.height < 3 {
+            return;
+        }
+        let mut body = Body {
+            width,
+            ascii,
+            p,
+            rows: vec![],
+            focus: 0..0,
+            commands: vec![],
+        };
+        match w.git {
+            OnboardingGit::Unavailable => {
+                body.warning(
+                    "Git is unavailable. Install Git or add it to PATH, then restart Forgra.",
+                );
+            }
+            OnboardingGit::NoRepository => {
+                body.warning("No usable Git repository detected. Open Forgra inside a Git repository to run workflows.");
+            }
+            _ => {}
+        }
+        if !owner {
+            body.warning(
+                "Saving requires workspace ownership. Esc dismisses onboarding for this session.",
+            )
+        }
+        match w.step {
+            OnboardingStep::Setup => body.setup(w, self),
+            OnboardingStep::Tests => body.tests(w, self, &commands),
+        }
+        let mut footer = footer(w, width, p, owner);
+        let mut status = feedback(w);
+        let height = usize::from(area.height) - if area.height >= 34 { 4 } else { 0 };
+        // Reserve both borders and one body row before allocating chrome.
+        let mut spare = height - 3;
+        let header = usize::from(spare > 0);
+        spare -= header;
+        footer.truncate(spare);
+        spare -= footer.len();
+        if spare == 0 {
+            status = None
+        }
+        spare -= usize::from(status.is_some());
+        let spacing = spare.saturating_add(1).saturating_sub(body.rows.len());
+        let gap = usize::from(spacing >= 2);
+        let edge = usize::from(spacing >= 4);
+        let visible = body.rows.len().min(spare + 1 - 2 * (gap + edge));
+        let max_scroll = body.rows.len() - visible;
+        let h = (2
+            + 2 * (gap + edge)
+            + visible
+            + header
+            + footer.len()
+            + usize::from(status.is_some())) as u16;
+        let popup = Rect::new(
+            area.x + (area.width - popup_width) / 2,
+            area.y + (area.height - h) / 2,
+            popup_width,
+            h,
+        );
+        let line = |y| Rect::new(popup.x + inset, y, width as u16, 1);
+        let top = popup.y + 1 + edge as u16;
+        let mut body_area = line(top + (header + gap) as u16);
+        body_area.height = visible as u16;
+        let w = self.onboarding.as_mut().unwrap();
+        let resized = w.last_area.replace(area).is_some_and(|old| old != area);
+        let target = w.reveal_command.take().or_else(|| {
+            if resized && w.test_run_pending {
+                w.test_run_command_statuses
+                    .iter()
+                    .position(|s| *s == OnboardingCommandStatus::Running)
+            } else {
+                None
+            }
+        });
+        if target.is_some() || w.reveal_focus || resized {
+            let range = target
+                .and_then(|i| body.commands.get(i))
+                .unwrap_or(&body.focus);
+            if !range.is_empty() {
+                let start = if w.editing_command.is_some() {
+                    range.start.max(range.end.saturating_sub(visible))
+                } else {
+                    range.start
+                };
+                w.body_scroll = w.body_scroll.clamp(
+                    range.end.min(start + visible).saturating_sub(visible),
+                    start,
+                );
+            }
+        }
+        w.reveal_focus = false;
+        w.clamp_body_scroll(max_scroll);
+        let scroll = w.body_scroll;
+        render_dialog_backdrop(frame, area, popup, p, self.icon_mode, None);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            panel_block(" Onboarding ", p).title_style(primary_dialog_button_style(p)),
+            popup,
+        );
+        let hits = &mut self.layout.onboarding_actions;
+        if w.editing_command.is_none() {
+            let label = if !owner {
+                "Esc Dismiss"
+            } else {
+                "Esc Skip setup"
+            };
+            let label = if popup_width < 30 { "Esc" } else { label };
+            if popup_width >= label.len() as u16 + 15 {
+                let rect = Rect::new(
+                    popup.right() - 2 - label.len() as u16,
+                    popup.y,
+                    label.len() as u16,
+                    1,
+                );
+                frame.render_widget(Paragraph::new(label).style(p.muted_style()), rect);
+                hits.push((rect, Action::Key(KeyCode::Esc)));
+            }
+        }
+        if header > 0 {
+            let mut row = Row::default();
+            let setup = w.step == OnboardingStep::Setup;
+            let unlocked = !w.test_run_pending && w.editing_command.is_none();
+            row.control(
+                if width < 18 { "1" } else { "1 Setup" },
+                if setup {
+                    primary_dialog_button_style(p)
+                } else {
+                    p.muted_style()
+                },
+                (!setup && unlocked).then_some(Action::Key(KeyCode::Backspace)),
+            );
+            row.push(if ascii { "  ->  " } else { "  →  " }, p.muted_style());
+            row.control(
+                if width < 28 {
+                    "2 Tests"
+                } else {
+                    "2 Project Tests"
+                },
+                if setup {
+                    p.muted_style()
+                } else {
+                    primary_dialog_button_style(p)
+                },
+                (setup && unlocked && w.enabled_primary_harness_exists())
+                    .then_some(Action::Key(KeyCode::Enter)),
+            );
+            if max_scroll > 0 {
+                let count = format!("{}-{}/{}", scroll + 1, scroll + visible, body.rows.len());
+                if row.line.width() + count.len() < width {
+                    row.pad(width - count.len());
+                    row.push(count, p.muted_style())
+                }
+            }
+            row.draw(frame, line(top), p, hits);
+        }
+        for (i, row) in body.rows.into_iter().skip(scroll).take(visible).enumerate() {
+            row.draw(frame, line(body_area.y + i as u16), p, hits);
+        }
+        let mut y = body_area.bottom() + gap as u16;
+        if let Some(message) = status {
+            let style = if w.busy() {
+                primary_dialog_button_style(p)
+            } else {
+                Style::default().fg(p.warning)
+            };
+            frame.render_widget(Paragraph::new(message).style(style), line(y));
+            y += 1;
+        }
+        for row in footer {
+            row.draw(frame, line(y), p, hits);
+            y += 1
+        }
+        self.layout.onboarding_body_hit = Some(OnboardingBodyHit {
+            body_area,
+            viewport_height: body_area.height,
+            max_scroll,
+        });
+    }
+}

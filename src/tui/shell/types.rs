@@ -882,6 +882,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) audit_findings_body_hit: Option<DialogBodyHit>,
     pub(in crate::tui) approval_button_hits: Vec<ApprovalButtonHit>,
     pub(in crate::tui) approval_body_hit: Option<ApprovalBodyHit>,
+    pub(in crate::tui) onboarding_actions: Vec<(Rect, OnboardingAction)>,
     pub(in crate::tui) onboarding_body_hit: Option<OnboardingBodyHit>,
     pub(in crate::tui) details_toggle_hit: Option<UserQuestionDetailsToggleHit>,
     pub(in crate::tui) user_question_option_hits: Vec<UserQuestionOptionHit>,

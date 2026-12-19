@@ -633,7 +633,7 @@ fn byte_index_for_char_column(text: &str, column: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-fn primary_dialog_button_style(palette: ThemePalette) -> Style {
+pub(in crate::tui) fn primary_dialog_button_style(palette: ThemePalette) -> Style {
     Style::default()
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD)
@@ -5040,7 +5040,7 @@ fn take_display_prefix(text: &str, max_width: usize) -> (String, String) {
     )
 }
 
-fn render_dialog_backdrop(
+pub(in crate::tui) fn render_dialog_backdrop(
     frame: &mut Frame<'_>,
     area: Rect,
     popup: Rect,

@@ -18,14 +18,8 @@ const ONBOARDING_REPAIR_STEP_ID: &str = "onboarding_test_command_repair";
 const ONBOARDING_DETECTION_TIMEOUT: Duration = Duration::ZERO;
 const ONBOARDING_VISIBLE_WORKFLOWS: [&str; 2] =
     [ASK_WORKFLOW_ID, PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID];
-const ONBOARDING_DIALOG_MARGIN: u16 = 4;
-const ONBOARDING_CONTENT_HORIZONTAL_INSET: u16 = 2;
-const ONBOARDING_CONTENT_VERTICAL_INSET: u16 = 1;
-const ONBOARDING_HEADER_HEIGHT: u16 = 1;
-const ONBOARDING_FOOTER_HEIGHT: u16 = 1;
-const ONBOARDING_SEPARATOR_ROWS: u16 = 2;
-const ONBOARDING_TITLE: &str = "Onboarding";
-const ONBOARDING_REASON_WRAP_COLUMNS: usize = 88;
+mod layout;
+pub(super) use layout::OnboardingAction;
 const ONBOARDING_TEST_RUN_STOPPED_MESSAGE: &str = "test run stopped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,20 +40,6 @@ impl OnboardingStep {
         match self {
             Self::Setup => Self::Setup,
             Self::Tests => Self::Setup,
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Setup => "Setup",
-            Self::Tests => "Project Tests",
-        }
-    }
-
-    fn ordinal(self) -> u8 {
-        match self {
-            Self::Setup => 1,
-            Self::Tests => 2,
         }
     }
 }
@@ -123,16 +103,6 @@ impl OnboardingAutomationChoice {
             Self::Manual => "Manual",
             Self::SemiAuto => "Semi-auto",
             Self::Auto => "Full Access",
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Manual => "Best for first tasks or sensitive repos; review every step.",
-            Self::SemiAuto => {
-                "Native Auto can act outside the workspace. Antigravity may edit other repositories."
-            }
-            Self::Auto => "Best for trusted tasks in disposable branches; let agents proceed.",
         }
     }
 
@@ -289,7 +259,10 @@ pub(super) struct OnboardingWizard {
     local: ProjectDetectionResult,
     command_source: CommandSource,
     reveal_focus: bool,
-    notice_rows: usize,
+    edit_error: Option<String>,
+    reveal_command: Option<usize>,
+    last_area: Option<Rect>,
+    failure_detail: Option<(usize, String)>,
     pub(super) step: OnboardingStep,
     pub(super) setup_focus: OnboardingSetupFocus,
     pub(super) automation: OnboardingAutomationChoice,
@@ -316,17 +289,6 @@ pub(super) struct OnboardingWizard {
     pub(super) test_run_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct OnboardingDialogLayout {
-    pub(super) popup: Rect,
-    pub(super) header_area: Rect,
-    pub(super) body_area: Rect,
-    pub(super) footer_area: Rect,
-    pub(super) body_viewport_height: u16,
-    pub(super) body_line_count: usize,
-    pub(super) max_scroll: usize,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct OnboardingBodyViewport {
     viewport_height: u16,
@@ -346,7 +308,10 @@ impl OnboardingWizard {
             local: fallback.clone(),
             command_source: CommandSource::Suggested,
             reveal_focus: false,
-            notice_rows: 0,
+            edit_error: None,
+            reveal_command: None,
+            last_area: None,
+            failure_detail: None,
             step: OnboardingStep::Setup,
             setup_focus: OnboardingSetupFocus::default(),
             automation: OnboardingAutomationChoice::default(),
@@ -726,36 +691,9 @@ impl OnboardingWizard {
             offset_index(self.selected_command, self.test_commands.len(), delta);
     }
 
-    fn ensure_selected_command_visible(&mut self, viewport_height: u16, max_scroll: usize) {
-        if self.step != OnboardingStep::Tests || self.test_commands.is_empty() {
-            self.clamp_body_scroll(max_scroll);
-            return;
-        }
-        self.ensure_command_index_visible(self.selected_command, viewport_height, max_scroll);
-    }
-
-    fn ensure_command_index_visible(
-        &mut self,
-        command_index: usize,
-        viewport_height: u16,
-        max_scroll: usize,
-    ) {
-        if self.step != OnboardingStep::Tests || self.test_commands.is_empty() {
-            self.clamp_body_scroll(max_scroll);
-            return;
-        }
-        let viewport = usize::from(viewport_height.max(1));
-        let command_row = onboarding_command_body_offset(self)
-            .saturating_add(command_index.min(self.test_commands.len() - 1));
-        if command_row < self.body_scroll {
-            self.body_scroll = command_row;
-        } else if command_row >= self.body_scroll.saturating_add(viewport) {
-            self.body_scroll = command_row.saturating_add(1).saturating_sub(viewport);
-        }
-        self.clamp_body_scroll(max_scroll);
-    }
-
     fn reset_test_run_command_statuses(&mut self) {
+        self.reveal_command = None;
+        self.failure_detail = None;
         self.test_run_command_statuses =
             vec![OnboardingCommandStatus::NotStarted; self.test_commands.len()];
     }
@@ -793,10 +731,11 @@ impl OnboardingWizard {
     }
 
     fn commit_command_edit(&mut self) -> Result<()> {
-        let Some(value) = self.editing_command.take() else {
+        let Some(value) = self.editing_command.as_ref() else {
             return Ok(());
         };
-        let command = parse_command_line(&value)?;
+        let command = parse_command_line(value)?;
+        self.editing_command = None;
         if !command.is_empty() {
             self.command_source = CommandSource::Edited;
             if self.selected_command < self.test_commands.len() {
@@ -830,6 +769,8 @@ impl OnboardingWizard {
     }
 
     fn clear_test_run_feedback(&mut self) {
+        self.reveal_command = None;
+        self.failure_detail = None;
         self.last_test_result = None;
         self.test_run_error = None;
         self.test_run_command_statuses.clear();
@@ -848,11 +789,7 @@ impl OnboardingWizard {
         self.step = OnboardingStep::Tests;
     }
 
-    fn handle_test_run_progress(
-        &mut self,
-        progress: OnboardingTestRunProgress,
-        viewport: OnboardingBodyViewport,
-    ) {
+    fn handle_test_run_progress(&mut self, progress: OnboardingTestRunProgress) {
         self.step = OnboardingStep::Tests;
         match progress {
             OnboardingTestRunProgress::CommandStarted {
@@ -862,11 +799,7 @@ impl OnboardingWizard {
             } => {
                 self.test_run_phase = Some(phase);
                 self.set_test_run_command_status(index, OnboardingCommandStatus::Running);
-                self.ensure_command_index_visible(
-                    index,
-                    viewport.viewport_height,
-                    viewport.max_scroll,
-                );
+                self.reveal_command = Some(index);
             }
             OnboardingTestRunProgress::CommandFinished {
                 phase,
@@ -880,15 +813,22 @@ impl OnboardingWizard {
                     OnboardingCommandStatus::Failed
                 };
                 self.set_test_run_command_status(index, status);
+                if !result.success {
+                    self.reveal_command = Some(index);
+                    self.failure_detail =
+                        layout::failure_detail(&result).map(|detail| (index, detail));
+                }
             }
             OnboardingTestRunProgress::CommandErrored {
                 phase,
                 index,
                 command: _command,
-                error: _error,
+                error,
             } => {
-                self.test_run_phase = Some(phase);
                 self.set_test_run_command_status(index, OnboardingCommandStatus::Failed);
+                self.failure_detail = Some((index, error));
+                self.reveal_command = Some(index);
+                self.test_run_phase = Some(phase);
             }
             OnboardingTestRunProgress::RepairStarted {
                 result,
@@ -936,10 +876,10 @@ impl OnboardingWizard {
         self.step = OnboardingStep::Tests;
     }
 
-    fn reveal_first_failed_command(&mut self, viewport: OnboardingBodyViewport) {
+    fn reveal_first_failed_command(&mut self) {
         if let Some(index) = onboarding_first_failed_command_index(self) {
             self.selected_command = index;
-            self.ensure_selected_command_visible(viewport.viewport_height, viewport.max_scroll);
+            self.reveal_command = Some(index);
         }
     }
 }
@@ -1039,6 +979,7 @@ impl TuiApp {
         key: KeyEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        self.layout.onboarding_actions.clear();
         if key.code == KeyCode::F(7) {
             self.copy_login();
             return Ok(());
@@ -1056,12 +997,13 @@ impl TuiApp {
         if is_onboarding_stop_key(key) && self.stop_pending_onboarding_work() {
             return Ok(());
         }
-        let viewport = self.onboarding_body_viewport(0);
         {
             let Some(onboarding) = &mut self.onboarding else {
                 return Ok(());
             };
             if let Some(value) = &mut onboarding.editing_command {
+                onboarding.edit_error = None;
+                onboarding.reveal_focus = true;
                 match key.code {
                     KeyCode::Esc => onboarding.cancel_command_edit(),
                     KeyCode::Backspace => {
@@ -1069,7 +1011,7 @@ impl TuiApp {
                     }
                     KeyCode::Enter => {
                         if let Err(error) = onboarding.commit_command_edit() {
-                            self.error_message = Some(format!("{error:#}"));
+                            onboarding.edit_error = Some(format!("{error:#}"));
                         }
                     }
                     KeyCode::Char(ch)
@@ -1142,17 +1084,9 @@ impl TuiApp {
                 OnboardingStep::Tests => match key.code {
                     KeyCode::Up => {
                         onboarding.move_selected_command(-1);
-                        onboarding.ensure_selected_command_visible(
-                            viewport.viewport_height,
-                            viewport.max_scroll,
-                        );
                     }
                     KeyCode::Down | KeyCode::Tab => {
                         onboarding.move_selected_command(1);
-                        onboarding.ensure_selected_command_visible(
-                            viewport.viewport_height,
-                            viewport.max_scroll,
-                        );
                     }
                     KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('E')
                         if !onboarding.detection_pending =>
@@ -1181,7 +1115,7 @@ impl TuiApp {
             self.reset_onboarding_detection();
         }
         if let Some(wizard) = &mut self.onboarding {
-            wizard.reveal_focus = wizard.step == OnboardingStep::Setup;
+            wizard.reveal_focus = true;
         }
         if let Some(message) = error_message {
             self.error_message = Some(message);
@@ -1223,6 +1157,9 @@ impl TuiApp {
         let Some(value) = &mut onboarding.editing_command else {
             return;
         };
+        self.layout.onboarding_actions.clear();
+        onboarding.edit_error = None;
+        onboarding.reveal_focus = true;
         value.push_str(&normalize_single_line_paste(text));
     }
 
@@ -1308,7 +1245,26 @@ impl TuiApp {
         onboarding.start_detection(request_id, cancellation_token.clone());
         let tx = app_tx.clone();
         let base = self.base_dir.clone();
+        let state_dir = self.state_dir.clone();
         tokio::spawn(async move {
+            let check = tokio::task::spawn_blocking(move || {
+                crate::runtime_config::check_launch_harness_settings(&state_dir)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+            if cancellation_token.is_cancelled() {
+                return;
+            }
+            if let Err(error) = check {
+                let _ = tx.send(TuiMessage::Onboarding(
+                    TuiOnboardingMessage::DetectionBlocked {
+                        request_id,
+                        error: error.to_string(),
+                    },
+                ));
+                return;
+            }
             let result = detect_project_with_harness(
                 base,
                 setup_harness,
@@ -1321,6 +1277,18 @@ impl TuiApp {
                 TuiOnboardingMessage::DetectionFinished { request_id, result },
             ));
         });
+    }
+
+    pub(super) fn handle_onboarding_detection_blocked(&mut self, request_id: u64, error: String) {
+        if let Some(wizard) = &mut self.onboarding
+            && wizard.detection_request_id == request_id
+        {
+            wizard.detection_cancellation_token = None;
+            wizard.detection_pending = false;
+            wizard.detection_started = false;
+            wizard.detection_warning = Some(error.clone());
+            self.error_message = Some(error);
+        }
     }
 
     pub(super) fn handle_onboarding_detection_finished(
@@ -1342,14 +1310,13 @@ impl TuiApp {
         request_id: u64,
         progress: OnboardingTestRunProgress,
     ) {
-        let viewport = self.onboarding_body_viewport(0);
         let Some(onboarding) = &mut self.onboarding else {
             return;
         };
         if request_id != onboarding.test_run_request_id || !onboarding.test_run_pending {
             return;
         }
-        onboarding.handle_test_run_progress(progress, viewport);
+        onboarding.handle_test_run_progress(progress);
     }
 
     pub(super) fn skip_onboarding(&mut self) {
@@ -1399,6 +1366,10 @@ impl TuiApp {
                 onboarding.detection_result.environment_setup.clone(),
             )
         };
+        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
+            self.error_message = Some(error.to_string());
+            return;
+        }
         let Some(repair_profile) = self.onboarding_setup_profile(HarnessRole::ConflictResolution)
         else {
             return;
@@ -1446,7 +1417,6 @@ impl TuiApp {
         request_id: u64,
         outcome: OnboardingTestRunOutcome,
     ) {
-        let viewport = self.onboarding_body_viewport(0);
         let passed = outcome.passed();
         let error = outcome.error.clone();
         {
@@ -1458,7 +1428,7 @@ impl TuiApp {
             }
             onboarding.finish_test_run(&outcome);
             if !passed {
-                onboarding.reveal_first_failed_command(viewport);
+                onboarding.reveal_first_failed_command();
             }
         }
 
@@ -1468,6 +1438,9 @@ impl TuiApp {
             }
             let persist_result = self.persist_onboarding_config(&outcome.commands);
             if let Err(error) = persist_result {
+                if let Some(wizard) = &mut self.onboarding {
+                    wizard.test_run_error = Some(error.clone());
+                }
                 self.error_message = Some(error);
             } else if outcome.phase == OnboardingTestRunPhase::CargoTestFallback {
                 self.status_message = Some(
@@ -1602,506 +1575,6 @@ impl TuiApp {
         Ok(())
     }
 
-    pub(super) fn render_onboarding(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let Some(onboarding) = self.onboarding.as_ref() else {
-            return;
-        };
-        let header_line = onboarding_header_line(onboarding, self.palette);
-        let mut notices = Vec::new();
-        match onboarding.git {
-            OnboardingGit::Unavailable => notices.push("Git is unavailable. Install Git or add it to PATH, then restart Forgra."),
-            OnboardingGit::NoRepository => notices.push("No usable Git repository detected. Open Forgra inside a Git repository to run workflows."),
-            _ => {}
-        }
-        if !self.owns_workspace() {
-            notices.push(
-                "Saving requires workspace ownership. Esc dismisses onboarding for this session.",
-            );
-        }
-        let width = usize::from(
-            onboarding_available_extent(area.width)
-                .saturating_sub(2 + 2 * ONBOARDING_CONTENT_HORIZONTAL_INSET)
-                .max(1),
-        );
-        let warnings: Vec<_> = notices
-            .into_iter()
-            .flat_map(|text| wrap_display_columns(text, width))
-            .map(|line| Line::styled(line, Style::default().fg(self.palette.warning)))
-            .collect();
-        let notice_rows = warnings.len();
-        let mut body_lines = warnings;
-        let focus = match onboarding.step {
-            OnboardingStep::Setup => {
-                self.onboarding_setup_lines(onboarding, width, &mut body_lines)
-            }
-            OnboardingStep::Tests => {
-                body_lines.extend(self.onboarding_tests_lines(onboarding));
-                0..0
-            }
-        };
-        let footer_line = self.onboarding_footer_line(onboarding, None);
-        let layout = onboarding_dialog_layout(area, &header_line, &body_lines, &footer_line);
-        let scroll = if let Some(onboarding) = &mut self.onboarding {
-            onboarding.notice_rows = notice_rows;
-            if onboarding.step == OnboardingStep::Setup && onboarding.reveal_focus {
-                let height = usize::from(layout.body_viewport_height.max(1));
-                let end = focus.end.min(focus.start + height);
-                onboarding.body_scroll = onboarding
-                    .body_scroll
-                    .clamp(end.saturating_sub(height), focus.start);
-                onboarding.reveal_focus = false;
-            }
-            onboarding.clamp_body_scroll(layout.max_scroll);
-            onboarding.body_scroll
-        } else {
-            0
-        };
-        let Some(onboarding) = self.onboarding.as_ref() else {
-            return;
-        };
-        let scroll_indicator = onboarding_scroll_indicator(&layout, scroll);
-        let footer_line = self.onboarding_footer_line(onboarding, scroll_indicator);
-
-        frame.render_widget(Clear, layout.popup);
-        let block = panel_block(ONBOARDING_TITLE, self.palette);
-        frame.render_widget(block, layout.popup);
-        frame.render_widget(
-            Paragraph::new(header_line).style(self.palette.text_style()),
-            layout.header_area,
-        );
-        let visible_body = body_lines
-            .iter()
-            .skip(scroll)
-            .take(usize::from(layout.body_viewport_height))
-            .cloned()
-            .collect::<Vec<_>>();
-        frame.render_widget(
-            Paragraph::new(visible_body).style(self.palette.text_style()),
-            layout.body_area,
-        );
-        frame.render_widget(
-            Paragraph::new(footer_line).style(self.palette.text_style()),
-            layout.footer_area,
-        );
-        self.layout.onboarding_body_hit = Some(OnboardingBodyHit {
-            body_area: layout.body_area,
-            viewport_height: layout.body_viewport_height,
-            max_scroll: layout.max_scroll,
-        });
-    }
-
-    fn onboarding_footer_line(
-        &self,
-        onboarding: &OnboardingWizard,
-        scroll_indicator: Option<String>,
-    ) -> Line<'static> {
-        let mut spans = Vec::new();
-        let muted = self.palette.muted_style();
-        match onboarding.step {
-            OnboardingStep::Setup => {
-                spans.push(Span::styled("[Tab Focus] ", muted));
-                let hint = match onboarding.setup_focus {
-                    OnboardingSetupFocus::Automation => "[Arrows Mode] ",
-                    OnboardingSetupFocus::Harnesses => "[Arrows] [Space Toggle] [P Primary] ",
-                    OnboardingSetupFocus::MaxActive => "[Arrows Count] [Space Default] ",
-                    OnboardingSetupFocus::Effort => "[Arrows Effort] [Space Default] ",
-                    OnboardingSetupFocus::Review => "[Arrows Impact] [Space Default] ",
-                };
-                spans.push(Span::styled(hint, muted));
-                spans.push(Span::styled("[Enter/N Next]", muted));
-            }
-            OnboardingStep::Tests => {
-                if onboarding.test_run_pending {
-                    spans.push(Span::styled(
-                        "[S Stop] ",
-                        Style::default().fg(self.palette.warning),
-                    ));
-                    if let Some(indicator) = scroll_indicator {
-                        spans.push(Span::styled(indicator, muted));
-                    }
-                    return Line::from(spans);
-                }
-                if onboarding.detection_pending {
-                    spans.push(Span::styled(
-                        "[Detecting] ",
-                        Style::default().fg(self.palette.accent),
-                    ));
-                    spans.push(Span::styled(
-                        "[S Stop] ",
-                        Style::default().fg(self.palette.warning),
-                    ));
-                    spans.push(Span::styled("[Apply disabled] ", muted));
-                    spans.push(Span::styled("[Backspace Back]", muted));
-                    if let Some(indicator) = scroll_indicator {
-                        spans.push(Span::styled(format!("  {indicator}"), muted));
-                    }
-                    return Line::from(spans);
-                }
-                spans.push(Span::styled("[E Edit] ", muted));
-                spans.push(Span::styled("[A Add] ", muted));
-                spans.push(Span::styled("[D/Delete Remove] ", muted));
-                let apply_style = if onboarding.apply_enabled() {
-                    Style::default().fg(self.palette.accent)
-                } else {
-                    muted
-                };
-                let apply_label = if onboarding.apply_enabled() {
-                    "[P Apply] "
-                } else {
-                    "[Apply disabled] "
-                };
-                spans.push(Span::styled(apply_label, apply_style));
-                spans.push(Span::styled("[Backspace Back]", muted));
-            }
-        }
-        if let Some(indicator) = scroll_indicator {
-            spans.push(Span::styled(format!("  {indicator}"), muted));
-        }
-        Line::from(spans)
-    }
-
-    fn onboarding_describe(&self, lines: &mut Vec<Line<'static>>, width: usize, text: &str) {
-        for row in wrap_display_columns(text, width.saturating_sub(4).max(1)) {
-            lines.push(Line::styled(
-                format!("    {row}"),
-                self.palette.muted_style(),
-            ));
-        }
-    }
-
-    fn onboarding_setup_lines(
-        &self,
-        onboarding: &OnboardingWizard,
-        width: usize,
-        lines: &mut Vec<Line<'static>>,
-    ) -> std::ops::Range<usize> {
-        let mut focused = lines.len()..lines.len() + 1;
-        let automation_focused = onboarding.setup_focus == OnboardingSetupFocus::Automation;
-        let choices = [
-            OnboardingAutomationChoice::Manual,
-            OnboardingAutomationChoice::SemiAuto,
-            OnboardingAutomationChoice::Auto,
-        ];
-        lines.push(Line::from(Span::styled(
-            if automation_focused {
-                "> Automation"
-            } else {
-                "  Automation"
-            },
-            if automation_focused {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                self.palette.muted_style()
-            },
-        )));
-        for choice in choices {
-            let start = lines.len();
-            let selected = choice == onboarding.automation;
-            let style = if selected && automation_focused {
-                self.palette.selection_style()
-            } else if selected {
-                Style::default().fg(self.palette.accent)
-            } else {
-                self.palette.text_style()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(if selected { "> " } else { "  " }, style),
-                Span::styled(choice.label(), style),
-            ]));
-            self.onboarding_describe(lines, width, choice.subtitle());
-            if selected && automation_focused {
-                focused = start..lines.len();
-            }
-        }
-        lines.push(Line::from(""));
-
-        let harness_focused = onboarding.setup_focus == OnboardingSetupFocus::Harnesses;
-        let header_style = if harness_focused {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            self.palette.muted_style()
-        };
-        let harness_width = onboarding
-            .harnesses
-            .iter()
-            .map(|choice| display_width(choice.harness.display_name()))
-            .max()
-            .unwrap_or(0)
-            .max(display_width("Harness"));
-        let state_width = onboarding
-            .harnesses
-            .iter()
-            .map(|choice| display_width(onboarding_harness_marker(onboarding, choice)))
-            .max()
-            .unwrap_or(0)
-            .max(display_width("State"));
-        let version_width = onboarding
-            .harnesses
-            .iter()
-            .map(|choice| display_width(&choice.version))
-            .max()
-            .unwrap_or(0)
-            .max(display_width("Version"));
-        lines.push(Line::from(vec![
-            Span::styled(if harness_focused { "> " } else { "  " }, header_style),
-            Span::styled(
-                pad_display_width("Harness", harness_width),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                pad_display_width("State", state_width),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                pad_display_width("Version", version_width),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  Readiness", Style::default().add_modifier(Modifier::BOLD)),
-        ]));
-        for (index, choice) in onboarding.harnesses.iter().enumerate() {
-            let selected = index == onboarding.selected_harness;
-            let marker = onboarding_harness_marker(onboarding, choice);
-            if selected && harness_focused {
-                focused = lines.len()..lines.len() + 1;
-            }
-            let style = if selected && harness_focused {
-                self.palette.selection_style()
-            } else if choice.available {
-                self.palette.text_style()
-            } else {
-                self.palette.muted_style()
-            };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {}  {}  {}  {}",
-                    pad_display_width(choice.harness.display_name(), harness_width),
-                    pad_display_width(marker, state_width),
-                    pad_display_width(&choice.version, version_width),
-                    self.doctor_report
-                        .as_ref()
-                        .and_then(|report| report
-                            .harnesses
-                            .iter()
-                            .find(|h| h.name == choice.harness.harness_id()))
-                        .map_or("", |h| match h.readiness() {
-                            crate::doctor::Readiness::Ready => "ready",
-                            crate::doctor::Readiness::Unknown => "unknown",
-                            crate::doctor::Readiness::Attention => "check Doctor",
-                            crate::doctor::Readiness::Unavailable => "",
-                        }),
-                ),
-                style,
-            )));
-        }
-        lines.push(Line::from(""));
-        let suffix = if onboarding.max_active.is_none() {
-            "  default"
-        } else {
-            ""
-        };
-        let count = onboarding.active_count();
-        let noun = if count == 1 { "task" } else { "tasks" };
-        let limit = if onboarding.max_active.is_none() {
-            format!(
-                "Up to {count} {noun} at once, based on half the available CPUs, rounded down (minimum 1)."
-            )
-        } else {
-            format!("Up to {count} {noun} at once. This limit stays fixed.")
-        };
-        for (focus, label, value, description) in [
-            (
-                OnboardingSetupFocus::MaxActive,
-                "Max active tasks",
-                format!("{count}{suffix}"),
-                limit.as_str(),
-            ),
-            (
-                OnboardingSetupFocus::Review,
-                "Minimum review impact",
-                format!("{:?}", onboarding.minimum),
-                match onboarding.minimum {
-                    ReviewImpact::Low => "All review findings block progress.",
-                    ReviewImpact::Medium => "Medium and High findings block progress.",
-                    ReviewImpact::High => "Only High findings block progress.",
-                },
-            ),
-            (
-                OnboardingSetupFocus::Effort,
-                "Review rework effort",
-                onboarding.effort.label().to_string(),
-                match onboarding.effort {
-                    ReviewReworkEffort::Same => {
-                        "Uses the original implementation effort for every repair."
-                    }
-                    ReviewReworkEffort::Adaptive => {
-                        "Raises effort when possible for 2+ High findings, 5+ High or Medium findings combined, or a repeated High finding."
-                    }
-                    ReviewReworkEffort::AlwaysHigher => {
-                        "Raises effort by one supported level for every repair, up to the limit."
-                    }
-                },
-            ),
-        ] {
-            let start = lines.len();
-            let selected = focus == onboarding.setup_focus;
-            let marker = if selected { ">" } else { " " };
-            lines.push(Line::styled(
-                format!("{marker} {label:<25}{value}"),
-                if selected {
-                    self.palette.selection_style()
-                } else {
-                    self.palette.text_style()
-                },
-            ));
-            self.onboarding_describe(lines, width, description);
-            if selected {
-                focused = start..lines.len();
-            }
-        }
-        focused
-    }
-
-    fn onboarding_project_detection_lines(
-        &self,
-        onboarding: &OnboardingWizard,
-    ) -> Vec<Line<'static>> {
-        let defaults_status = onboarding_detection_defaults_status(onboarding);
-        let defaults_line = if onboarding.detection_pending {
-            Line::from(vec![
-                Span::styled("Defaults  ", self.palette.muted_style()),
-                Span::styled(
-                    tui_running_status_icon(self.icon_mode, tui_running_status_frame()),
-                    Style::default()
-                        .fg(self.palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(defaults_status, Style::default().fg(self.palette.accent)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("Defaults  ", self.palette.muted_style()),
-                Span::raw(defaults_status),
-            ])
-        };
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("Project  ", self.palette.muted_style()),
-                Span::raw(onboarding.detection_result.project_type_label.clone()),
-            ]),
-            defaults_line,
-            Line::from(vec![
-                Span::styled("Source   ", self.palette.muted_style()),
-                Span::raw(onboarding.detection_result.source.clone()),
-            ]),
-        ];
-        if let Some(setup) = &onboarding.detection_result.environment_setup {
-            lines.push(Line::from(vec![
-                Span::styled("Environment  ", self.palette.muted_style()),
-                Span::raw(setup.display_label()),
-            ]));
-        }
-        if !onboarding.detection_result.rationale.trim().is_empty() {
-            lines.extend(onboarding_reason_lines(
-                &onboarding.detection_result.rationale,
-                self.palette.muted_style(),
-            ));
-        }
-        if let Some(warning) = &onboarding.detection_warning {
-            lines.push(Line::from(Span::styled(
-                warning.clone(),
-                Style::default().fg(self.palette.warning),
-            )));
-        }
-        lines
-    }
-
-    fn onboarding_tests_lines(&self, onboarding: &OnboardingWizard) -> Vec<Line<'static>> {
-        let mut lines = self.onboarding_project_detection_lines(onboarding);
-        for &warning in native_approval_warnings(onboarding) {
-            lines.push(Line::styled(
-                warning,
-                Style::default().fg(self.palette.warning),
-            ));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Test Commands",
-            Style::default().add_modifier(Modifier::BOLD),
-        )));
-        for (index, command) in onboarding.test_commands.iter().enumerate() {
-            let selected = index == onboarding.selected_command;
-            let command_selected = selected && !onboarding.test_run_pending;
-            let style = if onboarding.detection_pending {
-                self.palette.muted_style()
-            } else if command_selected {
-                self.palette.selection_style()
-            } else {
-                self.palette.text_style()
-            };
-            let mut spans = vec![Span::styled(
-                if command_selected { "> " } else { "  " },
-                style,
-            )];
-            if let Some(status) = onboarding_command_status(onboarding, index, command) {
-                let (icon, icon_style) = self.onboarding_command_status_icon(status);
-                spans.push(Span::styled(icon, icon_style));
-                spans.push(Span::styled(" ", style));
-            }
-            spans.push(Span::styled(command_line(command), style));
-            lines.push(Line::from(spans));
-        }
-        if onboarding.test_commands.is_empty() {
-            lines.push(Line::from(Span::styled(
-                if onboarding.command_source == CommandSource::Omitted {
-                    "Existing tests will be preserved unless you edit this list."
-                } else {
-                    "No commands configured"
-                },
-                self.palette.muted_style(),
-            )));
-        }
-        if let Some(value) = &onboarding.editing_command {
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled("Edit  ", self.palette.muted_style()),
-                Span::styled(value.clone(), Style::default().fg(self.palette.accent)),
-            ]));
-        }
-        if onboarding.test_run_pending {
-            lines.push(Line::from(""));
-            let message = match onboarding.test_run_phase {
-                Some(OnboardingTestRunPhase::CargoTestFallback) => {
-                    "nextest unavailable, retrying tests with cargo test...".to_owned()
-                }
-                Some(OnboardingTestRunPhase::HarnessRepair) => {
-                    let harness = onboarding
-                        .primary_harness
-                        .map(|harness| harness.display_name())
-                        .unwrap_or("primary harness");
-                    format!("asking {harness} to revise tests and retrying once...")
-                }
-                _ => "running test commands before saving onboarding...".to_owned(),
-            };
-            lines.push(Line::from(Span::styled(
-                message,
-                Style::default().fg(self.palette.accent),
-            )));
-        } else if let Some(error) = &onboarding.test_run_error {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                error.clone(),
-                Style::default().fg(self.palette.warning),
-            )));
-        } else if let Some(result) = &onboarding.last_test_result {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::raw(result.summary.clone())));
-        }
-        lines
-    }
-
     fn onboarding_command_status_icon(
         &self,
         status: OnboardingCommandStatus,
@@ -2126,177 +1599,6 @@ impl TuiApp {
     }
 }
 
-pub(super) fn onboarding_dialog_layout(
-    area: Rect,
-    header_line: &Line<'_>,
-    body_lines: &[Line<'_>],
-    footer_line: &Line<'_>,
-) -> OnboardingDialogLayout {
-    if area.width == 0 || area.height == 0 {
-        return OnboardingDialogLayout {
-            popup: Rect {
-                x: area.x,
-                y: area.y,
-                width: 0,
-                height: 0,
-            },
-            header_area: Rect {
-                x: area.x,
-                y: area.y,
-                width: 0,
-                height: 0,
-            },
-            body_area: Rect {
-                x: area.x,
-                y: area.y,
-                width: 0,
-                height: 0,
-            },
-            footer_area: Rect {
-                x: area.x,
-                y: area.y,
-                width: 0,
-                height: 0,
-            },
-            body_viewport_height: 0,
-            body_line_count: body_lines.len(),
-            max_scroll: 0,
-        };
-    }
-
-    let body_line_count = body_lines.len();
-    let body_line_count_u16 = body_line_count.min(usize::from(u16::MAX)) as u16;
-    let available_height = onboarding_available_extent(area.height);
-    let desired_height = body_line_count_u16
-        .saturating_add(ONBOARDING_HEADER_HEIGHT)
-        .saturating_add(ONBOARDING_FOOTER_HEIGHT)
-        .saturating_add(ONBOARDING_SEPARATOR_ROWS)
-        .saturating_add(2)
-        .saturating_add(ONBOARDING_CONTENT_VERTICAL_INSET.saturating_mul(2));
-    let popup_height = desired_height.min(available_height).max(1).min(area.height);
-    let inner_height = popup_height
-        .saturating_sub(2)
-        .saturating_sub(ONBOARDING_CONTENT_VERTICAL_INSET.saturating_mul(2));
-    let header_height = ONBOARDING_HEADER_HEIGHT.min(inner_height);
-    let footer_height = if inner_height > header_height {
-        ONBOARDING_FOOTER_HEIGHT.min(inner_height.saturating_sub(header_height))
-    } else {
-        0
-    };
-    let body_min_height =
-        if body_line_count > 0 && inner_height > header_height.saturating_add(footer_height) {
-            1
-        } else {
-            0
-        };
-    let separator_rows = inner_height
-        .saturating_sub(header_height)
-        .saturating_sub(footer_height)
-        .saturating_sub(body_min_height)
-        .min(ONBOARDING_SEPARATOR_ROWS);
-    let header_body_gap = separator_rows.min(1);
-    let body_footer_gap = separator_rows.saturating_sub(header_body_gap);
-    let body_viewport_height = inner_height
-        .saturating_sub(header_height)
-        .saturating_sub(header_body_gap)
-        .saturating_sub(body_footer_gap)
-        .saturating_sub(footer_height);
-    let max_scroll = body_line_count.saturating_sub(usize::from(body_viewport_height));
-    let indicator_width = if max_scroll > 0 {
-        display_width(&format!(
-            "{}-{}/{}",
-            body_line_count, body_line_count, body_line_count
-        ))
-        .saturating_add(2)
-    } else {
-        0
-    };
-
-    let content_width = [
-        display_width(ONBOARDING_TITLE),
-        line_display_width(header_line),
-        body_lines
-            .iter()
-            .map(line_display_width)
-            .max()
-            .unwrap_or_default(),
-        line_display_width(footer_line).saturating_add(indicator_width),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or_default();
-    let available_width = onboarding_available_extent(area.width);
-    let desired_width = (content_width.min(usize::from(u16::MAX)) as u16)
-        .saturating_add(2)
-        .saturating_add(ONBOARDING_CONTENT_HORIZONTAL_INSET.saturating_mul(2));
-    let popup_width = desired_width.min(available_width).max(1).min(area.width);
-    let popup = centered_rect(popup_width, popup_height, area);
-    let inner = inset_rect(
-        inner_panel_rect(popup),
-        ONBOARDING_CONTENT_HORIZONTAL_INSET,
-        ONBOARDING_CONTENT_VERTICAL_INSET,
-    );
-    let header_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: header_height,
-    };
-    let body_area = Rect {
-        x: inner.x,
-        y: inner
-            .y
-            .saturating_add(header_height)
-            .saturating_add(header_body_gap),
-        width: inner.width,
-        height: body_viewport_height,
-    };
-    let footer_area = Rect {
-        x: inner.x,
-        y: body_area
-            .y
-            .saturating_add(body_area.height)
-            .saturating_add(body_footer_gap),
-        width: inner.width,
-        height: footer_height,
-    };
-
-    OnboardingDialogLayout {
-        popup,
-        header_area,
-        body_area,
-        footer_area,
-        body_viewport_height,
-        body_line_count,
-        max_scroll,
-    }
-}
-
-fn onboarding_header_line(onboarding: &OnboardingWizard, palette: ThemePalette) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!("Step {} of 2  ", onboarding.step.ordinal()),
-            palette.muted_style(),
-        ),
-        Span::styled(
-            onboarding.step.title(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-    ])
-}
-
-fn onboarding_scroll_indicator(layout: &OnboardingDialogLayout, scroll: usize) -> Option<String> {
-    if layout.max_scroll == 0 || layout.body_viewport_height == 0 || layout.body_line_count == 0 {
-        return None;
-    }
-    let start = scroll.saturating_add(1).min(layout.body_line_count);
-    let end = scroll
-        .saturating_add(usize::from(layout.body_viewport_height))
-        .min(layout.body_line_count)
-        .max(start);
-    Some(format!("{start}-{end}/{}", layout.body_line_count))
-}
-
 fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String {
     if onboarding.detection_pending {
         let harness = onboarding
@@ -2307,67 +1609,6 @@ fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String
     } else {
         "ready".to_owned()
     }
-}
-
-fn native_approval_warnings(onboarding: &OnboardingWizard) -> &'static [&'static str] {
-    const WARNING: &str = "Auto (Native) lets providers approve actions outside this workspace.";
-    if onboarding.automation != OnboardingAutomationChoice::SemiAuto {
-        return &[];
-    }
-    match (
-        onboarding.uses_opencode(),
-        onboarding.enables(HarnessKind::Antigravity),
-    ) {
-        (true, false) => &[
-            WARNING,
-            "OpenCode uses local permissions. F7 copy opencode auth login · F6 Check again.",
-        ],
-        (true, true) => &[
-            WARNING,
-            "Antigravity may edit other repositories; OpenCode uses its local permissions.",
-        ],
-        (false, _) => &[WARNING, "Antigravity may edit other repositories."],
-    }
-}
-
-fn onboarding_command_body_offset(onboarding: &OnboardingWizard) -> usize {
-    onboarding.notice_rows
-        + onboarding_project_detection_line_count(onboarding).saturating_add(2)
-        + native_approval_warnings(onboarding).len()
-}
-
-fn onboarding_project_detection_line_count(onboarding: &OnboardingWizard) -> usize {
-    let mut count = 3;
-    if onboarding.detection_result.environment_setup.is_some() {
-        count += 1;
-    }
-    let rationale = onboarding.detection_result.rationale.trim();
-    if !rationale.is_empty() {
-        count += wrap_display_columns(rationale, ONBOARDING_REASON_WRAP_COLUMNS).len();
-    }
-    if onboarding.detection_warning.is_some() {
-        count += 1;
-    }
-    count
-}
-
-fn onboarding_reason_lines(rationale: &str, muted: Style) -> Vec<Line<'static>> {
-    let prefix = "Reason   ";
-    let indent = " ".repeat(display_width(prefix));
-    wrap_display_columns(rationale.trim(), ONBOARDING_REASON_WRAP_COLUMNS)
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            if index == 0 {
-                Line::from(vec![
-                    Span::styled(prefix.to_owned(), muted),
-                    Span::raw(line),
-                ])
-            } else {
-                Line::from(vec![Span::raw(indent.clone()), Span::raw(line)])
-            }
-        })
-        .collect()
 }
 
 fn wrap_display_columns(text: &str, width: usize) -> Vec<String> {
@@ -2535,46 +1776,12 @@ fn onboarding_first_failed_command_index(onboarding: &OnboardingWizard) -> Optio
         })
 }
 
-fn onboarding_available_extent(extent: u16) -> u16 {
-    if extent > ONBOARDING_DIALOG_MARGIN {
-        extent.saturating_sub(ONBOARDING_DIALOG_MARGIN)
-    } else {
-        extent
-    }
-}
-
-fn line_display_width(line: &Line<'_>) -> usize {
-    line.spans
-        .iter()
-        .map(|span| display_width(span.content.as_ref()))
-        .sum()
-}
-
-fn onboarding_harness_marker(
-    onboarding: &OnboardingWizard,
-    choice: &OnboardingHarnessChoice,
-) -> &'static str {
-    if !choice.available {
-        "missing"
-    } else if onboarding.primary_harness == Some(choice.harness) && choice.enabled {
-        "primary"
-    } else if choice.enabled {
-        "enabled"
-    } else {
-        "disabled"
-    }
-}
-
 fn is_onboarding_stop_key(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) && key.modifiers.is_empty()
 }
 
 impl TuiApp {
-    fn onboarding_setup_profile(&mut self, role: HarnessRole) -> Option<HarnessProfile> {
-        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
-            self.error_message = Some(error.to_string());
-            return None;
-        }
+    fn onboarding_setup_profile(&self, role: HarnessRole) -> Option<HarnessProfile> {
         let primary_harness = self.onboarding.as_ref()?.primary_harness?;
         let mut profile = HarnessProfile {
             opencode_agent: None,

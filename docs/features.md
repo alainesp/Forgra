@@ -29,8 +29,8 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 - The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
 - A completed Ask can continue read-only in the original target checkout. Its conversation belongs to the selected answer execution and survives worktree release.
 - Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).
-- OpenCode runs only through its ACP interface. Read-only roles validate a Forgra-managed `forgra-readonly` agent before submission; writable runs require explicit repository trust via `forgra trust opencode`, and Full Access profiles require separate trusted fingerprints.
-- `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
+- OpenCode runs only through its ACP interface. Read-only roles validate a Forgra-managed `forgra-readonly` agent before submission; writable runs require explicit repository trust through [onboarding](tui.md#onboarding-and-validation), Settings or `forgra trust opencode`, and Full Access profiles require separate trusted fingerprints.
+- [Global defaults](tui.md#global-defaults) seed missing project settings without transferring trust. Project-local `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
 - Failed and waiting runs retain their checkouts. For blocked work, find the editable snapshot or retained checkout in [recovery guidance](worktrees.md#refresh-and-replay).
 - Automation action templates and `/for-each` use the shared strict prompt renderer and require canonical `{{name}}` placeholders.
 

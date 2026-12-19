@@ -160,10 +160,8 @@ Use `automation status`, task metadata, queue state, and connector state togethe
 
 ## Deferred Git launches
 
-A checkout waiting for Git delivery skips new fires without consuming their keys. Already prepared launches keep their manifests and fire reservations. The operator reports the wait and continues draining the queue. It rechecks eligibility on the next cycle or the next `--once` invocation.
+An unrelated delivery owner leaves new fires eligible. Before preparing a fire, Forgra checks that it can read the checkout ownership snapshot. Recovery checks prepared tasks against saved direct prerequisites and any diagnostic origin. The runner rechecks [admission](worktrees.md#checkout-delivery-coordination) under lock. Deferred launches retain their manifests and fire reservations while the operator drains the queue. Eligibility is checked again on the next cycle or `--once` invocation.
 
 ## OpenCode unattended recovery
 
 Authorize the repository and each Full Access profile, role mapping and explicit primary agent before scheduling a writable run. Workers cannot grant trust. A stalled OpenCode turn retains its worktree for manual recovery. Inspect the task before resuming or retrying. Provider retry waits can occupy a worker indefinitely. Configure a step deadline when a bounded run is required.
-
-Prepared task recovery checks the checkout against the saved direct prerequisites and any diagnostic origin. A new trigger first verifies that the checkout ownership snapshot is readable. The runner checks admission again under lock before execution.

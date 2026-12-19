@@ -35,7 +35,7 @@ Antigravity and OpenCode use the shared ACP client in `src/acp.rs`, with provide
 
 ### Workflow reviews
 
-Codex starts an ephemeral thread for each workflow Review, including manual reviews and reviews that reach the automatic rework limit. For every harness, [Rework](tui.md#review-checkpoint) sends feedback to Implement. The runner uses the [frozen rework prompt](workflows.md#implementation-and-review-prompts) and the configured Implement profile. The next Review starts fresh.
+Codex starts an ephemeral thread for each workflow Review, including manual reviews and reviews that reach the automatic rework limit. An empty Review offers Retry, which repeats Review alone at the configured effort. For reviews with findings on every harness, [Rework](tui.md#review-checkpoint) sends feedback to Implement. The runner uses the [frozen rework prompt](workflows.md#implementation-and-review-prompts) and the configured Implement profile. The next Review starts fresh.
 
 ### Provider contract
 
@@ -99,7 +99,7 @@ Forgra sends the resolved `serviceTier` on `thread/start`, `thread/resume` and `
 
 Model discovery checks `serviceTiers` independently for Fast (`fast` or `priority`) and UltraFast (`ultrafast`). An explicit list without a tier marks it unsupported. Missing metadata, including older caches, leaves support unknown and selectable. Only a user model edit downgrades unsupported speeds. UltraFast falls back to supported Fast or Standard, and Fast falls back to Standard. Catalog refresh, launch, resume and retry preserve saved speeds.
 
-Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask and Plan default to `xhigh` effort. Implement and Default chat use `medium`. Review uses `high`, including one-time Codex reviews and their `/fresh` replays. Explicit effort selections take precedence.
+Workflow Git steps, queue-generated commit messages, and the TUI Git panel use the Codex Git role, which prefers `gpt-6.2-sol` with `high` effort. Implement Low also prefers Sol. Other Codex roles prefer `gpt-6.3-astra`. Conflict resolution, Ask and Plan default to `xhigh` effort. Default chat, generic Implement and Implement Medium use `medium`. Implement High and Low use `high`. See [Plan difficulty](workflows.md#plan-difficulty) for model selection. Review uses `high`, including one-time Codex reviews and their `/fresh` replays. Explicit effort selections take precedence.
 
 Forgra resolves reasoning effort for the upcoming turn and sends the same value in all four places. For example, a selection of `xhigh` produces these parameters.
 
@@ -166,6 +166,6 @@ Review repair records keep the selection source, original Implement baseline, mo
 
 The invocation audit records the request separately from provider evidence. Codex still needs turn-specific confirmation. Antigravity uses its reported active selection when available, including for an implicit original effort. OpenCode records exact provider/model selections, reports omitted effort as provider-defaulted, and records provider-reported USD when the ACP usage update supplies it: positive open-turn readings are partial lower bounds, only confirmed terminal reports are exact, and zero is priced only on a completed turn with a confirmed final zero. OpenCode reports token usage at prompt boundaries, while the shared live character/token estimate counts observed text in memory until reported deltas cover it and prefers authoritative provider USD for the turn. Without authoritative provider USD, a confirmed exact provider-qualified model ID is priced from the reviewed bundled vendor-rate catalog with approximation markers; other models, unconfirmed identities and aggregates without confirmed model coverage stay unpriced or unknown. Interrupted turns retain any positive attributable amount as a partial lower bound and leave the next baseline unconfirmed. OpenCode settles missing terminal usage for up to 500 ms after the final prompt response without changing other ACP providers' settlement, and retains its last reported context with the active session and provider-qualified model identity across restarts, without showing it as completed-task history.
 
-Commit `491a087` introduced ACP question-related changes. Commit `1d74e0d` introduced Codex reset credits.
+Commit `491a087` added the display of banked Codex reset credits in Harness Limits. Commit `1d74e0d` added redemption. Commit `c921fbe` redesigned ACP question and form dialogs.
 
 During a multi-prompt OpenCode interview, only a report covering the latest prompt can establish a final USD charge and seed the next turn. Earlier reports and untagged totals can establish a positive lower bound. The optional settlement wait ends early when the execution deadline is near.

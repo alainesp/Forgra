@@ -11,7 +11,7 @@ These boundaries apply across the repository:
 - Every workflow task requires a git target and executes in one isolated task worktree, including read-only tasks.
 - The task runner captures mutating results as patches and enqueues normal delivery; it does not mutate the target checkout.
 - Normal task delivery and branch or pull-request publication use the queue safety path. Explicit TUI Git actions and target-rooted terminal sessions may also change the checkout; untracked-file deletion requires confirmation, while terminal commands remain user-directed.
-- Runtime task data, worktrees, queue state, connector state, automation state, crash reports, and TUI state stay under `.forgra/` and are excluded through `.git/info/exclude`.
+- Runtime task data, worktrees, queue state, connector state, automation state, crash reports, and TUI state stay under `.forgra/` and are excluded through `.git/info/exclude`. Repository trust stays under Git’s local `info/` directory. Only portable preferences go to [global defaults](docs/tui.md#global-defaults) in `~/.forgra/defaults.json`. Only the owning TUI seeds missing project files.
 
 Use the canonical guide for detail:
 
@@ -38,6 +38,8 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Binary and command surface | `src/main.rs`, `src/cli.rs`, `src/commands.rs` |
 | Harness and runtime configuration | `src/harness_config.rs`, `src/harness_catalog.rs`, `src/runtime_config.rs`, `src/project_environment.rs` |
 | Runtime configuration for the shared `.forgra/tui.json` document | `src/runtime_config/tui_document.rs` owns its schema, validation, and persistence. |
+| Portable preferences and Project Tests | `src/runtime_config/defaults.rs`, `src/tui/onboarding.rs`, `src/tui/tests/global_defaults.rs` |
+| Checkout admission and Why diagnostics | `src/checkout_gate.rs`, `src/task_dependencies.rs`, `src/diagnostic.rs` |
 | Workflow types and built-ins | `src/workflows/types.rs`, `src/workflows/types/`, `src/workflows/` |
 | Prompt catalog and structured output | `src/prompt_catalog.rs`, `src/structured_output.rs` |
 | Registry and skills | `src/registry.rs`, `src/skills.rs` |
@@ -47,12 +49,14 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Artifacts and delivery state | `src/artifacts.rs`, `src/artifacts/records.rs` for numbered histories, `src/artifacts/store.rs` for execution paths and handoffs, `src/task_delivery.rs`. `src/task_runner/blocked_worktree.rs` coordinates capture and restore through `src/git/recovery.rs`. |
 | Git isolation and queue delivery | `src/git.rs` exposes the working-directory mapping in `src/git/task_cwd.rs` for both task execution and queue rehearsals. `src/queue.rs` owns delivery. |
 | Trackers and GitHub code hosting | `src/connectors.rs`, `src/connectors/`, `src/github.rs` |
-| Automation operator and trigger placeholders | `src/automation.rs` is the operator entrypoint. `src/automation/types.rs` defines the trigger placeholders used by the prompt catalog. |
+| Automation operator and trigger placeholders | `src/automation.rs` exposes the operator. `src/automation/operator.rs` drives cycles and `src/automation/launch.rs` checks new and recovered launches. `src/automation/types.rs` defines the trigger placeholders used by the prompt catalog. |
 | Harness adapter facade | `src/harness_adapters.rs`, `src/harness_adapters/types/` |
 | Codex app-server path | `src/harness_adapters/codex_app.rs`, `src/codex_app_server.rs`, `src/codex_process_pool.rs`, `src/codex_semantic.rs` |
 | Interactive Codex sessions | `src/tui/codex_session.rs` runs turns. `src/tui/interactive_sessions.rs` persists session and turn records and restores them on startup. |
 | Codex effort | `src/codex_app_server/effort.rs` sets turn parameters and evaluates turn-specific evidence. |
 | Ask and chat input | `src/tui/ask_chat.rs` binds continuations to answer executions. `src/tui/composer.rs` owns drafts and `src/tui/codex_session/steering.rs` handles corrections and recovery. |
+| Interactive plan handoffs | `src/tui/shell/proposal.rs` selects the destination. `src/tui/interactive_sessions.rs` captures the source and `src/task_runner.rs` prepares the imported Plan. |
+| OpenCode sessions and permissions | `src/tui/opencode.rs`, `src/acp/opencode.rs`, `src/acp/dialog/opencode.rs` |
 | Agent progress | `src/agent_progress.rs`, `src/tui/shell/progress.rs`, `src/tui/dashboard.rs` |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
 | ACP (Antigravity and OpenCode) | `src/acp.rs` owns the shared connection. `src/acp/provider.rs` owns provider launch specs, OpenCode read-only config/validation, and trust gating; `src/opencode_trust.rs` owns repository and Full Access trust records. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
@@ -62,8 +66,8 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 | Repaint and input checks | `src/tui/shell/render.rs`, `src/tui/shell/input.rs`, `src/tui/guarded_fs.rs`, `src/tui/tests.rs` |
 | Task output and transcript previews | `src/tui/tasks.rs`, `src/tui/tasks/output_entries.rs`, `src/tui/tasks/output_preview.rs`, `src/tui/tasks/transcript_reader.rs`, `src/tui/tasks/transcript_replay.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
-| Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |
-| Model labels and quotas | `src/tui/model_labels.rs`, `src/rate_limits.rs`, `src/antigravity_limits.rs`, `src/tui/harness_limits.rs`, `src/tui/harness_limits/antigravity.rs`, `src/tui/limit_forecast.rs`, `src/tui/usage_limit_estimates.rs` |
+| Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`, including `src/tui/task_cost/opencode.rs`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |
+| Model labels and quotas | `src/tui/model_labels.rs`, `src/rate_limits.rs`, `src/antigravity_limits.rs`, `src/opencode_limits.rs`, `src/tui/harness_limits/opencode.rs`, `src/tui/harness_limits.rs`, `src/tui/harness_limits/antigravity.rs`, `src/tui/limit_forecast.rs`, `src/tui/usage_limit_estimates.rs` |
 | Terminal input and redraw | `src/tui/terminal.rs`, `src/tui/shell/input.rs`, `src/tui/clipboard.rs`, `src/tui/runtime/redraw_recovery.rs` |
 | Crash reporting and diagnostics | `src/crash.rs`, `src/crash/`, `src/doctor.rs`, `src/codex_trust.rs`, `src/command_display.rs`, `src/labels.rs` |
 | Process, HTTP, redaction, and path safety | `src/bounded_process.rs`, `src/bounded_http.rs`, `src/log_redaction.rs`, `src/path_containment.rs` |
@@ -75,15 +79,16 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
 - Keep pre-removal OpenCode records (tasks or launch manifests without `acp_backed`, interactive chats without the `acp` marker) untouched and excluded as unsupported; keep rejecting retired Claude records.
-- Do not add dangerous harness permission bypasses by default. Repository-local trust gates remain explicit. OpenCode writable runs require repository trust; Full Access requires separate explicit profile trust; read-only OpenCode runs must validate the managed `forgra-readonly` agent and capture incomplete permission or trust failures before submission.
+- Do not add dangerous harness permission bypasses by default. Require explicit [repository trust](docs/cli.md#trust-and-connectors) for dangerous Codex profiles and custom Jira origins. Never transfer grants through global defaults. OpenCode writable runs require repository trust; Full Access requires separate explicit profile trust; read-only OpenCode runs must validate the managed `forgra-readonly` agent and capture incomplete permission or trust failures before submission.
 - Do not require live harness or service credentials in automated tests. Use deterministic fake adapters and APIs. For a Codex-only regression, confirm real credentialed behavior first, then encode it in fakes.
 - Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
 - Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.
+- Check [checkout admission](docs/worktrees.md#checkout-delivery-coordination) against direct dependencies and recorded serial predecessors. Ignore self and unrelated owners. Validate diagnostic exceptions on resume as well as launch.
 - Keep queue delivery conservative: clean target, remote synchronization, isolated rehearsal, conflict handling, configured tests, path-scope validation, then destination-specific commit or publication.
 - Keep `--jobs` at `1` by default and higher values opt-in. The runner executes graph steps sequentially. TUI and automation concurrency limits govern separate tasks.
 - Publish only current projection generations. Preserve the last good snapshot on refresh failure. Coalesce pending workspace layout and usage-limit writes independently, surface failures and drain the writer before releasing ownership.
 - Keep the TUI scheduler bounded and serial semantics exclusive. Closing an active-task tab detaches the view; interrupting live sessions or killing processes requires confirmation.
-- Keep Ask continuations read-only and separate from the original workflow. An accepted correction belongs to the current chat turn. Never resend uncertain input automatically. Start queued replies only after durable success of the preceding turn.
+- Keep Ask continuations read-only and separate from the original workflow, including Plan mode. [Implementation](docs/tui.md#reviewing-an-interactive-plan) from Ask opens a separate Default chat or imports the proposal into a new workflow task. Preserve the Ask execution and its usage. An accepted correction belongs to the current chat turn. Never resend uncertain input automatically. Start queued replies only after durable success of the preceding turn.
 - Set Codex effort on every turn in both `effort` and `collaborationMode.settings.reasoning_effort`. Keep requested and confirmed effort separate. Thread defaults cannot confirm a turn.
 - TUI repainting and ordinary typing must never perform synchronous filesystem or disk I/O on the UI thread. Render exclusively from in-memory state. Both paths may enqueue nonblocking background work and must never wait for disk-backed results.
 - Apply this to every view, dialog and pane, including frame preparation, layout, animation, resize and recovery repaint. Forbid direct and indirect reads, writes, metadata and existence checks, directory enumeration, canonicalization, persistence and disk-dependent Git operations. Show cached data or loading state and repaint on worker publication. Explicit actions and independent workers may access disk outside these paths. Preserve durable writes and recovery. See [TUI rules and known gaps](docs/tui.md#disk-free-repainting-and-typing).

@@ -16,6 +16,8 @@ cargo nextest run --features tui-harness-tests --lib ordinary_character_input_an
 
 With `cfg(all(test, feature = "tui-harness-tests"))`, the [TUI filesystem alias](../src/tui/mod.rs) uses [guarded_fs](../src/tui/guarded_fs.rs). Its thread-local flag makes `check()` panic until guard drop. It wraps `read`, `read_to_string`, `read_dir`, `metadata`, `symlink_metadata`, `canonicalize`, `create_dir_all` and `write`. Explicit checks also cover selected artifact JSON reads, atomic persistence, store discovery, launch manifest reads, output file probes and Git command construction.
 
+For [task output](../src/tui/tasks.rs), install the runtime channel (`runtime_tx`) as the event loop does. Exercise entry loading, live output, saved transcript tabs, preview and replay, folder and Copy availability, and Continue on an earlier Ask execution. Without a channel, synchronous fallbacks can check paths, compute signatures or read files. A failure in that setup alone does not demonstrate production repaint I/O. Trace explicit clicks separately from rendering the controls.
+
 Other re-exports such as `File::open`, direct standard library calls, path methods such as `is_file()`, third-party code and OS calls can bypass the guard. Workers have independent thread state. Review the call chain, instrument uncovered boundaries in future fixes and check for waits on channels, locks or worker joins. The guard cannot detect a wait for another thread's disk access.
 
 ## Optional Windows tracing

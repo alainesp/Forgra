@@ -92,6 +92,33 @@ struct ActiveSemanticTranscriptViewport {
     header_lines: Vec<(usize, FoldId)>,
 }
 
+fn folder_preview(
+    app: &TuiApp,
+    run: Option<&RecentTask>,
+    key: &str,
+    label: &str,
+    width: u16,
+) -> Text<'static> {
+    let mut blocks = Vec::new();
+    if let Some(run) = run
+        && let Some(sequence) = key.strip_prefix("exec:").and_then(|s| s.parse().ok())
+        && let Some(execution) = run.metadata.execution(sequence)
+    {
+        blocks.extend(review_effort_details(execution));
+        blocks.extend(execution_cost_details(app, run, execution));
+        let details = model_execution::selection_details(&run.metadata, execution);
+        if !details.is_empty() {
+            blocks.push(details);
+        }
+    }
+    blocks.push(format!(
+        "Select a file under {}.",
+        sanitize_plain_text(label)
+    ));
+    let text = model_execution::ascii(&blocks.join("\n\n"), app.icon_mode);
+    super::shared::soft_wrap_text(&Text::from(text), width.max(1))
+}
+
 pub(super) fn review_effort_details(
     execution: &crate::artifacts::StepExecutionRecord,
 ) -> Option<String> {
@@ -1742,19 +1769,16 @@ impl TuiApp {
                 }
             }
             (TaskOutputEntry::Folder { label, key, .. }, _) => {
-                let mut text = format!("Select a file under {}.", sanitize_plain_text(label));
-                if let Some(run) = run
-                    && let Some(sequence) = key.strip_prefix("exec:").and_then(|s| s.parse().ok())
-                    && let Some(execution) = run.metadata.execution(sequence)
-                {
-                    if let Some(details) = execution_cost_details(self, run, execution) {
-                        text = format!("{details}\n\n{text}");
-                    }
-                    if let Some(details) = review_effort_details(execution) {
-                        text = format!("{details}\n{text}");
-                    }
+                let text = folder_preview(self, run, key, label, inner.width);
+                let scroll =
+                    content_scroll.min(text.lines.len().saturating_sub(inner.height as usize));
+                if scroll != content_scroll {
+                    self.set_task_output_content_scroll_for_tab(tab_id, scroll);
                 }
-                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+                frame.render_widget(
+                    artifact_preview_viewport_text(&text, scroll, inner.height),
+                    inner,
+                );
             }
             (TaskOutputEntry::LiveTranscript { .. }, Some(task_key)) => {
                 if let Some(part) = self
@@ -3171,7 +3195,15 @@ impl TuiApp {
             return Some(self.task_artifact_preview(tab_id, &path, area).line_count);
         }
         match entry {
-            TaskOutputEntry::Folder { .. } => Some(1),
+            TaskOutputEntry::Folder { key, label, .. } => {
+                let area = self.task_output_content_area_for_tab(tab_id)?;
+                let run = state.task_id.and_then(|id| self.recent_task(id));
+                Some(
+                    folder_preview(self, run, key, label, area.width)
+                        .lines
+                        .len(),
+                )
+            }
             TaskOutputEntry::History => {
                 let area = self.task_output_content_area_for_tab(tab_id)?;
                 let task_id = state.task_id?;

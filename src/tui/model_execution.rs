@@ -389,7 +389,7 @@ fn rank(level: &str) -> Option<usize> {
     .position(|v| same(v, level))
 }
 fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
-    let mut changes = vec![];
+    let mut groups = [Vec::new(), Vec::new()];
     let old = requested(&prev.selection);
     let new = requested(&r.selection);
     let mut before = confirmed(prev);
@@ -410,26 +410,31 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
         },
     };
     for i in 0..3 {
-        let (a, b, suffix) = match (&before[i], &after[i]) {
-            (Some(a), Some(b)) => (a, b, ""),
-            _ => (&old[i], &new[i], " (request only)"),
+        let (a, b, group) = match (&before[i], &after[i]) {
+            (Some(a), Some(b)) => (a, b, 0),
+            _ => (&old[i], &new[i], 1),
         };
         let unchanged = if i == 1 { model_same } else { same(a, b) };
         if unchanged {
             continue;
         }
         let change = match i {
-            0 => "Provider changed",
-            1 => "Model changed",
+            0 => "provider",
+            1 => "model",
             _ => match (rank(a), rank(b)) {
-                (Some(x), Some(y)) if y > x => "Effort ↑",
-                (Some(x), Some(y)) if y < x => "Effort ↓",
-                _ => "Effort changed",
+                (Some(x), Some(y)) if y > x => "effort ↑",
+                (Some(x), Some(y)) if y < x => "effort ↓",
+                _ => "effort",
             },
         };
-        changes.push(format!("{change}{suffix}"));
+        groups[group].push(change);
     }
-    changes
+    ["Changed", "Request changed"]
+        .into_iter()
+        .zip(groups)
+        .filter(|(_, fields)| !fields.is_empty())
+        .map(|(label, fields)| format!("{label}: {}", fields.join(", ")))
+        .collect()
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryColumn {
@@ -519,8 +524,14 @@ pub(super) fn history_columns(rows: &[HistoryRow]) -> Vec<HistoryColumn> {
         HistoryColumn::Tokens,
         HistoryColumn::Model,
         HistoryColumn::Confirmed,
-        HistoryColumn::Notes,
     ]);
+    if rows
+        .iter()
+        .flat_map(|row| &row.settings)
+        .any(|setting| !setting.notes.is_empty())
+    {
+        columns.push(HistoryColumn::Notes);
+    }
     columns
 }
 
@@ -534,55 +545,105 @@ fn actual_model(r: &ModelRequest) -> Option<&str> {
         .filter(|v| !v.trim().is_empty())
 }
 
-fn selection_notes(r: &ModelRequest, full: bool) -> Vec<String> {
-    let s = &r.selection;
-    let mut notes = Vec::new();
-    if s.manual {
-        notes.push(if full {
-            "Manually selected".into()
-        } else {
-            "Manual".into()
-        });
-    }
-    if let Some(d) = s.difficulty {
-        notes.push(format!("{d:?} difficulty"));
-    } else if s.plan.is_some() && !s.manual {
-        notes.push("Difficulty unavailable".into());
-    }
-    if let Some(f) = &s.fallback {
-        notes.push(if full {
-            f.clone()
-        } else {
-            format!("Fallback: {f}")
-        });
-    }
-    for (field, source) in [
-        ("Provider", s.provider_origin),
-        ("Model", s.model_origin),
-        ("Effort", s.effort_origin),
-    ] {
-        if full || !matches!(source, SelectionOrigin::Profile) {
-            notes.push(format!("{field}: {}", origin(source)));
+fn fallbacks(r: &ModelRequest) -> impl Iterator<Item = &str> {
+    [
+        r.selection.fallback.as_deref(),
+        r.evidence.as_ref().and_then(|e| e.fallback.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|reason| !reason.trim().is_empty())
+}
+
+fn repair_note(reason: &str) -> String {
+    let reason = match reason {
+        "Manual" | "Pinned" => "manual effort",
+        "Original" => "original effort",
+        "Persistent High" => "repeated High finding",
+        "Baseline" => "below escalation threshold",
+        "Every repair" => "every repair",
+        other => {
+            if let Some((count, severity @ ("High" | "High or Medium"))) = other.split_once(' ')
+                && let Ok(n) = count.parse::<usize>()
+            {
+                return format!("Review repair ({n} {severity} findings)");
+            }
+            return "Review repair".into();
+        }
+    };
+    format!("Review repair ({reason})")
+}
+
+pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
+    let mut selections = Vec::new();
+    let mut classification = false;
+    for r in requests(meta, e) {
+        if auxiliary(e, r) {
+            classification = true;
+            continue;
+        }
+        let s = &r.selection;
+        let [provider, _, effort] = requested(s);
+        let mut lines = vec![
+            format!("Provider: {provider} ({})", origin(s.provider_origin)),
+            format!(
+                "Model: {} ({})",
+                s.model.as_deref().unwrap_or("Automatic"),
+                origin(s.model_origin)
+            ),
+            format!("Effort: {effort} ({})", origin(s.effort_origin)),
+        ];
+        if s.manual {
+            lines.push("Manually selected".into());
+        }
+        if let Some(plan) = s.plan {
+            lines.push(format!("Plan execution {plan}"));
+        }
+        if let Some(d) = s.difficulty {
+            lines.push(format!("Difficulty: {d:?}"));
+        } else if s.plan.is_some() && !s.manual {
+            lines.push("Difficulty unavailable".into());
+        }
+        for reason in fallbacks(r) {
+            let line = format!("Fallback: {reason}");
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        if let Some(d) = &s.rework {
+            lines.push(adjustment(d));
+        }
+        let detail = lines.join("\n");
+        if !selections.contains(&detail) {
+            selections.push(detail);
         }
     }
-    if let Some(plan) = s.plan {
-        notes.push(if full {
-            format!("Plan execution {plan}")
-        } else {
-            format!("Plan #{plan}")
-        });
+    let mut blocks: Vec<_> = selections
+        .into_iter()
+        .enumerate()
+        .map(|(i, selection)| format!("Selection {}\n{selection}", i + 1))
+        .collect();
+    let classifications = e
+        .transcripts
+        .iter()
+        .filter_map(|t| match t.request {
+            TranscriptRequest::Classification { invocation } => Some(invocation),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        .max(usize::from(classification));
+    let explains = e
+        .transcripts
+        .iter()
+        .filter(|t| matches!(t.request, TranscriptRequest::Explain { .. }))
+        .count();
+    for (label, count) in [("Classification", classifications), ("Explain", explains)] {
+        if count > 0 {
+            blocks.push(format!("{label}: {count}"));
+        }
     }
-    if let Some(d) = &s.rework {
-        notes.push(if full {
-            adjustment(d)
-        } else {
-            format!("{} · {}", d.mode.label(), d.reason)
-        });
-    }
-    if let Some(f) = r.evidence.as_ref().and_then(|e| e.fallback.as_ref()) {
-        notes.push(format!("Fallback: {f}"));
-    }
-    notes
+    blocks.join("\n\n")
 }
 
 fn transition(want: String, got: Option<&str>) -> String {
@@ -672,21 +733,9 @@ fn history_rows(
                 title(&e.step_id)
             };
             let mut settings = Vec::new();
-            let mut classifications: std::collections::BTreeSet<_> = e
-                .transcripts
-                .iter()
-                .filter_map(|t| match t.request {
-                    TranscriptRequest::Classification { invocation } => Some(invocation),
-                    _ => None,
-                })
-                .collect();
-            for r in requests(meta, e) {
-                if auxiliary(e, r) {
-                    if classifications.is_empty() {
-                        classifications.insert(r.index);
-                    }
-                    continue;
-                }
+            let mut final_index = 0;
+            let mut fallback_flags = Vec::new();
+            for r in requests(meta, e).filter(|r| !auxiliary(e, r)) {
                 let s = &r.selection;
                 let [provider, _, effort] = requested(s);
                 let [actual_provider, _, reported] = confirmed(r);
@@ -724,15 +773,43 @@ fn history_rows(
                     ]
                     .join(" / "),
                     confirmed: confirmation.into(),
-                    notes: selection_notes(r, full).join(" · "),
                     ..Default::default()
                 };
-                if !settings.contains(&cells) {
-                    settings.push(cells);
+                final_index = settings
+                    .iter()
+                    .position(|setting| setting == &cells)
+                    .unwrap_or_else(|| {
+                        settings.push(cells);
+                        fallback_flags.push([false; 3]);
+                        settings.len() - 1
+                    });
+                for reason in fallbacks(r) {
+                    let lower = reason.to_ascii_lowercase();
+                    let index = if lower.contains("effort") {
+                        1
+                    } else if lower.contains("model") {
+                        0
+                    } else {
+                        2
+                    };
+                    fallback_flags[final_index][index] = true;
                 }
             }
-            let mut notes = vec![];
+            for (setting, flags) in settings.iter_mut().zip(fallback_flags) {
+                setting.notes = ["Model fallback", "Effort fallback", "Fallback"]
+                    .into_iter()
+                    .zip(flags)
+                    .filter_map(|(label, present)| present.then_some(label))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+            }
             let main_request = main(meta, e);
+            let mut notes: Vec<_> = main_request
+                .and_then(|r| r.selection.rework.as_ref())
+                .or(e.review_effort.as_ref())
+                .map(|decision| repair_note(&decision.reason))
+                .into_iter()
+                .collect();
             let outcome = if let Some(r) = main_request {
                 if let Some(prev) = meta
                     .step_executions
@@ -752,22 +829,6 @@ fn history_rows(
                 });
                 e.outcome.map_or_else(|| "—".into(), |v| format!("{v:?}"))
             };
-            let explains = e
-                .transcripts
-                .iter()
-                .filter(|t| matches!(t.request, TranscriptRequest::Explain { .. }))
-                .count();
-            for (count, label) in [
-                (classifications.len(), "classification"),
-                (explains, "explain"),
-            ] {
-                if count > 0 {
-                    notes.push(format!(
-                        "{count} {label}{}",
-                        if count == 1 { "" } else { "s" }
-                    ));
-                }
-            }
             let first = &mut settings[0];
             let count = attempt_counts.get(e.step_id.as_str()).copied().unwrap_or(1);
             first.step = if count > 1 || e.attempt != 1 {
@@ -793,11 +854,12 @@ fn history_rows(
             } else {
                 "—".into()
             };
+            let target = &mut settings[final_index];
             for note in notes {
-                if !first.notes.is_empty() {
-                    first.notes.push_str(" · ");
+                if !target.notes.is_empty() {
+                    target.notes.push_str(" · ");
                 }
-                first.notes.push_str(&note);
+                target.notes.push_str(&note);
             }
             HistoryRow {
                 sequence: e.sequence,
@@ -854,4 +916,20 @@ fn format_history(rows: Vec<HistoryRow>) -> String {
         result.push_str(&format!("\n| {} |", cells.join(" | ")));
     }
     result
+}
+
+#[test]
+fn history_review_repair_notes() {
+    for (reason, label) in [
+        ("Manual", "manual effort"),
+        ("Pinned", "manual effort"),
+        ("Original", "original effort"),
+        ("Baseline", "below escalation threshold"),
+        ("Persistent High", "repeated High finding"),
+        ("2 High", "2 High findings"),
+        ("5 High or Medium", "5 High or Medium findings"),
+    ] {
+        assert_eq!(repair_note(reason), format!("Review repair ({label})"));
+    }
+    assert_eq!(repair_note("other"), "Review repair");
 }

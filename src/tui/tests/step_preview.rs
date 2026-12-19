@@ -1392,7 +1392,7 @@ fn execution_history_dialog_right_click_copies_scrolled_selection() {
     let copied = take_test_clipboard_text().expect("copied execution history");
     assert!(
         copied.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
         ),
         "{copied}"
     );
@@ -1424,10 +1424,10 @@ fn step_history_handles_missing_results_and_attempts() {
             let copied = take_test_clipboard_text().unwrap();
             if recorded {
                 assert!(copied.starts_with(
-                    "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+                    "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
                 ));
                 let row = copied.lines().nth(2).unwrap();
-                assert!(row.ends_with(" | — | — | — | — | — |  |"), "{copied}");
+                assert!(row.ends_with(" | — | — | — | — | — |"), "{copied}");
                 assert!(copied.contains(" |\n\nResult unavailable."));
             } else {
                 assert!(copied.starts_with("Result unavailable."));
@@ -1573,11 +1573,11 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 "{table}"
             );
             if step == "implement" {
-                assert!(table.contains("Repeated High finding"));
+                assert!(table.contains("Review repair (repeated High finding)"));
             }
-            assert!(table.contains("gpt-6.3-astra") && table.contains("Manually selected"));
+            assert!(table.contains("gpt-6.3-astra") && !table.contains("Manually selected"));
             assert!(
-                table.contains("Low (req)") && table.contains("request only"),
+                table.contains("Low (req)") && table.contains("Request changed:"),
                 "{table}"
             );
             assert!(!body.starts_with('\n') && body.contains(expected), "{body}");
@@ -1687,7 +1687,7 @@ fn ask_completion_preview_cold_warm_copy_and_history_without_io() {
             assert!(
                 rows[2].settings[0]
                     .notes
-                    .contains("Effort ↑ (request only)")
+                    .contains("Request changed: effort ↑")
             );
         }
     }
@@ -1745,9 +1745,9 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
         assert!(copied.contains("gpt-6.3-astra"));
         assert!(copied.contains("\n| Plan #2"));
         assert!(copied.starts_with(
-            "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+            "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
         ));
-        assert!(copied.contains("Inherited from profile"));
+        assert!(!copied.contains("Inherited from profile"));
         assert!(!copied.contains("Backend") && !copied.contains("Thread default"));
         let copy = task_output_action_hit(&app, TaskOutputAction::CopySelectedArtifactFile);
         assert!(copy.enabled);
@@ -1953,7 +1953,7 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     );
     let rows = model_execution::history(&run.metadata, false);
     assert_eq!(rows[0].settings.len(), 1);
-    assert!(rows[0].settings[0].notes.contains("1 classification"));
+    assert!(model_execution::selection_details(&run.metadata, plan).contains("Classification: 1"));
     assert_eq!(rows[1].settings[0].confirmed, "No");
     assert_eq!(
         model_execution::main(&run.metadata, &run.metadata.step_executions[1])
@@ -1969,7 +1969,7 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     app.activate_task_output_index(tab, 0);
     app.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
-    assert!(copied.contains("1 classification"));
+    assert!(!copied.contains("1 classification"));
     assert!(copied.contains("Conflict resolution"));
     assert!(!copied.contains("Conflict resolution #1"));
     assert!(!copied.contains("Model details"));
@@ -2074,23 +2074,18 @@ fn history_notes_count_auxiliary_classifications_and_explains() {
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(
-        rows[0].settings[0]
-            .notes
-            .contains("1 classification · 5 explains")
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1\n\nExplain: 5")
     );
     let markdown = model_execution::history_markdown(meta);
-    assert!(
-        markdown.contains("1 classification · 5 explains"),
-        "{markdown}"
-    );
+    assert!(!markdown.contains("Notes"), "{markdown}");
     meta.step_executions[0].requests[1].status = HarnessInvocationStatus::Running;
     meta.step_executions[0].transcripts[0].status = TranscriptStatus::Interrupted;
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(
-        rows[0].settings[0]
-            .notes
-            .contains("1 classification · 5 explains")
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1\n\nExplain: 5")
     );
 }
 
@@ -2146,7 +2141,8 @@ fn classifier_repair_history_counts_one_classification() {
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(
-        rows[0].settings[0].notes.contains("1 classification"),
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1"),
         "{}",
         rows[0].settings[0].notes
     );
@@ -2155,7 +2151,8 @@ fn classifier_repair_history_counts_one_classification() {
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(
-        rows[0].settings[0].notes.contains("1 classification"),
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1"),
         "{}",
         rows[0].settings[0].notes
     );
@@ -2581,8 +2578,8 @@ fn history_attempt_settings_evidence_and_markdown() {
     let md = model_execution::history_markdown(&run.metadata);
     assert_eq!(md.lines().count(), 3);
     assert!(md.contains("No<br>Yes<br>Yes<br>Pending"));
-    assert!(md.contains("gpt-6.3-astra → gpt-5"));
-    assert!(md.contains("a\\|b<br>&lt;c&gt;"));
+    assert!(md.contains("<br>Fallback"));
+    assert!(!md.contains("&lt;c&gt;"));
     assert!(!md.contains("thread-model") && !md.contains("openai"));
 }
 
@@ -2753,9 +2750,11 @@ fn history_attempt_usage_reconciles_and_keeps_numbering_and_markdown() {
     .unwrap();
     assert_eq!(history.rows[0].settings[0].step, "Plan #1");
     assert_eq!(history.rows[1].settings[0].step, "Plan #2");
-    assert!(history.markdown.starts_with(
-        "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
-    ));
+    assert!(
+        history.markdown.starts_with(
+            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+        )
+    );
     assert!(history.markdown.contains("| Plan #1 |"));
     assert!(history.markdown.contains("1.2M"));
     app.open_task_tab(id);
@@ -2768,15 +2767,16 @@ fn history_attempt_usage_reconciles_and_keeps_numbering_and_markdown() {
         "Tokens in/out/cached",
         "Provider/Model/Effort",
         "Confirmed",
-        "Notes",
     ] {
         assert!(frame.contains(header), "missing {header}: {frame}");
     }
     app.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
-    assert!(copied.starts_with(
-        "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
-    ));
+    assert!(
+        copied.starts_with(
+            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+        )
+    );
     assert!(copied.contains("| Plan #1 |"));
     assert!(copied.contains("1.2M"));
     let first = first_execution_folder(&mut app, tab);
@@ -3180,14 +3180,14 @@ fn completed_history_omits_status_and_profile_while_keeping_context() {
             "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
         ));
         assert!(!table.contains("High profile") && !table.contains("| Profile |"));
-        assert!(table.contains("Manually selected"), "{table}");
-        assert!(table.contains("High difficulty"), "{table}");
-        assert!(table.contains("legacy fallback"), "{table}");
+        assert!(!table.contains("Manually selected"), "{table}");
+        assert!(!table.contains("High difficulty"), "{table}");
+        assert!(!table.contains("legacy fallback"), "{table}");
         assert!(
-            table.contains("Provider: Inherited from profile"),
+            !table.contains("Provider: Inherited from profile"),
             "{table}"
         );
-        assert!(table.contains("Plan execution 2"), "{table}");
+        assert!(!table.contains("Plan execution 2"), "{table}");
         let narrow = render_to_text(&mut app, 32, 18);
         for label in [
             "Provider/Model/Effort:",
@@ -3226,7 +3226,7 @@ fn completed_history_omits_status_and_profile_while_keeping_context() {
         assert!(copied.starts_with(
             "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
         ));
-        assert!(copied.contains("Manually selected"), "{copied}");
+        assert!(!copied.contains("Manually selected"), "{copied}");
     }
 }
 
@@ -3254,7 +3254,7 @@ fn history_status_column_follows_attempt_outcomes_per_step_and_artifacts() {
     assert_eq!(history.rows[0].status, "Failed");
     assert_eq!(history.rows[1].status, "Completed");
     assert!(history.markdown.starts_with(
-        "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+        "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
     ));
     let id = run.metadata.id;
     let mut artifacts = test_app(root.clone());
@@ -3265,7 +3265,7 @@ fn history_status_column_follows_attempt_outcomes_per_step_and_artifacts() {
     artifacts.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
     assert!(copied.starts_with(
-        "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+        "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
     ));
     assert!(copied.contains("| Failed |"), "{copied}");
     assert!(copied.contains("| Completed |"), "{copied}");
@@ -3280,9 +3280,11 @@ fn history_status_column_follows_attempt_outcomes_per_step_and_artifacts() {
     review.metadata.step_executions[0].requests.push(request);
     let history = model_execution::StepHistory::capture(&review.metadata, "review").unwrap();
     assert_eq!(history.rows[0].status, "Completed");
-    assert!(history.markdown.starts_with(
-        "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
-    ));
+    assert!(
+        history.markdown.starts_with(
+            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+        )
+    );
 }
 
 #[test]
@@ -4241,5 +4243,84 @@ fn review_invalid_or_unavailable_preview_keeps_neutral_title() {
     assert!(
         !body.contains("Review passed") && !body.contains("Review found blocking issues"),
         "{body}"
+    );
+}
+
+#[test]
+fn execution_folder_selection_grouping_and_scroll_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let id = run.metadata.id;
+    let mut request = recorded_request();
+    request.selection.manual = true;
+    request.selection.fallback = Some("Preferred model unavailable".into());
+    request.evidence.as_mut().unwrap().fallback = request.selection.fallback.clone();
+    for index in 1..=8 {
+        request.index = index;
+        if index > 2 {
+            request.evidence.as_mut().unwrap().fallback = Some(format!(
+                "Preferred effort unavailable for selection {index}"
+            ));
+        }
+        run.metadata.step_executions[0]
+            .requests
+            .push(request.clone());
+    }
+    let details =
+        model_execution::selection_details(&run.metadata, &run.metadata.step_executions[0]);
+    assert_eq!(details.matches("Manually selected").count(), 7);
+    assert!(details.contains("Preferred effort unavailable for selection 8"));
+    let rows = model_execution::history(&run.metadata, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert_eq!(
+        rows[0].settings[0].notes,
+        "Model fallback · Effort fallback"
+    );
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    let first = first_execution_folder(&mut app, tab);
+    app.activate_task_output_index(tab, first);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for width in [100, 180] {
+        render_to_text(&mut app, width, 24);
+        app.scroll_task_output_content_by_id(tab, 1, 10000);
+        let frame = render_to_text(&mut app, width, 24);
+        assert!(history_view(&app).content_scroll > 0, "{frame}");
+        assert!(frame.contains("Select a file"), "{frame}");
+        assert!(!task_output_action_hit(&app, TaskOutputAction::CopySelectedArtifactFile).enabled);
+    }
+}
+
+#[test]
+fn history_groups_changes_by_evidence_on_final_setting() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    meta.step_executions[0].requests.push(recorded_request());
+    let owner = meta.record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+    let mut request = recorded_request();
+    request.owner = owner;
+    meta.step_executions[1].requests.push(request.clone());
+    request.index = 2;
+    request.selection.effort = Some("low".into());
+    let evidence = request.evidence.as_mut().unwrap();
+    evidence.model_id = Some("gpt-5".into());
+    evidence.effort = None;
+    meta.step_executions[1].requests.push(request.clone());
+    let rows = model_execution::history(meta, false);
+    assert!(rows[1].settings[0].notes.is_empty());
+    assert_eq!(
+        rows[1].settings[1].notes,
+        "Changed: model · Request changed: effort ↓"
+    );
+    request.evidence.as_mut().unwrap().effort = Some("high".into());
+    meta.step_executions[1].requests[1] = request;
+    assert_eq!(
+        model_execution::history(meta, true)[1].settings[1].notes,
+        "Changed: model, effort ↑"
     );
 }

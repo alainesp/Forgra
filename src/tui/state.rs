@@ -519,6 +519,7 @@ pub(super) struct UserQuestionDraftState {
     // Logical line and character, independent of the last rendered width.
     pub(super) question_position: (usize, usize),
     pub(super) editing_notes: bool,
+    pub(super) details_expanded: bool,
     pub(super) notes: DialogTextEditState,
     pub(super) review: Option<ReviewDraft>,
 }
@@ -595,6 +596,7 @@ impl UserQuestionDraftState {
             question_position: (0, 0),
             acp_request: None,
             editing_notes: false,
+            details_expanded: false,
             notes: DialogTextEditState::new(),
             review: None,
         }
@@ -606,15 +608,21 @@ pub(super) struct UserQuestionUiState {
     pub(super) key: UserQuestionKey,
     pub(super) question_row_starts: Vec<(usize, usize)>,
     pub(super) initial_selected_option: usize,
+    pub(super) permission_title: Option<String>,
     pub(super) draft: UserQuestionDraftState,
 }
 
 impl UserQuestionUiState {
-    pub(super) fn new(key: UserQuestionKey, draft: UserQuestionDraftState) -> Self {
+    pub(super) fn new(
+        key: UserQuestionKey,
+        draft: UserQuestionDraftState,
+        permission_title: Option<String>,
+    ) -> Self {
         Self {
             key,
             question_row_starts: Vec::new(),
             initial_selected_option: draft.selected_option,
+            permission_title,
             draft,
         }
     }

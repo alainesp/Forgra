@@ -950,6 +950,10 @@ impl TuiApp {
                         return Ok(Some(false));
                     }
                 }
+                if self.handle_user_question_details_mouse_down(column, row) {
+                    self.sync_modal_dialog_reveal_override();
+                    return Ok(Some(false));
+                }
                 if self.plan_dialog_mouse(false, column, row, None)
                     || self.handle_review_checkbox_mouse_down(column, row)
                     || self.handle_dialog_body_selection_mouse_down(column, row)

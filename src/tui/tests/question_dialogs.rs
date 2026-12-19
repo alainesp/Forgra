@@ -1494,3 +1494,479 @@ fn explain_chat_repeated_questions_replace_identity() {
         }
     }
 }
+
+#[test]
+fn acp_permission_dialog_shows_title_and_expands_json_for_both_providers() {
+    for (heading, child) in [
+        ("OpenCode child build requests permission", true),
+        ("Antigravity requests permission", false),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let raw = serde_json::to_string_pretty(&json!({
+            "title": "Run the focused tests",
+            "kind": "execute",
+            "rawInput": {"command": "cargo test --lib"},
+        }))
+        .unwrap();
+        let prompt = format!("{heading}\n{raw}");
+        let (_task_key, token, mut answers) = show_live_acp_question(
+            &mut app,
+            HarnessQuestionKind::AcpPermission,
+            &prompt,
+            &["Allow once", "Deny"],
+        );
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains(heading), "{text}");
+        assert!(text.contains("Run the focused tests"), "{text}");
+        assert!(!text.contains("rawInput"), "{text}");
+        assert!(text.contains("[ D Details ]"), "{text}");
+        assert!(!text.contains(&token), "{text}");
+        if child {
+            assert!(text.contains("child build"), "{text}");
+        }
+        assert!(app.layout.details_toggle_hit.is_some());
+        assert_eq!(
+            app.layout
+                .user_question_option_hits
+                .iter()
+                .map(|hit| hit.option_index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains("Run the focused tests"), "{text}");
+        assert!(text.contains("Details"), "{text}");
+        assert!(text.contains("rawInput"), "{text}");
+        assert!(text.contains("cargo test --lib"), "{text}");
+        assert!(text.contains("[ D Hide ]"), "{text}");
+        assert!(
+            text.contains("1. Allow once") && text.contains("2. Deny"),
+            "{text}"
+        );
+        assert!(!text.contains(&token), "{text}");
+        assert_eq!(render_to_text(&mut app, 100, 30), text);
+        assert!(answers.try_recv().is_err());
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(!text.contains("rawInput"), "{text}");
+        assert!(text.contains("[ D Details ]"), "{text}");
+        assert!(answers.try_recv().is_err());
+    }
+}
+
+#[test]
+fn acp_permission_without_usable_title_keeps_json_body_and_hides_toggle() {
+    for body in [
+        "{\"kind\":\"execute\"}",
+        "{\"title\":\"   \"}",
+        "{\"title\":42}",
+        "[]",
+        "not json",
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let prompt = format!("Antigravity requests permission\n{body}");
+        show_live_acp_question(
+            &mut app,
+            HarnessQuestionKind::AcpPermission,
+            &prompt,
+            &["Allow once", "Deny"],
+        );
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains(body), "{text}");
+        assert!(!text.contains("[ D Details ]"), "{text}");
+        assert!(app.layout.details_toggle_hit.is_none());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains(body), "{text}");
+        assert!(!text.contains("[ D Hide ]"), "{text}");
+        assert!(app.layout.details_toggle_hit.is_none());
+    }
+}
+
+#[test]
+fn acp_permission_details_toggle_mouse_notes_and_pending_lock() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let raw = serde_json::to_string_pretty(&json!({
+        "title": "Inspect command",
+        "rawInput": {"command": "cargo test"},
+    }))
+    .unwrap();
+    let prompt = format!("OpenCode requests permission\n{raw}");
+    let (_task_key, _token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpPermission,
+        &prompt,
+        &["Allow once", "None of the above"],
+    );
+    render_to_text(&mut app, 100, 30);
+    let toggle = app.layout.details_toggle_hit.as_ref().unwrap().area;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), toggle.x, toggle.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.user_question_state.as_ref().unwrap().details_expanded);
+    assert_eq!(app.user_question_state.as_ref().unwrap().selected_option, 0);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .notes
+            .text
+            .is_empty()
+    );
+    assert!(app.pending_user_question_submission.is_none());
+    assert!(answers.try_recv().is_err());
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("rawInput") && text.contains("[ D Hide ]"),
+        "{text}"
+    );
+
+    let toggle = app.layout.details_toggle_hit.as_ref().unwrap().area;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), toggle.x, toggle.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_text(&mut app, 100, 30);
+    assert!(!app.user_question_state.as_ref().unwrap().details_expanded);
+    assert!(answers.try_recv().is_err());
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
+    for (ch, modifiers) in [('d', KeyModifiers::NONE), ('D', KeyModifiers::SHIFT)] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), modifiers),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    let state = app.user_question_state.as_ref().unwrap();
+    assert_eq!(state.notes.text, "dD");
+    assert!(!state.details_expanded);
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(!text.contains("rawInput"), "{text}");
+    assert!(answers.try_recv().is_err());
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!app.user_question_state.as_ref().unwrap().editing_notes);
+    render_to_text(&mut app, 100, 30);
+    let question = app.pending_user_question_dialog().unwrap();
+    app.pending_user_question_submission = Some(PendingUserQuestionSubmission {
+        question_id: None,
+        key: question.key.clone(),
+        acp_request_token: question.acp_request_token().map(str::to_owned),
+        selected_option: 0,
+        deadline: Instant::now() + Duration::from_secs(5),
+    });
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!app.user_question_state.as_ref().unwrap().details_expanded);
+    let toggle = app.layout.details_toggle_hit.as_ref().unwrap().area;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), toggle.x, toggle.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(!app.user_question_state.as_ref().unwrap().details_expanded);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .notes
+            .text
+            .eq("dD")
+    );
+    assert!(answers.try_recv().is_err());
+}
+
+#[test]
+fn acp_permission_details_toggle_preserves_selected_answer_and_token() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let raw = serde_json::to_string_pretty(&json!({
+        "title": "Write file",
+        "rawInput": {"path": "src/lib.rs"},
+    }))
+    .unwrap();
+    let prompt = format!("Antigravity requests permission\n{raw}");
+    let (_task_key, token, mut answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpPermission,
+        &prompt,
+        &["Allow once", "Deny"],
+    );
+    render_to_text(&mut app, 100, 30);
+    for code in [KeyCode::Char('d'), KeyCode::Down, KeyCode::Char('d')] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    assert_eq!(app.user_question_state.as_ref().unwrap().selected_option, 1);
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(!text.contains("rawInput"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 1);
+    assert_eq!(answer.answer["answer"], "Deny");
+    assert_eq!(answer.answer["acpRequest"], token);
+}
+
+#[test]
+fn acp_permission_expanded_details_scrolls_and_resets_collapse_and_resize() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let raw = serde_json::to_string_pretty(&json!({
+        "title": "Run long tool",
+        "kind": "execute",
+        "rawInput": {
+            "lines": (0..40).map(|index| format!("input-{index:02}")).collect::<Vec<_>>(),
+        },
+    }))
+    .unwrap();
+    let prompt = format!("OpenCode requests permission\n{raw}");
+    show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpPermission,
+        &prompt,
+        &["Allow once", "Deny"],
+    );
+    render_to_text(&mut app, 90, 16);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 90, 16);
+    assert!(text.contains("PgUp/PgDn"), "{text}");
+    assert!(text.contains("Details"), "{text}");
+    assert!(
+        text.contains("Allow once") && text.contains("Deny"),
+        "{text}"
+    );
+    assert!(!text.contains("input-39"), "{text}");
+    let hit = app.layout.approval_body_hit.as_ref().unwrap().clone();
+    assert!(hit.max_scroll > 0);
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::ScrollDown, hit.body_area.x, hit.body_area.y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_text(&mut app, 90, 16);
+    assert!(approval_body_scroll(&app) > 0);
+
+    let mut reached_end = false;
+    for _ in 0..10 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        let text = render_to_text(&mut app, 90, 16);
+        if text.contains("input-39") {
+            reached_end = true;
+            assert!(text.contains("Allow once"), "{text}");
+            break;
+        }
+    }
+    assert!(reached_end);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 90, 16);
+    assert!(!text.contains("input-39"), "{text}");
+    assert!(text.contains("[ D Details ]"), "{text}");
+    assert_eq!(approval_body_scroll(&app), 0);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 60, 12);
+    assert!(text.contains("PgUp/PgDn"), "{text}");
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Allow once"), "{text}");
+    if let Some(hit) = app.layout.approval_body_hit.as_ref() {
+        assert!(approval_body_scroll(&app) <= hit.max_scroll);
+    }
+}
+
+#[test]
+fn acp_permission_details_reset_only_when_request_replaced_or_dismissed() {
+    use crate::tui::tests::click_dashboard_resume;
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let raw = serde_json::to_string_pretty(&json!({
+        "title": "First permission",
+        "rawInput": {"command": "first"},
+    }))
+    .unwrap();
+    let prompt = format!("OpenCode requests permission\n{raw}");
+    let (task_key, _token, _answers) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::AcpPermission,
+        &prompt,
+        &["Allow once", "Deny"],
+    );
+    render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(render_to_text(&mut app, 100, 30).contains("first"));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.pending_user_question_dialog().is_none());
+    click_dashboard_resume(
+        &mut app,
+        TaskCardSelection::Active(task_key),
+        &app_tx,
+        &log_tx,
+    );
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("[ D Hide ]") && text.contains("first"),
+        "{text}"
+    );
+
+    let new_raw = serde_json::to_string_pretty(&json!({
+        "title": "Second permission",
+        "rawInput": {"command": "second"},
+    }))
+    .unwrap();
+    let mut replacement = format!("OpenCode requests permission\n{new_raw}");
+    crate::acp::tag_question_request(&mut replacement);
+    app.active_tasks
+        .get_mut(&task_key)
+        .unwrap()
+        .pending_live_question
+        .as_mut()
+        .unwrap()
+        .question = replacement;
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Second permission"), "{text}");
+    assert!(
+        !text.contains("second") && !text.contains("first"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ D Details ]") && !text.contains("[ D Hide ]"),
+        "{text}"
+    );
+    assert!(!app.user_question_state.as_ref().unwrap().details_expanded);
+}
+
+#[test]
+fn reopened_persisted_acp_permission_expands_title_details_without_migration() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan",
+        "ask",
+        "Old permission",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let path = pending_question_path(&run, "ask");
+    let mut saved: serde_json::Value = read_json(&path).unwrap();
+    let raw = serde_json::to_string_pretty(&json!({
+        "title": "Saved permission",
+        "kind": "execute",
+        "rawInput": {"command": "ls -la"},
+    }))
+    .unwrap();
+    saved["question_kind"] = json!(HarnessQuestionKind::AcpPermission);
+    saved["question"] = json!(format!("Antigravity requests permission\n{raw}"));
+    saved["options"] = json!([
+        {"label": "Allow once", "recommended": false},
+        {"label": "Deny", "recommended": false},
+    ]);
+    write_json(&path, &saved).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Antigravity requests permission"), "{text}");
+    assert!(text.contains("Saved permission"), "{text}");
+    assert!(text.contains("[ D Details ]"), "{text}");
+    assert!(!text.contains("rawInput"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("rawInput") && text.contains("ls -la"),
+        "{text}"
+    );
+    assert!(text.contains("[ D Hide ]"), "{text}");
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}

@@ -491,6 +491,8 @@ When the task card is visible, Forgra tries both sides, above and below, leaving
 
 When a question overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.
 
+ACP permission prompts for OpenCode and Antigravity show the request's `toolCall.title` as the dialog body when available instead of the raw JSON. The top-right `[ D Details ]` control, or `D` when the notes editor is not active, expands the redacted JSON inline below a muted **Details** heading and changes the control to `[ D Hide ]`; expanded content uses the dialog's normal Page Up, Page Down and mouse-wheel scrolling while the options stay fixed. Without a usable title the dialog shows the original JSON body and no Details toggle. New permission requests start collapsed; expansion is kept while the same pending request is dismissed and restored.
+
 When a confirmation shows the scroll hint, use Up, Down, Home, End or the mouse wheel to read the message. **Confirm** and **Cancel** stay fixed. Left and Right change focus, Enter activates the focused button and Esc cancels.
 
 When **Explain** is closed, press Esc once to hide a checkpoint, question or permission prompt, including while editing feedback or notes. The task keeps waiting. Starting the 400 ms delay before an answer is sent closes Explain and cancels generation. Esc during that delay cancels the submission. An answer already sent stays final. The next waiting prompt appears automatically.

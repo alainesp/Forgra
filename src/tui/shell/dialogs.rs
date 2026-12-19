@@ -46,6 +46,9 @@ const AUDIT_FINDINGS_DIALOG_MIN_WIDTH: u16 = 72;
 const AUDIT_FINDINGS_DIALOG_MAX_WIDTH: u16 = 124;
 const USER_QUESTION_DIALOG_MIN_WIDTH: u16 = 56;
 const USER_QUESTION_DIALOG_MAX_WIDTH: u16 = 120;
+const DETAILS_TOGGLE_COLLAPSED_LABEL: &str = "[ D Details ]";
+const DETAILS_TOGGLE_EXPANDED_LABEL: &str = "[ D Hide ]";
+const DETAILS_TOGGLE_RESERVED_WIDTH: u16 = 13;
 const RUN_LABEL_EDITOR_MIN_WIDTH: u16 = 36;
 const RUN_LABEL_EDITOR_MAX_WIDTH: u16 = 76;
 const RUN_LABEL_EDITOR_HEIGHT: u16 = 8;
@@ -3230,6 +3233,10 @@ mod tests {
                 ThemePalette::default(),
                 IconMode::Ascii,
                 None,
+                QuestionDetailsView {
+                    title: None,
+                    expanded: false,
+                },
             );
             (layout.popup.width, layout.popup.height)
         };
@@ -3691,6 +3698,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         return UserQuestionDialogHits {
             approval_buttons: approval.approval_buttons,
             approval_body: approval.approval_body,
+            details_toggle: None,
             option_hits: Vec::new(),
             cursor_target: approval.cursor_target,
         };
@@ -3712,6 +3720,21 @@ pub(in crate::tui) fn render_user_question_dialog(
         0
     };
 
+    let permission_title = state.as_deref().and_then(|s| s.permission_title.clone());
+    let details_available = permission_title.is_some();
+    let details_expanded =
+        details_available && state.as_deref().is_some_and(|s| s.details_expanded);
+    let panel_header_action = panel.as_ref().map_or(0, |p| {
+        let label = if p.loading() { "Explain" } else { p.action() };
+        let cost = p.cost().map_or(0, |s| UnicodeWidthStr::width(s) as u16 + 1);
+        label.len() as u16 + cost + if editing { 12 } else { 8 }
+    });
+    let details_header_action = if details_available {
+        DETAILS_TOGGLE_RESERVED_WIDTH
+    } else {
+        0
+    };
+    let header_gap = u16::from(panel_header_action > 0 && details_header_action > 0);
     let layout = ordinary_question_layout(
         area,
         question,
@@ -3719,16 +3742,18 @@ pub(in crate::tui) fn render_user_question_dialog(
             selected,
             editing,
             compact,
-            header_action: panel.as_ref().map_or(0, |p| {
-                let label = if p.loading() { "Explain" } else { p.action() };
-                let cost = p.cost().map_or(0, |s| UnicodeWidthStr::width(s) as u16 + 1);
-                label.len() as u16 + cost + if editing { 12 } else { 8 }
-            }),
+            header_action: panel_header_action
+                .saturating_add(details_header_action)
+                .saturating_add(header_gap),
             panel_rows: extra,
         },
         palette,
         icon_mode,
         anchor.as_ref(),
+        QuestionDetailsView {
+            title: permission_title.as_deref(),
+            expanded: details_expanded,
+        },
     );
     let popup = layout.popup;
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
@@ -3756,13 +3781,53 @@ pub(in crate::tui) fn render_user_question_dialog(
         return UserQuestionDialogHits::default();
     }
 
+    let action_right = popup.right().saturating_sub(2);
+    let header_start = popup
+        .x
+        .saturating_add(2 + UnicodeWidthStr::width(layout.title) as u16);
+    let details_toggle = if details_available {
+        let label = if details_expanded { "Hide" } else { "Details" };
+        let available = action_right.saturating_sub(header_start);
+        let full_label = if details_expanded {
+            DETAILS_TOGGLE_EXPANDED_LABEL
+        } else {
+            DETAILS_TOGGLE_COLLAPSED_LABEL
+        };
+        let mut action = full_label.to_owned();
+        if action.len() > usize::from(available) {
+            action = format!("[D {label}]");
+        }
+        if action.len() > usize::from(available) {
+            action = label.to_owned();
+        }
+        let width = available.min(action.len() as u16);
+        let area = Rect::new(action_right - width, popup.y, width, 1);
+        if width > 0 {
+            frame.render_widget(
+                Paragraph::new(action).style(palette.composer_accent_style()),
+                area,
+            );
+            Some(UserQuestionDetailsToggleHit {
+                key: question.key.clone(),
+                task_id: question.task_id,
+                step_id: question.step_id.clone(),
+                area,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let panel_right = details_toggle
+        .as_ref()
+        .map_or(action_right, |hit| hit.area.x.saturating_sub(1));
+
     if let Some(p) = panel.as_mut() {
         let shortcut = if editing { "Alt+E" } else { "E" };
         let mut action = format!("[ {shortcut} {} ]", p.action());
-        let right = popup.right().saturating_sub(2);
-        let start = popup
-            .x
-            .saturating_add(2 + UnicodeWidthStr::width(layout.title) as u16);
+        let right = panel_right;
+        let start = header_start;
         let available = right.saturating_sub(start);
         if action.len() > usize::from(available) {
             action = format!("[{shortcut} {}]", p.action());
@@ -3832,7 +3897,10 @@ pub(in crate::tui) fn render_user_question_dialog(
         }
         inner.height = inner.height.saturating_sub(height);
         if compact {
-            return UserQuestionDialogHits::default();
+            return UserQuestionDialogHits {
+                details_toggle,
+                ..Default::default()
+            };
         }
     }
     let question_height = layout.question_height;
@@ -3884,19 +3952,26 @@ pub(in crate::tui) fn render_user_question_dialog(
             },
         );
     }
+    let question_style = Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::BOLD);
     frame.render_widget(
         Paragraph::new(
             question_lines
                 .into_iter()
                 .skip(scroll)
                 .take(question_height.into())
-                .map(Line::from)
+                .map(|line| {
+                    Line::from(Span::styled(
+                        line.text,
+                        if line.muted {
+                            palette.muted_style()
+                        } else {
+                            question_style
+                        },
+                    ))
+                })
                 .collect::<Vec<_>>(),
-        )
-        .style(
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
         ),
         question_area,
     );
@@ -4030,6 +4105,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     UserQuestionDialogHits {
         approval_buttons: Vec::new(),
         approval_body,
+        details_toggle,
         option_hits,
         cursor_target,
     }
@@ -4056,10 +4132,16 @@ struct QuestionControls {
     panel_rows: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuestionWrappedLine {
+    text: String,
+    muted: bool,
+}
+
 struct OrdinaryQuestionLayout<'a> {
     popup: Rect,
     title: &'a str,
-    lines: Vec<String>,
+    lines: Vec<QuestionWrappedLine>,
     row_starts: Vec<(usize, usize)>,
     options: Vec<Vec<Line<'static>>>,
     padding: u16,
@@ -4076,6 +4158,7 @@ fn ordinary_question_layout<'a>(
     palette: ThemePalette,
     icon_mode: IconMode,
     card: Option<&DialogAnchor>,
+    details: QuestionDetailsView<'_>,
 ) -> OrdinaryQuestionLayout<'a> {
     let QuestionControls {
         selected,
@@ -4085,6 +4168,7 @@ fn ordinary_question_layout<'a>(
         header_action,
     } = controls;
     let (title, body) = ordinary_question_title_and_body(question);
+    let body_sources = ordinary_question_body_sources(details, body);
     let available_width = area
         .width
         .saturating_sub(4)
@@ -4101,21 +4185,21 @@ fn ordinary_question_layout<'a>(
         let mut lines = Vec::new();
         let mut row_starts = Vec::new();
         // Reserve source line zero for the title even when it fits in the border.
-        let mut wrap = |index, line: &str| {
+        let mut wrap = |index, line: &str, muted: bool| {
             let graphemes = question_wrap_graphemes(line);
             dialog_wrap_line(line, &graphemes, content_width.into(), |start, text| {
-                lines.push(text);
+                lines.push(QuestionWrappedLine { text, muted });
                 row_starts.push((index, start));
             });
         };
         if title_overflows {
-            wrap(0, title);
+            wrap(0, title, false);
         }
-        for (index, line) in body.lines().enumerate() {
-            wrap(index + 1, line);
+        for (index, source) in body_sources.iter().enumerate() {
+            wrap(index + 1, source.text, source.muted);
         }
-        if body.is_empty() {
-            wrap(1, "");
+        if body_sources.is_empty() {
+            wrap(1, "", false);
         }
 
         let option_layout = question_option_layout(&question.options, content_width, icon_mode);
@@ -4948,6 +5032,66 @@ fn ordinary_question_title_and_body(question: &UserQuestionDialog) -> (&str, &st
         }
     }
     ("Question", text)
+}
+
+fn permission_title_from_body(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let title = value.as_object()?.get("title")?.as_str()?.trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+fn permission_question_title(question: &UserQuestionDialog) -> Option<String> {
+    if question.question_kind != Some(HarnessQuestionKind::AcpPermission) {
+        return None;
+    }
+    let (_, body) = ordinary_question_title_and_body(question);
+    permission_title_from_body(body)
+}
+
+#[derive(Clone, Copy)]
+struct QuestionBodySourceLine<'a> {
+    text: &'a str,
+    muted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QuestionDetailsView<'a> {
+    title: Option<&'a str>,
+    expanded: bool,
+}
+
+fn ordinary_question_body_sources<'a>(
+    details: QuestionDetailsView<'a>,
+    body: &'a str,
+) -> Vec<QuestionBodySourceLine<'a>> {
+    let mut lines = Vec::new();
+    if let Some(title) = details.title {
+        lines.extend(
+            title
+                .lines()
+                .map(|text| QuestionBodySourceLine { text, muted: false }),
+        );
+        if details.expanded {
+            lines.push(QuestionBodySourceLine {
+                text: "",
+                muted: false,
+            });
+            lines.push(QuestionBodySourceLine {
+                text: "Details",
+                muted: true,
+            });
+            lines.extend(
+                body.lines()
+                    .map(|text| QuestionBodySourceLine { text, muted: false }),
+            );
+        }
+    } else {
+        lines.extend(
+            body.lines()
+                .map(|text| QuestionBodySourceLine { text, muted: false }),
+        );
+    }
+    lines
 }
 
 pub(in crate::tui) struct ApprovalDialogRenderResult {
@@ -8536,7 +8680,12 @@ impl TuiApp {
                     .selected_option
                     .min(question.options.len().saturating_sub(1))
             };
-            self.user_question_state = Some(UserQuestionUiState::new(key.clone(), draft));
+            let permission_title = permission_question_title(question);
+            self.user_question_state = Some(UserQuestionUiState::new(
+                key.clone(),
+                draft,
+                permission_title,
+            ));
         }
         let state = self
             .user_question_state
@@ -9670,6 +9819,20 @@ impl TuiApp {
             }
             return Ok(());
         }
+        if matches!(key.code, KeyCode::Char('d' | 'D'))
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            && matches!(question.presentation, UserQuestionPresentation::Question)
+            && question.question_kind == Some(HarnessQuestionKind::AcpPermission)
+        {
+            let can_toggle = {
+                let state = self.ensure_user_question_state(&question);
+                !state.editing_notes && state.permission_title.is_some()
+            };
+            if can_toggle {
+                self.toggle_permission_details(&question);
+                return Ok(());
+            }
+        }
         if self.handle_dialog_body_selection_key(key) {
             return Ok(());
         }
@@ -10298,6 +10461,62 @@ impl TuiApp {
         }
         self.handle_approval_button_action(&question, hit.button, app_tx, log_tx)?;
         Ok(true)
+    }
+
+    pub(in crate::tui) fn handle_user_question_details_mouse_down(
+        &mut self,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let Some(hit) = self.layout.details_toggle_hit.clone() else {
+            return false;
+        };
+        if !point_in_rect(column, row, hit.area) {
+            return false;
+        }
+        let Some(question) = self.pending_user_question_dialog() else {
+            return false;
+        };
+        if hit.key != question.key
+            || hit.task_id != question.task_id
+            || hit.step_id != question.step_id
+            || self.layout.displayed_acp_request.as_deref() != question.acp_request_token()
+            || question.question_kind != Some(HarnessQuestionKind::AcpPermission)
+        {
+            return false;
+        }
+        if self.user_question_submission_pending_for(&question.key) {
+            return true;
+        }
+        let can_toggle = {
+            let state = self.ensure_user_question_state(&question);
+            state.permission_title.is_some()
+        };
+        if !can_toggle {
+            return false;
+        }
+        self.toggle_permission_details(&question);
+        true
+    }
+
+    fn toggle_permission_details(&mut self, question: &UserQuestionDialog) -> bool {
+        if question.question_kind != Some(HarnessQuestionKind::AcpPermission)
+            || self.user_question_submission_pending_for(&question.key)
+        {
+            return false;
+        }
+        {
+            let state = self.ensure_user_question_state(question);
+            if state.permission_title.is_none() {
+                return false;
+            }
+            state.details_expanded = !state.details_expanded;
+            state.approval_body_scroll = 0;
+            state.question_position = (0, 0);
+        }
+        let target = approval_body_selection_target(question);
+        self.clear_dialog_body_selection_target(&target);
+        true
     }
 
     pub(in crate::tui) fn handle_user_question_option_mouse_down(

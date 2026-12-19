@@ -256,6 +256,7 @@ impl TuiApp {
             self.set_cursor_target(hits.cursor_target);
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
+            self.layout.details_toggle_hit = hits.details_toggle;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
             self.layout.displayed_conflict_review = question.conflict_review();
@@ -379,6 +380,7 @@ impl TuiApp {
             self.set_cursor_target(hits.cursor_target);
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
+            self.layout.details_toggle_hit = hits.details_toggle;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
             self.layout.displayed_conflict_review = question.conflict_review();

@@ -709,17 +709,11 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
             let save = if small {
                 "[Save]"
             } else if w.test_commands.is_empty() {
-                "[P Save setup]"
+                "[Enter Save setup]"
             } else {
-                "[P Run tests & save]"
+                "[Enter Run tests & save]"
             };
-            button(
-                &mut right,
-                save,
-                Char('p'),
-                owner && w.apply_enabled(),
-                true,
-            );
+            button(&mut right, save, Enter, owner && w.apply_enabled(), true);
         }
     }
     let offset = width.saturating_sub(right.line.width());

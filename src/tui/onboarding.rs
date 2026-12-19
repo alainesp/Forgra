@@ -1120,9 +1120,10 @@ impl TuiApp {
                     KeyCode::Down | KeyCode::Tab => {
                         onboarding.move_selected_command(1);
                     }
-                    KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('E')
-                        if !onboarding.detection_pending =>
-                    {
+                    KeyCode::Enter if !onboarding.detection_pending => {
+                        apply_onboarding = true;
+                    }
+                    KeyCode::Char('e') | KeyCode::Char('E') if !onboarding.detection_pending => {
                         onboarding.start_editing_selected_command();
                     }
                     KeyCode::Char('a') | KeyCode::Char('A') if !onboarding.detection_pending => {
@@ -1132,9 +1133,6 @@ impl TuiApp {
                         if !onboarding.detection_pending =>
                     {
                         onboarding.delete_selected_command();
-                    }
-                    KeyCode::Char('p') | KeyCode::Char('P') if !onboarding.detection_pending => {
-                        apply_onboarding = true;
                     }
                     KeyCode::Backspace if !onboarding.tests_only => {
                         onboarding.set_step(onboarding.step.previous());

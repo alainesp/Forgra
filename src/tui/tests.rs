@@ -34490,6 +34490,10 @@ fn onboarding_setup_keys_focus_harnesses_disable_primary_and_advance() {
         &app_tx,
     )
     .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().primary_harness,
+        Some(HarnessKind::Codex)
+    );
     app.onboarding.as_mut().unwrap().detection_started = true;
     app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
         .unwrap();
@@ -34591,6 +34595,16 @@ fn onboarding_pending_detection_keeps_fallback_commands_read_only() {
     let pending_text = render_to_text(&mut app, 120, 30);
     assert!(pending_text.contains("git status"), "{pending_text}");
     assert!(pending_text.contains("[S Stop]"), "{pending_text}");
+    assert!(
+        !app.layout
+            .onboarding_actions
+            .iter()
+            .any(|(_, action)| matches!(
+                action,
+                OnboardingAction::Key(KeyCode::Enter) | OnboardingAction::Command(_)
+            )),
+        "{pending_text}"
+    );
 
     for key in [
         KeyCode::Enter,
@@ -34609,6 +34623,7 @@ fn onboarding_pending_detection_keeps_fallback_commands_read_only() {
         let onboarding = app.onboarding.as_ref().unwrap();
         assert_eq!(onboarding.step, OnboardingStep::Tests);
         assert!(onboarding.editing_command.is_none());
+        assert!(!onboarding.test_run_pending);
         assert_eq!(
             onboarding.test_commands,
             vec![vec!["git".to_owned(), "status".to_owned()]]
@@ -34897,13 +34912,26 @@ fn onboarding_tests_render_pending_test_run_state() {
         text.contains("running test commands before saving onboarding"),
         "{text}"
     );
+    assert!(text.contains("[S Stop]"), "{text}");
+    assert!(
+        !app.layout
+            .onboarding_actions
+            .iter()
+            .any(|(_, action)| matches!(action, OnboardingAction::Key(KeyCode::Enter))),
+        "{text}"
+    );
 
     app.handle_onboarding_key(
         KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
         &app_tx,
     )
     .unwrap();
-    assert!(app.onboarding.as_ref().unwrap().editing_command.is_none());
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    let onboarding = app.onboarding.as_ref().unwrap();
+    assert!(onboarding.test_run_pending);
+    assert!(onboarding.editing_command.is_none());
+    assert!(app.error_message.is_none());
 }
 
 #[test]
@@ -35319,12 +35347,12 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
     }
 
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
-    assert!(render_to_text(&mut app, 80, 24).contains("Run tests & save"));
+    assert!(render_to_text(&mut app, 80, 24).contains("[Enter Run tests & save]"));
     let save = app
         .layout
         .onboarding_actions
         .iter()
-        .find(|(_, a)| *a == OnboardingAction::Key(KeyCode::Char('p')))
+        .find(|(_, a)| *a == OnboardingAction::Key(KeyCode::Enter))
         .unwrap()
         .0;
     app.click_onboarding(save.x, save.y, &app_tx).unwrap();
@@ -36562,12 +36590,12 @@ async fn onboarding_apply_persists_explicit_empty_tests() {
         .unwrap();
 
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
-    assert!(render_to_text(&mut app, 80, 24).contains("Save setup"));
+    assert!(render_to_text(&mut app, 80, 24).contains("[Enter Save setup]"));
     let save = app
         .layout
         .onboarding_actions
         .iter()
-        .find(|(_, a)| *a == OnboardingAction::Key(KeyCode::Char('p')))
+        .find(|(_, a)| *a == OnboardingAction::Key(KeyCode::Enter))
         .unwrap()
         .0;
     app.click_onboarding(save.x, save.y, &app_tx).unwrap();
@@ -37399,6 +37427,159 @@ fn onboarding_test_command_editing_updates_command_list() {
     );
 }
 
+#[tokio::test]
+async fn onboarding_project_tests_enter_applies_and_p_does_not() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let check = passing_onboarding_test_command(&root, "onboarding-enter-apply");
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.detection_started = true;
+        onboarding.test_commands = vec![check];
+    }
+
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    {
+        let onboarding = app.onboarding.as_ref().unwrap();
+        assert_eq!(onboarding.step, OnboardingStep::Tests);
+        assert!(onboarding.editing_command.is_none());
+        assert!(!onboarding.test_run_pending);
+    }
+
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    assert!(app.onboarding.as_ref().unwrap().editing_command.is_some());
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    assert!(app.onboarding.as_ref().unwrap().editing_command.is_none());
+
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+}
+
+#[tokio::test]
+async fn onboarding_project_tests_enter_accepts_draft_without_applying() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let check = passing_onboarding_test_command(&root, "onboarding-enter-draft");
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.detection_started = true;
+        onboarding.test_commands = vec![check.clone()];
+    }
+
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char('\''), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    {
+        let onboarding = app.onboarding.as_ref().unwrap();
+        assert!(onboarding.editing_command.is_some());
+        assert!(!onboarding.test_run_pending);
+        assert_eq!(onboarding.test_commands, vec![check.clone()]);
+    }
+    assert!(
+        render_to_text(&mut app, 80, 24).contains("invalid command syntax"),
+        "invalid draft should stay open with an error"
+    );
+
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    assert!(app.onboarding.as_ref().unwrap().editing_command.is_none());
+
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    {
+        let onboarding = app.onboarding.as_ref().unwrap();
+        assert!(onboarding.editing_command.is_none());
+        assert!(!onboarding.test_run_pending);
+        assert_eq!(onboarding.test_commands, vec![check]);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+}
+
+#[tokio::test]
+async fn onboarding_tests_only_shows_enter_footer_and_applies() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let check = passing_onboarding_test_command(&root, "onboarding-enter-tests-only");
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.tests_only = true;
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.detection_started = true;
+        onboarding.test_commands = vec![check.clone()];
+    }
+
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Project Tests"), "{text}");
+    assert!(!text.contains("1 Setup"), "{text}");
+    assert!(text.contains("[Enter Run tests & save]"), "{text}");
+
+    let compact = render_to_text(&mut app, 40, 30);
+    assert!(compact.contains("[Save]"), "{compact}");
+    assert!(!compact.contains("[Enter Run tests & save]"), "{compact}");
+    let save = app
+        .layout
+        .onboarding_actions
+        .iter()
+        .find(|(_, action)| *action == OnboardingAction::Key(KeyCode::Enter))
+        .expect("compact save action")
+        .0;
+    app.click_onboarding(save.x, save.y, &app_tx).unwrap();
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert_eq!(config.queue.tests, vec![check]);
+}
+
 #[test]
 fn onboarding_edit_mode_esc_cancels_without_dismissing() {
     let (_temp, root) = temp_root();
@@ -37818,7 +37999,7 @@ fn onboarding_mouse_stop_skip_and_passive_dismiss() {
         !app.layout
             .onboarding_actions
             .iter()
-            .any(|(_, a)| matches!(a, Key(Char('p')) | Command(_)))
+            .any(|(_, a)| matches!(a, Key(Enter) | Key(Char('p')) | Command(_)))
     );
     onboarding_click(&mut app, Key(Char('s')));
     assert!(!app.onboarding.as_ref().unwrap().detection_pending);

@@ -12780,8 +12780,19 @@ fn review_effort_picker_cold_warm_and_dismissal() {
         let wide = render_to_text(&mut app, 120, 34);
         assert!(
             wide.lines()
-                .any(|line| line.contains("selected") && line.contains("Astra"))
+                .any(|line| line.contains("selected ─") && line.contains("─ Codex / Astra")),
+            "{wide}"
         );
+        app.user_question_state
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap()
+            .reviewed_by = Some("Codex".into());
+        let buffer = render_to_buffer(&mut app, 120, 34);
+        let pos = text_position(&buffer, "─ Reviewed by Codex").unwrap();
+        assert_eq!(buffer[pos].fg, app.palette.border);
         let draft = app
             .user_question_state
             .as_mut()
@@ -12792,6 +12803,9 @@ fn review_effort_picker_cold_warm_and_dismissal() {
         draft.reviewed_by = Some("界".repeat(100));
         let short = render_to_text(&mut app, 68, 14);
         assert!(short.contains("Rework with") && !short.contains("界界"));
+        let hit = app.layout.approval_body_hit.as_ref().unwrap();
+        assert_eq!(hit.viewport_height, 3);
+        assert_eq!(hit.effort_button.unwrap().y, hit.body_area.bottom());
         assert!(!short.contains("Adaptive"));
         for width in 15..=17 {
             let tiny = render_to_text(&mut app, width, 34);
@@ -12846,7 +12860,12 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
         app.icon_mode = mode;
         let buffer = render_to_buffer(&mut app, 100, 32);
         let text = buffer_to_text(&buffer);
-        assert!(text.contains("4 of 4 selected"), "{text}");
+        let (x, y) = text_position(&buffer, " ─ 4 of 4 selected").unwrap();
+        assert_eq!(
+            buffer[(x + 1, y)].fg,
+            app.palette.border_style().fg.unwrap()
+        );
+        assert_review_spacer(&app, &buffer);
         assert!(text.contains("[x] [HIGH]"));
         let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
         let continuation = text_position(&buffer, "second line").unwrap();
@@ -12889,6 +12908,7 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     assert!(approval_body_scroll(&app) > 0);
     press(&mut app, KeyCode::Down);
     let buffer = render_to_buffer(&mut app, 68, 16);
+    assert_review_spacer(&app, &buffer);
     let position = text_position(&buffer, "Second high").unwrap();
     assert_eq!(buffer[position].bg, app.palette.review_focus.background);
     press(&mut app, KeyCode::Up);
@@ -12940,7 +12960,9 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('r'));
-    let feedback = render_to_text(&mut app, 100, 32);
+    let buffer = render_to_buffer(&mut app, 100, 32);
+    assert_review_spacer(&app, &buffer);
+    let feedback = buffer_to_text(&buffer);
     assert!(feedback.contains("2 of 4 selected"));
     assert!(feedback.contains("Rework feedback (optional)"));
     assert!(!feedback.contains("Esc dismiss"));
@@ -12968,6 +12990,14 @@ fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
         record.feedback,
         "[HIGH] Second high\n[LOW] Low defect\nnote"
     );
+}
+
+fn assert_review_spacer(app: &TuiApp, buffer: &Buffer) {
+    let hit = app.layout.approval_body_hit.as_ref().unwrap();
+    let row = hit.body_area.bottom();
+    assert_review_gap(buffer, hit.body_area, row);
+    assert_eq!(hit.effort_button.unwrap().y, row + 1);
+    assert_eq!(text_position(buffer, "Rework with").unwrap().1, row + 1);
 }
 
 fn assert_review_gap(buffer: &Buffer, area: Rect, y: u16) {
@@ -13121,6 +13151,7 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
     for width in [100, 40, 41, 54, 26] {
         let buffer = render_to_buffer(&mut app, width, 25);
         let text = buffer_to_text(&buffer);
+        assert_review_spacer(&app, &buffer);
         assert_eq!(app.layout.approval_button_hits.len(), 3, "{text}");
         assert!(text.contains("1 of 1 selected"), "{text}");
         for hint in ["PgUp/PgDn", "Space Toggle", "Up/Down Navigate"] {
@@ -13538,6 +13569,7 @@ fn review_minimum_optional_checklist_keeps_continue_focus() {
             approval_button_hit(&app, ApprovalButton::Continue).area,
         );
         let text = render_to_text(&mut app, 120, 32);
+        assert_review_spacer(&app, &buffer);
         assert!(text.contains("Review passed · Minimum Medium"), "{text}");
         assert!(text.contains(&format!("{count} of 1 selected")));
         if count == 1 {
@@ -13684,6 +13716,95 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
         test_app(root).forgra_config.review.minimum_impact,
         crate::workflows::types::ReviewImpact::Low
     );
+}
+
+#[test]
+fn empty_review_retry_requires_feedback_and_checks_freshness() {
+    for stale in [false, true] {
+        let (_temp, root) = temp_root();
+        let run = seed_review_approval_run(&root, json!({"blockers": []}));
+        let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+        let original = store.read_artifact("implement").unwrap();
+        let (mut app, tx, log) = test_app_with_channels(root);
+        app.max_active_tasks = 0;
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        let press = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+                .unwrap();
+        };
+        {
+            let _guard = super::guarded_fs::forbid_io();
+            for key in ['f', 'F'] {
+                let text = render_to_text(&mut app, 110, 32);
+                assert!(text.contains("No findings.") && text.contains("[ Retry ]"));
+                assert!(text.contains("[ Stop ]") && !text.contains("Rework"));
+                let hit = app.layout.approval_body_hit.as_ref().unwrap();
+                assert!(hit.effort_button.is_none());
+                assert_eq!(hit.wrapped_row_count, 1);
+                press(&mut app, KeyCode::Char(key));
+                assert!(
+                    app.user_question_state
+                        .as_ref()
+                        .unwrap()
+                        .review
+                        .as_ref()
+                        .unwrap()
+                        .picker
+                        .is_none()
+                );
+            }
+        }
+        if stale {
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
+        } else {
+            press(&mut app, KeyCode::Char('R'));
+        }
+        app.handle_user_question_paste("  ");
+        press(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 110, 32).contains("Enter feedback to retry Review."));
+        app.handle_user_question_paste("check again");
+        if stale {
+            let mut metadata = store.read_metadata().unwrap();
+            metadata.step_mut("review").unwrap().attempts += 1;
+            store.replace_metadata(&metadata).unwrap();
+        }
+        press(&mut app, KeyCode::Enter);
+        let note = store.latest_step_retry_feedback("review").unwrap();
+        if stale {
+            assert!(note.is_none());
+            assert!(
+                app.error_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("checkpoint changed")
+            );
+            assert_eq!(
+                app.plan_approval_feedback
+                    .as_ref()
+                    .unwrap()
+                    .edit
+                    .trimmed_text(),
+                "check again"
+            );
+        } else {
+            assert_eq!(note.unwrap().feedback, "check again");
+            assert!(!store.question_path("review").exists());
+            assert!(app.plan_approval_feedback.is_none());
+            assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Queued);
+        }
+        assert_eq!(
+            store
+                .read_metadata()
+                .unwrap()
+                .step("implement")
+                .unwrap()
+                .status,
+            StepStatus::Completed
+        );
+        assert_eq!(store.read_artifact("implement").unwrap(), original);
+        assert!(store.latest_review_rework("implement").unwrap().is_none());
+    }
 }
 
 #[test]

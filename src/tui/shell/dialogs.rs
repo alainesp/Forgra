@@ -5653,12 +5653,13 @@ pub(in crate::tui) fn render_approval_dialog(
     let checklist = review_checklist(question);
     let repair = state
         .as_deref()
+        .filter(|_| checklist.is_some())
         .and_then(|s| s.review.as_ref())
         .and_then(model_execution::repair_preview);
     let mut selection = selection;
     let pinned_body = |w: u16, height: u16, controls: u16, findings: usize| {
         let Some(preview) = &repair else {
-            return Vec::new();
+            return (0u16, Vec::new());
         };
         let label = match w {
             15.. => "Rework with",
@@ -5669,13 +5670,15 @@ pub(in crate::tui) fn render_approval_dialog(
         let text = model_execution::ascii(&preview.explanation, icon_mode);
         let rows = SelectableDialogBody::from_exact_text(Text::from(text), usize::from(w)).rows;
         // Reserve borders, margins, repair row and up to three checklist lines.
-        if rows.len() + usize::from(controls) + 5 + findings.clamp(1, 3) <= usize::from(height) {
+        let reserved = usize::from(controls) + 5 + findings.clamp(1, 3);
+        let spare = usize::from(height).saturating_sub(reserved);
+        if rows.len() < spare {
             lines.extend(
                 rows.into_iter()
                     .map(|row| Line::styled(row.text, palette.muted_style())),
             );
         }
-        lines
+        (u16::from(spare > 0), lines)
     };
     let measure = |width: u16| {
         let inner_width = width.saturating_sub(2).max(1);
@@ -5701,8 +5704,8 @@ pub(in crate::tui) fn render_approval_dialog(
             .height
             .saturating_sub(4)
             .min(APPROVAL_DIALOG_MAX_HEIGHT);
-        let footer_height =
-            controls + pinned_body(content_width, limit, controls, body.row_count()).len() as u16;
+        let (spacer, pinned) = pinned_body(content_width, limit, controls, body.row_count());
+        let footer_height = controls + spacer + pinned.len() as u16;
         let wrapped_body_row_count = body.row_count();
         let desired_height = u16::try_from(wrapped_body_row_count)
             .unwrap_or(u16::MAX)
@@ -5795,14 +5798,14 @@ pub(in crate::tui) fn render_approval_dialog(
     );
     let controls = approval_dialog_footer_height(feedback.is_some(), show_question)
         + button_rows.len().saturating_sub(1) as u16;
-    let pinned_lines = pinned_body(
+    let (spacer, pinned_lines) = pinned_body(
         content.width,
         popup.height,
         controls,
         wrapped_body_row_count,
     );
     let footer_height = if repair.is_some() {
-        controls + pinned_lines.len() as u16
+        controls + spacer + pinned_lines.len() as u16
     } else {
         footer_height
     };
@@ -5811,12 +5814,16 @@ pub(in crate::tui) fn render_approval_dialog(
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
     let info = Rect {
-        height: chunks[1].height.min(pinned_lines.len() as u16),
+        y: chunks[1].y + spacer,
+        height: chunks[1]
+            .height
+            .saturating_sub(spacer)
+            .min(pinned_lines.len() as u16),
         ..chunks[1]
     };
     let footer = Rect {
         y: info.bottom(),
-        height: chunks[1].height - info.height,
+        height: chunks[1].bottom().saturating_sub(info.bottom()),
         ..chunks[1]
     };
     let chunks = [chunks[0], footer];
@@ -5977,6 +5984,8 @@ pub(in crate::tui) fn render_approval_dialog(
             Span::styled(error, Style::default().fg(palette.error))
         } else if checklist.is_some() {
             Span::styled("Rework feedback (optional)", palette.muted_style())
+        } else if matches!(question.checkpoint_body, Some(CheckpointBody::Review(_))) {
+            Span::styled("Retry feedback (required)", palette.muted_style())
         } else {
             Span::styled("Reject feedback  Esc dismiss", palette.muted_style())
         };
@@ -6280,7 +6289,8 @@ fn approval_dialog_title_line(
     }
     if let Some(selection) = selection {
         if title.width() + selection_width <= width {
-            title.spans.push(Span::raw(format!("   {selection}")));
+            title.push_span(Span::styled(" ─ ", palette.border_style()));
+            title.push_span(selection);
         } else {
             bottom = Some(title);
             title = Line::from(selection);
@@ -6292,7 +6302,10 @@ fn approval_dialog_title_line(
     if let Some(by) = reviewer {
         let gap = usize::from(body_layout.body_area.width)
             .saturating_sub(title.width() + Line::from(by.as_str()).width());
-        title.push_span(" ".repeat(gap));
+        title.push_span(Span::styled(
+            format!(" {} ", "─".repeat(gap.saturating_sub(2))),
+            palette.border_style(),
+        ));
         title.push_span(Span::styled(by, palette.muted_style()));
     }
     (title, bottom)
@@ -6761,6 +6774,9 @@ fn review_dialog_body(
     let mut checkbox_rows = Vec::new();
     let mut focus = None;
     let colors = palette.review_focus;
+    if review.artifact.blockers.is_empty() {
+        builder.push_block([Line::styled("No findings.", palette.muted_style())], None);
+    }
     for (position, row) in review.artifact.checklist().iter().enumerate() {
         if position > 0 {
             builder.push_block([Line::default()], None);
@@ -10590,7 +10606,7 @@ impl TuiApp {
         }
         if self.plan_approval_feedback.is_none()
             && !self.user_question_submission_pending_for(&question.key)
-            && matches!(question.checkpoint_body, Some(CheckpointBody::Review(_)))
+            && review_checklist(&question).is_some()
             && let Some(d) = self.ensure_user_question_state(&question).review.as_mut()
         {
             if let Some(i) = d.picker {
@@ -10674,8 +10690,13 @@ impl TuiApp {
                     && let Some(draft) = state.draft.review.as_mut()
                 {
                     let indices = draft.indices();
+                    let retry = draft.checkpoint.artifact.blockers.is_empty();
                     if indices.is_empty() && feedback_text.is_empty() {
-                        draft.error = Some("Select a finding or enter feedback.".into());
+                        draft.error = Some(if retry {
+                            "Enter feedback to retry Review.".into()
+                        } else {
+                            "Select a finding or enter feedback.".into()
+                        });
                         return Ok(());
                     }
                     if let Err(error) = crate::task_runner::submit_review_rework(
@@ -10689,8 +10710,9 @@ impl TuiApp {
                             feedback: &feedback_text,
                         },
                     ) {
-                        draft.error = Some(format!("Rework failed: {error}"));
-                        self.error_message = Some(format!("Rework failed: {error:#}"));
+                        let action = if retry { "Retry" } else { "Rework" };
+                        draft.error = Some(format!("{action} failed: {error}"));
+                        self.error_message = Some(format!("{action} failed: {error:#}"));
                         return Ok(());
                     }
                     self.error_message = None;

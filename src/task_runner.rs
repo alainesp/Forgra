@@ -10401,12 +10401,20 @@ pub(crate) fn submit_review_rework(
         .context("task busy, try again")?;
     let (store, mut metadata, graph, approval, state) =
         load_waiting_approval_step(base, task_id, step_id)?;
-    let WaitingCheckpointStep::Review {
-        step,
-        implement_step,
-    } = approval
-    else {
-        bail!("step '{step_id}' is not a review checkpoint with findings");
+    let (step, implement_step) = match approval {
+        WaitingCheckpointStep::Review {
+            step,
+            implement_step,
+        } => (step, Some(implement_step)),
+        WaitingCheckpointStep::Generic { step }
+            if matches!(
+                step.checkpoint_kind(),
+                Some(StepCheckpointKind::ReviewResult)
+            ) =>
+        {
+            (step, None)
+        }
+        _ => bail!("step '{step_id}' is not a review checkpoint"),
     };
     let original = store.read_artifact(step_id)?;
     let review = parse_review_artifact(&step, original.clone())?;
@@ -10420,6 +10428,18 @@ pub(crate) fn submit_review_rework(
     {
         bail!("review checkpoint changed, reopen it before submitting rework");
     }
+    let Some(implement_step) = implement_step else {
+        if !current.artifact.blockers.is_empty() || !submission.selected_indices.is_empty() {
+            bail!("review checkpoint does not support this rework");
+        }
+        let feedback = submission.feedback.trim();
+        if feedback.is_empty() {
+            bail!("Enter feedback to retry Review.");
+        }
+        retry_generic_checkpoint(&store, &mut metadata, step_id, feedback)?;
+        store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
+        return Ok(TaskOutcome::from_store(&store, &metadata));
+    };
     let selected = submission.selected_indices;
     let (indices, mut lines): (Vec<_>, Vec<_>) = current
         .artifact
@@ -10458,6 +10478,22 @@ pub(crate) fn submit_review_rework(
     reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
+}
+
+fn retry_generic_checkpoint(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step_id: &str,
+    feedback: &str,
+) -> Result<()> {
+    if !feedback.is_empty() {
+        store.append_step_retry_feedback(step_id, feedback)?;
+    }
+    metadata.update_step(step_id, |step_meta| {
+        step_meta.reset_for_retry();
+    })?;
+    store.remove_question(step_id)?;
+    Ok(())
 }
 
 pub fn reject_plan_approval(
@@ -10546,13 +10582,7 @@ pub(crate) fn reject_checkpoint(
             store.remove_question(&step.id)?;
         }
         WaitingCheckpointStep::Generic { step } => {
-            if !feedback.is_empty() {
-                store.append_step_retry_feedback(&step.id, feedback)?;
-            }
-            metadata.update_step(&step.id, |step_meta| {
-                step_meta.reset_for_retry();
-            })?;
-            store.remove_question(&step.id)?;
+            retry_generic_checkpoint(&store, &mut metadata, &step.id, feedback)?;
         }
         WaitingCheckpointStep::ConflictScopeApproval { step } => {
             conflict_scope::decide(&store, &mut metadata, &step, Some(feedback))?;
@@ -26885,6 +26915,64 @@ exit 1
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         assert!(!store.question_path("plan").exists());
         assert_eq!(fake.calls(), ["plan", "after"]);
+    }
+
+    #[tokio::test]
+    async fn empty_review_retry_reruns_only_review() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let clean = || FakeAction::json(json!({"blockers": []}));
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::json(plan_value("## Plan\n- one"))],
+            ),
+            (
+                "implement".into(),
+                vec![FakeAction::json_with_effects(
+                    json!({"changed_files": [], "summary": "implementation complete", "validation_summary": "not run"}),
+                    [FakeEffect::write_file(
+                        "README.md".into(),
+                        "completed work\n".into(),
+                    )],
+                )],
+            ),
+            ("review".into(), vec![clean(), clean()]),
+        ]));
+        let runner = fake_runner(
+            Box::new(ReviewApprovalWorkflow {
+                review_automation: StepAutomationMode::Manual,
+            }),
+            fake.clone(),
+        );
+        let waiting = runner
+            .start("review_approval", workflow_input(&target, "test"), 1)
+            .await?;
+        let store = ArtifactStore::open(&target, waiting.task_id)?;
+        let metadata = store.read_metadata()?;
+        let checkpoint = ReviewCheckpoint::new(
+            &metadata,
+            "review",
+            serde_json::from_value(store.read_artifact("review")?)?,
+        )
+        .unwrap();
+        submit_review_rework(
+            &target,
+            waiting.task_id,
+            "review",
+            ReviewSubmission {
+                checkpoint: &checkpoint,
+                effort: None,
+                selected_indices: &[],
+                feedback: "Check the revised scope again",
+            },
+        )?;
+        let retried = runner.resume(&target, waiting.task_id).await?;
+        assert_eq!(retried.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan", "implement", "review", "review"]);
+        let requests = fake.requests();
+        assert!(requests[3].prompt.contains("Check the revised scope again"));
+        assert_eq!(requests[2].options.effort, requests[3].options.effort);
+        Ok(())
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

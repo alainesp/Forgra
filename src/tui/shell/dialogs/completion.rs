@@ -61,10 +61,6 @@ impl CompletionResultDialog {
             } else {
                 None
             },
-            model: execution
-                .filter(|_| !show_history && !matches!(step_id, "plan" | "git"))
-                .and_then(|e| model_execution::details(&run.metadata, e))
-                .map(Box::new),
             task_id: run.metadata.id,
             step_id: step_id.to_owned(),
             execution: execution.map(|e| e.sequence),

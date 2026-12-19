@@ -996,8 +996,7 @@ impl TuiApp {
             }
             VisibleModalDialog::CompletionResult => {
                 self.clear_transient_overlays();
-                if self.toggle_model_details(Some((column, row)))
-                    || self.plan_dialog_mouse(true, column, row, None)
+                if self.plan_dialog_mouse(true, column, row, None)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
                     self.sync_modal_dialog_reveal_override();
@@ -1993,7 +1992,6 @@ impl TuiApp {
                 {
                     self.show_step_preview(CompletionResultDialog {
                         history: None,
-                        model: None,
                         task_id: id,
                         step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),
                         title: rating.map_or_else(

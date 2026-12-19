@@ -955,17 +955,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         )
         .min(area.width);
     let preview = dialog.origin.is_some();
-    let model = dialog.model.as_deref();
-    let expanded = model.is_some_and(|m| m.saved_scroll.is_some());
-    let model_height = |width: u16| {
-        model.map_or(0, |m| {
-            let summary = format!("[M] {}", model_execution::ascii(&m.summary, icon_mode));
-            SelectableDialogBody::from_exact_text(Text::from(summary), width as usize)
-                .row_count()
-                .min(3) as u16
-        })
-    };
-    if matches!(dialog.result, CompletionResult::Plan(_)) && !expanded {
+    if matches!(dialog.result, CompletionResult::Plan(_)) {
         *reading = dialog.plan_reading.current;
         dialog.plan_reading.button = None;
     }
@@ -1003,11 +993,11 @@ pub(in crate::tui) fn render_completion_result_dialog(
             let body = completion_body(dialog, body_width, palette, icon_mode);
             let layout = Reading {
                 rows: body.row_count(),
-                chrome: 6 + u16::from(stacked) + model_height(body_width),
+                chrome: 6 + u16::from(stacked),
                 baseline: completion_result_popup_rect(
                     area,
                     w,
-                    body.row_count() + usize::from(stacked) + usize::from(model_height(body_width)),
+                    body.row_count() + usize::from(stacked),
                 )
                 .height,
                 title: UnicodeWidthStr::width(dialog.title.as_str()),
@@ -1064,25 +1054,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
             .saturating_sub(u16::from(button_y.saturating_sub(inner.y) > 1))
             .max(1)
     };
-    let height = model_height(inner.width).min(body_height.saturating_sub(1));
-    let header = Rect::new(inner.x, inner.y, inner.width, height);
-    if let Some(m) = model {
-        let summary = format!("[M] {}", model_execution::ascii(&m.summary, icon_mode));
-        let label =
-            SelectableDialogBody::from_exact_text(Text::from(summary), inner.width as usize);
-        frame.render_widget(
-            Paragraph::new(
-                label
-                    .rows
-                    .into_iter()
-                    .map(|r| Line::from(r.text))
-                    .collect::<Vec<_>>(),
-            )
-            .style(palette.text_style().add_modifier(Modifier::BOLD)),
-            header,
-        );
-    }
-    let content_area = Rect::new(inner.x, inner.y + height, inner.width, body_height - height);
+    let content_area = Rect::new(inner.x, inner.y, inner.width, body_height);
     let mut scroll = dialog.body_scroll;
     reflow_reading(
         reading,
@@ -1093,9 +1065,6 @@ pub(in crate::tui) fn render_completion_result_dialog(
         selection.as_deref_mut(),
     );
     dialog.body_scroll = scroll;
-    if let Some(m) = dialog.model.as_mut() {
-        m.hit = Some(header);
-    }
     let max_scroll = body.max_scroll(content_area.height);
     dialog.body_scroll = dialog.body_scroll.min(max_scroll);
     let title = completion_result_dialog_title_line(
@@ -1108,7 +1077,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let border = Block::default()
         .borders(Borders::ALL)
         .border_style(palette.border_style());
-    let border = if !expanded && let CompletionResult::Plan(plan) = &dialog.result {
+    let border = if let CompletionResult::Plan(plan) = &dialog.result {
         reading.rendered = dialog.body_scroll;
         dialog.plan_reading.current = *reading;
         plan.title(
@@ -1789,8 +1758,6 @@ fn completion_body(
     let mut body = dialog.result.body(width, palette, icons);
     if let Some(history) = &dialog.history {
         crate::tui::tasks::prepend_history(&mut body, history, icons, width);
-    } else if let Some(m) = dialog.model.as_ref().filter(|m| m.saved_scroll.is_some()) {
-        body.prepend_details(model_execution::ascii(&m.body, icons), width as usize);
     }
     body
 }
@@ -7625,32 +7592,8 @@ impl TuiApp {
         self.open_task_step_dialog_run(TaskStepDialogKind::CompletionResult, execution);
     }
 
-    pub(in crate::tui) fn toggle_model_details(&mut self, point: Option<(u16, u16)>) -> bool {
-        let Some(dialog) = self.pending_completion_result_dialog_mut() else {
-            return false;
-        };
-        let Some(model) = dialog.model.as_mut() else {
-            return false;
-        };
-        if point.is_some_and(|(x, y)| !model.hit.is_some_and(|a| point_in_rect(x, y, a))) {
-            return false;
-        }
-        if let Some(scroll) = model.saved_scroll.take() {
-            dialog.body_scroll = scroll;
-        } else {
-            model.saved_scroll = Some(std::mem::take(&mut dialog.body_scroll));
-        }
-        dialog.plan_reading.button = None;
-        self.dialog_reading = None;
-        self.clear_dialog_body_selection();
-        true
-    }
-
     pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
         if self.plan_dialog_key(true, key) {
-            return;
-        }
-        if matches!(key.code, KeyCode::Char('m' | 'M')) && self.toggle_model_details(None) {
             return;
         }
         self.handle_task_step_dialog_key(TaskStepDialogKind::CompletionResult, key);

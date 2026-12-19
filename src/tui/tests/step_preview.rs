@@ -55,12 +55,6 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
             app.recent_tasks = vec![run];
             click_step(&mut app, scope, card);
             let _guard = crate::tui::guarded_fs::forbid_io();
-            assert!(
-                app.pending_completion_result_dialog()
-                    .unwrap()
-                    .model
-                    .is_none()
-            );
             for expanded in [false, true] {
                 let arrow = match (archived, expanded) {
                     (true, true) => "v",
@@ -1346,17 +1340,6 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 .as_ref()
                 .unwrap()
                 .text_area;
-            assert!(!app.toggle_model_details(Some((area.x, area.y))));
-            app.handle_completion_result_dialog_key(KeyEvent::new(
-                KeyCode::Char('m'),
-                KeyModifiers::NONE,
-            ));
-            assert!(
-                app.pending_completion_result_dialog()
-                    .unwrap()
-                    .model
-                    .is_none()
-            );
             // The provider moves from a grid cell to a labeled line on resize.
             let buffer = render_to_buffer(&mut app, 140, 48);
             let (x, y) = (area.y..area.bottom())
@@ -1433,7 +1416,7 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
 }
 
 #[test]
-fn model_details_cold_warm_copy_toggle_and_history() {
+fn ask_completion_preview_cold_warm_copy_and_history_without_io() {
     for archived in [false, true] {
         let (_temp, root) = temp_root();
         let (mut app, tx, logs) = test_app_with_channels(root.clone());
@@ -1463,40 +1446,23 @@ fn model_details_cold_warm_copy_toggle_and_history() {
         {
             let _guard = crate::tui::guarded_fs::forbid_io();
             for _ in 0..2 {
-                let frame = render_to_text(&mut app, 120, 38);
-                assert!(frame.contains("Codex / Astra 6.3 / Medium"), "{frame}");
-                assert!(frame.contains(if archived { "Medium !" } else { "Medium ⚠" }));
-                assert!(frame.contains("Original result"));
-                let area = app
-                    .pending_completion_result_dialog()
-                    .unwrap()
-                    .model
-                    .as_ref()
-                    .unwrap()
-                    .hit
-                    .unwrap();
-                app.handle_mouse_event(mouse(
-                    MouseEventKind::Down(MouseButton::Left),
-                    area.x,
-                    area.y,
-                ));
-                let text = render_to_text(&mut app, 56, 24);
-                assert!(text.contains("Model details"), "{text}");
+                let buffer = render_to_buffer(&mut app, 120, 38);
+                let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+                let dialog = buffer_area_text(&buffer, hit.dialog_area);
+                let body = buffer_area_text(&buffer, hit.text_area);
+                assert!(body.starts_with("Original result"), "{body}");
+                assert!(!dialog.contains("[M]"), "{dialog}");
+                assert!(!dialog.contains("Model details"), "{dialog}");
+                assert!(
+                    !dialog.contains("Codex / Astra 6.3 / Medium")
+                        && !dialog.contains(if archived { "Medium !" } else { "Medium ⚠" }),
+                    "{dialog}"
+                );
+                assert_eq!(app.layout.completion_result_button_hits.len(), 2);
                 app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
                 app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
                 let copied = take_test_clipboard_text().unwrap();
-                assert!(
-                    copied.contains("gpt-6.3-astra")
-                        && copied.contains("Thread default")
-                        && copied.contains("Original result")
-                        && copied.contains("openai")
-                        && copied.contains("Why this selection?"),
-                    "{copied}"
-                );
-                app.handle_completion_result_dialog_key(KeyEvent::new(
-                    KeyCode::Char('M'),
-                    KeyModifiers::SHIFT,
-                ));
+                assert_eq!(copied.trim(), "Original result", "{copied}");
             }
         }
         request.index = 2;
@@ -1794,12 +1760,6 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     assert_eq!(rows[0].settings.len(), 1);
     assert!(rows[0].settings[0].notes.contains("1 classification"));
     assert_eq!(rows[1].settings[0].confirmed, "No");
-    assert!(
-        model_execution::details(&run.metadata, plan)
-            .unwrap()
-            .body
-            .contains("Classification")
-    );
     assert_eq!(
         model_execution::main(&run.metadata, &run.metadata.step_executions[1])
             .unwrap()
@@ -1879,19 +1839,13 @@ fn live_model_header_tracks_main_request_and_failure_history() {
     assert_eq!(rows[0].status, "Failed");
     assert_eq!(rows[1].status, "Completed");
     meta.step_executions[0].outcome = Some(StepStatus::WaitingForUser);
-    assert!(
-        model_execution::details(meta, &meta.step_executions[0])
-            .unwrap()
-            .body
-            .contains("Attempt 1 · Failed")
-    );
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].status, "Failed");
 }
 
 #[test]
-fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
-    use crate::artifacts::{
-        AuxiliaryTranscript, SelectionEvidence, TranscriptRequest, TranscriptStatus,
-    };
+fn history_notes_count_auxiliary_classifications_and_explains() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
     let (_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
     let meta = &mut run.metadata;
@@ -1905,33 +1859,10 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
         request: TranscriptRequest::Classification { invocation: 2 },
         status: TranscriptStatus::Failed,
     });
-    for (number, evidence) in [
-        (1, None),
-        (
-            2,
-            Some(SelectionEvidence {
-                thread_default: Some("default".into()),
-                ..Default::default()
-            }),
-        ),
-        (
-            3,
-            Some(SelectionEvidence {
-                model: Some("actual".into()),
-                ..Default::default()
-            }),
-        ),
-        (4, None),
-        (5, None),
-    ] {
+    for number in 1..=5 {
         let mut usage = crate::tui::explain::sample_usage(1, OffsetDateTime::now_utc());
         usage.model = Some("billing".into());
         usage.model_requested = number == 1;
-        if number == 4 {
-            usage.harness = HarnessKind::Antigravity;
-            usage.model = Some("Gemini 4 Neon".into());
-        }
-        usage.evidence = evidence.map(Box::new);
         exec.transcripts.push(AuxiliaryTranscript {
             request: TranscriptRequest::Explain {
                 number,
@@ -1945,9 +1876,6 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
         });
         meta.steps[0].explanation_usage.push(usage);
     }
-    let details = model_execution::details(meta, &meta.step_executions[0])
-        .unwrap()
-        .body;
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(
@@ -1955,24 +1883,24 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
             .notes
             .contains("1 classification · 5 explains")
     );
-    assert!(details.contains("Classification attempt 1 (request 2) · Failed"));
-    assert!(details.contains("Explain 1 · Interrupted\nCodex / billing · Unconfirmed"));
+    let markdown = model_execution::history_markdown(meta);
     assert!(
-        details.contains("Explain 2 · Completed\nCodex / Unconfirmed\nThread default  default")
+        markdown.contains("1 classification · 5 explains"),
+        "{markdown}"
     );
-    assert!(details.contains("Explain 3 · Completed\nCodex / actual"));
-    assert!(details.contains("Explain 4 · Completed\nAGY / Gemini 4 Neon"));
-    assert!(details.contains("Explain 5 · Completed\nCodex / Unconfirmed"));
     meta.step_executions[0].requests[1].status = HarnessInvocationStatus::Running;
     meta.step_executions[0].transcripts[0].status = TranscriptStatus::Interrupted;
-    let details = model_execution::details(meta, &meta.step_executions[0])
-        .unwrap()
-        .body;
-    assert!(details.contains("Classification attempt 1 (request 2) · Interrupted"));
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        rows[0].settings[0]
+            .notes
+            .contains("1 classification · 5 explains")
+    );
 }
 
 #[test]
-fn classifier_repair_details_use_shared_classification_transcript() {
+fn classifier_repair_history_counts_one_classification() {
     use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
     let (_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
@@ -1991,11 +1919,6 @@ fn classifier_repair_details_use_shared_classification_transcript() {
         request: TranscriptRequest::Classification { invocation: 2 },
         status: TranscriptStatus::Failed,
     });
-    let details = model_execution::details(meta, &meta.step_executions[0])
-        .unwrap()
-        .body;
-    assert!(details.contains("Classification attempt 1 (request 2) · Failed"));
-    assert!(details.contains("Classification attempt 2 (repair, request 3) · Failed"));
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(
@@ -2005,70 +1928,284 @@ fn classifier_repair_details_use_shared_classification_transcript() {
     );
     assert_eq!(meta.step_executions[0].transcripts.len(), 1);
     meta.step_executions[0].transcripts[0].status = TranscriptStatus::Completed;
-    let details = model_execution::details(meta, &meta.step_executions[0])
-        .unwrap()
-        .body;
-    assert!(details.contains("Classification attempt 1 (request 2) · Completed"));
-    assert!(details.contains("Classification attempt 2 (repair, request 3) · Completed"));
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        rows[0].settings[0].notes.contains("1 classification"),
+        "{}",
+        rows[0].settings[0].notes
+    );
 }
 
 #[test]
-fn plan_and_git_results_ignore_model_expansion() {
-    for step in ["plan", "git"] {
-        for content in ["", "Original result"] {
-            let (_temp, root) = temp_root();
-            let mut app = test_app(root.clone());
-            let file = if step == "plan" {
-                "plan.md"
-            } else {
-                "output.md"
-            };
-            let (mut run, _) = single_artifact_recent_task(&root, step, file, content);
-            let mut request = recorded_request();
-            request.selection.step = step.into();
-            run.metadata.step_executions[0].requests.push(request);
-            let card = TaskCardSelection::Recent(run.metadata.id);
-            app.recent_tasks = vec![run];
-            app.open_core_tab(MainView::Dashboard);
-            click_step(&mut app, TaskDetailHitScope::Dashboard, card);
-            let _guard = crate::tui::guarded_fs::forbid_io();
-            for key in ['m', 'M'] {
-                app.handle_completion_result_dialog_key(KeyEvent::new(
-                    KeyCode::Char(key),
-                    KeyModifiers::NONE,
-                ));
-                let buffer = render_to_buffer(&mut app, 120, 40);
-                let dialog = app
-                    .layout
-                    .completion_result_body_hit
-                    .as_ref()
-                    .unwrap()
-                    .dialog_area;
-                let frame = buffer_area_text(&buffer, dialog);
-                let area = app
-                    .layout
-                    .completion_result_body_hit
-                    .as_ref()
-                    .unwrap()
-                    .text_area;
-                assert!(!app.toggle_model_details(Some((area.x, area.y))));
-                assert!(
-                    app.pending_completion_result_dialog()
-                        .unwrap()
-                        .model
-                        .is_none()
-                );
-                assert!(!frame.contains("Astra"), "{frame}");
-                assert!(
-                    frame.contains(if content.is_empty() {
-                        "Result unavailable"
-                    } else {
-                        content
-                    }),
-                    "{frame}"
-                );
+fn all_completion_dialogs_omit_model_header_and_keep_selection_without_io() {
+    let check = |app: &mut TuiApp,
+                 expected_first: &str,
+                 token: &str,
+                 history_result: Option<&str>,
+                 expected_buttons: usize,
+                 expect_scroll: bool| {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let (width, height) = (64, 12);
+        for _ in 0..2 {
+            let buffer = render_to_buffer(app, width, height);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            assert_eq!(hit.text_area.y, hit.dialog_area.y + 2);
+            assert_eq!(hit.content_area.y, hit.dialog_area.y + 2);
+            let dialog = buffer_area_text(&buffer, hit.dialog_area);
+            assert!(!dialog.contains("[M]"), "{dialog}");
+            assert!(!dialog.contains("Model details"), "{dialog}");
+            assert!(!dialog.contains("Codex / Astra 6.3 / Medium"), "{dialog}");
+            assert!(!dialog.contains("Why this selection?"), "{dialog}");
+            let body = buffer_area_text(&buffer, hit.text_area);
+            let first = body.lines().next().unwrap_or_default();
+            assert!(first.starts_with(expected_first), "{body}");
+            assert!(body.starts_with(expected_first), "{body}");
+            assert_eq!(
+                app.layout.completion_result_button_hits.len(),
+                expected_buttons
+            );
+            if history_result.is_some() {
+                assert!(first.starts_with("Step"), "{body}");
             }
         }
+        if let Some(result_text) = history_result {
+            let buffer = render_to_buffer(app, width, 40);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            let body = buffer_area_text(&buffer, hit.text_area);
+            let lines: Vec<_> = body.lines().collect();
+            let index = lines
+                .iter()
+                .position(|line| line.contains(result_text))
+                .unwrap_or_else(|| panic!("missing {result_text} in {body}"));
+            assert!(lines[index - 1].trim().is_empty(), "{body}");
+            assert!(!lines[index - 2].trim().is_empty(), "{body}");
+        }
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let buffer = render_to_buffer(app, width, height);
+        let hit = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .clone();
+        let scrolled = app.pending_completion_result_dialog().unwrap().body_scroll;
+        if expect_scroll {
+            assert!(scrolled > 0, "expected a scrollable completion dialog");
+        }
+        let scrolled_body = buffer_area_text(&buffer, hit.text_area);
+        let dialog_before = buffer_area_text(&buffer, hit.dialog_area);
+        app.handle_completion_result_dialog_key(ctrl_key('a'));
+        app.handle_completion_result_dialog_key(ctrl_key('c'));
+        let copied = take_test_clipboard_text().unwrap();
+        for key in ['m', 'M'] {
+            app.handle_completion_result_dialog_key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::NONE,
+            ));
+            let buffer = render_to_buffer(app, width, height);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            assert_eq!(buffer_area_text(&buffer, hit.dialog_area), dialog_before);
+            assert_eq!(buffer_area_text(&buffer, hit.text_area), scrolled_body);
+            assert_eq!(
+                app.pending_completion_result_dialog().unwrap().body_scroll,
+                scrolled
+            );
+        }
+        let hit = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .clone();
+        let (x, y) = (hit.text_area.x, hit.text_area.y);
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        let buffer = render_to_buffer(app, width, height);
+        let hit = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(buffer_area_text(&buffer, hit.dialog_area), dialog_before);
+        assert_eq!(buffer_area_text(&buffer, hit.text_area), scrolled_body);
+        assert_eq!(
+            app.pending_completion_result_dialog().unwrap().body_scroll,
+            scrolled
+        );
+        app.handle_completion_result_dialog_key(ctrl_key('a'));
+        app.handle_completion_result_dialog_key(ctrl_key('c'));
+        assert_eq!(take_test_clipboard_text().unwrap(), copied);
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let buffer = render_to_buffer(app, width, height);
+        let hit = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .clone();
+        let (x, y) = (hit.text_area.y..hit.text_area.bottom())
+            .find_map(|y| {
+                let row = buffer_row_text(&buffer, y, hit.text_area.x, hit.text_area.width);
+                let byte = row.find(token)?;
+                let column = unicode_width::UnicodeWidthStr::width(&row[..byte]);
+                Some((hit.text_area.x + column as u16, y))
+            })
+            .unwrap_or_else(|| panic!("missing token {token}"));
+        let end_x = x + token.len() as u16;
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), end_x, y));
+        app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), end_x, y));
+        app.handle_completion_result_dialog_key(ctrl_key('c'));
+        let selected = take_test_clipboard_text().expect("selected dialog text was not copied");
+        assert!(selected.contains(token), "{selected}");
+        let selection = app
+            .dialog_body_selection
+            .as_ref()
+            .expect("body drag selection should remain active");
+        assert!(selection.has_selection());
+        assert!(!selection.dragging);
+    };
+    let long_lines = |first: &str| {
+        let mut text = first.to_owned();
+        for index in 2..=80 {
+            text.push_str(&format!("\nline {index}"));
+        }
+        text
+    };
+
+    let (_temp, root) = temp_root();
+    let answer = long_lines("Automatic result");
+    let (id, _) = write_completed_ask_task(&root, "ask", "Question", &answer);
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let mut request = recorded_request();
+    request.selection.step = "ask".into();
+    request.selection.role = Some(HarnessRole::WorkflowAsk);
+    metadata.step_executions[0].requests.push(request);
+    store.replace_metadata(&metadata).unwrap();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Dashboard);
+    app.enqueue_completion_result_dialog_for_task(id);
+    show_dashboard_for_modal(&mut app);
+    app.reveal_pending_modal_dialogs();
+    render_to_text(&mut app, 120, 30);
+    check(&mut app, "Automatic result", "Automatic", None, 3, true);
+
+    let review_blockers = (1..=12)
+        .map(|index| json!({"impact": "low", "issue": format!("Issue {index}")}))
+        .collect::<Vec<_>>();
+    let cases = [
+        (
+            "ask",
+            "output.md",
+            long_lines("Ask preview"),
+            "Ask preview",
+            "Ask",
+            None,
+        ),
+        (
+            "plan",
+            "plan.md",
+            long_lines("Plan result"),
+            "Plan result",
+            "Plan",
+            None,
+        ),
+        (
+            "git",
+            "output.json",
+            json!({"subject": "Git result", "body": long_lines("Detail")}).to_string(),
+            "Git result",
+            "Git",
+            None,
+        ),
+        (
+            "tests",
+            "output.json",
+            json!({"passed": true, "summary": long_lines("Tests result"), "commands": []})
+                .to_string(),
+            "Passed",
+            "Passed",
+            None,
+        ),
+        (
+            "implement",
+            "output.json",
+            json!({
+                "summary": long_lines("Implement result"),
+                "validation_summary": "Checked",
+                "changed_files": []
+            })
+            .to_string(),
+            "Step",
+            "Step",
+            Some("Summary"),
+        ),
+        (
+            "review",
+            "output.json",
+            json!({"blockers": review_blockers}).to_string(),
+            "Step",
+            "Step",
+            Some("Review found blocking issues"),
+        ),
+        (
+            "custom",
+            "output.json",
+            json!({
+                "count": 1,
+                "items": (1..=20).map(|index| format!("item {index}")).collect::<Vec<_>>()
+            })
+            .to_string(),
+            "{",
+            "count",
+            None,
+        ),
+        (
+            "git",
+            "output.md",
+            String::new(),
+            "Result unavailable",
+            "Result",
+            None,
+        ),
+    ];
+    for (step, file, content, expected_first, token, history_result) in cases {
+        let (_temp, root) = temp_root();
+        let (mut run, _) = single_artifact_recent_task(&root, step, file, &content);
+        let mut request = recorded_request();
+        request.selection.step = step.into();
+        run.metadata.step_executions[0].requests.push(request);
+        let mut app = test_app(root);
+        let card = TaskCardSelection::Recent(run.metadata.id);
+        app.recent_tasks = vec![run];
+        app.open_core_tab(MainView::Dashboard);
+        click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+        check(
+            &mut app,
+            expected_first,
+            token,
+            history_result,
+            2,
+            !content.is_empty(),
+        );
     }
 }
 
@@ -2226,7 +2363,7 @@ fn history_attempt_settings_evidence_and_markdown() {
 }
 
 #[test]
-fn opencode_go_models_shorten_in_summaries_and_history_while_details_keep_full_ids() {
+fn opencode_go_models_shorten_in_summaries_and_history_while_markdown_keeps_full_ids() {
     let (_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
     let mut request = recorded_request();
@@ -2247,20 +2384,10 @@ fn opencode_go_models_shorten_in_summaries_and_history_while_details_keep_full_i
     run.metadata.step_executions[0].requests.push(request);
     let rows = model_execution::history(&run.metadata, false);
     assert_eq!(rows[0].settings[0].model, "OpenCode / gpt-6-luna / High");
-    let details =
-        model_execution::details(&run.metadata, &run.metadata.step_executions[0]).unwrap();
-    assert!(
-        details.summary.contains("gpt-6-luna"),
-        "{}",
-        details.summary
-    );
-    assert!(details.body.contains("gpt-6-luna"), "{}", details.body);
-    assert!(
-        details
-            .body
-            .contains("opencode-go/gpt-6-luna / opencode-go/gpt-6-luna"),
-        "{}",
-        details.body
+    let full = model_execution::history(&run.metadata, true);
+    assert_eq!(
+        full[0].settings[0].model,
+        "OpenCode / opencode-go/gpt-6-luna / High"
     );
     let md = model_execution::history_markdown(&run.metadata);
     assert!(md.contains("opencode-go/gpt-6-luna"), "{md}");
@@ -2756,7 +2883,7 @@ fn missing_or_corrupt_attempt_audits_and_single_attempt_fallback() {
 }
 
 #[test]
-fn opencode_go_label_collisions_keep_requested_confirmed_comparisons_accurate() {
+fn opencode_go_label_collisions_keep_requested_confirmed_history_accurate() {
     let (_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
     let mut request = recorded_request();
@@ -2779,15 +2906,6 @@ fn opencode_go_label_collisions_keep_requested_confirmed_comparisons_accurate() 
     assert_eq!(
         rows[0].settings[0].model,
         "OpenCode / glm-5.4 → opencode-go/glm-5.4 / High"
-    );
-    let details =
-        model_execution::details(&run.metadata, &run.metadata.step_executions[0]).unwrap();
-    assert!(
-        details
-            .body
-            .contains("Model  glm-5.4 / opencode-go/glm-5.4 ⚠"),
-        "{}",
-        details.body
     );
     let md = model_execution::history_markdown(&run.metadata);
     assert!(md.contains("glm-5.4 → opencode-go/glm-5.4"), "{md}");

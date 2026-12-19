@@ -219,11 +219,6 @@ impl SelectableTextBody {
         }
     }
 
-    /// Keep the result's source mapping intact when adding plain-text model details.
-    pub(super) fn prepend_details(&mut self, text: String, width: usize) {
-        self.prepend_text(Text::from(text), width);
-    }
-
     fn prepend_text(&mut self, mut header: Text<'static>, width: usize) {
         header.push_line(Line::default());
         let mut prefix = Self::from_exact_text(header, width);

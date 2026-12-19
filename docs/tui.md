@@ -180,7 +180,7 @@ Connectors are canonical in [Connectors](connectors.md); worktree reuse and deli
 
 Settings opens on **General**. Click **General [g]**, **Git & GitHub [h]**, or **Prompts [p]** in the navigation strip, or use the shortcut letters. Each page remembers its selection during the session. On Prompts, use the shortcuts from the list. Editors and search accept the letters as text. Leaving Prompts still checks for pending drafts. General keeps Git model roles, full-width Preferences, and Files & Status.
 
-**Preferences** has three always-expanded groups. **Tasks** sets Max active tasks and Dashboard task age. **Review** sets Minimum review impact and Review rework effort. **Workspace** lets you rerun First-use onboarding and edit Label definitions.
+**Preferences** has three always-expanded groups. **Tasks** sets Max active tasks and Dashboard task age. **Review** sets Minimum review impact and Review rework effort. **Workspace** lets you rerun First-use onboarding; Label definitions displays configured labels as colored squares and opens the `label=color` text editor.
 
 Up/Down moves between model roles and preferences, skipping headings. Short panes scroll to keep the selection visible. The mouse wheel over Preferences moves one control per notch without changing values or pane focus. From a model role, either direction selects the first preference. The wheel stops at the first and last controls and has no effect while a picker is open. Click anywhere on a Tasks row to select it, then use Left/Right to adjust or Enter or Space to reset. Clicking a Review or Workspace row opens its control.
 

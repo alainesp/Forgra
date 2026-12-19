@@ -1,5 +1,12 @@
 use super::*;
 
+use unicode_width::UnicodeWidthChar;
+
+enum PreferenceValue {
+    Plain(String),
+    LabelDefinitions,
+}
+
 pub(super) fn preference_column(width: u16) -> u16 {
     // Reserve the longest picker entry, brackets and arrow.
     let reserved = crate::harness_config::ReviewReworkEffort::ALL
@@ -481,44 +488,44 @@ impl TuiApp {
         let style = preference_row_style(selected, self.palette);
         let (value, picker, hint) = match action {
             SettingsAction::MaxActiveTasks => (
-                self.max_active_tasks_config
-                    .unwrap_or(self.max_active_tasks)
-                    .to_string(),
+                PreferenceValue::Plain(
+                    self.max_active_tasks_config
+                        .unwrap_or(self.max_active_tasks)
+                        .to_string(),
+                ),
                 false,
                 self.max_active_tasks_config.is_none().then_some("default"),
             ),
             SettingsAction::DashboardTaskAge => (
-                dashboard_max_age_summary_label(self.dashboard_max_age_hours),
+                PreferenceValue::Plain(dashboard_max_age_summary_label(
+                    self.dashboard_max_age_hours,
+                )),
                 false,
                 self.dashboard_max_age_hours_config
                     .is_none()
                     .then_some("default"),
             ),
             SettingsAction::ReviewEffort => (
-                self.forgra_config
-                    .review
-                    .rework_effort
-                    .unwrap_or_default()
-                    .label()
-                    .to_owned(),
+                PreferenceValue::Plain(
+                    self.forgra_config
+                        .review
+                        .rework_effort
+                        .unwrap_or_default()
+                        .label()
+                        .to_owned(),
+                ),
                 true,
                 None,
             ),
             SettingsAction::MinimumReviewImpact => (
-                format!("{:?}", self.forgra_config.review.minimum_impact),
+                PreferenceValue::Plain(format!("{:?}", self.forgra_config.review.minimum_impact)),
                 true,
                 Some("Findings below the minimum are optional."),
             ),
-            SettingsAction::RerunOnboarding => ("rerun".to_owned(), false, None),
-            SettingsAction::LabelDefinitions => (
-                if self.label_definitions.is_empty() {
-                    "none".to_owned()
-                } else {
-                    label_definition_tokens(&self.label_definitions)
-                },
-                false,
-                None,
-            ),
+            SettingsAction::RerunOnboarding => {
+                (PreferenceValue::Plain("rerun".to_owned()), false, None)
+            }
+            SettingsAction::LabelDefinitions => (PreferenceValue::LabelDefinitions, false, None),
             _ => unreachable!("GitHub actions have a separate page"),
         };
 
@@ -530,9 +537,25 @@ impl TuiApp {
         };
         let available = width - column;
         let arrow = if picker && available >= 5 { " ▾" } else { "" };
-        let value =
-            truncate_display_width(&value, available.saturating_sub(2 + display_width(arrow)));
-        let mut line = Line::styled(format!("{prefix}[{value}{arrow}]"), style);
+        let value_budget = available.saturating_sub(2 + display_width(arrow));
+        let mut spans = Vec::new();
+        spans.push(Span::styled(prefix, style));
+        spans.push(Span::styled("[", style));
+        match value {
+            PreferenceValue::Plain(value) => {
+                let value = truncate_display_width(&value, value_budget);
+                if !value.is_empty() {
+                    spans.push(Span::styled(value, style));
+                }
+            }
+            PreferenceValue::LabelDefinitions => spans.extend(label_definition_value_spans(
+                &self.label_definitions,
+                style,
+                value_budget,
+            )),
+        }
+        spans.push(Span::styled(format!("{arrow}]"), style));
+        let mut line = Line::from(spans);
         if let Some(hint) = hint
             && line.width() + 2 + display_width(hint) <= width
         {
@@ -543,4 +566,111 @@ impl TuiApp {
         }
         line
     }
+}
+
+fn label_definition_value_spans(
+    definitions: &[ConfiguredLabel<Color>],
+    row_style: Style,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    if definitions.is_empty() {
+        let text = truncate_display_width("none", max_width);
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::styled(text, row_style)]
+        };
+    }
+
+    let entries_width = definitions
+        .iter()
+        .map(|definition| 2 + display_width(&definition.name))
+        .sum::<usize>()
+        + 2 * (definitions.len() - 1);
+    let mut spans = Vec::new();
+    if entries_width <= max_width {
+        for (index, definition) in definitions.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled("  ", row_style));
+            }
+            push_label_definition_spans(&mut spans, definition, row_style);
+        }
+        return spans;
+    }
+
+    // Entries will be omitted, so reserve one column for a visible ellipsis.
+    let complete_capacity = max_width.saturating_sub(1);
+    let mut used = 0;
+    let mut complete = 0;
+    for definition in definitions {
+        let separator_width = if complete > 0 { 2 } else { 0 };
+        let entry_width = separator_width + 2 + display_width(&definition.name);
+        if used + entry_width > complete_capacity {
+            break;
+        }
+        if complete > 0 {
+            spans.push(Span::styled("  ", row_style));
+        }
+        push_label_definition_spans(&mut spans, definition, row_style);
+        used += entry_width;
+        complete += 1;
+    }
+    if complete > 0 {
+        spans.push(Span::styled("…", row_style));
+        return spans;
+    }
+
+    // Even the first complete entry plus the ellipsis does not fit; keep its
+    // square and truncate the name by display width instead of orphaning it.
+    let first = &definitions[0];
+    if max_width == 0 {
+        return spans;
+    }
+    let square_style = row_style.patch(Style::default().fg(first.color));
+    spans.push(Span::styled("■", square_style));
+    if max_width == 1 {
+        return spans;
+    }
+    let name_budget = if max_width == 2 { 1 } else { max_width - 2 };
+    let name = truncate_display_width_with_ellipsis(&first.name, name_budget);
+    if max_width > 2 {
+        spans.push(Span::styled(" ", row_style));
+    }
+    if !name.is_empty() {
+        spans.push(Span::styled(name, row_style));
+    }
+    spans
+}
+
+fn push_label_definition_spans(
+    spans: &mut Vec<Span<'static>>,
+    definition: &ConfiguredLabel<Color>,
+    row_style: Style,
+) {
+    let square_style = row_style.patch(Style::default().fg(definition.color));
+    spans.push(Span::styled("■", square_style));
+    spans.push(Span::styled(" ", row_style));
+    spans.push(Span::styled(definition.name.clone(), row_style));
+}
+
+fn truncate_display_width_with_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let target_width = max_width - 1;
+    let mut truncated = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width > target_width {
+            break;
+        }
+        truncated.push(ch);
+        used += width;
+    }
+    truncated.push('…');
+    truncated
 }

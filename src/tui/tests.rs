@@ -37084,6 +37084,196 @@ fn settings_mouse_clicks_visible_label_definitions_text() {
     );
 }
 
+fn settings_label_definitions_row(
+    app: &mut TuiApp,
+    width: u16,
+    height: u16,
+) -> (Buffer, Rect, String) {
+    let buffer = render_to_buffer(app, width, height);
+    let hit = main_hit(app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::LabelDefinitions)
+        )
+    });
+    let row = buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width);
+    (buffer, hit.area, row)
+}
+
+fn settings_preference_bracket_value(row: &str) -> &str {
+    let start = row.find('[').expect("preference value start") + 1;
+    let end = row[start..]
+        .find(']')
+        .map(|offset| start + offset)
+        .expect("preference value end");
+    &row[start..end]
+}
+
+#[test]
+fn settings_label_definitions_render_colored_squares() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.icon_mode = IconMode::Ascii;
+    app.open_core_tab(MainView::Settings);
+    app.label_definitions = vec![
+        crate::labels::ConfiguredLabel {
+            name: "bug".to_owned(),
+            color: Color::Red,
+        },
+        crate::labels::ConfiguredLabel {
+            name: "feature".to_owned(),
+            color: Color::Rgb(12, 34, 56),
+        },
+    ];
+
+    let (buffer, area, row) = settings_label_definitions_row(&mut app, 140, 40);
+    let value = settings_preference_bracket_value(&row);
+    assert_eq!(value, "■ bug  ■ feature");
+    assert!(!row.contains("bug=red"), "{row}");
+    assert!(!row.contains('='), "{row}");
+    assert!(!row.contains("#bug"), "{row}");
+    assert!(row.find("bug").unwrap() < row.find("feature").unwrap());
+
+    let squares = (area.x..area.right())
+        .filter(|&x| buffer[(x, area.y)].symbol() == "■")
+        .collect::<Vec<_>>();
+    assert_eq!(squares.len(), 2);
+    assert_eq!(buffer[(squares[0], area.y)].fg, Color::Red);
+    assert_eq!(buffer[(squares[1], area.y)].fg, Color::Rgb(12, 34, 56));
+}
+
+#[test]
+fn settings_selected_label_definitions_keep_swatch_colors_and_selection_background() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+    app.label_definitions = vec![
+        crate::labels::ConfiguredLabel {
+            name: "bug".to_owned(),
+            color: Color::Red,
+        },
+        crate::labels::ConfiguredLabel {
+            name: "feature".to_owned(),
+            color: Color::Rgb(12, 34, 56),
+        },
+    ];
+
+    let (buffer, area, row) = settings_label_definitions_row(&mut app, 140, 40);
+    assert_eq!(settings_preference_bracket_value(&row), "■ bug  ■ feature");
+    let open_x = (area.x..area.right())
+        .find(|&x| buffer[(x, area.y)].symbol() == "[")
+        .expect("opening bracket");
+    let close_x = (area.x..area.right())
+        .find(|&x| buffer[(x, area.y)].symbol() == "]")
+        .expect("closing bracket");
+    let mut square_colors = Vec::new();
+    for x in open_x..=close_x {
+        let cell = &buffer[(x, area.y)];
+        assert_eq!(
+            cell.bg,
+            app.palette.selection_bg,
+            "x={x} symbol={:?}",
+            cell.symbol()
+        );
+        if cell.symbol() == "■" {
+            square_colors.push(cell.fg);
+        } else {
+            assert_eq!(
+                cell.fg,
+                app.palette.selection_fg,
+                "x={x} symbol={:?}",
+                cell.symbol()
+            );
+        }
+    }
+    assert_eq!(square_colors, vec![Color::Red, Color::Rgb(12, 34, 56)]);
+}
+
+#[test]
+fn settings_label_definitions_empty_summary_renders_none() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.label_definitions.clear();
+    app.open_core_tab(MainView::Settings);
+
+    let (_buffer, _area, row) = settings_label_definitions_row(&mut app, 140, 40);
+
+    assert_eq!(settings_preference_bracket_value(&row), "none");
+    assert!(!row.contains('■'), "{row}");
+}
+
+#[test]
+fn settings_label_definitions_overflow_keeps_complete_entries_and_ellipsis() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+    app.label_definitions = [
+        ("alpha", Color::Red),
+        ("beta", Color::Green),
+        ("gamma", Color::Blue),
+        ("delta", Color::Yellow),
+        ("epsilon", Color::Magenta),
+    ]
+    .into_iter()
+    .map(|(name, color)| crate::labels::ConfiguredLabel {
+        name: name.to_owned(),
+        color,
+    })
+    .collect();
+
+    for width in [60, 44, 40, 34] {
+        let (_buffer, _area, row) = settings_label_definitions_row(&mut app, width, 40);
+        let value = settings_preference_bracket_value(&row);
+        assert!(value.ends_with('…'), "width={width}: {value:?}");
+        let complete = value.strip_suffix('…').unwrap();
+        let entries = complete.split("  ").collect::<Vec<_>>();
+        assert!(!entries.is_empty(), "width={width}: {value:?}");
+        assert!(
+            entries.len() < app.label_definitions.len(),
+            "width={width}: {value:?}"
+        );
+        for (entry, definition) in entries.iter().zip(&app.label_definitions) {
+            assert_eq!(*entry, format!("■ {}", definition.name));
+        }
+        assert_eq!(
+            value.matches('■').count(),
+            entries.len(),
+            "width={width}: {value:?}"
+        );
+        assert!(!value.contains('='), "width={width}: {value:?}");
+    }
+}
+
+#[test]
+fn settings_label_definitions_extremely_narrow_keeps_square_and_truncates_first_name() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::LabelDefinitions);
+    app.label_definitions = vec![
+        crate::labels::ConfiguredLabel {
+            name: "界面界面界面".to_owned(),
+            color: Color::Red,
+        },
+        crate::labels::ConfiguredLabel {
+            name: "next".to_owned(),
+            color: Color::Blue,
+        },
+    ];
+
+    let (_buffer, _area, row) = settings_label_definitions_row(&mut app, 24, 40);
+    let value = settings_preference_bracket_value(&row);
+
+    assert!(value.starts_with("■ "), "{value:?}");
+    assert!(value.ends_with('…'), "{value:?}");
+    assert!(value.contains('界'), "{value:?}");
+    assert!(!value.contains("界面界面界面"), "{value:?}");
+    assert_eq!(value.matches('■').count(), 1, "{value:?}");
+    assert!(!value.contains("next"), "{value:?}");
+}
+
 #[test]
 fn settings_github_text_rows_edit_and_persist() {
     fn set_github_edit(app: &mut TuiApp, text: &str) {

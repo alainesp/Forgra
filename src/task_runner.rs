@@ -1003,6 +1003,7 @@ pub(crate) fn retain_workflow_input_image_attachments(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
 ) -> Result<()> {
+    let verify_for_ask = metadata.is_user_ask();
     let Some(input) = metadata.input.as_mut() else {
         return Ok(());
     };
@@ -1014,7 +1015,12 @@ pub(crate) fn retain_workflow_input_image_attachments(
     fs::create_dir_all(&attachments_dir)?;
     for (index, attachment) in input.image_attachments.iter_mut().enumerate() {
         let source = workflow_image_attachment_source_path(store, &attachment.path)?;
-        let file_name = format!("image-{:02}.png", index + 1);
+        let file_name = if verify_for_ask {
+            let digest = crate::trust_store::sha256_hex(&fs::read(&source)?);
+            format!("image-{:02}-sha256-{digest}.png", index + 1)
+        } else {
+            format!("image-{:02}.png", index + 1)
+        };
         let destination = attachments_dir.join(&file_name);
         if source != destination {
             fs::copy(&source, &destination).with_context(|| {

@@ -54,8 +54,229 @@ pub(super) fn ask_executions(metadata: &TaskMetadata) -> impl Iterator<Item = As
         })
 }
 
+#[derive(Default)]
+pub(super) struct AskImplementation {
+    pub background: String,
+    pub exchanges: usize,
+    pub omitted: usize,
+    pub images: Vec<ComposerImageAttachment>,
+    pub files: Vec<opencode::Snapshot>,
+    pub missing: usize,
+}
+
+impl AskImplementation {
+    fn add_image(&mut self, image: &HarnessImageAttachment, path: Result<Utf8PathBuf>) {
+        let read = || -> Result<_> {
+            anyhow::ensure!(
+                self.images.len() < COMPOSER_IMAGE_ATTACHMENT_LIMIT
+                    && image.size_bytes <= COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES as u64
+                    && image.mime_type == "image/png",
+                "Unsupported image"
+            );
+            let path = path?;
+            anyhow::ensure!(
+                fs::metadata(&path)?.len() == image.size_bytes,
+                "Changed image"
+            );
+            let expected = image
+                .path
+                .file_stem()
+                .and_then(|s| s.split_once("-sha256-"))
+                .context("Missing image digest")?
+                .1;
+            let png_bytes = fs::read(path)?;
+            anyhow::ensure!(
+                crate::trust_store::sha256_hex(&png_bytes) == expected,
+                "Changed image"
+            );
+            let dimensions = image::ImageReader::with_format(
+                std::io::Cursor::new(&png_bytes),
+                image::ImageFormat::Png,
+            )
+            .into_dimensions()?;
+            anyhow::ensure!(dimensions == (image.width, image.height), "Changed image");
+            Ok(ComposerImageAttachment {
+                name: image.name.clone(),
+                width: image.width,
+                height: image.height,
+                size_bytes: image.size_bytes,
+                png_bytes,
+            })
+        };
+        match read() {
+            Ok(image) => self.images.push(image),
+            Err(_) => self.missing += 1,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+#[test]
+fn ask_handoff_image_requires_matching_digest_even_for_same_size_png() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("image-01.png");
+    let write = |color| {
+        image::RgbaImage::from_pixel(1, 1, image::Rgba(color))
+            .save(&path)
+            .unwrap();
+        fs::read(&path).unwrap()
+    };
+    let original = write([255, 0, 0, 255]);
+    let mut image = HarnessImageAttachment {
+        name: "image.png".into(),
+        path: path.clone(),
+        mime_type: "image/png".into(),
+        width: 1,
+        height: 1,
+        size_bytes: original.len() as u64,
+    };
+    let mut context = AskImplementation::default();
+    context.add_image(&image, Ok(path.clone()));
+    let digest = crate::trust_store::sha256_hex(&original);
+    image.path = format!("image-01-sha256-{digest}.png").into();
+    context.add_image(&image, Ok(path.clone()));
+    let replacement = write([0, 255, 0, 255]);
+    assert_eq!(original.len(), replacement.len());
+    context.add_image(&image, Ok(path));
+    assert_eq!(context.missing, 2);
+    assert_eq!(context.images.len(), 1);
+    assert_eq!(context.images[0].png_bytes, original);
+}
+
+fn conversation_reply(
+    turn: &InteractiveSessionTurnRecord,
+    events: &[TranscriptEvent],
+    harness: InteractiveHarness,
+) -> String {
+    let mut reply = conversation_events(events, harness).into_owned();
+    reply.retain(|e| native_prompt_text(e).is_none());
+    turn.insert_steering_with(&mut reply, 0, |item| {
+        if item.status != crate::acp::Delivery::Accepted {
+            return None;
+        }
+        codex_session_answer_marker_event(
+            turn.turn_generation.unwrap_or_default(),
+            &item.launch.prompt,
+        )
+    });
+    reply
+        .into_iter()
+        .filter_map(|e| match e {
+            TranscriptEvent::Agent { body } => Some(body),
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                body,
+                ..
+            } if method == super::transcript::CODEX_SESSION_ANSWER_METHOD => {
+                Some(format!("\n\nUser:\n{body}\n\nAssistant:\n"))
+            }
+            _ => None,
+        })
+        .collect::<String>()
+}
+
 impl AskKey {
-    fn answer(self, store: &ArtifactStore) -> Result<String> {
+    pub(super) fn implementation_context(
+        self,
+        base: &Utf8Path,
+        session: Uuid,
+        generation: u64,
+        proposal: &str,
+    ) -> Result<AskImplementation> {
+        use crate::log_redaction::redact_transcript_text as redact;
+        let (store, metadata) = self.validated_task(base)?;
+        let record = self.load(base)?.context("Missing Ask conversation")?;
+        let ask = record.ask.as_ref().context("Missing Ask identity")?;
+        anyhow::ensure!(
+            record.id == session
+                && record
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.turn_generation == Some(generation)
+                        && t.status == InteractiveSessionTurnStatus::Completed
+                        && ask
+                            .launches
+                            .get(&t.index)
+                            .is_some_and(|l| l.preset == InteractivePreset::Plan)),
+            "Stale Ask proposal"
+        );
+        let mut context = AskImplementation {
+            background: format!(
+                "Original Ask question\n{}\n\nOriginal Ask answer\n{}",
+                redact(question(&metadata)),
+                redact(&self.answer(&store)?)
+            ),
+            ..Default::default()
+        };
+        let proposal = redact(proposal);
+        let mut history = Vec::new();
+        let mut remaining = HISTORY_BUDGET;
+        let completed = record
+            .turns
+            .iter()
+            .rev()
+            .filter(|t| t.status == InteractiveSessionTurnStatus::Completed);
+        let total = completed.clone().count();
+        for turn in completed {
+            let launch = ask.launches.get(&turn.index).context("Missing Ask input")?;
+            let events = self.plan_events(base, turn.index)?;
+            let mut text = conversation_reply(turn, &events, record.harness);
+            let prompt = launch.display_prompt.as_deref().unwrap_or(&launch.prompt);
+            if record.harness.is_acp() {
+                text = text
+                    .replace("<proposed_plan>", "")
+                    .replace("</proposed_plan>", "");
+            }
+            let exchange = redact(&format!("\n\nUser\n{prompt}\n\nAssistant\n{text}"))
+                .replace(&proposal, "[approved plan above]");
+            if exchange.len() > remaining {
+                break;
+            }
+            remaining -= exchange.len();
+            history.push(exchange);
+            for input in std::iter::once(launch).chain(
+                turn.steering
+                    .iter()
+                    .filter(|s| s.status == crate::acp::Delivery::Accepted)
+                    .map(|s| &s.launch),
+            ) {
+                for image in &input.image_attachments {
+                    context.add_image(image, self.saved_image(base, image));
+                }
+                for file in &input.text_files {
+                    if record.harness == InteractiveHarness::OpenCode
+                        && let Ok(copy) = file.copy_from_ask(base, self)
+                    {
+                        context.files.push(copy);
+                        if opencode::validate(&context.files).is_ok() {
+                            continue;
+                        }
+                        context.files.pop();
+                    }
+                    context.missing += 1;
+                }
+            }
+        }
+        if let Some(input) = metadata.input {
+            for image in &input.image_attachments {
+                context.add_image(
+                    image,
+                    crate::task_runner::workflow_image_attachment_request_path(&store, &image.path),
+                );
+            }
+        }
+        context.exchanges = history.len();
+        context.omitted = total - history.len();
+        for exchange in history.into_iter().rev() {
+            context.background.push_str(&exchange);
+        }
+        context.background = context
+            .background
+            .replace(&proposal, "[approved plan above]");
+        Ok(context)
+    }
+
+    pub(super) fn answer(self, store: &ArtifactStore) -> Result<String> {
         let path = store
             .execution(self.sequence)?
             .output_path(StepArtifactFormat::Markdown);
@@ -124,7 +345,7 @@ impl AskKey {
         Ok(self.validated_task(base)?.0)
     }
 
-    fn validated_task(self, base: &Utf8Path) -> Result<(ArtifactStore, TaskMetadata)> {
+    pub(super) fn validated_task(self, base: &Utf8Path) -> Result<(ArtifactStore, TaskMetadata)> {
         let store = ArtifactStore::open(base, self.task)?;
         let metadata = store.read_metadata()?;
         anyhow::ensure!(
@@ -190,7 +411,7 @@ impl AskKey {
     }
 }
 
-fn question(metadata: &TaskMetadata) -> &str {
+pub(super) fn question(metadata: &TaskMetadata) -> &str {
     metadata
         .input
         .as_ref()
@@ -688,13 +909,14 @@ impl TuiApp {
             let mut config = self.composer.config();
             config.mode = ComposerMode::Interactive;
             config.interactive_harness = harness;
-            if let Some(ask) = self
-                .interactive_sessions
-                .iter()
-                .find(|r| r.id == id)
-                .and_then(|r| r.ask.as_ref())
+            if let Some(record) = self.interactive_sessions.iter().find(|r| r.id == id)
+                && let Some(ask) = &record.ask
             {
-                config.interactive_preset = InteractivePreset::Default;
+                config.interactive_preset = record
+                    .composer_settings
+                    .as_ref()
+                    .map(|(preset, _)| preset.persistent())
+                    .unwrap_or_default();
                 let target = config.targets.entry(harness).or_default();
                 target.model.clone_from(&ask.settings.model);
                 target.effort.clone_from(&ask.settings.effort);
@@ -933,6 +1155,18 @@ impl AskKey {
         Ok(records)
     }
 
+    pub(super) fn plan_events(self, base: &Utf8Path, index: u32) -> Result<Vec<TranscriptEvent>> {
+        let dir = self.dir(base);
+        let roots = ContainmentRoots::from_existing_dirs([(&*dir, "Ask conversation")])?;
+        let path = roots.resolve_existing_file(
+            base,
+            &ask_turn_paths(&dir, index).markdown,
+            "Ask transcript",
+        )?;
+        crate::artifacts::decode_transcript_events(&fs::read_to_string(path)?)?
+            .context("Missing Ask transcript")
+    }
+
     pub fn saved_image(
         self,
         base: &Utf8Path,
@@ -947,6 +1181,12 @@ impl AskKey {
                 && fs::metadata(&path)?.len() == image.size_bytes,
             "Attachment unavailable or changed"
         );
+        if let Some((_, expected)) = path.file_stem().and_then(|s| s.split_once("-sha256-")) {
+            anyhow::ensure!(
+                crate::trust_store::sha256_hex(&fs::read(&path)?) == expected,
+                "Ask attachment changed"
+            );
+        }
         Ok(path)
     }
 
@@ -975,31 +1215,8 @@ impl AskKey {
                 .context("Missing saved Ask prompt")?
                 .prompt
                 .trim();
-            let mut reply = events(&ask_turn_paths(&self.dir(base), turn.index).markdown)?;
-            reply.retain(|e| native_prompt_text(e).is_none());
-            turn.insert_steering_with(&mut reply, 0, |item| {
-                if item.status != crate::acp::Delivery::Accepted {
-                    return None;
-                }
-                codex_session_answer_marker_event(
-                    turn.turn_generation.unwrap_or_default(),
-                    &item.launch.prompt,
-                )
-            });
-            let reply = reply
-                .into_iter()
-                .filter_map(|e| match e {
-                    TranscriptEvent::Agent { body } => Some(body),
-                    TranscriptEvent::ToolOutput {
-                        method: Some(method),
-                        body,
-                        ..
-                    } if method == super::transcript::CODEX_SESSION_ANSWER_METHOD => {
-                        Some(format!("\n\nUser:\n{body}\n\nAssistant:\n"))
-                    }
-                    _ => None,
-                })
-                .collect::<String>();
+            let events = events(&ask_turn_paths(&self.dir(base), turn.index).markdown)?;
+            let reply = conversation_reply(turn, &events, record.harness);
             let exchange = format!("\n\nUser:\n{prompt}\n\nAssistant:\n{reply}");
             if reply.trim().is_empty() || exchange.len() > remaining {
                 notice.push_str(" Some earlier exchanges were omitted.");

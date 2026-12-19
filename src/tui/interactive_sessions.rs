@@ -293,6 +293,16 @@ impl InteractiveSessionTerminalResult {
 }
 
 impl InteractiveSessionRecord {
+    fn plan_launch<'a>(
+        &'a self,
+        turn: &'a InteractiveSessionTurnRecord,
+    ) -> Option<&'a InteractiveLaunchOptions> {
+        match &self.ask {
+            Some(ask) => ask.launches.get(&turn.index),
+            None => turn.acp_launch.as_ref(),
+        }
+    }
+
     pub(super) fn capture_plan(
         &self,
         base: &Utf8Path,
@@ -312,8 +322,8 @@ impl InteractiveSessionRecord {
             .rev()
             .take_while(|t| {
                 t.status == InteractiveSessionTurnStatus::Completed
-                    && t.acp_launch
-                        .as_ref()
+                    && self
+                        .plan_launch(t)
                         .is_some_and(|l| l.preset == InteractivePreset::Plan && !l.compact)
             })
             .count();
@@ -323,16 +333,41 @@ impl InteractiveSessionRecord {
             "Missing completed Plan turn"
         );
         let workspace = ContainmentRoots::from_existing_dirs([(base, "workspace")])?;
-        let path = interactive_session_cleanup_artifact_roots(base)?.resolve_existing_file(
-            base,
-            self.transcript_path
-                .as_deref()
-                .context("Missing transcript path")?,
-            "planning transcript",
-        )?;
-        let path = workspace.resolve_existing_file(base, &path, "planning transcript")?;
-        let mut events = decode_transcript_events(&std::fs::read_to_string(path)?)?
-            .context("Missing transcript")?;
+        let ask = self.ask.as_ref().map(|a| a.key);
+        let mut background = None;
+        let mut events = if let Some(key) = ask {
+            key.checkout(base, &self.cwd)?;
+            let (store, metadata) = key.validated_task(base)?;
+            background = Some(format!(
+                "Original Ask question\n{}\n\nOriginal Ask answer\n{}",
+                redact(ask_chat::question(&metadata)),
+                redact(&key.answer(&store)?)
+            ));
+            let mut events = Vec::new();
+            for turn in turns {
+                let part = key.plan_events(base, turn.index)?;
+                ensure!(
+                    part.iter()
+                        .filter(|e| native_prompt_text(e).is_some())
+                        .count()
+                        == 1,
+                    "Missing or ambiguous Ask prompt"
+                );
+                events.extend(part);
+            }
+            events
+        } else {
+            let path = interactive_session_cleanup_artifact_roots(base)?.resolve_existing_file(
+                base,
+                self.transcript_path
+                    .as_deref()
+                    .context("Missing transcript path")?,
+                "planning transcript",
+            )?;
+            let path = workspace.resolve_existing_file(base, &path, "planning transcript")?;
+            decode_transcript_events(&std::fs::read_to_string(path)?)?
+                .context("Missing transcript")?
+        };
         let markers = events
             .iter()
             .enumerate()
@@ -340,7 +375,7 @@ impl InteractiveSessionRecord {
             .collect::<Vec<_>>();
         ensure!(markers.len() >= count, "Missing prompt markers");
         let selected = &markers[markers.len() - count..];
-        let first = turns[0].acp_launch.as_ref().unwrap();
+        let first = self.plan_launch(&turns[0]).unwrap();
         // Image-only launches store the generated request in prompt. Text-only
         // attachments have neither prompt, so retain their displayed file labels.
         let request = [first.display_prompt.as_deref(), Some(first.prompt.as_str())]
@@ -350,7 +385,10 @@ impl InteractiveSessionRecord {
             .unwrap_or_else(|| selected[0].1.body());
         let input = WorkflowInput {
             target: self.cwd.clone(),
-            user_prompt: redact(request),
+            user_prompt: match &background {
+                Some(text) => format!("{}\n\nBackground\n{text}", redact(request)),
+                None => redact(request),
+            },
             input: None,
             image_attachments: vec![],
         };
@@ -369,22 +407,26 @@ impl InteractiveSessionRecord {
                 "Ambiguous planning transcript"
             );
             let mut refs = Vec::new();
-            for launch in turn
-                .acp_launch
-                .iter()
-                .chain(turn.steering.iter().map(|s| &s.launch))
-            {
+            for launch in self.plan_launch(turn).into_iter().chain(
+                turn.steering
+                    .iter()
+                    .filter(|s| ask.is_none() || s.status == crate::acp::Delivery::Accepted)
+                    .map(|s| &s.launch),
+            ) {
                 for image in &launch.image_attachments {
                     let name = format!("attachment-{}.png", attachments.len() + 1);
                     refs.push(json!({"file":name,"name":redact(&image.name)}));
-                    let path = checked_chat_attachment(base, image)?;
+                    let path = match ask {
+                        Some(key) => key.saved_image(base, image)?,
+                        None => checked_chat_attachment(base, image)?,
+                    };
                     let path = workspace.resolve_existing_file(base, &path, "planning image")?;
                     attachments.push((name, std::fs::read(path)?));
                 }
                 for file in &launch.text_files {
                     let name = format!("attachment-{}.txt", attachments.len() + 1);
                     refs.push(json!({"file":name,"name":redact(&file.label())}));
-                    attachments.push((name, redact(&file.load(base, None)?).into_bytes()));
+                    attachments.push((name, redact(&file.load(base, ask)?).into_bytes()));
                 }
             }
             history.push(
@@ -426,6 +468,9 @@ impl InteractiveSessionRecord {
             );
         }
         let mut transcript = String::new();
+        if let Some(text) = background {
+            transcript.push_str(&encode_transcript_event(&TranscriptEvent::agent(text))?);
+        }
         for mut event in conversation.into_owned() {
             if let TranscriptEvent::ToolCall { params, .. } = &mut event {
                 // Keep the readable tool description without raw provider arguments.
@@ -433,12 +478,15 @@ impl InteractiveSessionRecord {
             }
             transcript.push_str(&encode_transcript_event(&event.redacted())?);
         }
-        let import = crate::task_runner::InteractivePlan {
+        let mut import = crate::task_runner::InteractivePlan {
             plan: redact(proposal),
             transcript,
             attachments,
             source: json!({"session_id":self.id,"provider":self.harness,"turns":history}),
         };
+        if let Some(key) = ask {
+            import.source["ask"] = json!(key);
+        }
         Ok((input, import))
     }
 

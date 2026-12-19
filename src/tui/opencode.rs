@@ -44,6 +44,13 @@ impl Snapshot {
             .join(self.id.to_string())
             .join("text.txt")
     }
+    pub(super) fn copy_from_ask(&self, base: &Utf8Path, key: AskKey) -> Result<Self> {
+        Ok(Self {
+            text: self.load(base, Some(key))?,
+            ..self.clone()
+        })
+    }
+
     pub(super) fn load(&self, base: &Utf8Path, ask: Option<AskKey>) -> Result<String> {
         let path = self.location(base, ask);
         let roots =
@@ -51,6 +58,14 @@ impl Snapshot {
         let resolved = roots
             .resolve_existing_file(base, &path, "OpenCode snapshot")
             .context("Missing OpenCode snapshot. Reattach the file before submitting.")?;
+        if let Some(key) = ask {
+            let dir = key.dir(base).join("attachments");
+            crate::path_containment::ContainmentRoots::from_existing_dirs([(
+                dir.as_path(),
+                "Ask attachments",
+            )])?
+            .resolve_existing_file(base, &resolved, "OpenCode snapshot")?;
+        }
         ensure!(
             fs::metadata(&resolved)?.len() == self.bytes as u64,
             "Attachment snapshot size changed"
@@ -63,7 +78,7 @@ impl Snapshot {
         Ok(text)
     }
 }
-fn validate(files: &[Snapshot]) -> Result<()> {
+pub(super) fn validate(files: &[Snapshot]) -> Result<()> {
     ensure!(
         files.len() <= 5
             && files.iter().all(|f| f.bytes <= 128 * 1024)

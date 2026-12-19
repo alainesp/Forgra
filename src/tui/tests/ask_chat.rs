@@ -492,6 +492,267 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
 }
 
 #[test]
+fn ask_plan_queue_keeps_raw_skill_images_and_frozen_mode() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_root();
+        let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata.steps[0].harness = Some(harness.harness_kind());
+        store.replace_metadata(&metadata).unwrap();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.continue_ask(id);
+        let key = app.focused_ask().unwrap();
+        let tab = app.active_pane_tab_id().unwrap();
+        let session = app.focused_chat().unwrap().session_id;
+        app.update_interactive_session(session, |record| {
+            record.push_running_turn(None, None);
+        })
+        .unwrap()
+        .persistence
+        .unwrap();
+        app.codex_session_tab_mut_by_id(tab).unwrap().status = CodexSessionStatus::Running;
+        app.cached_skill_names = vec!["inspect".into()];
+        app.add_composer_png_attachment(composer_png_attachment("mode.png", 2, 1, 8))
+            .unwrap();
+        for command in ["/plan", "/plan /inspect routing", "/default next"] {
+            app.composer.set_prompt(command.into());
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            assert!(
+                app.error_message.is_none(),
+                "{harness:?} {:?}",
+                app.error_message
+            );
+            if command == "/plan" {
+                assert_eq!(app.composer.image_attachments.len(), 1);
+                assert!(app.focused_chat().unwrap().queued_turns.is_empty());
+            }
+        }
+        let queue = &app.focused_chat().unwrap().queued_turns;
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].preset, InteractivePreset::Plan);
+        assert_eq!(queue[0].skill.as_deref(), Some("inspect"));
+        assert_eq!(queue[0].image_attachments.len(), 1);
+        assert_eq!(queue[0].prompt.matches("routing").count(), 1);
+        assert_eq!(queue[1].preset, InteractivePreset::Default);
+        assert_eq!(queue[1].prompt, "next");
+        let saved = key.load(&root).unwrap().unwrap();
+        assert_eq!(saved.ask.unwrap().launches[&2].prompt, "routing");
+        assert_eq!(
+            saved.composer_settings.unwrap().0,
+            InteractivePreset::Default
+        );
+    }
+}
+
+#[tokio::test]
+async fn ask_plan_handoffs_preserve_origin_and_open_only_one_destination() {
+    for harness in InteractiveHarness::all() {
+        let _open = (harness == InteractiveHarness::OpenCode)
+            .then(crate::harness_adapters::opencode_acp_shim);
+        let _shim = (harness != InteractiveHarness::OpenCode)
+            .then(|| crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat"));
+        for choice in [4, 0, 1] {
+            let (_tmp, root) = temp_git_root();
+            fs::write(root.join("proposal-test"), "").unwrap();
+            let (id, _) =
+                write_completed_ask_task(&root, "ask", "Original prompt", "Original reply");
+            let store = ArtifactStore::open(&root, id).unwrap();
+            let mut metadata = store.read_metadata().unwrap();
+            metadata.steps[0].harness = Some(harness.harness_kind());
+            store.replace_metadata(&metadata).unwrap();
+            let mut app = test_app(root.clone());
+            app.max_active_tasks = 0;
+            app.continue_ask(id);
+            let chat = app.active_pane_tab_id().unwrap();
+            let key = app.focused_ask().unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (logs, _) = mpsc::unbounded_channel();
+            let press = |app: &mut TuiApp, code| {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                    .unwrap()
+            };
+            let input = if harness == InteractiveHarness::OpenCode {
+                "/plan propose a plan"
+            } else {
+                "/plan probe-plan"
+            };
+            app.cached_skill_names = vec!["inspect".into()];
+            {
+                let _guard = super::super::guarded_fs::forbid_io();
+                for _ in 0..2 {
+                    app.handle_composer_paste_text("/plan /ins");
+                    assert_eq!(app.composer_slash_command_matches()[0].name, "/inspect");
+                    render_to_buffer(&mut app, 110, 32);
+                    app.composer.clear_prompt();
+                }
+            }
+            app.composer.set_prompt(input.into());
+            app.composer.slash_completion = None;
+            press(&mut app, KeyCode::Enter);
+            while app.focused_chat().unwrap().status.is_running() {
+                app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+            }
+            assert!(app.plan_ready(), "{harness:?} {:?}", app.error_message);
+            let record = key.load(&root).unwrap().unwrap();
+            assert_eq!(record.composer_settings.unwrap().0, InteractivePreset::Plan);
+            let launch = &record.ask.unwrap().launches[&1];
+            assert_eq!(launch.prompt, input.strip_prefix("/plan ").unwrap());
+            assert_eq!(
+                launch.harness_options.codex_sandbox,
+                Some(CodexSandboxMode::ReadOnly)
+            );
+            {
+                let _guard = super::super::guarded_fs::forbid_io();
+                for _ in 0..2 {
+                    let text = render_to_text(&mut app, 110, 32);
+                    assert!(text.contains("Implement with Ask context"), "{text}");
+                }
+            }
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let approved = take_test_clipboard_text().unwrap();
+            assert!(!approved.is_empty() && app.plan_visible());
+            if choice == 0 {
+                app.update_interactive_session(record.id, |record| {
+                    record
+                        .ask
+                        .as_mut()
+                        .unwrap()
+                        .launches
+                        .get_mut(&1)
+                        .unwrap()
+                        .image_attachments
+                        .push(HarnessImageAttachment {
+                            name: "missing".into(),
+                            path: root.join("missing.png"),
+                            mime_type: "image/png".into(),
+                            width: 1,
+                            height: 1,
+                            size_bytes: 1,
+                        });
+                })
+                .unwrap()
+                .persistence
+                .unwrap();
+            }
+            if choice != 4 {
+                app.captured_chat_launches = Some(Vec::new());
+                press(&mut app, KeyCode::Down);
+                if choice == 1 {
+                    press(&mut app, KeyCode::Down);
+                }
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.error_message.is_none(),
+                "{harness:?} {:?}",
+                app.error_message
+            );
+            if choice == 0 {
+                assert!(
+                    render_to_text(&mut app, 110, 32)
+                        .contains("Continue without affected attachments")
+                );
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.active_pane_tab_id(), Some(chat));
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                press(&mut app, KeyCode::Up);
+                press(&mut app, KeyCode::Enter);
+            }
+            let destination = app.active_pane_tab_id().unwrap();
+            assert_ne!(chat, destination, "{harness:?}");
+            if choice != 4 {
+                let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
+                assert_eq!(launch.preset, InteractivePreset::Default);
+                assert_eq!(launch.prompt.matches(&approved).count(), 1);
+                assert_eq!(launch.prompt.contains("Original reply"), choice == 0);
+                assert_eq!(launch.prompt.contains("Original prompt"), choice == 0);
+                assert!(
+                    !launch
+                        .display_prompt
+                        .as_ref()
+                        .unwrap()
+                        .contains("Original reply")
+                );
+                assert!(app.focused_ask().is_none());
+            } else {
+                assert_eq!(app.active_tasks.len(), 1);
+                let task = app.active_tasks.values().next().unwrap().task_id.unwrap();
+                let imported = ArtifactStore::open(&root, task).unwrap();
+                let execution = imported.execution(1).unwrap();
+                let prompt = fs::read_to_string(execution.root().join("prompt.md")).unwrap();
+                assert!(prompt.contains("Original prompt") && prompt.contains("Original reply"));
+                assert_eq!(
+                    fs::read_to_string(execution.root().join("plan.md")).unwrap(),
+                    approved
+                );
+                let source: serde_json::Value =
+                    read_json(execution.root().join("interactive-source.json")).unwrap();
+                assert_eq!(source["ask"], json!(key));
+            }
+            app.activate_tab_by_id(chat);
+            assert_eq!(app.focused_ask(), Some(key));
+            let text = render_to_text(&mut app, 110, 32);
+            if choice == 4 {
+                assert!(text.contains("Open task"), "{text}");
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.active_tasks.len(), 1);
+            } else {
+                assert!(text.contains("Open implementation chat"), "{text}");
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.active_pane_tab_id(), Some(destination));
+                assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+                if choice == 0 && harness == InteractiveHarness::OpenCode {
+                    let first = app.focused_chat().unwrap().session_id;
+                    app.handle_codex_session_event(
+                        destination,
+                        CodexSessionEvent::Failed {
+                            error: "startup failed".into(),
+                        },
+                    );
+                    assert!(app.focused_chat().unwrap().is_draft);
+                    app.codex_session_tab_mut_by_id(destination)
+                        .unwrap()
+                        .harness = InteractiveHarness::Codex;
+                    app.composer.interactive_harness = InteractiveHarness::Codex;
+                    app.focus_pane = FocusPane::Composer;
+                    press(&mut app, KeyCode::Enter);
+                    assert_eq!(app.captured_chat_launches.take().unwrap().len(), 1);
+                    assert!(app.error_message.take().unwrap().contains("Ask provider"));
+                    crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+                    app.codex_session_tab_mut_by_id(destination)
+                        .unwrap()
+                        .harness = harness;
+                    app.composer.interactive_harness = harness;
+                    press(&mut app, KeyCode::Enter);
+                    let retry = app.focused_chat().unwrap().session_id;
+                    assert_ne!(first, retry);
+                    while app.focused_chat().unwrap().status.is_running() {
+                        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+                    }
+                    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+                    app.close_tab_by_id(destination);
+                    assert!(app.tab_by_id(destination).is_none());
+                    app.activate_tab_by_id(chat);
+                    press(&mut app, KeyCode::Enter);
+                    assert_eq!(app.focused_chat().unwrap().session_id, retry);
+                }
+            }
+            assert_eq!(
+                store.read_markdown_artifact("ask").unwrap().trim(),
+                "Original reply"
+            );
+        }
+    }
+}
+
+#[test]
 fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     let (_temp, root) = temp_root();
     let (mut app, tx, log) = test_app_with_channels(root.clone());
@@ -554,11 +815,22 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Read-only"), "{text}");
     app.composer.set_prompt("/plan".into());
-    assert!(app.composer_slash_command_matches().is_empty());
+    assert_eq!(app.composer_slash_command_matches()[0].name, "/plan");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &log)
         .unwrap();
-    assert!(app.error_message.take().unwrap().contains("read-only"));
-    assert_eq!(app.composer.prompt, "/plan");
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
+    assert!(app.composer.prompt.is_empty());
+    let header = render_to_text(&mut app, 100, 30);
+    assert!(
+        header.contains("Read-only") && header.contains("Plan"),
+        "{header}"
+    );
+    for command in ["/review", "/clear", "/approval", "/provider"] {
+        app.composer.set_prompt(command.into());
+        assert!(app.composer_slash_command_matches().is_empty());
+        app.submit_slash_command(&tx, &log).unwrap();
+        assert!(app.error_message.take().unwrap().contains("read-only"));
+    }
     app.composer.clear_prompt();
     assert_eq!(text.matches("Unique answer").count(), 1, "{text}");
     assert!(text.contains("Question"), "{text}");
@@ -624,6 +896,7 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
         codex_session_tab_ref(&app, app.active_tab_id().unwrap()).session_id,
         session_id
     );
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Plan);
     let reopened = render_to_text(&mut app, 100, 30);
     assert!(
         reopened.contains("1 command") && !reopened.contains("cargo test"),
@@ -736,6 +1009,49 @@ fn saved_context_excludes_tools_failed_turns_and_oversized_history() {
     assert!(text.find("earlier") < text.find("later"));
     for part in ["large", "excluded log", "failed", "partial"] {
         assert!(!text.contains(part));
+    }
+    let index = record.push_running_turn(None, None);
+    record.mark_turn_running(Some(index), 5);
+    let mut launch = codex_launch_options("final question");
+    launch.preset = InteractivePreset::Plan;
+    record.ask.as_mut().unwrap().launches.insert(index, launch);
+    let events = [
+        TranscriptEvent::agent("Approved plan"),
+        TranscriptEvent::tool_call(
+            "item/tool/requestUserInput",
+            None,
+            json!({"questions":[{"question":"Private", "isSecret":true}]}),
+            "Question",
+        ),
+        codex_session_answer_marker_event(5, "private-answer").unwrap(),
+    ];
+    fs::write(
+        ask_turn_paths(&key.dir(&root), index).markdown,
+        events
+            .iter()
+            .map(|e| encode_transcript_event(e).unwrap())
+            .collect::<String>(),
+    )
+    .unwrap();
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    save_interactive_session(&root, &record).unwrap();
+    let context = key
+        .implementation_context(&root, record.id, 5, "Approved plan")
+        .unwrap();
+    assert_eq!((context.exchanges, context.omitted), (3, 1));
+    assert!(context.background.contains("earlier") && context.background.contains("later"));
+    for excluded in [
+        "large",
+        "excluded log",
+        "partial",
+        "private-answer",
+        "Approved plan",
+    ] {
+        assert!(
+            !context.background.contains(excluded),
+            "{}",
+            context.background
+        );
     }
     metadata.status = TaskStatus::WaitingForUser;
     assert!(ask_execution(&metadata).is_none());
@@ -1378,7 +1694,9 @@ async fn codex_async_ask_question_survives_completion_race_and_stays_read_only()
     app.continue_ask(id);
     let tab = app.active_tab_id().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    app.submit_focused_codex_session_turn(codex_launch_options("async-ask-probe"), &tx);
+    let mut launch = codex_launch_options("async-ask-probe");
+    launch.preset = InteractivePreset::Plan;
+    app.submit_focused_codex_session_turn(launch, &tx);
     let mut answered = false;
     while codex_session_tab_ref(&app, tab).status.is_running() {
         app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
@@ -1405,6 +1723,16 @@ async fn codex_async_ask_question_survives_completion_race_and_stays_read_only()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(turns.len(), 2);
+    for turn in &turns {
+        let params = &turn["params"];
+        assert_eq!(params["collaborationMode"]["mode"], "plan");
+        assert_eq!(
+            params["effort"],
+            params["collaborationMode"]["settings"]["reasoning_effort"]
+        );
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
+    }
     let params = &turns[1]["params"];
     assert_eq!(params["approvalPolicy"], "never");
     assert_eq!(params["sandboxPolicy"]["type"], "readOnly");

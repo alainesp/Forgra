@@ -258,6 +258,9 @@ pub(super) struct FailedChatInput {
 pub(super) struct ComposerState {
     pub(super) text_files: Vec<opencode::Snapshot>,
     pub(super) chat_approval: Option<ApprovalPolicy>,
+    // Retain the private prompt through trust checks and failed first sends.
+    // An edited or unrelated draft must never inherit the hidden conversation.
+    pub(super) ask_implementation: Option<(String, String)>,
     pub(super) implementation_target: Option<(InteractiveHarness, ComposerTargetConfig)>,
     pub(super) failed_inputs: Vec<FailedChatInput>,
     pub(super) prompt: String,
@@ -322,6 +325,7 @@ impl ComposerState {
             prompt: String::new(),
             cursor: 0,
             selection: None,
+            ask_implementation: None,
             implementation_target: None,
             chat_approval: None,
             failed_inputs: Vec::new(),
@@ -1602,7 +1606,6 @@ impl TuiApp {
             self.composer.interactive_preset.persistent()
         };
         let mode = (self.composer.mode == ComposerMode::Interactive
-            && self.focused_ask().is_none()
             && shown != InteractivePreset::Default)
             .then(|| shown.label())
             .filter(|label| {
@@ -3718,7 +3721,7 @@ impl TuiApp {
     }
 
     fn chat_modes_enabled(&self) -> bool {
-        self.focused_chat().is_some_and(|chat| chat.ask.is_none())
+        self.focused_chat().is_some()
     }
 
     fn mode_skill_completion(&self) -> Option<&str> {
@@ -3854,6 +3857,9 @@ impl TuiApp {
                 }
             }
             for preset in InteractivePreset::all() {
+                if self.focused_ask().is_some() && preset == InteractivePreset::Review {
+                    continue;
+                }
                 let name = format!("/{}", preset.id());
                 if name.starts_with(prefix) {
                     matches.retain(|command| command.name != name);
@@ -3883,18 +3889,24 @@ impl TuiApp {
         let Some(chat) = self.focused_chat() else {
             return true;
         };
-        chat.ask.is_none()
-            && match command.kind {
-                SlashCommandKind::InteractiveSelector { harness, .. } => {
-                    chat.is_draft || chat.harness == harness
-                }
-                SlashCommandKind::ChatPicker(_)
-                | SlashCommandKind::ChatMode(_)
-                | SlashCommandKind::Skill { .. }
-                | SlashCommandKind::Exit
-                | SlashCommandKind::Acp => true,
-                _ => false,
+        if chat.ask.is_some() {
+            return matches!(
+                command.kind,
+                SlashCommandKind::ChatMode(InteractivePreset::Plan | InteractivePreset::Default)
+                    | SlashCommandKind::ChatPicker(ChatPicker::Effort | ChatPicker::Model)
+            );
+        }
+        match command.kind {
+            SlashCommandKind::InteractiveSelector { harness, .. } => {
+                chat.is_draft || chat.harness == harness
             }
+            SlashCommandKind::ChatPicker(_)
+            | SlashCommandKind::ChatMode(_)
+            | SlashCommandKind::Skill { .. }
+            | SlashCommandKind::Exit
+            | SlashCommandKind::Acp => true,
+            _ => false,
+        }
     }
 
     pub(super) fn slash_enter_submits_prompt(&self) -> bool {
@@ -4885,7 +4897,7 @@ impl TuiApp {
                         {
                             tab.acp_edits.effort = effort;
                         }
-                        self.persist_composer_config();
+                        self.save_composer_selection(true);
                     }
                     _ => {
                         self.composer.popover = Some(ComposerPopover::Effort {
@@ -5812,7 +5824,9 @@ impl TuiApp {
             tab.proposal = None;
         }
         self.composer.interactive_preset = preset;
-        if let Some((_, dashboard)) = &mut self.chat_composer {
+        if self.focused_ask().is_none()
+            && let Some((_, dashboard)) = &mut self.chat_composer
+        {
             dashboard.interactive_preset = preset;
         }
     }
@@ -5854,8 +5868,15 @@ impl TuiApp {
                 self.pick_attachment(&query, app_tx);
                 return Ok(false);
             }
-            self.error_message = Some("Slash commands are disabled in read-only Ask chats".into());
-            return Ok(false);
+            if !slash_command_line(&self.composer.prompt).is_some_and(|line| {
+                matches!(
+                    split_slash_command_line(line).0,
+                    "/plan" | "/default" | "/model" | "/effort"
+                )
+            }) {
+                self.error_message = Some("Command unavailable in read-only Ask chats".into());
+                return Ok(false);
+            }
         }
         if let Some(line) = slash_command_line(&self.composer.prompt) {
             let line = line.to_owned();
@@ -7465,6 +7486,27 @@ impl TuiApp {
         }
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset.persistent();
+        if self.composer.ask_implementation.is_some()
+            && !matches!(
+                self.composer.implementation_target,
+                Some((provider, _)) if provider == selected_harness
+            )
+        {
+            self.error_message = Some("Switch back to the Ask provider to send this draft".into());
+            return Ok(());
+        }
+        let raw_prompt = match &self.composer.ask_implementation {
+            Some((display, full))
+                if chat.is_some_and(|t| t.is_draft)
+                    && preset == InteractivePreset::Default
+                    && intent == SubmissionIntent::Automatic
+                    && self.composer.prompt == *display
+                    && raw_prompt == display =>
+            {
+                full.as_str()
+            }
+            _ => raw_prompt,
+        };
         let prompt = self
             .composer_submission_prompt(raw_prompt)?
             .unwrap_or_default();
@@ -7690,7 +7732,12 @@ impl TuiApp {
             .iter()
             .enumerate()
             .map(|(index, attachment)| {
-                let file_name = format!("image-{:02}.png", index + 1);
+                let file_name = if self.focused_ask().is_some() {
+                    let digest = crate::trust_store::sha256_hex(&attachment.png_bytes);
+                    format!("image-{:02}-sha256-{digest}.png", index + 1)
+                } else {
+                    format!("image-{:02}.png", index + 1)
+                };
                 let path = dir.join(file_name);
                 crate::artifacts::write_atomic_bytes(path.as_std_path(), &attachment.png_bytes)
                     .with_context(|| format!("writing image attachment {path}"))?;
@@ -7931,7 +7978,7 @@ impl TuiApp {
         }
         let saved_model = target_config
             .model
-            .filter(|_| self.focused_chat().is_some_and(|chat| chat.ask.is_none()));
+            .filter(|_| self.focused_chat().is_some());
         let entries = model_picker_entries(
             &self.model_catalog,
             harness.harness_kind(),
@@ -8223,6 +8270,10 @@ impl TuiApp {
     }
 
     pub(super) fn persist_composer_config(&mut self) {
+        self.save_composer_selection(false);
+    }
+
+    fn save_composer_selection(&mut self, picked_effort: bool) {
         if !self.ensure_workspace_owner("update composer settings") {
             return;
         }
@@ -8231,7 +8282,19 @@ impl TuiApp {
         {
             let mut settings = self.composer.active_target_config().harness_options();
             restrict_ask(&mut settings);
+            let preset = self.composer.interactive_preset.persistent();
             self.update_interactive_session(*id, |r| {
+                let mut selections = settings.clone();
+                // Ask settings include the inherited workflow effort. Only a
+                // deliberate picker selection carries over to implementation.
+                if !picked_effort {
+                    selections.effort = r
+                        .composer_settings
+                        .as_ref()
+                        .and_then(|(_, previous)| previous.effort.clone())
+                        .filter(|effort| Some(effort) == settings.effort.as_ref());
+                }
+                r.composer_settings = Some((preset, selections));
                 if let Some(ask) = &mut r.ask {
                     ask.settings = settings;
                 }

@@ -8,6 +8,8 @@ pub(in crate::tui) struct PlanProposal {
     text: String,
     shown: bool,
     task: Option<Uuid>,
+    chat: Option<(u64, Uuid)>,
+    missing: usize,
     dialog: Option<PlanDialog>,
 }
 
@@ -24,6 +26,8 @@ impl PlanProposal {
             text,
             shown: false,
             task: None,
+            chat: None,
+            missing: 0,
             dialog: None,
         }
     }
@@ -34,7 +38,6 @@ impl TuiApp {
         let tab = self.focused_chat()?;
         let plan = tab.proposal.as_ref()?;
         (tab.turn_generation == plan.generation
-            && tab.ask.is_none()
             && !tab.detached_by_clear
             && tab.active_turn_generation.is_none()
             && tab.pending_first_send.is_none()
@@ -69,6 +72,8 @@ impl TuiApp {
         }
         let selected = if self.plan_blocked() {
             2
+        } else if self.focused_ask().is_some() {
+            4
         } else if self
             .focused_chat()
             .and_then(|tab| tab.progress.context?.percent())
@@ -80,6 +85,7 @@ impl TuiApp {
         };
         if let Some(plan) = self.plan_mut() {
             plan.shown = true;
+            plan.missing = 0;
             plan.dialog = Some(PlanDialog {
                 selected,
                 actions: Rect::default(),
@@ -109,7 +115,7 @@ impl TuiApp {
         }
         let blocked = self.plan_blocked();
         if self.focus_pane != FocusPane::Side
-            && !blocked
+            && (!blocked || self.focused_ask().is_some())
             && self.focused_chat().is_some_and(|tab| tab.follow_tail)
             && self.current_plan().is_some_and(|p| !p.shown)
         {
@@ -119,7 +125,11 @@ impl TuiApp {
     pub(in crate::tui) fn render_plan(&mut self, frame: &mut Frame<'_>, root: Rect) {
         self.clear_composer_layout_hits();
         let blocked = self.plan_blocked();
-        let context = self.focused_chat().and_then(|tab| tab.progress.context);
+        let ask = self.focused_ask().is_some();
+        let context = self
+            .focused_chat()
+            .filter(|_| !ask)
+            .and_then(|tab| tab.progress.context);
         let palette = self.palette;
         let ascii = self.icon_mode == IconMode::Ascii;
         let Some(plan) = self.plan_mut() else { return };
@@ -129,7 +139,13 @@ impl TuiApp {
         let [header, actions] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(root);
         dialog.actions = actions;
-        let title = "Implement this plan?";
+        let warning = plan.missing > 0;
+        let linked = ask && (plan.task.is_some() || plan.chat.is_some());
+        let title = if warning {
+            "Attachments unavailable"
+        } else {
+            "Implement this plan?"
+        };
         let full = if blocked {
             "Clear draft to implement  Esc Dismiss"
         } else if ascii {
@@ -152,39 +168,66 @@ impl TuiApp {
                 .style(palette.muted_style()),
             header,
         );
-        if blocked && (dialog.selected < 2 || (dialog.selected == 4 && plan.task.is_none())) {
+        if blocked
+            && (dialog.selected < 2 || (dialog.selected == 4 && !linked && plan.task.is_none()))
+        {
             dialog.selected = 2;
         }
         let suffix = context
             .map(|ctx| format!(" ({})", ctx.label()))
             .unwrap_or_default();
-        let full_labels = ["Implement in this session", "Implement in a clear session"];
+        let full_labels = [
+            if ask {
+                "Implement with Ask context"
+            } else {
+                "Implement in this session"
+            },
+            "Implement in a clear session",
+        ];
         let required = display_width(full_labels[1])
             .max(display_width(full_labels[0]) + display_width(&suffix));
         let [current, clear] = if display_width("❯ 1. ") + required <= usize::from(actions.width)
         {
             full_labels
         } else {
-            ["This session", "Clear session"]
+            [
+                if ask { "Ask context" } else { "This session" },
+                "Clear session",
+            ]
         };
-        let send = if plan.task.is_some() {
+        let send = if plan.chat.is_some() {
+            "Open implementation chat"
+        } else if plan.task.is_some() {
             "Open task"
         } else if actions.width < 35 {
             "Send to workflow"
         } else {
             "Send to plan_implement_review"
         };
-        let offset = (dialog.selected + 1).saturating_sub(usize::from(actions.height));
+        let first = if linked || warning { 2 } else { 0 };
+        let offset = first.max((dialog.selected + 1).saturating_sub(usize::from(actions.height)));
         dialog.offset = offset;
-        let rows = [current, clear, "Add additional details", "Copy plan", send]
+        let labels = if warning {
+            [
+                "",
+                "",
+                "Continue without affected attachments",
+                "Cancel",
+                "",
+            ]
+        } else {
+            [current, clear, "Add additional details", "Copy plan", send]
+        };
+        let rows = labels
             .into_iter()
             .enumerate()
             .skip(offset)
+            .filter(|(_, label)| !label.is_empty())
             .map(|(i, label)| {
                 let selected = dialog.selected == i;
                 let style = if selected {
                     palette.composer_accent_style()
-                } else if blocked && (i < 2 || (i == 4 && plan.task.is_none())) {
+                } else if blocked && (i < 2 || (i == 4 && !linked && plan.task.is_none())) {
                     palette.muted_style()
                 } else {
                     Style::default()
@@ -194,7 +237,7 @@ impl TuiApp {
                 } else {
                     " "
                 };
-                let mut line = Line::styled(format!("{marker} {}. {label}", i + 1), style);
+                let mut line = Line::styled(format!("{marker} {}. {label}", i + 1 - first), style);
                 if i == 0
                     && let Some(ctx) = context
                 {
@@ -230,6 +273,7 @@ impl TuiApp {
             return self.confirm_plan(3, tx);
         }
         let blocked = self.plan_blocked();
+        let ask = self.focused_ask().is_some();
         let Some(plan) = self.plan_mut() else {
             return Ok(());
         };
@@ -237,10 +281,20 @@ impl TuiApp {
             return Ok(());
         };
         match key.code {
+            KeyCode::Esc if plan.missing > 0 => self.open_plan(),
             KeyCode::Esc => plan.dialog = None,
             KeyCode::Up | KeyCode::Down => {
-                let first = if blocked { 2 } else { 0 };
-                let last = if blocked && plan.task.is_none() { 3 } else { 4 };
+                let linked = ask && (plan.task.is_some() || plan.chat.is_some());
+                let first = if blocked || linked || plan.missing > 0 {
+                    2
+                } else {
+                    0
+                };
+                let last = if plan.missing > 0 || (blocked && !linked && plan.task.is_none()) {
+                    3
+                } else {
+                    4
+                };
                 d.selected = match key.code {
                     KeyCode::Up if d.selected <= first => last,
                     KeyCode::Up => d.selected - 1,
@@ -303,6 +357,19 @@ impl TuiApp {
         if !self.plan_visible() {
             return Ok(());
         }
+        let ask = self.focused_ask();
+        let plan = self.current_plan().unwrap();
+        if plan.missing > 0 {
+            match choice {
+                2 if !self.plan_blocked() => self.start_ask_implementation(true, true, tx),
+                3 => self.open_plan(),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if ask.is_some() && (plan.chat.is_some() || plan.task.is_some()) && choice < 2 {
+            return Ok(());
+        }
         if choice == 3 {
             match set_clipboard_text(&self.current_plan().unwrap().text) {
                 Ok(()) => {
@@ -316,7 +383,15 @@ impl TuiApp {
             return Ok(());
         }
         if choice == 4 {
-            let existing = self.current_plan().unwrap().task;
+            if let Some((tab, session)) = plan.chat {
+                if self.tabs.iter().any(|t| t.id == tab) {
+                    self.activate_tab_by_id(tab);
+                } else {
+                    self.open_interactive_session_card(session);
+                }
+                return Ok(());
+            }
+            let existing = plan.task;
             let id = match existing {
                 Some(id) => id,
                 None if self.plan_blocked() || !self.ensure_workspace_owner("send plan") => {
@@ -356,6 +431,10 @@ impl TuiApp {
         if self.plan_blocked() || !self.ensure_workspace_owner("implement plan") {
             return Ok(());
         }
+        if ask.is_some() {
+            self.start_ask_implementation(choice == 0, false, tx);
+            return Ok(());
+        }
         let harness = self.composer.interactive_harness;
         let mut target = self.effective_composer_target_config(harness, InteractivePreset::Plan);
         if harness == InteractiveHarness::Codex {
@@ -387,6 +466,115 @@ impl TuiApp {
 }
 
 impl TuiApp {
+    fn start_ask_implementation(
+        &mut self,
+        include_context: bool,
+        confirmed: bool,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        if !self.ensure_workspace_owner("implement plan") {
+            return;
+        }
+        let tab = self.focused_chat().unwrap();
+        let key = tab.ask.unwrap();
+        let cwd = tab.cwd.clone();
+        let harness = tab.harness;
+        let plan = self.current_plan().unwrap();
+        let mut target = self.composer.active_target_config();
+        target.effort = self
+            .interactive_sessions
+            .iter()
+            .find(|r| r.id == tab.session_id)
+            .and_then(|r| r.composer_settings.as_ref()?.1.effort.clone());
+        if harness == InteractiveHarness::Codex && target.codex_service_tier.is_none() {
+            target.codex_service_tier = Some(self.composer_role_speed());
+        }
+        let mut context = if include_context {
+            match key.implementation_context(
+                &tab.state_dir,
+                tab.session_id,
+                plan.generation,
+                &plan.text,
+            ) {
+                Ok(context) => context,
+                Err(error) => {
+                    self.error_message = Some(format!("Cannot prepare implementation: {error:#}"));
+                    return;
+                }
+            }
+        } else {
+            AskImplementation::default()
+        };
+        if self
+            .model_catalog
+            .validate_image_input(harness.harness_kind(), target.model.as_deref())
+            .is_err()
+            || tab
+                .acp_settings
+                .as_ref()
+                .is_some_and(|s| s.images == Some(false))
+        {
+            context.missing += context.images.len();
+            context.images.clear();
+        }
+        if context.missing > 0 && (!confirmed || context.missing > plan.missing) {
+            let plan = self.plan_mut().unwrap();
+            plan.missing = context.missing;
+            plan.dialog.as_mut().unwrap().selected = 3;
+            return;
+        }
+        let mut display = format!("Implement the following plan\n\n{}", plan.text);
+        let prompt = if include_context {
+            let prompt = format!(
+                "{display}\n\nBackground from a read-only Ask conversation\n{}",
+                context.background
+            );
+            display.push_str(&format!("\n\nIncludes the original Ask question and answer and {} exchanges. {} older exchanges omitted.",
+                context.exchanges, context.omitted));
+            prompt
+        } else {
+            display.clone()
+        };
+        let id = self.next_tab_id;
+        let draft = self.new_chat_draft(id, harness, cwd);
+        let plan = self.plan_mut().unwrap();
+        plan.chat = Some((id, draft.session_id));
+        if let Some(dialog) = plan.dialog.as_mut() {
+            dialog.selected = 4;
+            dialog.actions = Rect::default();
+        }
+        plan.missing = 0;
+        self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(draft)));
+        self.composer.interactive_preset = InteractivePreset::Default;
+        self.composer.implementation_target = Some((harness, target.clone()));
+        *self.composer.active_target_config_mut() = target;
+        if include_context {
+            self.composer.ask_implementation = Some((display.clone(), prompt));
+        }
+        self.composer.set_prompt(display.clone());
+        self.composer.image_attachments = context.images;
+        self.composer.text_files = context.files;
+        self.focus_pane = FocusPane::Composer;
+        self.composer.focus = ComposerFocus::Prompt;
+        if let Err(error) =
+            self.submit_interactive_launch(None, &display, tx, SubmissionIntent::Automatic)
+        {
+            self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+        }
+    }
+
+    pub(in crate::tui) fn bind_implementation_session(&mut self, id: u64, session: Uuid) {
+        for tab in &mut self.tabs {
+            if let MainTabKind::CodexSession(chat) = &mut tab.kind
+                && let Some(plan) = &mut chat.proposal
+                && let Some((destination, saved)) = &mut plan.chat
+                && *destination == id
+            {
+                *saved = session;
+            }
+        }
+    }
+
     fn import_proposal(&self) -> Result<Uuid> {
         let tab = self.focused_chat().context("Missing planning chat")?;
         let proposal = self.current_plan().context("Stale proposal")?;
@@ -396,9 +584,25 @@ impl TuiApp {
             .find(|r| r.id == tab.session_id)
             .context("Missing planning history")?;
         anyhow::ensure!(
-            record.cwd == tab.cwd && record.harness == tab.harness && record.ask.is_none(),
+            record.cwd == tab.cwd
+                && record.harness == tab.harness
+                && record.ask.as_ref().map(|a| a.key) == tab.ask,
             "Chat identity changed"
         );
+        let saved = tab
+            .ask
+            .map(|key| {
+                key.load(&tab.state_dir)
+                    .and_then(|r| r.context("Missing Ask history"))
+            })
+            .transpose()?;
+        if let Some(saved) = &saved {
+            anyhow::ensure!(
+                saved.id == record.id && saved.cwd == tab.cwd && saved.harness == tab.harness,
+                "Ask execution changed"
+            );
+        }
+        let record = saved.as_ref().unwrap_or(record);
         let (input, import) =
             record.capture_plan(&tab.state_dir, proposal.generation, &proposal.text)?;
         let options = self.workflow_options(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID);

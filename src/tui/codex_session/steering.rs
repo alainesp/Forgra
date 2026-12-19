@@ -168,7 +168,6 @@ impl TuiApp {
                 "Ask session changed"
             );
             restrict_ask(&mut launch.harness_options);
-            launch.preset = InteractivePreset::Default;
         } else if tab.harness.is_acp() {
             let session = tab.acp_settings.as_ref();
             let (model, effort) = session
@@ -343,16 +342,12 @@ impl TuiApp {
                         item.status = NotSent;
                         continue;
                     }
-                    let options = if record.ask.is_some() {
-                        item.launch.clone()
-                    } else {
-                        catalog_interactive_launch_options_from_snapshot(
-                            &record.cwd,
-                            item.launch.clone(),
-                            record.prompt_snapshot.clone(),
-                        )?
-                        .0
-                    };
+                    let options = catalog_interactive_launch_options_from_snapshot(
+                        &record.cwd,
+                        item.launch.clone(),
+                        record.prompt_snapshot.clone(),
+                    )?
+                    .0;
                     queue.turns.insert(
                         (item.queued_before + inserted).min(queue.len()),
                         CodexQueuedTurn {
@@ -385,10 +380,11 @@ impl TuiApp {
                     if !t.status.is_pending() {
                         return true;
                     }
-                    if let Some(ask) = &mut r.ask {
-                        ask.launches.remove(&t.index);
-                    }
-                    old.insert(t.index, t.acp_launch.clone());
+                    let raw = match &mut r.ask {
+                        Some(ask) => ask.launches.remove(&t.index),
+                        None => t.acp_launch.clone(),
+                    };
+                    old.insert(t.index, raw);
                     false
                 });
                 let mut fallbacks = items.iter_mut().filter(|s| s.status == Queued);
@@ -412,7 +408,8 @@ impl TuiApp {
                         })
                     };
                     if let Some(ask) = &mut r.ask {
-                        ask.launches.insert(index, opt.clone());
+                        ask.launches
+                            .insert(index, raw.unwrap_or_else(|| opt.clone()));
                     } else {
                         turn.acp_launch = raw;
                     }

@@ -45568,7 +45568,8 @@ fn composer_image_only_workflow_submit_retains_attachment_in_task_metadata() {
     assert_eq!(attachment.mime_type, "image/png");
     assert_eq!(attachment.width, 2);
     assert_eq!(attachment.height, 1);
-    assert_eq!(attachment.path.as_str(), "attachments/image-01.png");
+    let path = attachment.path.as_str();
+    assert!(path.starts_with("attachments/image-01-sha256-"));
     assert!(
         active
             .task_dir
@@ -46474,10 +46475,8 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
     assert_eq!(input.user_prompt, "Queued backlog task");
     assert_same_path(&input.target, &root);
     assert_eq!(input.image_attachments.len(), 1);
-    assert_eq!(
-        input.image_attachments[0].path.as_str(),
-        "attachments/image-01.png"
-    );
+    let path = input.image_attachments[0].path.as_str();
+    assert!(path.starts_with("attachments/image-01-sha256-"));
     assert!(
         active
             .task_dir
@@ -46540,10 +46539,9 @@ fn backlog_launch_reloads_persisted_item_before_confirmation_and_queueing() {
     let input = queued_metadata.input.as_ref().unwrap();
     assert_eq!(input.user_prompt, "Persisted prompt");
     assert_eq!(input.image_attachments.len(), 1);
-    assert_eq!(
-        input.image_attachments[0].path,
-        Utf8PathBuf::from("attachments/image-01.png")
-    );
+    let digest = crate::trust_store::sha256_hex(&[137, 80, 78, 71]);
+    let expected = format!("attachments/image-01-sha256-{digest}.png");
+    assert_eq!(input.image_attachments[0].path.as_str(), expected);
     let copied_image = active
         .task_dir
         .as_ref()
@@ -46559,7 +46557,7 @@ fn backlog_launch_reloads_persisted_item_before_confirmation_and_queueing() {
     assert_eq!(manifest_value["workflow_id"], "ask");
     assert_eq!(
         manifest_value["input"]["image_attachments"][0]["path"],
-        "attachments/image-01.png"
+        expected
     );
     assert_eq!(
         manifest_value["options"]["labels"],
@@ -51343,7 +51341,7 @@ fn chat_effort_completion_and_drafts() {
 }
 
 #[test]
-fn chat_effort_excludes_dashboard_workflows_and_ask() {
+fn chat_effort_includes_ask_and_excludes_dashboard_workflows() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     for mode in [ComposerMode::Interactive, ComposerMode::Workflow] {
@@ -51358,7 +51356,7 @@ fn chat_effort_excludes_dashboard_workflows_and_ask() {
     });
     app.push_tab(MainTabKind::CodexSession(Box::new(session)));
     app.composer.set_prompt("/effort".into());
-    assert!(app.composer_slash_command_matches().is_empty());
+    assert_eq!(app.composer_slash_command_matches()[0].name, "/effort");
 }
 
 #[test]

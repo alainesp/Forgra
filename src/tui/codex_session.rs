@@ -434,7 +434,7 @@ impl TuiApp {
         }
     }
 
-    fn new_chat_draft(
+    pub(super) fn new_chat_draft(
         &self,
         id: u64,
         harness: InteractiveHarness,
@@ -681,6 +681,7 @@ impl TuiApp {
             return;
         }
         if draft.is_some() {
+            self.bind_implementation_session(tab_id, tab.session_id);
             self.chat_composer.as_mut().unwrap().0 = tab.session_id;
             *self.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
         } else {
@@ -878,6 +879,13 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         anyhow::ensure!(self.owns_workspace(), "Passive TUI cannot submit a reply");
+        anyhow::ensure!(
+            options.preset != InteractivePreset::Review
+                && options.review.is_none()
+                && !options.provider_command
+                && !options.compact,
+            "Unsupported Ask command"
+        );
         let store = key.store(&self.state_dir)?;
         let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|t| &t.kind) else {
             bail!("Ask tab missing")
@@ -898,7 +906,10 @@ impl TuiApp {
             .load(&self.state_dir)?
             .context("Missing Ask conversation")?;
         anyhow::ensure!(
-            saved.id == id && saved.status.is_running() == running,
+            saved.id == id
+                && saved.cwd == tab.cwd
+                && saved.harness == tab.harness
+                && saved.status.is_running() == running,
             "Ask reply state changed. Reopen after recovery."
         );
         let generation = tab.turn_generation.saturating_add(1);
@@ -911,10 +922,11 @@ impl TuiApp {
         } else {
             None
         };
-        options.preset = InteractivePreset::Default;
-        options.skill = None;
         restrict_ask(&mut options.harness_options);
         options.submitted = Some(false);
+        let replay = options.clone();
+        let (options, _) =
+            catalog_interactive_launch_options_from_snapshot(&cwd, options, saved.prompt_snapshot)?;
         let input = self.composer.snapshot_input(self.correction_count(id));
         let update = self
             .update_interactive_session(id, |r| {
@@ -929,7 +941,7 @@ impl TuiApp {
                 let speed = ask.settings.codex_service_tier;
                 ask.settings = options.harness_options.clone();
                 ask.settings.codex_service_tier = speed;
-                ask.launches.insert(index, options.clone());
+                ask.launches.insert(index, replay);
                 if !running {
                     r.mark_running(None, options.image_attachments.clone());
                     r.mark_turn_running(Some(index), generation);
@@ -1307,8 +1319,8 @@ impl TuiApp {
                 }
                 let live_usage_store = self.live_acp_usage.clone();
                 let next_turn = self.codex_session_tab_mut_by_id(tab_id).and_then(|tab| {
-                    if tab.ask.is_none()
-                        && !tab.detached_by_clear
+                    if !tab.detached_by_clear
+                        && tab.queued_turns.is_empty()
                         && !tab.cancellation_token.is_cancelled()
                         && tab.active_options.as_ref().is_some_and(is_plan_request)
                     {
@@ -1539,6 +1551,9 @@ impl TuiApp {
                 state.record_prompt_history(pending.input.prompt);
             }
             return;
+        }
+        if let Some(state) = self.chat_input_mut(id) {
+            state.ask_implementation = None;
         }
         let ask = self.focused_ask().is_some();
         if let Some((_, dashboard)) = &mut self.chat_composer {
@@ -2686,7 +2701,6 @@ impl TuiApp {
             answer_text
         };
         let plan_question = (request.kind.is_acp()
-            && tab.ask.is_none()
             && tab.active_options.as_ref().is_some_and(is_plan_request))
         .then(|| {
             let body = super::explain::question_text(&request.question);
@@ -3842,7 +3856,7 @@ async fn read_codex_provider_turn(
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let mut answer = context.ask.map(|_| AskAnswer::default());
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
-    let mut plan = (context.ask.is_none() && is_plan_request(context.options))
+    let mut plan = is_plan_request(context.options)
         .then(crate::harness_adapters::CodexFinalMessageTracker::default);
     let mut stream = PlanStream::default();
     let mut proposal = None;

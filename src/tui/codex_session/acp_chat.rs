@@ -287,7 +287,7 @@ pub(super) async fn run_acp_chat(
     } else {
         launch.thread_id.is_some() || path.try_exists()?
     };
-    let proposing = !options.provider_command && launch.ask.is_none() && is_plan_request(&options);
+    let proposing = !options.provider_command && is_plan_request(&options);
     let mut prompt = if options.compact {
         "/compact".to_owned()
     } else {

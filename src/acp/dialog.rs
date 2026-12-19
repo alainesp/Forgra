@@ -874,10 +874,12 @@ fn permission_response(
     };
     let decline = || select("reject_once").unwrap_or_else(cancelled);
     if provider == Provider::OpenCode && read_only {
+        if policy == ApprovalPolicy::FullAccess {
+            return Some(select("allow_once").unwrap_or_else(decline));
+        }
         match tool["kind"].as_str() {
             Some("edit" | "delete" | "move") => return Some(decline()),
             Some("execute") => {
-                // Full Access cannot grant arbitrary commands in a read-only turn.
                 return match opencode::read_only_shell_decision(tool, cwd) {
                     Some(false) => Some(decline()),
                     Some(true) if policy != ApprovalPolicy::AskUser => {

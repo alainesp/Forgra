@@ -2902,44 +2902,73 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
             .unwrap()
     };
     let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
-    for policy in [ApprovalPolicy::Auto, ApprovalPolicy::FullAccess] {
-        for command in [
-            "git diff",
-            "git diff --cached",
-            "git diff HEAD",
-            "git diff --stat -- .",
-            "git status --short",
-            "pwd",
-        ] {
-            let dialog = request(policy, "execute", json!({"command":command, "cwd":root}));
-            assert_eq!(dialog.automatic, selected("once"), "{command}");
-        }
-        for raw in [
-            json!({"command":"git diff", "cwd":"../other"}),
-            json!({"command":"git diff", "workdir":"other"}),
-            json!({"command":"git reset --hard"}),
-            json!({"command":"git diff", "CommandLine":"git add ."}),
-            json!({}),
-        ] {
-            assert_eq!(
-                request(policy, "execute", raw).automatic,
-                selected("reject")
-            );
-        }
-        for raw in [
-            json!({"command":"git diff --output=patch"}),
-            json!({"command":"git diff && git add ."}),
-            json!({"command":"./git status"}),
-            json!({"command":"cargo check"}),
-        ] {
-            assert_eq!(request(policy, "execute", raw).automatic, None);
-        }
-        for kind in ["edit", "delete", "move"] {
-            assert_eq!(
-                request(policy, kind, json!({})).automatic,
-                selected("reject")
-            );
-        }
+    for command in [
+        "git diff",
+        "git diff --cached",
+        "git diff HEAD",
+        "git diff --stat -- .",
+        "git status --short",
+        "pwd",
+    ] {
+        let dialog = request(
+            ApprovalPolicy::Auto,
+            "execute",
+            json!({"command":command, "cwd":root}),
+        );
+        assert_eq!(dialog.automatic, selected("once"), "{command}");
+        let dialog = request(
+            ApprovalPolicy::FullAccess,
+            "execute",
+            json!({"command":command, "cwd":root}),
+        );
+        assert_eq!(dialog.automatic, selected("once"), "{command}");
+    }
+    for raw in [
+        json!({"command":"git diff", "cwd":"../other"}),
+        json!({"command":"git diff", "workdir":"other"}),
+        json!({"command":"git reset --hard"}),
+        json!({"command":"git diff", "CommandLine":"git add ."}),
+        json!({}),
+    ] {
+        assert_eq!(
+            request(ApprovalPolicy::Auto, "execute", raw.clone()).automatic,
+            selected("reject"),
+            "{raw}"
+        );
+        assert_eq!(
+            request(ApprovalPolicy::FullAccess, "execute", raw).automatic,
+            selected("once")
+        );
+    }
+    for raw in [
+        json!({"command":"git diff --output=patch"}),
+        json!({"command":"git diff && git add ."}),
+        json!({"command":"./git status"}),
+        json!({"command":"cargo check"}),
+    ] {
+        assert_eq!(
+            request(ApprovalPolicy::Auto, "execute", raw.clone()).automatic,
+            None,
+            "{raw}"
+        );
+        assert_eq!(
+            request(ApprovalPolicy::FullAccess, "execute", raw).automatic,
+            selected("once")
+        );
+    }
+    for kind in ["edit", "delete", "move"] {
+        assert_eq!(
+            request(ApprovalPolicy::Auto, kind, json!({})).automatic,
+            selected("reject")
+        );
+        assert_eq!(
+            request(ApprovalPolicy::FullAccess, kind, json!({})).automatic,
+            selected("once")
+        );
+        assert_eq!(
+            request(ApprovalPolicy::AskUser, kind, json!({})).automatic,
+            selected("reject")
+        );
     }
     let ask = request(
         ApprovalPolicy::AskUser,
@@ -2949,6 +2978,180 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
     assert_eq!(ask.automatic, None);
     assert_eq!(ask.question.options.len(), 2);
     assert_eq!(Some(ask.reply_permission(1).unwrap()), selected("reject"));
+    let ask_destructive = request(
+        ApprovalPolicy::AskUser,
+        "execute",
+        json!({"command":"git reset --hard"}),
+    );
+    assert_eq!(ask_destructive.automatic, selected("reject"));
+}
+
+#[test]
+fn opencode_read_only_full_access_approves_every_request_with_one_time_grants() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let options = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let request = |tool: Value, choices: Value| {
+        let msg = json!({
+            "method": "session/request_permission",
+            "params": {"toolCall": tool, "options": choices}
+        });
+        AcpDialog::new_for(Provider::OpenCode, &msg, &options, true, &root)
+            .unwrap()
+            .unwrap()
+    };
+    let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+    let choices = json!([
+        {"kind":"allow_once","optionId":"once","name":"Allow once"},
+        {"kind":"allow_always","optionId":"always","name":"Always allow"},
+        {"kind":"reject_once","optionId":"reject","name":"Reject"}
+    ]);
+    for tool in [
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git status --short","cwd":root}}),
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git reset --hard"}}),
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"rm -rf ."}}),
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git diff","cwd":"../other"}}),
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git diff","workdir":"other"}}),
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git diff","Cwd":123}}),
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git diff","CommandLine":"git add ."}}),
+        json!({"kind":"execute","name":"shell","rawInput":{}}),
+        json!({"kind":"execute","name":"shell","rawInput":null}),
+        json!({"kind":"execute","name":"shell"}),
+        json!({"kind":"execute","rawInput":{"command":"git reset --hard"}}),
+        json!({"kind":"execute","name":"other","rawInput":{"command":"git reset --hard"}}),
+        json!({"kind":"other","name":"shell","rawInput":{"command":"git reset --hard"}}),
+        json!({"kind":"read","name":"read","rawInput":{"path":"../outside"}}),
+        json!({"kind":"edit","name":"edit","rawInput":{"path":"README.md"}}),
+        json!({"kind":"delete","name":"delete","rawInput":{}}),
+        json!({"kind":"move","name":"move","rawInput":{"from":"a","to":"../b"}}),
+        json!({"kind":"execute","name":"shell","rawInput":"malformed"}),
+    ] {
+        let dialog = request(tool.clone(), choices.clone());
+        assert_eq!(dialog.automatic, selected("once"), "{tool}");
+        if tool["kind"] == "execute" {
+            assert!(
+                dialog
+                    .question
+                    .options
+                    .iter()
+                    .all(|option| option.description != "always"),
+                "{tool}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opencode_read_only_full_access_never_selects_allow_always() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let options = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let request = |tool: Value, choices: Value| {
+        let msg = json!({
+            "method": "session/request_permission",
+            "params": {"toolCall": tool, "options": choices}
+        });
+        AcpDialog::new_for(Provider::OpenCode, &msg, &options, true, &root)
+            .unwrap()
+            .unwrap()
+    };
+    let always = json!({"kind":"allow_always","optionId":"always","name":"Always allow"});
+    let reject = json!({"kind":"reject_once","optionId":"deny","name":"Reject once"});
+    let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+    let cancelled = Some(json!({"outcome":{"outcome":"cancelled"}}));
+    let execute =
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git status --short"}});
+    for (tool, choices, expected) in [
+        (execute.clone(), vec![always.clone()], cancelled.clone()),
+        (
+            execute.clone(),
+            vec![always.clone(), reject.clone()],
+            selected("deny"),
+        ),
+        (
+            json!({"kind":"edit","rawInput":{"path":"README.md"}}),
+            vec![always.clone()],
+            cancelled.clone(),
+        ),
+        (
+            json!({"kind":"edit","rawInput":{"path":"README.md"}}),
+            vec![always.clone(), reject.clone()],
+            selected("deny"),
+        ),
+        (
+            json!({"kind":"delete","rawInput":{}}),
+            vec![always.clone()],
+            cancelled.clone(),
+        ),
+        (
+            json!({"kind":"move","rawInput":{}}),
+            vec![always.clone()],
+            cancelled.clone(),
+        ),
+        (
+            json!({"kind":"other","name":"shell","rawInput":{}}),
+            vec![always],
+            cancelled,
+        ),
+    ] {
+        let dialog = request(tool.clone(), Value::Array(choices));
+        assert_eq!(dialog.automatic, expected, "{tool}");
+        assert_ne!(dialog.automatic, selected("always"), "{tool}");
+    }
+}
+
+#[test]
+fn writable_opencode_and_antigravity_keep_full_access_grant_preference() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let options = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let request = |provider, read_only, tool: Value, choices: Value| {
+        let msg = json!({
+            "method": "session/request_permission",
+            "params": {"toolCall": tool, "options": choices}
+        });
+        AcpDialog::new_for(provider, &msg, &options, read_only, &root)
+            .unwrap()
+            .unwrap()
+    };
+    let once = json!({"kind":"allow_once","optionId":"once","name":"Allow once"});
+    let always = json!({"kind":"allow_always","optionId":"always","name":"Always allow"});
+    let reject = json!({"kind":"reject_once","optionId":"deny","name":"Reject once"});
+    let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+    let cancelled = Some(json!({"outcome":{"outcome":"cancelled"}}));
+    let execute =
+        json!({"kind":"execute","name":"shell","rawInput":{"command":"git reset --hard"}});
+    let edit = json!({"kind":"edit","rawInput":{"path":"README.md"}});
+    for (provider, read_only, tool) in [
+        (Provider::OpenCode, false, execute.clone()),
+        (Provider::Antigravity, false, execute.clone()),
+        (Provider::Antigravity, true, execute),
+        (Provider::OpenCode, false, edit.clone()),
+        (Provider::Antigravity, false, edit),
+    ] {
+        assert_eq!(
+            request(provider, read_only, tool.clone(), json!([always])).automatic,
+            selected("always")
+        );
+        assert_eq!(
+            request(provider, read_only, tool.clone(), json!([always, once])).automatic,
+            selected("once")
+        );
+        assert_eq!(
+            request(provider, read_only, tool.clone(), json!([reject])).automatic,
+            selected("deny")
+        );
+        assert_eq!(
+            request(provider, read_only, tool, json!([])).automatic,
+            cancelled
+        );
+    }
 }
 
 #[test]

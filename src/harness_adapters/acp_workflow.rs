@@ -1712,6 +1712,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_opencode_read_only_full_access_workflow_host_auto_allows_shell_without_pause() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let (_state, state_dir) = crate::test_support::temp_utf8_dir();
+        let pause_path = state_dir.join("step-acp.json");
+        let mut request = extraction_request(cwd.clone());
+        request.harness = HarnessKind::OpenCode;
+        request.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        request.permission = PermissionPosture::ReadOnly;
+        request.execution.workspace.acp_recovery = Some(AcpRecovery {
+            path: pause_path.clone(),
+            answer: None,
+            fresh: false,
+        });
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        request.execution.output.event_sender = Some(events);
+        let session = Session {
+            provider: Some(HarnessKind::OpenCode),
+            completed_compaction_ids: Default::default(),
+            last_session_usd: None,
+            opencode_context: None,
+            session_id: "s".into(),
+            cwd: cwd.clone(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: None,
+            writable_agent: None,
+        };
+        let dialog = AcpDialog::new_for(
+            crate::acp::provider::Provider::OpenCode,
+            &json!({
+                "id": 1,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s",
+                    "toolCall": {
+                        "kind": "execute",
+                        "name": "shell",
+                        "rawInput": {"command": "git reset --hard", "cwd": "../other"}
+                    },
+                    "options": [
+                        {"kind": "allow_once", "optionId": "once", "name": "Allow once"},
+                        {"kind": "allow_always", "optionId": "always", "name": "Always allow"},
+                        {"kind": "reject_once", "optionId": "deny", "name": "Reject"}
+                    ]
+                }
+            }),
+            &request.options,
+            true,
+            &cwd,
+        )
+        .unwrap()
+        .unwrap();
+        let allowed = Some(json!({"outcome":{"outcome":"selected","optionId":"once"}}));
+        assert_eq!(dialog.automatic, allowed);
+        let mut host = WorkflowHost {
+            request: &request,
+            session: Some(session),
+            prior: None,
+            clarification_sent: false,
+        };
+        assert_eq!(host.immediate_answer(&dialog).unwrap(), allowed);
+        assert!(received.try_recv().is_err());
+        assert!(!pause_path.try_exists().unwrap());
+    }
+
+    #[tokio::test]
+    async fn acp_opencode_read_only_full_access_replays_saved_denial_once_before_auto_allow() {
+        let (_repo, cwd) = crate::test_support::temp_git_repo();
+        let (_state, state_dir) = crate::test_support::temp_utf8_dir();
+        let pause_path = state_dir.join("step-acp.json");
+        let mut request = extraction_request(cwd.clone());
+        request.harness = HarnessKind::OpenCode;
+        request.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        request.permission = PermissionPosture::ReadOnly;
+        request.execution.workspace.workspace_writable_root = Some(cwd.clone());
+        request.execution.workspace.acp_recovery = Some(AcpRecovery {
+            path: pause_path.clone(),
+            answer: None,
+            fresh: false,
+        });
+        let session = Session {
+            provider: Some(HarnessKind::OpenCode),
+            completed_compaction_ids: Default::default(),
+            last_session_usd: None,
+            opencode_context: None,
+            session_id: "s".into(),
+            cwd: cwd.clone(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: None,
+            writable_agent: None,
+        };
+        let dialog = AcpDialog::new_for(
+            crate::acp::provider::Provider::OpenCode,
+            &json!({
+                "id": 1,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s",
+                    "toolCall": {"kind": "edit", "rawInput": {"path": "README.md"}},
+                    "options": [
+                        {"kind": "allow_once", "optionId": "once", "name": "Allow once"},
+                        {"kind": "reject_once", "optionId": "deny", "name": "Reject"}
+                    ]
+                }
+            }),
+            &request.options,
+            true,
+            &cwd,
+        )
+        .unwrap()
+        .unwrap();
+        let selected = |id| Some(json!({"outcome":{"outcome":"selected","optionId":id}}));
+        assert_eq!(dialog.automatic, selected("once"));
+        let pause = Pause {
+            provider: Some(HarnessKind::OpenCode),
+            step: request.step_id.clone(),
+            session: "s".into(),
+            workspace: cwd.clone(),
+            question: "OpenCode requests permission".into(),
+            fingerprint: fingerprint(&dialog, &request),
+            permission_options: Some(dialog.params["options"].clone()),
+            ..Default::default()
+        };
+        assert!(pause.fingerprint.is_some());
+        let answer = pause.validate_answer(json!({"optionId":"deny"})).unwrap();
+        request
+            .execution
+            .workspace
+            .acp_recovery
+            .as_mut()
+            .unwrap()
+            .answer = Some((pause.question.clone(), answer));
+        write_json(&pause_path, &pause).unwrap();
+        let mut host = WorkflowHost {
+            request: &request,
+            session: Some(session),
+            prior: Some(Arc::new(Mutex::new(pause))),
+            clarification_sent: false,
+        };
+        assert_eq!(host.immediate_answer(&dialog).unwrap(), selected("deny"));
+        assert!(read_json::<Pause>(&pause_path).unwrap().consumed);
+        assert_eq!(host.immediate_answer(&dialog).unwrap(), selected("once"));
+        assert!(read_json::<Pause>(&pause_path).unwrap().consumed);
+    }
+
+    #[tokio::test]
     async fn acp_unattended_form_replays_saved_answer_once() {
         let (_temp, cwd) = crate::test_support::temp_utf8_dir();
         let pause_path = cwd.join("step-acp.json");

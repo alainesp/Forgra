@@ -717,7 +717,7 @@ For TUI behavior changes, add focused tests and run `cargo test-tui` unless the 
 
 ## Waiting for Git commit
 
-Queued cards identify the blocking task. Open task output to see the waiting reason and owning workspaces. A background refresh reconsiders the queue after delivery. Waiting tasks leave capacity available for other checkouts and eligible recovery. In task output, press `s` and confirm to stop an idle blocker without outstanding delivery. Cancel pending delivery through the queue. Existing chats, terminals and standalone Git actions remain available.
+This status identifies a gate owner that the queued task depends on, not every owner of its checkout. Open task output to see the waiting reason and owning workspaces. Capacity limits are ordinary scheduling: unrelated tasks start when another scheduler constraint permits, while dependent tasks remain waiting until the owner releases the gate. A background refresh reconsiders the queue after owner release. Waiting tasks leave capacity available for other checkouts and eligible recovery. In task output, press `s` and confirm to stop an idle blocker without outstanding delivery. Cancel pending delivery through the queue. Existing chats, terminals and standalone Git actions remain available.
 
 ## OpenCode chat controls
 

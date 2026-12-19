@@ -13,6 +13,46 @@ use crate::task_delivery::{DeliveryChannel, TaskDeliveryState, classify_dependen
 
 pub(crate) const DEPENDENCY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+// Effective direct prerequisites for checkout-scoped admission. Serial
+// predecessors are ephemeral scheduler input and are never persisted into
+// `depends_on` or expanded transitively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffectivePrerequisites {
+    task_id: Uuid,
+    prerequisites: BTreeSet<Uuid>,
+}
+
+impl EffectivePrerequisites {
+    pub(crate) fn new(task_id: Uuid, depends_on: &[Uuid], serial_predecessors: &[Uuid]) -> Self {
+        let mut prerequisites = depends_on
+            .iter()
+            .chain(serial_predecessors.iter())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        prerequisites.remove(&task_id);
+        Self {
+            task_id,
+            prerequisites,
+        }
+    }
+
+    pub(crate) fn from_metadata(metadata: &TaskMetadata, serial_predecessors: &[Uuid]) -> Self {
+        Self::new(metadata.id, &metadata.depends_on, serial_predecessors)
+    }
+
+    pub(crate) fn durable(metadata: &TaskMetadata) -> Self {
+        Self::from_metadata(metadata, &[])
+    }
+
+    pub(crate) fn task_id(&self) -> Uuid {
+        self.task_id
+    }
+
+    pub(crate) fn contains(&self, task_id: Uuid) -> bool {
+        self.prerequisites.contains(&task_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskDependencyState {
     Satisfied(String),

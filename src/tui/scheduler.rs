@@ -1,6 +1,9 @@
 use super::*;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(super) use crate::launch_manifest::execute_tui_launch_manifest;
 pub(super) use crate::launch_manifest::{
-    TuiLaunchManifest, execute_tui_launch_manifest,
+    TuiLaunchManifest, execute_tui_launch_manifest_with_predecessors,
     preserve_tui_launch_manifest_for_recovered_task, read_tui_launch_manifest,
     remove_tui_launch_manifest, task_base_from_task_dir, tui_launch_manifest_path,
     write_tui_launch_manifest,
@@ -854,8 +857,16 @@ impl TuiApp {
         let tx = app_tx.clone();
         let base = run.base;
         let task_id = run.task_id;
+        let serial_predecessors = run.serial_predecessors;
         tokio::spawn(async move {
-            let result = execute_tui_launch_manifest(base, task_id, manifest, control).await;
+            let result = execute_tui_launch_manifest_with_predecessors(
+                base,
+                task_id,
+                manifest,
+                control,
+                &serial_predecessors,
+            )
+            .await;
             let _ = event_forwarder.await;
             if let Err(error) = &result
                 && let Some(reason) = error.downcast_ref::<crate::checkout_gate::Deferred>()

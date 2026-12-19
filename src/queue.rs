@@ -7811,11 +7811,24 @@ mod tests {
             QueueItemSource::Task { task_id },
         );
         queue.write_item(&item).unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&task_id)
+        );
         assert!(crate::checkout_gate::release_orphan(&root, task_id).is_err());
         queue.cancel_item(item.id).unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&task_id)
+        );
         crate::checkout_gate::release_orphan(&root, task_id).unwrap();
+        assert!(
+            !crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&task_id)
+        );
         crate::checkout_gate::check(&root, &root, None).unwrap();
     }
 
@@ -7840,8 +7853,17 @@ mod tests {
         store
             .set_task_status(&mut metadata, TaskStatus::Completed)
             .unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         store.write_final_patch("").unwrap();
+        assert!(
+            !crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         crate::checkout_gate::check(&root, &root, None).unwrap();
     }
 
@@ -7873,7 +7895,11 @@ mod tests {
         store
             .set_task_status(&mut metadata, TaskStatus::Failed)
             .unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         assert!(crate::checkout_gate::owns(&root, &metadata).unwrap());
     }
 
@@ -7890,7 +7916,11 @@ mod tests {
         crate::checkout_gate::check(&root, &root, None).unwrap();
         assert!(crate::checkout_gate::cancelled(&root, &metadata).unwrap());
         queue.retry_item(id).unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         assert!(crate::checkout_gate::stop(&root, metadata.id).is_err());
         let cutoff = OffsetDateTime::now_utc() + time::Duration::days(1);
         assert_eq!(
@@ -7924,21 +7954,38 @@ mod tests {
         let queue = QueueStore::new(root.clone());
         let item = enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR)
             .unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         queue.cancel_item(item).unwrap();
         assert_eq!(
             reconcile_pending_task_deliveries(&root).unwrap().enqueued,
             0
         );
         crate::checkout_gate::check(&root, &root, None).unwrap();
+        assert!(
+            !crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         assert!(enqueue_task_delivery_from_metadata(&root, &metadata, "final").is_err());
         let replacement = enqueue_task_commit(&root, metadata.id, "final").unwrap();
         assert!(queue.retry_item(item).is_err());
         queue.cancel_item(item).unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         queue.cancel_item(replacement).unwrap();
         queue.retry_item(item).unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
     }
 
     #[test]
@@ -9367,7 +9414,11 @@ mod tests {
         later.created_at = now + time::Duration::seconds(10);
         later.updated_at = later.created_at;
         store.write_item(&later).unwrap();
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&task_id)
+        );
 
         let report =
             QueueExecutor::new(root.clone(), commit_message_adapters("Deliver task", None))

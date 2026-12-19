@@ -11,6 +11,7 @@ use crate::artifacts::{
 use crate::git::GitRepo;
 use crate::queue::QueueStore;
 use crate::task_delivery::{delivery_queue_item_matches, delivery_queue_status_is_outstanding};
+use crate::task_dependencies::EffectivePrerequisites;
 use crate::task_runner::{TaskControl, is_git_tool_step, send_run_started};
 
 #[derive(Debug, thiserror::Error)]
@@ -371,20 +372,121 @@ pub(crate) fn check(base: &Utf8Path, target: &Utf8Path, id: Option<Uuid>) -> Res
 
 fn check_inner(base: &Utf8Path, target: &Utf8Path, id: Option<Uuid>) -> Result<()> {
     let gate = Gate::new(base, target)?;
-    snapshot(&gate, base, None)?.eligible(id)
+    let snapshot = snapshot(&gate, base, None)?;
+    let candidate = id.unwrap_or_else(Uuid::nil);
+    let prerequisites = EffectivePrerequisites::new(candidate, &[], &[]);
+    let decision = decide_admission(candidate, &prerequisites, None, &snapshot.owners);
+    ensure!(
+        decision.is_admitted(),
+        "Waiting for Git commit {}",
+        relevant_labels(&decision.prerequisite_owners)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn live_owner_ids(base: &Utf8Path, target: &Utf8Path) -> Result<Vec<Uuid>> {
+    let gate = Gate::new(base, target)?;
+    Ok(snapshot(&gate, base, None)?
+        .owners
+        .into_iter()
+        .map(|owner| owner.task)
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmissionOwner {
+    pub(crate) workspace: Utf8PathBuf,
+    pub(crate) task: Uuid,
+}
+
+impl AdmissionOwner {
+    fn from_owner(owner: &Owner) -> Self {
+        Self {
+            workspace: owner.workspace.clone(),
+            task: owner.task,
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{} ({})", self.task, self.workspace)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct AdmissionDecision {
+    pub(crate) diagnostic_owners: Vec<AdmissionOwner>,
+    pub(crate) prerequisite_owners: Vec<AdmissionOwner>,
+}
+
+impl AdmissionDecision {
+    pub(crate) fn is_admitted(&self) -> bool {
+        self.diagnostic_owners.is_empty() && self.prerequisite_owners.is_empty()
+    }
+}
+
+pub(crate) fn decide_admission(
+    candidate: Uuid,
+    prerequisites: &EffectivePrerequisites,
+    diagnostic: Option<crate::diagnostic::Origin>,
+    owners: &[AdmissionOwner],
+) -> AdmissionDecision {
+    debug_assert_eq!(candidate, prerequisites.task_id());
+    let owners = owners.iter().filter(|owner| owner.task != candidate);
+    if let Some(origin) = diagnostic {
+        let mut decision = AdmissionDecision::default();
+        for owner in owners {
+            if owner.task == origin.source || Some(owner.task) == origin.blocker {
+                decision.diagnostic_owners.push(owner.clone());
+            } else if prerequisites.contains(owner.task) {
+                decision.prerequisite_owners.push(owner.clone());
+            }
+        }
+        decision
+    } else {
+        AdmissionDecision {
+            diagnostic_owners: Vec::new(),
+            prerequisite_owners: owners
+                .filter(|owner| prerequisites.contains(owner.task))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+fn relevant_labels(owners: &[AdmissionOwner]) -> String {
+    owners
+        .iter()
+        .map(AdmissionOwner::label)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Default)]
 pub(crate) struct Projection(std::collections::BTreeMap<Utf8PathBuf, Result<Snapshot, String>>);
 
 impl Projection {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wait(&mut self, base: &Utf8Path, m: &TaskMetadata) -> Option<String> {
+        let prerequisites = EffectivePrerequisites::durable(m);
+        self.wait_with_prerequisites(base, m, &prerequisites)
+    }
+
+    pub(crate) fn wait_with_prerequisites(
+        &mut self,
+        base: &Utf8Path,
+        m: &TaskMetadata,
+        prerequisites: &EffectivePrerequisites,
+    ) -> Option<String> {
         let result = self
             .0
             .entry(m.target.clone())
             .or_insert_with(|| project_target(base, &m.target).map_err(|e| format!("{e:#}")));
         match result {
-            Ok(snapshot) => snapshot.admit_task(base, m).err().map(|e| e.to_string()),
+            Ok(snapshot) => snapshot
+                .admit_task(base, m, prerequisites)
+                .err()
+                .map(|e| e.to_string()),
             Err(error) => Some(error.clone()),
         }
     }
@@ -404,64 +506,89 @@ fn project_target(base: &Utf8Path, target: &Utf8Path) -> Result<Snapshot> {
 
 #[derive(Default)]
 struct Snapshot {
-    local: Vec<Uuid>,
-    blockers: Vec<String>,
+    workspace: Utf8PathBuf,
+    owners: Vec<AdmissionOwner>,
 }
 
 impl Snapshot {
-    fn admit_task(&self, base: &Utf8Path, task: &TaskMetadata) -> Result<()> {
-        if let Some(origin) = crate::diagnostic::origin(task) {
+    fn admit_task(
+        &self,
+        base: &Utf8Path,
+        task: &TaskMetadata,
+        prerequisites: &EffectivePrerequisites,
+    ) -> Result<()> {
+        let diagnostic = crate::diagnostic::origin(task);
+        let decision = decide_admission(task.id, prerequisites, diagnostic, &self.owners);
+        if let Some(origin) = diagnostic {
             crate::diagnostic::validate_graph(task)?;
             let (source, _) = origin.validate(base, &task.target)?;
-            if !self.blockers.is_empty() {
-                ensure!(
-                    self.local.len() == self.blockers.len()
-                        && self
-                            .local
-                            .iter()
-                            .all(|id| *id == origin.source || Some(*id) == origin.blocker),
-                    "Waiting for Git commit {}",
-                    self.blockers.join(", ")
-                );
-                if let Some(id) = origin.blocker
-                    && self.local.contains(&id)
-                {
-                    let blocker = ArtifactStore::open(base, id)?.read_metadata()?;
-                    ensure!(
-                        blocker.id == id
-                            && blocker.target == task.target
-                            && crate::task_dependencies::evaluate_task_dependencies(base, &source)
-                                .dependencies
-                                .iter()
-                                .any(|dep| dep.task_id == id
-                                    && matches!(
-                                        dep.state,
-                                        crate::task_dependencies::TaskDependencyState::Problem(_)
-                                    )),
-                        "Direct blocker changed for {}",
-                        source.id
-                    );
-                }
+            if !decision.diagnostic_owners.is_empty() {
+                validate_diagnostic_owners(
+                    base,
+                    task,
+                    origin,
+                    &source,
+                    &self.workspace,
+                    &decision.diagnostic_owners,
+                )?;
             }
-            return Ok(());
         }
-        self.eligible(Some(task.id))
-    }
-
-    fn eligible(&self, id: Option<Uuid>) -> Result<()> {
         ensure!(
-            self.blockers.is_empty() || id.is_some_and(|id| self.local.contains(&id)),
+            decision.prerequisite_owners.is_empty(),
             "Waiting for Git commit {}. Drain the owning queue, resume or stop the task, or use task release-orphan for a missing task.",
-            self.blockers.join(", ")
+            relevant_labels(&decision.prerequisite_owners)
         );
         Ok(())
     }
 }
 
+fn validate_diagnostic_owners(
+    base: &Utf8Path,
+    task: &TaskMetadata,
+    origin: crate::diagnostic::Origin,
+    source: &TaskMetadata,
+    workspace: &Utf8Path,
+    owners: &[AdmissionOwner],
+) -> Result<()> {
+    let local = owners
+        .iter()
+        .filter(|owner| owner.workspace == workspace)
+        .map(|owner| owner.task)
+        .collect::<Vec<_>>();
+    ensure!(
+        local.len() == owners.len()
+            && local
+                .iter()
+                .all(|id| *id == origin.source || Some(*id) == origin.blocker),
+        "Waiting for Git commit {}",
+        relevant_labels(owners)
+    );
+    if let Some(id) = origin.blocker
+        && local.contains(&id)
+    {
+        let blocker = ArtifactStore::open(base, id)?.read_metadata()?;
+        ensure!(
+            blocker.id == id
+                && blocker.target == task.target
+                && crate::task_dependencies::evaluate_task_dependencies(base, source)
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep.task_id == id
+                        && matches!(
+                            dep.state,
+                            crate::task_dependencies::TaskDependencyState::Problem(_)
+                        )),
+            "Direct blocker changed for {}",
+            source.id
+        );
+    }
+    Ok(())
+}
+
 fn snapshot(
     gate: &Gate,
     base: &Utf8Path,
-    admission: Option<(&TaskMetadata, Option<Uuid>)>,
+    admission: Option<(&TaskMetadata, Option<Uuid>, &EffectivePrerequisites)>,
 ) -> Result<Snapshot> {
     gate.migrate(base)?;
     // Recover the interval between saving a commit and removing its blocker.
@@ -530,20 +657,20 @@ fn snapshot(
     }
     gate.update(|l| {
         l.owners.retain(|o| !delivered.contains(&o.attempt));
-        let mut result = Snapshot::default();
-        for owner in l.owners.iter().filter(|o| !o.cancelled) {
-            if owner.workspace == gate.workspace {
-                result.local.push(owner.task);
-            }
-            result
-                .blockers
-                .push(format!("{} ({})", owner.task, owner.workspace));
-        }
+        let result = Snapshot {
+            workspace: gate.workspace.clone(),
+            owners: l
+                .owners
+                .iter()
+                .filter(|o| !o.cancelled)
+                .map(AdmissionOwner::from_owner)
+                .collect(),
+        };
         // Rotate the attempt so a concurrent snapshot cannot retire the new
         // execution using evidence read before admission. Only outstanding
         // queue work can carry over to the new execution.
-        if let Some((task, pending)) = admission {
-            result.admit_task(base, task)?;
+        if let Some((task, pending, prerequisites)) = admission {
+            result.admit_task(base, task, prerequisites)?;
             if let Some(owner) = l
                 .owners
                 .iter_mut()
@@ -560,6 +687,17 @@ fn snapshot(
 }
 
 pub(crate) fn admit(store: &ArtifactStore, m: &TaskMetadata, control: &TaskControl) -> Result<()> {
+    let prerequisites = EffectivePrerequisites::durable(m);
+    admit_with_prerequisites(store, m, control, &prerequisites)
+}
+
+pub(crate) fn admit_with_prerequisites(
+    store: &ArtifactStore,
+    m: &TaskMetadata,
+    control: &TaskControl,
+    prerequisites: &EffectivePrerequisites,
+) -> Result<()> {
+    debug_assert_eq!(m.id, prerequisites.task_id());
     let base = store.storage_base()?;
     Gate::new(&base, &m.target)
         .and_then(|gate| {
@@ -587,7 +725,7 @@ pub(crate) fn admit(store: &ArtifactStore, m: &TaskMetadata, control: &TaskContr
                 );
                 pending.map(|item| item.id)
             };
-            snapshot(&gate, &base, Some((m, pending)))
+            snapshot(&gate, &base, Some((m, pending, prerequisites)))
         })
         .map_err(|error| Deferred(format!("{error:#}")))
         .with_context(|| {
@@ -676,4 +814,242 @@ pub(crate) fn release_orphan(base: &Utf8Path, id: Uuid) -> Result<()> {
         l.owners.retain(|o| o != &owner);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::TaskKind;
+
+    fn owner(task: Uuid, workspace: &str) -> AdmissionOwner {
+        AdmissionOwner {
+            workspace: Utf8PathBuf::from(workspace),
+            task,
+        }
+    }
+
+    fn diagnostic_origin(blocker: Uuid) -> crate::diagnostic::Origin {
+        let mut failed = TaskMetadata::new(
+            "failed",
+            Utf8PathBuf::from("repo"),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        failed.status = TaskStatus::Failed;
+        failed.depends_on.push(blocker);
+        failed.dependency_blocker = Some(format!("dependency {blocker} is failed"));
+        let origin = crate::diagnostic::Origin::workflow(&failed).unwrap();
+        assert_eq!(origin.blocker, Some(blocker));
+        origin
+    }
+
+    #[test]
+    fn admission_decision_filters_unrelated_and_transitive_owners() {
+        let candidate = Uuid::new_v4();
+        let direct = Uuid::new_v4();
+        let transitive = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        let owners = [
+            owner(unrelated, "repo"),
+            owner(transitive, "repo"),
+            owner(direct, "repo"),
+        ];
+        let prerequisites = EffectivePrerequisites::new(candidate, &[direct], &[]);
+        let decision = decide_admission(candidate, &prerequisites, None, &owners);
+
+        assert!(!decision.is_admitted());
+        assert_eq!(decision.prerequisite_owners, [owner(direct, "repo")]);
+        assert!(
+            decision
+                .prerequisite_owners
+                .iter()
+                .all(|owner| owner.task != transitive && owner.task != unrelated)
+        );
+
+        let unrelated_only = EffectivePrerequisites::new(candidate, &[transitive], &[]);
+        let decision = decide_admission(candidate, &unrelated_only, None, &owners);
+        assert_eq!(decision.prerequisite_owners, [owner(transitive, "repo")]);
+        let admitted = decide_admission(
+            candidate,
+            &EffectivePrerequisites::new(candidate, &[], &[]),
+            None,
+            &owners,
+        );
+        assert!(admitted.is_admitted());
+    }
+
+    #[test]
+    fn admission_decision_unions_serial_predecessors_without_transitivity() {
+        let candidate = Uuid::new_v4();
+        let durable = Uuid::new_v4();
+        let serial = Uuid::new_v4();
+        let prerequisites = EffectivePrerequisites::new(candidate, &[durable], &[serial]);
+        assert!(prerequisites.contains(durable));
+        assert!(prerequisites.contains(serial));
+        let owners = [owner(durable, "repo"), owner(serial, "other")];
+        let decision = decide_admission(candidate, &prerequisites, None, &owners);
+        assert_eq!(
+            decision.prerequisite_owners,
+            [owner(durable, "repo"), owner(serial, "other")]
+        );
+    }
+
+    #[test]
+    fn admission_decision_excludes_self_owner_but_not_prerequisite_owner() {
+        let candidate = Uuid::new_v4();
+        let prerequisite = Uuid::new_v4();
+        let self_only = [owner(candidate, "repo")];
+        let decision = decide_admission(
+            candidate,
+            &EffectivePrerequisites::new(candidate, &[], &[]),
+            None,
+            &self_only,
+        );
+        assert!(decision.is_admitted());
+
+        let owners = [owner(candidate, "repo"), owner(prerequisite, "repo")];
+        let prerequisites = EffectivePrerequisites::new(candidate, &[prerequisite], &[]);
+        let decision = decide_admission(candidate, &prerequisites, None, &owners);
+        assert_eq!(decision.prerequisite_owners, [owner(prerequisite, "repo")]);
+    }
+
+    #[test]
+    fn admission_decision_diagnostic_origin_filters_related_owners() {
+        let blocker = Uuid::new_v4();
+        let origin = diagnostic_origin(blocker);
+        let candidate = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        let prerequisite = Uuid::new_v4();
+
+        let decision = decide_admission(
+            candidate,
+            &EffectivePrerequisites::new(candidate, &[], &[]),
+            Some(origin),
+            &[owner(unrelated, "repo")],
+        );
+        assert!(decision.is_admitted());
+
+        let decision = decide_admission(
+            candidate,
+            &EffectivePrerequisites::new(candidate, &[], &[]),
+            Some(origin),
+            &[
+                owner(origin.source, "repo"),
+                owner(blocker, "repo"),
+                owner(unrelated, "repo"),
+            ],
+        );
+        assert_eq!(
+            decision.diagnostic_owners,
+            [owner(origin.source, "repo"), owner(blocker, "repo")]
+        );
+        assert!(decision.prerequisite_owners.is_empty());
+
+        let decision = decide_admission(
+            candidate,
+            &EffectivePrerequisites::new(candidate, &[prerequisite], &[]),
+            Some(origin),
+            &[
+                owner(candidate, "repo"),
+                owner(origin.source, "repo"),
+                owner(prerequisite, "other"),
+                owner(unrelated, "repo"),
+            ],
+        );
+        assert_eq!(decision.diagnostic_owners, [owner(origin.source, "repo")]);
+        assert_eq!(decision.prerequisite_owners, [owner(prerequisite, "other")]);
+    }
+
+    #[test]
+    fn multiple_owners_coexist_and_lifecycle_changes_only_own_task() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let a = TaskMetadata::new("a", root.clone(), None, TaskKind::Workflow, 1);
+        let b = TaskMetadata::new("b", root.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&root, &a).unwrap();
+        ArtifactStore::create(&root, &b).unwrap();
+        register(&root, &a).unwrap();
+        register(&root, &b).unwrap();
+        assert!(owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+
+        let item_a = Uuid::new_v4();
+        bind_item(&root, &a, item_a).unwrap();
+        assert!(owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+
+        finish_item(&root, &a, item_a, true).unwrap();
+        assert!(cancelled(&root, &a).unwrap());
+        assert!(!owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+        assert_eq!(live_owner_ids(&root, &root).unwrap(), [b.id]);
+
+        register(&root, &a).unwrap();
+        assert!(owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+        stop(&root, a.id).unwrap();
+        assert!(!owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+        assert_eq!(live_owner_ids(&root, &root).unwrap(), [b.id]);
+
+        finish(&root, &b, false).unwrap();
+        assert!(!owns(&root, &b).unwrap());
+        assert!(live_owner_ids(&root, &root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn own_owner_admission_preserves_unrelated_and_blocks_prerequisite() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let a = TaskMetadata::new("a", root.clone(), None, TaskKind::Workflow, 1);
+        let b = TaskMetadata::new("b", root.clone(), None, TaskKind::Workflow, 1);
+        let c = TaskMetadata::new("c", root.clone(), None, TaskKind::Workflow, 1);
+        let store_a = ArtifactStore::create(&root, &a).unwrap();
+        ArtifactStore::create(&root, &b).unwrap();
+        ArtifactStore::create(&root, &c).unwrap();
+        register(&root, &a).unwrap();
+        register(&root, &b).unwrap();
+        register(&root, &c).unwrap();
+
+        admit_with_prerequisites(
+            &store_a,
+            &a,
+            &TaskControl::default(),
+            &EffectivePrerequisites::new(a.id, &[], &[]),
+        )
+        .unwrap();
+        assert!(owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+
+        let error = admit_with_prerequisites(
+            &store_a,
+            &a,
+            &TaskControl::default(),
+            &EffectivePrerequisites::new(a.id, &[c.id], &[]),
+        )
+        .unwrap_err();
+        assert!(error.is::<Deferred>());
+        let message = format!("{error:#}");
+        assert!(message.contains(&c.id.to_string()), "{message}");
+        assert!(!message.contains(&b.id.to_string()), "{message}");
+        assert!(owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+        assert!(owns(&root, &c).unwrap());
+    }
+
+    #[test]
+    fn orphan_release_removes_only_verified_owner_record() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let a = TaskMetadata::new("a", root.clone(), None, TaskKind::Workflow, 1);
+        let b = TaskMetadata::new("b", root.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&root, &a).unwrap();
+        ArtifactStore::create(&root, &b).unwrap();
+        register(&root, &a).unwrap();
+        register(&root, &b).unwrap();
+        std::fs::remove_dir_all(task_root(&root, a.id)).unwrap();
+
+        release_orphan(&root, a.id).unwrap();
+        assert!(!owns(&root, &a).unwrap());
+        assert!(owns(&root, &b).unwrap());
+        assert_eq!(live_owner_ids(&root, &root).unwrap(), [b.id]);
+    }
 }

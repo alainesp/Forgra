@@ -76,7 +76,8 @@ use crate::rate_limits::{
 use crate::registry::WorkflowRegistry;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
 use crate::task_dependencies::{
-    DEPENDENCY_POLL_INTERVAL, evaluate_task_dependencies, validate_task_dependencies,
+    DEPENDENCY_POLL_INTERVAL, EffectivePrerequisites, evaluate_task_dependencies,
+    validate_task_dependencies,
 };
 use crate::task_options::{restore_task_options, review_minimum};
 use crate::task_tests::{
@@ -2634,7 +2635,47 @@ impl TaskRunner {
         task_id: Uuid,
         control: TaskControl,
         run_options: TaskOptions,
+        execution_lock: &TaskExecutionLock,
+    ) -> Result<TaskOutcome> {
+        self.start_prepared_with_options_locked_inner(
+            base,
+            task_id,
+            control,
+            run_options,
+            execution_lock,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_prepared_with_options_locked_with_prerequisites(
+        &self,
+        base: &Utf8Path,
+        task_id: Uuid,
+        control: TaskControl,
+        run_options: TaskOptions,
+        execution_lock: &TaskExecutionLock,
+        prerequisites: &EffectivePrerequisites,
+    ) -> Result<TaskOutcome> {
+        self.start_prepared_with_options_locked_inner(
+            base,
+            task_id,
+            control,
+            run_options,
+            execution_lock,
+            Some(prerequisites),
+        )
+        .await
+    }
+
+    async fn start_prepared_with_options_locked_inner(
+        &self,
+        base: &Utf8Path,
+        task_id: Uuid,
+        control: TaskControl,
+        run_options: TaskOptions,
         _execution_lock: &TaskExecutionLock,
+        prerequisites: Option<&EffectivePrerequisites>,
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
@@ -2667,7 +2708,15 @@ impl TaskRunner {
         if matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Stopped) {
             return run_outcome_from_base(base, &metadata);
         }
-        crate::checkout_gate::admit(&store, &metadata, &control)?;
+        let durable_prerequisites;
+        let prerequisites = match prerequisites {
+            Some(prerequisites) => prerequisites,
+            None => {
+                durable_prerequisites = EffectivePrerequisites::durable(&metadata);
+                &durable_prerequisites
+            }
+        };
+        crate::checkout_gate::admit_with_prerequisites(&store, &metadata, &control, prerequisites)?;
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         if reconcile_pinned_skill_sources(
             None,
@@ -2788,7 +2837,47 @@ impl TaskRunner {
         task_id: Uuid,
         control: TaskControl,
         run_options: TaskOptions,
+        execution_lock: &TaskExecutionLock,
+    ) -> Result<TaskOutcome> {
+        self.resume_controlled_with_options_locked_inner(
+            base,
+            task_id,
+            control,
+            run_options,
+            execution_lock,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn resume_controlled_with_options_locked_with_prerequisites(
+        &self,
+        base: &Utf8Path,
+        task_id: Uuid,
+        control: TaskControl,
+        run_options: TaskOptions,
+        execution_lock: &TaskExecutionLock,
+        prerequisites: &EffectivePrerequisites,
+    ) -> Result<TaskOutcome> {
+        self.resume_controlled_with_options_locked_inner(
+            base,
+            task_id,
+            control,
+            run_options,
+            execution_lock,
+            Some(prerequisites),
+        )
+        .await
+    }
+
+    async fn resume_controlled_with_options_locked_inner(
+        &self,
+        base: &Utf8Path,
+        task_id: Uuid,
+        control: TaskControl,
+        run_options: TaskOptions,
         _execution_lock: &TaskExecutionLock,
+        prerequisites: Option<&EffectivePrerequisites>,
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
@@ -2808,7 +2897,15 @@ impl TaskRunner {
         {
             return run_outcome_from_base(base, &metadata);
         }
-        crate::checkout_gate::admit(&store, &metadata, &control)?;
+        let durable_prerequisites;
+        let prerequisites = match prerequisites {
+            Some(prerequisites) => prerequisites,
+            None => {
+                durable_prerequisites = EffectivePrerequisites::durable(&metadata);
+                &durable_prerequisites
+            }
+        };
+        crate::checkout_gate::admit_with_prerequisites(&store, &metadata, &control, prerequisites)?;
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
         prepare_blocked_resume_rework(&store, &mut metadata, &graph)?;
         let recover_original_patch_step = git_conflict_recovery_step(&store, &metadata, &graph);
@@ -16602,7 +16699,11 @@ mod tests {
         crate::checkout_gate::check(&root, &root, None).unwrap();
         let outcome = runner.resume(&root, metadata.id).await.unwrap();
         assert_eq!(outcome.status, TaskStatus::Completed);
-        assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&root, &root)
+                .unwrap()
+                .contains(&metadata.id)
+        );
         assert!(
             QueueStore::new(root)
                 .list_items()
@@ -16710,7 +16811,7 @@ mod tests {
     async fn checkout_gate_stale_ask_projection_preserves_manifest_and_history() {
         use crate::launch_manifest::{
             execute_tui_launch_manifest_with_lock, prepare_triggered_workflow_launch,
-            tui_launch_manifest_path,
+            tui_launch_manifest_path, write_tui_launch_manifest,
         };
         let (_temp, root) = temp_git_repo();
         let (pending, manifest) = prepare_triggered_workflow_launch(
@@ -16722,15 +16823,29 @@ mod tests {
         )
         .unwrap();
         let path = tui_launch_manifest_path(&pending.task_dir);
+        let blocker = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&root, &blocker).unwrap();
+        let manifest = manifest.with_serial_predecessors([blocker.id]);
+        write_tui_launch_manifest(&pending.task_dir, &manifest).unwrap();
         let saved = fs::read(&path).unwrap();
         let store = ArtifactStore::open(&root, pending.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
+        let prerequisites = crate::task_dependencies::EffectivePrerequisites::from_metadata(
+            &metadata,
+            manifest.serial_predecessors(),
+        );
         let mut projection = crate::checkout_gate::Projection::default();
-        assert!(projection.wait(&root, &metadata).is_none());
-        let blocker = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
-        ArtifactStore::create(&root, &blocker).unwrap();
+        assert!(
+            projection
+                .wait_with_prerequisites(&root, &metadata, &prerequisites)
+                .is_none()
+        );
         crate::checkout_gate::register(&root, &blocker).unwrap();
-        assert!(projection.wait(&root, &metadata).is_none());
+        assert!(
+            projection
+                .wait_with_prerequisites(&root, &metadata, &prerequisites)
+                .is_none()
+        );
         let error = execute_tui_launch_manifest_with_lock(
             root.clone(),
             pending.task_id,
@@ -16750,15 +16865,146 @@ mod tests {
         let mut refreshed = crate::checkout_gate::Projection::default();
         assert!(
             refreshed
-                .wait(&root, &after)
+                .wait_with_prerequisites(&root, &after, &prerequisites)
                 .unwrap()
                 .contains(&blocker.id.to_string())
         );
     }
 
     #[tokio::test]
-    async fn checkout_gate_defers_without_execution_until_every_owner_clears() {
-        use crate::checkout_gate::{self as gate, Deferred};
+    async fn checkout_gate_defers_direct_prerequisite_owner_named_in_wait() {
+        let (_temp, target) = temp_git_repo();
+        let mut prerequisite =
+            TaskMetadata::new("owner", target.clone(), None, TaskKind::Workflow, 1);
+        prerequisite.status = TaskStatus::Completed;
+        let unrelated = TaskMetadata::new("unrelated", target.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&target, &prerequisite)
+            .unwrap()
+            .write_final_patch("pending change")
+            .unwrap();
+        ArtifactStore::create(&target, &unrelated).unwrap();
+        crate::checkout_gate::register(&target, &prerequisite).unwrap();
+        crate::checkout_gate::register(&target, &unrelated).unwrap();
+
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::json(plan_value("started"))],
+        )]));
+        let runner = fake_runner(Box::new(TestWorkflow { mutating: false }), fake);
+        let pending = runner
+            .create_pending_with_options(
+                "readonly",
+                workflow_input(&target, "plan"),
+                1,
+                TaskOptions::default(),
+            )
+            .unwrap();
+        let store = ArtifactStore::open(&target, pending.task_id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        metadata.depends_on = vec![prerequisite.id];
+        store.replace_metadata(&metadata).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        let prerequisites = EffectivePrerequisites::durable(&metadata);
+        let wait = crate::checkout_gate::Projection::default()
+            .wait_with_prerequisites(&target, &metadata, &prerequisites)
+            .expect("prerequisite owner should wait");
+        assert!(wait.contains(&prerequisite.id.to_string()), "{wait}");
+        assert!(!wait.contains(&unrelated.id.to_string()), "{wait}");
+
+        let _lock = store.acquire_execution_lock().unwrap();
+        let error = crate::checkout_gate::admit_with_prerequisites(
+            &store,
+            &metadata,
+            &TaskControl::default(),
+            &prerequisites,
+        )
+        .unwrap_err();
+        assert!(error.is::<crate::checkout_gate::Deferred>(), "{error:#}");
+        let error_message = format!("{error:#}");
+        assert!(
+            error_message.contains(&prerequisite.id.to_string()),
+            "{error_message}"
+        );
+        assert!(
+            !error_message.contains(&unrelated.id.to_string()),
+            "{error_message}"
+        );
+        assert!(crate::checkout_gate::owns(&target, &prerequisite).unwrap());
+        assert!(crate::checkout_gate::owns(&target, &unrelated).unwrap());
+        assert!(store.read_metadata().unwrap().step_executions.is_empty());
+
+        crate::checkout_gate::finish(&target, &prerequisite, false).unwrap();
+        let mut refreshed = crate::checkout_gate::Projection::default();
+        assert_eq!(
+            refreshed.wait_with_prerequisites(&target, &metadata, &prerequisites),
+            None
+        );
+        crate::checkout_gate::admit_with_prerequisites(
+            &store,
+            &metadata,
+            &TaskControl::default(),
+            &prerequisites,
+        )
+        .unwrap();
+        assert!(crate::checkout_gate::owns(&target, &unrelated).unwrap());
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_execution_uses_scheduler_supplied_serial_predecessor() {
+        use crate::launch_manifest::{
+            execute_tui_launch_manifest_with_lock_and_predecessors,
+            prepare_triggered_workflow_launch,
+        };
+        let (_temp, root) = temp_git_repo();
+        let (pending, manifest) = prepare_triggered_workflow_launch(
+            &root,
+            "ask",
+            workflow_input(&root, "Question?"),
+            1,
+            TaskOptions::default(),
+        )
+        .unwrap();
+        let owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
+        ArtifactStore::create(&root, &owner).unwrap();
+        crate::checkout_gate::register(&root, &owner).unwrap();
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(
+            HarnessKind::Codex,
+            ask_harness(FakeAction::text("# Answer".into())),
+        );
+
+        let error = execute_tui_launch_manifest_with_lock_and_predecessors(
+            root.clone(),
+            pending.task_id,
+            manifest.clone(),
+            TaskControl::default(),
+            adapters.clone(),
+            None,
+            Some(vec![owner.id]),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<crate::checkout_gate::Deferred>(), "{error:#}");
+        assert!(crate::checkout_gate::owns(&root, &owner).unwrap());
+
+        let outcome = execute_tui_launch_manifest_with_lock_and_predecessors(
+            root.clone(),
+            pending.task_id,
+            manifest,
+            TaskControl::default(),
+            adapters,
+            None,
+            Some(Vec::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        assert!(crate::checkout_gate::owns(&root, &owner).unwrap());
+    }
+
+    #[tokio::test]
+    async fn checkout_gate_allows_unrelated_start_while_owners_remain() {
+        use crate::checkout_gate as gate;
         let (_temp, target) = temp_git_repo();
         let (_other, independent) = temp_git_repo();
         let nested = target.join("nested");
@@ -16793,18 +17039,17 @@ mod tests {
         });
         gate::check(&target, &nested, Some(a.id)).unwrap();
         gate::check(&independent, &independent, None).unwrap();
-        let wait = gate::check(&independent, &nested, None)
-            .unwrap_err()
-            .to_string();
-        assert!(wait.contains(&a.id.to_string()) && wait.contains(&b.id.to_string()));
-        let start = || runner.start_prepared(&target, c.task_id(), TaskControl::default());
-        assert!(start().await.unwrap_err().is::<Deferred>());
-        assert!(c.read_metadata().unwrap().step_executions.is_empty());
+        gate::check(&independent, &nested, None).unwrap();
+        let started = runner
+            .start_prepared(&target, c.task_id(), TaskControl::default())
+            .await
+            .unwrap();
+        assert_eq!(started.status, TaskStatus::Completed);
+        assert!(gate::owns(&target, &a).unwrap());
+        assert!(gate::owns(&target, &b).unwrap());
         gate::stop(&target, a.id).unwrap();
-        assert!(start().await.unwrap_err().is::<Deferred>());
         gate::release_orphan(&target, b.id).unwrap_err();
         gate::stop(&target, b.id).unwrap();
-        assert_eq!(start().await.unwrap().status, TaskStatus::Completed);
     }
 
     #[tokio::test]
@@ -18580,7 +18825,11 @@ mod tests {
         let replacement = parent_store.read_metadata().unwrap();
         assert!(replacement.git_commit.is_none());
         assert_eq!(replacement.previous_deliveries[0].commit, delivered);
-        assert!(crate::checkout_gate::check(&target, &target, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&target, &target)
+                .unwrap()
+                .contains(&replacement.id)
+        );
         assert!(
             QueueStore::new(target)
                 .list_items()
@@ -29412,8 +29661,11 @@ exit 1
             .unwrap();
         assert_eq!(waiting.status, TaskStatus::WaitingForUser);
         let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
-        let reason = crate::checkout_gate::check(&target, &target, None).unwrap_err();
-        assert!(reason.to_string().contains(&waiting.task_id.to_string()));
+        assert!(
+            crate::checkout_gate::live_owner_ids(&target, &target)
+                .unwrap()
+                .contains(&waiting.task_id)
+        );
         let git_execution = store.latest_execution("git").unwrap();
         let original = fs::read(git_execution.auxiliary_path("original.patch").unwrap()).unwrap();
         let worktree = store
@@ -32507,7 +32759,11 @@ exit 1
         let pending = store.read_metadata().unwrap();
         assert!(pending.git_commit.is_none());
         assert_eq!(pending.previous_deliveries.len(), 1);
-        assert!(crate::checkout_gate::check(&target, &target, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&target, &target)
+                .unwrap()
+                .contains(&pending.id)
+        );
         let mut adapters = HarnessAdapterMap::new();
         adapters.insert(
             HarnessKind::Codex,
@@ -32526,6 +32782,11 @@ exit 1
         assert_eq!(
             fs::read_to_string(target.join("README.md")).unwrap(),
             "second\n"
+        );
+        assert!(
+            !crate::checkout_gate::live_owner_ids(&target, &target)
+                .unwrap()
+                .contains(&pending.id)
         );
         crate::checkout_gate::check(&target, &target, None).unwrap();
     }

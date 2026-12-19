@@ -429,6 +429,7 @@ mod tests {
             .replace_metadata(&missing.metadata)
             .unwrap();
         let mut manual = task_without_manifest(&root, None, TaskStatus::Completed, now);
+        let manual_id = manual.metadata.id;
         let store = ArtifactStore::open(&root, manual.metadata.id).unwrap();
         store.write_final_patch("pending changes").unwrap();
         crate::queue::enqueue_task_commit(&root, manual.metadata.id, "final").unwrap();
@@ -437,7 +438,11 @@ mod tests {
         store.replace_metadata(&manual.metadata).unwrap();
         let summary = assess_automation_tasks(&[missing, manual]).unwrap();
         assert!(!summary.errors.is_empty());
-        assert!(crate::checkout_gate::check(&target, &target, None).is_err());
+        assert!(
+            crate::checkout_gate::live_owner_ids(&target, &target)
+                .unwrap()
+                .contains(&manual_id)
+        );
     }
 
     #[test]

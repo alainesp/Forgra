@@ -13,6 +13,7 @@ use crate::connectors::ConnectorConfig;
 use crate::github::GitHubPrMode;
 use crate::harness_adapters::HarnessAdapterMap;
 use crate::runtime_config::tui_document::{GitConfig, read_strict};
+use crate::task_dependencies::EffectivePrerequisites;
 use crate::task_options::TaskOptions;
 use crate::task_runner::{TaskControl, TaskOutcome, TaskRunner};
 use crate::workflows::built_in_registry;
@@ -142,10 +143,12 @@ impl TuiLaunchManifest {
     pub fn recovered_running_manifest(self) -> Self {
         let Self {
             operation,
+            serial_predecessors,
             audit_codebase,
             ..
         } = self;
         let mut recovered = Self::new(operation.recovered_running_operation());
+        recovered.serial_predecessors = serial_predecessors;
         recovered.audit_codebase = audit_codebase;
         recovered
     }
@@ -220,6 +223,7 @@ pub(crate) fn prepare_triggered_workflow_launch(
     Ok((outcome, manifest))
 }
 
+#[allow(dead_code)]
 pub async fn execute_tui_launch_manifest(
     base: Utf8PathBuf,
     task_id: Uuid,
@@ -237,6 +241,27 @@ pub async fn execute_tui_launch_manifest(
     .await
 }
 
+/// Scheduler starts pass the exact effective serial predecessor list they
+/// evaluated. Recovery starts use the durable manifest recorded predecessors.
+pub(crate) async fn execute_tui_launch_manifest_with_predecessors(
+    base: Utf8PathBuf,
+    task_id: Uuid,
+    manifest: TuiLaunchManifest,
+    control: TaskControl,
+    serial_predecessors: &[Uuid],
+) -> Result<TaskOutcome> {
+    execute_tui_launch_manifest_with_lock_and_predecessors(
+        base,
+        task_id,
+        manifest,
+        control,
+        HarnessAdapterMap::real(),
+        None,
+        Some(serial_predecessors.to_vec()),
+    )
+    .await
+}
+
 /// Recovery passes its execution lock here to keep ownership continuous
 /// from the metadata re-read through the final manifest update.
 pub(crate) async fn execute_tui_launch_manifest_with_lock(
@@ -246,6 +271,27 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock(
     control: TaskControl,
     adapters: HarnessAdapterMap,
     execution_lock: Option<TaskExecutionLock>,
+) -> Result<TaskOutcome> {
+    execute_tui_launch_manifest_with_lock_and_predecessors(
+        base,
+        task_id,
+        manifest,
+        control,
+        adapters,
+        execution_lock,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
+    base: Utf8PathBuf,
+    task_id: Uuid,
+    manifest: TuiLaunchManifest,
+    control: TaskControl,
+    adapters: HarnessAdapterMap,
+    execution_lock: Option<TaskExecutionLock>,
+    serial_predecessors: Option<Vec<Uuid>>,
 ) -> Result<TaskOutcome> {
     let store = ArtifactStore::find_from(&base, task_id).context(LaunchStorageError)?;
     let lock = match execution_lock {
@@ -262,17 +308,37 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock(
     if metadata.status == TaskStatus::Blocked {
         return Ok(TaskOutcome::from_store(&store, &metadata));
     }
+    let prerequisites = EffectivePrerequisites::from_metadata(
+        &metadata,
+        serial_predecessors
+            .as_deref()
+            .unwrap_or_else(|| manifest.serial_predecessors()),
+    );
     let options = crate::task_options::restore_task_options(&metadata);
     let runner = TaskRunner::new(built_in_registry()?, adapters);
     let result = match &manifest.operation {
         TuiLaunchOperation::Start { .. } => {
             runner
-                .start_prepared_with_options_locked(&base, task_id, control, options, &lock)
+                .start_prepared_with_options_locked_with_prerequisites(
+                    &base,
+                    task_id,
+                    control,
+                    options,
+                    &lock,
+                    &prerequisites,
+                )
                 .await
         }
         TuiLaunchOperation::Resume { .. } => {
             runner
-                .resume_controlled_with_options_locked(&base, task_id, control, options, &lock)
+                .resume_controlled_with_options_locked_with_prerequisites(
+                    &base,
+                    task_id,
+                    control,
+                    options,
+                    &lock,
+                    &prerequisites,
+                )
                 .await
         }
     };
@@ -502,6 +568,8 @@ mod tests {
         );
         let audit_codebase = serde_json::json!({"focus": "queue apply"});
         manifest.audit_codebase = Some(audit_codebase.clone());
+        let predecessor = Uuid::new_v4();
+        manifest = manifest.with_serial_predecessors([predecessor]);
         let outcome = TaskOutcome {
             task_id: Uuid::new_v4(),
             status: TaskStatus::WaitingForUser,
@@ -512,6 +580,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        assert_eq!(retained.serial_predecessors(), [predecessor]);
+        assert_eq!(retained.audit_codebase, Some(audit_codebase));
         let TuiLaunchOperation::Resume { options } = retained.operation else {
             panic!("expected resume manifest");
         };
@@ -519,7 +589,6 @@ mod tests {
             options.automation(),
             crate::workflows::types::TaskAutomationMode::Automatic
         );
-        assert_eq!(retained.audit_codebase, Some(audit_codebase));
     }
 
     #[test]

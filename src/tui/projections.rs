@@ -529,7 +529,6 @@ fn project_task_actions(
         task.metadata.status,
         TaskStatus::Queued | TaskStatus::WaitingForDependencies
     ) {
-        projection.git_wait = gate.wait(base, &task.metadata);
         if tui_launch_manifest_path(&task.task_dir).is_file() {
             projection.manifest = match read_tui_launch_manifest(&task.task_dir) {
                 Ok(manifest) => Some(Ok(Arc::new(manifest))),
@@ -537,6 +536,15 @@ fn project_task_actions(
                 Err(error) => Some(Err(format!("{error:#}"))),
             };
         }
+        let serial_predecessors = match &projection.manifest {
+            Some(Ok(manifest)) => manifest.serial_predecessors(),
+            _ => &[],
+        };
+        let prerequisites = crate::task_dependencies::EffectivePrerequisites::from_metadata(
+            &task.metadata,
+            serial_predecessors,
+        );
+        projection.git_wait = gate.wait_with_prerequisites(base, &task.metadata, &prerequisites);
         if task.metadata.status == TaskStatus::WaitingForDependencies {
             let evaluation = evaluate_task_dependencies(base, &task.metadata);
             projection.dependency_transition =

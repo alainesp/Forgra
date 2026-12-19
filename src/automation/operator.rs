@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkout_gate_preserves_unprepared_fire_and_drains_queue() {
+    async fn checkout_gate_allows_unrelated_automation_launch_while_owner_remains() {
         let (_temp, root) = crate::test_support::temp_git_repo();
         let now = time::macros::datetime!(2026-01-05 12:00 UTC);
         configure(&root, 2, &[interval_rule("every")]);
@@ -699,29 +699,13 @@ mod tests {
         let operator = AutomationOperator::new(root.clone());
         let (adapters, fake) = fake_ask(1);
         let report = operator
-            .run_cycle_with(now, adapters.clone(), prepare_automation_launch)
-            .await
-            .unwrap();
-        assert_eq!(report.launched, 0);
-        assert!(report.queue.is_some());
-        assert!(
-            report
-                .skipped
-                .iter()
-                .any(|s| s.reason.contains(&task.id.to_string()))
-        );
-        assert!(
-            load_automation_state(&root).unwrap().rules["every"]
-                .fired_keys
-                .is_empty()
-        );
-        crate::checkout_gate::stop(&root, task.id).unwrap();
-        let report = operator
             .run_cycle_with(now, adapters, prepare_automation_launch)
             .await
             .unwrap();
         assert_eq!(report.launched, 1);
+        assert!(report.queue.is_some());
         assert_eq!(fake.calls(), ["ask"]);
+        assert!(crate::checkout_gate::owns(&root, &task).unwrap());
     }
 
     #[tokio::test]

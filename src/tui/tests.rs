@@ -1778,7 +1778,11 @@ fn checkout_gate_startup_preserves_running_rework_before_interruption() {
     write_json(task_metadata_path(&task.task_dir), &task.metadata).unwrap();
     write_task_delivery_queue_item(&root, task.metadata.id, QueueItemStatus::Reworked);
     assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
-    assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+    assert!(
+        crate::checkout_gate::live_owner_ids(&root, &root)
+            .unwrap()
+            .contains(&task.metadata.id)
+    );
 }
 
 #[test]
@@ -1793,9 +1797,17 @@ fn checkout_gate_idle_stop_requires_confirmation_in_saved_task_output() {
     let tab = app.active_pane_tab_id().unwrap();
     app.handle_task_output_key(tab, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
     let (_, action) = app.confirmation.take().expect("stop confirmation");
-    assert!(crate::checkout_gate::check(&root, &root, None).is_err());
+    assert!(
+        crate::checkout_gate::live_owner_ids(&root, &root)
+            .unwrap()
+            .contains(&id)
+    );
     app.execute_confirmed(action, &tx, &logs).unwrap();
-    crate::checkout_gate::check(&root, &root, None).unwrap();
+    assert!(
+        !crate::checkout_gate::live_owner_ids(&root, &root)
+            .unwrap()
+            .contains(&id)
+    );
     assert_eq!(
         ArtifactStore::open(&root, id)
             .unwrap()
@@ -1822,6 +1834,122 @@ fn checkout_gate_cold_and_warm_dashboard_uses_projected_wait() {
         let buffer = render_to_buffer(&mut app, 180, 34);
         assert!(buffer_to_text(&buffer).contains("Waiting for Git commit abc"));
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn checkout_gate_projection_and_scheduler_only_wait_for_prerequisite_owner() {
+    use crate::checkout_gate as gate;
+    let (_temp, root) = temp_git_root();
+    let owner = queued_recent_task(&root, "owner", OffsetDateTime::UNIX_EPOCH);
+    gate::register(&root, &owner.metadata).unwrap();
+    let unrelated = queued_recent_task(
+        &root,
+        "unrelated",
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+    );
+    write_resume_manifest(&unrelated);
+    let mut dependent = queued_recent_task(
+        &root,
+        "dependent",
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2),
+    );
+    dependent.metadata.depends_on = vec![owner.metadata.id];
+    write_resume_manifest(&dependent);
+
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 2;
+    app.recent_tasks = vec![unrelated.clone(), dependent.clone(), owner.clone()];
+    super::project_fixture_tasks(&mut app);
+
+    assert!(
+        app.dashboard_task_projections
+            .get(&unrelated.metadata.id)
+            .unwrap()
+            .git_wait
+            .is_none()
+    );
+    let wait = app
+        .dashboard_task_projections
+        .get(&dependent.metadata.id)
+        .unwrap()
+        .git_wait
+        .as_deref()
+        .expect("direct prerequisite owner wait");
+    assert!(wait.contains(&owner.metadata.id.to_string()), "{wait}");
+    assert!(!wait.contains(&unrelated.metadata.id.to_string()), "{wait}");
+
+    app.try_start_queued_tasks(&app_tx);
+
+    let unrelated_active = app
+        .active_tasks
+        .values()
+        .find(|active| active.task_id == Some(unrelated.metadata.id))
+        .expect("unrelated queued task starts");
+    assert_admission_pending(unrelated_active);
+    assert!(
+        !app.active_tasks
+            .values()
+            .any(|active| active.task_id == Some(dependent.metadata.id))
+    );
+    assert!(gate::owns(&root, &owner.metadata).unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn checkout_gate_capacity_holds_unrelated_task_then_starts_when_slot_frees() {
+    use crate::checkout_gate as gate;
+    let (_temp, root) = temp_git_root();
+    let owner = queued_recent_task(&root, "owner", OffsetDateTime::UNIX_EPOCH);
+    gate::register(&root, &owner.metadata).unwrap();
+    let running = queued_recent_task(
+        &root,
+        "running",
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+    );
+    let unrelated = queued_recent_task(
+        &root,
+        "unrelated",
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2),
+    );
+    write_resume_manifest(&unrelated);
+
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 1;
+    app.recent_tasks = vec![running.clone(), unrelated.clone(), owner.clone()];
+    super::project_fixture_tasks(&mut app);
+    assert!(
+        app.dashboard_task_projections
+            .get(&unrelated.metadata.id)
+            .unwrap()
+            .git_wait
+            .is_none()
+    );
+    let running_key = insert_scheduler_task(
+        &mut app,
+        &running,
+        super::scheduler::ActiveTaskPhase::Running,
+    );
+    let unrelated_key = insert_scheduler_task(
+        &mut app,
+        &unrelated,
+        super::scheduler::ActiveTaskPhase::Queued,
+    );
+
+    app.try_start_queued_tasks(&app_tx);
+    assert_eq!(
+        app.active_tasks[&unrelated_key].phase,
+        super::scheduler::ActiveTaskPhase::Queued
+    );
+    assert!(
+        app.active_tasks[&unrelated_key]
+            .live_answer_sender
+            .is_none()
+    );
+    assert!(gate::owns(&root, &owner.metadata).unwrap());
+
+    app.active_tasks.remove(&running_key);
+    app.try_start_queued_tasks(&app_tx);
+    assert_admission_pending(&app.active_tasks[&unrelated_key]);
+    assert!(gate::owns(&root, &owner.metadata).unwrap());
 }
 
 #[test]
@@ -16584,11 +16712,10 @@ fn why_direct_blocker_and_stale_checkout_projection() {
         .unwrap();
     crate::checkout_gate::register(&root, &unrelated).unwrap();
     assert_eq!(projection.wait(&root, &ask), None);
-    assert!(crate::checkout_gate::admit(&store, &ask, &TaskControl::default()).is_err());
-    assert!(
-        crate::checkout_gate::Projection::default()
-            .wait(&root, &ask)
-            .is_some()
+    crate::checkout_gate::admit(&store, &ask, &TaskControl::default()).unwrap();
+    assert_eq!(
+        crate::checkout_gate::Projection::default().wait(&root, &ask),
+        None
     );
     for status in [
         TaskStatus::Stopped,

@@ -2239,7 +2239,7 @@ fn dashboard_height_shortcut_keeps_title_only_and_clears_wordmark_animation() {
 
 #[test]
 fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     clear_startup_tab(&mut app);
     app.focus_pane = FocusPane::Main;
@@ -2248,6 +2248,19 @@ fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
     let _guard = super::guarded_fs::forbid_io();
     let now = Instant::now();
 
+    use super::dashboard::empty_state::{WordmarkTier, wordmark_rows};
+    for (width, height, tier) in [
+        (80, 24, WordmarkTier::Standard),
+        (120, 24, WordmarkTier::Standard),
+        (130, 32, WordmarkTier::Large),
+        (160, 40, WordmarkTier::ExtraLarge),
+    ] {
+        let cold = render_to_text(&mut app, width, height);
+        for row in wordmark_rows(tier, IconMode::Unicode) {
+            assert!(cold.contains(&row));
+        }
+        assert_eq!(cold, render_to_text(&mut app, width, height));
+    }
     let text = render_to_text(&mut app, 120, 28);
     assert!(text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     assert!(app.dashboard_empty_wordmark_animating);
@@ -2255,6 +2268,15 @@ fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
         app.next_animation_redraw_at(now),
         Some(now + Duration::from_millis(250))
     );
+
+    drop(_guard);
+    app.split_active_pane_right();
+    let _split_guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let split = render_to_text(&mut app, 120, 24);
+        assert!(split.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(split.contains(&wordmark_rows(WordmarkTier::Small, IconMode::Unicode)[0]));
+    }
 
     let palette = ThemePalette::default_theme();
     for (width, height) in [(40, 9), (40, 6), (15, 5), (5, 20)] {
@@ -2269,22 +2291,15 @@ fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
     }
     assert_eq!(
         super::dashboard::empty_state::wordmark_rows(
-            super::dashboard::empty_state::WordmarkTier::Full,
+            super::dashboard::empty_state::WordmarkTier::Standard,
             IconMode::Ascii
         )
         .len(),
-        5
+        7
     );
     assert_eq!(
         super::dashboard::empty_state::pulse_brightness_percent(Duration::from_millis(1_200)),
-        85
-    );
-    assert_eq!(
-        super::dashboard::empty_state::pulse_color_for_elapsed(
-            Color::Rgb(200, 100, 50),
-            Duration::from_millis(1_200)
-        ),
-        Color::Rgb(170, 85, 43)
+        94
     );
     assert_eq!(
         super::dashboard::empty_state::version_label(),

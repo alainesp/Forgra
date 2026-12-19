@@ -3,56 +3,99 @@ use super::*;
 use unicode_width::UnicodeWidthChar;
 
 const WORDMARK: &str = "Forgra";
-const WORDMARK_LETTER_COUNT: usize = 6;
-const WORDMARK_LETTER_GAP: usize = 1;
 const BLOCK_CELL: char = '█';
 const ASCII_CELL: char = '#';
-
-const FULL_GLYPH_WIDTH: usize = 5;
-const FULL_HEIGHT: usize = 5;
-const COMPACT_GLYPH_WIDTH: usize = 3;
-const COMPACT_HEIGHT: usize = 3;
-
-const FULL_F: [&str; FULL_HEIGHT] = ["#####", "#    ", "#### ", "#    ", "#    "];
-const FULL_O: [&str; FULL_HEIGHT] = ["#####", "#   #", "#   #", "#   #", "#####"];
-const FULL_R: [&str; FULL_HEIGHT] = ["#### ", "#   #", "#### ", "#  # ", "#   #"];
-const FULL_G: [&str; FULL_HEIGHT] = ["#####", "#    ", "#  ##", "#   #", "#####"];
-const FULL_A: [&str; FULL_HEIGHT] = ["#####", "#   #", "#####", "#   #", "#   #"];
-
-const COMPACT_F: [&str; COMPACT_HEIGHT] = ["###", "## ", "#  "];
-const COMPACT_O: [&str; COMPACT_HEIGHT] = ["###", "# #", "###"];
-const COMPACT_R: [&str; COMPACT_HEIGHT] = ["###", "## ", "# #"];
-const COMPACT_G: [&str; COMPACT_HEIGHT] = ["###", "#  ", "###"];
-const COMPACT_A: [&str; COMPACT_HEIGHT] = ["###", "# #", "# #"];
 
 const PULSE_CYCLE_MS: u128 = 2_400;
 const PULSE_STEPS: u128 = 10;
 const PULSE_STEP_MS: u128 = PULSE_CYCLE_MS / PULSE_STEPS;
-const PULSE_MIN_BRIGHTNESS_PERCENT: u16 = 85;
+const PULSE_MIN_BRIGHTNESS_PERCENT: u16 = 94;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum WordmarkTier {
-    Full,
+    ExtraLarge,
+    Large,
+    Standard,
+    Medium,
+    Small,
     Compact,
     SingleLine,
 }
 
 impl WordmarkTier {
-    const ORDER: [Self; 3] = [Self::Full, Self::Compact, Self::SingleLine];
+    const ORDER: [Self; 7] = [
+        Self::ExtraLarge,
+        Self::Large,
+        Self::Standard,
+        Self::Medium,
+        Self::Small,
+        Self::Compact,
+        Self::SingleLine,
+    ];
 
     fn height(self) -> u16 {
-        match self {
-            Self::Full => FULL_HEIGHT as u16,
-            Self::Compact => COMPACT_HEIGHT as u16,
-            Self::SingleLine => 1,
-        }
+        self.rows().len() as u16
     }
 
     fn width(self) -> u16 {
+        self.rows()[0].chars().count() as u16
+    }
+
+    fn rows(self) -> &'static [&'static str] {
         match self {
-            Self::Full => wordmark_block_width(FULL_GLYPH_WIDTH),
-            Self::Compact => wordmark_block_width(COMPACT_GLYPH_WIDTH),
-            Self::SingleLine => WORDMARK.chars().count() as u16,
+            Self::ExtraLarge => &[
+                " ▄█████████████   ▄███████████▄   █████████████▄    ▄████████████▄  █████████████▄    ▄███████████▄ ",
+                "█████            █████     █████  █████     █████  █████        ▀▀  █████     █████  █████     █████",
+                "█████            █████     █████  █████     █████  █████            █████     █████  █████     █████",
+                "█████            █████     █████  █████     █████  █████            █████     █████  █████     █████",
+                "█████            █████     █████  █████     █████  █████            █████     █████  █████     █████",
+                "█████████████    █████     █████  █████████████▀   █████   ███████  █████████████▀   ███████████████",
+                "█████            █████     █████  █████ ▀████▄     █████      ████  █████ ▀████▄     █████     █████",
+                "█████            █████     █████  █████  ▀████▄    █████      ████  █████  ▀████▄    █████     █████",
+                "█████            █████     █████  █████   ▀████▄   █████      ████  █████   ▀████▄   █████     █████",
+                "█████            █████     █████  █████    ▀████▄  █████      ████  █████    ▀████▄  █████     █████",
+                "█████             ▀███████████▀   █████     ▀████   ▀████████████▀  █████     ▀████  █████     █████",
+            ],
+            Self::Large => &[
+                " ▄██████████   ▄████████▄   ██████████▄    ▄█████████▄  ██████████▄    ▄████████▄ ",
+                "████          ████    ████  ████    ████  ████      ▀▀  ████    ████  ████    ████",
+                "████          ████    ████  ████    ████  ████          ████    ████  ████    ████",
+                "████          ████    ████  ████    ████  ████          ████    ████  ████    ████",
+                "██████████    ████    ████  ██████████▀   ████  ██████  ██████████▀   ████████████",
+                "████          ████    ████  ████ ▀███▄    ████     ███  ████ ▀███▄    ████    ████",
+                "████          ████    ████  ████  ▀███▄   ████     ███  ████  ▀███▄   ████    ████",
+                "████          ████    ████  ████   ▀███▄  ████     ███  ████   ▀███▄  ████    ████",
+                "████           ▀████████▀   ████    ▀███   ▀█████████▀  ████    ▀███  ████    ████",
+            ],
+            Self::Standard => &[
+                " ▄███████   ▄█████▄   ███████▄    ▄██████▄  ███████▄    ▄█████▄ ",
+                "███        ███   ███  ███   ███  ███    ▀▀  ███   ███  ███   ███",
+                "███        ███   ███  ███   ███  ███        ███   ███  ███   ███",
+                "███████    ███   ███  ███████▀   ███  ████  ███████▀   █████████",
+                "███        ███   ███  ███ ▀██▄   ███    ██  ███ ▀██▄   ███   ███",
+                "███        ███   ███  ███  ▀██▄  ███    ██  ███  ▀██▄  ███   ███",
+                "███         ▀█████▀   ███   ▀██   ▀██████▀  ███   ▀██  ███   ███",
+            ],
+            Self::Medium => &[
+                " ▄█████  ▄███▄  ██████▄  ▄███▄  ██████▄  ▄███▄ ",
+                "██      ██   ██ ██   ██ ██      ██   ██ ██   ██",
+                "█████   ██   ██ ██████▀ ██  ███ ██████▀ ███████",
+                "██      ██   ██ ██ ▀██▄ ██   ██ ██ ▀██▄ ██   ██",
+                "██       ▀███▀  ██   ▀█  ▀███▀  ██   ▀█ ██   ██",
+            ],
+            Self::Small => &[
+                "█████ █████ ████  █████ ████  █████",
+                "█     █   █ █   █ █     █   █ █   █",
+                "████  █   █ ████  █  ██ ████  █████",
+                "█     █   █ █  █  █   █ █  █  █   █",
+                "█     █████ █   █ █████ █   █ █   █",
+            ],
+            Self::Compact => &[
+                "███ ███ ███ ███ ███ ███",
+                "██  █ █ ██  █   ██  █ █",
+                "█   ███ █ █ ███ █ █ █ █",
+            ],
+            Self::SingleLine => &[WORDMARK],
         }
     }
 }
@@ -76,65 +119,17 @@ impl EmptyDashboardStack {
     }
 }
 
-fn wordmark_block_width(glyph_width: usize) -> u16 {
-    (glyph_width * WORDMARK_LETTER_COUNT + WORDMARK_LETTER_GAP * (WORDMARK_LETTER_COUNT - 1)) as u16
-}
-
-fn full_glyph(ch: char) -> &'static [&'static str] {
-    match ch {
-        'F' => &FULL_F,
-        'o' | 'O' => &FULL_O,
-        'r' | 'R' => &FULL_R,
-        'g' | 'G' => &FULL_G,
-        'a' | 'A' => &FULL_A,
-        _ => &FULL_F,
-    }
-}
-
-fn compact_glyph(ch: char) -> &'static [&'static str] {
-    match ch {
-        'F' => &COMPACT_F,
-        'o' | 'O' => &COMPACT_O,
-        'r' | 'R' => &COMPACT_R,
-        'g' | 'G' => &COMPACT_G,
-        'a' | 'A' => &COMPACT_A,
-        _ => &COMPACT_F,
-    }
-}
-
-fn render_block_wordmark(
-    glyphs: fn(char) -> &'static [&'static str],
-    height: usize,
-    icon_mode: IconMode,
-) -> Vec<String> {
-    let fill = if icon_mode == IconMode::Ascii {
-        ASCII_CELL
-    } else {
-        BLOCK_CELL
-    };
-    (0..height)
+pub(in crate::tui) fn wordmark_rows(tier: WordmarkTier, icon_mode: IconMode) -> Vec<String> {
+    tier.rows()
+        .iter()
         .map(|row| {
-            let mut line = String::new();
-            for (index, ch) in WORDMARK.chars().enumerate() {
-                if index > 0 {
-                    line.push(' ');
-                }
-                let glyph = glyphs(ch);
-                for cell in glyph.get(row).copied().unwrap_or_default().chars() {
-                    line.push(if cell == '#' { fill } else { cell });
-                }
+            if icon_mode == IconMode::Ascii {
+                row.replace([BLOCK_CELL, '▀', '▄'], "#")
+            } else {
+                (*row).to_owned()
             }
-            line
         })
         .collect()
-}
-
-pub(in crate::tui) fn wordmark_rows(tier: WordmarkTier, icon_mode: IconMode) -> Vec<String> {
-    match tier {
-        WordmarkTier::Full => render_block_wordmark(full_glyph, FULL_HEIGHT, icon_mode),
-        WordmarkTier::Compact => render_block_wordmark(compact_glyph, COMPACT_HEIGHT, icon_mode),
-        WordmarkTier::SingleLine => vec![WORDMARK.to_owned()],
-    }
 }
 
 pub(in crate::tui) fn version_label() -> String {
@@ -219,15 +214,18 @@ pub(in crate::tui) fn pulse_brightness_percent(elapsed: Duration) -> u16 {
     100 - (depth * distance / midpoint)
 }
 
-pub(in crate::tui) fn pulse_color_for_elapsed(accent: Color, elapsed: Duration) -> Color {
-    let percent = pulse_brightness_percent(elapsed);
-    if percent >= 100 {
+fn row_color(accent: Color, elapsed: Duration, row: usize, height: usize) -> Color {
+    let last = height.saturating_sub(1).max(1) as u32;
+    let gradient = 100 * last - 18 * row as u32;
+    let brightness = gradient * u32::from(pulse_brightness_percent(elapsed));
+    let divisor = 10_000 * last;
+    if brightness == divisor {
         return accent;
     }
     let Some((red, green, blue)) = color_rgb(accent) else {
         return accent;
     };
-    let scale = |channel: u8| -> u8 { ((u16::from(channel) * percent + 50) / 100) as u8 };
+    let scale = |channel: u8| ((u32::from(channel) * brightness + divisor / 2) / divisor) as u8;
     Color::Rgb(scale(red), scale(green), scale(blue))
 }
 
@@ -261,14 +259,16 @@ pub(in crate::tui) fn build_empty_dashboard_stack(
         }
     }
 
-    let wordmark_style = Style::default()
-        .fg(pulse_color_for_elapsed(palette.accent, elapsed))
-        .add_modifier(Modifier::BOLD);
     let version_line = centered_line(area.width, styled_version_line(palette));
     let mut lines = Vec::new();
 
     if let Some(tier) = selected_tier {
-        for row in wordmark_rows(tier, icon_mode) {
+        let rows = wordmark_rows(tier, icon_mode);
+        let height = rows.len();
+        for (index, row) in rows.into_iter().enumerate() {
+            let wordmark_style = Style::default()
+                .fg(row_color(palette.accent, elapsed, index, height))
+                .add_modifier(Modifier::BOLD);
             lines.push(centered_line(
                 area.width,
                 Line::from(Span::styled(row, wordmark_style)),
@@ -405,64 +405,49 @@ mod tests {
 
     #[test]
     fn wordmark_tiers_have_deterministic_block_and_ascii_geometry() {
-        let full_unicode = wordmark_rows(WordmarkTier::Full, IconMode::Unicode);
-        let full_nerd = wordmark_rows(WordmarkTier::Full, IconMode::Nerd);
-        let full_ascii = wordmark_rows(WordmarkTier::Full, IconMode::Ascii);
-        let compact_unicode = wordmark_rows(WordmarkTier::Compact, IconMode::Unicode);
-        let compact_ascii = wordmark_rows(WordmarkTier::Compact, IconMode::Ascii);
-
-        assert_eq!(full_unicode.len(), 5);
-        assert_eq!(compact_unicode.len(), 3);
-        assert_eq!(full_unicode, full_nerd);
-        assert_eq!(
-            full_unicode
-                .iter()
-                .map(|row| text_display_width(row))
-                .collect::<Vec<_>>(),
-            vec![35; 5]
-        );
-        assert_eq!(
-            compact_unicode
-                .iter()
-                .map(|row| text_display_width(row))
-                .collect::<Vec<_>>(),
-            vec![23; 3]
-        );
-        assert!(
-            full_unicode
-                .iter()
-                .all(|row| row.contains(BLOCK_CELL) && !row.contains(ASCII_CELL))
-        );
-        assert!(
-            compact_unicode
-                .iter()
-                .all(|row| row.contains(BLOCK_CELL) && !row.contains(ASCII_CELL))
-        );
-        assert_eq!(
-            full_unicode
-                .iter()
-                .map(|row| row.replace(BLOCK_CELL, "#"))
-                .collect::<Vec<_>>(),
-            full_ascii
-        );
-        assert_eq!(
-            compact_unicode
-                .iter()
-                .map(|row| row.replace(BLOCK_CELL, "#"))
-                .collect::<Vec<_>>(),
-            compact_ascii
-        );
-        assert!(
-            full_ascii
-                .iter()
-                .chain(compact_ascii.iter())
-                .all(|row| row.contains(ASCII_CELL) && !row.contains(BLOCK_CELL))
-        );
-        for mode in [IconMode::Unicode, IconMode::Ascii] {
-            assert_eq!(
-                wordmark_rows(WordmarkTier::SingleLine, mode),
-                vec!["Forgra".to_owned()]
-            );
+        for (tier, (width, height, glyph, gap)) in WordmarkTier::ORDER.into_iter().zip([
+            (100, 11, 15, 2),
+            (82, 9, 12, 2),
+            (64, 7, 9, 2),
+            (47, 5, 7, 1),
+            (35, 5, 5, 1),
+            (23, 3, 3, 1),
+            (6, 1, 6, 0),
+        ]) {
+            let rows = wordmark_rows(tier, IconMode::Unicode);
+            let ascii = wordmark_rows(tier, IconMode::Ascii);
+            assert_eq!(rows, wordmark_rows(tier, IconMode::Nerd));
+            assert_eq!(rows.len(), height);
+            let layout = |w, h| {
+                build_empty_dashboard_stack(
+                    area(w, h),
+                    None,
+                    IconMode::Unicode,
+                    ThemePalette::default_theme(),
+                    Duration::ZERO,
+                )
+            };
+            let w = width as u16;
+            let h = height as u16 + 1;
+            assert_eq!(layout(w, h).tier, Some(tier));
+            assert_ne!(layout(w - 1, h).tier, Some(tier));
+            assert_ne!(layout(w, h - 1).tier, Some(tier));
+            let centered = layout(w + 4, h + 5);
+            assert_eq!(centered.top_offset, 2);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(text_display_width(row), width);
+                assert_eq!(centered.lines[i].to_string(), format!("  {row}"));
+                assert_eq!(ascii[i], row.replace(['█', '▀', '▄'], "#"));
+                assert!(ascii[i].is_ascii());
+            }
+            if gap == 0 {
+                assert_eq!(ascii, ["Forgra"]);
+            } else {
+                for x in 0..width {
+                    let ink = ascii.iter().any(|row| row.as_bytes()[x] == b'#');
+                    assert_eq!(ink, x % (glyph + gap) < glyph);
+                }
+            }
         }
     }
 
@@ -482,7 +467,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(full_with_spacer.tier, Some(WordmarkTier::Full));
+        assert_eq!(full_with_spacer.tier, Some(WordmarkTier::Small));
         assert_eq!(full_with_spacer.height, 7);
         assert!(trimmed_texts(&full_with_spacer)[5].is_empty());
 
@@ -493,7 +478,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(full_without_spacer.tier, Some(WordmarkTier::Full));
+        assert_eq!(full_without_spacer.tier, Some(WordmarkTier::Small));
         assert_eq!(full_without_spacer.height, 6);
         assert_eq!(
             trimmed_texts(&full_without_spacer)
@@ -553,7 +538,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(full_spacerless.tier, Some(WordmarkTier::Full));
+        assert_eq!(full_spacerless.tier, Some(WordmarkTier::Small));
         assert_eq!(
             trimmed_texts(&full_spacerless)
                 .iter()
@@ -569,7 +554,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(full_one_spacer.tier, Some(WordmarkTier::Full));
+        assert_eq!(full_one_spacer.tier, Some(WordmarkTier::Small));
         assert_eq!(
             trimmed_texts(&full_one_spacer)
                 .iter()
@@ -585,7 +570,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(full_both_spacers.tier, Some(WordmarkTier::Full));
+        assert_eq!(full_both_spacers.tier, Some(WordmarkTier::Small));
         assert_eq!(
             trimmed_texts(&full_both_spacers)
                 .iter()
@@ -700,7 +685,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(centered_without_message.tier, Some(WordmarkTier::Full));
+        assert_eq!(centered_without_message.tier, Some(WordmarkTier::Small));
         assert_eq!(centered_without_message.height, 7);
         assert_eq!(centered_without_message.top_offset, 1);
         let texts = line_texts(&centered_without_message);
@@ -714,7 +699,7 @@ mod tests {
             palette,
             Duration::ZERO,
         );
-        assert_eq!(centered_with_message.tier, Some(WordmarkTier::Full));
+        assert_eq!(centered_with_message.tier, Some(WordmarkTier::Small));
         assert_eq!(centered_with_message.height, 9);
         assert_eq!(centered_with_message.top_offset, 0);
         let message_texts = trimmed_texts(&centered_with_message);
@@ -764,13 +749,18 @@ mod tests {
             ms(1_200),
         );
 
-        let expected_dim = Color::Rgb(170, 85, 43);
+        let peak = [200, 191, 182, 173, 164];
+        let trough = [188, 180, 171, 163, 154];
         for row in 0..5 {
             let full_style = block_style(&full.lines[row], BLOCK_CELL);
-            assert_eq!(full_style.fg, Some(palette.accent));
+            assert_eq!(
+                full_style.fg,
+                Some(row_color(palette.accent, Duration::ZERO, row, 5))
+            );
+            assert!(matches!(full_style.fg, Some(Color::Rgb(r, _, _)) if r == peak[row]));
             assert!(full_style.add_modifier.contains(Modifier::BOLD));
             let dim_style = block_style(&dim.lines[row], BLOCK_CELL);
-            assert_eq!(dim_style.fg, Some(expected_dim));
+            assert!(matches!(dim_style.fg, Some(Color::Rgb(r, _, _)) if r == trough[row]));
             assert!(dim_style.add_modifier.contains(Modifier::BOLD));
         }
         for stack in [&full, &dim] {
@@ -810,17 +800,45 @@ mod tests {
     }
 
     #[test]
+    fn wordmark_gradient_tracks_theme_at_both_pulse_extremes() {
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            style_probe_palette(),
+        ] {
+            let (r, g, b) = color_rgb(palette.accent).unwrap();
+            for (elapsed, pulse) in [(ms(0), 100), (ms(1200), 94)] {
+                let stack = build_empty_dashboard_stack(
+                    area(64, 8),
+                    None,
+                    IconMode::Unicode,
+                    palette,
+                    elapsed,
+                );
+                for (row, shade) in [100, 97, 94, 91, 88, 85, 82].into_iter().enumerate() {
+                    let scale = |c: u8| ((i32::from(c) * shade * pulse + 5000) / 10000) as u8;
+                    let color = block_style(&stack.lines[row], BLOCK_CELL).fg.unwrap();
+                    assert_eq!(color_rgb(color), Some((scale(r), scale(g), scale(b))));
+                }
+            }
+        }
+        assert_eq!(row_color(Color::Reset, ms(1200), 6, 7), Color::Reset);
+    }
+
+    #[test]
     fn pulse_helpers_cycle_brightness_and_fall_back_for_unresolved_colors() {
+        let pulse_color_for_elapsed = |accent, elapsed| row_color(accent, elapsed, 0, 1);
         let accent = Color::Rgb(200, 100, 50);
         assert_eq!(pulse_brightness_percent(Duration::ZERO), 100);
-        assert_eq!(pulse_brightness_percent(ms(1_200)), 85);
+        assert_eq!(pulse_brightness_percent(ms(1_200)), 94);
         assert_eq!(pulse_brightness_percent(ms(2_400)), 100);
 
         let steps = (0..10)
             .map(|index| pulse_brightness_percent(ms(index * 240)))
             .collect::<Vec<_>>();
-        assert_eq!(steps, vec![100, 97, 94, 91, 88, 85, 88, 91, 94, 97]);
-        assert_eq!(steps.iter().min(), Some(&85));
+        assert_eq!(steps, vec![100, 99, 98, 97, 96, 94, 96, 97, 98, 99]);
+        assert_eq!(steps.iter().min(), Some(&94));
         assert_eq!(steps.iter().max(), Some(&100));
 
         for index in 0..10 {
@@ -838,12 +856,12 @@ mod tests {
         assert_eq!(pulse_color_for_elapsed(accent, Duration::ZERO), accent);
         assert_eq!(
             pulse_color_for_elapsed(accent, ms(1_200)),
-            Color::Rgb(170, 85, 43)
+            Color::Rgb(188, 94, 47)
         );
         assert_eq!(pulse_color_for_elapsed(accent, ms(2_400)), accent);
         assert_eq!(
             pulse_color_for_elapsed(Color::Cyan, ms(1_200)),
-            Color::Rgb(0, 145, 145)
+            Color::Rgb(0, 160, 160)
         );
         assert_eq!(
             pulse_color_for_elapsed(Color::Reset, ms(1_200)),

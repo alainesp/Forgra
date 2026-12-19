@@ -676,7 +676,21 @@ pub(crate) fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static s
     }
 }
 
-fn allocated_opencode_profile_name(
+fn antigravity_onboarding_preset(role: HarnessRole) -> Option<(&'static str, &'static str)> {
+    use HarnessRole::*;
+    match role {
+        Git => Some(("Gemini Helium", "Medium")),
+        ConflictResolution | WorkflowAsk | WorkflowPlan | ReviewHigh => {
+            Some(("Gemini Neon", "XHigh"))
+        }
+        ImplementHigh | ReviewMedium => Some(("Gemini Neon", "High")),
+        ImplementMedium | ReviewLow => Some(("Gemini Helium", "XHigh")),
+        ImplementLow => Some(("Gemini Helium", "High")),
+        WorkflowImplement | WorkflowReview | Fast => None,
+    }
+}
+
+fn allocated_onboarding_profile_name(
     profiles: &BTreeMap<String, HarnessProfile>,
     assigned: &BTreeSet<String>,
     role: HarnessRole,
@@ -727,14 +741,17 @@ pub(crate) fn apply_onboarding_config(
     }
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
     persist_expanded_roles(&mut root, &config)?;
-    let split_shared_profiles = primary_harness == HarnessKind::OpenCode;
+    let split_shared_profiles = matches!(
+        primary_harness,
+        HarnessKind::OpenCode | HarnessKind::Antigravity
+    );
     let mut assigned_profile_names = BTreeSet::new();
     let mut role_writes = Vec::with_capacity(HARNESS_ROLE_INFOS.len());
     for info in HARNESS_ROLE_INFOS {
         let source_profile_name = profile_name_for_role_or_default(&config, info.role);
         let profile_name =
             if split_shared_profiles && assigned_profile_names.contains(&source_profile_name) {
-                allocated_opencode_profile_name(
+                allocated_onboarding_profile_name(
                     &config.harness_profiles,
                     &assigned_profile_names,
                     info.role,
@@ -755,6 +772,11 @@ pub(crate) fn apply_onboarding_config(
         if primary_harness == HarnessKind::OpenCode {
             profile.model = Some(DEFAULT_OPENCODE_MODEL.to_owned());
             profile.effort = opencode_onboarding_effort(info.role).map(str::to_owned);
+        } else if primary_harness == HarnessKind::Antigravity
+            && let Some((model, effort)) = antigravity_onboarding_preset(info.role)
+        {
+            profile.model = Some(model.to_owned());
+            profile.effort = Some(effort.to_owned());
         }
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
@@ -1750,7 +1772,52 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_non_opencode_primary_preserves_shared_role_profiles() {
+    fn onboarding_antigravity_splits_legacy_profiles_and_resets_in_place() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let unrelated = json!({"harness":"codex","model":"keep"});
+        let mut saved = json!({
+            "harness_profiles":{"shared":{"harness":"codex"},"ask":unrelated},
+            "roles":{"git":"shared","ask":"shared","implement":"shared","review":"shared"}
+        });
+        let mut previous = None;
+        for _ in 0..2 {
+            fs::write(&path, saved.to_string()).unwrap();
+            update_onboarding_forgra_config(
+                &root,
+                &[HarnessKind::Antigravity],
+                HarnessKind::Antigravity,
+                ApprovalPolicy::Auto,
+                &[],
+                None,
+            )
+            .unwrap();
+            saved = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["harness_profiles"]["ask"], unrelated);
+            assert_eq!(saved["roles"]["git"], "shared");
+            let mut names = BTreeSet::new();
+            for info in HARNESS_ROLE_INFOS {
+                let name = saved["roles"][info.id].as_str().unwrap().to_owned();
+                saved["harness_profiles"][&name]["model"] = json!("edited");
+                saved["harness_profiles"][&name]["effort"] = json!("Low");
+                assert!(names.insert(name));
+            }
+            if let Some(before) = previous.replace(saved.clone()) {
+                assert_eq!(before, saved);
+            }
+            let config = load_validated_forgra_config(&root).unwrap();
+            for info in HARNESS_ROLE_INFOS {
+                let profile = profile_for_role(&config, info.role).unwrap();
+                let (model, effort) = antigravity_onboarding_preset(info.role).unwrap();
+                assert_eq!(profile.model.as_deref(), Some(model));
+                assert_eq!(profile.effort.as_deref(), Some(effort));
+            }
+        }
+    }
+
+    #[test]
+    fn onboarding_codex_primary_with_secondary_antigravity_preserves_shared_role_profiles() {
         let (_temp, root) = temp_utf8_dir();
         let path = config_path(&root);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1772,7 +1839,7 @@ mod tests {
 
         update_onboarding_forgra_config(
             &root,
-            &[HarnessKind::Codex],
+            &[HarnessKind::Codex, HarnessKind::Antigravity],
             HarnessKind::Codex,
             ApprovalPolicy::Auto,
             &[vec!["cargo".to_owned(), "test".to_owned()]],

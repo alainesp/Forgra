@@ -338,6 +338,9 @@ impl Body {
             }
             self.rows.push(row);
         }
+        if w.primary_harness == Some(HarnessKind::Antigravity) {
+            self.warning("Applying onboarding resets model and effort settings for all 10 roles.");
+        }
         self.heading("Task & review settings");
         let count = w.active_count();
         let noun = if count == 1 { "task" } else { "tasks" };

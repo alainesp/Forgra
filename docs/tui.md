@@ -695,6 +695,23 @@ On first launch and each time you choose **Settings → Rerun Onboarding**, the 
 
 On **1 Setup**, the pointer and highlighted row show keyboard focus. Radio markers show the automation choice and primary harness. Click an automation choice, a harness checkbox or a primary marker to change it. Choosing a primary also enables it. Click the adjustment buttons or **Reset** beside a setting. Reset restores automatic concurrency, Medium impact or Adaptive effort. Scroll the body with the wheel, **Page Up**, **Page Down**, **Home** or **End**.
 
+Every **Apply** with Antigravity as primary resets all ten roles to these settings, overwriting manual model and effort edits. Each role gets its own profile and the selected automation approval policy. The warning below the harness list appears only while Antigravity is primary. Skip and secondary selection leave this preset unapplied.
+
+| Role | Model | Effort |
+| --- | --- | --- |
+| `git` | Gemini Helium | Medium |
+| `git_conflict_resolution` | Gemini Neon | XHigh |
+| `ask` | Gemini Neon | XHigh |
+| `plan` | Gemini Neon | XHigh |
+| `implement_high` | Gemini Neon | High |
+| `implement_medium` | Gemini Helium | XHigh |
+| `implement_low` | Gemini Helium | High |
+| `review_high` | Gemini Neon | XHigh |
+| `review_medium` | Gemini Neon | High |
+| `review_low` | Gemini Helium | XHigh |
+
+Forgra saves these values even when the catalog is incomplete. Live ACP validation still checks availability without substituting models or lowering effort.
+
 Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Max active tasks, Minimum review impact and Review rework effort. Applying with OpenCode as primary uses `opencode-go/deepseek-v4.1-flash` for the OpenCode composer target and every role profile, resets role profiles each time (overwriting manual edits), and splits roles that shared a profile so each has a distinct profile. Efforts are `git`→`low`, `git_conflict_resolution`/`ask`/`plan`→`max`, Implement and Review High→`max`, Medium→`high`, and Low→`low`. Enabling OpenCode without making it primary does not change role profiles. Applying with OpenCode enabled records repository trust; choosing Full Access also records separate explicit Full Access profile trust.
 
 The count and impact start at the current project values. Arrows adjust the count or cycle Low, Medium and High. **Space** restores automatic concurrency or Medium. Selecting a number fixes `tasks.max_active` in `.forgra/tui.json`, even when it equals today's default. Automatic mode omits the key so the limit follows available CPUs. Apply updates the live scheduler and `review.minimum_impact` in `.forgra/config.json`. Background automation keeps its own limit.

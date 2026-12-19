@@ -33608,6 +33608,77 @@ fn first_launch_onboarding_renders_modal() {
 }
 
 #[test]
+fn onboarding_antigravity_warning_tracks_primary_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+        true, true,
+    )));
+    let _guard = super::guarded_fs::forbid_io();
+    for primary in [
+        HarnessKind::Antigravity,
+        HarnessKind::Codex,
+        HarnessKind::Antigravity,
+    ] {
+        app.onboarding.as_mut().unwrap().primary_harness = Some(primary);
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 52, 48);
+            assert_eq!(
+                text.contains("Applying onboarding"),
+                primary == HarnessKind::Antigravity,
+                "{text}"
+            );
+            if primary == HarnessKind::Antigravity {
+                assert!(text.contains("10 roles."), "{text}");
+                assert!(
+                    !text
+                        .lines()
+                        .any(|line| line.contains("Applying onboarding")
+                            && line.contains("10 roles."))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Antigravity,
+        true,
+    )));
+    app.model_catalog = onboarding_setup_test_catalog(HarnessKind::Antigravity);
+    app.onboarding.as_mut().unwrap().test_commands = vec![passing_onboarding_test_command(
+        &root,
+        "onboarding-antigravity",
+    )];
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none());
+    let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    for (role, model, effort) in [
+        (HarnessRole::Git, "Gemini Helium", "Medium"),
+        (HarnessRole::ConflictResolution, "Gemini Neon", "XHigh"),
+        (HarnessRole::WorkflowAsk, "Gemini Neon", "XHigh"),
+        (HarnessRole::WorkflowPlan, "Gemini Neon", "XHigh"),
+        (HarnessRole::ImplementHigh, "Gemini Neon", "High"),
+        (HarnessRole::ImplementMedium, "Gemini Helium", "XHigh"),
+        (HarnessRole::ImplementLow, "Gemini Helium", "High"),
+        (HarnessRole::ReviewHigh, "Gemini Neon", "XHigh"),
+        (HarnessRole::ReviewMedium, "Gemini Neon", "High"),
+        (HarnessRole::ReviewLow, "Gemini Helium", "XHigh"),
+    ] {
+        let profile = crate::harness_config::profile_for_role(&config, role).unwrap();
+        assert_eq!(profile.harness, HarnessKind::Antigravity);
+        assert_eq!(profile.model.as_deref(), Some(model));
+        assert_eq!(profile.effort.as_deref(), Some(effort));
+    }
+}
+
+#[test]
 fn onboarding_renders_initial_harness_states_from_doctor() {
     for (codex, antigravity, codex_state, antigravity_state) in [
         (true, true, "[x]", "[x]"),
@@ -33679,6 +33750,7 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
     assert!(wizard.harnesses.iter().all(|choice| {
         choice.enabled || (choice.harness == HarnessKind::OpenCode && !choice.available)
     }));
+    app.onboarding.as_mut().unwrap().primary_harness = Some(HarnessKind::Antigravity);
     app.skip_onboarding();
     assert!(app.onboarding.is_none());
     assert_eq!(fs::read(path).unwrap(), saved);

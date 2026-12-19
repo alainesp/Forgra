@@ -14599,6 +14599,238 @@ fn implementation_checkpoint_dialog_renders_structured_result() {
 }
 
 #[test]
+fn commit_message_checkpoint_matches_git_preview_title_and_body() {
+    let expected_body = "Fix issue\n\nDetails\nSecond line";
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "git",
+        "Step completed. Continue, retry, or stop the workflow.",
+        UserQuestionPresentation::Checkpoint {
+            step: "git".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    write_json(
+        step_artifact_path(&run, "git"),
+        &json!({"subject": "Fix issue", "body": "Details\nSecond line"}),
+    )
+    .unwrap();
+    let question_path = pending_question_path(&run, "git");
+    let mut question: serde_json::Value = read_json(&question_path).unwrap();
+    question["output_schema"] = json!({
+        "title": "CommitMessage",
+        "type": "object"
+    });
+    write_json(&question_path, &question).unwrap();
+
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Git Commit Message"), "{text}");
+    assert!(text.contains("Fix issue"), "{text}");
+    assert!(!text.contains('{'), "{text}");
+    assert!(!text.contains("}"), "{text}");
+    assert!(!text.contains("\"subject\""), "{text}");
+    assert!(!text.contains("\"body\""), "{text}");
+    let body_area = app
+        .layout
+        .approval_body_hit
+        .as_ref()
+        .expect("checkpoint body")
+        .text_area;
+    let (x, y) = text_position_in_area(&buffer, body_area, "Fix issue").expect("subject");
+    assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+    let (body_x, body_y) = text_position_in_area(&buffer, body_area, "Details").expect("body");
+    assert!(!buffer[(body_x, body_y)].modifier.contains(Modifier::BOLD));
+    assert_eq!(body_y, y + 2);
+
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
+    let checkpoint_copy = take_test_clipboard_text().expect("checkpoint body copy");
+    assert_eq!(checkpoint_copy, expected_body);
+
+    let (_preview_temp, preview_root) = temp_root();
+    let (preview_run, _) = single_artifact_recent_task(
+        &preview_root,
+        "git",
+        "output.json",
+        &json!({"subject": "Fix issue", "body": "Details\nSecond line"}).to_string(),
+    );
+    let (mut preview_app, preview_tx, preview_logs) = test_app_with_channels(preview_root);
+    preview_app.show_step_preview(CompletionResultDialog::for_step(
+        &preview_run,
+        "git",
+        Some(&preview_run.metadata.step_executions[0]),
+        None,
+    ));
+    let preview_text = render_to_text(&mut preview_app, 120, 30);
+    assert!(
+        preview_text.contains("Git Commit Message"),
+        "{preview_text}"
+    );
+    preview_app
+        .handle_key(ctrl_key('a'), &preview_tx, &preview_logs)
+        .unwrap();
+    preview_app
+        .handle_key(ctrl_key('c'), &preview_tx, &preview_logs)
+        .unwrap();
+    assert_eq!(take_test_clipboard_text().as_deref(), Some(expected_body));
+    assert_eq!(checkpoint_copy, expected_body);
+}
+
+#[test]
+fn stopped_git_commit_message_checkpoint_uses_saved_graph_schema() {
+    let (_temp, root) = temp_root();
+    let run = blocked_commit_message_checkpoint_task(&root, "git");
+    let (mut app, app_tx, _log_tx) = test_app_with_channels(root);
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.resume_selected_dashboard_task(&app_tx);
+
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Git Commit Message"), "{text}");
+    assert!(text.contains("Fix issue"), "{text}");
+    assert!(text.contains("Details"), "{text}");
+    assert!(text.contains("Second line"), "{text}");
+    assert!(!text.contains('{'), "{text}");
+    assert!(!text.contains("}"), "{text}");
+    let body_area = app
+        .layout
+        .approval_body_hit
+        .as_ref()
+        .expect("checkpoint body")
+        .text_area;
+    let (x, y) = text_position_in_area(&buffer, body_area, "Fix issue").expect("subject");
+    assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+    let (body_x, body_y) = text_position_in_area(&buffer, body_area, "Details").expect("body");
+    assert!(!buffer[(body_x, body_y)].modifier.contains(Modifier::BOLD));
+    assert_eq!(body_y, y + 2);
+}
+
+#[test]
+fn non_git_commit_message_checkpoint_uses_saved_output_schema() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "deliver",
+        "Step completed. Continue, retry, or stop the workflow.",
+        UserQuestionPresentation::Checkpoint {
+            step: "deliver".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    write_json(
+        step_artifact_path(&run, "deliver"),
+        &json!({"subject": "Deliver change", "body": "Ship the result"}),
+    )
+    .unwrap();
+    let mut metadata = run.metadata;
+    let step = Step::harness::<CommitMessage>(
+        "deliver",
+        HarnessKind::FakeCodex,
+        "deliver",
+        Vec::new(),
+        StepMode::ReadOnly,
+        Duration::from_secs(1),
+        PermissionPosture::ReadOnly,
+    )
+    .unwrap();
+    metadata.set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
+    let store = ArtifactStore::find_from(&root, metadata.id).unwrap();
+    store.replace_metadata(&metadata).unwrap();
+
+    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(metadata.id));
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Git Commit Message"), "{text}");
+    assert!(text.contains("Deliver change"), "{text}");
+    assert!(text.contains("Ship the result"), "{text}");
+    assert!(!text.contains('{'), "{text}");
+    assert!(!text.contains("\"subject\""), "{text}");
+    let body_area = app
+        .layout
+        .approval_body_hit
+        .as_ref()
+        .expect("checkpoint body")
+        .text_area;
+    let (x, y) = text_position_in_area(&buffer, body_area, "Deliver change").expect("subject");
+    assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn invalid_commit_message_checkpoint_falls_back_to_generic_raw_artifact() {
+    for (name, content, expect_raw) in [
+        (
+            "contract",
+            Some(r#"{"subject":"Bad subject.","body":null}"#.to_owned()),
+            true,
+        ),
+        (
+            "deserialization",
+            Some(r#"{"subject":"Valid","body":42,"extra":true}"#.to_owned()),
+            true,
+        ),
+        ("malformed", Some("{ malformed".to_owned()), false),
+        ("unreadable", None, false),
+    ] {
+        let (_temp, root) = temp_root();
+        let run = waiting_question_task_with_id(
+            &root,
+            None,
+            "checkpoint",
+            "git",
+            "Step completed. Continue, retry, or stop the workflow.",
+            UserQuestionPresentation::Checkpoint {
+                step: "git".to_owned(),
+            },
+            OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+        );
+        let artifact_path = step_artifact_path(&run, "git");
+        write_json(
+            &artifact_path,
+            &json!({"subject": "Fix issue", "body": null}),
+        )
+        .unwrap();
+        let question_path = pending_question_path(&run, "git");
+        let mut question: serde_json::Value = read_json(&question_path).unwrap();
+        question["output_schema"] = json!({
+            "title": "CommitMessage",
+            "type": "object"
+        });
+        write_json(&question_path, &question).unwrap();
+
+        let mut app = test_app(root);
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        if let Some(content) = content {
+            fs::write(&artifact_path, content).unwrap();
+        } else {
+            fs::remove_file(&artifact_path).unwrap();
+        }
+        project_fixture_tasks(&mut app);
+        let text = render_to_text(&mut app, 100, 30);
+        assert!(text.contains("Workflow Checkpoint"), "{name}: {text}");
+        assert!(!text.contains("Git Commit Message"), "{name}: {text}");
+        if expect_raw {
+            assert!(text.contains('{'), "{name}: {text}");
+            assert!(text.contains("\"subject\""), "{name}: {text}");
+        } else {
+            assert!(
+                text.contains("Checkpoint artifact could not be loaded."),
+                "{name}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn implementation_checkpoint_view_diffs_button_requires_changed_files() {
     let (_temp, root) = temp_root();
     let run = implementation_checkpoint_task(&root, &[]);
@@ -68167,6 +68399,50 @@ fn implementation_checkpoint_task(root: &Utf8Path, changed_files: &[&str]) -> Re
     run
 }
 
+fn blocked_commit_message_checkpoint_task(root: &Utf8Path, step_id: &str) -> RecentTask {
+    let run = waiting_question_task_with_id(
+        root,
+        None,
+        "checkpoint",
+        step_id,
+        "Step completed. Continue, retry, or stop the workflow.",
+        UserQuestionPresentation::Checkpoint {
+            step: step_id.to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    write_json(
+        step_artifact_path(&run, step_id),
+        &json!({"subject": "Fix issue", "body": "Details\nSecond line"}),
+    )
+    .unwrap();
+    let mut metadata = run.metadata;
+    metadata.status = TaskStatus::Blocked;
+    metadata
+        .update_step(step_id, |step| {
+            step.status = StepStatus::Blocked;
+            step.error = Some("checkpoint blocked the workflow".to_owned());
+        })
+        .unwrap();
+    let step = Step::harness::<CommitMessage>(
+        step_id,
+        HarnessKind::FakeCodex,
+        step_id,
+        Vec::new(),
+        StepMode::ReadOnly,
+        Duration::from_secs(1),
+        PermissionPosture::ReadOnly,
+    )
+    .unwrap();
+    metadata.set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
+    let store = ArtifactStore::find_from(root, metadata.id).unwrap();
+    store.replace_metadata(&metadata).unwrap();
+    RecentTask {
+        task_dir: store.root().to_path_buf(),
+        metadata: store.read_metadata().unwrap(),
+    }
+}
+
 fn attach_implementation_worktree(
     root: &Utf8Path,
     run: &mut RecentTask,
@@ -71006,6 +71282,13 @@ fn popover_hit(app: &TuiApp, matches: impl Fn(&PopoverHitKind) -> bool) -> Popov
 
 fn text_position(buffer: &Buffer, text: &str) -> Option<(u16, u16)> {
     (0..buffer.area.height).find_map(|y| text_position_in_row(buffer, text, y))
+}
+
+fn text_position_in_area(buffer: &Buffer, area: Rect, text: &str) -> Option<(u16, u16)> {
+    (area.y..area.y.saturating_add(area.height)).find_map(|y| {
+        text_position_in_row(buffer, text, y)
+            .filter(|(x, _)| *x >= area.x && *x < area.x.saturating_add(area.width))
+    })
 }
 
 fn text_position_in_row(buffer: &Buffer, text: &str, y: u16) -> Option<(u16, u16)> {

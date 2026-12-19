@@ -716,6 +716,7 @@ pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
     Text(String),
     Implementation(ImplementationResult),
+    CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),
 }

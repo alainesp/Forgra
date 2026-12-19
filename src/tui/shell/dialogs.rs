@@ -7,7 +7,9 @@ use crate::user_questions::{
     sanitized_user_question_option_label as sanitized_user_question_label,
     user_question_answer_payload, user_question_option_is_recommended,
 };
-use crate::workflows::types::{ImplementationFileLineStats, ReviewImpact};
+use crate::workflows::types::{
+    CommitMessage, ImplementationFileLineStats, ReviewImpact, validate_commit_message_contract,
+};
 use ratatui::buffer::{Buffer, CellWidth};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -16,6 +18,7 @@ mod completion;
 mod plan;
 pub(in crate::tui) use plan::{PlanDocument, PlanReading};
 
+const GIT_COMMIT_MESSAGE_TITLE: &str = "Git Commit Message";
 const CONFIRM_LABEL: &str = "[ Confirm ]";
 const CANCEL_LABEL: &str = "[ Cancel ]";
 const CONFIRM_BUTTON_GAP: &str = "   ";
@@ -5800,6 +5803,7 @@ fn approval_dialog_title_line(
     let mut bottom = None;
     let mut title = match question.checkpoint_body.as_ref() {
         Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
+        Some(CheckpointBody::CommitMessage(_)) => Line::from(GIT_COMMIT_MESSAGE_TITLE),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
             let (label, icon, style) = review_checkpoint_verdict_parts(
@@ -5886,6 +5890,10 @@ fn approval_dialog_body(
         }) => plan.body(body_width, palette, icon_mode),
         Some(CheckpointBody::Implementation(result)) => SelectableDialogBody::from_exact_text(
             implementation_checkpoint_body_text(result, palette),
+            body_width as usize,
+        ),
+        Some(CheckpointBody::CommitMessage(message)) => SelectableDialogBody::from_exact_text(
+            completion::commit_message_body_text(message),
             body_width as usize,
         ),
         Some(CheckpointBody::GitConflictResolution(result)) => {
@@ -9586,17 +9594,34 @@ impl TuiApp {
         let checkpoint_body = match &presentation {
             UserQuestionPresentation::Checkpoint { step } => {
                 let artifact_path = checkpoint_artifact_path(run, step);
-                if value.as_ref().and_then(queued_question_output_schema_title)
-                    == Some("ImplementationResult")
-                {
-                    match read_json::<ImplementationResult>(&artifact_path) {
-                        Ok(result) => Some(CheckpointBody::Implementation(result)),
-                        Err(_) => {
-                            checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text)
+                let output_type_title = value
+                    .as_ref()
+                    .and_then(queued_question_output_schema_title)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        run.metadata
+                            .graph
+                            .as_ref()
+                            .and_then(|graph| graph.step(step))
+                            .and_then(|step| step.output_type_title())
+                            .map(str::to_owned)
+                    });
+                match output_type_title.as_deref() {
+                    Some("ImplementationResult") => {
+                        match read_json::<ImplementationResult>(&artifact_path) {
+                            Ok(result) => Some(CheckpointBody::Implementation(result)),
+                            Err(_) => {
+                                checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text)
+                            }
                         }
                     }
-                } else {
-                    checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text)
+                    Some("CommitMessage") => match read_json::<CommitMessage>(&artifact_path) {
+                        Ok(message) if validate_commit_message_contract(&message).is_ok() => {
+                            Some(CheckpointBody::CommitMessage(message))
+                        }
+                        _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
+                    },
+                    _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
                 }
             }
             UserQuestionPresentation::PlanApproval { plan_step } => {

@@ -783,6 +783,55 @@ fn completed_formats_are_read_only_and_selectable() {
 }
 
 #[test]
+fn git_preview_dialog_uses_commit_message_title_and_formatted_body() {
+    for (message, expected_body) in [
+        (
+            json!({"subject": "Fix issue", "body": "Details\nSecond line"}),
+            "Fix issue\n\nDetails\nSecond line",
+        ),
+        (json!({"subject": "Fix issue", "body": null}), "Fix issue"),
+    ] {
+        let (_temp, root) = temp_root();
+        let (run, _) =
+            single_artifact_recent_task(&root, "git", "output.json", &message.to_string());
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.show_step_preview(CompletionResultDialog::for_step(
+            &run,
+            "git",
+            Some(&run.metadata.step_executions[0]),
+            None,
+        ));
+
+        let buffer = render_to_buffer(&mut app, 120, 30);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Git Commit Message"), "{text}");
+        assert!(text.contains("Fix issue"), "{text}");
+        assert!(!text.contains('{'), "{text}");
+        assert!(!text.contains("}"), "{text}");
+        assert!(!text.contains("\"subject\""), "{text}");
+        assert!(!text.contains("\"body\""), "{text}");
+        let body_area = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .expect("preview body")
+            .text_area;
+        let (x, y) = text_position_in_area(&buffer, body_area, "Fix issue").expect("subject");
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+        if message["body"].is_string() {
+            let (body_x, body_y) =
+                text_position_in_area(&buffer, body_area, "Details").expect("body");
+            assert!(!buffer[(body_x, body_y)].modifier.contains(Modifier::BOLD));
+            assert_eq!(body_y, y + 2);
+        }
+
+        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        assert_eq!(take_test_clipboard_text().as_deref(), Some(expected_body));
+    }
+}
+
+#[test]
 fn archived_ask_preview_consumes_only_matching_notification_and_restores_draft() {
     let (_temp, root) = temp_root();
     let (other, _) = write_completed_ask_task(&root, "ask", "first", "# Other");

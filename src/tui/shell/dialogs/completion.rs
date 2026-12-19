@@ -1,7 +1,19 @@
 use super::*;
 use crate::artifacts::{StepExecutionRecord, validate_json};
 use crate::path_containment::ContainmentRoots;
-use crate::workflows::types::validate_commit_message_contract;
+use crate::workflows::types::{CommitMessage, validate_commit_message_contract};
+
+pub(super) fn commit_message_body_text(message: &CommitMessage) -> Text<'static> {
+    let mut text = Text::from(Line::from(Span::styled(
+        message.subject.clone(),
+        Modifier::BOLD,
+    )));
+    if let Some(body) = &message.body {
+        text.push_line(Line::default());
+        text.extend(Text::from(body.clone()));
+    }
+    text
+}
 
 impl CompletionResultDialog {
     #[allow(dead_code)]
@@ -32,7 +44,7 @@ impl CompletionResultDialog {
             "plan" => "Plan",
             "implement" => "Implement",
             "review" => "Review",
-            "git" => "Git",
+            "git" => GIT_COMMIT_MESSAGE_TITLE,
             _ => step_display_name(step_id),
         };
         let result = execution
@@ -211,14 +223,7 @@ impl CompletionResult {
                 }
                 text
             }
-            Self::Git(message) => {
-                let mut text = Text::from(Line::styled(message.subject.clone(), Modifier::BOLD));
-                if let Some(body) = &message.body {
-                    text.push_line(Line::default());
-                    text.extend(Text::from(body.clone()));
-                }
-                text
-            }
+            Self::Git(message) => commit_message_body_text(message),
             Self::Json(text) | Self::Unavailable(text) => Text::from(text.clone()),
         };
         SelectableDialogBody::from_exact_text(text, usize::from(width))

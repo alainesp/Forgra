@@ -288,7 +288,15 @@ impl CompletionResult {
                         if index > 0 {
                             text.push_line(Line::default());
                         }
-                        text.extend(Text::from(row.feedback()));
+                        let mut issue = row.issue.trim().lines();
+                        text.push_line(Line::from(vec![
+                            Span::styled(
+                                format!("[{}]", row.impact.label()),
+                                review_severity_color(row.impact, palette),
+                            ),
+                            Span::raw(format!(" {}", issue.next().unwrap_or_default())),
+                        ]));
+                        text.extend(issue.map(|line| Line::from(line.to_owned())));
                     }
                     text
                 }

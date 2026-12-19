@@ -6659,6 +6659,14 @@ fn line_stat_badge(text: String, foreground: Color) -> Span<'static> {
     Span::styled(text, Style::default().fg(foreground))
 }
 
+fn review_severity_color(impact: ReviewImpact, palette: ThemePalette) -> Color {
+    match impact {
+        ReviewImpact::High => palette.error,
+        ReviewImpact::Medium => palette.warning,
+        ReviewImpact::Low => palette.muted,
+    }
+}
+
 fn review_dialog_body(
     review: &ReviewCheckpoint,
     body_width: u16,
@@ -6692,9 +6700,7 @@ fn review_dialog_body(
             (ReviewImpact::High, true) => colors.high,
             (ReviewImpact::Medium, true) => colors.medium,
             (ReviewImpact::Low, true) => colors.low,
-            (ReviewImpact::High, false) => palette.error,
-            (ReviewImpact::Medium, false) => palette.warning,
-            (ReviewImpact::Low, false) => palette.muted,
+            (impact, false) => review_severity_color(impact, palette),
         };
         let mut issue = row.issue.trim().lines();
         let mut first = Line::from(vec![

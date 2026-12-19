@@ -3732,56 +3732,73 @@ fn review_preview_verdict_titles_style_and_bodies_without_io() {
             vec!["[MEDIUM] optional finding"],
         ),
     ] {
-        let (_temp, root) = temp_root();
-        let run = review_preview_task(&root, ReviewImpact::High, blockers);
-        let (mut app, _tx, _logs) = test_app_with_channels(root);
-        app.palette.error = Color::Rgb(212, 1, 2);
-        app.palette.success = Color::Rgb(214, 5, 6);
-        app.palette.border = Color::Rgb(77, 88, 99);
-        let expected_color = if blocking {
-            app.palette.error
-        } else {
-            app.palette.success
-        };
-        app.show_step_preview(CompletionResultDialog::for_step(
-            &run,
-            "review",
-            Some(&run.metadata.step_executions[0]),
-            None,
-        ));
-        let _guard = crate::tui::guarded_fs::forbid_io();
-        for _ in 0..2 {
-            let buffer = render_to_buffer(&mut app, 120, 30);
-            let hit = app
-                .layout
-                .completion_result_body_hit
-                .as_ref()
-                .unwrap()
-                .clone();
-            let x = hit.dialog_area.x.saturating_add(1);
-            let y = hit.dialog_area.y;
-            let width = UnicodeWidthStr::width(expected_title);
-            assert_eq!(buffer_row_text(&buffer, y, x, width as u16), expected_title);
-            for (offset, symbol) in expected_title.chars().enumerate() {
-                let cell = &buffer[(x.saturating_add(offset as u16), y)];
-                assert_eq!(cell.symbol(), symbol.to_string());
-                assert_eq!(cell.fg, expected_color);
-                assert!(cell.modifier.contains(Modifier::BOLD));
+        for theme in crate::tui::config::THEME_INFOS {
+            let (_temp, root) = temp_root();
+            let run = review_preview_task(&root, ReviewImpact::High, blockers.clone());
+            let (mut app, _tx, _logs) = test_app_with_channels(root);
+            app.palette = (theme.palette)();
+            let expected_color = if blocking {
+                app.palette.error
+            } else {
+                app.palette.success
+            };
+            app.show_step_preview(CompletionResultDialog::for_step(
+                &run,
+                "review",
+                Some(&run.metadata.step_executions[0]),
+                None,
+            ));
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 120, 30);
+                let hit = app
+                    .layout
+                    .completion_result_body_hit
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                let x = hit.dialog_area.x.saturating_add(1);
+                let y = hit.dialog_area.y;
+                let width = UnicodeWidthStr::width(expected_title);
+                assert_eq!(buffer_row_text(&buffer, y, x, width as u16), expected_title);
+                for (offset, symbol) in expected_title.chars().enumerate() {
+                    let cell = &buffer[(x.saturating_add(offset as u16), y)];
+                    assert_eq!(cell.symbol(), symbol.to_string());
+                    assert_eq!(cell.fg, expected_color);
+                    assert!(cell.modifier.contains(Modifier::BOLD));
+                }
+                let left = &buffer[(hit.dialog_area.x, y)];
+                let right = &buffer[(hit.dialog_area.right().saturating_sub(1), y)];
+                assert_eq!(left.fg, app.palette.border);
+                assert_eq!(right.fg, app.palette.border);
+                assert!(!left.modifier.contains(Modifier::BOLD));
+                let body = buffer_area_text(&buffer, hit.text_area);
+                let lines = body.lines().map(str::trim_end).collect::<Vec<_>>();
+                assert_eq!(&lines[..expected_body.len()], expected_body.as_slice());
+                for (offset, line) in expected_body.iter().enumerate() {
+                    let Some((label, issue)) = line.split_once(' ') else {
+                        continue;
+                    };
+                    let color = match label {
+                        "[HIGH]" => app.palette.error,
+                        "[MEDIUM]" => app.palette.warning,
+                        "[LOW]" => app.palette.muted,
+                        _ => unreachable!(),
+                    };
+                    let y = hit.text_area.y + offset as u16;
+                    for x in 0..label.len() as u16 {
+                        assert_eq!(buffer[(hit.text_area.x + x, y)].fg, color);
+                    }
+                    let pos = text_position_in_area(&buffer, hit.text_area, issue).unwrap();
+                    assert_eq!(buffer[pos].fg, app.palette.text);
+                }
+                assert!(
+                    !body.contains("Review found blocking issues")
+                        && !body.contains("Review passed")
+                        && !body.contains("Minimum"),
+                    "{body}"
+                );
             }
-            let left = &buffer[(hit.dialog_area.x, y)];
-            let right = &buffer[(hit.dialog_area.right().saturating_sub(1), y)];
-            assert_eq!(left.fg, app.palette.border);
-            assert_eq!(right.fg, app.palette.border);
-            assert!(!left.modifier.contains(Modifier::BOLD));
-            let body = buffer_area_text(&buffer, hit.text_area);
-            let lines = body.lines().map(str::trim_end).collect::<Vec<_>>();
-            assert_eq!(&lines[..expected_body.len()], expected_body.as_slice());
-            assert!(
-                !body.contains("Review found blocking issues")
-                    && !body.contains("Review passed")
-                    && !body.contains("Minimum"),
-                "{body}"
-            );
         }
     }
 }
@@ -3831,9 +3848,9 @@ fn review_preview_copy_findings_and_placeholder_with_history_without_io() {
             (
                 json!([
                     {"impact": "low", "issue": "typo"},
-                    {"impact": "high", "issue": "data loss"}
+                    {"impact": "high", "issue": "data loss\nsecond line"}
                 ]),
-                "[HIGH] data loss\n\n[LOW] typo",
+                "[HIGH] data loss\nsecond line\n\n[LOW] typo",
             ),
             (json!([]), "No findings."),
         ] {

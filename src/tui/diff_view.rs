@@ -2,7 +2,6 @@ use super::git_panel::git_command::{run_tui_git_bytes_at, run_tui_git_raw_at};
 use super::*;
 use std::sync::{Arc, OnceLock};
 
-use crate::line_diff::{LineDiffRowKind, align_line_diff};
 use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};
 use similar::{DiffTag, TextDiff};
 use std::ops::Range;
@@ -789,6 +788,7 @@ impl TuiApp {
 
     pub(super) fn prepare_git_diff_tab_for_render(&mut self, tab_id: u64, area: Rect) {
         let palette = self.palette;
+        let ascii = self.icon_mode == IconMode::Ascii;
         let Some(diff) = self.git_diff_tab_mut(tab_id) else {
             return;
         };
@@ -808,7 +808,8 @@ impl TuiApp {
             .saturating_sub(usize::from(doc.note_height(area.width)))
             .max(1);
         if !diff.wrapped.as_ref().is_some_and(|c| {
-            c.width == area.width
+            c.ascii == ascii
+                && c.width == area.width
                 && c.palette == palette
                 && c.mode == diff.layout_mode
                 && c.collapsed == diff.collapse_unchanged
@@ -830,6 +831,7 @@ impl TuiApp {
                 right.saturating_sub(2),
                 palette,
                 diff.syntax.as_deref(),
+                ascii,
             );
             if let Some((side, offset)) = diff.reading_position
                 && let Some(row) = rows.rows.get(diff.scroll)
@@ -837,6 +839,7 @@ impl TuiApp {
                 diff.continuation = row.starts[side].partition_point(|&start| start <= offset);
             }
             diff.wrapped = Some(Arc::new(CachedWrap {
+                ascii,
                 width: area.width,
                 palette,
                 mode: diff.layout_mode,
@@ -1161,6 +1164,7 @@ struct DiffSyntax {
 
 #[derive(Debug)]
 struct CachedWrap {
+    ascii: bool,
     width: u16,
     palette: ThemePalette,
     mode: GitDiffLayoutMode,
@@ -1812,18 +1816,122 @@ fn agent_worktree_old_paths(worktree: &Utf8Path) -> Result<BTreeMap<String, Stri
 }
 
 pub(super) fn align_diff_lines(left: &[String], right: &[String]) -> Vec<DiffRow> {
-    align_line_diff(left, right)
-        .into_iter()
-        .map(|row| DiffRow {
-            left: row
-                .left_index
-                .map(|line_index| diff_line(line_index, &left[line_index])),
-            right: row
-                .right_index
-                .map(|line_index| diff_line(line_index, &right[line_index])),
-            kind: diff_row_kind(row.kind),
+    let old = left.iter().map(String::as_str).collect::<Vec<_>>();
+    let new = right.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    let mut push = |a: Option<usize>, b: Option<usize>, kind| {
+        rows.push(DiffRow {
+            left: a.map(|i| diff_line(i, old[i])),
+            right: b.map(|j| diff_line(j, new[j])),
+            kind,
         })
-        .collect()
+    };
+    for op in TextDiff::from_slices(&old, &new).ops() {
+        let mut a = op.old_range();
+        let mut b = op.new_range();
+        if op.tag() == DiffTag::Equal {
+            for (i, j) in a.zip(b) {
+                push(Some(i), Some(j), DiffRowKind::Unchanged);
+            }
+            continue;
+        }
+        let (x, y) = (a.start, b.start);
+        for (i, j) in replacement_pairs(&old[a.clone()], &new[b.clone()]) {
+            for k in a.start..x + i {
+                push(Some(k), None, DiffRowKind::Deleted);
+            }
+            for k in b.start..y + j {
+                push(None, Some(k), DiffRowKind::Added);
+            }
+            push(Some(x + i), Some(y + j), DiffRowKind::Modified);
+            a.start = x + i + 1;
+            b.start = y + j + 1;
+        }
+        for k in a {
+            push(Some(k), None, DiffRowKind::Deleted);
+        }
+        for k in b {
+            push(None, Some(k), DiffRowKind::Added);
+        }
+    }
+    rows
+}
+
+// Weighted increasing subsequence. A prefix-max tree avoids a dense matrix
+// when only the eight nearest lines in either direction are candidates.
+fn replacement_pairs(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
+    if old.is_empty() || new.is_empty() {
+        return Vec::new();
+    }
+    const MAX_PAIRS: usize = 1024;
+    const MAX_BYTES: usize = 16 * 1024;
+    const RADIUS: usize = 8;
+    const MIN_RATIO: f32 = 0.55;
+    let bounded = old.len().saturating_mul(new.len()) > MAX_PAIRS
+        || old.iter().chain(new).map(|s| s.len()).sum::<usize>() > MAX_BYTES;
+    #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+    struct Score {
+        trimmed: usize,
+        similarity: u64,
+        proximity: std::cmp::Reverse<usize>,
+        path: usize,
+    }
+    let mut tree = vec![Score::default(); new.len() + 1];
+    let mut paths = Vec::new();
+    let best = |tree: &[Score], mut end: usize| {
+        let mut score = Score::default();
+        while end > 0 {
+            score = score.max(tree[end]);
+            end &= end - 1;
+        }
+        score
+    };
+    for (i, &left) in old.iter().enumerate() {
+        let window = if bounded {
+            i.saturating_sub(RADIUS)..(i + RADIUS + 1).min(new.len())
+        } else {
+            0..new.len()
+        };
+        // Descending updates prevent reusing the same old line.
+        for j in window.rev() {
+            let right = new[j];
+            let trimmed = left.trim() == right.trim();
+            let ratio = if trimmed {
+                1.0
+            } else if bounded {
+                // Keep each nearby comparison linear even for many long lines.
+                let (a, b) = (left.chars().count(), right.chars().count());
+                let prefix = common_prefix_char_count(left, right);
+                let suffix = common_suffix_char_count(left, right, prefix, a, b);
+                2.0 * (prefix + suffix) as f32 / (a + b) as f32
+            } else {
+                TextDiff::from_chars(left, right).ratio()
+            };
+            if ratio < MIN_RATIO {
+                continue;
+            }
+            let mut score = best(&tree, j);
+            paths.push(((i, j), score.path));
+            score.path = paths.len();
+            score.trimmed += usize::from(trimmed);
+            score.similarity += (ratio * 1_000_000.0).round() as u64;
+            score.proximity.0 += i.abs_diff(j);
+            let mut k = j + 1;
+            while k < tree.len() {
+                tree[k] = tree[k].max(score);
+                k += k & k.wrapping_neg();
+            }
+        }
+    }
+    let mut path = best(&tree, new.len()).path;
+    let mut pairs = Vec::new();
+    while path > 0 {
+        let (pair, previous) = paths[path - 1];
+        pairs.push(pair);
+        path = previous;
+    }
+    pairs.reverse();
+    pairs
 }
 
 impl GitDiffPresentation {
@@ -1832,53 +1940,47 @@ impl GitDiffPresentation {
         let visible =
             git_diff_folded_source_rows(document, tab.collapse_unchanged, &tab.revealed_ranges);
         let mut rows = Vec::new();
+        let mut additions = Vec::new();
         for row in visible {
-            match row {
-                GitDiffDisplayRow::Placeholder { .. } => rows.push(row),
-                GitDiffDisplayRow::Source { source_index, .. } => {
-                    let source = &document.rows[source_index];
-                    if layout == EffectiveGitDiffLayout::Split {
-                        rows.push(GitDiffDisplayRow::Source {
-                            source_index,
-                            side: GitDiffAnchorSide::Both,
-                        });
-                    } else {
-                        match source.kind {
-                            DiffRowKind::Modified => {
-                                rows.push(GitDiffDisplayRow::Source {
-                                    source_index,
-                                    side: GitDiffAnchorSide::Old,
-                                });
-                                rows.push(GitDiffDisplayRow::Source {
-                                    source_index,
-                                    side: GitDiffAnchorSide::New,
-                                });
-                            }
-                            DiffRowKind::Deleted => rows.push(GitDiffDisplayRow::Source {
-                                source_index,
-                                side: GitDiffAnchorSide::Old,
-                            }),
-                            DiffRowKind::Added => rows.push(GitDiffDisplayRow::Source {
-                                source_index,
-                                side: GitDiffAnchorSide::New,
-                            }),
-                            DiffRowKind::Unchanged => rows.push(GitDiffDisplayRow::Source {
-                                source_index,
-                                side: GitDiffAnchorSide::Both,
-                            }),
-                        }
-                    }
+            if layout == EffectiveGitDiffLayout::Unified
+                && let GitDiffDisplayRow::Source { source_index, .. } = row
+                && document.rows[source_index].kind != DiffRowKind::Unchanged
+            {
+                let source = &document.rows[source_index];
+                if source.left.is_some() {
+                    rows.push(GitDiffDisplayRow::Source {
+                        source_index,
+                        side: GitDiffAnchorSide::Old,
+                    });
                 }
+                if source.right.is_some() {
+                    additions.push(GitDiffDisplayRow::Source {
+                        source_index,
+                        side: GitDiffAnchorSide::New,
+                    });
+                }
+            } else {
+                rows.append(&mut additions);
+                rows.push(row);
             }
         }
+        rows.append(&mut additions);
         Self { rows, layout }
+    }
+
+    fn hunk_start(&self, source: usize) -> usize {
+        // Unified may display a later removal before the first aligned addition.
+        self.rows
+            .iter()
+            .position(|row| row.source_index() >= source)
+            .unwrap_or(0)
     }
 
     fn display_index_for_source(&self, source: usize) -> Option<usize> {
         self.rows
             .iter()
             .position(|row| match row {
-                GitDiffDisplayRow::Source { source_index, .. } => *source_index >= source,
+                GitDiffDisplayRow::Source { source_index, .. } => *source_index == source,
                 GitDiffDisplayRow::Placeholder { start, end } => source >= *start && source < *end,
             })
             .or_else(|| self.rows.len().checked_sub(1))
@@ -1894,6 +1996,7 @@ impl WrappedGitDiffRows {
         right_width: u16,
         palette: ThemePalette,
         syntax: Option<&DiffSyntax>,
+        ascii: bool,
     ) -> Self {
         let left_number_width = diff_line_number_width(document, DiffSide::Left);
         let right_number_width = diff_line_number_width(document, DiffSide::Right);
@@ -1932,6 +2035,7 @@ impl WrappedGitDiffRows {
                             left_width,
                             is_selected,
                             palette,
+                            ascii,
                             &mut starts[0],
                         );
                         let right = diff_render_wrapped_side_lines(
@@ -1945,6 +2049,7 @@ impl WrappedGitDiffRows {
                             right_width,
                             is_selected,
                             palette,
+                            ascii,
                             &mut starts[1],
                         );
                         (left, right, Vec::new())
@@ -1974,6 +2079,7 @@ impl WrappedGitDiffRows {
                             left_width,
                             is_selected,
                             palette,
+                            ascii,
                             &mut starts[usize::from(unified_side == DiffSide::Right)],
                         );
                         (Vec::new(), Vec::new(), unified)
@@ -2256,7 +2362,12 @@ fn resolve_git_diff_anchor(
                 .new_line
                 .zip(candidate.new_line)
                 .map_or(usize::MAX / 4, |(a, b)| a.abs_diff(b));
-            old.min(new)
+            let preferred = match anchor.side {
+                GitDiffAnchorSide::New => new,
+                GitDiffAnchorSide::Old => old,
+                _ => old.min(new),
+            };
+            (old.min(new), preferred, candidate.side != anchor.side)
         })
         .map(|(index, _)| index)
 }
@@ -2269,10 +2380,11 @@ fn position_git_diff_at_source(
     diff.ensure_visible = true;
     diff.continuation = 0;
     diff.reading_position = None;
-    diff.cursor = presentation.display_index_for_source(source).unwrap_or(0);
+    diff.cursor = presentation.hunk_start(source);
     diff.scroll = presentation
         .display_index_for_source(source.saturating_sub(DIFF_HUNK_CONTEXT))
-        .unwrap_or(diff.cursor);
+        .unwrap_or(diff.cursor)
+        .min(diff.cursor);
     update_git_diff_anchors(diff, presentation);
 }
 
@@ -2280,14 +2392,21 @@ fn update_git_diff_anchors(diff: &mut GitDiffTab, presentation: &GitDiffPresenta
     let GitDiffContent::Diff(document) = &diff.content else {
         return;
     };
-    diff.cursor_anchor = presentation
-        .rows
-        .get(diff.cursor)
-        .map(|row| anchor_for_display_row(document, row));
-    diff.viewport_anchor = presentation
-        .rows
-        .get(diff.scroll)
-        .map(|row| anchor_for_display_row(document, row));
+    let anchored = |index, previous: Option<&GitDiffAnchor>| {
+        let mut anchor = anchor_for_display_row(document, presentation.rows.get(index)?);
+        if presentation.layout == EffectiveGitDiffLayout::Split
+            && anchor.side == GitDiffAnchorSide::Both
+            && let Some(old) = previous
+            && old.old_line == anchor.old_line
+            && old.new_line == anchor.new_line
+            && matches!(old.side, GitDiffAnchorSide::New | GitDiffAnchorSide::Old)
+        {
+            anchor.side = old.side;
+        }
+        Some(anchor)
+    };
+    diff.cursor_anchor = anchored(diff.cursor, diff.cursor_anchor.as_ref());
+    diff.viewport_anchor = anchored(diff.scroll, diff.viewport_anchor.as_ref());
 }
 
 fn remap_git_diff_anchors(diff: &mut GitDiffTab, width: u16) -> Option<usize> {
@@ -2312,7 +2431,7 @@ fn remap_git_diff_anchors(diff: &mut GitDiffTab, width: u16) -> Option<usize> {
         let source = diff_hunk_starts(&document.rows)
             .nth(diff.hunk_index.unwrap_or(0))
             .unwrap_or(0);
-        presentation.display_index_for_source(source).unwrap_or(0)
+        presentation.hunk_start(source)
     });
     diff.scroll = viewport
         .unwrap_or(diff.scroll)
@@ -2519,22 +2638,26 @@ fn highlighted_diff_side_lines(
         .into_iter()
         .zip(&document.rows)
         .map(|(spans, row)| {
-            apply_diff_emphasis(
+            let mut prepared = apply_diff_emphasis(
                 spans,
                 &diff_emphasis_ranges(row, side),
                 diff_emphasis_background(row.kind, side, palette),
-            )
+            );
+            for span in &mut prepared {
+                let bg = span.style.bg.unwrap_or(palette.composer_bg);
+                let light = color_rgb(bg).is_some_and(|(r, g, b)| {
+                    u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1450
+                });
+                if light || palette.text == Color::White {
+                    let ink = if light { Color::Black } else { Color::White };
+                    span.style.fg = Some(
+                        blend_colors(ink, span.style.fg.unwrap_or(ink), 70, 100).unwrap_or(ink),
+                    );
+                }
+            }
+            prepared
         })
         .collect()
-}
-
-fn diff_row_kind(kind: LineDiffRowKind) -> DiffRowKind {
-    match kind {
-        LineDiffRowKind::Unchanged => DiffRowKind::Unchanged,
-        LineDiffRowKind::Added => DiffRowKind::Added,
-        LineDiffRowKind::Deleted => DiffRowKind::Deleted,
-        LineDiffRowKind::Modified => DiffRowKind::Modified,
-    }
 }
 
 fn set_visual_top(diff: &mut GitDiffTab, cache: &CachedWrap, top: usize) {
@@ -3100,6 +3223,65 @@ fn diff_line_number_width(document: &GitDiffDocument, side: DiffSide) -> usize {
         .len()
 }
 
+fn wrap_diff_content(
+    content: Line<'static>,
+    source: Option<&DiffLine>,
+    width: usize,
+    ascii: bool,
+    starts: &mut Vec<usize>,
+) -> Vec<Line<'static>> {
+    // Keep tabs atomic and count their original character once, even when
+    // the four display cells would straddle a wrap boundary.
+    let Some(line) = source.filter(|l| {
+        width > 0
+            && (l.text.contains('\t') || content.spans.iter().any(|s| s.content.contains('·')))
+    }) else {
+        return soft_wrap_with_offsets(&content, width as u16, |i| {
+            if i > 0 {
+                starts.push(i)
+            }
+        });
+    };
+    let mut rows = Vec::new();
+    let mut spans = Vec::new();
+    let mut chars = line.text.chars().enumerate();
+    let mut column = 0;
+    for span in content.spans {
+        let mut chunk = String::new();
+        for ch in span.content.chars() {
+            let Some((i, original)) = chars.next() else {
+                break;
+            };
+            let cells = if original == '\t' {
+                4
+            } else {
+                unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+            };
+            if column > 0 && column + cells > width {
+                if !chunk.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut chunk), span.style));
+                }
+                rows.push(Line::from(std::mem::take(&mut spans)));
+                starts.push(i);
+                column = 0;
+            }
+            match (original, ch, ascii) {
+                (' ', '·', true) => chunk.push('.'),
+                ('\t', '→', true) => chunk.push_str(">   "),
+                ('\t', '→', false) => chunk.push_str("→   "),
+                ('\t', _, _) => chunk.push_str("    "),
+                _ => chunk.push(ch),
+            }
+            column += cells;
+        }
+        if !chunk.is_empty() {
+            spans.push(Span::styled(chunk, span.style));
+        }
+    }
+    rows.push(Line::from(spans));
+    rows
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diff_render_wrapped_side_lines(
     row: &DiffRow,
@@ -3109,6 +3291,7 @@ fn diff_render_wrapped_side_lines(
     width: u16,
     selected: bool,
     palette: ThemePalette,
+    ascii: bool,
     starts: &mut Vec<usize>,
 ) -> Vec<Line<'static>> {
     let background = diff_row_background(row.kind, side, palette);
@@ -3132,14 +3315,12 @@ fn diff_render_wrapped_side_lines(
     };
     let content_width = usize::from(width).saturating_sub(number_width.saturating_add(3));
     let content_line = Line::from(content_spans);
-    let wrapped_content = soft_wrap_with_offsets(
-        &content_line,
-        content_width.min(usize::from(u16::MAX)) as u16,
-        |i| {
-            if i > 0 {
-                starts.push(i)
-            }
-        },
+    let wrapped_content = wrap_diff_content(
+        content_line,
+        diff_row_side(row, side),
+        content_width,
+        ascii,
+        starts,
     );
     wrapped_content
         .into_iter()
@@ -3162,6 +3343,7 @@ fn diff_render_unified_lines(
     width: u16,
     selected: bool,
     palette: ThemePalette,
+    ascii: bool,
     starts: &mut Vec<usize>,
 ) -> Vec<Line<'static>> {
     let side = if anchor_side == GitDiffAnchorSide::Old {
@@ -3182,14 +3364,12 @@ fn diff_render_unified_lines(
     } else {
         highlighted
     });
-    soft_wrap_with_offsets(
-        &content,
-        content_width.min(usize::from(u16::MAX)) as u16,
-        |i| {
-            if i > 0 {
-                starts.push(i)
-            }
-        },
+    wrap_diff_content(
+        content,
+        diff_row_side(row, side),
+        content_width,
+        ascii,
+        starts,
     )
     .into_iter()
     .enumerate()
@@ -3725,7 +3905,11 @@ fn apply_diff_emphasis(
                 );
             }
             chunk_emphasized = Some(emphasized);
-            chunk.push(ch);
+            chunk.push(match (ch, emphasized) {
+                (' ', true) => '·',
+                ('\t', true) => '→',
+                _ => ch,
+            });
             char_offset += 1;
         }
         push_styled_emphasis_span(
@@ -3762,8 +3946,13 @@ pub(super) fn diff_row_background(
     side: DiffSide,
     palette: ThemePalette,
 ) -> Option<Color> {
-    diff_emphasis_background(kind, side, palette)
-        .map(|background| blended_diff_row_background(background, palette))
+    match (kind, side) {
+        (DiffRowKind::Unchanged, _) => None,
+        (DiffRowKind::Added, DiffSide::Left) | (DiffRowKind::Deleted, DiffSide::Right) => {
+            blend_colors(Color::Rgb(128, 128, 128), palette.composer_bg, 12, 100)
+        }
+        _ => Some(diff_colors(side, palette).0),
+    }
 }
 
 fn diff_emphasis_background(
@@ -3771,12 +3960,38 @@ fn diff_emphasis_background(
     side: DiffSide,
     palette: ThemePalette,
 ) -> Option<Color> {
-    match (kind, side) {
-        (DiffRowKind::Added, DiffSide::Right) => Some(palette.diff_add_bg),
-        (DiffRowKind::Deleted, DiffSide::Left) => Some(palette.diff_delete_bg),
-        (DiffRowKind::Modified, _) => Some(palette.diff_modify_bg),
-        _ => None,
+    if kind == DiffRowKind::Modified {
+        Some(diff_colors(side, palette).1)
+    } else {
+        diff_row_background(kind, side, palette)
     }
+}
+
+fn diff_colors(side: DiffSide, palette: ThemePalette) -> (Color, Color) {
+    use super::config::DiffTint;
+    let (strong, tint) = match side {
+        DiffSide::Left => (palette.diff_delete_bg, palette.diff_delete_tint),
+        DiffSide::Right => (palette.diff_add_bg, palette.diff_add_tint),
+    };
+    let base = palette.composer_bg;
+    if tint == DiffTint::Dark {
+        let (line, text) = match side {
+            DiffSide::Left => (Color::Rgb(201, 60, 55), Color::Rgb(244, 112, 103)),
+            DiffSide::Right => (Color::Rgb(52, 125, 57), Color::Rgb(87, 171, 90)),
+        };
+        return (
+            blend_colors(line, base, 38, 255).unwrap_or(strong),
+            blend_colors(text, base, 77, 255).unwrap_or(strong),
+        );
+    }
+    if tint == DiffTint::Light {
+        let ink = match side {
+            DiffSide::Left => Color::Rgb(190, 20, 20),
+            DiffSide::Right => Color::Rgb(0, 145, 40),
+        };
+        return (strong, blend_colors(ink, base, 35, 100).unwrap_or(strong));
+    }
+    (blended_diff_row_background(strong, palette), strong)
 }
 
 fn blended_diff_row_background(strong: Color, palette: ThemePalette) -> Color {
@@ -4126,6 +4341,155 @@ mod presentation_tests {
             effective_git_diff_layout(GitDiffLayoutMode::Unified, &document, 200),
             EffectiveGitDiffLayout::Unified
         );
+    }
+
+    #[test]
+    fn diff_shifted_replacements_and_trimmed_duplicates() {
+        assert_eq!(
+            replacement_pairs(&["abcdefghijk123456789"], &["abcdefghijkXXXXXXXXX"]),
+            [(0, 0)]
+        );
+        assert!(replacement_pairs(&["abcdefghijk123456789"], &["abcdefghijXXXXXXXXXX"]).is_empty());
+        let old = ["discard", "let alpha = 1;", "let beta = 2;"];
+        let new = ["let alpha = 3;", "let beta = 4;", "XXXXX"];
+        assert_eq!(replacement_pairs(&old, &new), [(1, 0), (2, 1)]);
+        assert_eq!(replacement_pairs(&["a", "a"], &[" a "]), [(0, 0)]);
+        assert!(replacement_pairs(&["a", "b"], &["x", "y"]).is_empty());
+        let doc = document(align_diff_lines(
+            &old.map(String::from),
+            &new.map(String::from),
+        ));
+        assert_eq!(diff_line_totals(&doc), (3, 3));
+        assert_eq!(doc.rows.len(), 4);
+        let rows = align_diff_lines(&["  x".into(), "x".into()], &["x".into()]);
+        assert_eq!(rows[1].kind, DiffRowKind::Unchanged);
+    }
+
+    #[test]
+    fn diff_large_windows_and_long_edges() {
+        let mut old = ["x"; 33];
+        let mut new = ["z"; 33];
+        old[0] = "alpha";
+        new[8] = " alpha";
+        assert_eq!(replacement_pairs(&old, &new), [(0, 8)]);
+        new.swap(8, 9);
+        assert!(replacement_pairs(&old, &new).is_empty());
+        let middle = "a".repeat(4200);
+        assert_eq!(
+            replacement_pairs(&[&format!("x{middle}x")], &[&format!("y{middle}y")]),
+            [(0, 0)]
+        );
+        let long = "雪".repeat(6000);
+        assert_eq!(
+            replacement_pairs(&[&long], &[&format!("{long}!")]),
+            [(0, 0)]
+        );
+        assert!(
+            replacement_pairs(
+                &[&long],
+                &["a", "b", "c", "d", "e", "f", "g", "h", "i", &long]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn diff_changed_tabs_preserve_unicode_and_source_offsets() {
+        let doc = document(align_diff_lines(&["雪abc".into()], &["\t雪abc ".into()]));
+        let spans = highlighted_diff_side_lines(&doc, DiffSide::Right, ThemePalette::dark());
+        let source = doc.rows[0].right.as_ref();
+        for (ascii, expected) in [(false, "→   雪abc·"), (true, ">   雪abc.")] {
+            let mut starts = Vec::new();
+            let lines =
+                wrap_diff_content(Line::from(spans[0].clone()), source, 6, ascii, &mut starts);
+            assert_eq!(
+                lines.iter().map(ToString::to_string).collect::<String>(),
+                expected
+            );
+            assert_eq!(starts, [2]);
+        }
+        assert_eq!(source.unwrap().text, "\t雪abc ");
+    }
+
+    #[test]
+    fn diff_large_block_bounds_even_individually_small_pairs() {
+        let middle = "a".repeat(8188);
+        let left = format!("x{middle}x");
+        let right = format!("y{middle}y");
+        assert_eq!(replacement_pairs(&[&left], &[&right]), [(0, 0)]);
+        assert!(replacement_pairs(&[left.as_str(); 8], &[right.as_str(); 8]).is_empty());
+        let similar = format!("{middle}zz");
+        assert_eq!(
+            replacement_pairs(&[middle.as_str(); 8], &[similar.as_str(); 8]).len(),
+            8
+        );
+    }
+
+    #[test]
+    fn diff_grouped_hunk_starts_before_leading_addition() {
+        let doc = document(align_diff_lines(
+            &["alpha1", "beta1", "same", "end"].map(String::from),
+            &["ZZZ", "alpha2", "beta2", "same", "tail"].map(String::from),
+        ));
+        assert_eq!(doc.rows[0].kind, DiffRowKind::Added);
+        let mut view = tab(doc.clone());
+        let presentation = GitDiffPresentation::new(&doc, &view, 70);
+        assert_eq!(presentation.display_index_for_source(0), Some(2));
+        assert_eq!((view.cursor, view.scroll), (0, 0));
+        navigate_git_diff_hunk(&mut view, 1, 70);
+        assert_eq!(view.cursor, 6);
+        navigate_git_diff_hunk(&mut view, -1, 70);
+        assert_eq!((view.cursor, view.scroll), (0, 0));
+        assert_eq!(view.cursor_anchor.unwrap().old_line, Some(1));
+    }
+
+    #[test]
+    fn diff_restore_separated_pair_by_saved_side() {
+        let doc = document(align_diff_lines(&["old".into()], &["new".into()]));
+        let mut view = tab(doc);
+        for width in [70, 140] {
+            view.cursor_anchor = Some(GitDiffAnchor {
+                old_line: Some(1),
+                new_line: Some(1),
+                side: GitDiffAnchorSide::New,
+            });
+            view.viewport_anchor = Some(GitDiffAnchor {
+                old_line: Some(1),
+                new_line: Some(1),
+                side: GitDiffAnchorSide::Old,
+            });
+            remap_git_diff_anchors(&mut view, width);
+            assert_eq!((view.cursor, view.scroll), (1, 0));
+        }
+    }
+
+    #[test]
+    fn diff_grouped_navigation_keeps_new_side_across_resize_and_fold() {
+        let mut rows = vec![modified(1), modified(2)];
+        rows.extend((3..20).map(unchanged));
+        rows.push(modified(20));
+        let doc = document(rows);
+        let mut view = tab(doc.clone());
+        let narrow = GitDiffPresentation::new(&doc, &view, 70);
+        assert_eq!(
+            narrow.rows[..4]
+                .iter()
+                .map(GitDiffDisplayRow::source_index)
+                .collect::<Vec<_>>(),
+            [0, 1, 0, 1]
+        );
+        assert_eq!(narrow.display_index_for_source(1), Some(1));
+        select_git_diff_display_row(&mut view, &narrow, 2, 1);
+        let saved = view.cursor_anchor.clone();
+        remap_git_diff_anchors(&mut view, 140);
+        assert_eq!((view.cursor, view.scroll), (0, 0));
+        remap_git_diff_anchors(&mut view, 70);
+        assert_eq!((view.cursor, view.scroll), (2, 2));
+        assert_eq!(view.cursor_anchor, saved);
+        toggle_git_diff_collapse(&mut view, 70);
+        assert_eq!(view.cursor_anchor, saved);
+        navigate_git_diff_hunk(&mut view, 1, 70);
+        assert_eq!(view.cursor_anchor.unwrap().old_line, Some(20));
     }
 
     #[test]

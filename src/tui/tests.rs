@@ -39490,7 +39490,7 @@ fn diff_alignment_classifies_rows() {
     );
     assert_eq!(
         align_diff_lines(&["old".to_owned()], &["new".to_owned()])[0].kind,
-        DiffRowKind::Modified
+        DiffRowKind::Deleted
     );
 }
 
@@ -39711,8 +39711,8 @@ fn git_diff_content_rejects_unsafe_paths_before_loading() {
 #[test]
 fn git_diff_hunks_use_contiguous_changed_rows() {
     let document = synthetic_diff_document(
-        &["same-0", "old-1", "same-1", "old-2", "same-2"],
-        &["same-0", "new-1", "same-1", "new-2", "same-2"],
+        &["same-0", "value-old-1", "same-1", "value-old-2", "same-2"],
+        &["same-0", "value-new-1", "same-1", "value-new-2", "same-2"],
     );
 
     assert!(diff_hunk_starts(&document.rows).eq([1, 3]));
@@ -39745,8 +39745,8 @@ fn git_diff_initial_scroll_opens_with_context_before_first_hunk() {
 #[test]
 fn git_diff_hunk_navigation_clamps_to_edges() {
     let document = synthetic_diff_document(
-        &["same-0", "old-1", "same-1", "old-2", "same-2"],
-        &["same-0", "new-1", "same-1", "new-2", "same-2"],
+        &["same-0", "value-old-1", "same-1", "value-old-2", "same-2"],
+        &["same-0", "value-new-1", "same-1", "value-new-2", "same-2"],
     );
     let mut tab = synthetic_diff_tab(document);
 
@@ -39818,49 +39818,34 @@ fn git_diff_row_tints_follow_theme_and_color_overrides() {
         .unwrap()
         .theme
     };
-    for (palette, added, deleted, modified) in [
+    for (palette, added, deleted) in [
         (
             ThemePalette::default_theme(),
-            Rgb(21, 35, 25),
-            Rgb(38, 25, 25),
-            Rgb(37, 34, 22),
+            Rgb(26, 37, 27),
+            Rgb(48, 27, 26),
         ),
-        (
-            ThemePalette::dark(),
-            Rgb(18, 30, 23),
-            Rgb(32, 22, 22),
-            Rgb(32, 29, 20),
-        ),
+        (ThemePalette::dark(), Rgb(23, 33, 23), Rgb(45, 24, 23)),
         (
             ThemePalette::light(),
-            Rgb(231, 239, 233),
-            Rgb(242, 233, 233),
-            Rgb(241, 237, 226),
+            Rgb(211, 242, 218),
+            Rgb(255, 218, 218),
         ),
-        (
-            ThemePalette::high_contrast(),
-            Rgb(0, 85, 0),
-            Rgb(85, 0, 0),
-            Rgb(85, 42, 0),
-        ),
-        (
-            custom("light"),
-            Rgb(12, 32, 12),
-            Rgb(32, 12, 12),
-            Rgb(32, 32, 12),
-        ),
-        (
-            custom("high-contrast"),
-            Rgb(8, 48, 8),
-            Rgb(48, 8, 8),
-            Rgb(48, 48, 8),
-        ),
+        (ThemePalette::high_contrast(), Rgb(0, 85, 0), Rgb(85, 0, 0)),
+        (custom("light"), Rgb(12, 32, 12), Rgb(32, 12, 12)),
+        (custom("high-contrast"), Rgb(8, 48, 8), Rgb(48, 8, 8)),
     ] {
         let row = |kind, side| diff_row_background(kind, side, palette);
         assert_eq!(row(DiffRowKind::Added, DiffSide::Right), Some(added));
         assert_eq!(row(DiffRowKind::Deleted, DiffSide::Left), Some(deleted));
         for side in [DiffSide::Left, DiffSide::Right] {
-            assert_eq!(row(DiffRowKind::Modified, side), Some(modified));
+            assert_eq!(
+                row(DiffRowKind::Modified, side),
+                Some(if side == DiffSide::Left {
+                    deleted
+                } else {
+                    added
+                })
+            );
             assert_eq!(row(DiffRowKind::Unchanged, side), None);
         }
     }
@@ -39878,8 +39863,14 @@ fn git_diff_wrapped_tints_switch_themes_without_repaint_io() {
         let _guard = super::guarded_fs::forbid_io();
         for palette in [
             ThemePalette::default_theme(),
+            ThemePalette::dark(),
             ThemePalette::high_contrast(),
             ThemePalette::light(),
+            parse_tui_config(
+                r##"{"colors":{"diff_add_bg":"#005000","diff_delete_bg":"#500000"}}"##,
+            )
+            .unwrap()
+            .theme,
         ] {
             app.palette = palette;
             app.service_diffs();
@@ -39898,7 +39889,7 @@ fn git_diff_wrapped_tints_switch_themes_without_repaint_io() {
                     assert_eq!(buffer[(start, line)].bg, tint);
                     assert!((start..right.right()).any(|x| {
                         let cell = &buffer[(x, line)];
-                        cell.symbol() == "a" && cell.bg == palette.diff_add_bg
+                        cell.symbol() == "a" && cell.bg == tint
                     }));
                 }
                 assert_eq!(buffer[(right.right() - 1, y + 1)].bg, tint);
@@ -39915,7 +39906,7 @@ fn git_diff_changed_background_fills_affected_pane_width() {
         synthetic_diff_document(&["let flag = true;"], &["let flag = false;"]),
     )));
 
-    let buffer = render_to_buffer(&mut app, 120, 24);
+    let buffer = render_to_buffer(&mut app, 180, 24);
     let (left_inner, right_inner) = diff_content_areas(&app);
     let y = left_inner.y;
     let row_background =
@@ -39927,7 +39918,7 @@ fn git_diff_changed_background_fills_affected_pane_width() {
     );
     assert_eq!(
         buffer[(right_inner.x + right_inner.width - 1, y)].bg,
-        row_background
+        diff_row_background(DiffRowKind::Modified, DiffSide::Right, app.palette).unwrap()
     );
     let has_styled_syntax_on_row_background =
         (left_inner.x..left_inner.x + left_inner.width).any(|x| {
@@ -39938,7 +39929,7 @@ fn git_diff_changed_background_fills_affected_pane_width() {
     let has_styled_syntax_on_inline_background = (left_inner.x..left_inner.x + left_inner.width)
         .any(|x| {
             let cell = &buffer[(x, y)];
-            cell.symbol() == "t" && cell.fg != Color::Reset && cell.bg == app.palette.diff_modify_bg
+            cell.symbol() == "t" && cell.fg != Color::Reset && cell.bg == Color::Rgb(89, 49, 46)
         });
     assert!(has_styled_syntax_on_inline_background);
 }
@@ -40051,7 +40042,7 @@ fn git_diff_wrap_keeps_side_by_side_rows_aligned() {
     let buffer = render_to_buffer(&mut app, 76, 36);
     let (left_inner, right_inner) = diff_content_areas(&app);
     let first_y =
-        find_buffer_row_containing(&buffer, right_inner, "long new").unwrap_or_else(|| {
+        find_buffer_row_containing(&buffer, right_inner, "long·new").unwrap_or_else(|| {
             panic!(
                 "first row missing:\n{}",
                 buffer_area_text(&buffer, right_inner)
@@ -40072,7 +40063,7 @@ fn git_diff_wrap_keeps_side_by_side_rows_aligned() {
             )
         });
     let row_background =
-        diff_row_background(DiffRowKind::Modified, DiffSide::Left, app.palette).unwrap();
+        diff_row_background(DiffRowKind::Added, DiffSide::Left, app.palette).unwrap();
 
     assert!(right_second_y > first_y + 1);
     assert_eq!(left_second_y, right_second_y);
@@ -40220,7 +40211,10 @@ fn git_diff_wheel_uses_the_rendered_width_at_the_auto_threshold() {
         let mut app = test_app(root);
         app.set_side_panel_visible(false);
         app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
-            synthetic_diff_document(&["old-1", "old-2"], &["new-1", "new-2"]),
+            synthetic_diff_document(
+                &["value-old-1", "value-old-2"],
+                &["value-new-1", "value-new-2"],
+            ),
         )));
         render_to_buffer(&mut app, 120, 20);
         let frame_width = 120 - app.layout.pane_hits[0].content.width;
@@ -40419,8 +40413,8 @@ fn git_diff_uses_full_width_and_right_border_only_focuses_the_pane() {
         let (_temp, root) = temp_root();
         let mut app = test_app(root);
         let mut tab = synthetic_diff_tab(synthetic_diff_document(
-            &["old-1", "a", "b", "c", "d", "old-2"],
-            &["new-1", "a", "b", "c", "d", "new-2"],
+            &["value-old-1", "a", "b", "c", "d", "value-old-2"],
+            &["value-new-1", "a", "b", "c", "d", "value-new-2"],
         ));
         tab.layout_mode = mode;
         app.push_tab(MainTabKind::GitDiff(tab));
@@ -75832,7 +75826,7 @@ fn git_diff_picker_and_refresh_are_disk_free_on_ui_thread() {
     finish_diff_loads(&mut app);
     for width in [80, 160, 160] {
         let text = render_to_text(&mut app, width, 24);
-        assert!(text.contains("fn main"), "{text}");
+        assert!(text.contains("fn·main"), "{text}");
     }
     app.handle_key(
         KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),

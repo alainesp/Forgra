@@ -323,7 +323,16 @@ pub(super) struct ReviewFocusColors {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiffTint {
+    Dark,
+    Light,
+    Token,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ThemePalette {
+    pub(super) diff_add_tint: DiffTint,
+    pub(super) diff_delete_tint: DiffTint,
     pub(super) text: Color,
     pub(super) muted: Color,
     pub(super) activity_summary: Color,
@@ -392,6 +401,8 @@ impl ThemePalette {
             error: Color::Red,
             renamed: Color::Magenta,
             skipped: Color::Gray,
+            diff_add_tint: DiffTint::Dark,
+            diff_delete_tint: DiffTint::Dark,
             diff_row_tint_percent: 25,
             diff_add_bg: Color::Rgb(18, 75, 35),
             diff_modify_bg: Color::Rgb(84, 70, 22),
@@ -441,6 +452,8 @@ impl ThemePalette {
                 medium: Color::Rgb(116, 67, 0),
                 low: Color::Rgb(49, 76, 103),
             },
+            diff_add_tint: DiffTint::Light,
+            diff_delete_tint: DiffTint::Light,
             diff_add_bg: Color::Rgb(211, 242, 218),
             diff_modify_bg: Color::Rgb(250, 236, 190),
             diff_delete_bg: Color::Rgb(255, 218, 218),
@@ -471,6 +484,8 @@ impl ThemePalette {
             warning: Color::LightYellow,
             error: Color::LightRed,
             renamed: Color::LightMagenta,
+            diff_add_tint: DiffTint::Token,
+            diff_delete_tint: DiffTint::Token,
             diff_row_tint_percent: 50,
             diff_add_bg: Color::Green,
             diff_modify_bg: Color::Yellow,
@@ -1018,9 +1033,15 @@ fn apply_color_override(theme: &mut ThemePalette, token: ColorToken, color: Colo
         ColorToken::Error => theme.error = color,
         ColorToken::Renamed => theme.renamed = color,
         ColorToken::Skipped => theme.skipped = color,
-        ColorToken::DiffAddBg => theme.diff_add_bg = color,
+        ColorToken::DiffAddBg => {
+            theme.diff_add_tint = DiffTint::Token;
+            theme.diff_add_bg = color;
+        }
         ColorToken::DiffModifyBg => theme.diff_modify_bg = color,
-        ColorToken::DiffDeleteBg => theme.diff_delete_bg = color,
+        ColorToken::DiffDeleteBg => {
+            theme.diff_delete_tint = DiffTint::Token;
+            theme.diff_delete_bg = color;
+        }
     }
 }
 

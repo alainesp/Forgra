@@ -71,6 +71,7 @@ pub struct TuiApp {
     pub(super) automation_status: Option<AutomationStatusReport>,
     pub(super) automation_warning: Option<String>,
     pub(super) side_panel_visible: bool,
+    pub(super) side_panel_drag_reveal: bool,
     pub(super) side_panel_override: Option<bool>,
     pub(super) last_terminal_width: Option<u16>,
     pub(super) side_panel_width: u16,
@@ -436,7 +437,12 @@ impl TuiApp {
             automation_status,
             automation_warning,
             side_panel_visible: false,
-            side_panel_override: None,
+            side_panel_drag_reveal: false,
+            side_panel_override: ui_state.side_panel_override.or_else(|| {
+                (ui_state.side_panel_visible == Some(false)
+                    && ui_state.side_panel_auto_hidden == Some(false))
+                .then_some(false)
+            }),
             last_terminal_width: None,
             side_panel_width: sanitize_side_panel_width(ui_state.side_panel_width),
             active_side_panel,

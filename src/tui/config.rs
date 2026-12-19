@@ -674,6 +674,8 @@ pub(super) struct TuiState {
     pub(super) side_panel_visible: Option<bool>,
     #[serde(default)]
     pub(super) side_panel_auto_hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) side_panel_override: Option<bool>,
     #[serde(default)]
     pub(super) active_side_panel: Option<String>,
     #[serde(default)]

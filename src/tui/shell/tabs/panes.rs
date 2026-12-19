@@ -13,13 +13,14 @@ impl TuiApp {
         if let Some(previous) = self.last_terminal_width
             && self.panel_fits(previous) != self.panel_fits(width)
         {
-            self.side_panel_override = None;
+            self.side_panel_drag_reveal = false;
         }
         self.last_terminal_width = Some(width);
         self.update_side_panel_visibility();
     }
 
     pub(in crate::tui) fn set_side_panel_visible(&mut self, visible: bool) {
+        self.side_panel_drag_reveal = false;
         self.side_panel_override = Some(visible);
         self.update_side_panel_visibility();
     }
@@ -31,9 +32,10 @@ impl TuiApp {
     pub(in crate::tui) fn update_side_panel_visibility(&mut self) {
         let width = self.last_terminal_width.unwrap_or(u16::MAX);
         self.side_panel_visible = width >= MIN_PANEL_TERMINAL_WIDTH
-            && self
-                .side_panel_override
-                .unwrap_or_else(|| self.panel_fits(width) && self.pane_tree.leaf_count() < 5);
+            && self.side_panel_override.unwrap_or_else(|| {
+                self.side_panel_drag_reveal
+                    || (self.panel_fits(width) && self.pane_tree.leaf_count() < 5)
+            });
         if !self.side_panel_visible {
             if self.focus_pane == FocusPane::Side {
                 self.focus_pane = FocusPane::Main;
@@ -56,9 +58,7 @@ impl TuiApp {
 
     fn hide_side_panel_after_pane_created(&mut self) {
         if self.pane_tree.leaf_count() >= 5 {
-            if self.side_panel_override == Some(true) {
-                self.side_panel_override = None;
-            }
+            self.side_panel_drag_reveal = false;
             self.update_side_panel_visibility();
         }
     }

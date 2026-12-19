@@ -59665,7 +59665,7 @@ fn ctrl_w_closes_focused_tab_and_removes_split_pane() {
 }
 
 #[test]
-fn side_panel_startup_and_resize_use_saved_width_and_ignore_saved_visibility() {
+fn side_panel_startup_and_resize_use_saved_width_in_automatic_mode() {
     for (panel_width, cutoff) in [(32, 116), (42, 126)] {
         let (_temp, root) = temp_root();
         for wide in [true, false] {
@@ -59674,7 +59674,7 @@ fn side_panel_startup_and_resize_use_saved_width_and_ignore_saved_visibility() {
                 TuiState {
                     side_panel_width: Some(panel_width),
                     side_panel_visible: Some(!wide),
-                    side_panel_auto_hidden: Some(false),
+                    side_panel_auto_hidden: Some(wide),
                     active_side_panel: Some("git".to_owned()),
                     focus_pane: Some("side".to_owned()),
                     ..TuiState::default()
@@ -59706,19 +59706,26 @@ fn side_panel_startup_and_resize_use_saved_width_and_ignore_saved_visibility() {
 }
 
 #[test]
-fn side_panel_overrides_last_until_cutoff_crossing() {
+fn side_panel_overrides_survive_cutoff_crossing() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let (app_tx, log_tx) = test_channels();
     render_to_buffer(&mut app, 90, 24);
     assert_eq!(app.focus_pane, FocusPane::Composer);
     app.handle_key(ctrl_key('e'), &app_tx, &log_tx).unwrap();
-    for (width, height) in [(90, 24), (90, 30), (115, 30), (116, 30)] {
+    for (width, height) in [
+        (90, 24),
+        (90, 30),
+        (115, 30),
+        (116, 30),
+        (115, 24),
+        (39, 24),
+    ] {
         render_to_buffer(&mut app, width, height);
         assert!(app.layout.side_panel.is_some());
         assert_eq!(app.focus_pane, FocusPane::Side);
     }
-    render_to_buffer(&mut app, 115, 24);
+    render_to_buffer(&mut app, 38, 24);
     assert!(app.layout.side_panel.is_none());
     assert_eq!(app.focus_pane, FocusPane::Main);
     app.focus_pane = FocusPane::Composer;
@@ -59730,7 +59737,7 @@ fn side_panel_overrides_last_until_cutoff_crossing() {
         assert!(app.layout.side_panel.is_none());
     }
     render_to_buffer(&mut app, 116, 24);
-    assert!(app.layout.side_panel.is_some());
+    assert!(app.layout.side_panel.is_none());
 }
 
 #[test]
@@ -59776,6 +59783,63 @@ fn hidden_side_panel_rejects_input_before_redraw() {
     assert_ne!(app.focus_pane, FocusPane::Side);
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), divider, y));
     assert!(!app.mouse.resizing_side_panel);
+}
+
+#[test]
+fn side_panel_restart_preserves_visibility_and_focus() {
+    for (panel, item, shortcut) in [
+        (SidePanel::Explorer, ActivityRailItem::Explorer, 'e'),
+        (SidePanel::Git, ActivityRailItem::Git, 'g'),
+        (SidePanel::Backlog, ActivityRailItem::Backlog, 'b'),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        render_to_buffer(&mut app, 160, 30);
+        app.reveal_side_panel(panel);
+        assert_eq!(app.side_panel_override, None);
+        for (index, open) in [false, true, false, true].into_iter().enumerate() {
+            app.writer = Some(WorkspaceWriter::start(root.clone()));
+            if index == 0 || index == 3 {
+                app.handle_key(ctrl_key(if open { shortcut } else { 'b' }), &tx, &logs)
+                    .unwrap();
+            } else {
+                click_activity_rail_item(&mut app, item);
+            }
+            assert_eq!(app.side_panel_override, Some(open), "{panel:?} {index}");
+            app.persist_tui_state_if_changed();
+            app.flush_workspace_writer().unwrap();
+            drop(app);
+            app = test_app(root.clone());
+            assert_eq!(app.side_panel_override, Some(open));
+            assert_eq!(app.active_side_panel, panel);
+            let _guard = super::guarded_fs::forbid_io();
+            for width in [160, 160, 90, 38, 39] {
+                render_to_buffer(&mut app, width, 30);
+                assert_eq!(app.side_panel_visible, open && width >= 39);
+                let focused = index == 1 || (index == 3 && shortcut != 'b');
+                assert_eq!(app.focus_pane == FocusPane::Side, focused && width >= 90);
+            }
+        }
+    }
+}
+
+#[test]
+fn side_panel_legacy_hide_requires_both_flags() {
+    let (_temp, root) = temp_root();
+    for auto in [None, Some(true), Some(false)] {
+        save_tui_state(
+            &root,
+            TuiState {
+                side_panel_visible: Some(false),
+                side_panel_auto_hidden: auto,
+                ..TuiState::default()
+            },
+        )
+        .unwrap();
+        let mut app = test_app(root.clone());
+        app.reconcile_side_panel(160);
+        assert_eq!(app.side_panel_visible, auto != Some(false));
+    }
 }
 
 #[test]
@@ -59863,13 +59927,13 @@ fn side_panel_crowding_respects_width_and_manual_hides() {
         app.set_side_panel_visible(!manual_hide);
         app.split_active_pane_down();
         assert_eq!(app.pane_tree.leaf_count(), 5);
-        assert!(!app.side_panel_visible);
+        assert_eq!(app.side_panel_visible, !manual_hide);
         if !manual_hide {
             render_to_buffer(&mut app, 90, 40);
         }
         app.force_close_pane(app.active_pane_id);
         assert_eq!(app.pane_tree.leaf_count(), 4);
-        assert!(!app.side_panel_visible);
+        assert_eq!(app.side_panel_visible, !manual_hide);
         render_to_buffer(&mut app, 160, 40);
         assert_eq!(app.side_panel_visible, !manual_hide);
     }
@@ -69433,7 +69497,7 @@ fn ascii_icon_mode_uses_ascii_fallbacks() {
 
     let text = render_to_text(&mut app, 100, 20);
 
-    assert!(text.contains(" E "));
+    assert!(text.contains("|E "));
     assert!(text.contains("[F] README.md"));
 }
 
@@ -69558,6 +69622,7 @@ fn mouse_drag_resizes_side_panel_and_persists_state() {
     assert!(warning.is_none());
     assert_eq!(app.side_panel_width, 42);
     assert_eq!(state.side_panel_width, Some(42));
+    assert_eq!(state.side_panel_override, None);
     for width in [120, 115, 125, 126] {
         render_to_buffer(&mut app, width, 24);
         assert_eq!(app.layout.side_panel.unwrap().width, 42);

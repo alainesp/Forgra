@@ -145,6 +145,7 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
     let durable_tab_ids = tabs.iter().map(|tab| tab.id).collect::<BTreeSet<_>>();
     TuiState {
         side_panel_visible: Some(app.side_panel_visible),
+        side_panel_override: app.side_panel_override,
         side_panel_auto_hidden: Some(app.side_panel_auto_hidden()),
         active_side_panel: Some(side_panel_id(app.active_side_panel).to_owned()),
         side_panel_width: Some(app.side_panel_width),

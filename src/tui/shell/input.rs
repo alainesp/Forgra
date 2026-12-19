@@ -485,7 +485,10 @@ impl TuiApp {
 
     pub(in crate::tui) fn reveal_side_panel(&mut self, panel: SidePanel) {
         self.active_side_panel = panel;
-        self.set_side_panel_visible(true);
+        // Before the first layout there is no visible panel to switch from.
+        if !self.side_panel_visible || self.last_terminal_width.is_none() {
+            self.set_side_panel_visible(true);
+        }
         if self.side_panel_visible {
             self.focus_pane = FocusPane::Side;
         }
@@ -1515,7 +1518,7 @@ impl TuiApp {
                     column.saturating_sub(area.x)
                 });
             self.side_panel_width = sanitize_side_panel_width(Some(width));
-            self.set_side_panel_visible(true);
+            self.side_panel_drag_reveal = self.side_panel_override.is_none();
             return;
         }
         if self.mouse.resizing_git_history {

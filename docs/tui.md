@@ -12,7 +12,7 @@ If another TUI holds the lock or acquisition fails, the new window shows a warni
 
 | Restored from `.forgra/tui-state.json` | Deliberately transient |
 | --- | --- |
-| Selected side panel, width, and compatible focus | Side-panel visibility overrides and active-task output tabs |
+| Selected side panel, visibility, width, and compatible focus | Active-task output tabs |
 | Explorer expansion/selection and Git status/history selection/scroll | Live Codex app-server, Antigravity ACP, and OpenCode ACP tabs |
 | Backlog selection/scroll and Charts filters | Local `/terminal` process tabs |
 | Prompt history | Preview/render caches and collapsed paste markers |
@@ -25,9 +25,11 @@ Invalid or non-durable saved tabs are pruned. Unreferenced valid tabs attach to 
 
 The three-column activity rail stays visible. Centered icons use regular weight on the normal background. The active icon and its left bar (| in ASCII mode) use the theme accent. Other icons are muted. A focused side panel takes precedence over Archived Tasks, Charts, or Settings. When Dashboard has focus, the visible side panel stays marked. At two columns the trailing space disappears, and at one column only the icon remains.
 
-At startup and on resize, Forgra shows Explorer, Git, or Backlog when fewer than five panes are open and 80 columns remain for the workspace after the rail, saved panel width, and one-column divider. The default 32-column panel appears at 116 columns and hides below 116. A 42-column panel needs 126 columns.
+New workspaces start in automatic mode. Forgra shows Explorer, Git, or Backlog when fewer than five panes are open and 80 columns remain for the workspace after the rail, saved panel width, and one-column divider. The default 32-column panel appears at 116 columns and hides below 116. A 42-column panel needs 126 columns.
 
-Ctrl+B toggles the panel. Ctrl+E, Ctrl+G, activity rail clicks, and opening Backlog also override automatic visibility until the terminal crosses the cutoff in either direction or Forgra restarts. Below 39 columns, a reveal waits until the panel fits. Dragging the divider saves a width of 20 to 56 columns and keeps the panel open even if the workspace shrinks below 80 columns. The new width sets the next cutoff.
+Ctrl+B toggles the shared sidebar. Forgra saves the choice per workspace in `.forgra/tui-state.json`. A hidden sidebar stays hidden until reopened. Revealing it with Ctrl+B, Ctrl+E, Ctrl+G, the activity rail, or a Backlog action keeps it open regardless of pane count. Below 39 columns it disappears until the terminal reaches 39 columns again. Switching visible panels preserves the current mode. Clicking the active panel icon hides the sidebar.
+
+Dragging the divider saves a width of 20 to 56 columns without changing the visibility preference. In automatic mode the panel can temporarily stay open with fewer than 80 workspace columns. Crossing the new width cutoff, creating a fifth pane, or restarting restores automatic sizing.
 
 Creating a fifth or subsequent pane hides even a manually opened panel. Returning to four panes restores an automatically hidden panel if there is room. A manual hide still applies. Hiding a focused panel moves focus to the workspace. Automatic reveals leave workspace or composer focus in place.
 

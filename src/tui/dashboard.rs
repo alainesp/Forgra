@@ -1036,6 +1036,12 @@ impl TuiApp {
             active.progress.hash(&mut hasher);
             active.task_id.hash(&mut hasher);
             format!("{:?}", active.phase).hash(&mut hasher);
+            active.live_answer_sender.is_some().hash(&mut hasher);
+            active.worker_exited.hash(&mut hasher);
+            active
+                .pending_limit_risk_confirmation
+                .is_some()
+                .hash(&mut hasher);
             active.pending_live_question.is_some().hash(&mut hasher);
             active.queued_live_questions.len().hash(&mut hasher);
             // Visible dashboard animation ticks reuse the frame within a retry second.
@@ -1763,9 +1769,10 @@ impl TuiApp {
                 }) {
                     return None;
                 }
+                let starting = self.task_is_starting(active, recent);
                 let queued_active_fallback =
                     active.phase == ActiveTaskPhase::Queued && recent.is_none();
-                let section = dashboard_active_card_section(active.phase, recent);
+                let section = dashboard_active_card_section(active, recent, starting);
                 let retry = self.dashboard_rate_limit_metadata(active, recent);
                 Some((
                     dashboard_active_task_sort_key(*task_key, recent),
@@ -1777,8 +1784,12 @@ impl TuiApp {
                             |run| self.projected_task_display_name(run),
                         ),
                         subtask_badge: None,
-                        status: self.dashboard_active_status_text(active, recent),
-                        status_color: recent.map(|run| self.dashboard_status_color_for_task(run)),
+                        status: self.dashboard_active_status_text(active, recent, starting),
+                        status_color: if starting {
+                            Some(self.palette.accent)
+                        } else {
+                            recent.map(|run| self.dashboard_status_color_for_task(run))
+                        },
                         labels: recent
                             .map(|run| run.metadata.labels.clone())
                             .unwrap_or_default(),
@@ -1877,10 +1888,19 @@ impl TuiApp {
         let replying = self
             .ask_for_task(snapshot.display.metadata.id)
             .is_some_and(|r| r.status.is_running());
+        let active = indexes
+            .active_for_run(snapshot.display.metadata.id)
+            .map(|(_, active)| active);
+        let starting = active.is_some_and(|a| self.task_is_starting(a, Some(snapshot.display)));
         let section = if replying {
             DashboardCardSection::Active
         } else {
-            dashboard_card_section_for_basis(snapshot.basis, feed.done(self, snapshot), indexes)
+            dashboard_card_section_for_basis(
+                snapshot.basis,
+                feed.done(self, snapshot),
+                indexes,
+                starting,
+            )
         };
         let section = match section {
             DashboardCardSection::Done if snapshot.parent.metadata.favorite => {
@@ -1899,9 +1919,6 @@ impl TuiApp {
         {
             *slots = slots.checked_sub(1)?;
         }
-        let active = indexes
-            .active_for_run(snapshot.display.metadata.id)
-            .map(|(_, active)| active);
         let hide_resume = feed.hides_resume(visible_user_question_owner, snapshot.action_selection);
         let mut actions = self.task_card_actions_for_feed(
             feed,
@@ -1955,10 +1972,12 @@ impl TuiApp {
                 subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
                 status: if replying {
                     "RUNNING".into()
+                } else if let Some(active) = active {
+                    self.dashboard_active_status_text(active, Some(snapshot.display), starting)
                 } else {
                     self.dashboard_status_text_for_task(snapshot.display)
                 },
-                status_color: Some(if replying {
+                status_color: Some(if replying || starting {
                     self.palette.accent
                 } else {
                     self.dashboard_status_color_for_task(snapshot.display)
@@ -2013,16 +2032,32 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn task_is_starting(&self, active: &ActiveTask, run: Option<&RecentTask>) -> bool {
+        active.is_starting(run)
+            && run
+                .and_then(|run| self.dashboard_task_projection(run))
+                .is_none_or(|projection| projection.git_wait.is_none())
+    }
+
     fn dashboard_active_status_text(
         &self,
         active: &ActiveTask,
         run: Option<&RecentTask>,
+        starting: bool,
     ) -> String {
         if active.pending_limit_risk_confirmation.is_some() {
             return "WAITING FOR LIMIT CONFIRMATION".to_owned();
         }
+        if starting {
+            return if run.is_some_and(|run| run.metadata.serial) {
+                "SERIAL STARTING"
+            } else {
+                "STARTING"
+            }
+            .into();
+        }
         run.map_or_else(
-            || "starting".to_uppercase(),
+            || "QUEUED".into(),
             |run| self.dashboard_status_text_for_task(run),
         )
     }
@@ -2168,7 +2203,7 @@ impl TuiApp {
         run: Option<&RecentTask>,
     ) -> Option<DashboardAggregateMetadataPart> {
         let start = active.rate_limit_started_at?;
-        dashboard_active_card_running(run).then(|| {
+        (run.is_none() || dashboard_active_card_running(run)).then(|| {
             DashboardAggregateMetadataPart::rate_limit(self.icon_mode, start.elapsed().as_secs())
         })
     }
@@ -3695,9 +3730,10 @@ fn dashboard_card_section_for_basis(
     basis_run: &RecentTask,
     done: bool,
     indexes: &DashboardTaskIndexes<'_>,
+    starting: bool,
 ) -> DashboardCardSection {
     if let Some((_, active)) = indexes.active_for_run(basis_run.metadata.id) {
-        return dashboard_active_card_section(active.phase, Some(basis_run));
+        return dashboard_active_card_section(active, Some(basis_run), starting);
     }
     dashboard_card_section(done, Some(basis_run.metadata.status), false)
 }
@@ -4181,13 +4217,19 @@ fn dashboard_card_section(
 }
 
 fn dashboard_active_card_section(
-    phase: ActiveTaskPhase,
+    active: &ActiveTask,
     run: Option<&RecentTask>,
+    starting: bool,
 ) -> DashboardCardSection {
-    if run.is_some_and(|r| r.metadata.status == TaskStatus::Blocked) {
+    if starting {
+        return DashboardCardSection::Active;
+    }
+    if active.pending_limit_risk_confirmation.is_some()
+        || run.is_some_and(|r| dashboard_task_queued(r.metadata.status))
+    {
         return DashboardCardSection::Queued;
     }
-    match phase {
+    match active.phase {
         ActiveTaskPhase::Queued => DashboardCardSection::Queued,
         ActiveTaskPhase::Running => DashboardCardSection::Active,
     }
@@ -4733,7 +4775,7 @@ pub(super) fn compact_duration(seconds: u64) -> String {
 }
 
 fn dashboard_active_card_running(run: Option<&RecentTask>) -> bool {
-    run.is_none_or(|run| run.metadata.status == TaskStatus::Running)
+    run.is_some_and(|run| run.metadata.status == TaskStatus::Running)
 }
 
 fn dashboard_waiting_for_user(active: &ActiveTask, run: Option<&RecentTask>) -> bool {
@@ -6927,6 +6969,46 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tui-harness-tests")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_startup_dashboard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let run = dashboard_test_task(&root, "plan", TaskStatus::Queued);
+        let key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Queued);
+        let event = TaskEvent::Started {
+            task_id: run.metadata.id,
+            task_dir: run.task_dir.clone(),
+        };
+        app.recent_tasks.push(run);
+        let render =
+            |app: &mut TuiApp| dashboard_buffer_text(&render_dashboard_test_buffer(app, 140, 40));
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            assert!(render(&mut app).contains("QUEUED"));
+            assert!(render(&mut app).contains("QUEUED"));
+            app.active_tasks.get_mut(&key).unwrap().live_answer_sender =
+                Some(tokio::sync::mpsc::unbounded_channel().0);
+            for _ in 0..2 {
+                let text = render(&mut app);
+                assert!(text.contains("STARTING"), "{text}");
+                assert!(!text.contains("idle "));
+            }
+        }
+        app.runtime_tx = Some(tokio::sync::mpsc::unbounded_channel().0);
+        app.handle_task_event(key, event);
+        let card = app.dashboard_cards().remove(0);
+        assert_eq!(card.section, DashboardCardSection::Active);
+        assert_eq!(card.status, "STARTING");
+        assert_eq!(card.status_color, Some(app.palette.accent));
+        assert!(!card.running);
+        app.recent_tasks[0].metadata.status = TaskStatus::Running;
+        assert!(app.dashboard_cards()[0].running);
+    }
+
     #[test]
     fn dashboard_rate_limit_ticks_in_memory_and_suppresses_idle_until_recovery() {
         let temp = tempfile::tempdir().unwrap();
@@ -7208,7 +7290,7 @@ mod tests {
             task_dir: Utf8PathBuf::from("."),
         };
 
-        assert!(dashboard_active_card_running(None));
+        assert!(!dashboard_active_card_running(None));
         assert!(!dashboard_active_card_running(Some(&stopped)));
     }
 }

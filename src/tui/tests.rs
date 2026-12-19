@@ -24897,6 +24897,54 @@ fn active_task_transcript_follows_tail_until_user_scrolls_up() {
 }
 
 #[test]
+fn worker_startup_output() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (key, _) = seed_active_task_tab(&mut app, "test");
+    app.active_tasks.get_mut(&key).unwrap().phase = super::ActiveTaskPhase::Queued;
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        assert!(render_to_text(&mut app, 100, 30).contains("when a slot is available"));
+    }
+    app.active_tasks.get_mut(&key).unwrap().live_answer_sender =
+        Some(tokio::sync::mpsc::unbounded_channel().0);
+    for _ in 0..2 {
+        assert!(render_to_text(&mut app, 100, 30).contains(ACTIVE_TASK_STARTING_PLACEHOLDER));
+    }
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .pending_limit_risk_confirmation = Some("risk".into());
+    assert!(render_to_text(&mut app, 100, 30).contains("waiting for limit confirmation"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_startup_folded_and_deferred() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (parent, first, mut child) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+        TaskStatus::Queued,
+    );
+    child.metadata.serial = true;
+    let key = insert_scheduler_task(&mut app, &child, super::ActiveTaskPhase::Queued);
+    app.recent_tasks = vec![parent, first, child];
+    project_fixture_tasks(&mut app);
+    assert_eq!(app.dashboard_cards()[0].status, "SERIAL QUEUED");
+    app.active_tasks.get_mut(&key).unwrap().live_answer_sender =
+        Some(tokio::sync::mpsc::unbounded_channel().0);
+    assert_eq!(app.dashboard_cards()[0].status, "SERIAL STARTING");
+    app.runtime_tx = Some(tokio::sync::mpsc::unbounded_channel().0);
+    app.handle_tui_message(TuiMessage::Task(TuiTaskMessage::Deferred {
+        task_key: key,
+        reason: "Waiting for Git commit".into(),
+    }));
+    assert_eq!(app.dashboard_cards()[0].status, "Waiting for Git commit");
+}
+
+#[test]
 fn active_task_tab_with_empty_terminal_renders_starting_placeholder() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -25428,11 +25476,16 @@ fn detached_active_task_bounds_pending_bytes_and_recovers_on_reopen() {
     assert!(!active.terminal.parser_dirty());
 }
 
-#[test]
-fn pressing_enter_on_plan_approval_resumes_detached_in_background() {
+#[tokio::test(flavor = "current_thread")]
+async fn pressing_enter_on_plan_approval_resumes_detached_in_background() {
+    check_plan_approval_resume(0);
+    check_plan_approval_resume(1);
+}
+
+fn check_plan_approval_resume(capacity: usize) {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.max_active_tasks = 0;
+    app.max_active_tasks = capacity;
     let mut run = waiting_question_task_with_id(
         &root,
         None,
@@ -25475,6 +25528,11 @@ fn pressing_enter_on_plan_approval_resumes_detached_in_background() {
         active.task_id == Some(run.metadata.id)
             && active.phase == super::scheduler::ActiveTaskPhase::Queued
     }));
+    let card = app.dashboard_cards().remove(0);
+    assert_eq!(
+        card.status,
+        if capacity == 0 { "QUEUED" } else { "STARTING" }
+    );
 }
 
 #[test]
@@ -25631,8 +25689,13 @@ fn live_user_question_answer_sends_to_active_task_channel_without_resume() {
     assert!(active.queued_live_questions.is_empty());
 }
 
-#[test]
-fn persisted_user_question_notes_are_saved_and_resume_is_queued_synchronously() {
+#[tokio::test(flavor = "current_thread")]
+async fn persisted_user_question_notes_are_saved_and_resume_is_queued_synchronously() {
+    check_saved_answer_resume(0);
+    check_saved_answer_resume(1);
+}
+
+fn check_saved_answer_resume(capacity: usize) {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
         &root,
@@ -25671,7 +25734,7 @@ fn persisted_user_question_notes_are_saved_and_resume_is_queued_synchronously() 
         .unwrap();
 
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    app.max_active_tasks = 0;
+    app.max_active_tasks = capacity;
     app.selected_task_card = Some(TaskCardSelection::Recent(metadata.id));
 
     app.handle_user_question_key(
@@ -25708,6 +25771,11 @@ fn persisted_user_question_notes_are_saved_and_resume_is_queued_synchronously() 
         app.active_tasks
             .values()
             .any(|active| active.task_id == Some(metadata.id))
+    );
+    let card = app.dashboard_cards().remove(0);
+    assert_eq!(
+        card.status,
+        if capacity == 0 { "QUEUED" } else { "STARTING" }
     );
 }
 

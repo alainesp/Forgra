@@ -1958,7 +1958,9 @@ impl TuiApp {
         let Some(active) = self.active_tasks.get(&task_key) else {
             return;
         };
-        if active.phase == ActiveTaskPhase::Queued {
+        if active.phase == ActiveTaskPhase::Queued
+            && !self.task_is_starting(active, active.task_id.and_then(|id| self.recent_task(id)))
+        {
             let message = if active.pending_limit_risk_confirmation.is_some() {
                 "Task is waiting for limit confirmation."
             } else {

@@ -318,6 +318,13 @@ impl ActiveTaskSemanticTranscriptState {
 }
 
 impl ActiveTask {
+    pub(super) fn is_starting(&self, run: Option<&RecentTask>) -> bool {
+        self.live_answer_sender.is_some()
+            && !self.worker_exited
+            && self.pending_limit_risk_confirmation.is_none()
+            && run.is_none_or(|run| run.metadata.status == TaskStatus::Queued)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn queued(
         task_id: Uuid,

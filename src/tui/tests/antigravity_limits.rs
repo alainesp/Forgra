@@ -177,7 +177,7 @@ fn harness_limits_draft_survives_tab_switch_until_acp_reports_model() {
     app.handle_codex_session_event(id, CodexSessionEvent::AcpOpened {
         session: crate::acp::Session {
             provider: Some(HarnessKind::Antigravity),
-            completed_compaction_ids: Default::default(), last_session_usd: None,
+            completed_compaction_ids: Default::default(), last_session_usd: None, opencode_context: None,
             session_id: "s".into(), cwd: root,
             config: json!([{"category":"model","currentValue":"other","options":[{"value":"other","name":"Claude Opus 5.5"}]}]),
             commands: json!([]), images: None, writable_agent: None,
@@ -273,6 +273,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
         provider: Some(HarnessKind::Antigravity),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
+        opencode_context: None,
         session_id: "s-1".into(),
         cwd: root.clone(),
         config: json!([{"category": "model", "currentValue": "provider-id",

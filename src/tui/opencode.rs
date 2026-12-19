@@ -848,6 +848,7 @@ mod tests {
             session_id: "child".into(),
             completed_compaction_ids: Default::default(),
             last_session_usd: None,
+            opencode_context: None,
             cwd: root.clone(),
             config: Value::Null,
             commands: Value::Null,

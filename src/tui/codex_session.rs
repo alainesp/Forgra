@@ -1013,7 +1013,17 @@ impl TuiApp {
                 let _ = saved.send(self.record_delivery(tab_id, session, id, status));
             }
             CodexSessionEvent::Progress(update) => {
+                let reset = matches!(update, crate::agent_progress::Update::Reset);
                 tab.progress.apply(update);
+                if reset
+                    && tab.harness == InteractiveHarness::OpenCode
+                    && let Some(context) = tab
+                        .acp_settings
+                        .as_ref()
+                        .and_then(crate::acp::Session::opencode_progress_context)
+                {
+                    tab.progress.context = Some(context);
+                }
                 return;
             }
             CodexSessionEvent::AskOpened {

@@ -856,6 +856,14 @@ impl TuiApp {
         if harness.is_acp() {
             tab.acp_settings = read_json(dir.join("acp.json")).ok();
         }
+        if harness == InteractiveHarness::OpenCode
+            && let Some(context) = tab
+                .acp_settings
+                .as_ref()
+                .and_then(crate::acp::Session::opencode_progress_context)
+        {
+            tab.progress.context = Some(context);
+        }
         tab.turn_generation = record
             .turns
             .iter()

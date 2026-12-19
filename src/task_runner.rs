@@ -1848,7 +1848,11 @@ fn register_live_acp_usage(
         execution: metadata.latest_step_execution(parent_step_id)?.sequence,
         invocation: invocation_index,
     };
-    let registration = store.register(key, request.options.model.clone());
+    let registration = store.register_with_provider(
+        key,
+        crate::acp::provider::Provider::from_harness(request.harness),
+        request.options.model.clone(),
+    );
     request.execution.output.live_acp_usage = Some(registration.handle.clone());
     Some(registration)
 }

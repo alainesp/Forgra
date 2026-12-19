@@ -395,6 +395,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
             provider: None,
             completed_compaction_ids: Default::default(),
             last_session_usd: None,
+            opencode_context: None,
             session_id: "s".into(),
             cwd: root.clone(),
             commands: Value::Null,
@@ -722,6 +723,7 @@ async fn opencode_resolves_display_model_and_resets_default_effort() {
         provider: Some(crate::workflows::types::HarnessKind::OpenCode),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
+        opencode_context: None,
         session_id: "s".into(),
         cwd: root.clone(),
         config: config("opencode/other", "high"),
@@ -1178,6 +1180,7 @@ async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
         provider: Some(crate::workflows::types::HarnessKind::OpenCode),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
+        opencode_context: None,
         session_id: "s".into(),
         cwd: root.clone(),
         config: config("custom-primary"),
@@ -1317,8 +1320,9 @@ async fn cancel_with_pending_permission_discards_its_reply() {
     assert!(late.send(json!(true)).is_err());
     assert_eq!(host.snapshots.len(), 1);
     let report = &host.snapshots[0][0];
+    assert!(report.reported_turn_usd.is_none());
     assert_eq!(
-        report.reported_turn_usd.as_ref().unwrap().as_f64(),
+        report.reported_turn_usd_partial.as_ref().unwrap().as_f64(),
         Some(0.20)
     );
     assert!(report.usage().is_empty());
@@ -1343,6 +1347,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
                     provider: None,
                     completed_compaction_ids: Default::default(),
                     last_session_usd: None,
+                    opencode_context: None,
                     session_id: "missing".into(),
                     cwd: root.clone(),
                     config: Value::Null,
@@ -2257,6 +2262,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
                     provider: None,
                     completed_compaction_ids: Default::default(),
                     last_session_usd: None,
+                    opencode_context: None,
                     session_id: "s".into(),
                     cwd: root.clone(),
                     commands: Value::Null,
@@ -2401,6 +2407,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_default_mode() {
         provider: None,
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
+        opencode_context: None,
         session_id: "s".into(),
         cwd: root.clone(),
         config: config_options.clone(),
@@ -2504,6 +2511,7 @@ fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
         provider: None,
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
+        opencode_context: None,
         session_id: "s".into(),
         cwd: ".".into(),
         images: None,
@@ -2910,10 +2918,7 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
             update(&mut server, completion("primary")).await;
             permission(&mut server, 101).await;
             let (_, answer) = dialogs.recv().await.unwrap();
-            assert_eq!(
-                read_json::<Session>(&path).unwrap().last_session_usd,
-                Some(0.20)
-            );
+            assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
             steer.send("steer".into()).unwrap();
             answer.send(json!({})).unwrap();
             assert_eq!(server.read().await.unwrap()["id"], 101);
@@ -2944,17 +2949,15 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
         let records = host.snapshots.last().unwrap();
         assert_eq!(records[0].model.as_deref(), Some("Orchestrator"));
         assert_eq!(records[0].input_tokens, 10_000);
+        assert!(records[0].reported_turn_usd.is_none());
         assert_eq!(
             records[0]
-                .reported_turn_usd
+                .reported_turn_usd_partial
                 .as_ref()
                 .and_then(|n| n.as_f64()),
-            cancel.then_some(0.20)
+            Some(0.20)
         );
-        assert_eq!(
-            read_json::<Session>(&path).unwrap().last_session_usd,
-            cancel.then_some(0.20)
-        );
+        assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
         if cancel {
             assert_eq!(records.len(), 1);
         } else {
@@ -2994,12 +2997,23 @@ async fn acp_session_checkpoint_waits_for_durable_usage() {
             .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}))
             .await
             .unwrap();
+        let persist = pending.recv().await.unwrap();
+        assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
+        persist.send(()).unwrap();
     };
     let (result, ()) = tokio::join!(
         run_connected(&mut client, turn, &mut host, Duration::ZERO),
         script
     );
-    assert_eq!(result.unwrap().request_usage, host.snapshots[0]);
+    let result = result.unwrap();
+    assert_eq!(
+        host.snapshots[0][0]
+            .reported_turn_usd_partial
+            .as_ref()
+            .and_then(|n| n.as_f64()),
+        Some(0.20)
+    );
+    assert_eq!(result.request_usage, *host.snapshots.last().unwrap());
     assert_eq!(
         read_json::<Session>(&path).unwrap().last_session_usd,
         Some(0.20)
@@ -3017,7 +3031,7 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
         ("USD", vec![0.0], Some(0.0), Some(0.0)),
         ("USD", vec![0.12, 0.20, 0.20], Some(0.20), Some(0.20)),
         ("USD", vec![0.20, 0.32], Some(0.12), Some(0.32)),
-        ("USD", vec![0.32, 0.32], None, Some(0.32)),
+        ("USD", vec![0.32, 0.32], Some(0.0), Some(0.32)),
         ("USD", vec![0.10, 0.13], None, Some(0.13)),
         ("credits", vec![99.0], None, None),
         ("USD", vec![1.50], None, Some(1.50)),
@@ -3103,6 +3117,7 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             config: json!([]),
             completed_compaction_ids: Default::default(),
             last_session_usd: saved,
+            opencode_context: None,
             writable_agent: None,
         },
     )
@@ -3375,10 +3390,7 @@ async fn declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer() {
         // Wait until the first balance has been persisted before adding another steer.
         permission(&mut server, 101).await;
         let (_, answer) = dialogs.recv().await.unwrap();
-        assert_eq!(
-            read_json::<Session>(&path).unwrap().last_session_usd,
-            Some(0.25)
-        );
+        assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
         steer.send("second".into()).unwrap();
         answer.send(json!({})).unwrap();
         assert_eq!(server.read().await.unwrap()["id"], 101);
@@ -4492,7 +4504,7 @@ fn opencode_concurrent_catalog_writers_preserve_confirmed_empty_variants() {
             scope.spawn(move||{
                 let mut config=json!([{"category":"model","currentValue":id,"options":[{"name":"One","value":"provider/one"},{"name":"Two","value":"provider/two"}]}]);
                 if id=="provider/two"{config.as_array_mut().unwrap().push(json!({"category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}));}
-                let session=Session{provider:Some(Provider::OpenCode.harness_kind()),session_id:id.into(),completed_compaction_ids:Default::default(),last_session_usd:None,cwd:root.clone(),config,commands:Value::Null,images:None,writable_agent:None};
+                let session=Session{provider:Some(Provider::OpenCode.harness_kind()),session_id:id.into(),completed_compaction_ids:Default::default(),last_session_usd:None, opencode_context: None,cwd:root.clone(),config,commands:Value::Null,images:None,writable_agent:None};
                 barrier.wait();
                 crate::harness_catalog::persist_opencode_session_catalog(root,&session).unwrap();
             });
@@ -4552,4 +4564,411 @@ async fn opencode_unadvertised_agent_is_rejected_before_prompt() {
         script
     );
     assert!(result.err().unwrap().to_string().contains("absent"));
+}
+
+fn opencode_usd_update(amount: f64, used: u64, size: u64) -> Value {
+    json!({
+        "sessionUpdate":"usage_update",
+        "used":used,
+        "size":size,
+        "usage":{"inputTokens":10,"outputTokens":4,"model":"p/m"},
+        "cost":{"currency":"USD","amount":amount}
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_settlement_confirms_exact_before_or_after_response() {
+    for report_after in [false, true] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join("acp.json");
+        let (mut client, mut server) = wires();
+        client.provider = Provider::OpenCode;
+        let (mut host, _) = test_host();
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            read_only: false,
+            session_file: Some(&path),
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let prompt = opencode_boot(&mut server).await;
+            let report = opencode_usd_update(0.20, 420, 1000);
+            if report_after {
+                finish(
+                    &mut server,
+                    &prompt,
+                    json!({"inputTokens":10,"outputTokens":4}),
+                )
+                .await;
+                update(&mut server, report).await;
+            } else {
+                update(&mut server, report).await;
+                finish(
+                    &mut server,
+                    &prompt,
+                    json!({"inputTokens":10,"outputTokens":4}),
+                )
+                .await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        let result = result.unwrap();
+        let record = &result.request_usage[0];
+        assert_eq!(
+            record.reported_turn_usd.as_ref().and_then(|n| n.as_f64()),
+            Some(0.20),
+            "report_after={report_after}"
+        );
+        assert!(record.reported_turn_usd_partial.is_none());
+        let saved = read_json::<Session>(&path).unwrap();
+        assert_eq!(saved.last_session_usd, Some(0.20));
+        assert_eq!(
+            saved.opencode_context,
+            Some(OpenCodeContext {
+                used: 420,
+                capacity: Some(1000),
+                model_id: "p/m".into(),
+            })
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_settlement_timeout_leaves_unknown_and_ignores_late_report() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let prompt = opencode_boot(&mut server).await;
+        finish(&mut server, &prompt, Value::Null).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let result = result.unwrap();
+    assert!(result.request_usage[0].reported_turn_usd.is_none());
+    assert!(result.request_usage[0].reported_turn_usd_partial.is_none());
+    let saved = read_json::<Session>(&path).unwrap();
+    assert_eq!(saved.last_session_usd, None);
+    assert_eq!(saved.opencode_context, None);
+    assert!(host.progress.context.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_terminal_report_requires_following_activity_but_tolerates_other_updates() {
+    for trailing_activity in [false, true] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join("acp.json");
+        let (mut client, mut server) = wires();
+        client.provider = Provider::OpenCode;
+        let (mut host, _) = test_host();
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            read_only: false,
+            session_file: Some(&path),
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let prompt = opencode_boot(&mut server).await;
+            if trailing_activity {
+                update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}),
+                )
+                .await;
+                finish(&mut server, &prompt, Value::Null).await;
+            } else {
+                finish(&mut server, &prompt, Value::Null).await;
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late settlement"}}),
+                )
+                .await;
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"late"}]}),
+                )
+                .await;
+                update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        let result = result.unwrap();
+        let record = &result.request_usage[0];
+        if trailing_activity {
+            assert_eq!(
+                record
+                    .reported_turn_usd_partial
+                    .as_ref()
+                    .and_then(|n| n.as_f64()),
+                Some(0.20)
+            );
+            assert!(record.reported_turn_usd.is_none());
+            assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
+        } else {
+            assert_eq!(
+                record.reported_turn_usd.as_ref().and_then(|n| n.as_f64()),
+                Some(0.20)
+            );
+            assert_eq!(
+                read_json::<Session>(&path).unwrap().last_session_usd,
+                Some(0.20)
+            );
+            assert_eq!(result.text, "");
+            assert!(
+                !host
+                    .events
+                    .iter()
+                    .any(|event| event.body().contains("late settlement")),
+                "late settlement text must not be emitted"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_context_survives_resume_but_not_load_history_or_model_change() {
+    // Restored session retains its matching saved context and ignores load replay.
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    write_json(
+        &path,
+        &Session {
+            provider: Some(Provider::OpenCode.harness_kind()),
+            completed_compaction_ids: Default::default(),
+            last_session_usd: Some(0.0),
+            opencode_context: Some(OpenCodeContext {
+                used: 420,
+                capacity: Some(1000),
+                model_id: "p/m".into(),
+            }),
+            session_id: "s".into(),
+            cwd: root.clone(),
+            config: json!([
+                {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
+                {"category":"model","id":"model","currentValue":"p/m","options":[{"value":"p/m","name":"Model"}]}
+            ]),
+            commands: Value::Null,
+            images: Some(false),
+            writable_agent: None,
+        },
+    )
+    .unwrap();
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        resume: true,
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}))
+            .await
+            .unwrap();
+        let load = server.read().await.unwrap();
+        assert_eq!(load["method"], "session/load");
+        update(&mut server, opencode_usd_update(0.99, 999, 1000)).await;
+        server
+            .send(json!({"id":load["id"],"result":{
+                "sessionId":"s",
+                "modes":{"currentModeId":"build","availableModes":[{"id":"build"}]},
+                "configOptions":[
+                    {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
+                    {"category":"model","id":"model","currentValue":"p/m","options":[{"value":"p/m","name":"Model"}]}
+                ]
+            }}))
+            .await
+            .unwrap();
+        let prompt = server.read().await.unwrap();
+        assert_eq!(prompt["method"], "session/prompt");
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    result.unwrap();
+    assert_eq!(
+        host.progress.context,
+        Some(crate::agent_progress::Context {
+            used: 420,
+            capacity: Some(1000),
+        })
+    );
+    let saved = read_json::<Session>(&path).unwrap();
+    assert_eq!(
+        saved.opencode_context,
+        Some(OpenCodeContext {
+            used: 420,
+            capacity: Some(1000),
+            model_id: "p/m".into(),
+        })
+    );
+
+    // A confirmed model identity change clears and persists the removal.
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    {
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            read_only: false,
+            session_file: Some(&path),
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let prompt = opencode_boot(&mut server).await;
+            update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"config_option_update","configOptions":[
+                    {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
+                    {"category":"model","id":"model","currentValue":"p/n","options":[{"value":"p/m","name":"Model"},{"value":"p/n","name":"Other"}]}
+                ]}),
+            )
+            .await;
+            finish(&mut server, &prompt, Value::Null).await;
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        );
+        result.unwrap();
+        assert!(host.progress.context.is_none());
+        assert_eq!(read_json::<Session>(&path).unwrap().opencode_context, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_compaction_clears_saved_context() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let prompt = opencode_boot(&mut server).await;
+        update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"compaction_update","status":"completed","compactionId":"compact-1"}),
+        )
+        .await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    result.unwrap();
+    assert!(host.progress.context.is_none());
+    let saved = read_json::<Session>(&path).unwrap();
+    assert_eq!(saved.opencode_context, None);
+    assert!(saved.completed_compaction_ids.contains("compact-1"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_setup_usage_context_is_saved_and_seeded() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        session_file: Some(&path),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}))
+            .await
+            .unwrap();
+        let open = server.read().await.unwrap();
+        assert_eq!(open["method"], "session/new");
+        update(
+            &mut server,
+            json!({
+                "sessionUpdate":"usage_update",
+                "used":333,
+                "size":1000,
+                "usage":{"model":"p/m"}
+            }),
+        )
+        .await;
+        server
+            .send(json!({"id":open["id"],"result":{
+                "sessionId":"s",
+                "modes":{"currentModeId":"build","availableModes":[{"id":"build"}]},
+                "configOptions":[
+                    {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
+                    {"category":"model","id":"model","currentValue":"p/m","options":[{"value":"p/m","name":"Model"}]}
+                ]
+            }}))
+            .await
+            .unwrap();
+        let prompt = server.read().await.unwrap();
+        assert_eq!(prompt["method"], "session/prompt");
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    result.unwrap();
+    assert_eq!(
+        host.progress.context,
+        Some(crate::agent_progress::Context {
+            used: 333,
+            capacity: Some(1000),
+        })
+    );
+    assert_eq!(
+        read_json::<Session>(&path).unwrap().opencode_context,
+        Some(OpenCodeContext {
+            used: 333,
+            capacity: Some(1000),
+            model_id: "p/m".into(),
+        })
+    );
 }

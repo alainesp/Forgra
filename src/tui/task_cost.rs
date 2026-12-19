@@ -90,6 +90,7 @@ pub(in crate::tui) struct UsageCostResult {
     priced_requests: usize,
     missing_token_counts: bool,
     pub(in crate::tui) reported_usd: bool,
+    pub(in crate::tui) reported_usd_partial: bool,
     pub(in crate::tui) text_estimated: bool,
 }
 
@@ -105,6 +106,7 @@ impl UsageCostResult {
     fn merge(&mut self, other: Self) {
         self.amount_usd += other.amount_usd;
         self.reported_usd |= other.reported_usd;
+        self.reported_usd_partial |= other.reported_usd_partial;
         self.text_estimated |= other.text_estimated;
         self.missing_token_counts |= other.missing_token_counts;
         self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
@@ -135,7 +137,7 @@ impl UsageCostResult {
     }
 
     pub(in crate::tui) fn is_partial(&self) -> bool {
-        self.missing_token_counts || !self.unpriced_usage.is_empty()
+        self.missing_token_counts || self.reported_usd_partial || !self.unpriced_usage.is_empty()
     }
 
     pub(in crate::tui) fn price_sources(&self) -> Vec<&'static str> {
@@ -144,7 +146,11 @@ impl UsageCostResult {
             sources.push("≈ estimates missing usage at one token per four Unicode characters. The final cost may change or disappear.");
         }
         if self.reported_usd {
-            sources.push("USD reported by provider");
+            sources.push(if self.reported_usd_partial {
+                "USD reported by provider (partial lower bound; the final amount may be higher)"
+            } else {
+                "USD reported by provider (confirmed final amount)"
+            });
         }
         for reason in &self.incomplete_reasons {
             match reason.as_str() {
@@ -560,12 +566,15 @@ fn live_tokens(reported: Option<u64>, chars: u64, covered: &mut bool) -> u64 {
     }
 }
 
-/// Price a single running ACP invocation. A reported charge covers all prompts,
-/// so the choice between USD and token pricing must be made for the whole turn.
+/// Price a single running ACP invocation. Each provider keeps its own live
+/// semantics; OpenCode never falls through to speculative model rates.
 pub(in crate::tui) fn estimate_live_acp_cost(
     snapshot: &crate::acp::live_usage::LiveUsage,
     period: PricingPeriod,
 ) -> UsageCostResult {
+    if snapshot.provider == crate::acp::provider::Provider::OpenCode {
+        return estimate_live_opencode_cost(snapshot);
+    }
     let mut total = UsageCostResult::default();
     let mut complete = true;
     for segments in snapshot.prompts.values() {
@@ -616,16 +625,39 @@ pub(in crate::tui) fn estimate_live_acp_cost(
     if (!complete || total.amount().is_none())
         && let Some(usd) = snapshot
             .reported_usd
-            .filter(|usd| usd.is_finite() && *usd > 0.0)
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+        && (snapshot.reported_usd_final || usd > 0.0)
     {
-        return UsageCostResult {
-            amount_usd: usd,
-            priced_requests: 1,
-            reported_usd: true,
-            ..Default::default()
-        };
+        return reported_live_usd(usd, snapshot.reported_usd_final);
     }
     total
+}
+
+fn estimate_live_opencode_cost(snapshot: &crate::acp::live_usage::LiveUsage) -> UsageCostResult {
+    let Some(usd) = snapshot
+        .reported_usd
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)
+    else {
+        return UsageCostResult::default();
+    };
+    if snapshot.reported_usd_final {
+        reported_live_usd(usd, true)
+    } else if usd > 0.0 {
+        reported_live_usd(usd, false)
+    } else {
+        // A provisional zero is not a known charge.
+        UsageCostResult::default()
+    }
+}
+
+fn reported_live_usd(usd: f64, confirmed_final: bool) -> UsageCostResult {
+    UsageCostResult {
+        amount_usd: usd,
+        priced_requests: 1,
+        reported_usd: true,
+        reported_usd_partial: !confirmed_final,
+        ..Default::default()
+    }
 }
 
 pub(in crate::tui) fn estimate_step_cost_text(step: &StepTaskMetadata) -> Option<String> {
@@ -1066,21 +1098,46 @@ fn estimate_cost_result(
                     period,
                 ));
             }
-            if (subtotal.amount().is_none() || subtotal.is_partial())
-                && let Some(usd) = turn
-                    .iter()
-                    .find_map(|r| r.reported_turn_usd.as_ref()?.as_f64())
-                && usd.is_finite()
-                && usd >= 0.0
-            {
-                subtotal = UsageCostResult {
-                    amount_usd: usd,
-                    priced_requests: 1,
-                    reported_usd: true,
-                    ..Default::default()
-                };
+            if subtotal.amount().is_none() || subtotal.is_partial() {
+                let exact = turn.iter().find_map(|r| {
+                    r.reported_turn_usd
+                        .as_ref()?
+                        .as_f64()
+                        .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                });
+                let partial = turn.iter().find_map(|r| {
+                    r.reported_turn_usd_partial
+                        .as_ref()?
+                        .as_f64()
+                        .filter(|usd| usd.is_finite() && *usd > 0.0)
+                });
+                if let Some(usd) = exact {
+                    subtotal = UsageCostResult {
+                        amount_usd: usd,
+                        priced_requests: 1,
+                        reported_usd: true,
+                        ..Default::default()
+                    };
+                } else if let Some(usd) = partial {
+                    subtotal = UsageCostResult {
+                        amount_usd: usd,
+                        priced_requests: 1,
+                        reported_usd: true,
+                        reported_usd_partial: true,
+                        ..Default::default()
+                    };
+                }
+            }
+            let unknown_turn = subtotal.amount().is_none();
+            if unknown_turn {
+                // Unknown work contributes a lower-bound marker to a known
+                // total, not an approximation of the known provider amount.
+                subtotal.incomplete_reasons.clear();
             }
             total.merge(subtotal);
+            if unknown_turn {
+                total.missing_token_counts = true;
+            }
         }
         if token_usage_present(usage) {
             if token_usage_exceeds(represented_usage, usage) {
@@ -1109,13 +1166,17 @@ fn estimate_cost_result(
     if !token_usage_present(usage) {
         return None;
     }
-    Some(estimate_request_cost(
+    let mut result = estimate_request_cost(
         &aggregate_fallback_record(usage),
         provider,
         model,
         service_tier,
         period,
-    ))
+    );
+    if provider == Provider::OpenCode && result.amount().is_none() {
+        result.incomplete_reasons.clear();
+    }
+    Some(result)
 }
 
 fn aggregate_fallback_record(usage: StepUsageMetrics) -> RequestUsageRecord {
@@ -1690,7 +1751,10 @@ mod tests {
         let partial = price(&segment, None);
         assert_cost(partial.amount(), 0.033);
         assert_eq!(partial.text().as_deref(), Some("≈$0.03+"));
-        assert_eq!(price(&segment, Some(0.02)).text().as_deref(), Some("$0.02"));
+        assert_eq!(
+            price(&segment, Some(0.02)).text().as_deref(),
+            Some("$0.02+")
+        );
         segment.input_tokens = Some(40_000);
         assert!(price(&segment, Some(0.02)).reported_usd);
         segment.cache_write_input_tokens = Some(0);
@@ -1707,7 +1771,10 @@ mod tests {
         segment.model = Some("Orchestrator".into());
         segment.input_tokens = None;
         assert_eq!(price(&segment, Some(0.0)).amount(), None);
-        assert_eq!(price(&segment, Some(0.04)).text().as_deref(), Some("$0.04"));
+        assert_eq!(
+            price(&segment, Some(0.04)).text().as_deref(),
+            Some("$0.04+")
+        );
         segment.model_id = Some("gemini-4-neon".into());
         segment.input_chars = 1;
         assert_eq!(price(&segment, None).text().as_deref(), Some("≈<$0.01"));
@@ -1782,7 +1849,7 @@ mod tests {
         };
         assert_eq!(price(&snapshot), "\u{2248}$0.32+");
         snapshot.reported_usd = Some(0.01);
-        assert_eq!(price(&snapshot), "$0.01");
+        assert_eq!(price(&snapshot), "$0.01+");
     }
 
     #[test]
@@ -2921,5 +2988,138 @@ mod tests {
         assert_eq!(live.tokens.input.compact_text(), "≈40.0k");
         assert_eq!(live.tokens.output.compact_text(), "≈10.0k");
         assert_eq!(live.tokens.cached.compact_text(), "—");
+    }
+
+    #[test]
+    fn opencode_live_cost_ignores_antigravity_names_and_keeps_provider_semantics() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+        let snapshot = |reported_usd, reported_usd_final| LiveUsage {
+            provider: AcpProvider::OpenCode,
+            prompts: [(
+                1,
+                vec![LiveSegment {
+                    model: Some("Gemini 4 Neon".into()),
+                    input_chars: 160_000,
+                    output_chars: 40_000,
+                    ..Default::default()
+                }],
+            )]
+            .into(),
+            reported_usd,
+            reported_usd_final,
+            ..Default::default()
+        };
+        let unknown = estimate_live_acp_cost(&snapshot(None, false), PricingPeriod::Verified);
+        assert_eq!(unknown.amount(), None);
+        assert_eq!(unknown.text(), None);
+        let provisional_zero =
+            estimate_live_acp_cost(&snapshot(Some(0.0), false), PricingPeriod::Verified);
+        assert_eq!(provisional_zero.amount(), None);
+        let partial = estimate_live_acp_cost(&snapshot(Some(0.03), false), PricingPeriod::Verified);
+        assert_eq!(partial.text().as_deref(), Some("$0.03+"));
+        assert!(partial.reported_usd && partial.reported_usd_partial);
+        assert!(
+            partial
+                .price_sources()
+                .iter()
+                .any(|source| source.contains("partial lower bound"))
+        );
+        let exact = estimate_live_acp_cost(&snapshot(Some(0.03), true), PricingPeriod::Verified);
+        assert_eq!(exact.text().as_deref(), Some("$0.03"));
+        assert!(exact.reported_usd && !exact.reported_usd_partial);
+        assert_eq!(
+            estimate_live_acp_cost(&snapshot(Some(0.0), true), PricingPeriod::Verified)
+                .text()
+                .as_deref(),
+            Some("$0.00")
+        );
+    }
+
+    #[test]
+    fn provider_reported_partial_records_use_plus_and_reject_mixed_finality() {
+        let mut record = RequestUsageRecord {
+            provider: Some("opencode".into()),
+            model: Some("opencode/deepseek-v4.1-flash-free".into()),
+            input_tokens: 10,
+            output_tokens: 4,
+            ..Default::default()
+        };
+        record.reported_turn_usd_partial = serde_json::Number::from_f64(0.03);
+        let price = estimate_cost_result(
+            aggregate_request_usage(std::slice::from_ref(&record)),
+            std::slice::from_ref(&record),
+            Provider::OpenCode,
+            Some("opencode/deepseek-v4.1-flash-free"),
+            None,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_eq!(price.text().as_deref(), Some("$0.03+"));
+        assert!(price.reported_usd_partial);
+        assert!(price.price_sources().iter().any(|s| s.contains("partial")));
+
+        let mut mixed = record.clone();
+        mixed.reported_turn_usd = serde_json::Number::from_f64(0.03);
+        assert!(serde_json::to_value(&mixed).is_err());
+        let value = serde_json::json!({
+            "provider": "opencode",
+            "reported_turn_usd": 0.03,
+            "reported_turn_usd_partial": 0.02,
+        });
+        assert!(serde_json::from_value::<RequestUsageRecord>(value).is_err());
+        let legacy: RequestUsageRecord = serde_json::from_value(serde_json::json!({
+            "provider": "opencode",
+            "reported_turn_usd": 0.03,
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.reported_turn_usd.as_ref().and_then(|n| n.as_f64()),
+            Some(0.03)
+        );
+        assert!(legacy.reported_turn_usd_partial.is_none());
+    }
+
+    #[test]
+    fn opencode_unknown_work_turns_known_amount_into_partial_summary() {
+        let exact = RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("known".into()),
+            input_tokens: 10,
+            output_tokens: 4,
+            reported_turn_usd: serde_json::Number::from_f64(0.20),
+            ..Default::default()
+        };
+        let unknown = RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("unknown".into()),
+            incomplete_reasons: vec![
+                "request_boundaries_unknown".into(),
+                "input_tokens_missing".into(),
+                "output_tokens_missing".into(),
+            ],
+            ..Default::default()
+        };
+        let price = |records: &[RequestUsageRecord]| {
+            estimate_cost_result(
+                aggregate_request_usage(records),
+                records,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            price(std::slice::from_ref(&exact)).text().as_deref(),
+            Some("$0.20")
+        );
+        assert_eq!(price(std::slice::from_ref(&unknown)).text(), None);
+        let mixed = price(&[exact, unknown]);
+        assert_eq!(mixed.text().as_deref(), Some("$0.20+"));
+        assert!(!mixed.is_incomplete());
     }
 }

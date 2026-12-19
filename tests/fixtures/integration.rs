@@ -356,11 +356,14 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-opencode","update":u}})
         );
     };
-    let finish = |state: &mut Value, text: String| {
+    let finish = |state: &mut Value, text: String, trailing: &mut Option<Value>| {
         let total = state["cost"].as_f64().unwrap_or(0.0) + 0.20;
         state["cost"] = json!(total);
         save_state(state);
-        update(json!({
+        update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+        );
+        *trailing = Some(json!({
             "sessionUpdate":"usage_update",
             "used":420,
             "size":1000,
@@ -373,9 +376,6 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
             },
             "cost":{"currency":"USD","amount":total}
         }));
-        update(
-            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
-        );
         json!({"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}})
     };
     let lines = std::io::stdin().lock().lines();
@@ -383,6 +383,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
         let message: Value = serde_json::from_str(&line?)?;
         let mut id = message["id"].clone();
         let method = message["method"].as_str();
+        let mut trailing_usage = None;
         let result = match method {
             Some("initialize") => json!({
                 "protocolVersion":1,
@@ -480,7 +481,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                     continue;
                 }
                 let output = opencode_response_text(prompt, schema.as_deref())?;
-                finish(&mut state, output)
+                finish(&mut state, output, &mut trailing_usage)
             }
             Some("_session/steering") => {
                 let Some((prompt_id, WaitingFor::Steering(pending_prompt, pending_schema))) =
@@ -527,7 +528,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                 let output = opencode_response_text(pending_prompt, pending_schema.as_deref())?;
                 id = prompt_id.clone();
                 pending = None;
-                finish(&mut state, output)
+                finish(&mut state, output, &mut trailing_usage)
             }
             Some("session/cancel") => {
                 let Some((prompt_id, _)) = pending.take() else {
@@ -541,7 +542,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                     bail!("missing permission scenario");
                 };
                 id = prompt_id;
-                finish(&mut state, scenario.answer(&message)?)
+                finish(&mut state, scenario.answer(&message)?, &mut trailing_usage)
             }
             None if id == "plan-question" => {
                 let Some((prompt_id, WaitingFor::PlanAnswer)) = pending.take() else {
@@ -556,12 +557,26 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                 finish(
                     &mut state,
                     format!("<forgra_plan>Plan for {file}</forgra_plan>"),
+                    &mut trailing_usage,
                 )
             }
             _ => continue,
         };
         println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
         std::io::stdout().flush()?;
+        if let Some(update_value) = trailing_usage.take()
+            && env::var_os("FORGRA_FAKE_OPENCODE_NO_USAGE").is_none()
+        {
+            let delay = env::var("FORGRA_FAKE_OPENCODE_USAGE_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            update(update_value);
+            std::io::stdout().flush()?;
+        }
     }
     Ok(())
 }

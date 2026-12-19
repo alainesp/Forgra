@@ -220,6 +220,7 @@ pub(crate) async fn fork(
             session_id: new.into(),
             completed_compaction_ids: Default::default(),
             last_session_usd: None,
+            opencode_context: None,
             cwd: root.into(),
             config: result["configOptions"].clone(),
             commands: Value::Null,

@@ -25,13 +25,24 @@ pub(crate) struct LiveRegistration {
 }
 
 impl LiveUsageStore {
+    #[allow(dead_code)]
     pub fn register(
         &self,
         key: InvocationKey,
         requested_model: Option<String>,
     ) -> LiveRegistration {
+        self.register_with_provider(key, super::provider::Provider::default(), requested_model)
+    }
+
+    pub fn register_with_provider(
+        &self,
+        key: InvocationKey,
+        provider: super::provider::Provider,
+        requested_model: Option<String>,
+    ) -> LiveRegistration {
         let handle = LiveUsageHandle(Arc::new(Mutex::new(LiveUsage {
             requested_model,
+            provider,
             ..Default::default()
         })));
         self.0.lock().unwrap().insert(key.clone(), handle.clone());
@@ -88,8 +99,10 @@ impl LiveUsageHandle {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveUsage {
     pub requested_model: Option<String>,
+    pub provider: super::provider::Provider,
     pub prompts: BTreeMap<u64, Vec<LiveSegment>>,
     pub reported_usd: Option<f64>,
+    pub reported_usd_final: bool,
 }
 
 #[derive(Debug, Clone, Default)]

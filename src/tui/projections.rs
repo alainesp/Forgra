@@ -229,6 +229,7 @@ pub(in crate::tui) struct DashboardStepProjection {
 #[derive(Debug, Clone)]
 struct DashboardInvocationCost {
     running_acp: bool,
+    finalized: bool,
     cost: Option<UsageCostResult>,
 }
 
@@ -251,7 +252,9 @@ impl TranscriptUsage {
             }
         }
         if task_cost::token_usage_present(usage)
-            || records.iter().any(|r| r.reported_turn_usd.is_some())
+            || records
+                .iter()
+                .any(|r| r.reported_turn_usd.is_some() || r.reported_turn_usd_partial.is_some())
         {
             self.tokens.saturating_add_assign(usage);
             self.cost.merge_invocation(cost);
@@ -742,7 +745,9 @@ fn load_dashboard_task_projection(
                 execution: execution.sequence,
                 invocation: invocation.invocation_index,
             };
-            let running_acp = invocation.harness.real_kind() == HarnessKind::Antigravity
+            let running_acp = invocation.harness.is_acp()
+                && invocation.status == crate::artifacts::HarnessInvocationStatus::Running;
+            let running_antigravity = invocation.harness.real_kind() == HarnessKind::Antigravity
                 && invocation.status == crate::artifacts::HarnessInvocationStatus::Running;
             let confirmed = if invocation.harness.real_kind() == HarnessKind::OpenCode {
                 QuotaModel::confirmed_opencode_usage(&invocation.request_usage)
@@ -758,7 +763,7 @@ fn load_dashboard_task_projection(
             if invocation.step_id == execution.step_id {
                 projection.step_quota_models.remove(&execution.step_id);
                 projection.live_quota_keys.remove(&execution.step_id);
-                if running_acp {
+                if running_antigravity {
                     projection
                         .live_quota_keys
                         .insert(execution.step_id.clone(), key.clone());
@@ -813,8 +818,18 @@ fn load_dashboard_task_projection(
             );
             step.cost.add_invocation(cost.as_ref());
             if active {
-                step.invocations
-                    .insert(key, DashboardInvocationCost { running_acp, cost });
+                let finalized = invocation
+                    .request_usage
+                    .iter()
+                    .any(|record| record.reported_turn_usd.is_some());
+                step.invocations.insert(
+                    key,
+                    DashboardInvocationCost {
+                        running_acp,
+                        finalized,
+                        cost,
+                    },
+                );
             }
             step.context_window_compactions = step
                 .context_window_compactions
@@ -1002,7 +1017,10 @@ impl TuiApp {
             // A runner registration can fill that gap, but cannot override a
             // terminal audit or move an estimate across attempts.
             if step.active_execution != Some(key.execution)
-                || step.invocations.get(key).is_some_and(|i| !i.running_acp)
+                || step
+                    .invocations
+                    .get(key)
+                    .is_some_and(|i| !i.running_acp || i.finalized)
             {
                 continue;
             }
@@ -1014,6 +1032,7 @@ impl TuiApp {
                     let mut total = step.explanations.clone();
                     for (audited, invocation) in &step.invocations {
                         if !invocation.running_acp
+                            || invocation.finalized
                             || audited.execution != key.execution
                             || !snapshots.contains_key(audited)
                         {

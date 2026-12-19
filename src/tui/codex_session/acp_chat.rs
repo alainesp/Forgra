@@ -678,6 +678,15 @@ impl TuiApp {
             (thread, None, None)
         } else {
             let state = read_json::<Session>(session_file(&self.state_dir, record.id));
+            let mut state = state;
+            if let Ok(session) = &mut state
+                && session.opencode_context.is_some()
+                && !session.opencode_context_matches_current_model()
+            {
+                session.opencode_context = None;
+                let _ =
+                    crate::artifacts::write_json(session_file(&self.state_dir, record.id), session);
+            }
             let acp_settings = state.as_ref().ok().cloned();
             let (thread_id, reopen_error) = match state {
                 Ok(s) => (Some(s.session_id), None),
@@ -707,6 +716,14 @@ impl TuiApp {
             None,
         );
         tab.acp_settings = acp_settings;
+        if record.harness == InteractiveHarness::OpenCode
+            && let Some(context) = tab
+                .acp_settings
+                .as_ref()
+                .and_then(Session::opencode_progress_context)
+        {
+            tab.progress.context = Some(context);
+        }
         tab.thread_id = thread_id;
         tab.turn_generation = record
             .turns

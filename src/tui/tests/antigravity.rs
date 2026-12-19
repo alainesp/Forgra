@@ -726,6 +726,7 @@ fn antigravity_model_chat(root: Utf8PathBuf) -> CodexSessionTab {
         provider: Some(HarnessKind::Antigravity),
         completed_compaction_ids: Default::default(),
         last_session_usd: None,
+        opencode_context: None,
         cwd: root,
         session_id: "s".into(),
         config: json!([

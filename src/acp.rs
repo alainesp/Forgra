@@ -41,6 +41,16 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenCodeContext {
+    pub used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u64>,
+    /// Provider-qualified model selection that produced this reading.
+    pub model_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Session {
@@ -51,6 +61,8 @@ pub(crate) struct Session {
     pub completed_compaction_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_context: Option<OpenCodeContext>,
     pub cwd: Utf8PathBuf,
     #[serde(default)]
     pub config: Value,
@@ -179,6 +191,53 @@ impl Session {
         let id = self.current_value(category)?;
         let label = self.option_label(category, id).unwrap_or(id);
         Some((id, label))
+    }
+
+    pub(crate) fn opencode_model_id_for_report(&self, reported: &str) -> Option<String> {
+        let option = self.config_option("model");
+        if let Some(option) = option {
+            let choices = select_options(option);
+            if let Some(value) = choices.iter().find_map(|choice| {
+                (choice["value"].as_str() == Some(reported))
+                    .then(|| choice["value"].as_str())
+                    .flatten()
+            }) {
+                return Some(value.to_owned());
+            }
+            let names: BTreeSet<&str> = choices
+                .iter()
+                .filter(|choice| choice["name"].as_str() == Some(reported))
+                .filter_map(|choice| choice["value"].as_str())
+                .collect();
+            if names.len() == 1 {
+                return names.into_iter().next().map(str::to_owned);
+            }
+        }
+        reported.contains('/').then(|| reported.to_owned())
+    }
+
+    pub(crate) fn opencode_context_matches_current_model(&self) -> bool {
+        if self.provider() != Provider::OpenCode {
+            return false;
+        }
+        let Some(context) = &self.opencode_context else {
+            return false;
+        };
+        let Some(current) = self.current_value("model") else {
+            return false;
+        };
+        context.model_id == current
+    }
+
+    pub(crate) fn opencode_progress_context(&self) -> Option<crate::agent_progress::Context> {
+        if !self.opencode_context_matches_current_model() {
+            return None;
+        }
+        let context = self.opencode_context.as_ref()?;
+        Some(crate::agent_progress::Context {
+            used: context.used,
+            capacity: context.capacity,
+        })
     }
 
     pub(crate) fn current_model_selection(&self) -> (Option<String>, Option<String>) {
@@ -530,6 +589,8 @@ struct SetupUpdates {
     config: Option<Value>,
     modes: Vec<modes::ModeUpdate>,
     usd: Option<f64>,
+    context: Option<(u64, Option<u64>, Option<String>)>,
+    clear_context: bool,
 }
 
 fn completed_compaction_id(update: &Value) -> Option<&str> {
@@ -541,14 +602,62 @@ fn completed_compaction_id(update: &Value) -> Option<&str> {
         .filter(|id| !id.trim().is_empty())
 }
 
+fn usage_context_values(update: &Value) -> Option<(u64, Option<u64>)> {
+    let used = update["used"].as_u64()?;
+    let capacity = match &update["size"] {
+        Value::Null => None,
+        size => Some(size.as_u64()?).filter(|capacity| *capacity > 0),
+    };
+    Some((used, capacity))
+}
+
+fn reported_model(update: &Value) -> Option<&str> {
+    update["usage"]["model"]
+        .as_str()
+        .filter(|model| !model.is_empty())
+}
+
+fn opencode_context_snapshot(session: &Session, update: &Value) -> Option<OpenCodeContext> {
+    let (used, capacity) = usage_context_values(update)?;
+    let model_id = match reported_model(update) {
+        Some(model) => session.opencode_model_id_for_report(model)?,
+        None => session.current_value("model").map(str::to_owned)?,
+    };
+    Some(OpenCodeContext {
+        used,
+        capacity,
+        model_id,
+    })
+}
+
+fn raw_context_snapshot(
+    session: &Session,
+    raw: (u64, Option<u64>, Option<String>),
+) -> Option<OpenCodeContext> {
+    let (used, capacity, reported) = raw;
+    let model_id = match reported.as_deref() {
+        Some(model) => session.opencode_model_id_for_report(model)?,
+        None => session.current_value("model").map(str::to_owned)?,
+    };
+    Some(OpenCodeContext {
+        used,
+        capacity,
+        model_id,
+    })
+}
+
 impl SetupUpdates {
-    fn observe(&mut self, method: &str, params: &Value) {
+    fn observe(&mut self, provider: Provider, method: &str, params: &Value) {
         let update = &params["update"];
         if update["_meta"].get("opencode/child-session").is_some() {
             return;
         }
         if let Some(id) = completed_compaction_id(update) {
             self.completed_compaction_ids.insert(id.to_owned());
+            if method != "session/load" {
+                self.context = None;
+                self.clear_context = true;
+            }
             return;
         }
         match update["sessionUpdate"].as_str() {
@@ -574,19 +683,28 @@ impl SetupUpdates {
                 if let Some(total) = session_usd(update) {
                     self.usd = Some(total);
                 }
+                if provider == Provider::OpenCode
+                    && update["sessionUpdate"] == "usage_update"
+                    && let Some((used, capacity)) = usage_context_values(update)
+                {
+                    self.context =
+                        Some((used, capacity, reported_model(update).map(str::to_owned)));
+                }
             }
         }
     }
 
     fn apply(self, session: &mut Session, reply: &Value) -> bool {
+        let previous_model = session.current_value("model").map(str::to_owned);
         let config = reply
             .get("configOptions")
             .filter(|v| v.is_array())
             .cloned()
             .or(self.config);
-        let changed = config.is_some()
+        let mut changed = config.is_some()
             || self.commands.is_some()
             || self.usd.is_some()
+            || self.context.is_some()
             || !self.completed_compaction_ids.is_empty();
         session
             .completed_compaction_ids
@@ -596,6 +714,31 @@ impl SetupUpdates {
         }
         if let Some(commands) = self.commands {
             session.commands = commands;
+        }
+        if session.provider() == Provider::OpenCode {
+            if self.clear_context && session.opencode_context.take().is_some() {
+                changed = true;
+            }
+            let next_model = session.current_value("model").map(str::to_owned);
+            if previous_model.is_some()
+                && next_model != previous_model
+                && session
+                    .opencode_context
+                    .as_ref()
+                    .is_some_and(|context| next_model.as_deref() != Some(context.model_id.as_str()))
+                && session.opencode_context.take().is_some()
+            {
+                changed = true;
+            }
+            if let Some(raw) = self.context
+                && let Some(snapshot) = raw_context_snapshot(session, raw)
+                && session.opencode_context.as_ref() != Some(&snapshot)
+            {
+                session.opencode_context = Some(snapshot);
+                changed = true;
+            }
+        } else if session.opencode_context.take().is_some() {
+            changed = true;
         }
         if self.usd.is_some() {
             session.last_session_usd = self.usd;
@@ -709,6 +852,7 @@ impl Connection {
 
 const OPENCODE_EFFORT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const OPENCODE_SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+const OPENCODE_SETTLEMENT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default)]
 pub(crate) struct OpenCodeEffortDiscovery {
@@ -1078,10 +1222,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 } else if msg["method"] == "session/update"
                     && let Some(id) = msg["params"]["sessionId"].as_str()
                 {
-                    self.setup
-                        .entry(id.to_owned())
-                        .or_default()
-                        .observe(method, &msg["params"]);
+                    self.setup.entry(id.to_owned()).or_default().observe(
+                        self.provider,
+                        method,
+                        &msg["params"],
+                    );
                 }
             }
         })
@@ -1333,6 +1478,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let mut session = Session {
             provider: Some(provider.harness_kind()),
             last_session_usd: prior.as_ref().map_or(Some(0.0), |s| s.last_session_usd),
+            opencode_context: prior
+                .as_ref()
+                .filter(|_| provider == Provider::OpenCode)
+                .and_then(|s| s.opencode_context.clone()),
             completed_compaction_ids: prior
                 .as_mut()
                 .map(|s| std::mem::take(&mut s.completed_compaction_ids))
@@ -1341,15 +1490,29 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             cwd: turn.cwd.to_owned(),
             images: Some(images),
             commands: Value::Null,
-            config: Value::Null,
+            config: if provider == Provider::OpenCode {
+                prior
+                    .as_ref()
+                    .map(|session| session.config.clone())
+                    .filter(|config| !config.is_null())
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
             writable_agent: prior.as_ref().and_then(|s| s.writable_agent.clone()),
         };
-        opening.apply(&mut session, &config);
+        let mut config_changed = opening.apply(&mut session, &config);
+        if provider != Provider::OpenCode
+            && prior
+                .as_ref()
+                .is_some_and(|session| session.opencode_context.is_some())
+        {
+            config_changed = true;
+        }
         // Retain the recovery file immediately, but publish only the configured session.
         if new_session && let Some(path) = turn.session_file {
             write_json(path, &session)?;
         }
-        let mut config_changed = false;
         if provider != Provider::OpenCode {
             let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
             let saved_effort = prior
@@ -1437,7 +1600,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     && message["params"]["sessionId"] == session.session_id
                 {
                     let mut updates = SetupUpdates::default();
-                    updates.observe("session/resume", &message["params"]);
+                    updates.observe(provider, "session/resume", &message["params"]);
                     mode_updates.append(&mut updates.modes);
                     config_changed |= updates.apply(&mut session, &Value::Null);
                 }
@@ -1469,6 +1632,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 session.current_value("mode") == Some(approval.provider_setting.as_str()),
                 "OpenCode changed its primary agent during model configuration"
             );
+            if session.opencode_context.is_some()
+                && !session.opencode_context_matches_current_model()
+            {
+                session.opencode_context = None;
+                config_changed = true;
+            }
         }
         host.approval(&approval)?;
         if provider == Provider::OpenCode && !turn.read_only {
@@ -1690,6 +1859,41 @@ fn current_prompt_update(update: &Value, outstanding: &BTreeMap<u64, PromptKind>
             .is_none_or(|id| id.as_u64().is_some_and(|id| outstanding.contains_key(&id)))
 }
 
+fn record_opencode_context(
+    session: &mut Session,
+    update: &Value,
+) -> Option<(bool, crate::agent_progress::Context)> {
+    if session.provider() != Provider::OpenCode {
+        return None;
+    }
+    let snapshot = opencode_context_snapshot(session, update)?;
+    let context = crate::agent_progress::Context {
+        used: snapshot.used,
+        capacity: snapshot.capacity,
+    };
+    let changed = session.opencode_context.as_ref() != Some(&snapshot);
+    if changed {
+        session.opencode_context = Some(snapshot);
+    }
+    Some((changed, context))
+}
+
+fn is_opencode_activity(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some(
+            "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "config_option_update"
+                | "current_mode_update"
+                | "plan"
+                | "compaction_update"
+        )
+    )
+}
+
 async fn handle_compaction(
     message: &Value,
     outstanding: &BTreeMap<u64, PromptKind>,
@@ -1730,6 +1934,7 @@ async fn handle_compaction(
     let item_id = format!("acp:{}", json!([session.session_id, id]));
     host.event(TranscriptEvent::context_compaction().with_item_id(Some(item_id)))?;
     usage.record_compaction();
+    session.opencode_context = None;
     usage.publish(result, turn, session, host).await?;
     session.completed_compaction_ids.insert(id.to_owned());
     save_session(turn, host, session)
@@ -1743,6 +1948,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     opened: Option<(Session, bool, Resolution)>,
 ) -> Result<Outcome> {
     let provider = client.provider;
+    let open_code = provider == Provider::OpenCode;
     let token = turn.cancellation.clone();
     let (mut session, image_cap, approval) = tokio::select! {
         biased;
@@ -1810,14 +2016,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut launches = BTreeSet::new();
     let mut assistant_message = None::<String>;
     host.progress(crate::agent_progress::Update::Reset);
-    let mut progress_model = session
-        .model_label(turn.options.model.as_deref())
-        .map(str::to_owned);
+    if open_code && let Some(context) = session.opencode_progress_context() {
+        host.progress(crate::agent_progress::Update::Context(Some(context)));
+    }
+    let mut progress_model = if open_code {
+        session.current_value("model").map(str::to_owned)
+    } else {
+        session
+            .model_label(turn.options.model.as_deref())
+            .map(str::to_owned)
+    };
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut steers = BTreeMap::new();
     let mut steering_requests = BTreeMap::new();
     let mut idle_recoveries = 0;
-    let open_code = provider == Provider::OpenCode;
     let idle_timeout = if open_code {
         Some(Duration::from_secs(600))
     } else {
@@ -1829,6 +2041,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut next_tick = tokio::time::Instant::now();
     let mut child_tools = BTreeMap::new();
     let mut last_activity = tokio::time::Instant::now();
+    let mut settlement_deadline: Option<tokio::time::Instant> = None;
+    let mut settlement_done = false;
     loop {
         // Once the last RPC completes, late submissions belong to the TUI queue.
         let finished = outstanding_prompts.is_empty()
@@ -1836,9 +2050,18 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             && pending.is_none()
             && dialogs.is_empty();
         if finished {
+            if open_code && !settlement_done && settlement_deadline.is_none() {
+                if usage.has_terminal_report() {
+                    settlement_done = true;
+                } else {
+                    settlement_deadline =
+                        Some(tokio::time::Instant::now() + OPENCODE_SETTLEMENT_TIMEOUT);
+                }
+            }
             flush_agent_text(host, pending_text)?;
             result.usage.tool_calls = calls.len() as u64;
         }
+        let settling = settlement_deadline.is_some();
         if pending.is_none()
             && let Some(dialog) = dialogs.pop_front()
         {
@@ -1853,14 +2076,28 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         let event = tokio::select! {
             biased;
             _=token.cancelled()=>TurnEvent::Cancel,
-            action = host.finish_prompt(&mut result.text), if finished => match action? {
-                PromptAction::Complete => return Ok(result),
+            action = host.finish_prompt(&mut result.text), if finished && !settling => match action? {
+                PromptAction::Complete => {
+                    usage.mark_completed();
+                    usage.publish(&mut result, &turn, &mut session, host).await?;
+                    return Ok(result);
+                }
                 PromptAction::Pause(question) => {
+                    usage.mark_completed();
+                    usage.publish(&mut result, &turn, &mut session, host).await?;
                     result.question = Some(question);
                     return Ok(result);
                 }
                 PromptAction::Continue(input, progress) => {
+                    let reset = matches!(progress, crate::agent_progress::Update::Reset);
                     host.progress(progress);
+                    if open_code && reset
+                        && let Some(context) = session.opencode_progress_context()
+                    {
+                        host.progress(crate::agent_progress::Update::Context(Some(context)));
+                    }
+                    settlement_done = false;
+                    settlement_deadline = None;
                     result.text.clear();
                     assistant_message = None;
                     TurnEvent::Prompt(PromptKind::Primary, input,None)
@@ -1918,7 +2155,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 idle_recoveries += 1;
                 TurnEvent::Prompt(PromptKind::Recovery, continuation,None)
             },
-            msg=client.read(), if !finished => TurnEvent::Message(msg?),
+            _=async { tokio::time::sleep_until(settlement_deadline.unwrap()).await }, if settling => {
+                settlement_deadline = None;
+                settlement_done = true;
+                continue;
+            }
+            msg=client.read(), if !finished || settling => TurnEvent::Message(msg?),
         };
         last_activity = tokio::time::Instant::now();
         if warned {
@@ -1927,6 +2169,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         warned = false;
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
+                settlement_done = false;
+                settlement_deadline = None;
                 if kind == PromptKind::Primary {
                     launches.clear();
                 }
@@ -2021,11 +2265,55 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
             }
             TurnEvent::Message(mut msg) => {
+                if settling {
+                    if open_code
+                        && msg["method"] == "session/update"
+                        && msg["params"]["sessionId"] == session.session_id
+                    {
+                        let update = &msg["params"]["update"];
+                        if update["_meta"].get("opencode/child-session").is_some() {
+                            continue;
+                        }
+                        if update["sessionUpdate"] == "usage_update" {
+                            if !usage.is_current_turn_update(update, &outstanding_prompts, true) {
+                                continue;
+                            }
+                            let context = record_opencode_context(&mut session, update);
+                            let context_changed =
+                                context.as_ref().is_some_and(|(changed, _)| *changed);
+                            let context_value = context.map(|(_, value)| value);
+                            if context_changed {
+                                save_session(&turn, host, &session)?;
+                            }
+                            let terminal = usage.observe_settlement_usage(update, &session);
+                            usage
+                                .publish(&mut result, &turn, &mut session, host)
+                                .await?;
+                            if let Some(context) = context_value {
+                                host.progress(crate::agent_progress::Update::Context(Some(
+                                    context,
+                                )));
+                            }
+                            if terminal {
+                                settlement_deadline = None;
+                                settlement_done = true;
+                            }
+                        } else if is_opencode_activity(update) {
+                            usage.note_activity();
+                        }
+                    } else if msg.get("method").is_some() && msg.get("id").is_some() {
+                        client.unsupported(&msg["id"]).await?;
+                    }
+                    continue;
+                }
                 if open_code && msg["method"] == "session/update" {
                     if msg["params"]["sessionId"] != session.session_id {
                         continue;
                     }
                     let update = &msg["params"]["update"];
+                    if is_opencode_activity(update) {
+                        usage.note_activity();
+                    }
                     if opencode::child_update(host, &mut child_tools, update)? {
                         continue;
                     }
@@ -2211,11 +2499,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             && let Some(model) =
                                 u["usage"]["model"].as_str().filter(|s| !s.is_empty())
                         {
-                            let label = session.option_label("model", model).unwrap_or(model);
-                            if progress_model.as_deref().is_some_and(|old| old != label) {
-                                host.progress(crate::agent_progress::Update::Context(None));
+                            if open_code {
+                                if let Some(identity) = session.opencode_model_id_for_report(model)
+                                    && progress_model.as_deref() != Some(identity.as_str())
+                                {
+                                    host.progress(crate::agent_progress::Update::Context(None));
+                                    progress_model = Some(identity);
+                                }
+                            } else {
+                                let label = session.option_label("model", model).unwrap_or(model);
+                                if progress_model.as_deref().is_some_and(|old| old != label) {
+                                    host.progress(crate::agent_progress::Update::Context(None));
+                                }
+                                progress_model = Some(label.to_owned());
                             }
-                            progress_model = Some(label.to_owned());
                         }
                         if let Some(update) = crate::agent_progress::acp(u) {
                             host.progress(update);
@@ -2269,17 +2566,53 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             }
                         }
                         Some("usage_update") => {
+                            let mut context_changed = false;
+                            let mut context_value = None;
+                            if open_code
+                                && usage.is_current_turn_update(u, &outstanding_prompts, false)
+                                && let Some((changed, context)) =
+                                    record_opencode_context(&mut session, u)
+                            {
+                                context_changed = changed;
+                                context_value = Some(context);
+                            }
+                            if context_changed {
+                                save_session(&turn, host, &session)?;
+                            }
                             usage
                                 .publish(&mut result, &turn, &mut session, host)
                                 .await?;
+                            if !current && let Some(context) = context_value {
+                                host.progress(crate::agent_progress::Update::Context(Some(
+                                    context,
+                                )));
+                            }
                         }
                         Some("available_commands_update") => {
                             session.commands = u["availableCommands"].clone();
                             save_session(&turn, host, &session)?;
                         }
                         Some("config_option_update") => {
+                            let previous_model_id =
+                                session.current_value("model").map(str::to_owned);
                             session.config = u["configOptions"].clone();
-                            if current
+                            if open_code {
+                                let next_model_id =
+                                    session.current_value("model").map(str::to_owned);
+                                if next_model_id != previous_model_id {
+                                    let removed =
+                                        session.opencode_context.as_ref().is_some_and(|context| {
+                                            next_model_id.as_deref()
+                                                != Some(context.model_id.as_str())
+                                        }) && session.opencode_context.take().is_some();
+                                    if progress_model.as_deref() != next_model_id.as_deref()
+                                        || removed
+                                    {
+                                        progress_model = next_model_id;
+                                        host.progress(crate::agent_progress::Update::Context(None));
+                                    }
+                                }
+                            } else if current
                                 && let Some(model) = session.model_label(None)
                                 && progress_model.as_deref() != Some(model)
                             {

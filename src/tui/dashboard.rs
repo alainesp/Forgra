@@ -1654,6 +1654,15 @@ impl TuiApp {
     ) -> DashboardCard {
         let running = record.status.is_running();
         let done = record.status == InteractiveSessionStatus::Completed;
+        let progress = self.session_progress(record.id);
+        let mut aggregate_metadata = DashboardAggregateMetadata::from_parts(vec![
+            DashboardAggregateMetadataPart::muted(interactive_session_elapsed_text(record, now)),
+            DashboardAggregateMetadataPart::muted(interactive_session_cost_summary(record).text()),
+        ])
+        .with_progress(progress);
+        if !running {
+            aggregate_metadata.context = None;
+        }
         DashboardCard {
             selection: TaskCardSelection::Session(record.id),
             section: if done {
@@ -1673,15 +1682,7 @@ impl TuiApp {
             task_id: Some(record.id),
             action_selection: TaskCardSelection::Session(record.id),
             queued_active_fallback: false,
-            aggregate_metadata: DashboardAggregateMetadata::from_parts(vec![
-                DashboardAggregateMetadataPart::muted(interactive_session_elapsed_text(
-                    record, now,
-                )),
-                DashboardAggregateMetadataPart::muted(
-                    interactive_session_cost_summary(record).text(),
-                ),
-            ])
-            .with_progress(self.session_progress(record.id)),
+            aggregate_metadata,
             running,
             waiting_for_user: false,
             done,
@@ -1876,6 +1877,31 @@ impl TuiApp {
         {
             *action = DashboardCardAction::Favorite(snapshot.parent.metadata.favorite);
         }
+        let show_progress = active.is_some()
+            || replying
+            || matches!(
+                snapshot.display.metadata.status,
+                TaskStatus::Running | TaskStatus::WaitingForUser
+            );
+        let mut aggregate_metadata = self
+            .dashboard_card_aggregate_metadata(
+                snapshot.parent,
+                snapshot.display,
+                now,
+                active
+                    .filter(|_| feed == DashboardTaskFeed::Dashboard)
+                    .and_then(|active| {
+                        self.dashboard_rate_limit_metadata(active, Some(snapshot.display))
+                    }),
+                indexes,
+            )
+            .with_progress(active.map(|active| &active.progress).or_else(|| {
+                self.ask_for_task(snapshot.display.metadata.id)
+                    .and_then(|chat| self.session_progress(chat.id))
+            }));
+        if !show_progress {
+            aggregate_metadata.context = None;
+        }
         Some((
             self.recent_card_sort_key(snapshot),
             DashboardCard {
@@ -1898,22 +1924,7 @@ impl TuiApp {
                 task_id: Some(snapshot.display.metadata.id),
                 action_selection: snapshot.action_selection,
                 queued_active_fallback: false,
-                aggregate_metadata: self
-                    .dashboard_card_aggregate_metadata(
-                        snapshot.parent,
-                        snapshot.display,
-                        now,
-                        active
-                            .filter(|_| feed == DashboardTaskFeed::Dashboard)
-                            .and_then(|active| {
-                                self.dashboard_rate_limit_metadata(active, Some(snapshot.display))
-                            }),
-                        indexes,
-                    )
-                    .with_progress(active.map(|active| &active.progress).or_else(|| {
-                        self.ask_for_task(snapshot.display.metadata.id)
-                            .and_then(|chat| self.session_progress(chat.id))
-                    })),
+                aggregate_metadata,
                 waiting_for_user: active.is_some_and(|active| {
                     dashboard_waiting_for_user(active, Some(snapshot.display))
                 }),
@@ -4587,8 +4598,7 @@ fn dashboard_step_summaries_for_task_with_projection(
                                 .map(|i| i.harness)
                                 .or(step.harness);
                             (dashboard_step_has_attempted_harness(step)
-                                && harness
-                                    .is_some_and(|h| h.real_kind() == HarnessKind::Antigravity))
+                                && harness.is_some_and(|h| h.is_acp()))
                             .then(|| "$--".to_owned())
                         }),
                     synthetic_state: None,
@@ -5977,6 +5987,13 @@ mod tests {
         check_snapshot(&mut record, &report, "~$0.12+");
         report.reported_turn_usd = serde_json::Number::from_f64(0.20);
         check_snapshot(&mut record, &report, "$0.20");
+        report.reported_turn_usd = None;
+        report.reported_turn_usd_partial = serde_json::Number::from_f64(0.20);
+        check_snapshot(&mut record, &report, "$0.20+");
+        report.reported_turn_usd_partial = None;
+        report.reported_turn_usd = Some(0.into());
+        check_snapshot(&mut record, &report, "$0.00");
+        report.reported_turn_usd = serde_json::Number::from_f64(0.20);
         report.output_tokens = 4_000;
         report
             .incomplete_reasons

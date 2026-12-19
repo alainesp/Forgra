@@ -800,9 +800,11 @@ impl Tracker {
     }
 
     fn report(&mut self, usage: StepUsageMetrics, records: Vec<RequestUsageRecord>) {
-        let has_records = records
-            .iter()
-            .any(|record| !record.usage().is_empty() || record.reported_turn_usd.is_some());
+        let has_records = records.iter().any(|record| {
+            !record.usage().is_empty()
+                || record.reported_turn_usd.is_some()
+                || record.reported_turn_usd_partial.is_some()
+        });
         if has_records {
             self.snapshot.request_usage = records;
         }

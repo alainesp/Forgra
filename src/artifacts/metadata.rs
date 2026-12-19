@@ -196,45 +196,150 @@ pub struct RequestUsageWatermark {
     pub cache_write_input_tokens: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestUsageRecord {
-    /// Full USD amount for this Forgra turn, carried once across its ACP prompt reports.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Full confirmed USD amount for this Forgra turn, carried once across its ACP prompt reports.
     pub reported_turn_usd: Option<serde_json::Number>,
-    /// Provider selection ID when it differs from the confirmed model display name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Positive lower bound shown while a provider-reported charge is not final.
+    pub reported_turn_usd_partial: Option<serde_json::Number>,
     pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub input_tokens: u64,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub output_tokens: u64,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub cached_input_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_5m_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_30m_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_12h_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cumulative_watermark: Option<RequestUsageWatermark>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incomplete_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestUsageRecordRaw {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_turn_usd: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_turn_usd_partial: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    output_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_write_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_write_5m_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_write_1h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_write_30m_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_write_12h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cumulative_watermark: Option<RequestUsageWatermark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    incomplete_reasons: Vec<String>,
+}
+
+impl TryFrom<RequestUsageRecordRaw> for RequestUsageRecord {
+    type Error = &'static str;
+
+    fn try_from(raw: RequestUsageRecordRaw) -> std::result::Result<Self, Self::Error> {
+        if raw.reported_turn_usd.is_some() && raw.reported_turn_usd_partial.is_some() {
+            return Err("reported_turn_usd and reported_turn_usd_partial cannot both be populated");
+        }
+        Ok(Self {
+            reported_turn_usd: raw.reported_turn_usd,
+            reported_turn_usd_partial: raw.reported_turn_usd_partial,
+            model_id: raw.model_id,
+            thread_id: raw.thread_id,
+            turn_id: raw.turn_id,
+            input_tokens: raw.input_tokens,
+            output_tokens: raw.output_tokens,
+            cached_input_tokens: raw.cached_input_tokens,
+            cache_write_input_tokens: raw.cache_write_input_tokens,
+            provider: raw.provider,
+            cache_write_5m_tokens: raw.cache_write_5m_tokens,
+            cache_write_1h_tokens: raw.cache_write_1h_tokens,
+            cache_write_30m_tokens: raw.cache_write_30m_tokens,
+            cache_write_12h_tokens: raw.cache_write_12h_tokens,
+            model: raw.model,
+            service_tier: raw.service_tier,
+            cumulative_watermark: raw.cumulative_watermark,
+            incomplete_reasons: raw.incomplete_reasons,
+        })
+    }
+}
+
+impl TryFrom<&RequestUsageRecord> for RequestUsageRecordRaw {
+    type Error = &'static str;
+
+    fn try_from(record: &RequestUsageRecord) -> std::result::Result<Self, Self::Error> {
+        if record.reported_turn_usd.is_some() && record.reported_turn_usd_partial.is_some() {
+            return Err("reported_turn_usd and reported_turn_usd_partial cannot both be populated");
+        }
+        Ok(Self {
+            reported_turn_usd: record.reported_turn_usd.clone(),
+            reported_turn_usd_partial: record.reported_turn_usd_partial.clone(),
+            model_id: record.model_id.clone(),
+            thread_id: record.thread_id.clone(),
+            turn_id: record.turn_id.clone(),
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
+            cached_input_tokens: record.cached_input_tokens,
+            cache_write_input_tokens: record.cache_write_input_tokens,
+            provider: record.provider.clone(),
+            cache_write_5m_tokens: record.cache_write_5m_tokens,
+            cache_write_1h_tokens: record.cache_write_1h_tokens,
+            cache_write_30m_tokens: record.cache_write_30m_tokens,
+            cache_write_12h_tokens: record.cache_write_12h_tokens,
+            model: record.model.clone(),
+            service_tier: record.service_tier.clone(),
+            cumulative_watermark: record.cumulative_watermark,
+            incomplete_reasons: record.incomplete_reasons.clone(),
+        })
+    }
+}
+
+impl Serialize for RequestUsageRecord {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        RequestUsageRecordRaw::try_from(self)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestUsageRecord {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RequestUsageRecordRaw::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl RequestUsageRecord {

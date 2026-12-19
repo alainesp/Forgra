@@ -1,4 +1,5 @@
 use super::live_usage::{LiveSegment, LiveUsageHandle};
+use super::provider::Provider;
 use super::{Host, Outcome, PromptKind, Session, Turn, invalidate_balance, save_session};
 use crate::artifacts::{RequestUsageRecord, StepUsageMetrics};
 use anyhow::Result;
@@ -180,20 +181,30 @@ fn reconcile_counter(total: &mut u64, reported: &Value, regressed: &mut bool) ->
 
 /// ACP prompt replies are aggregates. Steering and idle recovery can overlap, but all
 /// their replies and the cumulative session charge belong to one Forgra turn.
+#[derive(Clone, Copy)]
+struct TerminalReport {
+    total: Option<f64>,
+}
+
 pub(super) struct TurnUsage {
     compactions: u64,
     live: Option<LiveTracker>,
     turn_id: String,
     prompts: BTreeMap<u64, PromptUsage>,
     opening_usd: Option<f64>,
+    attribution_valid: bool,
     last_observed_usd: Option<f64>,
     // Declining a steer can restore a checkpoint, but cannot disambiguate late tokens.
     overlapping_prompts: bool,
     balance_prompts: Vec<u64>,
+    lower_bound_usd: Option<f64>,
+    terminal_report: Option<TerminalReport>,
+    completed: bool,
 }
 
 impl TurnUsage {
     pub(super) fn new(session: &Session, live: Option<LiveUsageHandle>) -> Self {
+        let opening_usd = session.last_session_usd;
         Self {
             compactions: 0,
             live: live.map(|handle| LiveTracker {
@@ -203,10 +214,70 @@ impl TurnUsage {
             }),
             turn_id: uuid::Uuid::new_v4().to_string(),
             prompts: BTreeMap::new(),
-            opening_usd: session.last_session_usd,
+            opening_usd,
+            attribution_valid: opening_usd.is_some(),
             last_observed_usd: None,
             overlapping_prompts: false,
             balance_prompts: Vec::new(),
+            lower_bound_usd: None,
+            terminal_report: None,
+            completed: false,
+        }
+    }
+
+    pub(super) fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+
+    pub(super) fn note_activity(&mut self) {
+        self.terminal_report = None;
+    }
+
+    pub(super) fn has_terminal_report(&self) -> bool {
+        self.terminal_report.is_some()
+    }
+
+    pub(super) fn is_current_turn_update(
+        &self,
+        update: &Value,
+        outstanding: &BTreeMap<u64, PromptKind>,
+        settlement: bool,
+    ) -> bool {
+        match update.get("promptId") {
+            Some(id) => id
+                .as_u64()
+                .is_some_and(|id| self.prompts.contains_key(&id) || outstanding.contains_key(&id)),
+            None => !outstanding.is_empty() || settlement,
+        }
+    }
+
+    fn update_lower_bound(&mut self, total: f64) {
+        if !self.attribution_valid {
+            return;
+        }
+        let Some(opening) = self.opening_usd else {
+            return;
+        };
+        if total < opening {
+            self.attribution_valid = false;
+            return;
+        }
+        let delta = total - opening;
+        if delta.is_finite() && delta > 0.0 {
+            self.lower_bound_usd = Some(self.lower_bound_usd.map_or(delta, |old| old.max(delta)));
+        }
+    }
+
+    fn observe_attributed_total(&mut self, total: f64, open_code: bool) {
+        if self.last_observed_usd.is_some_and(|last| total < last)
+            || self.opening_usd.is_some_and(|opening| total < opening)
+        {
+            self.attribution_valid = false;
+        }
+        self.update_lower_bound(total);
+        self.last_observed_usd = Some(total);
+        if open_code {
+            self.terminal_report = Some(TerminalReport { total: Some(total) });
         }
     }
 
@@ -220,6 +291,7 @@ impl TurnUsage {
     ) {
         // Sequential interview prompts can still receive untagged usage updates.
         self.overlapping_prompts |= overlapping;
+        self.terminal_report = None;
         let choice = session.current_choice("model");
         let confirmed = choice.map(|(_, label)| label);
         if let Some(live) = &self.live {
@@ -238,6 +310,7 @@ impl TurnUsage {
             };
             snapshot.prompts.insert(id, vec![segment]);
             snapshot.reported_usd = None;
+            snapshot.reported_usd_final = false;
         }
         let mut reasons = vec![
             "request_boundaries_unknown".into(),
@@ -503,6 +576,7 @@ impl TurnUsage {
         {
             return;
         }
+        let open_code = session.provider() == Provider::OpenCode;
         let prompt = match update.get("promptId") {
             Some(id) => id.as_u64().filter(|id| outstanding.contains_key(id)),
             None if sole_prompt => outstanding.keys().next().copied(),
@@ -512,22 +586,55 @@ impl TurnUsage {
             self.observe_tokens(id, &update["usage"], session, sole_prompt);
         }
         if let Some(total) = session_usd(update) {
-            if self.last_observed_usd.is_some_and(|last| total < last)
-                || self.opening_usd.is_some_and(|baseline| total < baseline)
-            {
-                // A reset breaks attribution for this turn. The new balance can seed the next.
-                self.opening_usd = None;
-            }
-            // Identifying the last outstanding prompt proves coverage regardless
-            // of completion order. Replaying an earlier total cannot extend it.
-            if self.last_observed_usd != Some(total) {
-                self.balance_prompts.clear();
-                if prompt.is_some() && outstanding.len() == 1 {
-                    self.balance_prompts.extend(self.prompts.keys());
+            if open_code {
+                let cost_prompt = match update.get("promptId") {
+                    Some(id) => id.as_u64().is_some_and(|id| self.prompts.contains_key(&id)),
+                    None => prompt.is_some(),
+                };
+                if cost_prompt {
+                    self.observe_attributed_total(total, true);
                 }
-                self.last_observed_usd = Some(total);
+            } else {
+                if self.last_observed_usd.is_some_and(|last| total < last)
+                    || self.opening_usd.is_some_and(|baseline| total < baseline)
+                {
+                    // A reset breaks attribution for this turn. The new balance can seed the next.
+                    self.attribution_valid = false;
+                }
+                if prompt.is_some() {
+                    self.update_lower_bound(total);
+                }
+                // Identifying the last outstanding prompt proves coverage regardless
+                // of completion order. Replaying an earlier total cannot extend it.
+                if self.last_observed_usd != Some(total) {
+                    self.balance_prompts.clear();
+                    if prompt.is_some() && outstanding.len() == 1 {
+                        self.balance_prompts.extend(self.prompts.keys());
+                    }
+                    self.last_observed_usd = Some(total);
+                }
             }
         }
+    }
+
+    pub(super) fn observe_settlement_usage(&mut self, update: &Value, session: &Session) -> bool {
+        let sole_prompt = !self.overlapping_prompts;
+        let attributed_prompt = match update.get("promptId") {
+            Some(id) => id.as_u64().filter(|id| self.prompts.contains_key(id)),
+            None if sole_prompt => self.prompts.keys().next_back().copied(),
+            None => None,
+        };
+        if let Some(id) = attributed_prompt {
+            self.observe_tokens(id, &update["usage"], session, sole_prompt);
+        }
+        if attributed_prompt.is_none() {
+            return false;
+        }
+        let Some(total) = session_usd(update) else {
+            return false;
+        };
+        self.observe_attributed_total(total, true);
+        true
     }
 
     pub(super) fn record_compaction(&mut self) {
@@ -546,21 +653,63 @@ impl TurnUsage {
             .values()
             .flat_map(|prompt| prompt.segments.iter().cloned())
             .collect();
-        // Declining a steer restores a checkpoint only for the very same prompts.
-        let balance = self
-            .last_observed_usd
-            .filter(|_| self.balance_prompts.iter().eq(self.prompts.keys()));
-        if let Some(first) = records.first_mut() {
-            first.reported_turn_usd = balance
+        let open_code = session.provider() == Provider::OpenCode;
+        let terminal_total = if self.completed {
+            if open_code {
+                self.terminal_report.and_then(|report| report.total)
+            } else {
+                // Declining a steer restores a checkpoint only for the very same prompts.
+                self.last_observed_usd
+                    .filter(|_| self.balance_prompts.iter().eq(self.prompts.keys()))
+            }
+        } else {
+            None
+        };
+        let exact_usd = if self.completed && self.attribution_valid {
+            terminal_total
                 .zip(self.opening_usd)
-                .filter(|(total, baseline)| total > baseline || *total == 0.0)
-                .and_then(|(total, baseline)| Number::from_f64(total - baseline));
-            if let Some(live) = &self.live {
-                live.handle.lock().reported_usd =
-                    first.reported_turn_usd.as_ref().and_then(Number::as_f64);
+                .filter(|(total, baseline)| *total >= *baseline)
+                .and_then(|(total, baseline)| Number::from_f64(total - baseline))
+        } else {
+            None
+        };
+        let partial_usd = if self.completed && exact_usd.is_some() {
+            None
+        } else {
+            self.lower_bound_usd
+                .filter(|usd| usd.is_finite() && *usd > 0.0)
+                .and_then(Number::from_f64)
+        };
+        if let Some(first) = records.first_mut() {
+            first.reported_turn_usd = exact_usd.clone();
+            first.reported_turn_usd_partial = partial_usd.clone();
+        }
+        if let Some(live) = &self.live {
+            let mut snapshot = live.handle.lock();
+            if self.completed {
+                match (&exact_usd, &partial_usd) {
+                    (Some(exact), _) => {
+                        snapshot.reported_usd = exact.as_f64();
+                        snapshot.reported_usd_final = true;
+                    }
+                    (None, Some(partial)) => {
+                        snapshot.reported_usd = partial.as_f64();
+                        snapshot.reported_usd_final = false;
+                    }
+                    (None, None) => {
+                        snapshot.reported_usd = None;
+                        snapshot.reported_usd_final = false;
+                    }
+                }
+            } else if let Some(partial) = &partial_usd {
+                snapshot.reported_usd = partial.as_f64();
+                snapshot.reported_usd_final = false;
+            } else {
+                snapshot.reported_usd = None;
+                snapshot.reported_usd_final = false;
             }
         }
-        if session.last_session_usd != balance {
+        if self.completed && session.last_session_usd != terminal_total {
             invalidate_balance(turn, host, session)?;
         }
         if records != result.request_usage
@@ -577,8 +726,8 @@ impl TurnUsage {
             result.request_usage = records;
             result.usage = usage;
         }
-        if session.last_session_usd != balance {
-            session.last_session_usd = balance;
+        if self.completed && session.last_session_usd != terminal_total {
+            session.last_session_usd = terminal_total;
             save_session(turn, host, session)?;
         }
         Ok(())

@@ -308,7 +308,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 } else if message["method"] == "session/update"
                     && message["params"]["sessionId"] == session.session_id
                 {
-                    updates.observe(method, &message["params"]);
+                    updates.observe(self.provider, method, &message["params"]);
                     if !updates.modes.is_empty() {
                         evidence.append(&mut updates.modes);
                         break;

@@ -196,12 +196,38 @@ fn opencode_ask_uses_read_only_agent_and_records_provider_usage() {
     assert_eq!(metadata["steps"][0]["usage"]["tokens_written"], 4);
     let session = saved_acp_session(dir);
     assert_eq!(session["provider"], "opencode");
+    assert_eq!(
+        session["opencode_context"]["model_id"],
+        "opencode/deepseek-v4.1-flash-free"
+    );
     let options = session["config"].as_array().unwrap();
     let mode = options
         .iter()
         .find(|option| option["category"] == "mode")
         .unwrap();
     assert_eq!(mode["currentValue"], "forgra-readonly");
+}
+
+#[test]
+fn opencode_missing_terminal_usage_times_out_with_unknown_cost() {
+    let ws = Workspace::opencode();
+    let answer = ws.run_with_env(
+        &["ask", "Explain the repository", "--json"],
+        &[("FORGRA_FAKE_OPENCODE_NO_USAGE", "1")],
+    );
+    assert_eq!(answer["status"], "completed", "{answer}");
+    assert_eq!(answer["answer"], "OpenCode ACP response");
+    let dir = Path::new(answer["task_dir"].as_str().unwrap());
+    let metadata = task_metadata(dir);
+    let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0]["reported_turn_usd"].is_null(), "{reports:?}");
+    assert!(
+        reports[0]["reported_turn_usd_partial"].is_null(),
+        "{reports:?}"
+    );
+    let session = saved_acp_session(dir);
+    assert!(session["last_session_usd"].is_null(), "{session}");
 }
 
 #[test]
@@ -558,7 +584,8 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
         serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
     let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0]["reported_turn_usd"], 0.20);
+    assert_eq!(reports[0]["reported_turn_usd"], serde_json::Value::Null);
+    assert_eq!(reports[0]["reported_turn_usd_partial"], 0.20);
     assert_eq!(reports[0]["model"], "Gemini 3.5 Flash");
     assert!(metadata["steps"][0]["usage"].is_null());
     let step = metadata["steps"][0]["id"].as_str().unwrap();
@@ -582,11 +609,17 @@ fn acp_permission_survives_restart_and_changed_action_needs_a_fresh_answer() {
     let metadata: Value =
         serde_json::from_slice(&fs::read(dir.join("task.json")).unwrap()).unwrap();
     let reports = metadata["steps"][0]["request_usage"].as_array().unwrap();
-    let reported_sum: f64 = reports
+    assert!(
+        reports
+            .iter()
+            .all(|record| record["reported_turn_usd"].is_null()),
+        "{reports:?}"
+    );
+    let partial_sum: f64 = reports
         .iter()
-        .filter_map(|r| r["reported_turn_usd"].as_f64())
+        .filter_map(|r| r["reported_turn_usd_partial"].as_f64())
         .sum();
-    assert!((reported_sum - 0.32).abs() < 1e-9, "{reports:?}");
+    assert!((partial_sum - 0.20).abs() < 1e-9, "{reports:?}");
     assert_eq!(metadata["steps"][0]["usage"]["tokens_read"], 10);
     let pause = fs::read_dir(dir)
         .unwrap()

@@ -104,6 +104,7 @@ pub(super) enum TuiTaskMessage {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum TuiSessionMessage {
     OutputReady(TuiSessionOutputTarget),
     CodexEvent {

@@ -1142,6 +1142,20 @@ fn opencode_acp_config(model: &str, effort: &str, mode: &str) -> String {
     )
 }
 
+fn opencode_late_usage_enabled() -> bool {
+    env::var_os("FORGRA_FAKE_OPENCODE_NO_USAGE").is_none()
+}
+
+fn sleep_opencode_usage_delay() {
+    let delay = env::var("FORGRA_FAKE_OPENCODE_USAGE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if delay > 0 {
+        thread::sleep(Duration::from_millis(delay));
+    }
+}
+
 fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -1331,16 +1345,22 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 } else {
                     send_chunk(&mut stdout, "OpenCode chat reply\n")?;
                 }
-                send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
                 send_result(&mut stdout, &id, END_TURN)?;
+                if opencode_late_usage_enabled() {
+                    sleep_opencode_usage_delay();
+                    send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
+                }
             }
             Some("_session/steering") => {
                 if let Some((pending_id, WaitingFor::Steering)) = &pending {
                     send_result(&mut stdout, &id, r#"{"outcome":"injected"}"#)?;
                     send_chunk(&mut stdout, "steered ok\n")?;
-                    send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
                     send_chunk(&mut stdout, "OpenCode chat reply\n")?;
                     send_result(&mut stdout, pending_id, END_TURN)?;
+                    if opencode_late_usage_enabled() {
+                        sleep_opencode_usage_delay();
+                        send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
+                    }
                     pending = None;
                 } else {
                     writeln!(
@@ -1365,8 +1385,11 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                     &mut stdout,
                     &format!("<proposed_plan>\n# Plan for {answer}\n</proposed_plan>"),
                 )?;
-                send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
                 send_result(&mut stdout, pending_id, END_TURN)?;
+                if opencode_late_usage_enabled() {
+                    sleep_opencode_usage_delay();
+                    send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
+                }
                 pending = None;
             }
             _ => {}

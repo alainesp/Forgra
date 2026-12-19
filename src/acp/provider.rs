@@ -25,8 +25,9 @@ const OPENCODE_ALLOWED_ACTIONS: &[&str] = &[
     "skill",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Provider {
+    #[default]
     Antigravity,
     OpenCode,
 }

@@ -262,6 +262,14 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
         read_json(interactive_session_dir(&root, session_id).join("acp.json")).unwrap();
     assert_eq!(saved_acp.provider, Some(HarnessKind::OpenCode));
     assert_eq!(saved_acp.current_value("mode"), Some("build"));
+    assert_eq!(
+        saved_acp.opencode_context,
+        Some(crate::acp::OpenCodeContext {
+            used: 100,
+            capacity: Some(1000),
+            model_id: "opencode/deepseek-v4.1-flash-free".into(),
+        })
+    );
 
     drop(app);
     let mut reopened = test_app(root.clone());
@@ -271,6 +279,7 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
         text.contains("Context compacted") || text.contains("Compaction"),
         "{text}"
     );
+    assert!(text.contains("Ctx 10%"), "{text}");
 }
 
 #[test]

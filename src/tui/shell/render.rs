@@ -676,7 +676,7 @@ impl TuiApp {
         }
     }
 
-    fn visible_task_card_dialog_owner(&mut self) -> Option<TaskCardDialogOwner> {
+    pub(in crate::tui) fn visible_task_card_dialog_owner(&mut self) -> Option<TaskCardDialogOwner> {
         if !self.modal_dialogs_visible() {
             return None;
         }
@@ -790,7 +790,10 @@ impl TuiApp {
             .then_some(TaskCardSelection::Active(task_key))
     }
 
-    fn task_card_selection_for_task_id(&self, task_id: Uuid) -> Option<TaskCardSelection> {
+    pub(super) fn task_card_selection_for_task_id(
+        &self,
+        task_id: Uuid,
+    ) -> Option<TaskCardSelection> {
         if let Some((task_key, _)) = self
             .active_tasks
             .iter()

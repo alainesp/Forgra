@@ -367,6 +367,23 @@ pub(in crate::tui) struct TaskCardDialogOwner {
 }
 
 #[derive(Debug, Clone)]
+pub(in crate::tui) struct ImplementReturn {
+    pub(in crate::tui) opened: Instant,
+    pub(in crate::tui) pane: u64,
+    pub(in crate::tui) tab: u64,
+    pub(in crate::tui) owner: Option<TaskCardDialogOwner>,
+    pub(in crate::tui) owner_task: Option<Uuid>,
+    pub(in crate::tui) reading: Option<(DialogBodySelectionTarget, DialogReading)>,
+    pub(in crate::tui) dialog: ImplementDialog,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) enum ImplementDialog {
+    Approval(Box<UserQuestionDialog>, u32, Box<UserQuestionDraftState>),
+    Preview(Box<CompletionResultDialog>),
+}
+
+#[derive(Debug, Clone)]
 pub(in crate::tui) struct CompletionResultDialog {
     pub(in crate::tui) history: Option<std::sync::Arc<crate::tui::model_execution::StepHistory>>,
     pub(in crate::tui) task_id: Uuid,
@@ -899,6 +916,7 @@ pub(in crate::tui) struct UiLayout {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct MouseState {
+    pub(in crate::tui) file_press: Option<SavedDiff>,
     pub(in crate::tui) dragging_tab_id: Option<u64>,
     pub(in crate::tui) resizing_side_panel: bool,
     pub(in crate::tui) resizing_git_history: bool,

@@ -756,6 +756,7 @@ impl TuiApp {
                 Ok(false)
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse.file_press = None;
                 self.error_message = None;
                 self.handle_mouse_down(mouse.column, mouse.row, app_tx, log_tx)
             }
@@ -763,6 +764,7 @@ impl TuiApp {
                 let was_resizing =
                     self.mouse.resizing_side_panel || self.mouse.resizing_git_history;
                 self.handle_pending_dashboard_card_click(mouse.column, mouse.row, app_tx, log_tx)?;
+                self.release_implement_file(mouse.column, mouse.row);
                 self.finish_dialog_body_selection_drag();
                 self.finish_dashboard_card_text_selection_drag();
                 self.finish_codex_session_transcript_selection_drag();

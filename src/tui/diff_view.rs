@@ -1,5 +1,6 @@
 use super::git_panel::git_command::{run_tui_git_bytes_at, run_tui_git_raw_at};
 use super::*;
+mod saved;
 use std::sync::{Arc, OnceLock};
 
 use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};
@@ -20,6 +21,8 @@ pub(super) const DIFF_INTRALINE_DIFF_BYTE_LIMIT: usize = 8 * 1024;
 #[derive(Debug, Clone)]
 pub(super) struct GitDiffTab {
     pub(super) target: GitDiffTarget,
+    pub(super) destination: Option<Box<ImplementReturn>>,
+    snapshot: SnapshotInfo,
     pending: Option<Arc<OnceLock<GitDiffTab>>>,
     queued: bool,
     active: bool,
@@ -134,15 +137,56 @@ struct GitDiffPresentation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GitDiffTarget {
     Worktree(GitChangeEntry),
-    CommitFile(GitCommitFile),
-    AgentWorktree(AgentWorktreeDiffTarget),
+    CommitFile(Box<GitCommitFile>),
+    AgentWorktree(Box<AgentWorktreeDiffTarget>),
+    Saved(Box<SavedDiff>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedDiff {
+    pub(super) task: Uuid,
+    pub(super) step: String,
+    pub(super) sequence: u32,
+    pub(super) path: String,
+    pub(super) live: Option<AgentWorktreeDiffTarget>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SnapshotInfo {
+    rename_alias: Option<String>,
+    saved: bool,
 }
 
 impl GitDiffTarget {
+    fn approval(&self) -> Option<&AgentWorktreeDiffTarget> {
+        match self {
+            Self::AgentWorktree(t) => Some(t),
+            Self::Saved(t) => t.live.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn same_execution(&self, other: &Self) -> bool {
+        match (self.approval(), other.approval()) {
+            (Some(a), Some(b)) => {
+                a.task_id == b.task_id
+                    && a.step_id == b.step_id
+                    && a.execution == b.execution
+                    && a.sequence == b.sequence
+                    && a.question_step == b.question_step
+                    && a.pending_question == b.pending_question
+            }
+            (None, None) => matches!((self, other), (Self::Saved(a), Self::Saved(b))
+                if a.task == b.task && a.step == b.step && a.sequence == b.sequence),
+            _ => false,
+        }
+    }
+
     fn path(&self) -> &str {
         match self {
             Self::Worktree(entry) => &entry.path,
             Self::CommitFile(file) => &file.path,
+            Self::Saved(t) => &t.path,
             Self::AgentWorktree(target) => &target.path,
         }
     }
@@ -151,6 +195,7 @@ impl GitDiffTarget {
         match self {
             Self::Worktree(entry) => entry.old_path.as_deref(),
             Self::CommitFile(file) => file.old_path.as_deref(),
+            Self::Saved(_) => None,
             Self::AgentWorktree(target) => target.old_path.as_deref(),
         }
     }
@@ -161,9 +206,9 @@ pub(super) struct AgentWorktreeDiffTarget {
     pub(super) task_id: Uuid,
     pub(super) step_id: String,
     pub(super) execution: u32,
-    question_step: String,
-    pending_question: String,
-    changed_paths: Arc<BTreeSet<String>>,
+    pub(super) question_step: String,
+    pub(super) pending_question: String,
+    pub(super) sequence: Option<u32>,
     pub(super) worktree_path: Utf8PathBuf,
     pub(super) path: String,
     pub(super) old_path: Option<String>,
@@ -173,7 +218,6 @@ pub(super) struct AgentWorktreeDiffTarget {
 pub(super) enum GitDiffContent {
     Diff(Arc<GitDiffDocument>),
     Picker(Arc<Vec<String>>),
-    RenameSource,
     Unsupported(String),
     Binary,
     TooLarge(u64),
@@ -289,9 +333,7 @@ pub(super) fn git_diff_fallback_message(content: &GitDiffContent) -> String {
             format!("File is too large to preview ({size} bytes, limit {FILE_SIZE_LIMIT} bytes).")
         }
         GitDiffContent::Unreadable(error) => format!("Could not read git change: {error}"),
-        GitDiffContent::Diff(_) | GitDiffContent::Picker(_) | GitDiffContent::RenameSource => {
-            String::new()
-        }
+        GitDiffContent::Diff(_) | GitDiffContent::Picker(_) => String::new(),
     }
 }
 
@@ -366,8 +408,17 @@ impl TuiApp {
                 self.render_git_diff_document(frame, area, tab_id, diff, document, pane_focused);
             }
             content => {
+                let mut message = git_diff_fallback_message(content);
+                if diff.snapshot.saved
+                    && matches!(
+                        content,
+                        GitDiffContent::Binary | GitDiffContent::TooLarge(_)
+                    )
+                {
+                    message.insert_str(0, "Saved snapshot · ");
+                }
                 frame.render_widget(
-                    Paragraph::new(git_diff_fallback_message(content))
+                    Paragraph::new(message)
                         .wrap(ratatui::widgets::Wrap { trim: false })
                         .block(focused_panel_block(
                             "git change",
@@ -863,7 +914,7 @@ impl TuiApp {
         set_visual_top(diff, &cache, top);
     }
 
-    fn git_diff_tab_mut(&mut self, tab_id: u64) -> Option<&mut GitDiffTab> {
+    pub(super) fn git_diff_tab_mut(&mut self, tab_id: u64) -> Option<&mut GitDiffTab> {
         self.tab_mut_by_id(tab_id)
             .and_then(|tab| match &mut tab.kind {
                 MainTabKind::GitDiff(diff) => Some(diff),
@@ -891,7 +942,7 @@ impl TuiApp {
     }
 
     pub(super) fn open_git_commit_diff_tab(&mut self, file: GitCommitFile) {
-        let target = GitDiffTarget::CommitFile(file);
+        let target = GitDiffTarget::CommitFile(Box::new(file));
         if let Some(tab_id) = self.find_tab_in_active_pane(
             |tab| matches!(&tab.kind, MainTabKind::GitDiff(diff) if diff.target == target),
         ) {
@@ -957,12 +1008,15 @@ impl TuiApp {
         if !worktree.exists() {
             bail!("task worktree for step '{step}' is unavailable: {worktree}");
         }
-        let changed_paths = Arc::new(changed_files.iter().cloned().collect::<BTreeSet<_>>());
+        let sequence = run
+            .metadata
+            .latest_step_execution(&step)
+            .map(|e| e.sequence);
         let targets = changed_files
             .iter()
             .map(|path| AgentWorktreeDiffTarget {
                 task_id,
-                changed_paths: changed_paths.clone(),
+                sequence,
                 step_id: step.clone(),
                 execution: implementation.attempts,
                 question_step: question_step_id.to_owned(),
@@ -985,15 +1039,8 @@ impl TuiApp {
         let opened = targets.len();
         let mut first_tab_id = None;
         for target in targets {
-            let target = GitDiffTarget::AgentWorktree(target);
-            let tab_id = if let Some(tab_id) = self.find_tab_in_active_pane(
-                |tab| matches!(&tab.kind, MainTabKind::GitDiff(diff) if diff.target == target),
-            ) {
-                tab_id
-            } else {
-                let tab = build_git_diff_tab(target);
-                self.push_tab(MainTabKind::GitDiff(tab))
-            };
+            let target = GitDiffTarget::AgentWorktree(Box::new(target));
+            let tab_id = self.open_implement_diff(target);
             first_tab_id.get_or_insert(tab_id);
         }
         self.refresh_git_diff_tab_titles();
@@ -1002,6 +1049,16 @@ impl TuiApp {
             self.focus_pane = FocusPane::Main;
         }
         Ok(opened)
+    }
+
+    pub(super) fn open_implement_diff(&mut self, target: GitDiffTarget) -> u64 {
+        self.find_tab_in_active_pane(|tab| {
+            matches!(&tab.kind, MainTabKind::GitDiff(diff)
+                if diff.target.same_execution(&target)
+                    && (diff.target.path() == target.path()
+                        || diff.snapshot.rename_alias.as_deref() == Some(target.path())))
+        })
+        .unwrap_or_else(|| self.push_tab(MainTabKind::GitDiff(build_git_diff_tab(target))))
     }
 
     pub(super) fn refresh_git_diff_tab_titles(&mut self) {
@@ -1252,7 +1309,7 @@ impl TuiApp {
             self.pending_history = None;
             changed = true;
         }
-        let mut redundant = Vec::new();
+        let mut renames = Vec::new();
         for tab in &mut self.tabs {
             let MainTabKind::GitDiff(diff) = &mut tab.kind else {
                 continue;
@@ -1274,7 +1331,10 @@ impl TuiApp {
                 }
                 diff.queued = false;
                 let target = diff.target.clone();
-                let base = if matches!(target, GitDiffTarget::AgentWorktree(_)) {
+                let base = if matches!(
+                    target,
+                    GitDiffTarget::AgentWorktree(_) | GitDiffTarget::Saved(_)
+                ) {
                     self.state_dir.clone()
                 } else {
                     base.clone()
@@ -1288,8 +1348,10 @@ impl TuiApp {
                     if weak.strong_count() == 0 {
                         return;
                     }
-                    let content = load_git_diff_target_content(&base, &target);
+                    let mut snapshot = SnapshotInfo::default();
+                    let content = load_diff(&base, &target, &mut snapshot);
                     let mut loaded = GitDiffTab::new(target, content);
+                    loaded.snapshot = snapshot;
                     loaded.prepare_syntax(palette);
                     if let Some(slot) = weak.upgrade() {
                         let _ = slot.set(loaded);
@@ -1299,10 +1361,10 @@ impl TuiApp {
             }
             if let Some(result) = diff.pending.as_ref().and_then(|slot| slot.get()).cloned() {
                 diff.pending = None;
-                if matches!(result.content, GitDiffContent::RenameSource) {
-                    redundant.push(tab.id);
-                } else {
-                    apply_reloaded_git_diff_tab(diff, result);
+                apply_reloaded_git_diff_tab(diff, result);
+                diff.retry_unavailable_approval();
+                if diff.snapshot.rename_alias.is_some() {
+                    renames.push(tab.id);
                 }
                 changed = true;
             }
@@ -1329,10 +1391,50 @@ impl TuiApp {
                 changed = true;
             }
         }
-        for id in redundant {
-            self.close_tab_by_id(id);
+        for id in renames {
+            self.merge_rename_tabs(id);
         }
         changed
+    }
+
+    // Both endpoints may have been opened before the first worker published.
+    // Keep the first snapshot and viewport, and the latest row's return target.
+    fn merge_rename_tabs(&mut self, id: u64) {
+        let Some(MainTab {
+            kind: MainTabKind::GitDiff(diff),
+            ..
+        }) = self.tab_by_id(id)
+        else {
+            return;
+        };
+        let Some(pane) = self.pane_tree.pane_for_tab(id) else {
+            return;
+        };
+        let Some(other) = self.tabs.iter().find(|tab| {
+            tab.id != id
+                && self.pane_tree.pane_for_tab(tab.id) == Some(pane)
+                && matches!(&tab.kind, MainTabKind::GitDiff(d)
+                    if diff.snapshot.rename_alias.as_deref() == Some(d.target.path())
+                        && diff.target.same_execution(&d.target))
+        }) else {
+            return;
+        };
+        let (keep, remove) = (id.min(other.id), id.max(other.id));
+        if let Some(destination) = self
+            .git_diff_tab_mut(remove)
+            .and_then(|d| d.destination.take())
+            && let Some(d) = self.git_diff_tab_mut(keep)
+            && d.destination
+                .as_ref()
+                .is_none_or(|old| old.opened <= destination.opened)
+        {
+            d.destination = Some(destination);
+            d.retry_unavailable_approval();
+        }
+        if self.pane_tree.tab_id_for_pane(pane) == Some(remove) {
+            self.pane_tree.set_active_tab_for_pane(pane, Some(keep));
+        }
+        self.close_tab_by_id(remove);
     }
 }
 
@@ -1358,6 +1460,25 @@ impl DiffSyntax {
     }
 }
 impl GitDiffTab {
+    // A row can reuse a bulk tab before or after the worktree read fails.
+    // Only a row request carries a return destination and a saved fallback.
+    pub(super) fn retry_unavailable_approval(&mut self) {
+        if self.destination.is_some()
+            && matches!(self.content, GitDiffContent::Unreadable(_))
+            && let GitDiffTarget::AgentWorktree(t) = &self.target
+            && let Some(sequence) = t.sequence
+        {
+            self.target = GitDiffTarget::Saved(Box::new(SavedDiff {
+                task: t.task_id,
+                step: t.step_id.clone(),
+                sequence,
+                path: t.path.clone(),
+                live: Some(t.as_ref().clone()),
+            }));
+            self.queued = true;
+        }
+    }
+
     pub(super) fn prepare_syntax(&mut self, palette: ThemePalette) {
         if let GitDiffContent::Diff(doc) = &self.content {
             self.syntax = Some(DiffSyntax::prepare(doc, palette));
@@ -1366,6 +1487,8 @@ impl GitDiffTab {
     pub(super) fn new(target: GitDiffTarget, content: GitDiffContent) -> Self {
         let mut tab = Self {
             target,
+            destination: None,
+            snapshot: SnapshotInfo::default(),
             pending: None,
             queued: false,
             active: false,
@@ -1425,6 +1548,7 @@ pub(super) fn apply_reloaded_git_diff_tab(diff: &mut GitDiffTab, reloaded: GitDi
     diff.continuation = 0;
     diff.reading_position = None;
     diff.recolor = None;
+    diff.snapshot = reloaded.snapshot;
     diff.syntax = reloaded.syntax;
     diff.content = reloaded.content;
     diff.ensure_visible = diff.viewport_anchor.is_none();
@@ -1455,14 +1579,22 @@ fn restore_git_diff_anchors(diff: &mut GitDiffTab) {
     }
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(super) fn load_git_diff_target_content(
     base: &Utf8Path,
     target: &GitDiffTarget,
 ) -> GitDiffContent {
+    load_diff(base, target, &mut SnapshotInfo::default())
+}
+
+fn load_diff(base: &Utf8Path, target: &GitDiffTarget, info: &mut SnapshotInfo) -> GitDiffContent {
     match target {
         GitDiffTarget::Worktree(entry) => load_worktree_git_diff_content(base, entry),
         GitDiffTarget::CommitFile(file) => load_committed_git_diff_content(base, file),
-        GitDiffTarget::AgentWorktree(target) => load_agent_worktree_git_diff_content(base, target),
+        GitDiffTarget::AgentWorktree(target) => {
+            load_agent_worktree_git_diff_content(base, target, info)
+        }
+        GitDiffTarget::Saved(t) => saved::load(base, t, info),
     }
 }
 
@@ -1594,6 +1726,7 @@ fn load_committed_git_diff_content(base: &Utf8Path, file: &GitCommitFile) -> Git
 fn load_agent_worktree_git_diff_content(
     base: &Utf8Path,
     target: &AgentWorktreeDiffTarget,
+    info: &mut SnapshotInfo,
 ) -> GitDiffContent {
     if !target.worktree_path.exists() {
         return GitDiffContent::Unreadable(format!(
@@ -1622,6 +1755,10 @@ fn load_agent_worktree_git_diff_content(
             .step(&target.step_id)
             .is_none_or(|step| step.attempts != target.execution)
             || metadata
+                .latest_step_execution(&target.step_id)
+                .map(|e| e.sequence)
+                != target.sequence
+            || metadata
                 .step(&target.question_step)
                 .and_then(|s| s.pending_question.as_ref())
                 != Some(&target.pending_question)
@@ -1639,26 +1776,21 @@ fn load_agent_worktree_git_diff_content(
         }
         Ok(())
     };
-    let capture = || -> Result<GitDiffContent> {
+    let mut capture = || -> Result<GitDiffContent> {
         verify()?;
-        let paths = agent_worktree_old_paths(&target.worktree_path)?;
-        if paths
-            .iter()
-            .any(|(new, old)| old == &target.path && target.changed_paths.contains(new))
-        {
-            verify()?;
-            return Ok(GitDiffContent::RenameSource);
-        }
-        let left_path = paths
-            .get(&target.path)
-            .cloned()
-            .or_else(|| target.old_path.clone())
-            .unwrap_or_else(|| target.path.clone());
+        let change = agent_worktree_change(&target.worktree_path, &target.path)?;
+        let left_path = change.old;
+        let path = &change.new;
+        let alias = if left_path == target.path {
+            path
+        } else {
+            &left_path
+        };
         let left = GitDiffSide {
             title: format!("HEAD:{}", git_path_label(&left_path)),
             path: Some(Utf8PathBuf::from(left_path.clone())),
             source: GitContentSource::Head {
-                path: left_path,
+                path: left_path.clone(),
                 missing_is_empty: true,
             },
         };
@@ -1667,18 +1799,28 @@ fn load_agent_worktree_git_diff_content(
                 "snapshot {} #{}:{}",
                 target.step_id,
                 target.execution,
-                git_path_label(&target.path)
+                git_path_label(path)
             ),
-            path: Some(Utf8PathBuf::from(target.path.clone())),
+            path: Some(Utf8PathBuf::from(path)),
             source: GitContentSource::Worktree {
-                path: target.path.clone(),
+                path: path.clone(),
                 missing_is_empty: true,
             },
         };
         let result = load_git_diff_document(&target.worktree_path, left, right);
         verify()?;
+        info.rename_alias = (alias != &target.path).then(|| alias.clone());
         Ok(result
-            .map(|doc| GitDiffContent::Diff(doc.into()))
+            .map(|mut doc| {
+                if let Some(mode) = change.mode {
+                    doc.clean = false;
+                    if !doc.newline_note.is_empty() {
+                        doc.newline_note.push_str(" · ");
+                    }
+                    doc.newline_note.push_str(&mode);
+                }
+                GitDiffContent::Diff(doc.into())
+            })
             .unwrap_or_else(GitDiffContent::from))
     };
     match capture() {
@@ -1697,8 +1839,17 @@ fn load_git_diff_document(
             .map_err(|e| GitSideContentError::Unreadable(format!("{}: {e:#}", side.title)))?;
         git_side_lines(content)
     };
-    let mut left_lines = read(&mut left)?;
-    let mut right_lines = read(&mut right)?;
+    let left_lines = read(&mut left)?;
+    let right_lines = read(&mut right)?;
+    Ok(document_from_lines(left, right, left_lines, right_lines))
+}
+
+fn document_from_lines(
+    left: GitDiffSide,
+    right: GitDiffSide,
+    mut left_lines: Vec<String>,
+    mut right_lines: Vec<String>,
+) -> GitDiffDocument {
     let normalize = |lines: &mut Vec<String>| {
         let mut endings = Vec::new();
         let mut crlf = 0;
@@ -1772,7 +1923,7 @@ fn load_git_diff_document(
             row.kind = DiffRowKind::Modified;
         }
     }
-    Ok(GitDiffDocument {
+    GitDiffDocument {
         newline_note: notes.join(" · "),
         clean: left_types == right_types
             && left_missing == right_missing
@@ -1782,7 +1933,7 @@ fn load_git_diff_document(
         left_path: left.path,
         right_path: right.path,
         rows,
-    })
+    }
 }
 
 fn dedupe_changed_file_paths(paths: &[String]) -> Vec<String> {
@@ -1798,21 +1949,42 @@ fn dedupe_changed_file_paths(paths: &[String]) -> Vec<String> {
     deduped
 }
 
-fn agent_worktree_old_paths(worktree: &Utf8Path) -> Result<BTreeMap<String, String>> {
-    let bytes = run_tui_git_bytes_at(worktree, ["diff", "--name-status", "-z", "HEAD", "--"])?;
-    let mut old_paths = BTreeMap::new();
-    for entry in crate::git::parse_git_name_status_z(&bytes) {
-        if entry.status.starts_with('R') {
-            let Some(old_path) = entry.paths.first() else {
-                continue;
-            };
-            let Some(new_path) = entry.paths.get(1) else {
-                continue;
-            };
-            old_paths.insert(new_path.clone(), old_path.clone());
+struct WorktreeChange {
+    old: String,
+    new: String,
+    mode: Option<String>,
+}
+
+fn agent_worktree_change(worktree: &Utf8Path, path: &str) -> Result<WorktreeChange> {
+    // Keep the full comparison so a pathspec cannot hide a rename endpoint.
+    let bytes = run_tui_git_bytes_at(worktree, ["diff", "--raw", "-z", "HEAD", "--"])?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut fields = raw.split_terminator('\0');
+    while let Some(header) = fields.next() {
+        let mut parts = header.trim_start_matches(':').split_whitespace();
+        let before = parts.next().context("missing original mode")?;
+        let after = parts.next().context("missing result mode")?;
+        let status = parts.next_back().context("missing change status")?;
+        let first = fields.next().context("missing change path")?;
+        let new = if status.starts_with(['R', 'C']) {
+            fields.next().context("missing destination path")?
+        } else {
+            first
+        };
+        let old = if status.starts_with('R') { first } else { new };
+        if old == path || new == path {
+            return Ok(WorktreeChange {
+                old: old.to_owned(),
+                new: new.to_owned(),
+                mode: (before != after).then(|| format!("Mode {before} → {after}")),
+            });
         }
     }
-    Ok(old_paths)
+    Ok(WorktreeChange {
+        old: path.to_owned(),
+        new: path.to_owned(),
+        mode: None,
+    })
 }
 
 pub(super) fn align_diff_lines(left: &[String], right: &[String]) -> Vec<DiffRow> {
@@ -2821,6 +2993,7 @@ fn git_diff_collision_label(target: &GitDiffTarget, max_depth: usize) -> String 
     match target {
         GitDiffTarget::Worktree(entry) => format!("{} ({})", base, entry.status.diff_label()),
         GitDiffTarget::CommitFile(file) => format!("{} ({})", base, file.short_commit),
+        GitDiffTarget::Saved(t) => format!("{} (#{} {})", base, t.sequence, t.task),
         GitDiffTarget::AgentWorktree(target) => {
             format!(
                 "{} ({} #{} {})",
@@ -3402,8 +3575,10 @@ fn diff_render_unified_lines(
         let gutter = Span::styled(
             format!(
                 "{marker} {:>old_number_width$} {:>new_number_width$} ",
-                old.map_or_else(String::new, |value| value.to_string()),
-                new.map_or_else(String::new, |value| value.to_string())
+                old.filter(|&n| n != 0)
+                    .map_or_else(String::new, |value| value.to_string()),
+                new.filter(|&n| n != 0)
+                    .map_or_else(String::new, |value| value.to_string())
             ),
             style,
         );
@@ -3483,10 +3658,12 @@ fn diff_line_number_gutter(
         ' '
     };
     let number = if show_number {
-        diff_row_side(row, side).map_or_else(
-            || format!("{marker} {:>number_width$} ", ""),
-            |line| format!("{marker} {:>number_width$} ", line.number),
-        )
+        diff_row_side(row, side)
+            .filter(|line| line.number != 0)
+            .map_or_else(
+                || format!("{marker} {:>number_width$} ", ""),
+                |line| format!("{marker} {:>number_width$} ", line.number),
+            )
     } else {
         format!("  {:>number_width$} ", "")
     };

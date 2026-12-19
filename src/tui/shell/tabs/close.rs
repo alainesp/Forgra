@@ -57,7 +57,16 @@ impl TuiApp {
             ));
             return;
         }
+        let destination = match &self.tabs[index].kind {
+            MainTabKind::GitDiff(diff) if self.active_tab_id() == Some(tab_id) => {
+                diff.destination.clone()
+            }
+            _ => None,
+        };
         self.remove_tab_by_index(index);
+        if let Some(destination) = destination {
+            self.restore_implement(*destination);
+        }
     }
 
     pub(in crate::tui) fn remove_tab_by_index(&mut self, index: usize) {

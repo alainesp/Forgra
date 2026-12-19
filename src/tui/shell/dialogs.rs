@@ -116,6 +116,8 @@ enum ModalDialogRevealTarget {
     CodexSession(u64),
 }
 
+mod implement;
+
 type SelectableDialogBody = SelectableTextBody;
 #[cfg(test)]
 type SelectableBodyRowSource = SelectableTextRowSource;
@@ -6573,7 +6575,10 @@ fn implementation_checkpoint_body_text(
             let filename_width = UnicodeWidthStr::width(file.as_str());
             let mut row = vec![
                 Span::styled("- ", palette.muted_style()),
-                Span::styled(file.clone(), palette.text_style()),
+                Span::styled(
+                    file.clone(),
+                    palette.text_style().add_modifier(Modifier::UNDERLINED),
+                ),
                 Span::raw(
                     " ".repeat(
                         filename_column_width
@@ -7388,6 +7393,7 @@ impl TuiApp {
         let Some(position) = body.position_at(text_area, scroll, column, row) else {
             return false;
         };
+        self.mouse.file_press = self.implement_file_at(&body, position.row);
         self.dialog_body_selection = Some(DialogBodySelectionState {
             target,
             anchor: position,
@@ -7412,6 +7418,7 @@ impl TuiApp {
             return false;
         }
         let target = selection.target.clone();
+        self.mouse.file_press = None;
         let anchor = selection.anchor;
         let Some((_, body, text_area, scroll, row_count)) = self
             .active_dialog_body_model()

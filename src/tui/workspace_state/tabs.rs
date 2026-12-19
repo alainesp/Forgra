@@ -25,8 +25,10 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
             scroll: detail.scroll,
         },
         MainTabKind::GitDiff(diff) => {
-            if matches!(diff.target, GitDiffTarget::AgentWorktree(_))
-                || matches!(&diff.target,GitDiffTarget::Worktree(e) if e.path.ends_with('/'))
+            if matches!(
+                diff.target,
+                GitDiffTarget::AgentWorktree(_) | GitDiffTarget::Saved(_)
+            ) || matches!(&diff.target,GitDiffTarget::Worktree(e) if e.path.ends_with('/'))
             {
                 return None;
             }
@@ -221,7 +223,7 @@ fn workspace_git_diff_target(target: &GitDiffTarget) -> WorkspaceGitDiffTargetSt
             old_path: file.old_path.clone(),
             status: git_commit_file_status_id(file.status).to_owned(),
         },
-        GitDiffTarget::AgentWorktree(_) => {
+        GitDiffTarget::Saved(_) | GitDiffTarget::AgentWorktree(_) => {
             unreachable!("agent worktree diff tabs are transient and not persisted")
         }
     }
@@ -255,7 +257,7 @@ fn git_diff_target_from_state(
             path,
             old_path,
             status,
-        } => Some(GitDiffTarget::CommitFile(GitCommitFile {
+        } => Some(GitDiffTarget::CommitFile(Box::new(GitCommitFile {
             commit: commit.clone(),
             short_commit: short_commit.clone(),
             parent: parent.clone(),
@@ -268,7 +270,7 @@ fn git_diff_target_from_state(
                 "git diff old path",
             )?,
             status: parse_git_commit_file_status_id(status)?,
-        })),
+        }))),
     }
 }
 

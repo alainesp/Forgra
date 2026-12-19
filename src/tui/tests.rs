@@ -15518,9 +15518,9 @@ fn implementation_checkpoint_view_diffs_shortcut_opens_agent_worktree_tabs() {
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::GitDiff(GitDiffTab {
-            target: GitDiffTarget::AgentWorktree(AgentWorktreeDiffTarget { path, .. }),
+            target: GitDiffTarget::AgentWorktree(target),
             ..
-        })) if path == "tracked.txt"
+        })) if target.path == "tracked.txt"
     ));
     finish_diff_loads(&mut app);
     let document = match active_tab_kind(&app) {
@@ -15577,9 +15577,9 @@ fn implementation_checkpoint_view_diffs_mouse_activation_opens_tabs() {
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::GitDiff(GitDiffTab {
-            target: GitDiffTarget::AgentWorktree(AgentWorktreeDiffTarget { path, .. }),
+            target: GitDiffTarget::AgentWorktree(target),
             ..
-        })) if path == "tracked.txt"
+        })) if target.path == "tracked.txt"
     ));
 }
 
@@ -41901,7 +41901,7 @@ fn committed_file_diff_supports_root_and_merge_first_parent() {
         .unwrap();
     assert_eq!(tracked.parent, None);
     let root_content =
-        load_git_diff_target_content(&root, &GitDiffTarget::CommitFile(tracked.clone()));
+        load_git_diff_target_content(&root, &GitDiffTarget::CommitFile(Box::new(tracked.clone())));
     let GitDiffContent::Diff(root_document) = root_content else {
         panic!("expected root diff");
     };
@@ -68630,7 +68630,9 @@ fn workspace_restore_renamed_git_diffs_without_old_path_use_path_fallback() {
                 assert_side_text(document, DiffSideForTest::Left, &["base"]);
                 assert_side_text(document, DiffSideForTest::Right, &["committed"]);
             }
-            GitDiffTarget::AgentWorktree(_) => panic!("agent diff tabs should not be restored"),
+            GitDiffTarget::Saved(_) | GitDiffTarget::AgentWorktree(_) => {
+                panic!("agent diff tabs should not be restored")
+            }
         }
     }
 }
@@ -76621,7 +76623,7 @@ fn git_diff_nested_unicode_mixed_staging_history_and_restore() {
         .unwrap()
         .remove(0);
     let GitDiffContent::Diff(doc) =
-        load_git_diff_target_content(&root, &GitDiffTarget::CommitFile(file))
+        load_git_diff_target_content(&root, &GitDiffTarget::CommitFile(Box::new(file)))
     else {
         panic!()
     };

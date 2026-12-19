@@ -12,8 +12,12 @@ struct ChatHost<'a> {
     writer: CodexSessionLogWriter,
     marker: Option<crate::artifacts::TranscriptEvent>,
     pending_ask: Option<(String, Option<String>)>,
+    live_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
 }
 impl Host for ChatHost<'_> {
+    fn live_usage(&self) -> Option<crate::acp::live_usage::LiveUsageHandle> {
+        self.live_usage.clone()
+    }
     fn approval(&mut self, approval: &crate::harness_adapters::approval::Resolution) -> Result<()> {
         self.context
             .app_tx
@@ -205,6 +209,19 @@ pub(super) async fn run_acp_chat(
         .ask
         .map(|key| key.dir(&launch.state_dir).join("acp.json"))
         .unwrap_or_else(|| session_file(&launch.state_dir, launch.identity.session_id));
+    let live_usage = launch.live_usage_store.as_ref().map(|store| {
+        store.register_with_provider(
+            super::interactive_turn_live_key(
+                launch.identity.session_id,
+                launch.identity.turn_index,
+            ),
+            crate::acp::provider::Provider::from_harness(launch.harness.harness_kind()),
+            launch.options.harness_options.model.clone(),
+        )
+    });
+    let live_handle = live_usage
+        .as_ref()
+        .map(|registration| registration.handle.clone());
     let mut host = ChatHost {
         compact: launch.options.compact,
         fallback: launch.fallback,
@@ -212,6 +229,7 @@ pub(super) async fn run_acp_chat(
         writer,
         marker: launch_prompt_marker(launch.identity.turn_generation, &launch.options),
         pending_ask: None,
+        live_usage: live_handle,
     };
     let mut options = launch.options.clone();
     let restricted = launch.ask.is_some()

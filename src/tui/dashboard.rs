@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::live_usage::{InvocationKey, LiveUsage};
 use crate::task_delivery::DeliveryChannel;
 use crate::tui::queue_status::queue_blocker_warning;
 
@@ -1036,6 +1037,14 @@ impl TuiApp {
             session.id.hash(&mut hasher);
             format!("{:?}", session.status).hash(&mut hasher);
             session.turns.len().hash(&mut hasher);
+            for turn in session.turns.iter().filter(|turn| turn.status.is_running()) {
+                if let Some(snapshot) = self
+                    .live_acp_usage
+                    .snapshot(&interactive_turn_live_key(session.id, turn.index))
+                {
+                    format!("{snapshot:?}").hash(&mut hasher);
+                }
+            }
         }
         for tab in &self.tabs {
             if let MainTabKind::CodexSession(chat) = &tab.kind {
@@ -1655,9 +1664,12 @@ impl TuiApp {
         let running = record.status.is_running();
         let done = record.status == InteractiveSessionStatus::Completed;
         let progress = self.session_progress(record.id);
+        let live_snapshots = self.live_acp_usage.snapshots();
         let mut aggregate_metadata = DashboardAggregateMetadata::from_parts(vec![
             DashboardAggregateMetadataPart::muted(interactive_session_elapsed_text(record, now)),
-            DashboardAggregateMetadataPart::muted(interactive_session_cost_summary(record).text()),
+            DashboardAggregateMetadataPart::muted(
+                interactive_session_cost_summary_with_live(record, &live_snapshots).text(),
+            ),
         ])
         .with_progress(progress);
         if !running {
@@ -1691,7 +1703,7 @@ impl TuiApp {
             } else {
                 vec![DashboardCardAction::Cleanup]
             },
-            steps: interactive_session_step_summaries(record, now),
+            steps: interactive_session_step_summaries_with_live(record, now, &live_snapshots),
             synthetic_step_state: Some(interactive_session_step_state(record.status)),
         }
     }
@@ -2149,6 +2161,7 @@ impl TuiApp {
     }
 
     fn dashboard_task_cost_summary(&self, run: &RecentTask) -> DashboardCostSummary {
+        let live_snapshots = self.live_acp_usage.snapshots();
         if let Some(live) = self.live_step_costs.get(&run.metadata.id)
             && let Some(projection) = self.dashboard_task_projection(run)
         {
@@ -2161,7 +2174,10 @@ impl TuiApp {
                 }
             }
             for chat in self.asks_for_task(run.metadata.id) {
-                summary.merge(interactive_session_cost_summary(chat));
+                summary.merge(interactive_session_cost_summary_with_live(
+                    chat,
+                    &live_snapshots,
+                ));
             }
             return summary;
         }
@@ -2170,7 +2186,10 @@ impl TuiApp {
             .map(|projection| DashboardCostSummary::from_projection(&projection.cost))
             .unwrap_or_else(|| dashboard_task_cost_summary(run));
         for chat in self.asks_for_task(run.metadata.id) {
-            summary.merge(interactive_session_cost_summary(chat));
+            summary.merge(interactive_session_cost_summary_with_live(
+                chat,
+                &live_snapshots,
+            ));
         }
         summary
     }
@@ -4195,7 +4214,7 @@ impl DashboardCostSummary {
             self.add_priceable(usd);
         }
         self.has_unpriceable_attempt |= result.is_partial() || result.amount().is_none();
-        self.incomplete |= result.is_incomplete();
+        self.incomplete |= result.is_incomplete() || result.catalog_estimated;
         self.text_estimated |= result.text_estimated;
     }
 
@@ -4376,13 +4395,23 @@ fn interactive_session_turn_elapsed_seconds_for(
     u64::try_from((end - started_at).whole_seconds()).unwrap_or(u64::MAX)
 }
 
+#[cfg(test)]
 fn interactive_session_cost_summary(record: &InteractiveSessionRecord) -> DashboardCostSummary {
+    interactive_session_cost_summary_with_live(record, &BTreeMap::new())
+}
+
+fn interactive_session_cost_summary_with_live(
+    record: &InteractiveSessionRecord,
+    live_snapshots: &BTreeMap<InvocationKey, LiveUsage>,
+) -> DashboardCostSummary {
     let mut summary = DashboardCostSummary::default();
     for turn in &record.turns {
         if turn.status.is_pending() {
             continue;
         }
-        match estimate_interactive_turn_cost(record, turn, PricingPeriod::current()) {
+        let live = live_snapshots.get(&interactive_turn_live_key(record.id, turn.index));
+        match estimate_interactive_turn_cost_with_live(record, turn, live, PricingPeriod::current())
+        {
             Some(result) => summary.add_cost_result(result),
             None => summary.add_unpriceable_attempt(),
         }
@@ -4390,9 +4419,18 @@ fn interactive_session_cost_summary(record: &InteractiveSessionRecord) -> Dashbo
     summary
 }
 
+#[cfg(test)]
 fn interactive_session_step_summaries(
     record: &InteractiveSessionRecord,
     now: OffsetDateTime,
+) -> Vec<DashboardStepSummary> {
+    interactive_session_step_summaries_with_live(record, now, &BTreeMap::new())
+}
+
+fn interactive_session_step_summaries_with_live(
+    record: &InteractiveSessionRecord,
+    now: OffsetDateTime,
+    live_snapshots: &BTreeMap<InvocationKey, LiveUsage>,
 ) -> Vec<DashboardStepSummary> {
     if record.turns.is_empty() {
         return vec![DashboardStepSummary {
@@ -4408,7 +4446,13 @@ fn interactive_session_step_summaries(
         .enumerate()
         .map(|(position, turn)| {
             let started = turn.started_at.is_some();
-            let cost = estimate_interactive_turn_cost(record, turn, PricingPeriod::current());
+            let live = live_snapshots.get(&interactive_turn_live_key(record.id, turn.index));
+            let cost = estimate_interactive_turn_cost_with_live(
+                record,
+                turn,
+                live,
+                PricingPeriod::current(),
+            );
             let mut label = match turn.acp_launch.as_ref().map(|l| l.preset) {
                 Some(InteractivePreset::Plan) => "Plan".into(),
                 Some(InteractivePreset::Review) => "Review".into(),
@@ -5956,6 +6000,108 @@ mod tests {
         assert_eq!(archived_card.status, "COMPLETED");
         assert_eq!(archived_card.actions, vec![DashboardCardAction::Cleanup]);
         assert_eq!(archived_card.steps[0].label, "Antigravity");
+    }
+
+    #[test]
+    fn interactive_chat_live_usage_precedes_recorded_and_prefers_provider_usd() {
+        use crate::acp::live_usage::LiveSegment;
+        use crate::acp::provider::Provider as AcpProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        let mut record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::OpenCode,
+            "Live pricing",
+            InteractiveSessionStatus::Running,
+        );
+        record.acp = Some(true);
+        let index = record.push_running_turn(Some("opencode-go/gpt-6-luna".into()), None);
+        let key = interactive_turn_live_key(record.id, index);
+        let registration = app.live_acp_usage.register_with_provider(
+            key,
+            AcpProvider::OpenCode,
+            Some("opencode-go/gpt-6-luna".into()),
+        );
+        registration.handle.lock().prompts.insert(
+            1,
+            vec![LiveSegment {
+                model: Some("GPT-6 Luna".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_chars: 4_000_000,
+                output_chars: 400_000,
+                ..Default::default()
+            }],
+        );
+        app.interactive_sessions = vec![record.clone()];
+
+        let snapshots = app.live_acp_usage.snapshots();
+        assert_eq!(
+            interactive_session_cost_summary_with_live(&record, &snapshots).text(),
+            "≈$0.15"
+        );
+        let steps = interactive_session_step_summaries_with_live(
+            &record,
+            OffsetDateTime::now_utc(),
+            &snapshots,
+        );
+        assert_eq!(steps[0].cost.as_deref(), Some("≈$0.15"));
+        assert!(
+            steps[0]
+                .label
+                .contains("one token per four Unicode characters")
+        );
+        let cards = app.dashboard_cards();
+        let card = dashboard_session_card(&cards, record.id);
+        assert_eq!(card.steps[0].cost.as_deref(), Some("≈$0.15"));
+
+        registration.handle.lock().reported_usd = Some(0.01);
+        registration.handle.lock().reported_usd_final = false;
+        let snapshots = app.live_acp_usage.snapshots();
+        assert_eq!(
+            interactive_session_cost_summary_with_live(&record, &snapshots).text(),
+            "$0.01+"
+        );
+        registration.handle.lock().reported_usd_final = true;
+        let snapshots = app.live_acp_usage.snapshots();
+        assert_eq!(
+            interactive_session_cost_summary_with_live(&record, &snapshots).text(),
+            "$0.01"
+        );
+
+        record.update_turn_usage(
+            Some(index),
+            StepUsageMetrics {
+                tokens_read: 1_000_000,
+                ..Default::default()
+            },
+            vec![RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("thread".into()),
+                turn_id: Some("turn".into()),
+                model: Some("GPT-6 Luna".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            }],
+        );
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        let snapshots = app.live_acp_usage.snapshots();
+        assert_eq!(
+            interactive_session_cost_summary_with_live(&record, &snapshots).text(),
+            "~$0.20"
+        );
+        drop(registration);
+        assert!(app.live_acp_usage.snapshots().is_empty());
+        assert_eq!(
+            interactive_session_cost_summary_with_live(&record, &BTreeMap::new()).text(),
+            "~$0.20"
+        );
     }
 
     #[test]

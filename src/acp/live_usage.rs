@@ -76,6 +76,12 @@ impl LiveUsageStore {
             })
             .collect()
     }
+
+    pub fn snapshot(&self, key: &InvocationKey) -> Option<LiveUsage> {
+        let handle = self.0.lock().unwrap().get(key)?.clone();
+        let usage = handle.lock();
+        (!usage.prompts.is_empty()).then(|| usage.clone())
+    }
 }
 
 impl Drop for LiveRegistration {

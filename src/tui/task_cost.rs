@@ -2,6 +2,7 @@ mod anthropic;
 mod catalog;
 mod google;
 mod openai;
+mod opencode;
 pub(in crate::tui) use openai::PricingPeriod;
 
 use crate::artifacts::{
@@ -92,6 +93,11 @@ pub(in crate::tui) struct UsageCostResult {
     pub(in crate::tui) reported_usd: bool,
     pub(in crate::tui) reported_usd_partial: bool,
     pub(in crate::tui) text_estimated: bool,
+    /// Some component was priced from the bundled model-vendor catalog instead
+    /// of an authoritative provider-reported charge.
+    pub(in crate::tui) catalog_estimated: bool,
+    catalog_estimated_usd: f64,
+    catalog_priced_requests: usize,
 }
 
 impl UsageCostResult {
@@ -108,6 +114,11 @@ impl UsageCostResult {
         self.reported_usd |= other.reported_usd;
         self.reported_usd_partial |= other.reported_usd_partial;
         self.text_estimated |= other.text_estimated;
+        self.catalog_estimated |= other.catalog_estimated;
+        self.catalog_estimated_usd += other.catalog_estimated_usd;
+        self.catalog_priced_requests = self
+            .catalog_priced_requests
+            .saturating_add(other.catalog_priced_requests);
         self.missing_token_counts |= other.missing_token_counts;
         self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
         self.unpriced_usage
@@ -132,6 +143,17 @@ impl UsageCostResult {
         (self.priced_requests > 0).then_some(self.amount_usd)
     }
 
+    /// Amount that represents recorded provider spend rather than a bundled
+    /// OpenCode API-equivalent estimate. Antigravity and Codex consistently
+    /// keep their existing quota semantics.
+    pub(in crate::tui) fn spend_amount(&self) -> Option<f64> {
+        let total = self.amount()?;
+        if self.catalog_estimated && self.priced_requests == self.catalog_priced_requests {
+            return None;
+        }
+        Some((total - self.catalog_estimated_usd).max(0.0))
+    }
+
     pub(in crate::tui) fn is_incomplete(&self) -> bool {
         !self.incomplete_reasons.is_empty()
     }
@@ -152,6 +174,9 @@ impl UsageCostResult {
                 "USD reported by provider (confirmed final amount)"
             });
         }
+        if self.catalog_estimated {
+            sources.push("Model vendor API rates (API-equivalent; not OpenCode billing).");
+        }
         for reason in &self.incomplete_reasons {
             match reason.as_str() {
                 "google_api_equivalent" => sources.push("Google API rates"),
@@ -167,7 +192,7 @@ impl UsageCostResult {
         Some(format_cost(
             self.amount()?,
             self.text_estimated,
-            self.is_incomplete(),
+            self.is_incomplete() || self.catalog_estimated,
             self.is_partial(),
         ))
     }
@@ -594,14 +619,32 @@ fn live_tokens(reported: Option<u64>, chars: u64, covered: &mut bool) -> u64 {
     }
 }
 
-/// Price a single running ACP invocation. Each provider keeps its own live
-/// semantics; OpenCode never falls through to speculative model rates.
+/// Price a single running ACP invocation. Both ACP providers use the shared
+/// per-segment model, but OpenCode prices only exact confirmed provider-qualified
+/// catalog IDs and prefers authoritative provider USD for the turn.
 pub(in crate::tui) fn estimate_live_acp_cost(
     snapshot: &crate::acp::live_usage::LiveUsage,
     period: PricingPeriod,
 ) -> UsageCostResult {
-    if snapshot.provider == crate::acp::provider::Provider::OpenCode {
-        return estimate_live_opencode_cost(snapshot);
+    let open_code = snapshot.provider == crate::acp::provider::Provider::OpenCode;
+    let provider = if open_code {
+        Provider::OpenCode
+    } else {
+        Provider::Antigravity
+    };
+    match (
+        open_code,
+        snapshot
+            .reported_usd
+            .filter(|usd| usd.is_finite() && *usd >= 0.0),
+    ) {
+        (true, Some(usd)) if snapshot.reported_usd_final => {
+            return reported_live_usd(usd, true);
+        }
+        // A positive partial report is authoritative; a provisional zero is
+        // not and falls through to catalog pricing.
+        (true, Some(usd)) if usd > 0.0 => return reported_live_usd(usd, false),
+        _ => {}
     }
     let mut total = UsageCostResult::default();
     let mut complete = true;
@@ -640,8 +683,7 @@ pub(in crate::tui) fn estimate_live_acp_cost(
                     .incomplete_reasons
                     .push("requested_model_assumed".into());
             }
-            let mut cost =
-                estimate_request_cost(&record, Provider::Antigravity, None, None, period);
+            let mut cost = estimate_request_cost(&record, provider, None, None, period);
             complete &=
                 input_covered && output_covered && cost.amount().is_some() && !cost.is_partial();
             cost.text_estimated = cost.amount().is_some()
@@ -650,7 +692,8 @@ pub(in crate::tui) fn estimate_live_acp_cost(
             total.merge(cost);
         }
     }
-    if (!complete || total.amount().is_none())
+    if !open_code
+        && (!complete || total.amount().is_none())
         && let Some(usd) = snapshot
             .reported_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
@@ -659,23 +702,6 @@ pub(in crate::tui) fn estimate_live_acp_cost(
         return reported_live_usd(usd, snapshot.reported_usd_final);
     }
     total
-}
-
-fn estimate_live_opencode_cost(snapshot: &crate::acp::live_usage::LiveUsage) -> UsageCostResult {
-    let Some(usd) = snapshot
-        .reported_usd
-        .filter(|usd| usd.is_finite() && *usd >= 0.0)
-    else {
-        return UsageCostResult::default();
-    };
-    if snapshot.reported_usd_final {
-        reported_live_usd(usd, true)
-    } else if usd > 0.0 {
-        reported_live_usd(usd, false)
-    } else {
-        // A provisional zero is not a known charge.
-        UsageCostResult::default()
-    }
 }
 
 fn reported_live_usd(usd: f64, confirmed_final: bool) -> UsageCostResult {
@@ -753,7 +779,7 @@ pub(super) fn main_step_cost(
     let lookup = CostLookup::from_step(step)?;
     // Without the audits, only the latest invocation's model survives. Earlier
     // aggregate tokens cannot inherit that model when the step was retried.
-    if lookup.provider == Provider::Antigravity
+    if matches!(lookup.provider, Provider::Antigravity | Provider::OpenCode)
         && let Some(latest) = &step.latest_harness_invocation
         && (latest.invocation_index > 1 || step.attempts > 1)
     {
@@ -805,7 +831,7 @@ pub(in crate::tui) fn estimate_latest_invocation_cost_usd(
     } else if step.attempts > 1 {
         return None;
     }
-    lookup.estimate(period)?.amount()
+    lookup.estimate(period)?.spend_amount()
 }
 
 pub(in crate::tui) fn estimate_interactive_turn_cost(
@@ -818,6 +844,22 @@ pub(in crate::tui) fn estimate_interactive_turn_cost(
         &turn.explanation_usage,
         period,
     )
+}
+
+/// Price a running interactive ACP turn from its live snapshot until the
+/// recorded terminal usage replaces it.
+pub(in crate::tui) fn estimate_interactive_turn_cost_with_live(
+    record: &super::InteractiveSessionRecord,
+    turn: &super::InteractiveSessionTurnRecord,
+    live: Option<&crate::acp::live_usage::LiveUsage>,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    if turn.status.is_running()
+        && let Some(snapshot) = live
+    {
+        return Some(estimate_live_acp_cost(snapshot, period));
+    }
+    estimate_interactive_turn_cost(record, turn, period)
 }
 
 pub(super) fn main_turn_cost(
@@ -1035,11 +1077,16 @@ impl<'a> CostLookup<'a> {
     }
 
     fn estimate(self, period: PricingPeriod) -> Option<UsageCostResult> {
+        let model = if self.provider == Provider::OpenCode && self.model_requested {
+            None
+        } else {
+            self.model
+        };
         let mut result = estimate_cost_result(
             self.usage,
             self.request_usage,
             self.provider,
-            self.model,
+            model,
             self.service_tier,
             period,
         )?;
@@ -1097,6 +1144,55 @@ fn estimate_usage_cost_usd(
     .amount()
 }
 
+fn reported_turn_cost(turn: &[RequestUsageRecord]) -> Option<UsageCostResult> {
+    let exact = turn.iter().find_map(|r| {
+        r.reported_turn_usd
+            .as_ref()?
+            .as_f64()
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+    });
+    if let Some(usd) = exact {
+        return Some(UsageCostResult {
+            amount_usd: usd,
+            priced_requests: 1,
+            reported_usd: true,
+            ..Default::default()
+        });
+    }
+    let partial = turn.iter().find_map(|r| {
+        r.reported_turn_usd_partial
+            .as_ref()?
+            .as_f64()
+            .filter(|usd| usd.is_finite() && *usd > 0.0)
+    })?;
+    Some(UsageCostResult {
+        amount_usd: partial,
+        priced_requests: 1,
+        reported_usd: true,
+        reported_usd_partial: true,
+        ..Default::default()
+    })
+}
+
+/// Exact confirmed provider-qualified model identity from a request record.
+/// Requested-only, missing, display-label and upstream-prefixed values never
+/// match the OpenCode catalog.
+fn opencode_record_model(request: &RequestUsageRecord) -> Option<&str> {
+    if request.incomplete_reasons.iter().any(|reason| {
+        matches!(
+            reason.as_str(),
+            "requested_model_assumed" | "observed_model_missing"
+        )
+    }) {
+        return None;
+    }
+    [request.model_id.as_deref(), request.model.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|model| !model.is_empty())
+        .find(|model| opencode::ENTRIES.iter().any(|entry| entry.id == *model))
+}
+
 fn estimate_cost_result(
     usage: StepUsageMetrics,
     request_usage: &[RequestUsageRecord],
@@ -1105,6 +1201,7 @@ fn estimate_cost_result(
     service_tier: Option<&str>,
     period: PricingPeriod,
 ) -> Option<UsageCostResult> {
+    let open_code = provider == Provider::OpenCode;
     if !request_usage.is_empty() {
         let mut total = UsageCostResult::default();
         let mut represented_usage = StepUsageMetrics::default();
@@ -1116,44 +1213,42 @@ fn estimate_cost_result(
                 && left.thread_id == right.thread_id
         }) {
             let mut subtotal = UsageCostResult::default();
-            for request in turn {
-                represented_usage.saturating_add_assign(request.usage());
-                subtotal.merge(estimate_request_cost(
-                    request,
-                    provider,
-                    model,
-                    service_tier,
-                    period,
-                ));
-            }
-            if subtotal.amount().is_none() || subtotal.is_partial() {
-                let exact = turn.iter().find_map(|r| {
-                    r.reported_turn_usd
-                        .as_ref()?
-                        .as_f64()
-                        .filter(|usd| usd.is_finite() && *usd >= 0.0)
-                });
-                let partial = turn.iter().find_map(|r| {
-                    r.reported_turn_usd_partial
-                        .as_ref()?
-                        .as_f64()
-                        .filter(|usd| usd.is_finite() && *usd > 0.0)
-                });
-                if let Some(usd) = exact {
-                    subtotal = UsageCostResult {
-                        amount_usd: usd,
-                        priced_requests: 1,
-                        reported_usd: true,
-                        ..Default::default()
-                    };
-                } else if let Some(usd) = partial {
-                    subtotal = UsageCostResult {
-                        amount_usd: usd,
-                        priced_requests: 1,
-                        reported_usd: true,
-                        reported_usd_partial: true,
-                        ..Default::default()
-                    };
+            let reported = reported_turn_cost(turn);
+            if open_code {
+                for request in turn {
+                    represented_usage.saturating_add_assign(request.usage());
+                }
+                subtotal = match reported {
+                    Some(reported) => reported,
+                    None => {
+                        let mut estimated = UsageCostResult::default();
+                        for request in turn {
+                            estimated.merge(estimate_request_cost(
+                                request,
+                                provider,
+                                model,
+                                service_tier,
+                                period,
+                            ));
+                        }
+                        estimated
+                    }
+                };
+            } else {
+                for request in turn {
+                    represented_usage.saturating_add_assign(request.usage());
+                    subtotal.merge(estimate_request_cost(
+                        request,
+                        provider,
+                        model,
+                        service_tier,
+                        period,
+                    ));
+                }
+                if (subtotal.amount().is_none() || subtotal.is_partial())
+                    && let Some(reported) = reported
+                {
+                    subtotal = reported;
                 }
             }
             let unknown_turn = subtotal.amount().is_none();
@@ -1173,17 +1268,28 @@ fn estimate_cost_result(
             }
             let residual = token_usage_residual(usage, represented_usage);
             if token_usage_present(residual) {
-                total.merge(estimate_request_cost(
-                    &aggregate_fallback_record(residual),
-                    provider,
-                    model.filter(|model| {
+                let residual_model = model.filter(|model| {
+                    if open_code {
+                        request_usage
+                            .iter()
+                            .all(|r| opencode_record_model(r) == Some(*model))
+                    } else {
                         request_usage.iter().all(|r| {
                             r.model.as_deref().is_none_or(|id| id == *model)
                                 && r.provider
                                     .as_deref()
                                     .is_none_or(|id| provider_from_id(id) == Some(provider))
                         })
-                    }),
+                    }
+                });
+                let mut record = aggregate_fallback_record(residual);
+                if open_code && let Some(model) = residual_model {
+                    record.model_id = Some(model.to_owned());
+                }
+                total.merge(estimate_request_cost(
+                    &record,
+                    provider,
+                    if open_code { None } else { residual_model },
                     service_tier,
                     period,
                 ));
@@ -1194,10 +1300,14 @@ fn estimate_cost_result(
     if !token_usage_present(usage) {
         return None;
     }
+    let mut record = aggregate_fallback_record(usage);
+    if open_code && let Some(model) = model {
+        record.model_id = Some(model.to_owned());
+    }
     let mut result = estimate_request_cost(
-        &aggregate_fallback_record(usage),
+        &record,
         provider,
-        model,
+        if open_code { None } else { model },
         service_tier,
         period,
     );
@@ -1303,8 +1413,8 @@ fn estimate_request_cost(
     .then_some(request.input_tokens);
     let provider = if fallback_provider == Provider::OpenCode {
         // Older OpenCode records used the upstream model prefix as the
-        // provider. Never reinterpret those upstream IDs as direct billing
-        // providers or infer bundled rates for OpenCode.
+        // provider. Keep the OpenCode identity intact and never reinterpret
+        // those upstream IDs as direct billing providers.
         Provider::OpenCode
     } else {
         request
@@ -1313,6 +1423,13 @@ fn estimate_request_cost(
             .map(|id| provider_from_id(id).unwrap_or(Provider::Unknown))
             .unwrap_or(fallback_provider)
     };
+    let open_code = provider == Provider::OpenCode;
+    let open_code_unconfirmed = request.incomplete_reasons.iter().any(|reason| {
+        matches!(
+            reason.as_str(),
+            "requested_model_assumed" | "observed_model_missing"
+        )
+    });
     let same_provider = provider == fallback_provider;
     let observed_model = if request
         .incomplete_reasons
@@ -1327,7 +1444,7 @@ fn estimate_request_cost(
             .or_else(|| same_provider.then_some(fallback_model).flatten())
     };
     let agy = provider == Provider::Antigravity;
-    if agy {
+    if matches!(provider, Provider::Antigravity | Provider::OpenCode) {
         result.missing_token_counts = request
             .incomplete_reasons
             .iter()
@@ -1346,6 +1463,24 @@ fn estimate_request_cost(
                 openai::rates_for_request(model, tier, request_input, period, &mut result)
             })
             .map(|rates| (provider, rates))
+    } else if open_code {
+        if open_code_unconfirmed {
+            None
+        } else {
+            [request.model_id.as_deref(), request.model.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|model| !model.is_empty())
+                .find_map(|model| {
+                    text_model_rates(
+                        provider,
+                        model,
+                        tier,
+                        request_input.unwrap_or_default(),
+                        period,
+                    )
+                })
+        }
     } else {
         let models = [request.model_id.as_deref().filter(|_| agy), observed_model];
         models.into_iter().flatten().find_map(|model| {
@@ -1465,6 +1600,11 @@ fn estimate_request_cost(
         + cache_write_cost.unwrap_or_default()
         + per_million_cost(request.output_tokens, rates.output_per_million);
     result.priced_requests = 1;
+    if open_code {
+        result.catalog_estimated = true;
+        result.catalog_estimated_usd = result.amount_usd;
+        result.catalog_priced_requests = 1;
+    }
     result
 }
 
@@ -1479,13 +1619,15 @@ fn text_model_rates(
         "default" | "auto" => "standard",
         value => value,
     };
+    if provider == Provider::OpenCode {
+        return opencode::rates(model, tier, input).map(|rates| (provider, rates));
+    }
     if provider == Provider::Anthropic {
         let model = normalize_model_id(model);
         return anthropic::rates(&model, tier, input).map(|rates| (provider, rates));
     }
     if !matches!(provider, Provider::Antigravity | Provider::Google) {
-        // OpenCode reports provider-attributed USD when available; never infer
-        // speculative pricing for its many upstream providers.
+        // Never infer speculative pricing for unknown upstream providers.
         return None;
     }
     // Historical agy selections sometimes stored the CLI's entire ID and label column.
@@ -2793,6 +2935,50 @@ mod tests {
     }
 
     #[test]
+    fn opencode_retry_guard_keeps_unrecorded_earlier_aggregate_unpriced() {
+        let mut step = step(
+            Some(HarnessKind::OpenCode),
+            Some("opencode"),
+            Some("opencode-go/gpt-6-luna"),
+            None,
+            StepUsageMetrics {
+                tokens_read: 2_000_000,
+                ..Default::default()
+            },
+        );
+        step.attempts = 2;
+        let latest = step.latest_harness_invocation.as_mut().unwrap();
+        latest.invocation_index = 2;
+        latest.usage = StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        };
+
+        let result = estimate_step_cost_result_at(&step, PricingPeriod::Verified).unwrap();
+        assert_cost(result.amount(), 0.10);
+        assert_eq!(result.unpriced_usage.tokens_read, 1_000_000);
+        assert_eq!(result.text().as_deref(), Some("~$0.10+"));
+
+        let mut with_requests = step.clone();
+        with_requests.request_usage = vec![RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            model: Some("GPT-6 Luna".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_write_input_tokens: Some(0),
+            incomplete_reasons: vec!["request_boundaries_unknown".into()],
+            ..Default::default()
+        }];
+        let result = estimate_step_cost_result_at(&with_requests, PricingPeriod::Verified).unwrap();
+        assert_cost(result.amount(), 0.10);
+        assert_eq!(result.unpriced_usage.tokens_read, 1_000_000);
+        assert_eq!(result.text().as_deref(), Some("~$0.10+"));
+    }
+
+    #[test]
     fn mixed_provider_step_does_not_inherit_codex_tier_for_antigravity_record() {
         let mut step = step(
             Some(HarnessKind::Codex),
@@ -3146,6 +3332,410 @@ mod tests {
             Some(0.03)
         );
         assert!(legacy.reported_turn_usd_partial.is_none());
+    }
+
+    #[test]
+    fn opencode_catalog_prices_exact_confirmed_ids_and_keeps_catalogs_independent() {
+        let direct = |model: &str| {
+            let record = request_usage(model, "standard", 1_000_000, 0, Some(0), 0);
+            estimate_request_cost(
+                &record,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+        };
+        for (model, expected) in [
+            ("opencode-go/gpt-6-luna", 0.20),
+            ("opencode-go/claude-haiku-5-5", 0.50),
+            ("opencode-go/gemini-4-neon", 3.00),
+        ] {
+            let result = direct(model);
+            assert_cost(result.amount(), expected);
+            assert!(result.catalog_estimated);
+            assert!(!result.reported_usd);
+            assert!(!result.is_incomplete(), "{model}");
+            assert_eq!(result.text(), Some(format!("~${expected:.2}")));
+            assert!(
+                result
+                    .price_sources()
+                    .contains(&"Model vendor API rates (API-equivalent; not OpenCode billing).")
+            );
+            // Complete recorded catalog pricing is a quota-neutral estimate.
+            assert_eq!(result.spend_amount(), None);
+        }
+        for rejected in [
+            "gpt-6-luna",
+            "GPT-6 Luna",
+            "opencode/gpt-6-luna",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/glm-5.4",
+            "opencode-go/gpt-6-luna-high",
+        ] {
+            let result = direct(rejected);
+            assert_eq!(result.amount(), None, "{rejected}");
+            assert_eq!(result.unpriced_usage.tokens_read, 1_000_000, "{rejected}");
+        }
+        let nonstandard =
+            request_usage("opencode-go/gpt-6-luna", "batch", 1_000_000, 0, Some(0), 0);
+        assert_eq!(
+            estimate_request_cost(
+                &nonstandard,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .amount(),
+            None
+        );
+        let mut missing_boundaries = request_usage(
+            "opencode-go/gpt-6-luna",
+            "standard",
+            1_000_000,
+            0,
+            Some(0),
+            0,
+        );
+        missing_boundaries
+            .incomplete_reasons
+            .push("request_boundaries_unknown".into());
+        assert_cost(
+            estimate_request_cost(
+                &missing_boundaries,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .amount(),
+            0.10,
+        );
+        let cache_write = request_usage(
+            "opencode-go/gemini-4-neon",
+            "standard",
+            1_000_000,
+            0,
+            Some(1),
+            0,
+        );
+        let result = estimate_request_cost(
+            &cache_write,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_eq!(result.amount(), None);
+        assert_eq!(result.unpriced_usage.tokens_read, 1_000_000);
+        assert_eq!(result.unpriced_usage.tokens_cache_written, 1);
+    }
+
+    #[test]
+    fn opencode_recorded_turns_prefer_provider_usd_and_mix_sources() {
+        let catalog_record = |id: &str| RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some(id.into()),
+            model: Some("GPT-6 Luna".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let price = |records: &[RequestUsageRecord]| {
+            estimate_cost_result(
+                aggregate_request_usage(records),
+                records,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .unwrap()
+        };
+        let catalog = price(&[catalog_record("catalog")]);
+        assert_eq!(catalog.text().as_deref(), Some("~$0.20"));
+        assert!(catalog.catalog_estimated && !catalog.is_incomplete());
+        assert_eq!(catalog.spend_amount(), None);
+
+        for (reported_exact, reported_partial, expected, reported, partial) in [
+            (Some(0.02), None, "$0.02", true, false),
+            (Some(0.0), None, "$0.00", true, false),
+            (None, Some(0.03), "$0.03+", true, true),
+        ] {
+            let mut record = catalog_record("provider");
+            record.reported_turn_usd = reported_exact.and_then(serde_json::Number::from_f64);
+            record.reported_turn_usd_partial =
+                reported_partial.and_then(serde_json::Number::from_f64);
+            let result = price(std::slice::from_ref(&record));
+            assert_eq!(result.text().as_deref(), Some(expected));
+            assert_eq!(result.reported_usd, reported);
+            assert_eq!(result.reported_usd_partial, partial);
+            assert!(!result.catalog_estimated);
+            assert!(
+                !result
+                    .price_sources()
+                    .iter()
+                    .any(|source| source.starts_with("Model vendor API rates"))
+            );
+            assert!(
+                result
+                    .price_sources()
+                    .iter()
+                    .any(|source| source.starts_with("USD reported by provider"))
+            );
+        }
+
+        // A zero partial report is provisional and falls back to the catalog.
+        let mut provisional = catalog_record("provisional");
+        provisional.reported_turn_usd_partial = Some(0.into());
+        let result = price(std::slice::from_ref(&provisional));
+        assert_eq!(result.text().as_deref(), Some("~$0.20"));
+        assert!(result.catalog_estimated && !result.reported_usd);
+
+        let mut provider = catalog_record("provider");
+        provider.model = Some("unlisted".into());
+        provider.model_id = Some("opencode-go/unlisted".into());
+        provider.reported_turn_usd = serde_json::Number::from_f64(0.20);
+        let mixed = price(&[catalog_record("catalog"), provider]);
+        assert_eq!(mixed.text().as_deref(), Some("~$0.40"));
+        assert!(mixed.reported_usd && mixed.catalog_estimated && !mixed.is_partial());
+        let sources = mixed.price_sources();
+        assert!(sources.contains(&"USD reported by provider (confirmed final amount)"));
+        assert!(
+            sources.contains(&"Model vendor API rates (API-equivalent; not OpenCode billing).")
+        );
+        assert_cost(mixed.spend_amount(), 0.20);
+    }
+
+    #[test]
+    fn opencode_confirmed_model_identity_is_required_for_aggregates_and_requests() {
+        let usage = StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        };
+        let mut requested = step(
+            Some(HarnessKind::OpenCode),
+            Some("opencode"),
+            None,
+            Some("opencode-go/gpt-6-luna"),
+            usage,
+        );
+        requested.request_usage = vec![RequestUsageRecord {
+            provider: Some("opencode".into()),
+            model: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_write_input_tokens: Some(0),
+            incomplete_reasons: vec!["requested_model_assumed".into()],
+            ..Default::default()
+        }];
+        assert_eq!(
+            estimate_step_cost_result_at(&requested, PricingPeriod::Verified)
+                .unwrap()
+                .amount(),
+            None
+        );
+        let mut actual = requested.clone();
+        actual
+            .latest_harness_invocation
+            .as_mut()
+            .unwrap()
+            .actual_model = Some("opencode-go/gpt-6-luna".into());
+        actual.request_usage[0].incomplete_reasons.clear();
+        assert_cost(
+            estimate_step_cost_result_at(&actual, PricingPeriod::Verified)
+                .unwrap()
+                .amount(),
+            0.20,
+        );
+        let mut unconfirmed_record = actual.clone();
+        unconfirmed_record.request_usage[0]
+            .incomplete_reasons
+            .push("observed_model_missing".into());
+        assert_eq!(
+            estimate_step_cost_result_at(&unconfirmed_record, PricingPeriod::Verified)
+                .unwrap()
+                .amount(),
+            None
+        );
+        for model in [
+            "opencode/go-gpt-6-luna",
+            "GPT-6 Luna",
+            "opencode-go/deepseek-v4.1-flash",
+        ] {
+            let mut wrong = step(
+                Some(HarnessKind::OpenCode),
+                Some("opencode"),
+                Some(model),
+                None,
+                usage,
+            );
+            wrong.request_usage.clear();
+            let result = estimate_step_cost_result_at(&wrong, PricingPeriod::Verified).unwrap();
+            assert_eq!(result.amount(), None, "{model}");
+        }
+        let mut mixed = actual.clone();
+        mixed.request_usage = vec![
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("thread".into()),
+                turn_id: Some("a".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            },
+            RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("thread".into()),
+                turn_id: Some("b".into()),
+                model_id: Some("opencode-go/claude-haiku-5-5".into()),
+                input_tokens: 1_000_000,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            },
+        ];
+        mixed.usage.tokens_read = 3_000_000;
+        let result = estimate_step_cost_result_at(&mixed, PricingPeriod::Verified).unwrap();
+        assert_cost(result.amount(), 0.70);
+        assert!(result.is_partial());
+        assert_eq!(result.unpriced_usage.tokens_read, 1_000_000);
+        assert_eq!(result.text().as_deref(), Some("~$0.70+"));
+    }
+
+    #[test]
+    fn opencode_live_segments_price_confirmed_models_and_cover_characters() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+        let segment = |model_id: &str, input_chars: u64, output_chars: u64| LiveSegment {
+            model: Some("display label".into()),
+            model_id: Some(model_id.into()),
+            input_chars,
+            output_chars,
+            ..Default::default()
+        };
+        let snapshot = |segments: Vec<LiveSegment>, reported_usd, reported_usd_final| LiveUsage {
+            provider: AcpProvider::OpenCode,
+            prompts: [(1, segments)].into(),
+            reported_usd,
+            reported_usd_final,
+            ..Default::default()
+        };
+        let price =
+            |snapshot: &LiveUsage| estimate_live_acp_cost(snapshot, PricingPeriod::Verified);
+
+        let complete = price(&snapshot(
+            vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],
+            None,
+            false,
+        ));
+        assert_cost(complete.amount(), 0.15);
+        assert_eq!(complete.text().as_deref(), Some("≈$0.15"));
+        assert!(complete.catalog_estimated && complete.text_estimated && !complete.reported_usd);
+        let sources = complete.price_sources();
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.contains("one token per four Unicode characters"))
+        );
+        assert!(
+            sources.contains(&"Model vendor API rates (API-equivalent; not OpenCode billing).")
+        );
+
+        // Provider USD takes precedence even when the catalog estimate is complete.
+        let partial = price(&snapshot(
+            vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],
+            Some(0.03),
+            false,
+        ));
+        assert_eq!(partial.text().as_deref(), Some("$0.03+"));
+        assert!(partial.reported_usd && partial.reported_usd_partial);
+        assert!(!partial.catalog_estimated);
+        let exact = price(&snapshot(
+            vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],
+            Some(0.03),
+            true,
+        ));
+        assert_eq!(exact.text().as_deref(), Some("$0.03"));
+        assert!(!exact.catalog_estimated);
+        assert_eq!(
+            price(&snapshot(
+                vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],
+                Some(0.0),
+                true,
+            ))
+            .text()
+            .as_deref(),
+            Some("$0.00")
+        );
+        // A provisional zero does not suppress catalog pricing.
+        let provisional_zero = price(&snapshot(
+            vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],
+            Some(0.0),
+            false,
+        ));
+        assert_eq!(provisional_zero.text().as_deref(), Some("≈$0.15"));
+        assert!(provisional_zero.catalog_estimated);
+
+        // Mid-turn model changes price each segment with its own confirmed model.
+        let changed = price(&snapshot(
+            vec![
+                segment("opencode-go/gemini-4-neon", 4_000_000, 0),
+                segment("opencode-go/gpt-6-luna", 4_000_000, 0),
+            ],
+            None,
+            false,
+        ));
+        assert_cost(changed.amount(), 3.10);
+        assert_eq!(changed.text().as_deref(), Some("≈$3.10"));
+
+        // Reported token deltas cover earlier character text without double counting.
+        let mut covered = snapshot(
+            vec![
+                segment("opencode-go/gemini-4-neon", 4_000_000, 0),
+                LiveSegment {
+                    model: Some("display label".into()),
+                    model_id: Some("opencode-go/gpt-6-luna".into()),
+                    input_tokens: Some(1_000_000),
+                    output_tokens: Some(0),
+                    ..Default::default()
+                },
+            ],
+            None,
+            false,
+        );
+        let covered_cost = price(&covered);
+        assert_cost(covered_cost.amount(), 0.10);
+        assert!(!covered_cost.text_estimated);
+        assert_eq!(covered_cost.text().as_deref(), Some("~$0.10"));
+        covered.reported_usd = Some(0.02);
+        assert_eq!(price(&covered).text().as_deref(), Some("$0.02+"));
+
+        // Unconfirmed segments contribute unpriced usage instead of a requested price.
+        let mut unconfirmed = segment("opencode-go/gpt-6-luna", 4_000_000, 0);
+        unconfirmed.assumed = true;
+        let mixed = price(&snapshot(
+            vec![unconfirmed, segment("opencode-go/gpt-6-luna", 4_000_000, 0)],
+            None,
+            false,
+        ));
+        assert_cost(mixed.amount(), 0.10);
+        assert_eq!(mixed.text().as_deref(), Some("≈$0.10+"));
+        assert_eq!(mixed.unpriced_usage.tokens_read, 1_000_000);
+        assert!(mixed.catalog_estimated);
+
+        // Unconfirmed-only live work stays unknown.
+        let mut only_unconfirmed = segment("opencode-go/gpt-6-luna", 4_000_000, 0);
+        only_unconfirmed.assumed = true;
+        let unknown = price(&snapshot(vec![only_unconfirmed], None, false));
+        assert_eq!(unknown.amount(), None);
+        assert_eq!(unknown.text(), None);
     }
 
     #[test]

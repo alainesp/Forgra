@@ -7,6 +7,19 @@ const INTERACTIVE_SESSION_METADATA_FILE: &str = "session.json";
 const INTERACTIVE_SESSION_TERMINAL_RESULT_FILE: &str = "terminal-result.json";
 const INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION: u32 = 1;
 
+/// In-memory live-usage registration key for an interactive ACP turn.
+pub(super) fn interactive_turn_live_key(
+    session_id: Uuid,
+    turn_index: u32,
+) -> crate::acp::live_usage::InvocationKey {
+    crate::acp::live_usage::InvocationKey {
+        task: session_id,
+        step: "interactive-chat".to_owned(),
+        execution: turn_index,
+        invocation: 1,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[serde(deny_unknown_fields)]

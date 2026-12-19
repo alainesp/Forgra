@@ -664,7 +664,13 @@ impl TuiApp {
                 self.composer.snapshot_input(0),
             ));
         }
-        let launch = begin_codex_session_turn(tab_id, &mut tab, options, Some(turn_index));
+        let launch = begin_codex_session_turn(
+            tab_id,
+            &mut tab,
+            options,
+            Some(turn_index),
+            Some(self.live_acp_usage.clone()),
+        );
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
                 .preview_antigravity_selection(&mut tab.active_quota_model, &mut None);
@@ -839,7 +845,13 @@ impl TuiApp {
         }
         tab.resolve_acp_defaults = false;
         tab.acp_edits = HarnessOptions::default();
-        let launch = begin_codex_session_turn(tab_id, tab, options, turn_index);
+        let launch = begin_codex_session_turn(
+            tab_id,
+            tab,
+            options,
+            turn_index,
+            Some(self.live_acp_usage.clone()),
+        );
         self.mark_interactive_session_running(
             session_id,
             tab_id,
@@ -924,6 +936,7 @@ impl TuiApp {
             .context("Missing saved Ask session")?;
         update.persistence?;
         let index = update.result;
+        let live_usage_store = self.live_acp_usage.clone();
         let tab = self
             .codex_session_tab_mut_by_id(tab_id)
             .context("Ask tab missing")?;
@@ -941,7 +954,8 @@ impl TuiApp {
                 ask_turn_paths(&key.dir(&tab.state_dir), index).markdown,
                 app_tx.clone(),
             );
-            let launch = begin_codex_session_turn(tab_id, tab, options, Some(index));
+            let launch =
+                begin_codex_session_turn(tab_id, tab, options, Some(index), Some(live_usage_store));
             spawn_codex_session_turn(launch, app_tx.clone());
         }
         Ok(())
@@ -1286,6 +1300,7 @@ impl TuiApp {
                         return;
                     }
                 }
+                let live_usage_store = self.live_acp_usage.clone();
                 let next_turn = self.codex_session_tab_mut_by_id(tab_id).and_then(|tab| {
                     if tab.ask.is_none()
                         && !tab.detached_by_clear
@@ -1297,7 +1312,13 @@ impl TuiApp {
                             .map(|p| super::shell::PlanProposal::new(turn_generation, p));
                     }
                     finish_active_codex_session_turn(tab);
-                    app_tx.and_then(|_| prepare_next_queued_codex_session_turn(tab_id, tab))
+                    app_tx.and_then(|_| {
+                        prepare_next_queued_codex_session_turn_with_store(
+                            tab_id,
+                            tab,
+                            Some(live_usage_store),
+                        )
+                    })
                 });
                 self.clear_codex_session_question_dialog_state(&key);
                 if let (Some(app_tx), Some(next_turn)) = (app_tx, next_turn) {
@@ -2723,6 +2744,7 @@ fn begin_codex_session_turn(
     tab: &mut CodexSessionTab,
     options: InteractiveLaunchOptions,
     turn_index: Option<u32>,
+    live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
 ) -> CodexSessionTurnLaunch {
     tab.progress = Default::default();
     tab.proposal = None;
@@ -2787,6 +2809,7 @@ fn begin_codex_session_turn(
             markdown: tab.active_markdown_path(),
             jsonl: tab.jsonl_log_path.clone(),
         },
+        live_usage_store,
     }
 }
 
@@ -2807,11 +2830,21 @@ pub(super) struct CodexSessionTurnLaunch {
     pub(super) codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub(super) output_buffer: SharedCodexSessionOutputBuffer,
     pub(super) log_paths: CodexSessionLogPaths,
+    live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(super) fn prepare_next_queued_codex_session_turn(
     tab_id: u64,
     tab: &mut CodexSessionTab,
+) -> Option<CodexSessionTurnLaunch> {
+    prepare_next_queued_codex_session_turn_with_store(tab_id, tab, None)
+}
+
+pub(super) fn prepare_next_queued_codex_session_turn_with_store(
+    tab_id: u64,
+    tab: &mut CodexSessionTab,
+    live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
 ) -> Option<CodexSessionTurnLaunch> {
     let queued_turn = tab.queued_turns.pop_front()?;
     if let Some(input) = queued_turn.input
@@ -2822,8 +2855,13 @@ pub(super) fn prepare_next_queued_codex_session_turn(
         draft.ask_lock = None;
         tab.pending_first_send = Some(PendingFirstSend::capture(draft, input));
     }
-    let mut launch =
-        begin_codex_session_turn(tab_id, tab, queued_turn.options, queued_turn.turn_index);
+    let mut launch = begin_codex_session_turn(
+        tab_id,
+        tab,
+        queued_turn.options,
+        queued_turn.turn_index,
+        live_usage_store,
+    );
     launch.fallback = queued_turn.fallback;
     Some(launch)
 }

@@ -475,24 +475,40 @@ impl TurnUsage {
                 "requested_model_assumed" | "observed_model_missing"
             )
         });
-        let reported = usage["model"]
-            .as_str()
-            .map(|model| (model, session.option_label("model", model).unwrap_or(model)));
-        let selected = if let Some((model, label)) = reported {
+        let reported = usage["model"].as_str().map(|model| {
+            if session.provider() == Provider::OpenCode {
+                let id = session
+                    .opencode_model_id_for_report(model)
+                    .unwrap_or_else(|| model.to_owned());
+                let label = session.option_label("model", &id).unwrap_or(&id).to_owned();
+                (id, label)
+            } else {
+                (
+                    model.to_owned(),
+                    session
+                        .option_label("model", model)
+                        .unwrap_or(model)
+                        .to_owned(),
+                )
+            }
+        });
+        let selected = if let Some((model, label)) = &reported {
             let matches = [active.model.as_deref(), active.model_id.as_deref()]
                 .into_iter()
                 .flatten()
                 .any(|existing| existing == model || existing == label);
-            (unconfirmed || !matches).then_some((model, label))
+            (unconfirmed || !matches).then(|| (model.clone(), label.clone()))
         } else if sole_prompt && unconfirmed {
-            session.current_choice("model")
+            session
+                .current_choice("model")
+                .map(|(model, label)| (model.to_owned(), label.to_owned()))
         } else {
             None
         };
         if let Some(live) = &self.live
             && let Some(segments) = live.handle.lock().prompts.get_mut(&id)
         {
-            if let Some((model, label)) = reported {
+            if let Some((model, label)) = &reported {
                 confirm_model(segments, model, label);
             }
             let segment = segments.last_mut().expect("initial live segment");
@@ -541,8 +557,8 @@ impl TurnUsage {
             );
         }
         if let Some((model_id, label)) = selected {
-            active.model = Some(label.to_owned());
-            active.model_id = (model_id != label).then(|| model_id.to_owned());
+            active.model = Some(label.clone());
+            active.model_id = (model_id != label).then_some(model_id);
             active
                 .incomplete_reasons
                 .retain(|s| s != "requested_model_assumed" && s != "observed_model_missing");

@@ -335,7 +335,8 @@ impl<'a> LimitTask<'a> {
                     record.origin_index,
                     HarnessInvocationStatus::Completed,
                 )
-                && let Some(cost) = explanation_cost(record, period).and_then(|cost| cost.amount())
+                && let Some(cost) =
+                    explanation_cost(record, period).and_then(|cost| cost.spend_amount())
             {
                 *total.get_or_insert(0.0) += cost;
             }
@@ -350,7 +351,7 @@ impl<'a> LimitTask<'a> {
                     )
                     && let Some(cost) =
                         estimate_harness_invocations_cost_result(std::slice::from_ref(call), period)
-                            .and_then(|cost| cost.amount())
+                            .and_then(|cost| cost.spend_amount())
                 {
                     *total.get_or_insert(0.0) += cost;
                 }
@@ -397,7 +398,7 @@ impl<'a> LimitTask<'a> {
             let cost = if prior.is_some() || matches!(scope, CostScope::Continuing(_)) {
                 estimate_latest_invocation_cost_usd(step, period)
             } else {
-                main_step_cost(step, period).and_then(|cost| cost.amount())
+                main_step_cost(step, period).and_then(|cost| cost.spend_amount())
             };
             if let Some(cost) = cost {
                 *total.get_or_insert(0.0) += cost;
@@ -601,13 +602,13 @@ fn known_interactive_cost_in_limit_window(
                     && window.contains(&interactive_turn_cost_timestamp(session, turn))
                 {
                     cost = main_turn_cost(session, turn, period)
-                        .and_then(|result| result.amount())
+                        .and_then(|result| result.spend_amount())
                         .unwrap_or_default();
                 }
                 for record in &turn.explanation_usage {
                     if window.contains(&record.updated_at) {
                         cost += explanation_cost(record, period)
-                            .and_then(|result| result.amount())
+                            .and_then(|result| result.spend_amount())
                             .unwrap_or_default();
                     }
                 }

@@ -1,6 +1,7 @@
 use std::hash::Hasher;
 
 use super::*;
+use crate::acp::live_usage::LiveUsage;
 
 const UNKNOWN_HARNESS: &str = "unknown";
 const UNKNOWN_MODEL: &str = "unknown";
@@ -612,6 +613,7 @@ impl ChartLocStats {
 pub(super) struct ChartsTotals {
     pub(super) known_cost_usd: f64,
     pub(super) cost_incomplete: bool,
+    text_estimated: bool,
     cost_partial: bool,
     pub(super) unknown_price_usage: StepUsageMetrics,
     pub(super) elapsed_ms: u64,
@@ -632,6 +634,8 @@ pub(super) struct ChartsStepCostTime {
     pub(super) step_id: String,
     pub(super) known_cost_usd: f64,
     pub(super) elapsed_ms: u64,
+    pub(super) cost_incomplete: bool,
+    text_estimated: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -653,6 +657,8 @@ pub(super) struct ChartsCostBucket {
     pub(super) upper_usd: f64,
     pub(super) count: usize,
     pub(super) total_cost_usd: f64,
+    pub(super) cost_incomplete: bool,
+    text_estimated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -663,6 +669,7 @@ pub(super) struct ChartsTaskRow {
     pub(super) created_at: OffsetDateTime,
     pub(super) known_cost_usd: f64,
     pub(super) cost_incomplete: bool,
+    text_estimated: bool,
     cost_partial: bool,
     pub(super) unknown_price_usage: StepUsageMetrics,
     pub(super) elapsed_ms: u64,
@@ -700,6 +707,7 @@ struct AskContribution {
 struct StepContribution {
     known_cost_usd: Option<f64>,
     cost_incomplete: bool,
+    text_estimated: bool,
     cost_partial: bool,
     unknown_price_usage: StepUsageMetrics,
     usage: StepUsageMetrics,
@@ -756,6 +764,7 @@ fn aggregate_charts(
         let loc = loc_stats.get(&chart_task.metadata.id).copied().flatten();
         let mut task_known_cost = 0.0;
         let mut task_cost_incomplete = false;
+        let mut task_text_estimated = false;
         let mut task_cost_partial = false;
         let mut task_unknown_usage = StepUsageMetrics::default();
         let mut task_usage = StepUsageMetrics::default();
@@ -783,6 +792,7 @@ fn aggregate_charts(
 
             task_known_cost += contribution.known_cost_usd.unwrap_or(0.0);
             task_cost_incomplete |= contribution.cost_incomplete;
+            task_text_estimated |= contribution.text_estimated;
             task_cost_partial |= contribution.cost_partial;
             task_unknown_usage.saturating_add_assign(contribution.unknown_price_usage);
             task_usage.saturating_add_assign(contribution.usage);
@@ -797,6 +807,8 @@ fn aggregate_charts(
                     });
             cost_time.known_cost_usd += contribution.known_cost_usd.unwrap_or(0.0);
             cost_time.elapsed_ms = cost_time.elapsed_ms.saturating_add(contribution.elapsed_ms);
+            cost_time.cost_incomplete |= contribution.cost_incomplete;
+            cost_time.text_estimated |= contribution.text_estimated;
 
             let tokens =
                 step_tokens
@@ -810,6 +822,7 @@ fn aggregate_charts(
 
         totals.known_cost_usd += task_known_cost;
         totals.cost_incomplete |= task_cost_incomplete;
+        totals.text_estimated |= task_text_estimated;
         totals.cost_partial |= task_cost_partial;
         totals
             .unknown_price_usage
@@ -834,6 +847,7 @@ fn aggregate_charts(
             created_at: chart_task.metadata.created_at,
             known_cost_usd: task_known_cost,
             cost_incomplete: task_cost_incomplete,
+            text_estimated: task_text_estimated,
             cost_partial: task_cost_partial,
             unknown_price_usage: task_unknown_usage,
             elapsed_ms: task_elapsed_ms,
@@ -875,7 +889,11 @@ fn build_task_cost_histogram(tasks: &[ChartsTaskRow]) -> ChartsCostHistogram {
     let mut no_known_cost_count = 0;
     for task in tasks {
         if task.known_cost_usd.is_finite() && task.known_cost_usd > 0.0 {
-            known_costs.push(task.known_cost_usd);
+            known_costs.push((
+                task.known_cost_usd,
+                task.cost_incomplete,
+                task.text_estimated,
+            ));
         } else {
             no_known_cost_count += 1;
         }
@@ -887,7 +905,10 @@ fn build_task_cost_histogram(tasks: &[ChartsTaskRow]) -> ChartsCostHistogram {
         };
     }
 
-    let max_cost = known_costs.iter().copied().fold(0.0, f64::max);
+    let max_cost = known_costs
+        .iter()
+        .map(|(cost, _, _)| *cost)
+        .fold(0.0, f64::max);
     let bucket_width = nice_cost_bucket_width(max_cost, RUN_COST_HISTOGRAM_BUCKETS);
     if bucket_width <= 0.0 || !bucket_width.is_finite() {
         return ChartsCostHistogram {
@@ -904,11 +925,13 @@ fn build_task_cost_histogram(tasks: &[ChartsTaskRow]) -> ChartsCostHistogram {
         })
         .collect::<Vec<_>>();
 
-    for cost in known_costs {
+    for (cost, incomplete, text_estimated) in known_costs {
         let index = ((cost / bucket_width).floor() as usize).min(RUN_COST_HISTOGRAM_BUCKETS - 1);
         let bucket = &mut buckets[index];
         bucket.count += 1;
         bucket.total_cost_usd += cost;
+        bucket.cost_incomplete |= incomplete;
+        bucket.text_estimated |= text_estimated;
     }
 
     let max_count = buckets.iter().map(|bucket| bucket.count).max().unwrap_or(0);
@@ -1088,7 +1111,10 @@ fn usage_contribution(
         });
     StepContribution {
         known_cost_usd,
-        cost_incomplete: result.as_ref().is_some_and(UsageCostResult::is_incomplete),
+        cost_incomplete: result
+            .as_ref()
+            .is_some_and(|result| result.is_incomplete() || result.catalog_estimated),
+        text_estimated: result.as_ref().is_some_and(|result| result.text_estimated),
         cost_partial: result.as_ref().is_some_and(UsageCostResult::is_partial)
             || !unknown_price_usage.is_empty(),
         unknown_price_usage,
@@ -1527,8 +1553,9 @@ impl TuiApp {
                 [
                     (
                         "Known cost",
-                        format_chart_cost(
+                        format_chart_cost_flags(
                             totals.known_cost_usd,
+                            totals.text_estimated,
                             totals.cost_incomplete,
                             totals.cost_partial,
                         ),
@@ -1568,12 +1595,21 @@ impl TuiApp {
                 [
                     (
                         "Cost / 1K LOC",
-                        format_cost_per_loc(totals.cost_per_1k_loc_usd),
+                        format_cost_per_loc(
+                            totals.cost_per_1k_loc_usd,
+                            totals.text_estimated,
+                            totals.cost_incomplete,
+                        ),
                     ),
                     ("Source LOC", format_source_loc(source_loc)),
                     (
                         "Unattributed cost",
-                        format_usd_estimate(totals.unattributed_cost_usd),
+                        format_chart_cost_flags(
+                            totals.unattributed_cost_usd,
+                            totals.text_estimated,
+                            totals.cost_incomplete,
+                            false,
+                        ),
                     ),
                 ],
                 self.palette,
@@ -1642,7 +1678,12 @@ impl TuiApp {
                         format_cost_bucket_range(bucket),
                         ascii_bar_usize(bucket.count, histogram.max_count, bar_width),
                         bucket.count,
-                        format_usd_estimate(bucket.total_cost_usd)
+                        format_chart_cost_flags(
+                            bucket.total_cost_usd,
+                            bucket.text_estimated,
+                            bucket.cost_incomplete,
+                            false
+                        )
                     ))
                 })
                 .collect()
@@ -1690,7 +1731,12 @@ impl TuiApp {
                         "{:<16} cost {} {:>8}  time {} {:>8}",
                         compact_name_part(step_display_name(&step.step_id), 16),
                         ascii_bar_f64(step.known_cost_usd, max_cost, bar_width),
-                        format_usd_estimate(step.known_cost_usd),
+                        format_chart_cost_flags(
+                            step.known_cost_usd,
+                            step.text_estimated,
+                            step.cost_incomplete,
+                            false
+                        ),
                         ascii_bar_u64(step.elapsed_ms, max_time, bar_width),
                         format_duration_ms(step.elapsed_ms)
                     ))
@@ -1771,8 +1817,9 @@ impl TuiApp {
                     Cell::from(format_date(task.created_at)),
                     Cell::from(task.workflow_id.clone()),
                     Cell::from(task_status_id(task.status)),
-                    Cell::from(format_chart_cost(
+                    Cell::from(format_chart_cost_flags(
                         task.known_cost_usd,
+                        task.text_estimated,
                         task.cost_incomplete,
                         task.cost_partial,
                     )),
@@ -2033,7 +2080,22 @@ impl TuiApp {
                     .find_map(|r| r.model.clone())
                     .or_else(|| turn.requested_model.clone())
                     .unwrap_or_else(|| UNKNOWN_MODEL.into());
-                let result = estimate_interactive_turn_cost(record, turn, PricingPeriod::at(now));
+                let live_key = interactive_turn_live_key(record.id, turn.index);
+                let live = turn
+                    .status
+                    .is_running()
+                    .then(|| self.live_acp_usage.snapshot(&live_key))
+                    .flatten();
+                let result = estimate_interactive_turn_cost_with_live(
+                    record,
+                    turn,
+                    live.as_ref(),
+                    PricingPeriod::at(now),
+                );
+                let usage = match (&live, turn.status.is_running()) {
+                    (Some(snapshot), true) => live_chart_usage(snapshot),
+                    _ => turn_tokens(turn),
+                };
                 turns.push(AskContribution {
                     model,
                     harness: record.harness.id().into(),
@@ -2041,11 +2103,7 @@ impl TuiApp {
                         .completed_at
                         .or(turn.started_at)
                         .unwrap_or(record.updated_at),
-                    contribution: usage_contribution(
-                        turn_tokens(turn),
-                        result,
-                        turn.elapsed_ms(now),
-                    ),
+                    contribution: usage_contribution(usage, result, turn.elapsed_ms(now)),
                 });
             }
         }
@@ -2216,8 +2274,28 @@ fn format_tilde_usd(usd: f64) -> String {
     format!("~{}", format_usd_estimate(usd))
 }
 
+fn live_chart_usage(snapshot: &LiveUsage) -> StepUsageMetrics {
+    let tokens = estimate_live_acp_tokens(snapshot);
+    StepUsageMetrics {
+        tokens_read: tokens.input.value.unwrap_or_default(),
+        tokens_written: tokens.output.value.unwrap_or_default(),
+        tokens_cached: tokens.cached.value.unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 fn format_chart_cost(usd: f64, incomplete: bool, partial: bool) -> String {
-    super::task_cost::format_cost(usd, false, incomplete, partial)
+    format_chart_cost_flags(usd, false, incomplete, partial)
+}
+
+fn format_chart_cost_flags(
+    usd: f64,
+    text_estimated: bool,
+    incomplete: bool,
+    partial: bool,
+) -> String {
+    super::task_cost::format_cost(usd, text_estimated, incomplete, partial)
 }
 
 fn uncached_read_tokens(usage: StepUsageMetrics) -> u64 {
@@ -2253,14 +2331,8 @@ fn format_duration_ms(ms: u64) -> String {
     format!("{}h{:02}m", minutes / 60, minutes % 60)
 }
 
-fn format_cost_per_loc(cost: f64) -> String {
-    if !cost.is_finite() || cost <= 0.0 {
-        "$0.00".to_owned()
-    } else if cost < 0.01 {
-        "<$0.01".to_owned()
-    } else {
-        format!("${cost:.2}")
-    }
+fn format_cost_per_loc(cost: f64, text_estimated: bool, incomplete: bool) -> String {
+    format_chart_cost_flags(cost, text_estimated, incomplete, false)
 }
 
 fn format_source_loc(status: SourceLocStatus) -> String {
@@ -3467,6 +3539,159 @@ diff --git a/a.txt b/a.txt
     }
 
     #[test]
+    fn opencode_catalog_estimates_mark_chart_costs_and_mixed_totals() {
+        let (_work, root) = crate::test_support::temp_utf8_dir();
+        let now = time::macros::datetime!(2026-12-15 12:00 UTC);
+        let mut opencode = step(
+            "implement",
+            HarnessKind::OpenCode,
+            "opencode-go/gpt-6-luna",
+            StepUsageMetrics {
+                tokens_read: 1_000_000,
+                ..Default::default()
+            },
+            1_000,
+        );
+        opencode.request_usage = vec![RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            model: Some("GPT-6 Luna".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        }];
+        let mut exact = step(
+            "review",
+            HarnessKind::Codex,
+            "gpt-5.5",
+            StepUsageMetrics {
+                tokens_read: 100_000,
+                ..Default::default()
+            },
+            2_000,
+        );
+        exact.request_usage = vec![RequestUsageRecord {
+            provider: Some("openai".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            model: Some("gpt-5.5".into()),
+            service_tier: Some("standard".into()),
+            input_tokens: 100_000,
+            output_tokens: 0,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        }];
+        let task = recent_task(
+            &root,
+            "wf",
+            TaskStatus::Completed,
+            now,
+            vec![opencode, exact],
+        );
+        let filters = ChartsFilterState {
+            time: ChartsTimeFilter::All,
+            ..Default::default()
+        };
+        let aggregate = aggregate_charts_for_test(&[task], &filters, now);
+
+        assert!(aggregate.totals.cost_incomplete);
+        assert_eq!(
+            format_chart_cost(
+                aggregate.totals.known_cost_usd,
+                aggregate.totals.cost_incomplete,
+                aggregate.totals.cost_partial,
+            ),
+            "~$0.70"
+        );
+        assert_eq!(
+            format_cost_per_loc(
+                aggregate.totals.cost_per_1k_loc_usd,
+                aggregate.totals.text_estimated,
+                aggregate.totals.cost_incomplete,
+            ),
+            "~$0.00"
+        );
+        assert_eq!(
+            format_chart_cost(
+                aggregate.totals.unattributed_cost_usd,
+                aggregate.totals.cost_incomplete,
+                false,
+            ),
+            "~$0.70"
+        );
+        let opencode_row = aggregate
+            .step_cost_time
+            .iter()
+            .find(|row| row.step_id == "implement")
+            .unwrap();
+        assert!(opencode_row.cost_incomplete);
+        assert_eq!(
+            format_chart_cost(
+                opencode_row.known_cost_usd,
+                opencode_row.cost_incomplete,
+                false
+            ),
+            "~$0.20"
+        );
+        let exact_row = aggregate
+            .step_cost_time
+            .iter()
+            .find(|row| row.step_id == "review")
+            .unwrap();
+        assert!(!exact_row.cost_incomplete);
+        assert_eq!(
+            format_chart_cost(exact_row.known_cost_usd, exact_row.cost_incomplete, false),
+            "$0.50"
+        );
+        let bucket = aggregate
+            .cost_histogram
+            .buckets
+            .iter()
+            .find(|bucket| bucket.total_cost_usd > 0.0)
+            .unwrap();
+        assert!(bucket.cost_incomplete);
+        assert_eq!(
+            format_chart_cost(bucket.total_cost_usd, bucket.cost_incomplete, false),
+            "~$0.70"
+        );
+    }
+
+    #[test]
+    fn live_text_chart_contributions_keep_the_approximate_marker() {
+        use crate::acp::live_usage::LiveSegment;
+        use crate::acp::provider::Provider as AcpProvider;
+        let snapshot = LiveUsage {
+            provider: AcpProvider::OpenCode,
+            prompts: [(
+                1,
+                vec![LiveSegment {
+                    model_id: Some("opencode-go/gpt-6-luna".into()),
+                    input_chars: 4_000_000,
+                    ..Default::default()
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let result = estimate_live_acp_cost(&snapshot, PricingPeriod::Verified);
+        let contribution = usage_contribution(live_chart_usage(&snapshot), Some(result), 1_000);
+        assert!(contribution.text_estimated);
+        assert!(contribution.cost_incomplete);
+        assert_eq!(
+            format_chart_cost_flags(
+                contribution.known_cost_usd.unwrap(),
+                contribution.text_estimated,
+                contribution.cost_incomplete,
+                contribution.cost_partial,
+            ),
+            "≈$0.10"
+        );
+    }
+
+    #[test]
     fn acp_charts_preserve_partial_and_reported_turn_costs() {
         let (_work, root) = crate::test_support::temp_utf8_dir();
         let mut step = step(
@@ -3611,6 +3836,7 @@ diff --git a/a.txt b/a.txt
             created_at: OffsetDateTime::UNIX_EPOCH,
             known_cost_usd,
             cost_incomplete: false,
+            text_estimated: false,
             cost_partial: false,
             unknown_price_usage: StepUsageMetrics::default(),
             elapsed_ms: 0,

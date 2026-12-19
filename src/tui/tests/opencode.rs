@@ -211,6 +211,17 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
     app.composer.set_prompt("WAIT_STEER".into());
     app.handle_key(enter, &tx, &logs).unwrap();
     wait_for_rendered(&mut app, &mut rx, &tx, "working").await;
+    let chat = app.focused_chat().unwrap();
+    let live_key = interactive_turn_live_key(
+        chat.session_id,
+        chat.active_turn_index.expect("running chat turn index"),
+    );
+    let snapshot = app
+        .live_acp_usage
+        .snapshot(&live_key)
+        .expect("running OpenCode chat live usage snapshot");
+    assert_eq!(snapshot.provider, crate::acp::provider::Provider::OpenCode);
+    assert!(!snapshot.prompts.is_empty());
     app.composer.set_prompt("adjust the work".into());
     app.handle_key(enter, &tx, &logs).unwrap();
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;

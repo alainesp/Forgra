@@ -187,7 +187,7 @@ impl DashboardCostProjection {
                 } else {
                     self.unpriceable_attempts = self.unpriceable_attempts.saturating_add(1);
                 }
-                self.incomplete |= result.is_incomplete();
+                self.incomplete |= result.is_incomplete() || result.catalog_estimated;
                 self.unpriced_usage
                     .saturating_add_assign(result.unpriced_usage);
                 if result.is_partial() {
@@ -1002,7 +1002,7 @@ fn load_dashboard_task_projection(
                         } else {
                             step.cost.unpriceable_attempts = 1;
                         }
-                        step.cost.incomplete = result.is_incomplete();
+                        step.cost.incomplete = result.is_incomplete() || result.catalog_estimated;
                         step.cost.unpriced_usage = result.unpriced_usage;
                     }
                     None => step.cost.unpriceable_attempts = 1,

@@ -1000,7 +1000,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
                     body.row_count() + usize::from(stacked),
                 )
                 .height,
-                title: UnicodeWidthStr::width(dialog.title.as_str()),
+                title: completion_result_title_line(dialog, palette, icon_mode).width(),
                 model: (body, stacked),
                 progress: |(body, _), n| body_progress(body, n),
             };
@@ -1072,7 +1072,9 @@ pub(in crate::tui) fn render_completion_result_dialog(
         content_area.height,
         rendered_row_count,
         max_scroll,
+        popup.width.saturating_sub(2) as usize,
         palette,
+        icon_mode,
     );
     let border = Block::default()
         .borders(Borders::ALL)
@@ -1762,14 +1764,12 @@ fn completion_body(
     body
 }
 
-fn completion_result_dialog_title_line(
+fn completion_result_title_line(
     dialog: &CompletionResultDialog,
-    viewport_height: u16,
-    rendered_row_count: usize,
-    max_scroll: usize,
     palette: ThemePalette,
+    icon_mode: IconMode,
 ) -> Line<'static> {
-    let mut title = match dialog.difficulty {
+    match dialog.difficulty {
         Some(rating) => Line::from(vec![
             Span::raw("Difficulty: "),
             Span::styled(
@@ -1777,18 +1777,53 @@ fn completion_result_dialog_title_line(
                 crate::tui::dashboard::difficulty_style(rating, palette),
             ),
         ]),
-        None => Line::from(dialog.title.clone()),
-    };
-    if max_scroll > 0 {
+        None => match &dialog.result {
+            CompletionResult::Review(review, minimum) => {
+                review_verdict_title_line(review, *minimum, palette, icon_mode, false)
+            }
+            _ => Line::from(dialog.title.clone()),
+        },
+    }
+}
+
+fn completion_result_dialog_title_line(
+    dialog: &CompletionResultDialog,
+    viewport_height: u16,
+    rendered_row_count: usize,
+    max_scroll: usize,
+    available_width: usize,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) -> Line<'static> {
+    let scroll = (max_scroll > 0).then(|| {
         let start = dialog.body_scroll.saturating_add(1);
         let end = dialog
             .body_scroll
             .saturating_add(viewport_height as usize)
             .min(rendered_row_count);
-        title.spans.push(Span::styled(
-            format!(" {start}-{end}/{rendered_row_count}"),
-            palette.muted_style(),
-        ));
+        format!(" {start}-{end}/{rendered_row_count}")
+    });
+    let review_title =
+        dialog.difficulty.is_none() && matches!(&dialog.result, CompletionResult::Review(..));
+    let mut title = if dialog.difficulty.is_none()
+        && let CompletionResult::Review(review, minimum) = &dialog.result
+    {
+        let full = review_verdict_title_line(review, *minimum, palette, icon_mode, false);
+        if full.width() <= available_width {
+            full
+        } else {
+            review_verdict_title_line(review, *minimum, palette, icon_mode, true)
+        }
+    } else {
+        completion_result_title_line(dialog, palette, icon_mode)
+    };
+    if let Some(scroll) = scroll {
+        let counter_width = UnicodeWidthStr::width(scroll.as_str());
+        if !review_title || title.width().saturating_add(counter_width) <= available_width {
+            title
+                .spans
+                .push(Span::styled(scroll, palette.muted_style()));
+        }
     }
     title
 }
@@ -6116,17 +6151,7 @@ fn approval_dialog_title_line(
         Some(CheckpointBody::CommitMessage(_)) => Line::from(GIT_COMMIT_MESSAGE_TITLE),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
-            let (label, icon, style) = review_checkpoint_verdict_parts(
-                &review.artifact,
-                review.minimum,
-                palette,
-                icon_mode,
-            );
-            Line::from(vec![
-                Span::styled(icon.to_owned(), style),
-                Span::raw(" "),
-                Span::styled(format!("{label} · Minimum {:?}", review.minimum), style),
-            ])
+            review_verdict_title_line(&review.artifact, review.minimum, palette, icon_mode, false)
         }
         Some(
             CheckpointBody::Plan { .. }
@@ -6799,6 +6824,32 @@ fn review_checkpoint_verdict_parts(
                 .fg(palette.success)
                 .add_modifier(Modifier::BOLD),
         )
+    }
+}
+
+pub(super) fn review_verdict_title_line(
+    review: &ReviewResultV3,
+    minimum: ReviewImpact,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+    compact: bool,
+) -> Line<'static> {
+    let (label, icon, style) = review_checkpoint_verdict_parts(review, minimum, palette, icon_mode);
+    if compact {
+        let verdict = if review.is_blocking(minimum) {
+            "Blocked"
+        } else {
+            "Passed"
+        };
+        Line::from(Span::styled(
+            format!("{verdict} · Minimum {minimum:?}"),
+            style,
+        ))
+    } else {
+        Line::from(Span::styled(
+            format!("{icon} {label} · Minimum {minimum:?}"),
+            style,
+        ))
     }
 }
 

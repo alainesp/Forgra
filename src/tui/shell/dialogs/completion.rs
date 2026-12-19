@@ -275,18 +275,23 @@ impl CompletionResult {
             }
             Self::Implementation(result) => implementation_checkpoint_body_text(result, palette),
             Self::Tests(result) => tests_result_body_text(result, palette),
-            Self::Review(review, minimum) => {
-                let (verdict, icon, style) =
-                    review_checkpoint_verdict_parts(review, *minimum, palette, icon_mode);
-                let mut text = Text::from(Line::styled(
-                    format!("{icon} {verdict} · Minimum {minimum:?}"),
-                    style,
-                ));
-                for row in review.checklist() {
-                    text.push_line(Line::default());
-                    text.extend(Text::from(row.feedback()));
+            Self::Review(review, _) => {
+                let rows = review.checklist();
+                if rows.is_empty() {
+                    Text::from(Line::from(Span::styled(
+                        "No findings.",
+                        palette.muted_style(),
+                    )))
+                } else {
+                    let mut text = Text::default();
+                    for (index, row) in rows.into_iter().enumerate() {
+                        if index > 0 {
+                            text.push_line(Line::default());
+                        }
+                        text.extend(Text::from(row.feedback()));
+                    }
+                    text
                 }
-                text
             }
             Self::Git(message) => commit_message_body_text(message),
             Self::Json(text) | Self::Unavailable(text) => Text::from(text.clone()),

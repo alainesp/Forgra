@@ -13290,9 +13290,10 @@ fn review_minimum_completed_preview_uses_saved_threshold() {
     for _ in 0..2 {
         let text = render_to_text(&mut app, 120, 32);
         assert!(
-            text.contains("Review passed · Minimum High") && text.contains("optional issue"),
+            text.contains("✓ Review passed · Minimum High") && text.contains("optional issue"),
             "{text}"
         );
+        assert_eq!(text.matches("Review passed").count(), 1, "{text}");
     }
 }
 

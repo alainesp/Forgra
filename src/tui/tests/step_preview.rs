@@ -732,14 +732,9 @@ fn completed_formats_are_read_only_and_selectable() {
                 {"impact":"high","issue":"data loss"},
                 {"impact":"medium","issue":"missing test"}
             ]}),
-            vec![
-                "Review found blocking issues",
-                "[HIGH] data loss",
-                "[MEDIUM] missing test",
-                "[LOW] typo",
-            ],
+            vec!["[HIGH] data loss", "[MEDIUM] missing test", "[LOW] typo"],
         ),
-        ("review", json!({"blockers":[]}), vec!["Review passed"]),
+        ("review", json!({"blockers":[]}), vec!["No findings."]),
         (
             "git",
             json!({"subject":"Fix issue", "body":"Details\nSecond line"}),
@@ -1457,7 +1452,7 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 "Review",
                 HarnessRole::WorkflowReview,
                 json!({"blockers":[]}),
-                "Review passed",
+                "No findings.",
             ),
         ] {
             let (_temp, root) = temp_root();
@@ -2364,7 +2359,7 @@ fn all_completion_dialogs_omit_model_header_and_keep_selection_without_io() {
             json!({"blockers": review_blockers}).to_string(),
             "Step",
             "Step",
-            Some("Review found blocking issues"),
+            Some("Issue 1"),
         ),
         (
             "custom",
@@ -3668,4 +3663,391 @@ fn structured_tests_checkpoint_continue_retry_and_stop_keep_action_paths() {
     assert_eq!(metadata.status, TaskStatus::Blocked);
     assert_eq!(metadata.step("tests").unwrap().status, StepStatus::Blocked);
     assert!(!stop_store.question_path("tests").exists());
+}
+
+fn review_preview_task(
+    root: &Utf8Path,
+    minimum: crate::workflows::types::ReviewImpact,
+    blockers: serde_json::Value,
+) -> RecentTask {
+    let (mut run, _) = single_artifact_recent_task(
+        root,
+        "review",
+        "output.json",
+        &json!({ "blockers": blockers }).to_string(),
+    );
+    run.metadata
+        .runtime_options
+        .get_or_insert_default()
+        .review_minimum = minimum;
+    run
+}
+
+#[test]
+fn review_preview_verdict_titles_style_and_bodies_without_io() {
+    use crate::workflows::types::ReviewImpact;
+    for (blocking, blockers, expected_title, expected_body) in [
+        (
+            true,
+            json!([
+                {"impact": "high", "issue": "data loss"},
+                {"impact": "low", "issue": "typo"}
+            ]),
+            "! Review found blocking issues · Minimum High",
+            vec!["[HIGH] data loss", "", "[LOW] typo"],
+        ),
+        (
+            false,
+            json!([{"impact": "medium", "issue": "optional finding"}]),
+            "✓ Review passed · Minimum High",
+            vec!["[MEDIUM] optional finding"],
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let run = review_preview_task(&root, ReviewImpact::High, blockers);
+        let (mut app, _tx, _logs) = test_app_with_channels(root);
+        app.palette.error = Color::Rgb(212, 1, 2);
+        app.palette.success = Color::Rgb(214, 5, 6);
+        app.palette.border = Color::Rgb(77, 88, 99);
+        let expected_color = if blocking {
+            app.palette.error
+        } else {
+            app.palette.success
+        };
+        app.show_step_preview(CompletionResultDialog::for_step(
+            &run,
+            "review",
+            Some(&run.metadata.step_executions[0]),
+            None,
+        ));
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 120, 30);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            let x = hit.dialog_area.x.saturating_add(1);
+            let y = hit.dialog_area.y;
+            let width = UnicodeWidthStr::width(expected_title);
+            assert_eq!(buffer_row_text(&buffer, y, x, width as u16), expected_title);
+            for (offset, symbol) in expected_title.chars().enumerate() {
+                let cell = &buffer[(x.saturating_add(offset as u16), y)];
+                assert_eq!(cell.symbol(), symbol.to_string());
+                assert_eq!(cell.fg, expected_color);
+                assert!(cell.modifier.contains(Modifier::BOLD));
+            }
+            let left = &buffer[(hit.dialog_area.x, y)];
+            let right = &buffer[(hit.dialog_area.right().saturating_sub(1), y)];
+            assert_eq!(left.fg, app.palette.border);
+            assert_eq!(right.fg, app.palette.border);
+            assert!(!left.modifier.contains(Modifier::BOLD));
+            let body = buffer_area_text(&buffer, hit.text_area);
+            let lines = body.lines().map(str::trim_end).collect::<Vec<_>>();
+            assert_eq!(&lines[..expected_body.len()], expected_body.as_slice());
+            assert!(
+                !body.contains("Review found blocking issues")
+                    && !body.contains("Review passed")
+                    && !body.contains("Minimum"),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_clean_preview_shows_muted_selectable_no_findings_and_copies_it() {
+    use crate::workflows::types::ReviewImpact;
+    let (_temp, root) = temp_root();
+    let run = review_preview_task(&root, ReviewImpact::Medium, json!([]));
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "review",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let buffer = render_to_buffer(&mut app, 120, 30);
+        let hit = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .clone();
+        let (x, y) =
+            text_position_in_area(&buffer, hit.text_area, "No findings.").expect("placeholder");
+        assert_eq!((x, y), (hit.text_area.x, hit.text_area.y));
+        assert_eq!(buffer[(x, y)].fg, app.palette.muted);
+        assert!(!buffer[(x, y)].modifier.contains(Modifier::BOLD));
+    }
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    let selection = app
+        .dialog_body_selection
+        .as_ref()
+        .expect("placeholder is selectable");
+    assert!(selection.has_selection());
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("No findings."));
+}
+
+#[test]
+fn review_preview_copy_findings_and_placeholder_with_history_without_io() {
+    use crate::workflows::types::ReviewImpact;
+    for archived in [false, true] {
+        for (blockers, expected_body) in [
+            (
+                json!([
+                    {"impact": "low", "issue": "typo"},
+                    {"impact": "high", "issue": "data loss"}
+                ]),
+                "[HIGH] data loss\n\n[LOW] typo",
+            ),
+            (json!([]), "No findings."),
+        ] {
+            let (_temp, root) = temp_root();
+            let mut run = review_preview_task(&root, ReviewImpact::Medium, blockers);
+            let mut request = recorded_request();
+            request.selection.step = "review".into();
+            request.selection.role = Some(HarnessRole::WorkflowReview);
+            run.metadata.step_executions[0].requests.push(request);
+            let (mut app, tx, logs) = test_app_with_channels(root);
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            let scope = if archived {
+                app.dashboard_max_age_hours = 1;
+                app.dashboard_max_age_hours_config = Some(1);
+                run.metadata.updated_at -= time::Duration::hours(24);
+                app.open_core_tab(MainView::ArchivedTasks);
+                TaskDetailHitScope::ArchivedTasks
+            } else {
+                app.open_core_tab(MainView::Dashboard);
+                TaskDetailHitScope::Dashboard
+            };
+            app.recent_tasks = vec![run];
+            click_step(&mut app, scope, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let buffer = render_to_buffer(&mut app, 140, 48);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            let text = buffer_area_text(&buffer, hit.text_area);
+            assert!(text.starts_with("Step"), "{text}");
+            let displayed = text
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(displayed.contains(expected_body), "{text}");
+            assert!(
+                !text.contains("Review found blocking issues")
+                    && !text.contains("Review passed")
+                    && !text.contains("Minimum"),
+                "{text}"
+            );
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let copied = take_test_clipboard_text().unwrap();
+            let (table, body) = copied.split_once("\n\n").unwrap();
+            assert!(table.starts_with("| Step |"), "{copied}");
+            assert_eq!(body, expected_body, "{copied}");
+            assert!(
+                !copied.contains("Review found blocking issues")
+                    && !copied.contains("Review passed")
+                    && !copied.contains("Minimum"),
+                "{copied}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_preview_ascii_and_narrow_compact_titles_without_io() {
+    use crate::workflows::types::ReviewImpact;
+    for (blockers, expected_title) in [
+        (
+            json!([{"impact": "high", "issue": "blocking"}]),
+            "[block] Review found blocking issues · Minimum High",
+        ),
+        (
+            json!([{"impact": "medium", "issue": "optional"}]),
+            "[pass] Review passed · Minimum High",
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let run = review_preview_task(&root, ReviewImpact::High, blockers);
+        let (mut app, _tx, _logs) = test_app_with_channels(root);
+        app.icon_mode = IconMode::Ascii;
+        app.show_step_preview(CompletionResultDialog::for_step(
+            &run,
+            "review",
+            Some(&run.metadata.step_executions[0]),
+            None,
+        ));
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 120, 30);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            let width = UnicodeWidthStr::width(expected_title);
+            assert_eq!(
+                buffer_row_text(
+                    &buffer,
+                    hit.dialog_area.y,
+                    hit.dialog_area.x.saturating_add(1),
+                    width as u16
+                ),
+                expected_title
+            );
+        }
+    }
+    let blocking_many = (1..=10)
+        .map(|index| json!({"impact": "high", "issue": format!("Issue {index}")}))
+        .collect::<Vec<_>>();
+    let passing_many = (1..=10)
+        .map(|index| json!({"impact": "low", "issue": format!("Issue {index}")}))
+        .collect::<Vec<_>>();
+    for (blocking, blockers, expected_title) in [
+        (
+            true,
+            serde_json::Value::Array(blocking_many),
+            "Blocked · Minimum High",
+        ),
+        (
+            false,
+            serde_json::Value::Array(passing_many),
+            "Passed · Minimum High",
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let run = review_preview_task(&root, ReviewImpact::High, blockers);
+        let (mut app, _tx, _logs) = test_app_with_channels(root);
+        app.show_step_preview(CompletionResultDialog::for_step(
+            &run,
+            "review",
+            Some(&run.metadata.step_executions[0]),
+            None,
+        ));
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 26, 12);
+            let hit = app
+                .layout
+                .completion_result_body_hit
+                .as_ref()
+                .unwrap()
+                .clone();
+            assert!(hit.max_scroll > 0, "expected a scrollable review preview");
+            let x = hit.dialog_area.x.saturating_add(1);
+            let y = hit.dialog_area.y;
+            let width = UnicodeWidthStr::width(expected_title) as u16;
+            assert_eq!(
+                buffer_row_text(&buffer, y, x, width),
+                expected_title,
+                "compact verdict was clipped"
+            );
+            let rest_width = hit
+                .dialog_area
+                .width
+                .saturating_sub(2)
+                .saturating_sub(width);
+            let rest = buffer_row_text(&buffer, y, x.saturating_add(width), rest_width);
+            assert!(
+                rest.chars().all(|symbol| symbol == '─'),
+                "unexpected title content: {rest:?}"
+            );
+            let border = buffer_row_text(&buffer, y, hit.dialog_area.x, hit.dialog_area.width);
+            assert!(
+                !border.chars().any(|symbol| symbol.is_ascii_digit()),
+                "{border}"
+            );
+            let cell = &buffer[(x, y)];
+            assert_eq!(
+                cell.fg,
+                if blocking {
+                    app.palette.error
+                } else {
+                    app.palette.success
+                }
+            );
+            assert!(cell.modifier.contains(Modifier::BOLD));
+        }
+    }
+}
+
+#[test]
+fn review_invalid_or_unavailable_preview_keeps_neutral_title() {
+    use crate::workflows::types::ReviewImpact;
+    let (_invalid_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "review", "output.json", "not json");
+    run.metadata
+        .runtime_options
+        .get_or_insert_default()
+        .review_minimum = ReviewImpact::High;
+    let (mut app, _tx, _logs) = test_app_with_channels(root.clone());
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "review",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 120, 30);
+        let hit = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            buffer_row_text(
+                &buffer,
+                hit.dialog_area.y,
+                hit.dialog_area.x.saturating_add(1),
+                6
+            ),
+            "Review"
+        );
+        let body = buffer_area_text(&buffer, hit.text_area);
+        assert!(body.contains("Result unavailable."), "{body}");
+        assert!(
+            !body.contains("Review passed") && !body.contains("Review found blocking issues"),
+            "{body}"
+        );
+    }
+    let (mut unavailable_app, _tx, _logs) = test_app_with_channels(root);
+    unavailable_app.show_step_preview(CompletionResultDialog::for_step(&run, "review", None, None));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut unavailable_app, 120, 30);
+    let hit = unavailable_app
+        .layout
+        .completion_result_body_hit
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        buffer_row_text(
+            &buffer,
+            hit.dialog_area.y,
+            hit.dialog_area.x.saturating_add(1),
+            6
+        ),
+        "Review"
+    );
+    let body = buffer_area_text(&buffer, hit.text_area);
+    assert!(body.contains("Result unavailable."), "{body}");
+    assert!(
+        !body.contains("Review passed") && !body.contains("Review found blocking issues"),
+        "{body}"
+    );
 }

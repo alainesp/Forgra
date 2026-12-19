@@ -423,8 +423,8 @@ fn rank(level: &str) -> Option<usize> {
     .iter()
     .position(|v| same(v, level))
 }
-fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
-    let mut groups = [Vec::new(), Vec::new()];
+fn changes(prev: &ModelRequest, r: &ModelRequest) -> Option<String> {
+    let mut fields = Vec::new();
     let old = requested(&prev.selection);
     let new = requested(&r.selection);
     let mut before = confirmed(prev);
@@ -445,9 +445,9 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
         },
     };
     for i in 0..3 {
-        let (a, b, group) = match (&before[i], &after[i]) {
-            (Some(a), Some(b)) => (a, b, 0),
-            _ => (&old[i], &new[i], 1),
+        let (a, b) = match (&before[i], &after[i]) {
+            (Some(a), Some(b)) => (a, b),
+            _ => (&old[i], &new[i]),
         };
         let unchanged = if i == 1 { model_same } else { same(a, b) };
         if unchanged {
@@ -462,14 +462,9 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
                 _ => "effort",
             },
         };
-        groups[group].push(change);
+        fields.push(change);
     }
-    ["Changed", "Request changed"]
-        .into_iter()
-        .zip(groups)
-        .filter(|(_, fields)| !fields.is_empty())
-        .map(|(label, fields)| format!("{label}: {}", fields.join(", ")))
-        .collect()
+    (!fields.is_empty()).then(|| fields.join(", "))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryColumn {

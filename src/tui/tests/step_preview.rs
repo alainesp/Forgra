@@ -1595,9 +1595,19 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
             }
             assert!(table.contains("gpt-6.3-astra") && !table.contains("Manually selected"));
             assert!(
-                table.contains("Low (req)") && table.contains("Request changed:"),
+                table.contains("Low (req)") && table.contains("effort ↑"),
                 "{table}"
             );
+            assert!(
+                !table.contains("Changed:") && !table.contains("Request changed:"),
+                "{table}"
+            );
+            if step == "implement" {
+                assert!(
+                    table.contains("Review repair (repeated High finding) · effort ↑"),
+                    "{table}"
+                );
+            }
             assert!(!body.starts_with('\n') && body.contains(expected), "{body}");
             render_to_text(&mut app, 32, 18);
             let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
@@ -1702,11 +1712,8 @@ fn ask_completion_preview_cold_warm_copy_and_history_without_io() {
             let rows = model_execution::history(&run.metadata, false);
             assert_eq!(rows[0].settings.len(), 2);
             assert_eq!(rows[1].settings[0].confirmed, "—");
-            assert!(
-                rows[2].settings[0]
-                    .notes
-                    .contains("Request changed: effort ↑")
-            );
+            assert_eq!(rows[2].settings[0].notes, "effort ↑");
+            assert!(!rows[2].settings[0].notes.contains("Changed:"));
         }
     }
 }
@@ -4314,7 +4321,7 @@ fn execution_folder_selection_grouping_and_scroll_without_io() {
 }
 
 #[test]
-fn history_groups_changes_by_evidence_on_final_setting() {
+fn history_changes_use_evidence_without_labelled_groups_on_final_setting() {
     let (_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
     let meta = &mut run.metadata;
@@ -4331,15 +4338,134 @@ fn history_groups_changes_by_evidence_on_final_setting() {
     meta.step_executions[1].requests.push(request.clone());
     let rows = model_execution::history(meta, false);
     assert!(rows[1].settings[0].notes.is_empty());
-    assert_eq!(
-        rows[1].settings[1].notes,
-        "Changed: model · Request changed: effort ↓"
-    );
+    assert_eq!(rows[1].settings[1].notes, "model, effort ↓");
     request.evidence.as_mut().unwrap().effort = Some("high".into());
     meta.step_executions[1].requests[1] = request;
     assert_eq!(
         model_execution::history(meta, true)[1].settings[1].notes,
-        "Changed: model, effort ↑"
+        "model, effort ↑"
+    );
+}
+
+#[test]
+fn history_change_notes_cover_tokens_order_merging_and_unchanged_settings() {
+    let note =
+        |prev: &crate::artifacts::ModelRequest, next: &crate::artifacts::ModelRequest| -> String {
+            let (_temp, root) = temp_root();
+            let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+            let meta = &mut run.metadata;
+            let mut prev = prev.clone();
+            prev.owner = meta.step_executions[0].sequence;
+            meta.step_executions[0].requests.push(prev);
+            let owner = meta.record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+            let mut next = next.clone();
+            next.owner = owner;
+            meta.step_executions[1].requests.push(next);
+            let rows = model_execution::history(meta, false);
+            rows[1].settings.last().unwrap().notes.clone()
+        };
+    let base = recorded_request();
+    let mut same = base.clone();
+    same.index = 2;
+    assert_eq!(note(&base, &same), "");
+
+    let mut provider = base.clone();
+    provider.index = 2;
+    provider.evidence.as_mut().unwrap().provider = Some(HarnessKind::Antigravity);
+    assert_eq!(note(&base, &provider), "provider");
+
+    let mut model = base.clone();
+    model.index = 2;
+    model.evidence.as_mut().unwrap().model_id = Some("gpt-5".into());
+    assert_eq!(note(&base, &model), "model");
+
+    let mut raised = base.clone();
+    raised.index = 2;
+    raised.selection.effort = Some("xhigh".into());
+    raised.evidence.as_mut().unwrap().effort = Some("xhigh".into());
+    let mut base_high = base.clone();
+    base_high.evidence.as_mut().unwrap().effort = Some("high".into());
+    assert_eq!(note(&base_high, &raised), "effort ↑");
+
+    let mut lowered = base_high.clone();
+    lowered.index = 2;
+    lowered.selection.effort = Some("low".into());
+    lowered.evidence.as_mut().unwrap().effort = Some("low".into());
+    assert_eq!(note(&base_high, &lowered), "effort ↓");
+
+    let mut directionless = base_high.clone();
+    directionless.index = 2;
+    directionless.selection.effort = Some("custom".into());
+    directionless.evidence.as_mut().unwrap().effort = Some("custom".into());
+    assert_eq!(note(&base_high, &directionless), "effort");
+
+    let mut mixed = base.clone();
+    mixed.index = 2;
+    mixed.selection.model = Some("gpt-5".into());
+    mixed.selection.effort = Some("low".into());
+    let evidence = mixed.evidence.as_mut().unwrap();
+    evidence.provider = Some(HarnessKind::Antigravity);
+    evidence.model = None;
+    evidence.model_id = None;
+    evidence.effort = None;
+    assert_eq!(note(&base, &mixed), "provider, model, effort ↓");
+
+    assert_eq!(
+        model_execution::ascii("model, effort ↑", IconMode::Ascii),
+        "model, effort up"
+    );
+    assert_eq!(
+        model_execution::ascii("provider, model, effort ↓", IconMode::Ascii),
+        "provider, model, effort down"
+    );
+}
+
+#[test]
+fn history_change_note_wording_matches_across_artifacts_copy_and_markdown() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    let mut first = recorded_request();
+    first.evidence.as_mut().unwrap().effort = Some("high".into());
+    meta.step_executions[0].requests.push(first);
+    let owner = meta.record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+    let mut second = recorded_request();
+    second.owner = owner;
+    second.index = 2;
+    second.selection.effort = Some("low".into());
+    second.evidence.as_mut().unwrap().effort = Some("low".into());
+    meta.step_executions[1].requests.push(second);
+    let expected = "effort ↓";
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[1].settings[0].notes, expected);
+    let exported = model_execution::history_markdown(meta);
+    assert!(exported.contains(expected), "{exported}");
+    assert!(
+        !exported.contains("Changed:") && !exported.contains("Request changed:"),
+        "{exported}"
+    );
+    let id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(id);
+    let tab = app.active_tab_id().unwrap();
+    app.activate_task_output_index(tab, 0);
+    render_to_text(&mut app, 180, 50);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let frame = render_to_text(&mut app, 180, 50);
+    assert!(frame.contains(expected), "{frame}");
+    assert!(
+        !frame.contains("Changed:") && !frame.contains("Request changed:"),
+        "{frame}"
+    );
+    app.copy_selected_artifact_file(tab);
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains(expected), "{copied}");
+    assert!(
+        !copied.contains("Changed:") && !copied.contains("Request changed:"),
+        "{copied}"
     );
 }
 

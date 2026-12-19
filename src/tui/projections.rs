@@ -807,9 +807,40 @@ fn load_dashboard_task_projection(
                         usage: invocation_usage,
                     },
                 );
-            let filename = execution.transcripts.iter()
-                .find(|t| matches!(t.request, crate::artifacts::TranscriptRequest::Classification { invocation: index } if index == invocation.invocation_index))
-                .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename());
+            let filename = if invocation.step_id
+                == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+            {
+                execution
+                    .transcripts
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            t.request,
+                            crate::artifacts::TranscriptRequest::Classification { .. }
+                        )
+                    })
+                    .map_or_else(
+                        || {
+                            crate::artifacts::TranscriptRequest::Classification {
+                                invocation: invocation.invocation_index,
+                            }
+                            .filename()
+                        },
+                        |t| t.request.filename(),
+                    )
+            } else {
+                execution
+                    .transcripts
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            t.request,
+                            crate::artifacts::TranscriptRequest::Classification { invocation: index }
+                                if index == invocation.invocation_index
+                        )
+                    })
+                    .map_or_else(|| "transcript.md".to_owned(), |t| t.request.filename())
+            };
             let path = format!("{}/{}", destination.execution_dir, filename);
             projection.transcripts.entry(path).or_default().add(
                 invocation.usage,

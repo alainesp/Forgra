@@ -31,6 +31,16 @@ fn schema_title(prompt: &str) -> Option<String> {
     value["title"].as_str().map(str::to_owned)
 }
 
+fn is_plan_difficulty_prompt(prompt: &str) -> bool {
+    prompt.contains("Include only `difficulty` and `reason`.")
+        && prompt.contains("Do not include extra keys or schema metadata")
+}
+
+fn fixture_schema_title(prompt: &str) -> Option<String> {
+    schema_title(prompt)
+        .or_else(|| is_plan_difficulty_prompt(prompt).then(|| "PlanDifficulty".to_owned()))
+}
+
 fn response(root: &Path, schema: Option<&str>, plan: bool) -> Result<String> {
     if schema == Some("ImplementationResult") {
         fs::write(root.join(IMPLEMENTATION_FILE), IMPLEMENTATION_CONTENT)?;
@@ -199,7 +209,7 @@ fn run_fake_acp(record_path: &Path) -> Result<()> {
                     update(cost.clone());
                     update(cost);
                 }
-                let schema = schema_title(prompt);
+                let schema = fixture_schema_title(prompt);
                 if prompt.contains("FORGRA_ACP_PLANNING_QUESTION") && schema.is_none() {
                     anyhow::ensure!(
                         plan_mode && prompt.contains("Leave all workspace files unchanged."),
@@ -441,7 +451,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                     r#""acp-prompt""#,
                     Some(prompt),
                 );
-                let schema = schema_title(prompt);
+                let schema = fixture_schema_title(prompt);
                 if prompt.contains("FORGRA_OPENCODE_WAIT_STEER") {
                     update(
                         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working\n"}}),
@@ -682,6 +692,37 @@ mod tests {
             }
             assert_eq!(file.exists(), title == "ImplementationResult");
         }
+    }
+
+    #[test]
+    fn clean_difficulty_contract_is_recognized_without_weakening_schema_mutations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let prompt = r#"Assess the difficulty of the saved plan.
+
+## Output Contract
+Return exactly one JSON object with no Markdown fences or surrounding prose. Include only `difficulty` and `reason`. `difficulty` is one of `high`, `medium`, or `low`; `reason` is a non-empty string containing two or three complete sentences grounded in specific details of this plan. Do not include extra keys or schema metadata such as `title`, `type`, `properties`, or `additionalProperties`."#;
+        assert!(schema_title(prompt).is_none());
+        assert!(is_plan_difficulty_prompt(prompt));
+        assert_eq!(
+            fixture_schema_title(prompt).as_deref(),
+            Some("PlanDifficulty")
+        );
+        let value = fake_json_value_for_schema(fixture_schema_title(prompt).as_deref());
+        assert_eq!(value["difficulty"], "low");
+        assert!(value["reason"].as_str().is_some());
+
+        for plain in [
+            "ImplementationResult implement commit review",
+            "Assess difficulty without the contract",
+        ] {
+            assert!(fixture_schema_title(plain).is_none());
+            assert_eq!(
+                response(root, fixture_schema_title(plain).as_deref(), false).unwrap(),
+                "Gemini ACP response"
+            );
+        }
+        assert!(!root.join(IMPLEMENTATION_FILE).exists());
     }
 
     #[test]

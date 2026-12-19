@@ -1697,7 +1697,7 @@ Medium means bounded changes with meaningful interactions, moderate uncertainty 
 Low means straightforward, localized, low-risk changes with clear verification.
 
 ## Output Contract
-Return JSON with difficulty (high, medium or low) and reason (two or three complete sentences grounded in specific details of this plan)."#,
+Return exactly one JSON object with no Markdown fences or surrounding prose. Include only `difficulty` and `reason`. `difficulty` is one of `high`, `medium`, or `low`; `reason` is a non-empty string containing two or three complete sentences grounded in specific details of this plan. Do not include extra keys or schema metadata such as `title`, `type`, `properties`, or `additionalProperties`."#,
         PromptRiskLevel::Low,
         &["plan"],
     );
@@ -4181,6 +4181,22 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let id = "workflow.plan_implement_review.difficulty";
+        let definition = catalog.definition(id).unwrap();
+        assert!(
+            definition
+                .default_template
+                .contains("Include only `difficulty` and `reason`.")
+        );
+        assert!(
+            definition
+                .default_template
+                .contains("Do not include extra keys or schema metadata")
+        );
+        assert!(
+            !definition
+                .default_template
+                .contains("\"additionalProperties\": false")
+        );
         let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
         let original = snapshot.templates[id].template.clone();
         catalog

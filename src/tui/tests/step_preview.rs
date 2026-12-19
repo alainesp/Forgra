@@ -1896,7 +1896,7 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[0].settings.len(), 1);
     assert!(rows[0].settings[0][11].contains("1 classification · 5 explains"));
-    assert!(details.contains("Classification 2 · Failed"));
+    assert!(details.contains("Classification attempt 1 (request 2) · Failed"));
     assert!(details.contains("Explain 1 · Interrupted\nCodex / billing · Unconfirmed"));
     assert!(
         details.contains("Explain 2 · Completed\nCodex / Unconfirmed\nThread default  default")
@@ -1909,7 +1909,48 @@ fn model_details_use_auxiliary_outcomes_and_explain_evidence() {
     let details = model_execution::details(meta, &meta.step_executions[0])
         .unwrap()
         .body;
-    assert!(details.contains("Classification 2 · Interrupted"));
+    assert!(details.contains("Classification attempt 1 (request 2) · Interrupted"));
+}
+
+#[test]
+fn classifier_repair_details_use_shared_classification_transcript() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    let mut first = recorded_request();
+    first.index = 2;
+    first.evidence = None;
+    first.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let mut repair = recorded_request();
+    repair.index = 3;
+    repair.evidence = None;
+    repair.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let exec = &mut meta.step_executions[0];
+    exec.requests = vec![recorded_request(), first, repair];
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::Classification { invocation: 2 },
+        status: TranscriptStatus::Failed,
+    });
+    let details = model_execution::details(meta, &meta.step_executions[0])
+        .unwrap()
+        .body;
+    assert!(details.contains("Classification attempt 1 (request 2) · Failed"));
+    assert!(details.contains("Classification attempt 2 (repair, request 3) · Failed"));
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        rows[0].settings[0][11].contains("1 classification"),
+        "{}",
+        rows[0].settings[0][11]
+    );
+    assert_eq!(meta.step_executions[0].transcripts.len(), 1);
+    meta.step_executions[0].transcripts[0].status = TranscriptStatus::Completed;
+    let details = model_execution::details(meta, &meta.step_executions[0])
+        .unwrap()
+        .body;
+    assert!(details.contains("Classification attempt 1 (request 2) · Completed"));
+    assert!(details.contains("Classification attempt 2 (repair, request 3) · Completed"));
 }
 
 #[test]

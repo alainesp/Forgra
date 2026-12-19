@@ -983,7 +983,11 @@ fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, 
         _ => prompt,
     };
     let prompt = if request.output_format == StepArtifactFormat::Json {
-        prompt_with_schema(&prompt, &request.output_schema)?
+        if request.step_id == PLAN_DIFFICULTY_INVOCATION {
+            prompt_with_plan_difficulty_contract(&prompt)
+        } else {
+            prompt_with_schema(&prompt, &request.output_schema)?
+        }
     } else {
         prompt
     };
@@ -1261,6 +1265,50 @@ mod tests {
         let request = extraction_request(cwd);
         let (prompt, plan) = workflow_prompt(&request, request.prompt.clone()).unwrap();
         assert!(!plan && !prompt.contains("Markdown") && prompt.contains("Respond with JSON"));
+    }
+
+    #[test]
+    fn acp_difficulty_prompt_uses_clean_contract_for_initial_and_repair_requests() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let mut request = extraction_request(cwd);
+        request.step_id = PLAN_DIFFICULTY_INVOCATION.into();
+        request.prompt = "Assess the difficulty of the plan.".into();
+        request.output_schema = json!({
+            "title":"PlanDifficulty","type":"object","additionalProperties":false,
+            "properties":{"difficulty":{"type":"string"},"reason":{"type":"string"}},
+            "required":["difficulty","reason"]
+        });
+        for prompt in [
+            request.prompt.clone(),
+            format!(
+                "{}\n\nThe previous response failed validation: expected a JSON object.",
+                request.prompt
+            ),
+        ] {
+            let (rendered, plan) = workflow_prompt(&request, prompt).unwrap();
+            assert!(!plan);
+            assert!(rendered.contains("Include only `difficulty` and `reason`."));
+            assert!(rendered.contains("Do not include extra keys or schema metadata"));
+            assert!(!rendered.contains("\"title\": \"PlanDifficulty\""));
+            assert!(!rendered.contains("\"properties\""));
+            assert!(!rendered.contains("\"additionalProperties\": false"));
+            assert!(!rendered.contains("Respond with JSON matching this schema:"));
+        }
+    }
+
+    #[test]
+    fn acp_other_json_workflow_prompts_keep_schema_transport_text() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let mut request = extraction_request(cwd);
+        request.output_schema = json!({
+            "title":"ImplementationResult","type":"object",
+            "properties":{"summary":{"type":"string"}},"required":["summary"]
+        });
+        let (prompt, plan) = workflow_prompt(&request, request.prompt.clone()).unwrap();
+        assert!(!plan);
+        assert!(prompt.contains("Respond with JSON matching this schema:"));
+        assert!(prompt.contains("\"title\": \"ImplementationResult\""));
+        assert!(!prompt.contains("Include only `difficulty` and `reason`."));
     }
 
     #[test]

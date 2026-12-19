@@ -454,6 +454,11 @@ pub(super) fn details(meta: &TaskMetadata, e: &Execution) -> Option<Details> {
         status(meta, e, r)
     );
     let all = requests(meta, e).collect::<Vec<_>>();
+    let classification_transcript = e
+        .transcripts
+        .iter()
+        .find(|t| matches!(t.request, TranscriptRequest::Classification { .. }));
+    let mut classification_attempt = 0u32;
     for item in all
         .iter()
         .rev()
@@ -463,21 +468,26 @@ pub(super) fn details(meta: &TaskMetadata, e: &Execution) -> Option<Details> {
         let mut running = is_running(meta, e, item);
         if all.len() > 1 {
             let index = item.index;
-            let label = if auxiliary(item) {
-                "Classification"
+            let (label, outcome) = if auxiliary(item) {
+                classification_attempt += 1;
+                let label = if classification_attempt == 1 {
+                    format!("Classification attempt {classification_attempt} (request {index})")
+                } else {
+                    format!(
+                        "Classification attempt {classification_attempt} (repair, request {index})"
+                    )
+                };
+                let outcome = if let Some(t) = classification_transcript {
+                    running = t.status == TranscriptStatus::Running;
+                    format!("{:?}", t.status)
+                } else {
+                    format!("{:?}", item.status)
+                };
+                (label, outcome)
             } else {
-                "Request"
+                (format!("Request {index}"), format!("{:?}", item.status))
             };
-            let request = TranscriptRequest::Classification { invocation: index };
-            let outcome = if auxiliary(item)
-                && let Some(t) = e.transcripts.iter().find(|t| t.request == request)
-            {
-                running = t.status == TranscriptStatus::Running;
-                format!("{:?}", t.status)
-            } else {
-                format!("{:?}", item.status)
-            };
-            body.push_str(&format!("\n\n{label} {index} · {outcome}"));
+            body.push_str(&format!("\n\n{label} · {outcome}"));
         }
         body.push_str("\n\n");
         body.push_str(&comparison(item, running, IconMode::Unicode));
@@ -794,7 +804,9 @@ fn history_rows(
                 .collect();
             for r in requests(meta, e) {
                 if auxiliary(r) {
-                    classifications.insert(r.index);
+                    if classifications.is_empty() {
+                        classifications.insert(r.index);
+                    }
                     continue;
                 }
                 let s = &r.selection;

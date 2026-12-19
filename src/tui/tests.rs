@@ -3969,6 +3969,73 @@ fn transcript_usage_is_partitioned_by_execution_request_and_destination() {
 }
 
 #[test]
+fn classifier_repair_invocations_share_one_classification_transcript_and_cost() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("plan", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::Codex),
+        "gpt-5.3-codex",
+        StepUsageMetrics::default(),
+    )];
+    metadata.record_step_execution_start("plan", 1, now);
+    metadata.step_executions[0]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request: TranscriptRequest::Classification { invocation: 2 },
+            status: TranscriptStatus::Completed,
+        });
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let mut audits = Vec::new();
+    for (index, (step, tokens)) in [
+        ("plan", 1_000),
+        ("plan_difficulty", 200),
+        ("plan_difficulty", 300),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut audit = dashboard_harness_invocation_audit(
+            step,
+            1,
+            HarnessInvocationStatus::Completed,
+            "gpt-5.3-codex",
+            StepUsageMetrics {
+                tokens_read: tokens,
+                ..Default::default()
+            },
+        );
+        audit.invocation_index = index as u32 + 1;
+        audits.push(audit);
+    }
+    store.write_harness_invocations("plan", &audits).unwrap();
+    let execution = &metadata.step_executions[0];
+    store
+        .append_auxiliary_event(
+            execution,
+            TranscriptRequest::Classification { invocation: 2 },
+            &TranscriptEvent::agent("Saved classification activity"),
+        )
+        .unwrap();
+    app.refresh_tasks();
+    let projection = &app.dashboard_task_projections[&metadata.id];
+    let headers = &projection.transcripts;
+    assert_eq!(headers["01-plan/transcript.md"].tokens.tokens_read, 1_000);
+    assert_eq!(
+        headers["01-plan/classification-transcript.md"]
+            .tokens
+            .tokens_read,
+        500
+    );
+    assert_eq!(headers.len(), 2);
+    assert!(!headers.contains_key("01-plan/classification-transcript-2.md"));
+}
+
+#[test]
 fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();

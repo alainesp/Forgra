@@ -4260,8 +4260,27 @@ impl TuiApp {
             let workflow_id = self.composer.workflow_id.clone();
             if let Some(step) = self.composer_workflow_step(step_id) {
                 let profiles = self.workflow_preview_profiles(&workflow_id);
-                let changed = profiles.launch_profile(&step).harness != harness;
+                let profile = profiles.launch_profile(&step);
+                let changed = profile.harness != harness;
                 self.commit_manual_profile(&workflow_id, step_id, |override_config| {
+                    if profile.harness == HarnessKind::OpenCode
+                        && !override_config.follow_opencode_role
+                        && (override_config.model.is_some() || override_config.effort.is_some())
+                    {
+                        override_config.remembered_opencode =
+                            Some(crate::harness_config::OpenCodeSelection {
+                                model: profile.model.unwrap_or_else(|| {
+                                    crate::harness_config::DEFAULT_OPENCODE_MODEL.into()
+                                }),
+                                effort: profile.effort,
+                            });
+                    }
+                    if harness == HarnessKind::OpenCode {
+                        let saved = override_config.remembered_opencode.take();
+                        override_config.select_opencode(saved);
+                        return;
+                    }
+                    override_config.follow_opencode_role = false;
                     override_config.harness = Some(harness);
                     if changed {
                         override_config.model = None;
@@ -4287,6 +4306,17 @@ impl TuiApp {
         let profiles = self.workflow_preview_profiles(&workflow_id);
         let mut profile = profiles.picker_profile(&step);
         profile.select_model(&profiles.catalog, model);
+        if profile.harness == HarnessKind::OpenCode {
+            let selection = profile
+                .model
+                .map(|model| crate::harness_config::OpenCodeSelection {
+                    model,
+                    effort: profile.effort,
+                });
+            return self.commit_manual_profile(&workflow_id, step_id, |node| {
+                node.select_opencode(selection)
+            });
+        }
         let inherited = profiles.role_speed(&step);
         let resolved_model = profile
             .model
@@ -4319,6 +4349,19 @@ impl TuiApp {
             .as_ref()
             .is_some_and(|profile| is_default_acp_effort(profile.harness, effort));
         self.commit_manual_profile(&workflow_id, step_id, |override_config| {
+            if let Some(profile) = profile
+                .as_ref()
+                .filter(|p| p.harness == HarnessKind::OpenCode)
+            {
+                override_config.select_opencode(Some(crate::harness_config::OpenCodeSelection {
+                    model: profile
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| crate::harness_config::DEFAULT_OPENCODE_MODEL.into()),
+                    effort: normalized_optional_value(Some(effort)).filter(|_| !default_acp_effort),
+                }));
+                return;
+            }
             if override_config.model.is_some()
                 && let Some(profile) =
                     profile.filter(|p| p.harness.real_kind() == HarnessKind::Antigravity)
@@ -5708,11 +5751,10 @@ impl TuiApp {
                 });
             }
             ComposerWorkflowField::Effort => {
-                let value = self
+                let profile = self
                     .workflow_preview_profiles(&hit.workflow_id)
-                    .picker_profile(&step)
-                    .effort
-                    .unwrap_or_default();
+                    .picker_profile(&step);
+                let value = effort_picker_value(profile.harness, profile.effort.as_deref());
                 let entries = self.workflow_effort_entries_for_step(&hit.workflow_id, &step);
                 let selected_entry = matching_picker_entry(&value, &entries);
                 self.composer.popover = Some(ComposerPopover::WorkflowEffort {

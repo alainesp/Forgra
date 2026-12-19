@@ -81,6 +81,7 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 10] = [
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForgraConfig {
+    pub(crate) remembered_opencode: BTreeMap<HarnessRole, OpenCodeSelection>,
     pub harnesses: HarnessesConfig,
     pub harness_profiles: BTreeMap<String, HarnessProfile>,
     pub roles: BTreeMap<HarnessRole, String>,
@@ -113,6 +114,16 @@ impl HarnessProfile {
             catalog.preview_antigravity_selection(&mut self.model, &mut self.effort);
         }
         self
+    }
+
+    pub(crate) fn picker_presets(&self) -> impl Iterator<Item = String> {
+        self.model
+            .clone()
+            .filter(|_| self.harness.is_acp())
+            .into_iter()
+            .chain(
+                (self.harness == HarnessKind::OpenCode).then(|| DEFAULT_OPENCODE_MODEL.to_owned()),
+            )
     }
 
     pub(crate) fn select_model(&mut self, catalog: &HarnessCatalog, selection: &str) {
@@ -285,6 +296,8 @@ fn default_worktree_reuse() -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawForgraConfig {
+    #[serde(default)]
+    remembered_opencode: BTreeMap<HarnessRole, OpenCodeSelection>,
     #[serde(default, rename = "implement_eta")]
     _legacy_eta: Option<serde::de::IgnoredAny>,
     #[serde(default)]
@@ -405,6 +418,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
     validate_queue_config(&raw.queue)?;
 
     Ok(ForgraConfig {
+        remembered_opencode: raw.remembered_opencode,
         harnesses,
         harness_profiles,
         roles,
@@ -636,7 +650,27 @@ pub fn update_role_profile(
         .get(&profile_name)
         .cloned()
         .unwrap_or_else(|| default_profile_for_role(role));
+    let previous = profile.clone();
     update(&mut profile);
+    let profile_name = if config
+        .roles
+        .iter()
+        .any(|(other, name)| *other != role && name == &profile_name)
+    {
+        unused_profile_name(&config.harness_profiles, role)
+    } else {
+        profile_name
+    };
+    if profile.harness == HarnessKind::OpenCode || previous.harness == HarnessKind::OpenCode {
+        let source = if profile.harness == HarnessKind::OpenCode {
+            &profile
+        } else {
+            &previous
+        };
+        let selection = config.opencode_selection(role, source);
+        required_config_object(&mut root, "remembered_opencode")?
+            .insert(role_id(role).into(), serde_json::to_value(selection)?);
+    }
     normalize_harness_profile_fields(&mut profile);
     write_role_profile_to_root(&mut root, role, &profile_name, &profile)?;
     write_config_root(&path, &root)?;
@@ -661,6 +695,54 @@ pub fn update_onboarding_forgra_config(
         None,
     )
     .map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenCodeSelection {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+impl OpenCodeSelection {
+    pub fn defaults(role: HarnessRole) -> Self {
+        Self {
+            model: DEFAULT_OPENCODE_MODEL.into(),
+            effort: opencode_onboarding_effort(role.manual_profile()).map(str::to_owned),
+        }
+    }
+
+    pub fn apply(self, profile: &mut HarnessProfile) {
+        profile.model = Some(self.model);
+        profile.effort = self.effort;
+    }
+}
+
+impl ForgraConfig {
+    pub(crate) fn opencode_selection(
+        &self,
+        role: HarnessRole,
+        profile: &HarnessProfile,
+    ) -> OpenCodeSelection {
+        let role = role.manual_profile();
+        if profile.harness.real_kind() == HarnessKind::OpenCode {
+            if let Some(model) = normalized_optional_value(profile.model.as_deref()) {
+                return OpenCodeSelection {
+                    model,
+                    effort: profile.effort.clone(),
+                };
+            }
+            let mut selection = OpenCodeSelection::defaults(role);
+            if profile.effort.is_some() {
+                selection.effort.clone_from(&profile.effort);
+            }
+            return selection;
+        }
+        self.remembered_opencode
+            .get(&role)
+            .cloned()
+            .unwrap_or_else(|| OpenCodeSelection::defaults(role))
+    }
 }
 
 pub(crate) fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static str> {
@@ -770,8 +852,7 @@ pub(crate) fn apply_onboarding_config(
         }
         profile.harness = primary_harness;
         if primary_harness == HarnessKind::OpenCode {
-            profile.model = Some(DEFAULT_OPENCODE_MODEL.to_owned());
-            profile.effort = opencode_onboarding_effort(info.role).map(str::to_owned);
+            OpenCodeSelection::defaults(info.role).apply(&mut profile);
         } else if primary_harness == HarnessKind::Antigravity
             && let Some((model, effort)) = antigravity_onboarding_preset(info.role)
         {
@@ -782,6 +863,9 @@ pub(crate) fn apply_onboarding_config(
         normalize_harness_profile_fields(&mut profile);
         assigned_profile_names.insert(profile_name.clone());
         role_writes.push((info.role, profile_name, profile));
+    }
+    if primary_harness == HarnessKind::OpenCode {
+        root.as_object_mut().unwrap().remove("remembered_opencode");
     }
     for (role, profile_name, profile) in role_writes {
         write_role_profile_to_root(&mut root, role, &profile_name, &profile)?;
@@ -1056,6 +1140,7 @@ pub fn effective_profile_from_base(
         return profile;
     }
     if profile.harness.real_kind() == HarnessKind::OpenCode {
+        profile.codex_sandbox = None;
         // Omitted model or effort is negotiated with the ACP session instead
         // of inventing a catalog default for the user.
         profile.model = normalized_optional_value(profile.model.as_deref());

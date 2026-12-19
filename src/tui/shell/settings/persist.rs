@@ -113,7 +113,7 @@ impl TuiApp {
                 &self.model_catalog,
                 profile.harness,
                 Some(role),
-                profile.model.filter(|_| profile.harness.is_acp()),
+                profile.picker_presets(),
             ),
         )
     }

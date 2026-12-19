@@ -258,10 +258,24 @@ fn opencode_model_and_effort_selection_uses_acp_config_options() {
 
 #[test]
 fn opencode_unavailable_model_stops_before_submission() {
+    assert_opencode_selection_rejected("opencode/missing-model", None, "opencode/missing-model");
+}
+
+#[test]
+fn opencode_unavailable_effort_stops_before_submission() {
+    assert_opencode_selection_rejected(
+        "opencode/fixture-model",
+        Some("missing-effort"),
+        "missing-effort",
+    );
+}
+
+fn assert_opencode_selection_rejected(model: &str, effort: Option<&str>, missing: &str) {
     let ws = Workspace::opencode();
     ws.rewrite_profile(json!({
         "harness": "opencode",
-        "model": "opencode/missing-model",
+        "model": model,
+        "effort": effort,
         "approval_policy": "ask_user"
     }));
     let out = ws
@@ -278,8 +292,13 @@ fn opencode_unavailable_model_stops_before_submission() {
     let dir = Path::new(outcome["task_dir"].as_str().unwrap());
     let metadata = task_metadata(dir);
     let error = metadata["steps"][0]["error"].as_str().unwrap_or_default();
-    assert!(error.contains("opencode/missing-model"), "{error}");
-    assert!(error.contains("unavailable"), "{error}");
+    assert!(error.contains(missing), "{error}");
+    let reason = if effort.is_some() {
+        "does not offer effort"
+    } else {
+        "unavailable"
+    };
+    assert!(error.contains(reason), "{error}");
     let records = fs::read_to_string(&ws.records).unwrap_or_default();
     assert!(!records.contains("acp-prompt"), "{records}");
 }

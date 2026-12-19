@@ -23,6 +23,8 @@ pub enum RoleSelection {
 pub struct StepHarnessOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_selection: Option<RoleSelection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_opencode_role: bool,
     pub harness: Option<HarnessKind>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -232,6 +234,7 @@ impl TaskOptions {
             self.step_harness_overrides.retain(|id, node| {
                 if matches!(id.as_str(), "implement" | "review") {
                     node.role_selection = None;
+                    node.follow_opencode_role = false;
                     node.harness = None;
                     node.model = None;
                     node.effort = None;

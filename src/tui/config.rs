@@ -255,6 +255,8 @@ pub(super) type WorkflowGitDelivery = BTreeMap<String, TaskDeliveryOptions>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct WorkflowNodeOverride {
     pub(super) role_selection: Option<crate::task_options::RoleSelection>,
+    pub(super) follow_opencode_role: bool,
+    pub(super) remembered_opencode: Option<crate::harness_config::OpenCodeSelection>,
     pub(super) harness: Option<HarnessKind>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
@@ -266,6 +268,18 @@ pub(super) struct WorkflowNodeOverride {
 }
 
 impl WorkflowNodeOverride {
+    pub(super) fn select_opencode(
+        &mut self,
+        selection: Option<crate::harness_config::OpenCodeSelection>,
+    ) {
+        self.harness = Some(HarnessKind::OpenCode);
+        self.codex_service_tier = None;
+        self.follow_opencode_role = selection.is_none();
+        self.model = selection.as_ref().map(|s| s.model.clone());
+        self.effort = selection.as_ref().and_then(|s| s.effort.clone());
+        self.remembered_opencode = selection;
+    }
+
     pub(super) fn has_harness_override(&self) -> bool {
         self.role_selection.is_some()
             || self.harness.is_some()
@@ -277,7 +291,10 @@ impl WorkflowNodeOverride {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.has_harness_override() && self.commands.is_none() && self.automation.is_none()
+        self.remembered_opencode.is_none()
+            && !self.has_harness_override()
+            && self.commands.is_none()
+            && self.automation.is_none()
     }
 }
 
@@ -923,6 +940,8 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
                             step_id,
                             WorkflowNodeOverride {
                                 role_selection: node.role_selection,
+                                follow_opencode_role: node.follow_opencode_role,
+                                remembered_opencode: node.remembered_opencode,
                                 harness: node.harness,
                                 model: node.model,
                                 effort: node.effort,
@@ -1284,6 +1303,12 @@ fn workflow_overrides_config_value(overrides: &WorkflowOverrides) -> serde_json:
                 continue;
             }
             let mut value = serde_json::Map::new();
+            if override_config.follow_opencode_role {
+                value.insert("follow_opencode_role".into(), serde_json::json!(true));
+            }
+            if let Some(saved) = &override_config.remembered_opencode {
+                value.insert("remembered_opencode".into(), serde_json::json!(saved));
+            }
             if let Some(mode) = override_config.role_selection {
                 value.insert("role_selection".into(), serde_json::json!(mode));
             }

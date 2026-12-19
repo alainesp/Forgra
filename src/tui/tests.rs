@@ -10025,6 +10025,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
             "step".to_owned(),
             StepHarnessOverride {
                 role_selection: None,
+                follow_opencode_role: false,
                 harness: Some(HarnessKind::Antigravity),
                 model: Some("gemini-preserved".to_owned()),
                 effort: Some("high".to_owned()),
@@ -35705,6 +35706,209 @@ fn opencode_go_settings_table_disambiguates_colliding_model_ids() {
 }
 
 #[test]
+fn opencode_settings_remember_roles_and_reset_shared_blank_profile() {
+    use crate::harness_config::DEFAULT_OPENCODE_MODEL;
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+        "harness_profiles":{"shared":{"harness":"opencode","effort":"high"}},
+        "roles":{"git":"shared","plan":"shared"}
+    }"#,
+    );
+    let select = |app: &mut TuiApp, harness| {
+        app.settings.selection = SettingsSelection::Role(
+            settings_roles()
+                .iter()
+                .position(|i| i.role == HarnessRole::Git)
+                .unwrap(),
+        );
+        let selected = app
+            .harness_picker_entries(app.effective_role_profile(HarnessRole::Git).harness)
+            .iter()
+            .position(|h| *h == harness)
+            .unwrap();
+        app.settings.popover = Some(SettingsPopover::Harness { selected });
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    let model = |app: &mut TuiApp, value: &str| {
+        app.settings.popover = Some(SettingsPopover::Model {
+            value: value.into(),
+            selected_entry: None,
+        });
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    let mut app = test_app(root.clone());
+    select(&mut app, HarnessKind::OpenCode);
+    let git = app.effective_role_profile(HarnessRole::Git);
+    assert_eq!(git.model.as_deref(), Some(DEFAULT_OPENCODE_MODEL));
+    assert_eq!(git.effort.as_deref(), Some("high"));
+    assert_eq!(
+        app.effective_role_profile(HarnessRole::WorkflowPlan).model,
+        None
+    );
+    model(&mut app, "custom/model");
+    select(&mut app, HarnessKind::Codex);
+    drop(app);
+    let mut app = test_app(root);
+    select(&mut app, HarnessKind::OpenCode);
+    let git = app.effective_role_profile(HarnessRole::Git);
+    assert_eq!(git.model.as_deref(), Some("custom/model"));
+    assert_eq!(git.effort, None);
+    model(&mut app, DEFAULT_OPENCODE_MODEL);
+    assert_eq!(app.effective_role_profile(HarnessRole::Git).effort, None);
+    model(&mut app, "");
+    assert_eq!(
+        app.effective_role_profile(HarnessRole::Git)
+            .effort
+            .as_deref(),
+        Some("low")
+    );
+}
+
+#[test]
+fn opencode_diagram_inherits_and_remembers_step_pairs() {
+    use crate::harness_config::DEFAULT_OPENCODE_MODEL;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let plan = graph.step("plan").unwrap();
+    let enter = |app: &mut TuiApp, popover| {
+        app.composer.popover = Some(popover);
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    let provider = |id: &str, harness| ComposerPopover::WorkflowHarness {
+        step_id: id.into(),
+        selected: settings_harness_entries()
+            .iter()
+            .position(|h| *h == harness)
+            .unwrap(),
+    };
+    let model = |value: &str| ComposerPopover::WorkflowModel {
+        step_id: "plan".into(),
+        value: value.into(),
+        selected_entry: None,
+    };
+    for (id, effort) in [("implement", "high"), ("review", "max")] {
+        enter(&mut app, provider(id, HarnessKind::OpenCode));
+        let step = graph.step(id).unwrap();
+        let preview = app.effective_workflow_step_profile(&workflow, step);
+        assert_eq!(preview.model.as_deref(), Some(DEFAULT_OPENCODE_MODEL));
+        assert_eq!(preview.effort.as_deref(), Some(effort));
+        let options: TaskOptions =
+            serde_json::from_value(json!(app.workflow_options(&workflow))).unwrap();
+        let saved = options.harness_override_for_step(id).unwrap();
+        assert!(saved.follow_opencode_role && saved.effort.is_none());
+        let (_, resolved) = crate::task_runner::resolved_step_harness_options(
+            step,
+            step.harness_role.map(HarnessRole::manual_profile),
+            &options,
+            &app.forgra_config,
+            &app.model_catalog,
+        );
+        assert_eq!(resolved.model, preview.model);
+        assert_eq!(resolved.effort, preview.effort);
+    }
+    app.composer.popover = Some(provider("plan", HarnessKind::OpenCode));
+    render_to_text(&mut app, 260, 30);
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(2))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(
+        app.workflow_node_override(&workflow, "plan")
+            .unwrap()
+            .follow_opencode_role
+    );
+    let mut role = app.effective_role_profile(HarnessRole::WorkflowPlan);
+    role.harness = HarnessKind::OpenCode;
+    role.model = Some("custom/plan".into());
+    role.effort = Some("low".into());
+    app.set_role_profile(HarnessRole::WorkflowPlan, role);
+    enter(
+        &mut app,
+        ComposerPopover::WorkflowEffort {
+            step_id: "plan".into(),
+            value: "default".into(),
+            selected_entry: None,
+        },
+    );
+    enter(&mut app, provider("plan", HarnessKind::Codex));
+    drop(app);
+    let mut app = test_app(root);
+    enter(&mut app, provider("plan", HarnessKind::OpenCode));
+    let preview = app.effective_workflow_step_profile(&workflow, plan);
+    assert_eq!(preview.model.as_deref(), Some("custom/plan"));
+    assert_eq!(preview.effort, None);
+    assert!(
+        app.workflow_model_entries_for_step(&workflow, plan)
+            .iter()
+            .any(|e| e.value == DEFAULT_OPENCODE_MODEL)
+    );
+    render_to_text(&mut app, 260, 30);
+    let hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(
+        matches!(&app.composer.popover, Some(ComposerPopover::WorkflowEffort {
+        value, selected_entry: Some(_), ..
+    }) if value == "default")
+    );
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let other = app.state_dir.join("other");
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: other.clone(),
+        config: crate::harness_config::parse_forgra_config(
+            r#"{
+            "remembered_opencode":{"plan":{"model":"other/plan","effort":"max"}}
+        }"#,
+        )
+        .unwrap(),
+        catalog: Default::default(),
+    });
+    app.workflow_target_git_root = Some(other);
+    assert_eq!(
+        app.effective_workflow_step_profile(&workflow, plan),
+        preview
+    );
+    enter(&mut app, model(""));
+    enter(&mut app, provider("plan", HarnessKind::Antigravity));
+    enter(&mut app, provider("plan", HarnessKind::OpenCode));
+    let inherited = app.effective_workflow_step_profile(&workflow, plan);
+    assert_eq!(inherited.model.as_deref(), Some("other/plan"));
+    assert_eq!(inherited.effort.as_deref(), Some("max"));
+    app.workflow_target_git_root = None;
+    assert_eq!(
+        app.effective_workflow_step_profile(&workflow, plan)
+            .effort
+            .as_deref(),
+        Some("low")
+    );
+    enter(&mut app, model(DEFAULT_OPENCODE_MODEL));
+    assert_eq!(
+        app.effective_workflow_step_profile(&workflow, plan).effort,
+        None
+    );
+    let before = app.workflow_overrides.clone();
+    let _guard = super::guarded_fs::forbid_io();
+    app.composer.popover = Some(model(""));
+    for _ in 0..2 {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        render_to_text(&mut app, 260, 30);
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.workflow_overrides, before);
+}
+
+#[test]
 fn opencode_go_workflow_nodes_and_picker_shorten_labels_and_preserve_full_ids() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -57298,7 +57502,9 @@ fn workflow_composer_run_options_include_step_overrides_without_role_overrides()
         .insert(
             "plan".to_owned(),
             WorkflowNodeOverride {
+                remembered_opencode: None,
                 role_selection: None,
+                follow_opencode_role: false,
                 harness: Some(HarnessKind::Antigravity),
                 model: Some("node-gemini".to_owned()),
                 effort: Some("max".to_owned()),

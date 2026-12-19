@@ -521,7 +521,23 @@ fn explained_profile(
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
         if explicit.manual() {
             let previous = profile.harness.real_kind();
-            profile.apply_step_model_settings(explicit.harness, &explicit.model, &explicit.effort);
+            if explicit.follow_opencode_role
+                && explicit.harness == Some(HarnessKind::OpenCode)
+                && let Some(role) = profile_role
+            {
+                let selection = config.opencode_selection(role, &profile);
+                profile.apply_step_model_settings(
+                    explicit.harness,
+                    &Some(selection.model),
+                    &selection.effort,
+                );
+            } else {
+                profile.apply_step_model_settings(
+                    explicit.harness,
+                    &explicit.model,
+                    &explicit.effort,
+                );
+            }
             // The repository trust gate evaluated the original provider only.
             if previous != HarnessKind::Codex
                 && profile.harness.real_kind() == HarnessKind::Codex
@@ -20149,6 +20165,7 @@ exit 1
     fn run_options_constructors_share_storage_rules() {
         let step_override = StepHarnessOverride {
             role_selection: None,
+            follow_opencode_role: false,
             harness: None,
             model: Some("step-model".to_owned()),
             effort: Some("high".to_owned()),
@@ -20273,6 +20290,7 @@ exit 1
         let runner = fake_runner(Box::new(AskThenPlanWorkflow), fake.clone());
         let step_override = StepHarnessOverride {
             role_selection: None,
+            follow_opencode_role: false,
             harness: Some(HarnessKind::FakeAntigravity),
             model: Some("runtime-model".to_owned()),
             effort: Some("high".to_owned()),
@@ -32298,6 +32316,49 @@ exit 1
     }
 
     #[test]
+    fn review_effort_inherited_opencode_survives_resume_and_can_increase() {
+        let (_temp, root) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&root);
+        let mut meta = store.read_metadata().unwrap();
+        let step = meta
+            .graph
+            .as_ref()
+            .unwrap()
+            .step("implement")
+            .unwrap()
+            .clone()
+            .with_harness_role(HarnessRole::WorkflowImplement);
+        let review = serde_json::from_value(store.read_artifact("review").unwrap()).unwrap();
+        let config = crate::harness_config::parse_forgra_config(
+            r#"{
+            "remembered_opencode":{"implement_medium":{"model":"provider/custom","effort":"low"}}
+        }"#,
+        )
+        .unwrap();
+        let catalog = serde_json::from_value(json!({"harnesses":{"opencode":{"models":[
+            {"value":"provider/custom","efforts":["low","high"]}
+        ]}}}))
+        .unwrap();
+        let mut options = TaskOptions::with_step_harness_overrides([(
+            "implement".into(),
+            StepHarnessOverride {
+                harness: Some(HarnessKind::OpenCode),
+                follow_opencode_role: true,
+                ..Default::default()
+            },
+        )]);
+        options.review_rework_effort = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
+        meta.runtime_options = Some(serde_json::from_value(json!(options)).unwrap());
+        let context =
+            review_effort::ReviewEffortContext::new(&meta, "review", &step, &config, &catalog);
+        let decision = context.resolve(&review, &[0], None);
+        assert_eq!(decision.model.as_deref(), Some("provider/custom"));
+        assert_eq!(decision.baseline.as_deref(), Some("low"));
+        assert_eq!(decision.requested.as_deref(), Some("high"));
+        assert!(decision.increased);
+    }
+
+    #[test]
     fn review_effort_nested_target_uses_root_profile() {
         let (_temp, root) = temp_git_repo();
         let target = root.join("nested");
@@ -34866,6 +34927,7 @@ exit 1
                         "ask".to_owned(),
                         StepHarnessOverride {
                             role_selection: None,
+                            follow_opencode_role: false,
                             harness: None,
                             model: None,
                             effort: None,
@@ -35324,6 +35386,7 @@ exit 1
                         "plan".to_owned(),
                         StepHarnessOverride {
                             role_selection: None,
+                            follow_opencode_role: false,
                             harness: Some(HarnessKind::FakeAntigravity),
                             model: Some("node-model".to_owned()),
                             effort: Some("max".to_owned()),
@@ -35391,6 +35454,7 @@ exit 1
         let runner = fake_runner(Box::new(TestWorkflow { mutating: true }), fake);
         let override_for = |harness| StepHarnessOverride {
             role_selection: None,
+            follow_opencode_role: false,
             harness: Some(harness),
             model: Some("gpt-5.5".to_owned()),
             effort: Some("xhigh".to_owned()),

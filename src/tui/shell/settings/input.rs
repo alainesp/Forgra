@@ -306,6 +306,11 @@ impl TuiApp {
                                 profile.codex_sandbox = None;
                                 profile.codex_service_tier = None;
                             }
+                            if harness == HarnessKind::OpenCode {
+                                self.forgra_config
+                                    .opencode_selection(role, &profile)
+                                    .apply(&mut profile);
+                            }
                             profile.harness = harness;
                             self.save_role_profile(role, profile, false);
                         }
@@ -366,9 +371,14 @@ impl TuiApp {
                             .and_then(|index| entries.get(index).map(|entry| entry.value.clone()))
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
-                        profile.select_model(&self.model_catalog, &model);
+                        if profile.harness == HarnessKind::OpenCode && model.trim().is_empty() {
+                            crate::harness_config::OpenCodeSelection::defaults(role)
+                                .apply(&mut profile);
+                        } else {
+                            profile.select_model(&self.model_catalog, &model);
+                        }
                         if profile.harness.real_kind() == HarnessKind::OpenCode {
-                            self.probe_opencode_model(&model);
+                            self.probe_opencode_model(profile.model.as_deref().unwrap_or_default());
                         }
                         let resolved = crate::harness_config::effective_profile_from_base(
                             &self.model_catalog,
@@ -445,6 +455,10 @@ impl TuiApp {
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
                         let harness = profile.harness;
+                        if harness == HarnessKind::OpenCode && profile.model.is_none() {
+                            crate::harness_config::OpenCodeSelection::defaults(role)
+                                .apply(&mut profile);
+                        }
                         profile.effort = normalized_optional_value(Some(&effort))
                             .filter(|effort| !is_default_acp_effort(harness, effort));
                         self.save_role_profile(role, profile, false);

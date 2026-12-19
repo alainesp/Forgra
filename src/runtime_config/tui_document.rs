@@ -295,6 +295,8 @@ pub(crate) type ValidatedWorkflowOverrides =
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ValidatedWorkflowNodeOverride {
     pub(crate) role_selection: Option<crate::task_options::RoleSelection>,
+    pub(crate) follow_opencode_role: bool,
+    pub(crate) remembered_opencode: Option<crate::harness_config::OpenCodeSelection>,
     pub(crate) harness: Option<HarnessKind>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
@@ -307,7 +309,8 @@ pub(crate) struct ValidatedWorkflowNodeOverride {
 
 impl ValidatedWorkflowNodeOverride {
     fn is_empty(&self) -> bool {
-        self.role_selection.is_none()
+        self.remembered_opencode.is_none()
+            && self.role_selection.is_none()
             && self.harness.is_none()
             && self.model.is_none()
             && self.effort.is_none()
@@ -508,6 +511,9 @@ struct RawComposerTargetConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkflowNodeOverride {
+    #[serde(default)]
+    follow_opencode_role: bool,
+    remembered_opencode: Option<crate::harness_config::OpenCodeSelection>,
     role_selection: Option<crate::task_options::RoleSelection>,
     harness: Option<String>,
     model: Option<String>,
@@ -853,6 +859,8 @@ fn validate_workflow_overrides(
             };
             let node = ValidatedWorkflowNodeOverride {
                 role_selection: raw_override.role_selection,
+                follow_opencode_role: raw_override.follow_opencode_role,
+                remembered_opencode: raw_override.remembered_opencode,
                 harness,
                 model: normalized_optional_value(raw_override.model.as_deref()),
                 effort: normalized_optional_value(raw_override.effort.as_deref()),

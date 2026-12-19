@@ -364,6 +364,7 @@ impl TuiApp {
                         step_id.clone(),
                         StepHarnessOverride {
                             role_selection: override_config.role_selection,
+                            follow_opencode_role: override_config.follow_opencode_role,
                             harness: override_config.harness,
                             model: override_config.model.clone(),
                             effort: override_config.effort.clone(),
@@ -559,14 +560,16 @@ impl TuiApp {
     ) -> Vec<PickerEntry> {
         let profiles = self.workflow_preview_profiles(workflow_id);
         let profile = profiles.display_profile(step);
-        let saved = profile
-            .model
-            .filter(|_| profile.harness.real_kind() == HarnessKind::Antigravity);
         self.with_model_status(
             &profiles.catalog,
             profile.harness,
             step.harness_role,
-            model_picker_entries(&profiles.catalog, profile.harness, step.harness_role, saved),
+            model_picker_entries(
+                &profiles.catalog,
+                profile.harness,
+                step.harness_role,
+                profile.picker_presets(),
+            ),
         )
     }
 
@@ -973,6 +976,11 @@ pub(super) fn workflow_profile_labels(
         first.harness.display_name()
     };
     let mut model = model_label(first.model.as_deref().unwrap_or(default));
+    let default = if first.harness.real_kind() == HarnessKind::OpenCode {
+        "Default"
+    } else {
+        default
+    };
     let mut effort = first.effort.as_deref().unwrap_or(default).to_owned();
     for other in profiles.iter().skip(1) {
         if other.harness != first.harness {

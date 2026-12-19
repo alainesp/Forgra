@@ -140,6 +140,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn sync_context_from_active_tab(&mut self) {
+        self.reconcile_shared_composer();
         self.sync_chat_composer();
         self.sync_active_tab_index_from_pane();
         if let Some(tab_id) = self.active_pane_tab_id() {

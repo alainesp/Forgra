@@ -248,6 +248,7 @@ fn indexed_transcript_continue_keeps_three_streamed_tables_and_follows_tail() {
     }
     app.handle_tui_message(message);
     let tail = render_to_text(&mut app, 120, 24);
+    assert!(app.layout.composer_toggle.is_none());
     assert!(tail.contains("End-3010"), "{tail}");
     let chat = codex_session_tab_ref(&app, tab);
     assert!(chat.follow_tail && chat.scroll > 0);

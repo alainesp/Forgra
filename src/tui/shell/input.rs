@@ -395,7 +395,12 @@ impl TuiApp {
             return true;
         }
         if is_ctrl_char(key, 'i') {
-            if self.composer_visible() {
+            if self.chat_composer.is_none() {
+                let editing = self.shared_composer_expanded
+                    && self.focus_pane == FocusPane::Composer
+                    && self.composer.focus == ComposerFocus::Prompt;
+                self.set_shared_composer_expanded(!editing);
+            } else {
                 self.focus_pane = FocusPane::Composer;
                 self.composer.focus = ComposerFocus::Prompt;
             }

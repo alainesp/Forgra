@@ -150,6 +150,8 @@ pub struct TuiApp {
     pub(super) file_mention_candidates: Vec<FileMentionCandidate>,
     pub(super) file_mention_candidate_refresh_pending: Option<u64>,
     pub(super) file_mention_candidate_refresh_session: Option<FileMentionCandidateRefreshSession>,
+    pub(super) shared_composer_expanded: bool,
+    pub(super) shared_composer_location: Option<(u64, Option<u64>)>,
     pub(super) composer: ComposerState,
     pub(super) terminal_focused: bool,
     pub(super) cursor_target: Option<Position>,
@@ -522,6 +524,8 @@ impl TuiApp {
             file_mention_candidates: Vec::new(),
             file_mention_candidate_refresh_pending: None,
             file_mention_candidate_refresh_session: None,
+            shared_composer_expanded: false,
+            shared_composer_location: None,
             composer,
             terminal_focused: true,
             cursor_target: None,
@@ -585,6 +589,7 @@ impl TuiApp {
             next_task_key: 1,
             run_action_errors: BTreeMap::new(),
         };
+        app.reconcile_shared_composer();
         app.update_side_panel_visibility();
         app.refresh_git_diff_tab_titles();
         app.last_tui_state_snapshot = Some(capture_tui_state(&app));

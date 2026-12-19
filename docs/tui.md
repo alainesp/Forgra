@@ -35,6 +35,10 @@ Creating a fifth or subsequent pane hides even a manually opened panel. Returnin
 
 ### In-memory projections
 
+The shared Workflow and Interactive composer opens on Dashboard and collapses to one row above the footer on other workspace tabs. Changing tabs or split panes resets this choice. Restarting applies the restored tab’s default. Reselecting the same tab, resizing or focusing the sidebar keeps your choice. Embedded chat and Ask prompts keep their own layout.
+
+Click **[▼]** to collapse the composer and workflow diagram and return focus to the tab. Click **[▲]** to expand and edit (ASCII uses **[v]** and **[^]**). **Ctrl+I** focuses the prompt or collapses it if already focused. Esc leaves expansion unchanged. **Draft** marks unsent text or attachments. Generate Commit opens the composer. You can collapse it while generation runs and use **Cancel** in the bar. Completion updates the draft without moving focus or reopening the composer.
+
 The Dashboard and composer use prepared task data. Some render helpers still bypass these snapshots. See [confirmed violations](#confirmed-violations). A task refresh reads persisted questions, checkpoint bodies, failure logs and conflict reviews on a worker. Live questions retain priority. Submission checks the saved request again, so replacing a question while a dialog is open can require another review. The workflow skill menu uses the project snapshot for both display and navigation.
 
 Step-start events carry the attempt transcript path. Live events continue to update the view while a refresh is pending. A finished worker releases its scheduler slot immediately. The next successful, current task snapshot supplies completion results and extractor artifacts. A failed or superseded refresh leaves those follow-ups pending. The scheduler uses projected manifest and dependency information for discovery and rechecks eligibility at launch.

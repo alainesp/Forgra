@@ -26334,10 +26334,12 @@ fn modal_notice_is_right_aligned_clickable_and_stable_when_icon_blinks() {
         !first_text.contains("[!] Confirmation waiting"),
         "{first_text}"
     );
+    assert_eq!(first_hit.right(), app.layout.composer_toggle.unwrap().x);
     assert_eq!(
-        first_hit.x.saturating_add(first_hit.width),
-        composer.x + composer.width
+        app.layout.composer_toggle.unwrap().right(),
+        composer.right()
     );
+    assert!(first_text.contains("Composer · Draft"));
     assert!(first_hit.width <= composer.width);
     assert!(app.layout.composer_control_hits.iter().all(|hit| {
         hit.x_end < first_hit.x || hit.x_start >= first_hit.x.saturating_add(first_hit.width)
@@ -44253,7 +44255,7 @@ fn outside_click_dismisses_picker_popovers_without_committing_typed_values() {
     assert!(app.settings.popover.is_none());
     assert!(fs::read_to_string(forgra_config_path(&root)).is_err());
 
-    app.focus_pane = FocusPane::Composer;
+    app.set_shared_composer_expanded(true);
     app.composer.mode = ComposerMode::Interactive;
     app.composer.focus = ComposerFocus::Model;
     app.composer.popover = Some(ComposerPopover::Model {
@@ -49745,7 +49747,7 @@ fn composer_exit_slash_with_active_task_prompts_abort_all_and_clears_prompt() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     seed_active_task_tab(&mut app, "active task");
-    app.focus_pane = FocusPane::Composer;
+    app.handle_key(ctrl_key('i'), &app_tx, &log_tx).unwrap();
     app.composer.focus = ComposerFocus::Prompt;
     app.composer.set_prompt("/exit".to_owned());
 
@@ -50135,7 +50137,7 @@ fn composer_quit_slash_prompts_for_live_terminal_and_interactive_sessions() {
     app.push_tab(MainTabKind::Process(Box::new(process_stub(
         &root, "terminal",
     ))));
-    app.focus_pane = FocusPane::Composer;
+    app.handle_key(ctrl_key('i'), &app_tx, &log_tx).unwrap();
     app.composer.focus = ComposerFocus::Prompt;
     app.composer.set_prompt("/quit".to_owned());
 
@@ -57637,7 +57639,7 @@ async fn confirmed_composer_workflow_start_runs_detached_in_background() {
     app.open_core_tab(MainView::Settings);
     render_to_text(&mut app, 140, 30);
     let pane_id = app.active_pane_id;
-    app.focus_pane = FocusPane::Composer;
+    app.handle_key(ctrl_key('i'), &app_tx, &log_tx).unwrap();
     app.composer.prompt = "implement this".to_owned();
 
     app.handle_key(
@@ -57682,7 +57684,7 @@ async fn composer_workflow_start_runs_detached_in_background() {
     let pane_count = app.pane_tree.leaf_count();
     assert_eq!(dashboard_tab_count(&app), 1);
     assert_ne!(app.active_pane_tab_id(), Some(dashboard_id));
-    app.focus_pane = FocusPane::Composer;
+    app.handle_key(ctrl_key('i'), &app_tx, &log_tx).unwrap();
     app.composer.prompt = "implement this".to_owned();
 
     app.handle_key(
@@ -62559,6 +62561,7 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
     render_to_text(&mut app, 100, 20);
     let hit = git_branch_action_hit(&app, GitPanelAction::GenerateCommit);
 
+    app.set_shared_composer_expanded(false);
     for _ in 0..2 {
         app.handle_mouse_event_with_channels(
             mouse(MouseEventKind::Down(MouseButton::Left), hit.x_start, hit.y),
@@ -62573,6 +62576,19 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
         app.status_message.as_deref(),
         Some("commit message generation already in progress")
     );
+    assert!(app.shared_composer_expanded);
+    render_to_text(&mut app, 100, 20);
+    let button = app.layout.composer_toggle.unwrap();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        button.x,
+        button.y,
+    ));
+    let bar = render_to_text(&mut app, 100, 20);
+    assert!(bar.contains("Generating"));
+    assert!(bar.contains("[Cancel]"));
+    assert_eq!(app.layout.composer.unwrap().height, 1);
+    assert!(app.layout.commit_cancel.is_some());
 
     let message = tokio::time::timeout(Duration::from_secs(2), app_rx.recv())
         .await
@@ -62582,6 +62598,8 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
 
     render_to_text(&mut app, 100, 20);
     assert!(app.commit_generation.is_none());
+    assert!(!app.shared_composer_expanded);
+    assert_eq!(app.focus_pane, FocusPane::Main);
     assert_eq!(app.composer.prompt, "/git commit -m 'Summarize once'");
     assert_eq!(fake.requests().len(), 1);
     assert!(
@@ -62719,10 +62737,30 @@ async fn git_panel_generate_commit_freezes_only_dashboard_input() {
     })
     .await
     .unwrap();
+    app.handle_key(ctrl_key('i'), &tx, &logs).unwrap();
+    assert!(!app.shared_composer_expanded);
+    render_to_text(&mut app, 100, 20);
     app.focus_pane = FocusPane::Side;
     app.handle_key(key(KeyCode::Esc), &tx, &logs).unwrap();
     assert!(!token.is_cancelled());
+    let (task, _) = seed_active_task_tab(&mut app, "test");
+    let (answer_tx, _answers) = mpsc::unbounded_channel();
+    seed_live_user_question(
+        &mut app,
+        task,
+        uuid::Uuid::new_v4(),
+        answer_tx,
+        "Choose.",
+        vec![],
+    );
+    app.set_shared_composer_expanded(false);
+    let narrow = render_to_text(&mut app, 22, 20);
+    assert!(narrow.contains("[Cancel]"), "{narrow}");
     let cancel = app.layout.commit_cancel.unwrap();
+    let notice = app.layout.composer_dialog_notice_hit.unwrap();
+    assert!(cancel.x > app.layout.composer.unwrap().x);
+    assert!(cancel.right() < notice.x);
+    assert_eq!(notice.right(), app.layout.composer_toggle.unwrap().x);
     app.handle_mouse_event_with_channels(
         mouse(MouseEventKind::Down(MouseButton::Left), cancel.x, cancel.y),
         &tx,
@@ -63555,6 +63593,7 @@ fn focused_codex_session_embeds_composer_inside_pane() {
         text.contains("Ask Forgra to work on this repository"),
         "{text}"
     );
+    assert!(app.layout.composer_toggle.is_none());
     let composer = app.layout.composer.expect("embedded composer");
     let pane = app
         .layout
@@ -66450,7 +66489,134 @@ fn process_killed_tab_ignores_late_exit_and_reader_error_statuses() {
 }
 
 #[test]
-fn focused_process_tab_keeps_composer_visible_and_routes_terminal_keys_to_pty() {
+fn shared_composer_focus_dismisses_header_picker_before_typing() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let _guard = super::guarded_fs::forbid_io();
+    app.composer.focus = ComposerFocus::Mode;
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    render_to_text(&mut app, 110, 32);
+    assert!(!app.layout.popover_hits.is_empty());
+    app.handle_key(ctrl_key('i'), &tx, &logs).unwrap();
+    assert!(app.composer.popover.is_none());
+    assert!(app.layout.popover_hits.is_empty());
+    let letter = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+    app.handle_key(letter, &tx, &logs).unwrap();
+    assert_eq!(app.composer.prompt, "a");
+}
+
+#[test]
+fn shared_composer_collapse_blocks_index_refresh_and_stale_chat_hits() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.set_prompt("@tracked".into());
+    app.refresh_file_completion(true);
+    assert!(app.composer.file_completion.is_some());
+    app.set_shared_composer_expanded(false);
+    app.refresh_file_completion(true);
+    assert!(app.composer.file_completion.is_none());
+    assert_eq!(app.composer.prompt, "@tracked");
+    app.set_shared_composer_expanded(true);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    app.refresh_file_completion(true);
+    assert!(app.composer.file_completion.is_some());
+    app.composer.file_completion = None;
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    render_to_text(&mut app, 110, 32);
+    assert!(!app.layout.popover_hits.is_empty());
+    app.open_core_tab(MainView::Settings);
+    assert!(app.layout.popover_hits.is_empty());
+    assert!(!app.composer_visible());
+}
+
+#[test]
+fn shared_composer_toggle_preserves_draft_and_reclaims_space_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.icon_mode = IconMode::Ascii;
+    app.add_composer_png_attachment(composer_png_attachment("draft.png", 2, 1, 8))
+        .unwrap();
+    let _guard = super::guarded_fs::forbid_io();
+    for mode in [ComposerMode::Workflow, ComposerMode::Interactive] {
+        app.composer.mode = mode;
+        assert!(render_to_text(&mut app, 110, 32).contains("[v]"));
+        let height = app.layout.main_content.unwrap().height;
+        let button = app.layout.composer_toggle.unwrap();
+        let click = MouseEventKind::Down(MouseButton::Left);
+        app.handle_mouse_event(mouse(click, button.x, button.y));
+        assert_eq!(app.focus_pane, FocusPane::Main);
+        assert!(app.layout.composer_prompt.is_none());
+        assert!(app.layout.composer_workflow_preview_area.is_none());
+        assert!(app.layout.composer_control_hits.is_empty());
+        let text = render_to_text(&mut app, 110, 32);
+        assert!(text.contains("Composer · Draft"));
+        assert!(app.layout.main_content.unwrap().height > height);
+        assert!(render_to_text(&mut app, 18, 14).contains("[^]"));
+        let button = app.layout.composer_toggle.unwrap();
+        app.handle_mouse_event(mouse(click, button.x, button.y));
+        assert_eq!(app.focus_pane, FocusPane::Composer);
+        for code in [KeyCode::Char('z'), KeyCode::Left] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+        app.handle_key(ctrl_key('i'), &tx, &logs).unwrap();
+        assert!(!app.composer_visible());
+        app.handle_key(ctrl_key('i'), &tx, &logs).unwrap();
+        assert_eq!(app.composer.cursor, 0);
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        assert!(app.shared_composer_expanded);
+    }
+    assert_eq!(app.composer.prompt, "zz");
+    app.set_shared_composer_expanded(true);
+    app.handle_composer_paste_text("line\n".repeat(20).as_str());
+    let cursor = app.composer.cursor;
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    app.handle_key(ctrl_key('i'), &tx, &logs).unwrap();
+    assert!(app.composer.popover.is_none());
+    app.handle_key(ctrl_key('i'), &tx, &logs).unwrap();
+    assert_eq!(app.composer.collapsed_pastes.len(), 1);
+    assert_eq!(app.composer.cursor, cursor);
+}
+
+#[test]
+fn shared_composer_defaults_follow_tab_and_pane_identity() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let dashboard = app.active_tab_id().unwrap();
+    let left = app.active_pane_id;
+    app.open_core_tab(MainView::Settings);
+    assert!(!app.shared_composer_expanded);
+    app.set_shared_composer_expanded(true);
+    app.activate_tab_by_id(app.active_tab_id().unwrap());
+    app.reveal_side_panel(SidePanel::Git);
+    render_to_text(&mut app, 140, 32);
+    assert!(app.shared_composer_expanded);
+    app.open_core_tab(MainView::Charts);
+    assert!(!app.shared_composer_expanded);
+    app.set_shared_composer_expanded(true);
+    app.split_active_pane_right();
+    let right = app.active_pane_id;
+    assert_ne!(left, right);
+    assert!(!app.shared_composer_expanded);
+    app.set_shared_composer_expanded(true);
+    app.focus_pane(left);
+    assert!(!app.shared_composer_expanded);
+    app.activate_tab_by_id(dashboard);
+    assert!(app.shared_composer_expanded);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    app.focus_pane(right);
+    app.close_active_tab();
+    assert!(app.shared_composer_expanded);
+    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(
+        synthetic_diff_document(&["old"], &["new"]),
+    )));
+    assert!(!app.shared_composer_expanded);
+}
+
+#[test]
+fn focused_process_tab_collapses_composer_and_routes_terminal_keys_to_pty() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     let written = Arc::new(Mutex::new(Vec::new()));
@@ -66460,8 +66626,9 @@ fn focused_process_tab_keeps_composer_visible_and_routes_terminal_keys_to_pty() 
 
     app.set_side_panel_visible(true);
     let text = render_to_text(&mut app, 100, 24);
-    assert!(text.contains("Ask Forgra to work on this repository"));
-    assert!(app.layout.composer.is_some());
+    assert!(text.contains("Composer"));
+    assert!(app.layout.composer_prompt.is_none());
+    assert_eq!(app.layout.composer.unwrap().height, 1);
     assert!(app.layout.side_panel.is_some());
 
     let pane_count = app.pane_tree.leaf_count();
@@ -68590,6 +68757,7 @@ fn workspace_restore_keeps_only_contained_existing_file_tabs() {
     .unwrap();
 
     let app = test_app(root);
+    assert!(!app.shared_composer_expanded);
     let file_paths = app
         .tabs
         .iter()
@@ -68964,7 +69132,9 @@ fn workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_respons
         active_tab_kind(&app),
         Some(MainTabKind::Task(tab)) if tab.task_id == task_id
     ));
-    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert!(!app.shared_composer_expanded);
+    app.handle_key(ctrl_key('i'), &app_tx, &log_tx).unwrap();
 
     let typing_events = "responsive"
         .chars()

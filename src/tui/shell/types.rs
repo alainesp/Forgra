@@ -862,6 +862,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) tab_hits: Vec<TabHit>,
     pub(in crate::tui) pane_hits: Vec<PaneHit>,
     pub(in crate::tui) composer_control_hits: Vec<ComposerControlHit>,
+    pub(in crate::tui) composer_toggle: Option<Rect>,
     pub(in crate::tui) composer_dialog_notice_hit: Option<Rect>,
     pub(in crate::tui) composer_workflow_field_hits: Vec<ComposerWorkflowFieldHit>,
     pub(in crate::tui) composer_workflow_title_hits: Vec<ComposerWorkflowTitleHit>,

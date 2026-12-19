@@ -7643,7 +7643,7 @@ impl TuiApp {
     }
 
     fn restore_composer_draft_focus(&mut self) {
-        if self.composer.prompt.trim().is_empty() {
+        if !self.composer_visible() || self.composer.prompt.trim().is_empty() {
             return;
         }
         self.focus_pane = FocusPane::Composer;

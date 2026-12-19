@@ -33,8 +33,7 @@ impl TuiApp {
         if self.chat_composer.is_some() {
             self.open_existing_dashboard_or_create();
         }
-        self.focus_pane = FocusPane::Composer;
-        self.composer.focus = ComposerFocus::Prompt;
+        self.set_shared_composer_expanded(true);
         self.composer.popover = None;
         self.composer.slash_completion = None;
         self.composer.file_completion = None;

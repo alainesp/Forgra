@@ -1003,7 +1003,11 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render_main_area(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let composer_height = if self.global_composer_visible() {
+        let composer_height = if !self.global_composer_visible() {
+            0
+        } else if !self.composer_visible() {
+            1
+        } else {
             dynamic_composer_height_for_area(
                 &self.composer,
                 self.composer.mode,
@@ -1012,8 +1016,6 @@ impl TuiApp {
                 COMPOSER_CONTEXT_RESERVE_ROWS,
                 1,
             )
-        } else {
-            0
         };
         let chunks = Layout::default()
             .direction(Direction::Vertical)

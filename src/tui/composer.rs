@@ -1133,7 +1133,48 @@ pub(super) fn audit_codebase_request_for_workflow(
 
 impl TuiApp {
     pub(super) fn composer_visible(&self) -> bool {
-        self.global_composer_visible() || self.focused_codex_session_embeds_composer()
+        self.shared_composer_expanded || self.chat_composer.is_some()
+    }
+
+    pub(super) fn reconcile_shared_composer(&mut self) {
+        let location = (self.active_pane_id, self.active_pane_tab_id());
+        if self.shared_composer_location == Some(location) {
+            return;
+        }
+        self.shared_composer_location = Some(location);
+        self.clear_composer_layout_hits();
+        self.layout.popover_hits.clear();
+        self.shared_composer_expanded = self.active_core_view() == Some(MainView::Dashboard);
+        if self.chat_composer.is_none() && !self.shared_composer_expanded {
+            self.dismiss_shared_composer_menus();
+        }
+        if self.focus_pane == FocusPane::Composer
+            && !self.shared_composer_expanded
+            && !self.focused_codex_session_embeds_composer()
+        {
+            self.focus_pane = FocusPane::Main;
+        }
+    }
+
+    fn dismiss_shared_composer_menus(&mut self) {
+        self.composer.popover = None;
+        self.composer.slash_completion = None;
+        self.composer.file_completion = None;
+        self.composer.finish_selection_drag();
+        self.layout.popover_hits.clear();
+    }
+
+    pub(super) fn set_shared_composer_expanded(&mut self, expanded: bool) {
+        self.shared_composer_expanded = expanded;
+        self.clear_composer_layout_hits();
+        self.dismiss_shared_composer_menus();
+        if expanded {
+            self.focus_pane = FocusPane::Composer;
+            self.composer.focus = ComposerFocus::Prompt;
+            self.composer.reset_caret_blink();
+        } else {
+            self.focus_pane = FocusPane::Main;
+        }
     }
 
     pub(super) fn global_composer_visible(&self) -> bool {
@@ -1150,6 +1191,7 @@ impl TuiApp {
 
     pub(super) fn clear_composer_layout_hits(&mut self) {
         self.layout.plan_ready_hit = None;
+        self.layout.composer_toggle = None;
         self.layout.composer = None;
         self.layout.composer_prompt = None;
         self.layout.commit_cancel = None;
@@ -1162,7 +1204,66 @@ impl TuiApp {
     }
 
     pub(super) fn render_composer(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.render_composer_with_prompt_right_gutter(frame, area, 0);
+        if self.composer_visible() {
+            self.render_composer_with_prompt_right_gutter(frame, area, 0);
+        } else {
+            self.clear_composer_layout_hits();
+            self.layout.composer = Some(area);
+            self.render_shared_header(frame, area, true);
+        }
+    }
+
+    fn render_shared_header(&mut self, frame: &mut Frame<'_>, area: Rect, compact: bool) {
+        if area.is_empty() {
+            return;
+        }
+        let arrow = match (self.icon_mode, self.shared_composer_expanded) {
+            (IconMode::Ascii, true) => "v",
+            (IconMode::Ascii, false) => "^",
+            (_, true) => "▼",
+            (_, false) => "▲",
+        };
+        let label = if area.width >= 3 {
+            format!("[{arrow}]")
+        } else {
+            arrow.to_owned()
+        };
+        let width = display_width(&label) as u16;
+        let toggle = Rect::new(area.right() - width, area.y, width, 1);
+        self.layout.composer_toggle = Some(toggle);
+        frame.render_widget(
+            Paragraph::new(label).style(self.palette.composer_accent_style()),
+            toggle,
+        );
+        let mut left = Rect::new(area.x, area.y, area.width - width, 1);
+        let generating = compact && self.dashboard_composer_busy();
+        // Reserve the spinner, [Cancel] and a gap before the notice.
+        let notice_width = left.width.saturating_sub(if generating { 10 } else { 0 });
+        if notice_width > 0
+            && let Some(spans) = self.composer_dialog_notice_spans()
+        {
+            let spans = truncate_spans_to_width(spans, notice_width);
+            let width = spans_width(&spans);
+            let notice = Rect::new(left.right() - width, left.y, width, 1);
+            self.layout.composer_dialog_notice_hit = Some(notice);
+            frame.render_widget(Paragraph::new(Line::from(spans)), notice);
+            left.width = (left.width - width).saturating_sub(1);
+        }
+        if generating {
+            self.render_commit_generation(frame, left);
+            return;
+        }
+        let line = if !compact {
+            self.composer_header_line(left, left.y)
+        } else if self.composer.has_chat_input() {
+            Line::from(" Composer · Draft")
+        } else {
+            Line::from(" Composer")
+        };
+        frame.render_widget(
+            Paragraph::new(line).style(self.palette.composer_style()),
+            left,
+        );
     }
 
     pub(super) fn render_composer_with_prompt_right_gutter(
@@ -1193,10 +1294,12 @@ impl TuiApp {
         ])
         .areas(area);
         if self.dashboard_composer_busy() && prompt.is_empty() {
-            self.render_commit_generation(frame, area);
+            self.render_shared_header(frame, area, true);
             return area;
         }
-        if !header.is_empty() {
+        if self.chat_composer.is_none() {
+            self.render_shared_header(frame, header, false);
+        } else if !header.is_empty() {
             let line = self.composer_header_line(header, header.y);
             frame.render_widget(Paragraph::new(line), header);
         }
@@ -1247,7 +1350,9 @@ impl TuiApp {
             4.. => "[x]",
             _ => "x",
         };
-        let prefix = if width >= display_width(status) + cancel.len() + 5 {
+        let prefix = if width <= cancel.len() {
+            String::new()
+        } else if width >= display_width(status) + cancel.len() + 5 {
             format!(" {icon} {status}  ")
         } else if width >= 23 {
             format!(" {icon} Generating  ")
@@ -1587,7 +1692,11 @@ impl TuiApp {
             }
         }
 
-        let notice_spans = self.composer_dialog_notice_spans();
+        let notice_spans = self
+            .chat_composer
+            .is_some()
+            .then(|| self.composer_dialog_notice_spans())
+            .flatten();
         let mut notice_spans = notice_spans
             .map(|spans| truncate_spans_to_width(spans, area.width))
             .filter(|spans| !spans.is_empty());
@@ -3647,7 +3756,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn refresh_file_completion(&mut self, preserve_selection: bool) {
-        if self.dashboard_composer_busy() {
+        if !self.composer_visible() || self.dashboard_composer_busy() {
             return;
         }
         let selected = if preserve_selection {
@@ -5481,6 +5590,13 @@ impl TuiApp {
     }
 
     pub(super) fn handle_composer_mouse_down(&mut self, column: u16, row: u16) {
+        if point_in_area(self.layout.composer_toggle, column, row) {
+            self.set_shared_composer_expanded(!self.shared_composer_expanded);
+            return;
+        }
+        if !self.composer_visible() && !point_in_area(self.layout.commit_cancel, column, row) {
+            return;
+        }
         if self.dashboard_composer_busy() {
             if point_in_area(self.layout.commit_cancel, column, row) {
                 self.cancel_commit_generation();
@@ -7190,9 +7306,11 @@ impl TuiApp {
         self.reset_file_mention_candidate_refresh_session();
         self.composer.slash_completion = None;
         self.composer.file_completion = None;
-        self.focus_pane = FocusPane::Composer;
-        self.composer.focus = ComposerFocus::Prompt;
-        self.composer.reset_caret_blink();
+        if self.composer_visible() {
+            self.focus_pane = FocusPane::Composer;
+            self.composer.focus = ComposerFocus::Prompt;
+            self.composer.reset_caret_blink();
+        }
     }
 
     fn submit_session_command(

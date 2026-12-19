@@ -1089,8 +1089,7 @@ impl TuiApp {
                 ));
                 break;
             }
-            let pane_focused = pane.id == self.active_pane_id && self.focus_pane == FocusPane::Main;
-            let style = if pane.tab_id == Some(tab.id) && pane_focused {
+            let style = if pane.tab_id == Some(tab.id) && pane.id == self.active_pane_id {
                 self.palette.selection_style()
             } else if pane.tab_id == Some(tab.id) {
                 self.palette.text_style()

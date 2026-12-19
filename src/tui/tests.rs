@@ -59871,6 +59871,91 @@ fn focused_outer_pane_border_applies_only_to_focused_pane() {
 }
 
 #[test]
+fn composer_focused_chat_tab_keeps_selection_colors_without_focused_border() {
+    let (_temp, root) = temp_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::CodexSession(_))
+    ));
+
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let active = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.id == app.active_pane_id)
+        .unwrap();
+    let tab_id = active.tab_id.unwrap();
+    let hit = app
+        .layout
+        .tab_hits
+        .iter()
+        .find(|hit| hit.pane_id == active.id && hit.id == tab_id)
+        .unwrap();
+    let selection = app.palette.selection_style();
+    let cell = &buffer[(hit.x_start, active.tab_strip.y)];
+    assert_eq!(Some(cell.fg), selection.fg);
+    assert_eq!(Some(cell.bg), selection.bg);
+    assert_eq!(
+        buffer[(active.area.x, active.area.y)].fg,
+        app.palette.border
+    );
+}
+
+#[test]
+fn split_panes_highlight_only_active_pane_tab_regardless_of_focus() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.open_core_tab(MainView::Doctor);
+    render_to_text(&mut app, 140, 30);
+    app.split_active_pane_right();
+
+    for focus in [FocusPane::Main, FocusPane::Composer, FocusPane::Side] {
+        app.focus_pane = focus;
+        let buffer = render_to_buffer(&mut app, 140, 30);
+        let active = app
+            .layout
+            .pane_hits
+            .iter()
+            .find(|pane| pane.id == app.active_pane_id)
+            .unwrap();
+        let inactive = app
+            .layout
+            .pane_hits
+            .iter()
+            .find(|pane| pane.id != app.active_pane_id)
+            .unwrap();
+        let active_hit = app
+            .layout
+            .tab_hits
+            .iter()
+            .find(|hit| hit.pane_id == active.id && Some(hit.id) == active.tab_id)
+            .unwrap();
+        let inactive_hit = app
+            .layout
+            .tab_hits
+            .iter()
+            .find(|hit| hit.pane_id == inactive.id && Some(hit.id) == inactive.tab_id)
+            .unwrap();
+        let selection = app.palette.selection_style();
+        let active_cell = &buffer[(active_hit.x_start, active.tab_strip.y)];
+        assert_eq!(Some(active_cell.fg), selection.fg, "{focus:?}");
+        assert_eq!(Some(active_cell.bg), selection.bg, "{focus:?}");
+        let inactive_cell = &buffer[(inactive_hit.x_start, inactive.tab_strip.y)];
+        assert_eq!(
+            inactive_cell.fg,
+            app.palette.text_style().fg.unwrap(),
+            "{focus:?}"
+        );
+        assert_ne!(Some(inactive_cell.bg), selection.bg, "{focus:?}");
+    }
+}
+
+#[test]
 fn pane_layouts_size_by_leaf_count_and_give_remainder_to_second_branch() {
     let mut tree = PaneNode::leaf(1);
     assert!(

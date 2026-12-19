@@ -7880,7 +7880,7 @@ fn lifecycle_run_events_seed_active_task_activity() {
 }
 
 #[test]
-fn waiting_task_finish_resets_activity_and_dashboard_shows_idle() {
+fn waiting_task_finish_resets_activity_and_dashboard_hides_idle() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let (task_key, _) = seed_active_task_tab(&mut app, "waiting");
@@ -7922,6 +7922,169 @@ fn waiting_task_finish_resets_activity_and_dashboard_shows_idle() {
             .iter()
             .any(|card| card.selection == TaskCardSelection::Active(task_key))
     );
+    assert!(!debug.contains("idle "), "{debug}");
+}
+
+fn running_step_task_for_idle_test(
+    app: &mut TuiApp,
+    root: &Utf8Path,
+    workflow_id: &str,
+) -> (TaskKey, RecentTask) {
+    let mut run = dashboard_recent_task(root, workflow_id, TaskStatus::Running);
+    run.metadata.steps[0].status = StepStatus::Running;
+    let task_dir = task_root(root, run.metadata.id);
+    fs::create_dir_all(&task_dir).unwrap();
+    write_json(task_metadata_path(&task_dir), &run.metadata).unwrap();
+    let key = insert_scheduler_task(app, &run, super::scheduler::ActiveTaskPhase::Running);
+    app.refresh_tasks();
+    (key, run)
+}
+
+#[test]
+fn running_step_dashboard_shows_idle_without_a_pending_prompt() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let (key, _) = running_step_task_for_idle_test(&mut app, &root, "running timer");
+    app.active_tasks.get_mut(&key).unwrap().last_activity_at =
+        Some(OffsetDateTime::now_utc() - time::Duration::seconds(61));
+
+    let cards = app.dashboard_cards();
+    let card = cards
+        .iter()
+        .find(|card| card.selection == TaskCardSelection::Active(key))
+        .expect("active card");
+    let debug = format!("{card:?}");
+    assert!(debug.contains("idle "), "{debug}");
+
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .pending_live_question = Some(super::active_task::LiveUserQuestion {
+        explain: None,
+        step_id: "step".to_owned(),
+        question: "Continue?".to_owned(),
+        options: Vec::new(),
+        kind: HarnessQuestionKind::Clarification,
+    });
+    let cards = app.dashboard_cards();
+    let debug = format!("{cards:?}");
+    assert!(!debug.contains("idle "), "{debug}");
+}
+
+#[test]
+fn dismissing_live_approval_with_esc_keeps_prompt_pending_without_idle() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.set_side_panel_visible(false);
+    let (key, run) = running_step_task_for_idle_test(&mut app, &root, "approval timer");
+    let task_id = run.metadata.id;
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    seed_live_harness_question(
+        &mut app,
+        key,
+        task_id,
+        answer_tx,
+        HarnessUserQuestion {
+            explain: None,
+            question: "Approve command execution?".to_owned(),
+            options: vec![UserQuestionOption {
+                label: "Approve".to_owned(),
+                description: String::new(),
+                recommended: true,
+            }],
+            kind: HarnessQuestionKind::CodexAppServerApproval,
+        },
+    );
+    app.recent_tasks = vec![run];
+    app.active_tasks.get_mut(&key).unwrap().last_activity_at =
+        Some(OffsetDateTime::now_utc() - time::Duration::seconds(61));
+
+    let text = render_to_text(&mut app, 120, 40);
+    assert!(text.contains("Approve command execution?"), "{text}");
+    assert!(!text.contains("idle "), "{text}");
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    let text = render_to_text(&mut app, 120, 40);
+    assert!(!text.contains("Approve command execution?"), "{text}");
+    assert!(!text.contains("idle "), "{text}");
+    assert!(
+        app.active_tasks
+            .get(&key)
+            .unwrap()
+            .pending_live_question
+            .is_some()
+    );
+    assert!(answer_rx.try_recv().is_err());
+}
+
+#[test]
+fn final_live_answer_restarts_idle_countdown() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.set_side_panel_visible(false);
+    let (key, run) = running_step_task_for_idle_test(&mut app, &root, "answer timer");
+    let task_id = run.metadata.id;
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    seed_live_harness_question(
+        &mut app,
+        key,
+        task_id,
+        answer_tx,
+        HarnessUserQuestion {
+            explain: None,
+            question: "Choose next.".to_owned(),
+            options: vec![UserQuestionOption {
+                label: "Continue".to_owned(),
+                description: String::new(),
+                recommended: true,
+            }],
+            kind: HarnessQuestionKind::Clarification,
+        },
+    );
+    app.recent_tasks = vec![run];
+    app.active_tasks.get_mut(&key).unwrap().last_activity_at =
+        Some(OffsetDateTime::now_utc() - time::Duration::seconds(61));
+    let before_answer = OffsetDateTime::now_utc();
+    let text = render_to_text(&mut app, 120, 40);
+    assert!(text.contains("Choose next."), "{text}");
+    assert!(!text.contains("idle "), "{text}");
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    let answer = answer_rx.try_recv().unwrap();
+    assert_eq!(answer.answer["answer"], "Continue");
+    let active = app.active_tasks.get(&key).unwrap();
+    assert!(active.pending_live_question.is_none());
+    assert!(active.queued_live_questions.is_empty());
+    assert!(
+        active
+            .last_activity_at
+            .is_some_and(|last_activity| last_activity >= before_answer)
+    );
+
+    let text = render_to_text(&mut app, 120, 40);
+    assert!(!text.contains("Choose next."), "{text}");
+    assert!(!text.contains("idle "), "{text}");
+
+    app.active_tasks.get_mut(&key).unwrap().last_activity_at =
+        Some(OffsetDateTime::now_utc() - time::Duration::seconds(59));
+    let debug = format!("{:?}", app.dashboard_cards());
+    assert!(!debug.contains("idle "), "{debug}");
+    app.active_tasks.get_mut(&key).unwrap().last_activity_at =
+        Some(OffsetDateTime::now_utc() - time::Duration::seconds(62));
+    let debug = format!("{:?}", app.dashboard_cards());
     assert!(debug.contains("idle "), "{debug}");
 }
 

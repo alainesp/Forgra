@@ -10807,6 +10807,7 @@ impl TuiApp {
                     .map_err(|_| anyhow!("live answer channel closed"))?;
                 active.submitted_live_question_path = submitted_path;
                 active.pending_live_question = active.queued_live_questions.pop_front();
+                active.last_activity_at = Some(OffsetDateTime::now_utc());
             }
             self.release_protected_user_question(&key_id);
             self.user_question_state = None;

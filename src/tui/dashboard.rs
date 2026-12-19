@@ -4247,10 +4247,10 @@ fn dashboard_active_task_idle_metadata(
     run: &RecentTask,
     now: OffsetDateTime,
 ) -> Option<DashboardAggregateMetadataPart> {
-    if !matches!(
-        run.metadata.status,
-        TaskStatus::Running | TaskStatus::WaitingForDependencies | TaskStatus::WaitingForUser
-    ) || dashboard_running_step_is_run_tests(run)
+    if run.metadata.status != TaskStatus::Running
+        || dashboard_waiting_for_user(active, Some(run))
+        || !dashboard_has_running_step(run)
+        || dashboard_running_step_is_run_tests(run)
     {
         return None;
     }
@@ -4267,6 +4267,13 @@ fn dashboard_active_task_idle_metadata(
         format!("idle {}", compact_duration(elapsed)),
         dashboard_idle_metadata_tone(elapsed),
     ))
+}
+
+fn dashboard_has_running_step(run: &RecentTask) -> bool {
+    run.metadata
+        .steps
+        .iter()
+        .any(|step| step.status == crate::artifacts::StepStatus::Running)
 }
 
 fn dashboard_running_step_is_run_tests(run: &RecentTask) -> bool {
@@ -6493,10 +6500,22 @@ mod tests {
         assert!(!rendered.contains("idle "), "{rendered}");
     }
 
+    fn dashboard_idle_test_step(
+        status: crate::artifacts::StepStatus,
+    ) -> crate::artifacts::StepTaskMetadata {
+        let step = run_tests_step("step");
+        let mut state = crate::artifacts::StepTaskMetadata::pending(&step);
+        state.status = status;
+        state
+    }
+
     fn dashboard_idle_test_run(status: TaskStatus) -> RecentTask {
         let mut metadata =
             TaskMetadata::new("idle", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
         metadata.status = status;
+        metadata.steps = vec![dashboard_idle_test_step(
+            crate::artifacts::StepStatus::Running,
+        )];
         RecentTask {
             metadata,
             task_dir: Utf8PathBuf::from("."),
@@ -6517,6 +6536,16 @@ mod tests {
         active
     }
 
+    fn dashboard_idle_test_question() -> LiveUserQuestion {
+        LiveUserQuestion {
+            explain: None,
+            step_id: "step".to_owned(),
+            question: "Continue?".to_owned(),
+            options: Vec::new(),
+            kind: crate::harness_adapters::HarnessQuestionKind::Clarification,
+        }
+    }
+
     #[test]
     fn dashboard_active_task_idle_metadata_starts_after_threshold() {
         let start = OffsetDateTime::UNIX_EPOCH;
@@ -6528,10 +6557,30 @@ mod tests {
                 &run,
                 start + time::Duration::seconds(seconds),
             )
-            .map(|part| part.text)
+            .map(|part| (part.text, part.tone))
         };
         assert_eq!(idle(60), None);
-        assert_eq!(idle(61).as_deref(), Some("idle 1m01s"));
+        assert_eq!(
+            idle(61),
+            Some((
+                "idle 1m01s".to_owned(),
+                DashboardAggregateMetadataTone::Muted
+            ))
+        );
+        assert_eq!(
+            idle(180),
+            Some((
+                "idle 3m00s".to_owned(),
+                DashboardAggregateMetadataTone::Warning
+            ))
+        );
+        assert_eq!(
+            idle(300),
+            Some((
+                "idle 5m00s".to_owned(),
+                DashboardAggregateMetadataTone::Error
+            ))
+        );
     }
 
     #[test]
@@ -6548,6 +6597,55 @@ mod tests {
         );
         assert_eq!(
             dashboard_active_task_idle_metadata(&active_with_activity, &completed, now),
+            None
+        );
+        for status in [
+            TaskStatus::WaitingForUser,
+            TaskStatus::WaitingForDependencies,
+            TaskStatus::Completed,
+        ] {
+            let run = dashboard_idle_test_run(status);
+            assert_eq!(
+                dashboard_active_task_idle_metadata(&active_with_activity, &run, now),
+                None,
+                "{status:?}"
+            );
+        }
+        for step_status in [
+            crate::artifacts::StepStatus::Completed,
+            crate::artifacts::StepStatus::Pending,
+        ] {
+            let mut run = dashboard_idle_test_run(TaskStatus::Running);
+            run.metadata.steps[0].status = step_status;
+            assert_eq!(
+                dashboard_active_task_idle_metadata(&active_with_activity, &run, now),
+                None,
+                "{step_status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_active_task_idle_metadata_hides_pending_and_queued_live_questions() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(61);
+        let run = dashboard_idle_test_run(TaskStatus::Running);
+        let active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+        assert!(
+            dashboard_active_task_idle_metadata(&active, &run, now).is_some(),
+            "running task with no prompt should show idle"
+        );
+        let mut pending_active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+        pending_active.pending_live_question = Some(dashboard_idle_test_question());
+        assert_eq!(
+            dashboard_active_task_idle_metadata(&pending_active, &run, now),
+            None
+        );
+        let mut queued_active = dashboard_idle_test_active(Some(OffsetDateTime::UNIX_EPOCH));
+        queued_active
+            .queued_live_questions
+            .push_back(dashboard_idle_test_question());
+        assert_eq!(
+            dashboard_active_task_idle_metadata(&queued_active, &run, now),
             None
         );
     }
@@ -6655,7 +6753,10 @@ mod tests {
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.onboarding = None;
         app.set_side_panel_visible(false);
-        let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        let mut run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        run.metadata.steps = vec![dashboard_idle_test_step(
+            crate::artifacts::StepStatus::Running,
+        )];
         let key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
         app.recent_tasks.push(run);
         let start = Instant::now();

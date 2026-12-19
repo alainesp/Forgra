@@ -880,6 +880,7 @@ impl Job {
                 .context("missing explanation session")?;
             record.publish_explanation(&snapshot)?;
             let ask = record.ask.as_ref().map(|a| a.key);
+            app.invalidate_interactive_session_usage_cache();
             if ask.is_some() {
                 app.refresh_ask_chart_cache();
             }

@@ -430,6 +430,7 @@ impl TuiApp {
                     self.composer.set_prompt(String::new());
                 }
                 self.interactive_sessions.push(*record.clone());
+                self.invalidate_interactive_session_usage_cache();
                 if let Err(e) = self.reopen_acp_session(&record) {
                     self.error_message = Some(e.to_string());
                 }

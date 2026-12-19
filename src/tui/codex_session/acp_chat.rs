@@ -765,6 +765,7 @@ impl TuiApp {
         {
             *r = record;
         }
+        self.invalidate_interactive_session_usage_cache();
         self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
         if background {
             self.request_chat_history(id, true);

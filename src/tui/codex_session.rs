@@ -1086,6 +1086,7 @@ impl TuiApp {
                     {
                         mark_submitted(record);
                     }
+                    self.invalidate_interactive_session_usage_cache();
                     self.error_message = Some(format!("Cannot save submission: {error:#}"));
                 }
                 if let Some(pending) = pending {
@@ -1334,6 +1335,7 @@ impl TuiApp {
                     self.finish_first_send(session_id, *pending);
                 }
                 self.interactive_sessions.retain(|r| !r.empty_review);
+                self.invalidate_interactive_session_usage_cache();
                 self.status_message = Some(
                     if queued {
                         "No changes to review. Recover unsent messages with Ctrl+R"
@@ -1669,7 +1671,7 @@ impl TuiApp {
             .as_ref()
             .filter(|selection| selection.tab_id == tab_id && selection.off_page.is_none())
             .map(|selection| selection.range());
-        let Some((title, body, header_lines, scroll, row_count, version, paused)) =
+        let Some((session_id, body, header_lines, scroll, row_count, version, paused)) =
             self.codex_session_tab_mut_by_id(tab_id).map(|tab| {
                 let previous = tab
                     .render_cache
@@ -1732,7 +1734,7 @@ impl TuiApp {
                 let scroll = tab.scroll;
                 let row_count = transcript_body.body.row_count();
                 (
-                    tab.title.clone(),
+                    tab.session_id,
                     transcript_body.body,
                     transcript_body.header_lines,
                     scroll,
@@ -1770,11 +1772,20 @@ impl TuiApp {
                     && selection.off_page.is_none()
             })
             .map(|selection| selection.range());
-        let block = focused_panel_block(
-            title,
-            pane_focused || (embed_composer && self.focus_pane == FocusPane::Composer),
-            palette,
+        let usage_title = self.interactive_session_header_usage(
+            session_id,
+            usize::from(session_area.width.saturating_sub(2)),
         );
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(focus_border(
+                pane_focused || (embed_composer && self.focus_pane == FocusPane::Composer),
+                palette,
+            ));
+        if let Some(text) = usage_title {
+            block = block
+                .title_top(Line::from(Span::styled(text, palette.muted_style())).right_aligned());
+        }
         frame.render_widget(
             Paragraph::new("").block(block).style(palette.text),
             session_area,

@@ -1636,7 +1636,7 @@ impl TuiApp {
         {
             let reserved = title_width + 4 + if can_continue { 10 } else { 0 };
             let available = usize::from(area.width.saturating_sub(gutter)).saturating_sub(reserved);
-            if let Some(text) = transcript_usage_text(usage, available) {
+            if let Some(text) = transcript_usage_text(usage.tokens, &usage.cost, available) {
                 let width = display_width(&text) as u16;
                 let rect = Rect::new(area.right() - gutter - width, area.y, width, 1);
                 frame.render_widget(
@@ -4571,51 +4571,6 @@ fn set_task_output_content_scroll_for_kind(kind: &mut MainTabKind, scroll: usize
         MainTabKind::ActiveTask(run) => run.output.content_scroll = scroll,
         _ => {}
     }
-}
-
-fn transcript_usage_text(usage: &projections::TranscriptUsage, available: usize) -> Option<String> {
-    use super::charts::format_tokens;
-    let tokens = usage.tokens;
-    let cost = usage.cost.text();
-    let mut parts: Vec<_> = cost.iter().cloned().collect();
-    if tokens.tokens_read > 0 {
-        parts.push(format!("{} in", format_tokens(tokens.tokens_read)));
-    }
-    if tokens.tokens_written > 0 {
-        parts.push(format!("{} out", format_tokens(tokens.tokens_written)));
-    }
-    let counts = parts.join(" · ");
-    if tokens.tokens_cached > 0 {
-        parts.push(format!("{} cached", format_tokens(tokens.tokens_cached)));
-    }
-    let full = parts.join(" · ");
-    let mut compact: Vec<_> = cost.iter().cloned().collect();
-    let total = tokens.tokens_read.saturating_add(tokens.tokens_written);
-    if total > 0 {
-        compact.push(format!("{} tokens", format_tokens(total)));
-    }
-    [full, counts, compact.join(" · "), cost.unwrap_or_default()]
-        .into_iter()
-        .find(|text| !text.is_empty() && display_width(text) <= available)
-}
-
-#[test]
-fn transcript_usage_widths_keep_known_counts_and_cost_separate() {
-    let mut usage = projections::TranscriptUsage::default();
-    assert_eq!(transcript_usage_text(&usage, 100), None);
-    usage.tokens.tokens_read = 10200;
-    usage.tokens.tokens_written = 2300;
-    usage.tokens.tokens_cached = 8000;
-    assert_eq!(
-        transcript_usage_text(&usage, 100).unwrap(),
-        "10.2k in · 2.3k out · 8.0k cached"
-    );
-    assert_eq!(
-        transcript_usage_text(&usage, 20).unwrap(),
-        "10.2k in · 2.3k out"
-    );
-    assert_eq!(transcript_usage_text(&usage, 12).unwrap(), "12.5k tokens");
-    assert_eq!(transcript_usage_text(&usage, 5), None);
 }
 
 pub(super) fn artifact_name_is_transcript(value: &str) -> bool {

@@ -60995,6 +60995,321 @@ fn codex_session_omits_status_prefix_but_keeps_pending_question() {
     assert!(!text.contains("failed"), "{text}");
 }
 
+fn push_reported_usage_turn(
+    record: &mut InteractiveSessionRecord,
+    status: InteractiveSessionTurnStatus,
+    usd: f64,
+    input: u64,
+    output: u64,
+    cached: u64,
+) {
+    let index = record.push_pending_turn(None, None);
+    let turn = record
+        .turns
+        .iter_mut()
+        .find(|turn| turn.index == index)
+        .unwrap();
+    turn.status = status;
+    turn.request_usage
+        .push(crate::artifacts::RequestUsageRecord {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            reported_turn_usd: serde_json::Number::from_f64(usd),
+            ..crate::artifacts::RequestUsageRecord::default()
+        });
+}
+
+fn chat_border_and_tab_strip(app: &TuiApp, buffer: &Buffer, tab_id: u64) -> (String, String, Rect) {
+    let pane = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.tab_id == Some(tab_id))
+        .expect("chat pane");
+    let border = buffer_row_text(buffer, pane.content.y, pane.content.x, pane.content.width);
+    let strip = buffer_row_text(
+        buffer,
+        pane.tab_strip.y,
+        pane.tab_strip.x,
+        pane.tab_strip.width,
+    );
+    (border, strip, pane.content)
+}
+
+fn assert_plain_chat_border(buffer: &Buffer, content: Rect, border: &str) {
+    let left = buffer[(content.x, content.y)].symbol().to_owned();
+    let right = buffer[(content.right() - 1, content.y)].symbol().to_owned();
+    let fill = buffer[(content.x + 1, content.y)].symbol().to_owned();
+    let expected = format!(
+        "{left}{}{right}",
+        fill.repeat(usize::from(content.width.saturating_sub(2)))
+    );
+    assert_eq!(border, expected);
+}
+
+fn assert_chat_border_usage(buffer: &Buffer, content: Rect, border: &str, expected_usage: &str) {
+    let left = buffer[(content.x, content.y)].symbol().to_owned();
+    let right = buffer[(content.right() - 1, content.y)].symbol().to_owned();
+    let fill = buffer[(content.x + 1, content.y)].symbol().to_owned();
+    let usage_width = UnicodeWidthStr::width(expected_usage);
+    let fill_width = usize::from(content.width.saturating_sub(2)).saturating_sub(usage_width);
+    let expected = format!("{left}{}{expected_usage}{right}", fill.repeat(fill_width));
+    assert_eq!(border, expected);
+}
+
+#[test]
+fn interactive_chat_border_shows_right_aligned_usage_and_updates_in_memory() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    app.icon_mode = IconMode::Unicode;
+    app.set_side_panel_visible(false);
+    let mut tab = codex_session_stub("Codex");
+    tab.status = CodexSessionStatus::Idle;
+    tab.active_turn_generation = None;
+    let harness = tab.harness;
+    let session_id = tab.session_id;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    app.activate_tab_by_id(tab_id);
+    app.focus_pane = FocusPane::Main;
+    let mut record = InteractiveSessionRecord::new(
+        harness,
+        "Codex".into(),
+        root.clone(),
+        None,
+        Vec::new(),
+        Vec::new(),
+        tab_id,
+    );
+    record.id = session_id;
+    push_reported_usage_turn(
+        &mut record,
+        InteractiveSessionTurnStatus::Completed,
+        0.20,
+        10,
+        4,
+        0,
+    );
+    app.interactive_sessions.push(record);
+
+    let expected_title = app.tab_title(&app.tabs[app.active_tab]);
+    assert!(expected_title.ends_with(" Codex"), "{expected_title}");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 120, 24);
+        let (border, strip, content) = chat_border_and_tab_strip(&app, &buffer, tab_id);
+        assert!(strip.contains(&format!(" {expected_title} x ")), "{strip}");
+        assert!(!border.contains("Codex"), "{border}");
+        assert_chat_border_usage(&buffer, content, &border, "$0.20 · 10 in · 4 out");
+    }
+
+    let updated = app
+        .update_interactive_session(session_id, |record| {
+            push_reported_usage_turn(
+                record,
+                InteractiveSessionTurnStatus::Running,
+                0.30,
+                20,
+                2,
+                0,
+            );
+        })
+        .expect("usage update");
+    updated.persistence.unwrap();
+
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 120, 24);
+            let (border, strip, content) = chat_border_and_tab_strip(&app, &buffer, tab_id);
+            assert!(strip.contains(&format!(" {expected_title} x ")), "{strip}");
+            assert!(!border.contains("Codex"), "{border}");
+            assert_chat_border_usage(&buffer, content, &border, "$0.50 · 30 in · 6 out");
+        }
+    }
+}
+
+#[test]
+fn interactive_chat_borders_omit_left_titles_for_all_tab_kinds() {
+    let (_temp, root) = temp_root();
+    let cases = [
+        (
+            "plan",
+            "Plan",
+            InteractiveHarness::Codex,
+            Some((0.40, 20, 8, 0, "$0.40 · 20 in · 8 out")),
+        ),
+        (
+            "review",
+            "Review",
+            InteractiveHarness::Antigravity,
+            Some((0.30, 15, 3, 0, "$0.30 · 15 in · 3 out")),
+        ),
+        (
+            "ask",
+            "Ask (read-only)",
+            InteractiveHarness::OpenCode,
+            Some((0.25, 5, 1, 0, "$0.25 · 5 in · 1 out")),
+        ),
+        ("draft", "Codex draft", InteractiveHarness::Codex, None),
+        ("empty", "Codex", InteractiveHarness::Codex, None),
+        (
+            "pending",
+            "Antigravity",
+            InteractiveHarness::Antigravity,
+            None,
+        ),
+    ];
+    for (kind, title, harness, usage) in cases {
+        let mut app = test_app(root.clone());
+        clear_startup_tab(&mut app);
+        app.icon_mode = IconMode::Unicode;
+        app.set_side_panel_visible(false);
+        let ask_key = super::ask_chat::AskKey {
+            task: uuid::Uuid::new_v4(),
+            sequence: 1,
+        };
+        let mut tab = codex_session_stub(title);
+        tab.title = title.into();
+        tab.harness = harness;
+        tab.status = CodexSessionStatus::Idle;
+        tab.active_turn_generation = None;
+        if kind == "draft" {
+            tab.is_draft = true;
+        }
+        if kind == "ask" {
+            tab.ask = Some(ask_key);
+        }
+        let session_id = tab.session_id;
+        let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+        app.activate_tab_by_id(tab_id);
+        app.focus_pane = FocusPane::Main;
+        if kind != "draft" {
+            let mut record = InteractiveSessionRecord::new(
+                harness,
+                title.into(),
+                root.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                tab_id,
+            );
+            record.id = session_id;
+            if kind == "ask" {
+                record.ask = Some(super::ask_chat::AskSession {
+                    key: ask_key,
+                    settings: HarnessOptions::default(),
+                    thread_id: Some("thread-ask".into()),
+                    first_turn: 0,
+                    launches: BTreeMap::new(),
+                    notices: BTreeMap::new(),
+                });
+            }
+            match kind {
+                "pending" => push_reported_usage_turn(
+                    &mut record,
+                    InteractiveSessionTurnStatus::Pending,
+                    0.99,
+                    100,
+                    10,
+                    0,
+                ),
+                "empty" => {}
+                _ => {
+                    let (usd, input, output, cached, _) = usage.expect("usage fixture");
+                    push_reported_usage_turn(
+                        &mut record,
+                        InteractiveSessionTurnStatus::Completed,
+                        usd,
+                        input,
+                        output,
+                        cached,
+                    );
+                }
+            }
+            app.interactive_sessions.push(record);
+        }
+
+        let expected_title = app.tab_title(&app.tabs[app.active_tab]);
+        assert!(
+            expected_title.ends_with(&format!(" {title}")),
+            "{expected_title}"
+        );
+        let buffer = render_to_buffer(&mut app, 120, 24);
+        let (border, strip, content) = chat_border_and_tab_strip(&app, &buffer, tab_id);
+        assert!(strip.contains(&format!(" {expected_title} x ")), "{strip}");
+        assert!(!border.contains(title), "{kind}: {border}");
+        assert!(!border.contains(harness.label()), "{kind}: {border}");
+        match usage {
+            Some((_, _, _, _, expected)) => {
+                assert_chat_border_usage(&buffer, content, &border, expected);
+            }
+            None => assert_plain_chat_border(&buffer, content, &border),
+        }
+    }
+}
+
+#[test]
+fn interactive_chat_border_usage_falls_back_like_artifacts_at_narrow_widths() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut tab = codex_session_stub("Codex");
+    tab.status = CodexSessionStatus::Idle;
+    tab.active_turn_generation = None;
+    tab.harness = InteractiveHarness::OpenCode;
+    let session_id = tab.session_id;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    app.activate_tab_by_id(tab_id);
+    app.focus_pane = FocusPane::Main;
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::OpenCode,
+        "Codex".into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        tab_id,
+    );
+    record.id = session_id;
+    push_reported_usage_turn(
+        &mut record,
+        InteractiveSessionTurnStatus::Completed,
+        0.20,
+        10200,
+        2300,
+        8000,
+    );
+    app.interactive_sessions.push(record);
+
+    let wide = render_to_buffer(&mut app, 140, 24);
+    let (border, _, content) = chat_border_and_tab_strip(&app, &wide, tab_id);
+    assert_chat_border_usage(
+        &wide,
+        content,
+        &border,
+        "$0.20 · 10.2k in · 2.3k out · 8.0k cached",
+    );
+    let frame_width = 140 - content.width;
+    for (content_width, expected) in [
+        (43, Some("$0.20 · 10.2k in · 2.3k out · 8.0k cached")),
+        (29, Some("$0.20 · 10.2k in · 2.3k out")),
+        (22, Some("$0.20 · 12.5k tokens")),
+        (7, Some("$0.20")),
+        (6, None),
+    ] {
+        let buffer = render_to_buffer(&mut app, content_width + frame_width, 24);
+        let (border, _, content) = chat_border_and_tab_strip(&app, &buffer, tab_id);
+        assert_eq!(content.width, content_width);
+        match expected {
+            Some(expected) => assert_chat_border_usage(&buffer, content, &border, expected),
+            None => assert_plain_chat_border(&buffer, content, &border),
+        }
+    }
+}
+
 #[test]
 fn focused_codex_session_embeds_composer_inside_pane() {
     let (_temp, root) = temp_root();

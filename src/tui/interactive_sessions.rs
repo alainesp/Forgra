@@ -654,6 +654,51 @@ impl InteractiveSessionRecord {
     }
 }
 
+pub(super) fn interactive_session_usage(
+    record: &InteractiveSessionRecord,
+    period: PricingPeriod,
+) -> projections::TranscriptUsage {
+    let mut total = projections::TranscriptUsage::default();
+    for turn in record.turns.iter().filter(|turn| !turn.status.is_pending()) {
+        let mut usage = if task_cost::token_usage_present(turn.usage) {
+            turn.usage
+        } else {
+            let mut usage = StepUsageMetrics::default();
+            for request in &turn.request_usage {
+                usage.saturating_add_assign(request.usage());
+            }
+            usage
+        };
+        for explanation in &turn.explanation_usage {
+            if task_cost::token_usage_present(explanation.usage) {
+                usage.saturating_add_assign(explanation.usage);
+            } else {
+                for request in &explanation.request_usage {
+                    usage.saturating_add_assign(request.usage());
+                }
+            }
+        }
+        let has_reported_usd = turn
+            .request_usage
+            .iter()
+            .chain(
+                turn.explanation_usage
+                    .iter()
+                    .flat_map(|explanation| &explanation.request_usage),
+            )
+            .any(|request| {
+                request.reported_turn_usd.is_some() || request.reported_turn_usd_partial.is_some()
+            });
+        if !task_cost::token_usage_present(usage) && !has_reported_usd {
+            continue;
+        }
+        let cost = task_cost::estimate_interactive_turn_cost(record, turn, period);
+        total.tokens.saturating_add_assign(usage);
+        total.cost.merge_invocation(cost);
+    }
+    total
+}
+
 pub(super) fn interactive_session_title(
     harness: InteractiveHarness,
     options: &InteractiveLaunchOptions,
@@ -1098,6 +1143,30 @@ pub(super) fn is_steering_event(event: &crate::artifacts::TranscriptEvent) -> bo
 }
 
 impl TuiApp {
+    pub(super) fn invalidate_interactive_session_usage_cache(&mut self) {
+        self.interactive_session_usage_cache.clear();
+    }
+
+    pub(super) fn interactive_session_header_usage(
+        &mut self,
+        session_id: Uuid,
+        available: usize,
+    ) -> Option<String> {
+        let period = PricingPeriod::current();
+        let Self {
+            interactive_sessions,
+            interactive_session_usage_cache,
+            ..
+        } = self;
+        let record = interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)?;
+        let usage = interactive_session_usage_cache
+            .entry((session_id, period))
+            .or_insert_with(|| interactive_session_usage(record, period));
+        transcript_usage_text(usage.tokens, &usage.cost, available)
+    }
+
     pub(super) fn publish_session_snapshot(&mut self, mut records: Vec<InteractiveSessionRecord>) {
         let owners = self
             .interactive_sessions
@@ -1121,6 +1190,7 @@ impl TuiApp {
             }
         }
         self.interactive_sessions = records;
+        self.invalidate_interactive_session_usage_cache();
     }
 
     pub(super) fn add_interactive_session(
@@ -1129,6 +1199,7 @@ impl TuiApp {
     ) -> Result<()> {
         save_interactive_session(&self.state_dir, &record)?;
         self.interactive_sessions.push(record);
+        self.invalidate_interactive_session_usage_cache();
         self.invalidate_task_dashboard_projection(None);
         self.interactive_session_warning = None;
         Ok(())
@@ -1293,6 +1364,7 @@ impl TuiApp {
                 }
                 self.interactive_sessions
                     .retain(|record| record.id != session_id);
+                self.invalidate_interactive_session_usage_cache();
                 if self.selected_task_card == Some(TaskCardSelection::Session(session_id)) {
                     self.selected_task_card = None;
                 }
@@ -1463,6 +1535,7 @@ impl TuiApp {
                     }
                 }
                 self.interactive_sessions[index] = record;
+                self.invalidate_interactive_session_usage_cache();
                 if ask {
                     self.refresh_ask_chart_cache();
                 }
@@ -2666,5 +2739,304 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(loaded.status, InteractiveSessionStatus::Killed);
+    }
+
+    fn usage_session(harness: InteractiveHarness, root: &Utf8PathBuf) -> InteractiveSessionRecord {
+        InteractiveSessionRecord::new(
+            harness,
+            "Session".into(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            1,
+        )
+    }
+
+    fn push_usage_turn(
+        record: &mut InteractiveSessionRecord,
+        status: InteractiveSessionTurnStatus,
+        requested_model: Option<&str>,
+        requested_service_tier: Option<&str>,
+        usage: StepUsageMetrics,
+        request_usage: Vec<RequestUsageRecord>,
+    ) {
+        let index = record.push_pending_turn(
+            requested_model.map(str::to_owned),
+            requested_service_tier.map(str::to_owned),
+        );
+        let turn = record
+            .turns
+            .iter_mut()
+            .find(|turn| turn.index == index)
+            .unwrap();
+        turn.status = status;
+        turn.usage = usage;
+        turn.request_usage = request_usage;
+    }
+
+    fn codex_request(model: &str, tier: &str, input: u64, output: u64) -> RequestUsageRecord {
+        RequestUsageRecord {
+            provider: Some("openai".into()),
+            model: Some(model.into()),
+            service_tier: Some(tier.into()),
+            input_tokens: input,
+            output_tokens: output,
+            cache_write_input_tokens: Some(0),
+            ..RequestUsageRecord::default()
+        }
+    }
+
+    fn reported_usd_request(usd: f64) -> RequestUsageRecord {
+        RequestUsageRecord {
+            provider: Some("openai".into()),
+            model: Some("future-model".into()),
+            reported_turn_usd: serde_json::Number::from_f64(usd),
+            ..RequestUsageRecord::default()
+        }
+    }
+
+    fn tokens(read: u64, written: u64, cached: u64) -> StepUsageMetrics {
+        StepUsageMetrics {
+            tokens_read: read,
+            tokens_written: written,
+            tokens_cached: cached,
+            ..StepUsageMetrics::default()
+        }
+    }
+
+    #[test]
+    fn interactive_session_usage_sums_completed_and_running_turns_and_skips_pending() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = usage_session(InteractiveHarness::Codex, &root);
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            tokens(100_000, 0, 0),
+            vec![codex_request("gpt-6-astra", "standard", 100_000, 0)],
+        );
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Running,
+            Some("gpt-6.3-astra"),
+            Some("priority"),
+            tokens(100_000, 0, 0),
+            vec![codex_request("gpt-6.3-astra", "priority", 100_000, 0)],
+        );
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            StepUsageMetrics::default(),
+            Vec::new(),
+        );
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Pending,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            tokens(999_000, 100, 200),
+            vec![codex_request("gpt-6-astra", "standard", 999_000, 0)],
+        );
+
+        let usage = interactive_session_usage(&record, PricingPeriod::Verified);
+        assert_eq!(usage.tokens.tokens_read, 200_000);
+        assert_eq!(usage.tokens.tokens_written, 0);
+        assert_eq!(usage.tokens.tokens_cached, 0);
+        let amount = usage.cost.amount().expect("priced session");
+        assert!((amount - 2.6).abs() < 0.000_001, "{amount}");
+        assert_eq!(usage.cost.text().as_deref(), Some("$2.60"));
+        assert!(!usage.cost.is_partial());
+        assert!(!usage.cost.is_incomplete());
+        assert_eq!(
+            crate::tui::task_cost::transcript_usage_text(usage.tokens, &usage.cost, 100).as_deref(),
+            Some("$2.60 · 200.0k in")
+        );
+    }
+
+    #[test]
+    fn interactive_session_usage_keeps_failed_stopped_and_request_fallback_markers() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = usage_session(InteractiveHarness::Codex, &root);
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Killed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            StepUsageMetrics::default(),
+            vec![codex_request("gpt-6-astra", "standard", 100_000, 0)],
+        );
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Failed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            StepUsageMetrics::default(),
+            vec![
+                codex_request("gpt-6-astra", "standard", 100_000, 0),
+                codex_request("future-model", "standard", 50_000, 0),
+            ],
+        );
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Failed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            tokens(100_000, 0, 0),
+            Vec::new(),
+        );
+
+        let usage = interactive_session_usage(&record, PricingPeriod::Verified);
+        assert_eq!(usage.tokens.tokens_read, 350_000);
+        assert_eq!(usage.cost.text().as_deref(), Some("~$3.00+"));
+        assert!(usage.cost.is_partial());
+        assert!(usage.cost.is_incomplete());
+        assert_eq!(
+            crate::tui::task_cost::transcript_usage_text(usage.tokens, &usage.cost, 100).as_deref(),
+            Some("~$3.00+ · 350.0k in")
+        );
+    }
+
+    #[test]
+    fn interactive_session_usage_folds_models_price_sources_and_explanations() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = usage_session(InteractiveHarness::Codex, &root);
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            tokens(100_000, 0, 0),
+            vec![
+                codex_request("gpt-6-astra", "standard", 100_000, 0),
+                reported_usd_request(0.50),
+            ],
+        );
+        push_usage_turn(
+            &mut record,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6.3-astra"),
+            Some("priority"),
+            tokens(100_000, 0, 0),
+            vec![codex_request("gpt-6.3-astra", "priority", 100_000, 0)],
+        );
+        record.turns.last_mut().unwrap().explanation_usage.push(
+            crate::artifacts::ExplanationUsage {
+                request_id: Uuid::new_v4(),
+                evidence: None,
+                origin_index: 2,
+                provider: Some("openai".into()),
+                model_requested: true,
+                started_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                harness: HarnessKind::Codex,
+                model: Some("gpt-6-astra".into()),
+                service_tier: Some("standard".into()),
+                usage: tokens(10_000, 0, 0),
+                request_usage: vec![codex_request("gpt-6-astra", "standard", 10_000, 0)],
+            },
+        );
+
+        let usage = interactive_session_usage(&record, PricingPeriod::Verified);
+        assert_eq!(usage.tokens.tokens_read, 210_000);
+        let amount = usage.cost.amount().expect("priced session");
+        assert!((amount - 3.2).abs() < 0.000_001, "{amount}");
+        assert_eq!(usage.cost.text().as_deref(), Some("$3.20"));
+        assert!(usage.cost.reported_usd);
+        assert!(!usage.cost.is_partial());
+        assert!(!usage.cost.is_incomplete());
+        assert_eq!(
+            crate::tui::task_cost::transcript_usage_text(usage.tokens, &usage.cost, 100).as_deref(),
+            Some("$3.20 · 210.0k in")
+        );
+    }
+
+    #[test]
+    fn interactive_session_usage_covers_ask_unpriced_and_empty_records() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+
+        let empty = usage_session(InteractiveHarness::Codex, &root);
+        let empty_usage = interactive_session_usage(&empty, PricingPeriod::Verified);
+        assert_eq!(empty_usage.tokens.tokens_read, 0);
+        assert_eq!(empty_usage.cost.amount(), None);
+        assert_eq!(
+            crate::tui::task_cost::transcript_usage_text(
+                empty_usage.tokens,
+                &empty_usage.cost,
+                100
+            ),
+            None
+        );
+
+        let mut pending_only = usage_session(InteractiveHarness::Antigravity, &root);
+        push_usage_turn(
+            &mut pending_only,
+            InteractiveSessionTurnStatus::Pending,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            tokens(100, 10, 0),
+            Vec::new(),
+        );
+        let pending_usage = interactive_session_usage(&pending_only, PricingPeriod::Verified);
+        assert_eq!(pending_usage.tokens.tokens_read, 0);
+        assert_eq!(pending_usage.cost.amount(), None);
+        assert_eq!(
+            crate::tui::task_cost::transcript_usage_text(
+                pending_usage.tokens,
+                &pending_usage.cost,
+                100
+            ),
+            None
+        );
+
+        let mut unpriced = usage_session(InteractiveHarness::OpenCode, &root);
+        push_usage_turn(
+            &mut unpriced,
+            InteractiveSessionTurnStatus::Completed,
+            Some("future-model"),
+            Some("standard"),
+            tokens(50_000, 0, 0),
+            Vec::new(),
+        );
+        let unpriced_usage = interactive_session_usage(&unpriced, PricingPeriod::Verified);
+        assert_eq!(unpriced_usage.tokens.tokens_read, 50_000);
+        assert_eq!(unpriced_usage.cost.amount(), None);
+        assert_eq!(unpriced_usage.cost.text(), None);
+        assert_eq!(
+            crate::tui::task_cost::transcript_usage_text(
+                unpriced_usage.tokens,
+                &unpriced_usage.cost,
+                100
+            )
+            .as_deref(),
+            Some("50.0k in")
+        );
+
+        let mut ask = usage_session(InteractiveHarness::Codex, &root);
+        ask.ask = Some(AskSession {
+            key: AskKey {
+                task: Uuid::new_v4(),
+                sequence: 1,
+            },
+            settings: HarnessOptions::default(),
+            thread_id: Some("thread-ask".into()),
+            first_turn: 0,
+            launches: BTreeMap::new(),
+            notices: BTreeMap::new(),
+        });
+        push_usage_turn(
+            &mut ask,
+            InteractiveSessionTurnStatus::Completed,
+            Some("gpt-6-astra"),
+            Some("standard"),
+            tokens(100_000, 0, 0),
+            vec![codex_request("gpt-6-astra", "standard", 100_000, 0)],
+        );
+        let ask_usage = interactive_session_usage(&ask, PricingPeriod::Verified);
+        assert_eq!(ask_usage.tokens.tokens_read, 100_000);
+        assert_eq!(ask_usage.cost.text().as_deref(), Some("$1.00"));
     }
 }

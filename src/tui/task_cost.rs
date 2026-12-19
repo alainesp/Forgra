@@ -201,6 +201,34 @@ pub(in crate::tui) fn format_tokens(tokens: u64) -> String {
     }
 }
 
+pub(in crate::tui) fn transcript_usage_text(
+    tokens: StepUsageMetrics,
+    cost: &UsageCostResult,
+    available: usize,
+) -> Option<String> {
+    let cost = cost.text();
+    let mut parts: Vec<_> = cost.iter().cloned().collect();
+    if tokens.tokens_read > 0 {
+        parts.push(format!("{} in", format_tokens(tokens.tokens_read)));
+    }
+    if tokens.tokens_written > 0 {
+        parts.push(format!("{} out", format_tokens(tokens.tokens_written)));
+    }
+    let counts = parts.join(" · ");
+    if tokens.tokens_cached > 0 {
+        parts.push(format!("{} cached", format_tokens(tokens.tokens_cached)));
+    }
+    let full = parts.join(" · ");
+    let mut compact: Vec<_> = cost.iter().cloned().collect();
+    let total = tokens.tokens_read.saturating_add(tokens.tokens_written);
+    if total > 0 {
+        compact.push(format!("{} tokens", format_tokens(total)));
+    }
+    [full, counts, compact.join(" · "), cost.unwrap_or_default()]
+        .into_iter()
+        .find(|text| !text.is_empty() && super::display_width(text) <= available)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct TokenCount {
     pub(in crate::tui) value: Option<u64>,
@@ -3161,5 +3189,79 @@ mod tests {
         let mixed = price(&[exact, unknown]);
         assert_eq!(mixed.text().as_deref(), Some("$0.20+"));
         assert!(!mixed.is_incomplete());
+    }
+
+    #[test]
+    fn transcript_usage_widths_keep_known_counts_and_cost_separate() {
+        let no_cost = UsageCostResult::default();
+        let tokens = StepUsageMetrics::default();
+        assert_eq!(transcript_usage_text(tokens, &no_cost, 100), None);
+        let tokens = StepUsageMetrics {
+            tokens_read: 10200,
+            tokens_written: 2300,
+            tokens_cached: 8000,
+            ..StepUsageMetrics::default()
+        };
+        assert_eq!(
+            transcript_usage_text(tokens, &no_cost, 100).unwrap(),
+            "10.2k in · 2.3k out · 8.0k cached"
+        );
+        assert_eq!(
+            transcript_usage_text(tokens, &no_cost, 20).unwrap(),
+            "10.2k in · 2.3k out"
+        );
+        assert_eq!(
+            transcript_usage_text(tokens, &no_cost, 12).unwrap(),
+            "12.5k tokens"
+        );
+        assert_eq!(transcript_usage_text(tokens, &no_cost, 5), None);
+
+        let cost = UsageCostResult {
+            amount_usd: 0.20,
+            priced_requests: 1,
+            ..UsageCostResult::default()
+        };
+        assert_eq!(
+            transcript_usage_text(tokens, &cost, 100).unwrap(),
+            "$0.20 · 10.2k in · 2.3k out · 8.0k cached"
+        );
+        assert_eq!(
+            transcript_usage_text(tokens, &cost, 30).unwrap(),
+            "$0.20 · 10.2k in · 2.3k out"
+        );
+        assert_eq!(
+            transcript_usage_text(tokens, &cost, 20).unwrap(),
+            "$0.20 · 12.5k tokens"
+        );
+        assert_eq!(transcript_usage_text(tokens, &cost, 5).unwrap(), "$0.20");
+        assert_eq!(transcript_usage_text(tokens, &cost, 4), None);
+        assert_eq!(
+            transcript_usage_text(StepUsageMetrics::default(), &cost, 5).unwrap(),
+            "$0.20"
+        );
+        assert_eq!(
+            transcript_usage_text(StepUsageMetrics::default(), &cost, 4),
+            None
+        );
+
+        let marked = UsageCostResult {
+            amount_usd: 0.203,
+            priced_requests: 1,
+            text_estimated: true,
+            reported_usd_partial: true,
+            ..UsageCostResult::default()
+        };
+        assert_eq!(
+            transcript_usage_text(
+                StepUsageMetrics {
+                    tokens_read: 10200,
+                    ..StepUsageMetrics::default()
+                },
+                &marked,
+                100
+            )
+            .unwrap(),
+            "≈$0.20+ · 10.2k in"
+        );
     }
 }

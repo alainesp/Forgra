@@ -3958,6 +3958,11 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn set_recent_tasks(&mut self, tasks: Vec<RecentTask>) {
+        self.terminal_title_counts = terminal_title_counts(&tasks);
+        self.recent_tasks = tasks;
+    }
+
     pub(super) fn refresh_tasks(&mut self) {
         match load_task_dashboard_snapshot(
             &self.state_dir,
@@ -3967,7 +3972,7 @@ impl TuiApp {
             PricingPeriod::current(),
         ) {
             Ok(snapshot) => {
-                self.recent_tasks = snapshot.tasks.clone();
+                self.set_recent_tasks(snapshot.tasks.clone());
                 self.publish_session_snapshot(snapshot.interactive_sessions.clone());
                 self.recent_task_cache = snapshot.recent_cache.clone();
                 self.dashboard_audit_cache = snapshot.audit_cache.clone();
@@ -4024,6 +4029,7 @@ impl TuiApp {
         }
         self.recent_tasks
             .sort_by_key(|run| std::cmp::Reverse(run.metadata.updated_at));
+        self.terminal_title_counts = terminal_title_counts(&self.recent_tasks);
     }
 
     pub(super) fn recent_task(&self, task_id: Uuid) -> Option<&RecentTask> {

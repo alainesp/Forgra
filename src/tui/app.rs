@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct TuiApp {
     pub(super) workflows: Vec<WorkflowSummary>,
     pub(super) recent_tasks: Vec<RecentTask>,
+    pub(super) terminal_title_counts: TerminalTitleCounts,
     pub(super) recent_task_cache: RecentTaskCache,
     pub(super) dashboard_audit_cache: DashboardAuditCache,
     pub(super) live_acp_usage: crate::acp::live_usage::LiveUsageStore,
@@ -403,6 +404,7 @@ impl TuiApp {
         let mut app = Self {
             workflows,
             recent_tasks,
+            terminal_title_counts: TerminalTitleCounts::default(),
             recent_task_cache,
             dashboard_audit_cache: DashboardAuditCache::default(),
             dashboard_task_projections: BTreeMap::new(),

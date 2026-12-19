@@ -1875,4 +1875,16 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
             .any(|window| window == b"\x1b[?2004l"),
         "expected bracketed paste disable sequence in PTY output"
     );
+    assert!(
+        bytes
+            .windows(b"\x1b]0;Forgra\x07".len())
+            .any(|window| window == b"\x1b]0;Forgra\x07"),
+        "expected initial Forgra terminal title sequence in PTY output"
+    );
+    assert!(
+        bytes
+            .windows(b"\x1b]0;\x07".len())
+            .any(|window| window == b"\x1b]0;\x07"),
+        "expected empty terminal title clear sequence in PTY output"
+    );
 }

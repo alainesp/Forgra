@@ -1821,6 +1821,8 @@ pub(super) fn setup_terminal() -> Result<(TuiTerminal, TerminalRestoreState)> {
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
+        // Setting the title is the last setup step so earlier failures never leave it behind.
+        let _ = write_terminal_title(terminal.backend_mut(), INITIAL_TERMINAL_TITLE);
         Ok(terminal)
     })();
 
@@ -1860,6 +1862,7 @@ pub(super) fn restore_terminal(
         )
         .context("restore terminal screen"),
     );
+    let _ = write_terminal_title(terminal.backend_mut(), EMPTY_TERMINAL_TITLE);
     record_restore_error(
         &mut first_error,
         terminal.show_cursor().context("show terminal cursor"),
@@ -1878,6 +1881,7 @@ pub(crate) fn restore_terminal_after_panic() {
     let _ = disable_bracketed_paste(&mut stdout);
     let _ = pop_keyboard_enhancement(&mut stdout);
     let _ = execute!(stdout, DisableFocusChange, LeaveAlternateScreen);
+    let _ = write_terminal_title(&mut stdout, EMPTY_TERMINAL_TITLE);
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = stdout.flush();
 }

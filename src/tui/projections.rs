@@ -1517,7 +1517,7 @@ impl TuiApp {
                 if outcome.published {
                     let snapshot = self.task_dashboard_projection.snapshot();
                     self.awaiting_dependency_refresh = false;
-                    self.recent_tasks = snapshot.tasks.clone();
+                    self.set_recent_tasks(snapshot.tasks.clone());
                     let session_records = snapshot.interactive_sessions.clone();
                     for tab in &mut self.tabs {
                         if let MainTabKind::File(file) = &mut tab.kind

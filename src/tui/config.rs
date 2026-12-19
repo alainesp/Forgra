@@ -203,6 +203,7 @@ pub(super) fn default_label_definitions() -> Vec<ConfiguredLabel<Color>> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TuiConfig {
+    pub(super) project_tests_pending: bool,
     pub(super) footer: FooterConfig,
     pub(super) icon_mode: IconMode,
     pub(super) theme_id: String,
@@ -233,6 +234,7 @@ impl Default for TuiConfig {
             github: GitHubSettings::default(),
             workflow_overrides: WorkflowOverrides::default(),
             workflow_git_delivery: WorkflowGitDelivery::default(),
+            project_tests_pending: false,
             onboarding: OnboardingConfig::default(),
         }
     }
@@ -977,6 +979,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
         github,
         workflow_overrides,
         workflow_git_delivery: document.workflow_git_delivery,
+        project_tests_pending: document.onboarding.project_tests_pending,
         onboarding: OnboardingConfig {
             completed_version: document.onboarding.completed_version,
             completed_at: document.onboarding.completed_at,
@@ -1135,7 +1138,21 @@ pub(super) fn save_tui_onboarding_marker_config(
     skipped: bool,
     completed_at: &str,
 ) -> Result<()> {
-    tui_document::update_onboarding_marker(base, ONBOARDING_VERSION, skipped, completed_at)
+    tui_document::update_onboarding_marker(base, ONBOARDING_VERSION, skipped, completed_at, None)
+}
+
+pub(super) fn save_tui_project_tests_config(
+    base: &Utf8Path,
+    completed_at: &str,
+    overrides: &WorkflowOverrides,
+) -> Result<()> {
+    tui_document::update_onboarding_marker(
+        base,
+        ONBOARDING_VERSION,
+        false,
+        completed_at,
+        Some(workflow_overrides_config_value(overrides)),
+    )
 }
 
 pub(super) fn save_tui_onboarding_apply_config(

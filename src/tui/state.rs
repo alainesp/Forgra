@@ -225,6 +225,7 @@ pub(super) struct PendingQuit {
 }
 
 pub(super) enum ConfirmAction {
+    ReplaceGlobalDefaults,
     StopBlocker(Uuid),
     ApplyFinal {
         task_id: Uuid,
@@ -309,6 +310,7 @@ impl ConfirmAction {
             | Self::RunForEachBatch { .. }
             | Self::RunAuditCodebaseFanout { .. }
             | Self::DeleteUntrackedPaths { .. }
+            | Self::ReplaceGlobalDefaults
             | Self::PruneIdleWorktrees
             | Self::ContinueLimitRisk { .. }
             | Self::QuitAfterAbortAllTasks => None,
@@ -338,6 +340,7 @@ impl ConfirmAction {
             | Self::RunForEachBatch { .. }
             | Self::RunAuditCodebaseFanout { .. }
             | Self::DeleteUntrackedPaths { .. }
+            | Self::ReplaceGlobalDefaults
             | Self::PruneIdleWorktrees
             | Self::QuitAfterAbortAllTasks => None,
         }
@@ -364,6 +367,7 @@ impl ConfirmAction {
             | Self::RunForEachBatch { .. }
             | Self::RunAuditCodebaseFanout { .. }
             | Self::DeleteUntrackedPaths { .. }
+            | Self::ReplaceGlobalDefaults
             | Self::PruneIdleWorktrees
             | Self::ContinueLimitRisk { .. }
             | Self::QuitAfterAbortAllTasks => None,
@@ -394,6 +398,7 @@ impl ConfirmAction {
                 AuditFindingAction::Enqueue => "queue audit finding fix tasks",
             }),
             Self::DeleteUntrackedPaths { .. } => Some("delete untracked paths"),
+            Self::ReplaceGlobalDefaults => Some("save global defaults"),
             Self::PruneIdleWorktrees => Some("prune worktrees"),
             Self::ContinueLimitRisk { .. } => Some("continue queued tasks"),
             Self::QuitAfterAbortAllTasks => Some("abort tasks before quit"),

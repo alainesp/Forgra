@@ -7,6 +7,31 @@ pub(in crate::tui) enum SettingsActionTrigger {
 }
 
 impl TuiApp {
+    pub(in crate::tui) fn save_global_defaults(&mut self, replace: bool) {
+        if !self.ensure_workspace_owner("save global defaults") {
+            return;
+        }
+        let result = self
+            .defaults_path
+            .as_deref()
+            .context("Cannot resolve home directory")
+            .and_then(|path| crate::runtime_config::defaults::save(&self.state_dir, path, replace));
+        match result {
+            Ok(true) => {
+                self.status_message = Some("Global defaults saved for future projects".into())
+            }
+            Ok(false) => {
+                self.confirmation = Some((
+                    "Replace global defaults for future projects?".into(),
+                    ConfirmAction::ReplaceGlobalDefaults,
+                ))
+            }
+            Err(error) => {
+                self.error_message = Some(format!("Saving global defaults failed: {error:#}"))
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::tui) fn handle_settings_key(&mut self, key: KeyEvent) {
         let (app_tx, _) = mpsc::unbounded_channel();
@@ -125,6 +150,7 @@ impl TuiApp {
                     .unwrap_or(1);
                 self.settings.popover = Some(SettingsPopover::ReviewImpact { selected });
             }
+            SettingsAction::SaveGlobalDefaults => self.save_global_defaults(false),
             SettingsAction::RerunOnboarding => self.start_onboarding_from_settings(),
             SettingsAction::LabelDefinitions => self.open_label_definitions_popover(),
             SettingsAction::GitRemotePushAfterTaskDelivery => {

@@ -488,7 +488,9 @@ impl Body {
         if let Some(message) = &w.detection_warning {
             self.warning(message)
         }
-        self.permissions(w);
+        if !w.tests_only {
+            self.permissions(w);
+        }
         self.heading("Test Commands");
         if commands.is_empty() {
             self.wrap(
@@ -695,13 +697,15 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
             );
         }
         if !w.test_run_pending {
-            button(
-                &mut right,
-                if small { "[Back]" } else { "[Backspace Back]" },
-                Backspace,
-                true,
-                false,
-            );
+            if !w.tests_only {
+                button(
+                    &mut right,
+                    if small { "[Back]" } else { "[Backspace Back]" },
+                    Backspace,
+                    true,
+                    false,
+                );
+            }
             let save = if small {
                 "[Save]"
             } else if w.test_commands.is_empty() {
@@ -897,18 +901,22 @@ impl TuiApp {
             let mut row = Row::default();
             let setup = w.step == OnboardingStep::Setup;
             let unlocked = !w.test_run_pending && w.editing_command.is_none();
+            if !w.tests_only {
+                row.control(
+                    if width < 18 { "1" } else { "1 Setup" },
+                    if setup {
+                        primary_dialog_button_style(p)
+                    } else {
+                        p.muted_style()
+                    },
+                    (!setup && unlocked).then_some(Action::Key(KeyCode::Backspace)),
+                );
+                row.push(if ascii { "  ->  " } else { "  →  " }, p.muted_style());
+            }
             row.control(
-                if width < 18 { "1" } else { "1 Setup" },
-                if setup {
-                    primary_dialog_button_style(p)
-                } else {
-                    p.muted_style()
-                },
-                (!setup && unlocked).then_some(Action::Key(KeyCode::Backspace)),
-            );
-            row.push(if ascii { "  ->  " } else { "  →  " }, p.muted_style());
-            row.control(
-                if width < 28 {
+                if w.tests_only {
+                    "Project Tests"
+                } else if width < 28 {
                     "2 Tests"
                 } else {
                     "2 Project Tests"

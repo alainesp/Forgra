@@ -234,8 +234,7 @@ struct OnboardingInitialTestFailure {
 
 struct OnboardingTestRunContext {
     base: Utf8PathBuf,
-    primary_harness: HarnessKind,
-    harness_options: HarnessOptions,
+    repair_profile: Option<HarnessProfile>,
     environment_setup: Option<ProjectEnvironmentSetup>,
     adapters: HarnessAdapterMap,
     cancellation_token: CancellationToken,
@@ -250,6 +249,7 @@ enum CommandSource {
 
 #[derive(Debug, Clone)]
 pub(super) struct OnboardingWizard {
+    pub(super) tests_only: bool,
     pub(super) max_active: Option<usize>,
     pub(super) effort: ReviewReworkEffort,
     pub(super) minimum: ReviewImpact,
@@ -299,6 +299,7 @@ impl OnboardingWizard {
     pub(super) fn new(base: &Utf8Path, doctor_report: Option<&DoctorReport>) -> Self {
         let fallback = detect_project_locally(base);
         let mut wizard = Self {
+            tests_only: false,
             max_active: None,
             minimum: ReviewImpact::default(),
             effort: ReviewReworkEffort::Adaptive,
@@ -351,6 +352,28 @@ impl OnboardingWizard {
             wizard.apply_doctor_report(report);
         }
         wizard
+    }
+
+    pub(super) fn project_tests_only(
+        &mut self,
+        base: &Utf8Path,
+        config: &crate::harness_config::ForgraConfig,
+        fresh: bool,
+    ) {
+        self.tests_only = true;
+        self.step = OnboardingStep::Tests;
+        self.detection_started = !fresh;
+        if crate::harness_config::has_queue_tests(base).unwrap_or(false) {
+            self.detection_started = true;
+            self.command_source = CommandSource::Edited;
+            self.replace_test_commands(config.queue.tests.clone());
+            self.detection_result.source = "Saved queue tests".into();
+            self.detection_result.rationale.clear();
+        }
+        if let Some(setup) = &config.project_environment.setup {
+            self.detection_result.environment_setup = Some(setup.clone());
+            self.local.environment_setup = Some(setup.clone());
+        }
     }
 
     pub(super) fn apply_doctor_report(&mut self, report: &DoctorReport) -> bool {
@@ -421,7 +444,7 @@ impl OnboardingWizard {
     }
 
     fn apply_enabled(&self) -> bool {
-        self.enabled_primary_harness_exists()
+        (self.tests_only || self.enabled_primary_harness_exists())
             && self
                 .test_commands
                 .iter()
@@ -617,6 +640,12 @@ impl OnboardingWizard {
         self.detection_cancellation_token = None;
         self.detection_pending = false;
         self.detection_warning = None;
+        let mut result = result;
+        if self.tests_only && self.local.environment_setup.is_some() {
+            result
+                .environment_setup
+                .clone_from(&self.local.environment_setup);
+        }
         self.set_detection_result(result);
         self.clear_test_run_feedback();
         self.reset_body_scroll();
@@ -917,6 +946,9 @@ impl TuiApp {
         if self.onboarding.is_none() {
             return;
         }
+        if self.onboarding.as_ref().is_some_and(|w| w.tests_only) {
+            self.start_onboarding_detection_if_needed(tx);
+        }
         let request_id = self.next_onboarding_request_id();
         if let Some(wizard) = &mut self.onboarding {
             wizard.git_request = Some(request_id);
@@ -1104,7 +1136,7 @@ impl TuiApp {
                     KeyCode::Char('p') | KeyCode::Char('P') if !onboarding.detection_pending => {
                         apply_onboarding = true;
                     }
-                    KeyCode::Backspace => {
+                    KeyCode::Backspace if !onboarding.tests_only => {
                         onboarding.set_step(onboarding.step.previous());
                     }
                     _ => {}
@@ -1226,13 +1258,10 @@ impl TuiApp {
         {
             return;
         }
-        if onboarding.primary_harness.is_none() {
-            if let Some(onboarding) = &mut self.onboarding {
-                onboarding.use_local_detection_without_primary_harness();
-            }
-            return;
-        }
         let Some(setup_profile) = self.onboarding_setup_profile(HarnessRole::WorkflowAsk) else {
+            if let Some(wizard) = &mut self.onboarding {
+                wizard.use_local_detection_without_primary_harness();
+            }
             return;
         };
         let setup_harness = setup_profile.harness;
@@ -1242,6 +1271,9 @@ impl TuiApp {
             return;
         };
         let cancellation_token = CancellationToken::new();
+        if onboarding.tests_only {
+            onboarding.primary_harness = Some(setup_harness);
+        }
         onboarding.start_detection(request_id, cancellation_token.clone());
         let tx = app_tx.clone();
         let base = self.base_dir.clone();
@@ -1285,7 +1317,7 @@ impl TuiApp {
         {
             wizard.detection_cancellation_token = None;
             wizard.detection_pending = false;
-            wizard.detection_started = false;
+            wizard.detection_started = wizard.tests_only;
             wizard.detection_warning = Some(error.clone());
             self.error_message = Some(error);
         }
@@ -1370,25 +1402,22 @@ impl TuiApp {
             self.error_message = Some(error.to_string());
             return;
         }
-        let Some(repair_profile) = self.onboarding_setup_profile(HarnessRole::ConflictResolution)
-        else {
-            return;
-        };
-        let repair_harness = repair_profile.harness;
-        let harness_options = repair_profile.harness_options();
+        let repair_profile = self.onboarding_setup_profile(HarnessRole::ConflictResolution);
         let request_id = self.next_onboarding_request_id();
         let cancellation_token = CancellationToken::new();
         let Some(onboarding) = &mut self.onboarding else {
             return;
         };
+        if onboarding.tests_only {
+            onboarding.primary_harness = repair_profile.as_ref().map(|profile| profile.harness);
+        }
         onboarding.start_test_run(request_id, cancellation_token.clone());
 
         let tx = app_tx.clone();
         let progress_tx = app_tx.clone();
         let context = OnboardingTestRunContext {
             base: self.base_dir.clone(),
-            primary_harness: repair_harness,
-            harness_options,
+            repair_profile,
             environment_setup,
             adapters,
             cancellation_token,
@@ -1465,6 +1494,32 @@ impl TuiApp {
         let Some(onboarding) = &self.onboarding else {
             return Ok(());
         };
+        if onboarding.tests_only {
+            let (current, warning) = load_tui_config(&self.state_dir);
+            if let Some(error) = warning {
+                return Err(format!("TUI config save failed: {error}"));
+            }
+            let mut overrides = current.workflow_overrides;
+            set_onboarding_test_commands(&mut overrides, commands);
+            self.forgra_config = crate::harness_config::save_project_tests(
+                &self.state_dir,
+                commands,
+                onboarding.detection_result.environment_setup.as_ref(),
+                || {
+                    save_tui_project_tests_config(
+                        &self.state_dir,
+                        &onboarding_completed_at(),
+                        &overrides,
+                    )
+                },
+            )
+            .map_err(|error| format!("Saving project tests failed: {error:#}"))?;
+            self.invalidate_pending_project_refresh();
+            self.workflow_overrides = overrides;
+            self.onboarding = None;
+            self.status_message = Some("Project tests saved".into());
+            return Ok(());
+        }
         let enabled_harnesses = onboarding.enabled_harnesses();
         let primary_harness = onboarding
             .primary_harness
@@ -1785,6 +1840,14 @@ fn is_onboarding_stop_key(key: KeyEvent) -> bool {
 
 impl TuiApp {
     fn onboarding_setup_profile(&self, role: HarnessRole) -> Option<HarnessProfile> {
+        if self.onboarding.as_ref()?.tests_only {
+            let mut profile =
+                effective_profile_for_role(&self.forgra_config, &self.model_catalog, role);
+            profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
+            profile.approval_policy = Some(ApprovalPolicy::AskUser);
+            let enabled = &self.forgra_config.harnesses.enabled;
+            return (enabled.is_empty() || enabled.contains(&profile.harness)).then_some(profile);
+        }
         let primary_harness = self.onboarding.as_ref()?.primary_harness?;
         let mut profile = HarnessProfile {
             opencode_agent: None,
@@ -2114,12 +2177,24 @@ where
         )
         .await;
     }
+    let Some(profile) = &context.repair_profile else {
+        return OnboardingTestRunOutcome {
+            phase: OnboardingTestRunPhase::InitialTests,
+            commands,
+            result: initial_failure.result,
+            initial_result: None,
+            error: Some(
+                "Tests failed. No conflict resolution provider is enabled for repair.".into(),
+            ),
+        };
+    };
     on_progress(OnboardingTestRunProgress::RepairStarted {
         result: initial_failure.result.clone(),
         error: initial_failure.error.clone(),
     });
     let repair_result = repair_onboarding_test_commands(
         &context,
+        profile,
         &commands,
         initial_failure.result.as_ref(),
         initial_failure.error.as_deref(),
@@ -2302,6 +2377,7 @@ fn onboarding_test_run_progress_from_runner(
 
 async fn repair_onboarding_test_commands(
     context: &OnboardingTestRunContext,
+    profile: &HarnessProfile,
     commands: &[Vec<String>],
     failed_result: Option<&RunTestsResult>,
     failure_error: Option<&str>,
@@ -2310,7 +2386,7 @@ async fn repair_onboarding_test_commands(
         project_environment_for_setup(&context.base, context.environment_setup.as_ref());
     let prompt = test_command_repair_prompt(&context.base, commands, failed_result, failure_error)?;
     let request = HarnessRequest {
-        harness: context.primary_harness,
+        harness: profile.harness,
         harness_role: Some(HarnessRole::ConflictResolution),
         step_id: ONBOARDING_REPAIR_STEP_ID.to_owned(),
         skill: None,
@@ -2323,7 +2399,7 @@ async fn repair_onboarding_test_commands(
         timeout: ONBOARDING_DETECTION_TIMEOUT,
         mode: StepMode::ReadOnly,
         permission: PermissionPosture::ReadOnly,
-        options: context.harness_options.clone(),
+        options: profile.harness_options(),
         execution: HarnessExecution::new(
             HarnessExecutionControl::new(context.cancellation_token.clone(), 0),
             HarnessExecutionOutput::default(),
@@ -2363,7 +2439,10 @@ fn test_command_repair_prompt(
                 "local_commands",
                 commands
                     .iter()
-                    .map(|command| format!("- {}", command_line(command)))
+                    .map(|command| {
+                        let safe = crate::log_redaction::redact_command_args(command);
+                        format!("- {}", command_line(&safe))
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
@@ -2879,6 +2958,11 @@ fn apply_onboarding_workflow_overrides(
     let Some(commands) = commands else {
         return Ok(());
     };
+    set_onboarding_test_commands(overrides, commands);
+    Ok(())
+}
+
+fn set_onboarding_test_commands(overrides: &mut WorkflowOverrides, commands: &[Vec<String>]) {
     update_workflow_override_node(
         overrides,
         PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
@@ -2887,7 +2971,6 @@ fn apply_onboarding_workflow_overrides(
             node.commands = Some(commands.to_vec());
         },
     );
-    Ok(())
 }
 
 fn trust_onboarding_profiles(
@@ -3000,11 +3083,13 @@ mod tests {
 
         let repair = test_command_repair_prompt(
             &root,
-            &[command(["cargo", "test"])],
+            &[command(["cargo", "test", "--token", "private-value"])],
             None,
             Some("test command failed"),
         )
         .unwrap();
+        assert!(!repair.contains("private-value"));
+        assert!(repair.contains("cargo test"));
         assert!(repair.contains("Return exactly one JSON object"));
         assert!(repair.contains("`commands`"));
         assert!(repair.contains("`rationale`"));

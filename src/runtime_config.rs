@@ -1,3 +1,4 @@
+pub(crate) mod defaults;
 pub(crate) mod tui_document;
 
 pub(crate) fn check_repo_launch_harness_settings(

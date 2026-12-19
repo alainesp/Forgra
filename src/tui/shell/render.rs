@@ -313,6 +313,10 @@ impl TuiApp {
                 root,
                 &message,
                 ConfirmationRenderOptions {
+                    replace: matches!(
+                        self.confirmation,
+                        Some((_, ConfirmAction::ReplaceGlobalDefaults))
+                    ),
                     focused_button,
                     palette: self.palette,
                     icon_mode: self.icon_mode,
@@ -1998,6 +2002,7 @@ impl TuiApp {
                 area,
                 &confirmation.message,
                 ConfirmationRenderOptions {
+                    replace: false,
                     focused_button: confirmation.focus,
                     positions: None,
                     message_scroll: Some(&mut confirmation.message_scroll),

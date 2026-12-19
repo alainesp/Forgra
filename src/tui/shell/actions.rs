@@ -192,6 +192,7 @@ impl TuiApp {
                     self.error_message = Some(format!("{error:#}"));
                 }
             }
+            ConfirmAction::ReplaceGlobalDefaults => self.save_global_defaults(true),
             ConfirmAction::DeleteUntrackedPaths { paths } => {
                 self.delete_untracked_paths(paths);
             }

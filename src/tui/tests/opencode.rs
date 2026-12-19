@@ -345,7 +345,7 @@ fn opencode_text_attachment_blocks_send_after_harness_switch() {
         app.handle_key(enter, &tx, &logs).unwrap();
         assert!(app.error_message.as_deref().unwrap().contains("OpenCode"));
         assert_eq!(app.composer.prompt, prompt);
-        assert_eq!(app.composer.text_files, [file.clone()]);
+        assert_eq!(app.composer.text_files, std::slice::from_ref(&file));
         assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
     }
 }

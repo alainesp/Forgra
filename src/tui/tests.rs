@@ -7918,6 +7918,8 @@ fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex()
     );
 }
 
+mod global_defaults;
+
 #[test]
 fn settings_action_order_matches_keyboard_navigation_contract() {
     let expected = vec![
@@ -7925,6 +7927,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::DashboardTaskAge,
         SettingsAction::MinimumReviewImpact,
         SettingsAction::ReviewEffort,
+        SettingsAction::SaveGlobalDefaults,
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
     ];
@@ -39084,7 +39087,7 @@ fn settings_render_has_no_task_output_auto_open_hit_target() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    render_to_text(&mut app, 140, 36);
+    render_to_text(&mut app, 140, 38);
     let actions = app
         .layout
         .main_content_hits
@@ -39232,7 +39235,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
     for _ in 0..2 {
         let buffer = render_to_buffer(&mut app, 180, 50);
         let panel = app.layout.preference_panels[0];
-        assert_eq!(panel.height, 11);
+        assert_eq!(panel.height, 12);
         let x = panel.x + 1;
         for (offset, title) in [(1, "Tasks"), (4, "Review"), (7, "Workspace")] {
             let y = panel.y + offset;
@@ -39247,14 +39250,21 @@ fn settings_preferences_layout_and_scroll_without_io() {
                         && matches!(hit.kind, MainContentHitKind::SettingsAction(_)))
             );
         }
-        for (offset, action) in [2, 3, 5, 6, 8, 9].into_iter().zip(preference_actions()) {
+        for (offset, action) in [2, 3, 5, 6, 8, 9, 10].into_iter().zip(preference_actions()) {
             let hit = main_hit(
                 &app,
                 |k| matches!(k, MainContentHitKind::SettingsAction(a) if *a == action),
             );
-            assert_eq!(hit.area, Rect::new(x, panel.y + offset, panel.width - 2, 1));
-            let line = buffer_row_text(&buffer, hit.area.y, x, hit.area.width);
+            let row = Rect::new(x, panel.y + offset, panel.width - 2, 1);
+            let line = buffer_row_text(&buffer, row.y, x, row.width);
             assert!(line.starts_with("  ") && !line.starts_with("   "));
+            if action == SettingsAction::SaveGlobalDefaults {
+                let button = "[Save as global defaults]";
+                assert_eq!(line.trim(), button);
+                assert_eq!(hit.area, Rect::new(x + 2, row.y, button.len() as u16, 1));
+                continue;
+            }
+            assert_eq!(hit.area, row);
             assert_eq!(line.chars().nth(25), Some('['));
             assert_eq!(line.contains(" ▾]"), matches!(offset, 5 | 6));
             if offset == 5 {
@@ -43831,7 +43841,7 @@ fn charts_tab_renders_filters_kpis_charts_and_task_table() {
     assert!(text.contains("No known cost: 0"), "{text}");
     assert!(text.contains("$4.00-$5.00"), "{text}");
     assert!(text.contains("1 tasks"), "{text}");
-    assert!(text.contains("total    $4.46"), "{text}");
+    assert!(text.contains("total   ~$4.46"), "{text}");
     assert!(text.contains("Step Cost / Time"), "{text}");
     assert!(text.contains("Token Mix By Step"), "{text}");
     assert!(text.contains("Tasks"), "{text}");
@@ -53218,7 +53228,7 @@ fn chat_draft_fresh_attachment_recovery() {
         app.composer.set_prompt(command.into());
         app.handle_key(enter, &tx, &logs).unwrap();
         assert_eq!(app.composer.prompt, command);
-        assert_eq!(app.composer.text_files, [file.clone()]);
+        assert_eq!(app.composer.text_files, std::slice::from_ref(&file));
         assert_eq!(app.active_pane_tab_id(), Some(id));
     }
     app.composer.set_prompt("/fresh second".into());

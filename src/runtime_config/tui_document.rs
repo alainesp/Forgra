@@ -324,6 +324,7 @@ impl ValidatedWorkflowNodeOverride {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ValidatedOnboardingConfig {
+    pub(crate) project_tests_pending: bool,
     pub(crate) completed_version: Option<u32>,
     pub(crate) completed_at: Option<String>,
     pub(crate) skipped: bool,
@@ -595,6 +596,8 @@ struct RawLabelDefinition {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawOnboardingConfig {
+    #[serde(default)]
+    project_tests_pending: bool,
     completed_version: Option<u32>,
     completed_at: Option<String>,
     skipped: Option<bool>,
@@ -674,6 +677,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
         .onboarding
         .map_or_else(ValidatedOnboardingConfig::default, |raw| {
             ValidatedOnboardingConfig {
+                project_tests_pending: raw.project_tests_pending,
                 completed_version: raw.completed_version,
                 completed_at: normalized_optional_value(raw.completed_at.as_deref()),
                 skipped: raw.skipped.unwrap_or(false),
@@ -1109,9 +1113,14 @@ pub(crate) fn update_onboarding_marker(
     completed_version: u32,
     skipped: bool,
     completed_at: &str,
+    workflow_overrides: Option<Value>,
 ) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
+        if let Some(overrides) = workflow_overrides {
+            root.insert("workflow_overrides".to_owned(), overrides);
+        }
         let onboarding = section_object(root, "onboarding");
+        onboarding.remove("project_tests_pending");
         onboarding.insert("completed_version".to_owned(), completed_version.into());
         onboarding.insert("completed_at".to_owned(), completed_at.into());
         onboarding.insert("skipped".to_owned(), skipped.into());
@@ -1230,7 +1239,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for limit in [Some(1), None] {
             fs::write(&path, r#"{"tasks":null,"onboarding":null}"#).unwrap();
-            update_onboarding_marker(&root, 1, true, "2026-01-01T00:00:00Z").unwrap();
+            update_onboarding_marker(&root, 1, true, "2026-01-01T00:00:00Z", None).unwrap();
             update_onboarding_apply(&root, json!({}), None, json!({}), limit).unwrap();
             assert_eq!(read_tui_max_active_tasks(&root).unwrap(), limit);
         }

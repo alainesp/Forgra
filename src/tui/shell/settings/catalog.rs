@@ -47,6 +47,10 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Control("Minimum review impact", SettingsAction::MinimumReviewImpact),
     PreferenceRow::Control("Review rework effort", SettingsAction::ReviewEffort),
     PreferenceRow::Heading("Workspace"),
+    PreferenceRow::Control(
+        "Save as global defaults",
+        SettingsAction::SaveGlobalDefaults,
+    ),
     PreferenceRow::Control("First-use onboarding", SettingsAction::RerunOnboarding),
     PreferenceRow::Control("Label definitions", SettingsAction::LabelDefinitions),
 ];

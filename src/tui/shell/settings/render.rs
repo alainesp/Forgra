@@ -457,20 +457,26 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 ),
                 PreferenceRow::Control(label, action) => {
-                    self.layout.main_content_hits.push(MainContentHit {
-                        pane_id,
-                        tab_id,
-                        scope: TaskDetailHitScope::Tab,
-                        area: rect,
-                        kind: MainContentHitKind::SettingsAction(action),
-                    });
-                    self.settings_action_line(
+                    let line = self.settings_action_line(
                         label,
                         action,
                         pane_focused && selected == Some(index),
                         column,
                         usize::from(inner.width),
-                    )
+                    );
+                    let mut area = rect;
+                    if action == SettingsAction::SaveGlobalDefaults {
+                        area.x = rect.x.saturating_add(2);
+                        area.width = line.width().min(rect.width as usize).saturating_sub(2) as u16;
+                    }
+                    self.layout.main_content_hits.push(MainContentHit {
+                        pane_id,
+                        tab_id,
+                        scope: TaskDetailHitScope::Tab,
+                        area,
+                        kind: MainContentHitKind::SettingsAction(action),
+                    });
+                    line
                 }
             };
             frame.render_widget(Paragraph::new(line), rect);
@@ -522,6 +528,10 @@ impl TuiApp {
                 true,
                 Some("Findings below the minimum are optional."),
             ),
+            SettingsAction::SaveGlobalDefaults => {
+                let title = truncate_display_width(label, width.saturating_sub(4));
+                return Line::styled(format!("  [{title}]"), style);
+            }
             SettingsAction::RerunOnboarding => {
                 (PreferenceValue::Plain("rerun".to_owned()), false, None)
             }

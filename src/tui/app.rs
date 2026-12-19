@@ -27,6 +27,7 @@ pub struct TuiApp {
     pub(super) git_dir: Option<Utf8PathBuf>,
     pub(super) git_warning: Option<String>,
     pub(super) config_warning: Option<String>,
+    pub(super) defaults_path: Option<std::path::PathBuf>,
     pub(super) tui_config_present: bool,
     pub(super) model_catalog_present: bool,
     pub(super) codex_trust_evaluation: Option<crate::codex_trust::CodexTrustEvaluation>,
@@ -220,6 +221,17 @@ pub struct TuiApp {
 
 impl TuiApp {
     pub fn new(current_dir: Utf8PathBuf) -> Result<Self> {
+        #[cfg(test)]
+        let path = None;
+        #[cfg(not(test))]
+        let path = crate::runtime_config::defaults::path().ok();
+        Self::new_with_defaults(current_dir, path)
+    }
+
+    pub(super) fn new_with_defaults(
+        current_dir: Utf8PathBuf,
+        defaults_path: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         let workflows = tui_workflow_list(built_in_registry()?.list());
         let base_dir = current_dir.clone();
         let (git_dir, git_warning) = match GitRepo::discover(&current_dir) {
@@ -239,13 +251,26 @@ impl TuiApp {
             Err(_) if git_warning.is_some() => current_dir.clone(),
             Err(error) => return Err(error).with_context(|| "resolving Forgra state root"),
         };
-        let launch_settings_valid =
-            crate::runtime_config::check_launch_harness_settings(&state_dir).is_ok();
         let git_status_dir = git_dir.as_deref().unwrap_or(base_dir.as_path());
         let ownership = TuiOwnerLock::acquire(&state_dir, &base_dir);
         let workspace_owner_warning = ownership.warning;
         let workspace_owner = ownership.owner;
         let owns_workspace = workspace_owner.is_some();
+        let mut defaults_warning = None;
+        let imported = if owns_workspace
+            && git_dir.is_some()
+            && let Some(path) = &defaults_path
+        {
+            crate::runtime_config::defaults::initialize(&state_dir, path).unwrap_or_else(|error| {
+                defaults_warning = Some(format!("Could not load global defaults: {error:#}"));
+                false
+            })
+        } else {
+            false
+        };
+        let launch_settings_valid =
+            crate::runtime_config::check_launch_harness_settings(&state_dir).is_ok();
+
         let mut task_recovery_warning = if owns_workspace {
             recover_running_tasks_on_startup(&state_dir)
                 .err()
@@ -295,7 +320,7 @@ impl TuiApp {
         let tui_config_present = tui_config_path(&state_dir).exists();
         let model_catalog_present = tui_model_catalog_path(&state_dir).exists();
         let (forgra_config, forgra_warning) = load_forgra_config(&state_dir);
-        let config_warning = config_warning.or(forgra_warning);
+        let config_warning = config_warning.or(forgra_warning).or(defaults_warning);
         let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
         let opencode_trust_evaluation =
             crate::opencode_trust::evaluate_opencode_trust(&state_dir, &forgra_config).ok();
@@ -349,9 +374,17 @@ impl TuiApp {
         let crash_warning = crate::crash::tui_recent_crash_warning(&state_dir);
         let worktree_snapshot = WorktreeSnapshot::default();
         let onboarding = (!config.onboarding.completed_v1()).then(|| {
-            OnboardingWizard::new(&base_dir, None)
+            let mut wizard = OnboardingWizard::new(&base_dir, None)
                 .with_effort(forgra_config.review.rework_effort)
-                .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact)
+                .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact);
+            if config.project_tests_pending && owns_workspace && git_dir.is_some() {
+                wizard.project_tests_only(
+                    &state_dir,
+                    &forgra_config,
+                    imported && launch_settings_valid,
+                );
+            }
+            wizard
         });
         let restored_workspace = restore_workspace_state(
             &ui_state,
@@ -393,6 +426,7 @@ impl TuiApp {
             git_dir,
             git_warning,
             config_warning,
+            defaults_path,
             tui_config_present,
             model_catalog_present,
             codex_trust_evaluation,

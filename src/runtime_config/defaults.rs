@@ -1,0 +1,338 @@
+use std::{fs, io::ErrorKind, path::Path};
+
+use anyhow::{Context, Result, ensure};
+use camino::Utf8Path;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::tui_document;
+use crate::{
+    artifacts::{write_atomic_text, write_atomic_text_noclobber},
+    harness_adapters::{ApprovalPolicy, CodexSandboxMode},
+    harness_config as harness,
+};
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u32,
+    #[serde(deserialize_with = "unique_value")]
+    config: Value,
+    #[serde(deserialize_with = "unique_value")]
+    tui: Value,
+}
+
+// Reject duplicate keys before conversion to Value can discard the first occurrence.
+fn unique_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Value, D::Error> {
+    struct Unique;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for Unique {
+        type Value = Value;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+            de.deserialize_any(self)
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON with unique object keys")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut object = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if object.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                }
+                object.insert(key, map.next_value_seed(Unique)?);
+            }
+            Ok(Value::Object(object))
+        }
+
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element_seed(Unique)? {
+                items.push(item);
+            }
+            Ok(Value::Array(items))
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+            Ok(v.into())
+        }
+    }
+
+    de.deserialize_any(Unique)
+}
+
+#[cfg(not(test))]
+pub(crate) fn path() -> Result<std::path::PathBuf> {
+    std::env::home_dir()
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".forgra").join("defaults.json"))
+        .context("could not resolve home directory")
+}
+
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn select(value: &Value, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|&key| value.get(key).map(|v| (key.to_owned(), v.clone())))
+            .collect(),
+    )
+}
+
+fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
+    let mut config = select(
+        config,
+        &["harnesses", "roles", "harness_profiles", "review"],
+    );
+    if let Some(roles) = config.get_mut("roles").and_then(Value::as_object_mut) {
+        roles.remove("fast");
+    }
+    if let Some(profiles) = config
+        .get_mut("harness_profiles")
+        .and_then(Value::as_object_mut)
+    {
+        for profile in profiles.values_mut() {
+            *profile = select(
+                profile,
+                &[
+                    "harness",
+                    "model",
+                    "effort",
+                    "codex_service_tier",
+                    "approval_policy",
+                    "codex_sandbox",
+                ],
+            );
+            let sandbox: Option<CodexSandboxMode> =
+                serde_json::from_value(profile["codex_sandbox"].clone())?;
+            let policy: Option<ApprovalPolicy> =
+                serde_json::from_value(profile["approval_policy"].clone())?;
+            let unrestricted = sandbox == Some(CodexSandboxMode::DangerFullAccess);
+            if unrestricted || policy == Some(ApprovalPolicy::FullAccess) {
+                profile["approval_policy"] = json!("ask_user");
+            }
+            if unrestricted {
+                profile.as_object_mut().unwrap().remove("codex_sandbox");
+            }
+        }
+    }
+    let mut preferences = select(
+        tui,
+        &[
+            "footer", "icons", "theme", "colors", "panes", "tasks", "git", "labels",
+        ],
+    );
+    if let Some(targets) = tui.pointer("/composer/targets") {
+        preferences["composer"] = json!({"targets": targets});
+    }
+    Ok(Snapshot {
+        version: 1,
+        config,
+        tui: preferences,
+    })
+}
+
+fn validate(config: &str, tui: &str) -> Result<()> {
+    ensure!(
+        serde_json::from_str::<Value>(config)?.is_object(),
+        "expected config object"
+    );
+    harness::validate_queue_tests(&harness::parse_forgra_config(config)?)?;
+    tui_document::parse_and_validate_strict(tui)?;
+    Ok(())
+}
+
+pub(crate) fn save(base: &Utf8Path, path: &Path, replace: bool) -> Result<bool> {
+    let config = read(harness::config_path(base).as_std_path())?.unwrap_or_else(|| "{}".into());
+    let tui =
+        read(tui_document::tui_config_path(base).as_std_path())?.unwrap_or_else(|| "{}".into());
+    validate(&config, &tui)?;
+    let snapshot = portable(
+        &unique_value(&mut serde_json::Deserializer::from_str(&config))?,
+        &unique_value(&mut serde_json::Deserializer::from_str(&tui))?,
+    )?;
+    validate(&snapshot.config.to_string(), &snapshot.tui.to_string())?;
+    let text = serde_json::to_string_pretty(&snapshot)?;
+    if replace {
+        write_atomic_text(path, &text)?;
+        Ok(true)
+    } else {
+        write_atomic_text_noclobber(path, &text)
+    }
+}
+
+/// Only the process that creates tui.json may automatically submit detection.
+pub(crate) fn initialize(base: &Utf8Path, path: &Path) -> Result<bool> {
+    let config_path = harness::config_path(base);
+    let tui_path = tui_document::tui_config_path(base);
+    if config_path.try_exists()? && tui_path.try_exists()? {
+        return Ok(false);
+    }
+    let Some(text) = read(path)? else {
+        return Ok(false);
+    };
+    let mut snapshot = serde_json::from_str::<crate::json_object::JsonObject<Snapshot>>(&text)?.0;
+    ensure!(
+        snapshot == portable(&snapshot.config, &snapshot.tui)?,
+        "unsupported version or nonportable global defaults"
+    );
+    if snapshot
+        .tui
+        .pointer("/tasks/max_active")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > super::available_cpus() as u64)
+    {
+        snapshot.tui["tasks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_active");
+    }
+    validate(&snapshot.config.to_string(), &snapshot.tui.to_string())?;
+    snapshot.tui["onboarding"] = json!({"project_tests_pending":true});
+    if !config_path.try_exists()? {
+        write_atomic_text_noclobber(
+            config_path,
+            &serde_json::to_string_pretty(&snapshot.config)?,
+        )?;
+    }
+    if tui_path.try_exists()? {
+        return Ok(false);
+    }
+    write_atomic_text_noclobber(tui_path, &serde_json::to_string_pretty(&snapshot.tui)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::temp_utf8_dir;
+
+    #[test]
+    fn global_defaults_filter_reset_and_preserve_previous_on_failure() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join(".forgra/defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        let config = harness::config_path(&base);
+        let tui = tui_document::tui_config_path(&base);
+        write_atomic_text(&config, r#"{
+            "harnesses":{"enabled":[]},
+            "roles":{"ask":"a"},
+            "harness_profiles":{
+                "a":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access"},
+                "b":{"harness":"opencode","opencode_agent":"private","approval_policy":"auto"},
+                "c":{"harness":"codex","codex_sandbox":"workspace_write"}
+            },
+            "queue":{"tests":[]}, "worktrees":{"reuse":true}
+        }"#).unwrap();
+        write_atomic_text(
+            &tui,
+            r#"{"labels":[],"tasks":{"max_active":null},"onboarding":{"completed_version":1},
+            "composer":{"interactive_harness":"codex","targets":{"codex":{"model_presets":[]}}}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let original = fs::read_to_string(&path).unwrap();
+        let saved: Value = serde_json::from_str(&original).unwrap();
+        assert_eq!(
+            saved["config"],
+            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a"},"harness_profiles":{
+                "a":{"harness":"codex","approval_policy":"ask_user"},
+                "b":{"harness":"opencode","approval_policy":"auto"},
+                "c":{"harness":"codex","codex_sandbox":"workspace_write"}
+            }})
+        );
+        assert_eq!(
+            saved["tui"],
+            json!({"labels":[],"tasks":{"max_active":null},"composer":{"targets":{"codex":{"model_presets":[]}}}})
+        );
+        for ambiguous in [
+            r#"{"harness_profiles":{"a":{"harness":"codex"},"a":{"harness":"agy"}}}"#,
+            r#"{"roles":{"ask":"a","ask":"a"},"harness_profiles":{"a":{"harness":"codex"}}}"#,
+        ] {
+            fs::write(&config, ambiguous).unwrap();
+            let error = save(&base, &path, true).unwrap_err();
+            assert!(error.to_string().contains("duplicate key"), "{error:#}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        for file in [&config, &tui] {
+            fs::write(file, "{").unwrap();
+            assert!(save(&base, &path, true).is_err());
+            fs::write(file, "{}").unwrap();
+        }
+        assert!(!save(&base, &path, false).unwrap());
+        {
+            let _fault = crate::artifacts::set_before_persist_fault_hook(|_| {
+                anyhow::bail!("injected failure")
+            });
+            assert!(save(&base, &path, true).is_err());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(save(&base, &path, true).unwrap());
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap(),
+            json!({"version":1,"config":{},"tui":{}})
+        );
+    }
+
+    #[test]
+    fn global_defaults_validate_before_creation_and_race_safely() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        for invalid in [
+            "{",
+            r#"{"version":1,"config":{"roles":{},"roles":{}},"tui":{}}"#,
+            r#"{"version":1,"config":{},"tui":{"git":{"remote_push_after_task_delivery":true,"remote_push_after_task_delivery":false}}}"#,
+            r#"{"version":2,"config":{},"tui":{}}"#,
+            r#"{"version":1,"config":{"queue":{}},"tui":{}}"#,
+            r#"{"version":1,"config":{},"tui":{"tasks":{"max_active":0}}}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(initialize(&base, &path).is_err());
+            assert!(!harness::config_path(&base).exists());
+            assert!(!tui_document::tui_config_path(&base).exists());
+        }
+        fs::write(&path,json!({"version":1,"config":{},"tui":{"tasks":{"max_active":super::super::available_cpus()+1},"icons":"ascii"}}).to_string()).unwrap();
+        std::thread::scope(|s| {
+            let other = s.spawn(|| initialize(&base, &path).unwrap());
+            assert_ne!(initialize(&base, &path).unwrap(), other.join().unwrap());
+        });
+        let tui = tui_document::read_strict(&base).unwrap().unwrap();
+        assert!(tui.onboarding.project_tests_pending);
+        assert!(tui.max_active_tasks.is_none());
+        assert!(tui.icons.is_some());
+    }
+}

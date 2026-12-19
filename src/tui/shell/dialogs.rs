@@ -656,6 +656,7 @@ pub(in crate::tui) fn render_confirmation(
     options: ConfirmationRenderOptions<'_>,
 ) -> Vec<ConfirmationButtonHit> {
     let ConfirmationRenderOptions {
+        replace,
         focused_button,
         palette,
         icon_mode,
@@ -668,9 +669,17 @@ pub(in crate::tui) fn render_confirmation(
     frame.render_widget(Clear, popup);
     let inner = inner_panel_rect(popup);
     let (confirm, gap, cancel) = if inner.width >= confirmation_button_row_width() {
-        (CONFIRM_LABEL, CONFIRM_BUTTON_GAP, CANCEL_LABEL)
+        (
+            if replace {
+                "[ Replace ]"
+            } else {
+                CONFIRM_LABEL
+            },
+            CONFIRM_BUTTON_GAP,
+            CANCEL_LABEL,
+        )
     } else {
-        ("Confirm", " ", "Cancel")
+        (if replace { "Replace" } else { "Confirm" }, " ", "Cancel")
     };
     let button_width = (confirm.len() + gap.len() + cancel.len()) as u16;
     let show_buttons = inner.height >= 2 && inner.width >= button_width;
@@ -728,6 +737,7 @@ pub(in crate::tui) fn render_confirmation(
 }
 
 pub(in crate::tui) struct ConfirmationRenderOptions<'a> {
+    pub(in crate::tui) replace: bool,
     pub(in crate::tui) positions: Option<&'a mut ReadingRows>,
     pub(in crate::tui) message_scroll: Option<&'a mut usize>,
     pub(in crate::tui) focused_button: ConfirmationButton,
@@ -9761,9 +9771,11 @@ impl TuiApp {
         })
     }
 
-    fn immediate_chat_confirmation(&self) -> bool {
+    fn immediate_confirmation(&self) -> bool {
         match &self.confirmation {
-            Some((_, ConfirmAction::DiscardChat { .. })) => true,
+            Some((_, ConfirmAction::DiscardChat { .. } | ConfirmAction::ReplaceGlobalDefaults)) => {
+                true
+            }
             Some((
                 _,
                 ConfirmAction::KillCodexSession { .. }
@@ -9777,7 +9789,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn modal_dialogs_visible(&self) -> bool {
-        if self.immediate_chat_confirmation() {
+        if self.immediate_confirmation() {
             return true;
         }
         if self.visible_step_preview().is_some() && self.protected_user_question_dialog().is_none()
@@ -9815,7 +9827,7 @@ impl TuiApp {
         let Some((_, action)) = &self.confirmation else {
             return false;
         };
-        if dashboard_visible || self.immediate_chat_confirmation() {
+        if dashboard_visible || self.immediate_confirmation() {
             return true;
         }
         matches!(action, ConfirmAction::StopAcpTurn { tab_id, .. } if self

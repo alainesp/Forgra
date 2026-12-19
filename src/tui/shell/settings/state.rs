@@ -18,6 +18,7 @@ pub(in crate::tui) enum SettingsAction {
     DashboardTaskAge,
     MinimumReviewImpact,
     ReviewEffort,
+    SaveGlobalDefaults,
     RerunOnboarding,
     LabelDefinitions,
     GitRemotePushAfterTaskDelivery,

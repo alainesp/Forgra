@@ -725,6 +725,16 @@ Project source LOC is counted once per TUI session using `git ls-files --cached 
 
 The task-cost histogram uses positive known-cost filtered tasks only, reports excluded zero/unknown rows, and builds six linear rounded-up dollar buckets through the filtered maximum. Step cost/time groups by `step.id`, keeping plan/implement/review first when present; token bars also group by step ID. Task rows sort newest first.
 
+## Global defaults
+
+In **Settings → General → Workspace**, select **Save as global defaults** and press Enter or click the button. The workspace owner can save the project's persisted preferences to `~/.forgra/defaults.json`. The first save is immediate. **Replace** writes a complete new snapshot, including cleared preferences. **Cancel** keeps the old snapshot.
+
+The snapshot includes enabled harnesses, role models, effort, speed, ordinary approval and sandbox settings, review preferences, task limits, dashboard age, appearance, footer, panes, labels, composer targets and presets, and the current-branch push preference. Full Access and unrestricted sandbox profiles revert to Ask and lose unrestricted sandbox access. Named OpenCode agents, trust, recent selections, destinations, connectors, prompts, workflow overrides, tests, automation, environment setup, worktree settings, onboarding and runtime state stay local.
+
+Only the owning TUI in a Git project initializes missing files. Each of `.forgra/config.json` and `.forgra/tui.json` takes precedence as a whole, even if empty apart from `{}`. Managed worktrees share the owner's settings. Later global changes leave existing files alone. Invalid snapshots produce a warning. A task limit above the local CPU count becomes automatic.
+
+When defaults create `tui.json`, **Project Tests** opens directly. Saved queue tests take priority, including an empty list. Otherwise Forgra tries read-only detection with the Ask role and falls back to local suggestions. Interrupted setup resumes without submitting Ask again. Saving runs the reviewed tests with the usual single repair and retry when available, then saves the commands for both the `plan_implement_review` Tests step and queue delivery, along with environment setup and completion without granting trust. Skipping records completion and leaves tests alone. **Rerun Onboarding** still opens the full wizard.
+
 ## Onboarding and validation
 
 On first launch and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. The primary starts as the enabled harness with the best readiness—ready, then unknown, then attention—and ties keep Codex, then Antigravity, then OpenCode. Missing harnesses stay disabled.

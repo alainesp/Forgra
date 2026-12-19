@@ -797,6 +797,43 @@ fn allocated_onboarding_profile_name(
     name
 }
 
+pub(crate) fn has_queue_tests(base: &Utf8Path) -> Result<bool> {
+    let (root, _) = read_mutable_config_root(&config_path(base))?;
+    Ok(root.pointer("/queue/tests").is_some())
+}
+
+pub(crate) fn save_project_tests(
+    base: &Utf8Path,
+    commands: &[Vec<String>],
+    setup: Option<&ProjectEnvironmentSetup>,
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<ForgraConfig> {
+    let path = config_path(base);
+    let (previous, _) = read_mutable_config_root(&path)?;
+    let mut root = previous.clone();
+    validate_queue_test_commands(commands)?;
+    write_queue_tests_to_root(&mut root, commands)?;
+    write_project_environment_setup_to_root(&mut root, setup)?;
+    write_config_root(&path, &root)?;
+    let result = load_validated_forgra_config(base).and_then(|config| {
+        finish()?;
+        Ok(config)
+    });
+    if let Err(error) = &result {
+        // Never overwrite a newer edit while undoing a failed onboarding save.
+        let rollback = read_mutable_config_root(&path).and_then(|(current, _)| {
+            if current != root {
+                bail!("config changed during onboarding");
+            }
+            write_config_root(&path, &previous)
+        });
+        if let Err(rollback) = rollback {
+            bail!("{error:#}. Restoring previous project tests failed: {rollback:#}");
+        }
+    }
+    result
+}
+
 pub(crate) fn apply_onboarding_config(
     base: &Utf8Path,
     enabled_harnesses: &[HarnessKind],

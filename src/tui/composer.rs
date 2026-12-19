@@ -3046,11 +3046,7 @@ impl TuiApp {
         }
 
         if self.composer.focus == ComposerFocus::Prompt && is_ctrl_char(key, 'c') {
-            if let Some(text) = self.composer.selected_text()
-                && let Err(error) = set_clipboard_text(text)
-            {
-                self.error_message = Some(format!("copy failed: {error:#}"));
-            }
+            self.copy_selected_composer_text();
             return Ok(false);
         }
 
@@ -3210,6 +3206,19 @@ impl TuiApp {
             _ => {}
         }
         Ok(should_quit)
+    }
+
+    pub(super) fn copy_selected_composer_text(&mut self) {
+        self.error_message = None;
+        if let Some(text) = self.composer.selected_text()
+            && let Err(error) = set_clipboard_text(text)
+        {
+            self.error_message = Some(format!("copy failed: {error:#}"));
+        }
+    }
+
+    pub(super) fn prompt_has_selection(&self) -> bool {
+        self.composer.selection_range().is_some()
     }
 
     pub(super) fn handle_composer_paste(&mut self, text: &str) {

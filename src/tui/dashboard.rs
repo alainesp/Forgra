@@ -1367,14 +1367,14 @@ impl TuiApp {
         });
     }
 
-    pub(in crate::tui) fn copy_dashboard_card_text_selection_for_scope(
+    pub(in crate::tui) fn copy_dashboard_card_text_selection_for_target(
         &mut self,
-        scope: TaskDetailHitScope,
+        target: DashboardCardTextSelectionTarget,
     ) {
         let Some(selection) = self
             .dashboard_card_text_selection
             .as_ref()
-            .filter(|selection| selection.target.scope == scope && selection.has_selection())
+            .filter(|selection| selection.target == target && selection.has_selection())
             .cloned()
         else {
             self.status_message = Some("select card text first".to_owned());
@@ -1402,6 +1402,22 @@ impl TuiApp {
                 self.error_message = Some(format!("clipboard unavailable: {error:#}"));
             }
         }
+    }
+
+    pub(in crate::tui) fn copy_dashboard_card_text_selection_for_scope(
+        &mut self,
+        scope: TaskDetailHitScope,
+    ) {
+        let Some(target) = self
+            .dashboard_card_text_selection
+            .as_ref()
+            .filter(|selection| selection.target.scope == scope && selection.has_selection())
+            .map(|selection| selection.target)
+        else {
+            self.status_message = Some("select card text first".to_owned());
+            return;
+        };
+        self.copy_dashboard_card_text_selection_for_target(target);
     }
 
     fn focused_dashboard_card_text_target(

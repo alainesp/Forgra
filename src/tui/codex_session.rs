@@ -2147,7 +2147,7 @@ impl TuiApp {
         });
     }
 
-    fn copy_codex_session_transcript_selection(&mut self, tab_id: u64) {
+    pub(in crate::tui) fn copy_codex_session_transcript_selection(&mut self, tab_id: u64) {
         if self
             .codex_session_tab_mut_by_id(tab_id)
             .is_some_and(|tab| tab.history_request.is_some() || tab.history_error.is_some())

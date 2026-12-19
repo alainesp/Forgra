@@ -7191,16 +7191,103 @@ impl TuiApp {
         });
     }
 
-    fn copy_active_dialog_body_selection(&mut self) {
+    fn visible_dialog_body_model_for_target(
+        &self,
+        target: &DialogBodySelectionTarget,
+    ) -> Option<(
+        DialogBodySelectionTarget,
+        SelectableDialogBody,
+        Rect,
+        usize,
+        usize,
+    )> {
+        self.active_dialog_body_model()
+            .filter(|(active_target, ..)| active_target == target)
+    }
+
+    fn review_effort_picker_open(&self) -> bool {
+        if self.plan_approval_feedback.is_some() {
+            return false;
+        }
+        let Some(question) = self.pending_user_question_dialog() else {
+            return false;
+        };
+        self.user_question_state.as_ref().is_some_and(|state| {
+            state.key == question.key
+                && state
+                    .review
+                    .as_ref()
+                    .is_some_and(|draft| draft.picker.is_some())
+        })
+    }
+
+    fn approval_review_checkbox_position_at(
+        &self,
+        hit: &ApprovalBodyHit,
+        question: &UserQuestionDialog,
+        column: u16,
+        row: u16,
+    ) -> Option<usize> {
+        if !matches!(
+            question.presentation,
+            UserQuestionPresentation::ReviewApproval { .. }
+        ) || !point_in_rect(column, row, hit.text_area)
+            || hit.key != question.key
+            || self.plan_approval_feedback.is_some()
+            || column.saturating_sub(hit.text_area.x) >= 3
+        {
+            return None;
+        }
+        let rendered_row = hit
+            .scroll
+            .saturating_add(row.saturating_sub(hit.text_area.y) as usize);
+        hit.review_checkbox_rows
+            .iter()
+            .position(|&r| r == rendered_row)
+    }
+
+    pub(in crate::tui) fn dialog_body_right_click_copy_target(
+        &self,
+        target: &DialogBodySelectionTarget,
+        column: u16,
+        row: u16,
+    ) -> Option<DialogBodySelectionTarget> {
+        let (active_target, _, text_area, _, _) =
+            self.visible_dialog_body_model_for_target(target)?;
+        if !point_in_rect(column, row, text_area) {
+            return None;
+        }
+        if matches!(active_target, DialogBodySelectionTarget::Approval { .. })
+            && self.review_effort_picker_open()
+        {
+            return None;
+        }
+        if matches!(active_target, DialogBodySelectionTarget::Approval { .. })
+            && self
+                .pending_user_question_dialog()
+                .zip(self.layout.approval_body_hit.as_ref())
+                .is_some_and(|(question, hit)| {
+                    self.approval_review_checkbox_position_at(hit, &question, column, row)
+                        .is_some()
+                })
+        {
+            return None;
+        }
+        Some(active_target)
+    }
+
+    pub(in crate::tui) fn copy_dialog_body_selection(&mut self, target: DialogBodySelectionTarget) {
         self.refresh_step_preview_histories();
-        let Some((target, body, _, _, _)) = self.active_dialog_body_model() else {
+        let Some((active_target, body, _, _, _)) =
+            self.visible_dialog_body_model_for_target(&target)
+        else {
             self.status_message = Some("select dialog text first".to_owned());
             return;
         };
         let Some(selection) = self
             .dialog_body_selection
             .as_ref()
-            .filter(|selection| selection.target == target && selection.has_selection())
+            .filter(|selection| selection.target == active_target && selection.has_selection())
         else {
             self.status_message = Some("select dialog text first".to_owned());
             return;
@@ -7221,6 +7308,14 @@ impl TuiApp {
                 self.error_message = Some(format!("clipboard unavailable: {error:#}"));
             }
         }
+    }
+
+    fn copy_active_dialog_body_selection(&mut self) {
+        let Some((target, _, _, _, _)) = self.active_dialog_body_model() else {
+            self.status_message = Some("select dialog text first".to_owned());
+            return;
+        };
+        self.copy_dialog_body_selection(target);
     }
 
     pub(in crate::tui) fn handle_dialog_body_selection_mouse_down(
@@ -10947,24 +11042,12 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return false;
         };
-        if !matches!(
-            question.presentation,
-            UserQuestionPresentation::ReviewApproval { .. }
-        ) || !point_in_rect(column, row, hit.text_area)
-        {
+        let Some(position) =
+            self.approval_review_checkbox_position_at(&hit, &question, column, row)
+        else {
             return false;
-        }
-        let rendered_row = hit
-            .scroll
-            .saturating_add(row.saturating_sub(hit.text_area.y) as usize);
-        if column - hit.text_area.x < 3
-            && hit.key == question.key
-            && self.plan_approval_feedback.is_none()
-            && let Some(position) = hit
-                .review_checkbox_rows
-                .iter()
-                .position(|&r| r == rendered_row)
-            && let Some(draft) = self.ensure_user_question_state(&question).review.as_mut()
+        };
+        if let Some(draft) = self.ensure_user_question_state(&question).review.as_mut()
             && position < draft.checked.len()
         {
             draft.toggle(position);

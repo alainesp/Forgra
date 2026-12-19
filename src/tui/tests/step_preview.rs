@@ -1209,6 +1209,206 @@ fn recorded_request() -> crate::artifacts::ModelRequest {
 }
 
 #[test]
+fn stacked_plan_preview_right_click_copies_only_the_selected_body() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", "## My plan\n\nDo work.");
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    let mut selection = recorded_request().selection;
+    selection.step = "implement".into();
+    run.metadata.step_executions[0].forecast.push(selection);
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "plan",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    render_to_text(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 100, 30);
+    let upper = app
+        .pending_completion_result_dialog()
+        .unwrap()
+        .plan_reading
+        .hit
+        .clone()
+        .expect("rating body");
+    let lower = app
+        .layout
+        .completion_result_body_hit
+        .clone()
+        .expect("plan body");
+    assert_ne!(upper.text_area, lower.text_area);
+
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    let plan_selection = app.dialog_body_selection.clone().expect("plan selection");
+    assert!(!matches!(
+        plan_selection.target,
+        DialogBodySelectionTarget::Rating(_)
+    ));
+    app.status_message = None;
+    app.error_message = None;
+    take_test_clipboard_text();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        upper.text_area.x,
+        upper.text_area.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, Some(plan_selection.clone()));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        lower.text_area.x,
+        lower.text_area.y,
+    ));
+    let plan_copy = take_test_clipboard_text().expect("plan right-click copy");
+    assert!(plan_copy.contains("## My plan"), "{plan_copy}");
+    assert!(!plan_copy.contains("Several subsystems"), "{plan_copy}");
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+    assert_eq!(app.dialog_body_selection, Some(plan_selection));
+
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(app.dialog_body_selection.is_none());
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    let rating_selection = app.dialog_body_selection.clone().expect("rating selection");
+    assert!(matches!(
+        rating_selection.target,
+        DialogBodySelectionTarget::Rating(_)
+    ));
+    take_test_clipboard_text();
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        lower.text_area.x,
+        lower.text_area.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        upper.text_area.x,
+        upper.text_area.y,
+    ));
+    let rating_copy = take_test_clipboard_text().expect("rating right-click copy");
+    assert!(rating_copy.contains("Several subsystems"), "{rating_copy}");
+    assert!(rating_copy.contains("Original forecast"), "{rating_copy}");
+    assert!(!rating_copy.contains("## My plan"), "{rating_copy}");
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    render_to_text(&mut app, 100, 30);
+    let scrolled = app
+        .pending_completion_result_dialog()
+        .unwrap()
+        .plan_reading
+        .hit
+        .as_ref()
+        .unwrap()
+        .scroll;
+    assert!(scrolled > 0);
+    let scrolled_selection = app.dialog_body_selection.clone();
+    assert_eq!(
+        scrolled_selection.as_ref().map(|s| &s.target),
+        Some(&rating_selection.target)
+    );
+    assert_eq!(
+        scrolled_selection.as_ref().map(|s| (s.anchor, s.focus)),
+        Some((rating_selection.anchor, rating_selection.focus))
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        upper.text_area.x,
+        upper.text_area.y,
+    ));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(rating_copy.as_str())
+    );
+    assert_eq!(app.dialog_body_selection, scrolled_selection);
+    assert_eq!(
+        app.pending_completion_result_dialog()
+            .unwrap()
+            .plan_reading
+            .hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        scrolled
+    );
+}
+
+#[test]
+fn execution_history_dialog_right_click_copies_scrolled_selection() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let (mut run, _) = single_artifact_recent_task(
+        &root,
+        "implement",
+        "output.json",
+        &json!({
+            "summary": "Current result",
+            "validation_summary": "Checked",
+            "changed_files": ["src/lib.rs"]
+        })
+        .to_string(),
+    );
+    let mut request = recorded_request();
+    request.selection.step = "implement".into();
+    request.selection.role = Some(HarnessRole::WorkflowImplement);
+    run.metadata.step_executions[0].requests.push(request);
+    let card = TaskCardSelection::Recent(run.metadata.id);
+    app.recent_tasks = vec![run];
+    app.open_core_tab(MainView::Dashboard);
+    click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+    render_to_text(&mut app, 120, 30);
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    render_to_text(&mut app, 120, 30);
+    let hit = app
+        .layout
+        .completion_result_body_hit
+        .clone()
+        .expect("execution history body");
+    assert!(app.pending_completion_result_dialog().unwrap().body_scroll > 0);
+    let selection_before = app.dialog_body_selection.clone();
+    take_test_clipboard_text();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        hit.text_area.x,
+        hit.text_area.bottom().saturating_sub(1),
+    ));
+    let copied = take_test_clipboard_text().expect("copied execution history");
+    assert!(
+        copied.starts_with(
+            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+        ),
+        "{copied}"
+    );
+    assert!(copied.contains("Current result"), "{copied}");
+    assert!(copied.contains("Changed files"), "{copied}");
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, selection_before);
+}
+
+#[test]
 fn step_history_handles_missing_results_and_attempts() {
     for step in ["implement", "review"] {
         for recorded in [false, true] {

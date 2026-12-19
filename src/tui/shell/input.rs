@@ -732,6 +732,12 @@ impl TuiApp {
                 return Ok(false);
             }
         }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Right)
+            && mouse.modifiers.is_empty()
+            && self.handle_right_click_text_copy(mouse.column, mouse.row)
+        {
+            return Ok(false);
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right)
                 if mouse.modifiers.is_empty()
@@ -804,6 +810,97 @@ impl TuiApp {
             }
             _ => Ok(false),
         }
+    }
+
+    fn handle_right_click_text_copy(&mut self, column: u16, row: u16) -> bool {
+        if self.current_visible_modal_dialog().is_some() {
+            return self.copy_visible_dialog_selection_at(column, row);
+        }
+        if self.plan_visible()
+            || self.non_footer_transient_overlay_open()
+            || self.harness_limits_overlay.is_some()
+        {
+            return true;
+        }
+        if self
+            .layout
+            .composer_prompt
+            .is_some_and(|area| point_in_rect(column, row, area))
+        {
+            if self.prompt_has_selection() {
+                self.copy_selected_composer_text();
+                return true;
+            }
+            return false;
+        }
+        if let Some(hit) = self.dashboard_card_text_body_hit_at(column, row) {
+            let over_control = self.main_content_hit_at(column, row).is_some_and(|hit| {
+                matches!(
+                    hit.kind,
+                    MainContentHitKind::DashboardAction { .. }
+                        | MainContentHitKind::DashboardStepOutput { .. }
+                        | MainContentHitKind::Difficulty(..)
+                )
+            });
+            if !over_control
+                && self
+                    .dashboard_card_text_selection
+                    .as_ref()
+                    .is_some_and(|selection| {
+                        selection.target == hit.target && selection.has_selection()
+                    })
+            {
+                self.copy_dashboard_card_text_selection_for_target(hit.target);
+            }
+            return true;
+        }
+        if let Some(hit) = self
+            .layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+        {
+            let over_control = self
+                .layout
+                .main_content_hits
+                .iter()
+                .rev()
+                .find(|hit| point_in_rect(column, row, hit.area))
+                .is_some_and(|hit| matches!(hit.kind, MainContentHitKind::TranscriptFold(_)))
+                || self
+                    .layout
+                    .new_output_hits
+                    .iter()
+                    .any(|(area, _, _)| point_in_rect(column, row, *area));
+            if !over_control
+                && self
+                    .codex_session_transcript_selection
+                    .as_ref()
+                    .is_some_and(|selection| {
+                        selection.tab_id == hit.tab_id && selection.has_selection()
+                    })
+            {
+                self.copy_codex_session_transcript_selection(hit.tab_id);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn copy_visible_dialog_selection_at(&mut self, column: u16, row: u16) -> bool {
+        let Some(selection) = self.dialog_body_selection.as_ref() else {
+            return true;
+        };
+        if !selection.has_selection() {
+            return true;
+        }
+        let target = selection.target.clone();
+        if let Some(target) = self.dialog_body_right_click_copy_target(&target, column, row) {
+            self.copy_dialog_body_selection(target);
+        }
+        true
     }
 
     fn handle_mouse_down(

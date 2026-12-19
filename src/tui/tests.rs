@@ -14415,6 +14415,245 @@ fn plan_approval_dialog_ctrl_a_copies_body_and_ctrl_c_without_selection_reports(
 }
 
 #[test]
+fn plan_approval_dialog_right_click_copies_body_and_ignores_buttons_and_background() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "approval",
+        "Step completed. Continue, retry, or stop the workflow.",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let plan =
+        "# Click Plan\n\n| Step | Owner |\n| --- | --- |\n| build | team |\n\n- final bullet";
+    fs::write(step_artifact_path(&run, "plan"), plan).unwrap();
+
+    take_test_clipboard_text();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.recent_tasks = vec![run.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.composer.set_prompt("background prompt".to_owned());
+    app.composer.selection = Some(ComposerTextSelection {
+        anchor: 0,
+        focus: 10,
+        dragging: false,
+    });
+    app.composer.cursor = 5;
+    app.modal_dialog_reveal_override = true;
+    render_to_buffer(&mut app, 110, 30);
+    let body = app
+        .layout
+        .approval_body_hit
+        .as_ref()
+        .expect("approval body")
+        .text_area;
+    app.select_all_dashboard_card_text_for_scope(TaskDetailHitScope::Dashboard);
+    let card_selection_before = app.dashboard_card_text_selection.clone();
+    assert!(card_selection_before.is_some());
+    render_to_buffer(&mut app, 110, 30);
+    let prompt_selection_before = app.composer.selection;
+    let card_selection_before = app.dashboard_card_text_selection.clone();
+    let active_pane = app.active_pane_id;
+    let active_tab = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        body.x,
+        body.y,
+    ));
+    assert!(app.dialog_body_selection.is_none());
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
+    let expected = take_test_clipboard_text().expect("keyboard plan copy");
+    assert!(expected.contains("# Click Plan"), "{expected}");
+    assert!(expected.contains("| build | team |"), "{expected}");
+    let selection_before = app.dialog_body_selection.clone();
+    assert!(selection_before.as_ref().is_some_and(|s| s.has_selection()));
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        body.right().saturating_sub(1),
+        body.bottom().saturating_sub(1),
+    ));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, selection_before);
+    assert_eq!(app.composer.selection, prompt_selection_before);
+    assert_eq!(app.dashboard_card_text_selection, card_selection_before);
+    assert_eq!(app.active_pane_id, active_pane);
+    assert_eq!(app.active_pane_tab_id(), active_tab);
+    assert_eq!(app.focus_pane, focus);
+    assert_eq!(
+        app.composer.selection,
+        Some(ComposerTextSelection {
+            anchor: 0,
+            focus: 10,
+            dragging: false,
+        })
+    );
+
+    let button = approval_button_hit(&app, ApprovalButton::Continue).area;
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        button.x,
+        button.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, selection_before);
+    assert_eq!(app.composer.selection, prompt_selection_before);
+    assert_eq!(app.dashboard_card_text_selection, card_selection_before);
+    assert!(app.pending_user_question_dialog().is_some());
+}
+
+#[test]
+fn review_approval_dialog_right_click_copies_displayed_findings() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [
+            {"impact": "high", "issue": "First finding"},
+            {"impact": "medium", "issue": "Second finding"}
+        ]}),
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    render_to_text(&mut app, 100, 30);
+    let hit = app.layout.approval_body_hit.clone().expect("review body");
+    let body = hit.text_area;
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    let selection_before = app.dialog_body_selection.clone();
+    take_test_clipboard_text();
+    let checkbox_row = hit
+        .review_checkbox_rows
+        .first()
+        .copied()
+        .expect("review checkbox row")
+        .saturating_sub(hit.scroll) as u16
+        + hit.text_area.y;
+    for column in [body.x, body.x + 1, body.x + 2] {
+        app.status_message = None;
+        app.error_message = None;
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            column,
+            checkbox_row,
+        ));
+        assert!(take_test_clipboard_text().is_none());
+        assert_eq!(app.status_message, None);
+        assert_eq!(app.error_message, None);
+        assert_eq!(app.dialog_body_selection, selection_before);
+    }
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        body.x + 4,
+        body.y,
+    ));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some("[x] [HIGH]    First finding\n\n[x] [MEDIUM]  Second finding")
+    );
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, selection_before);
+}
+
+#[test]
+fn review_approval_dialog_right_click_ignores_open_effort_picker_overlap() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact": "high", "issue": "First finding"}]}),
+    );
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    render_to_text(&mut app, 110, 34);
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    let selection_before = app.dialog_body_selection.clone();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_text(&mut app, 110, 34);
+    let hit = app.layout.approval_body_hit.clone().expect("review body");
+    let (picker_x, picker_y) = hit
+        .effort_rows
+        .iter()
+        .find_map(|(rect, _)| {
+            let x = rect.x.max(hit.text_area.x);
+            (x < rect.right()
+                && point_in_rect(x, rect.y, hit.text_area)
+                && point_in_rect(x, rect.y, *rect))
+            .then_some((x, rect.y))
+        })
+        .expect("effort picker overlap with review body");
+    take_test_clipboard_text();
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        picker_x,
+        picker_y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, selection_before);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .picker
+            .is_some()
+    );
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    render_to_text(&mut app, 110, 34);
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        hit.text_area.x + 4,
+        hit.text_area.y,
+    ));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some("[x] [HIGH]    First finding")
+    );
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+    assert_eq!(app.dialog_body_selection, selection_before);
+}
+
+#[test]
 fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
@@ -43625,11 +43864,11 @@ fn composer_clipboard_errors_surface_in_error_message_without_exiting() {
 }
 
 #[test]
-fn composer_right_click_focuses_and_pastes_at_caret_or_replaces_selection() {
+fn composer_right_click_focuses_and_pastes_at_caret_without_selection() {
     let (_temp, root) = temp_root();
-    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
-    set_clipboard_text("new ").unwrap();
+    let (mut app, _, _) = test_app_with_channels(root);
     for mode in [ComposerMode::Workflow, ComposerMode::Interactive] {
+        set_clipboard_text("new ").unwrap();
         app.composer.mode = mode;
         app.composer.set_prompt("a draft".to_owned());
         app.composer.cursor = 2;
@@ -43647,13 +43886,98 @@ fn composer_right_click_focuses_and_pastes_at_caret_or_replaces_selection() {
         assert_eq!(app.composer.focus, ComposerFocus::Prompt);
         assert_eq!(app.composer.prompt, "a new draft");
         assert_eq!(app.composer.cursor, 6);
-
-        app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
-        app.handle_mouse_event(click);
-        assert_eq!(app.composer.prompt, "new ");
-        assert!(app.composer.selection.is_none());
+        take_test_clipboard_text();
     }
-    take_test_clipboard_text();
+    set_test_clipboard_image(None);
+}
+
+#[test]
+fn composer_right_click_selected_prompt_copies_before_paste_and_preserves_state() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let text = "hello world\nsecond line";
+    app.composer.set_prompt(text.to_owned());
+    app.composer.cursor = 9;
+    app.composer.selection = Some(ComposerTextSelection {
+        anchor: 6,
+        focus: 11,
+        dragging: false,
+    });
+    app.focus_pane = FocusPane::Main;
+    app.composer.focus = ComposerFocus::Mode;
+    render_to_buffer(&mut app, 100, 24);
+    let prompt = rendered_composer_prompt_area(&app);
+    let click = mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        prompt.right() - 1,
+        prompt.bottom() - 1,
+    );
+    let selection = app.composer.selection;
+    let status_before = app.status_message.clone();
+
+    set_clipboard_text("outside").unwrap();
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    for event in [
+        MouseEvent {
+            modifiers: KeyModifiers::SHIFT,
+            ..mouse(MouseEventKind::Down(MouseButton::Right), prompt.x, prompt.y)
+        },
+        MouseEvent {
+            modifiers: KeyModifiers::CONTROL,
+            ..mouse(MouseEventKind::Down(MouseButton::Right), prompt.x, prompt.y)
+        },
+        MouseEvent {
+            modifiers: KeyModifiers::ALT,
+            ..mouse(MouseEventKind::Down(MouseButton::Right), prompt.x, prompt.y)
+        },
+        mouse(MouseEventKind::Up(MouseButton::Right), prompt.x, prompt.y),
+        mouse(MouseEventKind::Drag(MouseButton::Right), prompt.x, prompt.y),
+    ] {
+        app.handle_mouse_event(event);
+    }
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("outside"));
+    assert_eq!(app.composer.prompt, text);
+    assert_eq!(app.composer.cursor, 9);
+    assert_eq!(app.composer.selection, selection);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    assert!(app.composer.image_attachments.is_empty());
+    assert!(app.error_message.is_none());
+
+    set_clipboard_text("outside again").unwrap();
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    app.handle_mouse_event(click);
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("world"));
+    assert_eq!(app.composer.prompt, text);
+    assert_eq!(app.composer.cursor, 9);
+    assert_eq!(app.composer.selection, selection);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    assert!(app.composer.image_attachments.is_empty());
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.status_message, status_before);
+
+    set_clipboard_text("outside failure").unwrap();
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    set_test_clipboard_error(Some("unavailable".to_owned()));
+    app.handle_mouse_event(click);
+    set_test_clipboard_error(None);
+    set_test_clipboard_image(None);
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("copy failed: unavailable")
+    );
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some("outside failure")
+    );
+    assert_eq!(app.composer.prompt, text);
+    assert_eq!(app.composer.cursor, 9);
+    assert_eq!(app.composer.selection, selection);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    assert!(app.composer.image_attachments.is_empty());
+    let _ = (app_tx, log_tx);
 }
 
 #[test]
@@ -43727,15 +44051,16 @@ fn windows_vt_right_click_attaches_one_image_per_press() {
 }
 
 #[test]
-fn composer_right_click_keeps_selection_and_focus_on_empty_or_failed_paste() {
+fn composer_right_click_without_selection_keeps_focus_and_selection_on_empty_or_failed_paste() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.composer.set_prompt("draft".to_owned());
-    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    app.composer.cursor = 2;
     set_test_clipboard_image(None);
     take_test_clipboard_text();
     for error in [None, Some("unavailable")] {
         app.focus_pane = FocusPane::Main;
+        app.composer.focus = ComposerFocus::Mode;
         render_to_buffer(&mut app, 100, 24);
         let prompt = rendered_composer_prompt_area(&app);
         set_test_clipboard_error(error.map(str::to_owned));
@@ -43748,13 +44073,14 @@ fn composer_right_click_keeps_selection_and_focus_on_empty_or_failed_paste() {
         assert_eq!(app.focus_pane, FocusPane::Composer);
         assert_eq!(app.composer.focus, ComposerFocus::Prompt);
         assert_eq!(app.composer.prompt, "draft");
-        assert_eq!(app.composer.cursor, 5);
-        assert_eq!(composer_selection_bounds(&app), Some((0, 5)));
+        assert_eq!(app.composer.cursor, 2);
+        assert_eq!(composer_selection_bounds(&app), None);
         assert_eq!(
             app.error_message,
             error.map(|e| format!("paste failed: {e}"))
         );
     }
+    let _ = (app_tx, log_tx);
 }
 
 #[test]
@@ -43842,6 +44168,78 @@ fn composer_right_click_ignores_visible_dialog_picker_overlay_and_suggestions() 
     app.refresh_file_completion(false);
     check_ignored(&mut app);
     assert!(app.composer.file_completion.is_some());
+    take_test_clipboard_text();
+}
+
+#[test]
+fn composer_right_click_selected_text_is_blocked_by_modal_pickers_overlays_and_suggestions() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.set_prompt("copy me".to_owned());
+    app.composer.selection = Some(ComposerTextSelection {
+        anchor: 0,
+        focus: 4,
+        dragging: false,
+    });
+    app.focus_pane = FocusPane::Main;
+    app.composer.focus = ComposerFocus::Mode;
+    set_clipboard_text("outside").unwrap();
+    set_test_clipboard_image(None);
+    let check_blocked = |app: &mut TuiApp| {
+        render_to_buffer(app, 120, 28);
+        let prompt = rendered_composer_prompt_area(app);
+        let selection = app.composer.selection;
+        let prompt_text = app.composer.prompt.clone();
+        app.status_message = None;
+        app.error_message = None;
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            prompt.x,
+            prompt.y,
+        ));
+        assert_eq!(app.composer.selection, selection);
+        assert_eq!(app.composer.prompt, prompt_text);
+        assert_eq!(take_test_clipboard_text().as_deref(), Some("outside"));
+        assert_eq!(app.status_message, None);
+        assert_eq!(app.error_message, None);
+        set_clipboard_text("outside").unwrap();
+    };
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    check_blocked(&mut app);
+    app.composer.popover = None;
+    app.harness_limits_overlay = Some(HarnessLimitsOverlay {
+        positions: ReadingRows::default(),
+        anchor: Rect::new(10, 10, 12, 1),
+        ..Default::default()
+    });
+    check_blocked(&mut app);
+    app.harness_limits_overlay = None;
+    app.confirmation = Some((
+        "Abort all?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
+    app.modal_dialog_reveal_override = true;
+    check_blocked(&mut app);
+    app.modal_dialog_reveal_override = false;
+    app.confirmation = None;
+    open_slash_completion_for_test(&mut app, "/pla", 0);
+    app.composer.selection = Some(ComposerTextSelection {
+        anchor: 0,
+        focus: 2,
+        dragging: false,
+    });
+    check_blocked(&mut app);
+    app.composer.slash_completion = None;
+    app.composer.set_prompt("@src".to_owned());
+    seed_file_mention_candidates(&mut app, &["src/main.rs"]);
+    app.refresh_file_completion(false);
+    app.composer.selection = Some(ComposerTextSelection {
+        anchor: 0,
+        focus: 2,
+        dragging: false,
+    });
+    check_blocked(&mut app);
+    app.composer.file_completion = None;
     take_test_clipboard_text();
 }
 
@@ -59315,6 +59713,334 @@ fn archived_task_card_drag_selection_copies_visible_text() {
 }
 
 #[test]
+fn dashboard_keyboard_copy_uses_retained_card_selection_after_arrow_moves_selection() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let mut first =
+        dashboard_recent_task(&root, "selectable dashboard card", TaskStatus::Completed);
+    first.metadata.updated_at = now;
+    let first_id = first.metadata.id;
+    let mut second = dashboard_recent_task(&root, "other dashboard card", TaskStatus::Completed);
+    second.metadata.updated_at = now - time::Duration::minutes(1);
+    let second_id = second.metadata.id;
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.set_side_panel_visible(false);
+    app.recent_tasks = vec![first, second];
+    app.open_core_tab(MainView::Dashboard);
+    app.selected_task_card = Some(TaskCardSelection::Recent(first_id));
+    render_to_text(&mut app, 180, 32);
+    let card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == first_id),
+    );
+    let title_y = card.area.y.saturating_add(1);
+    let start_x = card.area.x.saturating_add(3);
+    let end_x = start_x.saturating_add(9);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        start_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        end_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), end_x, title_y));
+    let selection_before = app.dashboard_card_text_selection.clone();
+    assert!(
+        selection_before
+            .as_ref()
+            .is_some_and(|selection| selection.has_selection())
+    );
+    assert_eq!(
+        selection_before
+            .as_ref()
+            .map(|selection| selection.target.selection),
+        Some(TaskCardSelection::Recent(first_id))
+    );
+
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        &app_tx,
+    );
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(second_id))
+    );
+    render_to_text(&mut app, 180, 32);
+    assert_eq!(app.dashboard_card_text_selection, selection_before);
+    take_test_clipboard_text();
+    app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Selectable"));
+    assert_eq!(app.status_message.as_deref(), Some("copied card text"));
+    assert_eq!(app.dashboard_card_text_selection, selection_before);
+}
+
+#[test]
+fn dashboard_and_archived_card_right_click_copies_retained_selection_without_focus_change() {
+    let (_temp, root) = temp_root();
+    let recent = dashboard_recent_task(&root, "selectable dashboard card", TaskStatus::Completed);
+    let recent_id = recent.metadata.id;
+    let mut archived =
+        dashboard_recent_task(&root, "selectable archived card", TaskStatus::Completed);
+    archived.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(24);
+    let archived_id = archived.metadata.id;
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.set_side_panel_visible(false);
+    app.recent_tasks = vec![recent, archived];
+    app.open_core_tab(MainView::Dashboard);
+    let dashboard_tab_id = app.active_pane_tab_id().unwrap();
+    app.open_core_tab(MainView::ArchivedTasks);
+    render_to_text(&mut app, 200, 36);
+    app.split_active_pane_right();
+    render_to_text(&mut app, 200, 36);
+    let archived_pane = app.active_pane_id;
+    let archived_tab_id = app.active_pane_tab_id().unwrap();
+    assert_ne!(dashboard_tab_id, archived_tab_id);
+    let dashboard_pane = app.pane_tree.pane_for_tab(dashboard_tab_id).unwrap();
+    assert_ne!(dashboard_pane, archived_pane);
+
+    let dashboard_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == recent_id),
+    );
+    assert_eq!(dashboard_card.pane_id, dashboard_pane);
+    app.status_message = None;
+    app.error_message = None;
+    take_test_clipboard_text();
+    let no_selection_point = (
+        dashboard_card.area.x.saturating_add(3),
+        dashboard_card.area.y.saturating_add(1),
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        no_selection_point.0,
+        no_selection_point.1,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.active_pane_id, archived_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(archived_tab_id));
+
+    app.focus_pane(dashboard_pane);
+    render_to_text(&mut app, 200, 36);
+    let dashboard_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == recent_id),
+    );
+    let title_y = dashboard_card.area.y.saturating_add(1);
+    let start_x = dashboard_card.area.x.saturating_add(3);
+    let end_x = start_x.saturating_add(9);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        start_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        end_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), end_x, title_y));
+    let dashboard_target = app.dashboard_card_text_selection.as_ref().unwrap().target;
+    assert_eq!(
+        dashboard_target.selection,
+        TaskCardSelection::Recent(recent_id)
+    );
+    assert_eq!(dashboard_target.scope, TaskDetailHitScope::Dashboard);
+    assert_eq!(dashboard_target.pane_id, dashboard_pane);
+
+    app.focus_pane(archived_pane);
+    render_to_buffer(&mut app, 200, 36);
+    assert_eq!(app.active_pane_id, archived_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(archived_tab_id));
+    let dashboard_body = app
+        .layout
+        .dashboard_card_text_body_hits
+        .iter()
+        .find(|hit| hit.target == dashboard_target)
+        .copied()
+        .expect("visible unfocused dashboard card body");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        dashboard_body.area.right().saturating_sub(1),
+        dashboard_body.area.bottom().saturating_sub(1),
+    ));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Selectable"));
+    assert_eq!(app.status_message.as_deref(), Some("copied card text"));
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.active_pane_id, archived_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(archived_tab_id));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(
+        app.dashboard_card_text_selection.as_ref().map(|s| s.target),
+        Some(dashboard_target)
+    );
+    assert!(
+        app.dashboard_card_text_selection
+            .as_ref()
+            .unwrap()
+            .has_selection()
+    );
+
+    app.status_message = None;
+    app.error_message = None;
+    let archived_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::ArchivedTasks,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == archived_id),
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        archived_card.area.x.saturating_add(3),
+        archived_card.area.y.saturating_add(1),
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.active_pane_id, archived_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(archived_tab_id));
+
+    app.error_message = None;
+    let dashboard_control = app
+        .layout
+        .main_content_hits
+        .iter()
+        .find(|hit| {
+            hit.pane_id == dashboard_pane
+                && matches!(
+                    hit.kind,
+                    MainContentHitKind::DashboardAction { selection, .. }
+                        if selection == dashboard_target.selection
+                )
+        })
+        .cloned()
+        .expect("dashboard card control");
+    app.status_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        dashboard_control.area.x,
+        dashboard_control.area.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(
+        app.dashboard_card_text_selection.as_ref().map(|s| s.target),
+        Some(dashboard_target)
+    );
+
+    let archived_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::ArchivedTasks,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == archived_id),
+    );
+    let title_y = archived_card.area.y.saturating_add(1);
+    let start_x = archived_card.area.x.saturating_add(3);
+    let end_x = start_x.saturating_add(9);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        start_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        end_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), end_x, title_y));
+    let archived_target = app.dashboard_card_text_selection.as_ref().unwrap().target;
+    assert_eq!(archived_target.scope, TaskDetailHitScope::ArchivedTasks);
+    assert_eq!(archived_target.pane_id, archived_pane);
+    assert_eq!(
+        archived_target.selection,
+        TaskCardSelection::Recent(archived_id)
+    );
+    let archived_body = app
+        .layout
+        .dashboard_card_text_body_hits
+        .iter()
+        .find(|hit| hit.target == archived_target)
+        .copied()
+        .expect("focused archived card body");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        archived_body.area.right().saturating_sub(1),
+        archived_body.area.bottom().saturating_sub(1),
+    ));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Selectable"));
+    assert_eq!(app.status_message.as_deref(), Some("copied card text"));
+    assert_eq!(app.active_pane_id, archived_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(archived_tab_id));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(
+        app.dashboard_card_text_selection.as_ref().map(|s| s.target),
+        Some(archived_target)
+    );
+    let _ = (app_tx, log_tx);
+}
+
+#[test]
+fn composer_right_click_without_prompt_selection_pastes_despite_other_surface_selection() {
+    let (_temp, root) = temp_root();
+    let run = dashboard_recent_task(&root, "selectable dashboard card", TaskStatus::Completed);
+    let task_id = run.metadata.id;
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.set_side_panel_visible(false);
+    app.recent_tasks = vec![run];
+    app.open_core_tab(MainView::Dashboard);
+    render_to_text(&mut app, 160, 32);
+    let card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id),
+    );
+    let title_y = card.area.y.saturating_add(1);
+    let start_x = card.area.x.saturating_add(3);
+    let end_x = start_x.saturating_add(9);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        start_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        end_x,
+        title_y,
+    ));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), end_x, title_y));
+    assert!(app.dashboard_card_text_selection.is_some());
+
+    app.composer.set_prompt("draft".to_owned());
+    app.composer.cursor = 2;
+    app.focus_pane = FocusPane::Main;
+    app.composer.focus = ComposerFocus::Mode;
+    set_clipboard_text("pasted").unwrap();
+    set_test_clipboard_image(None);
+    render_to_buffer(&mut app, 160, 32);
+    let prompt = rendered_composer_prompt_area(&app);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        prompt.x,
+        prompt.y,
+    ));
+    assert_eq!(app.composer.prompt, "drpastedaft");
+    assert_eq!(app.composer.cursor, "drpasted".len());
+    assert!(app.dashboard_card_text_selection.is_some());
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    take_test_clipboard_text();
+    let _ = (app_tx, log_tx);
+}
+
+#[test]
 fn dashboard_card_ctrl_a_copies_focused_card_visible_text() {
     let (_temp, root) = temp_root();
     let mut run = dashboard_recent_task(&root, "ctrl select all card", TaskStatus::Completed);
@@ -61777,6 +62503,178 @@ fn codex_session_ctrl_a_copy_omits_folded_bodies_and_composer() {
     assert!(copied.contains("visible agent line"), "{copied}");
     assert!(!copied.contains("hidden stdout line"), "{copied}");
     assert!(!copied.contains("Ask Forgra"), "{copied}");
+}
+
+#[test]
+fn codex_session_right_click_copies_focused_and_unfocused_tab_selection() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_startup_tab(&mut app);
+    let long_line = "alpha bravo gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon";
+    let mut first = codex_session_stub("First chat");
+    first.transcript = vec![long_line.to_owned()];
+    let mut second = codex_session_stub("Second chat");
+    second.semantic_transcript = vec![
+        TranscriptEvent::tool_output(
+            Some("item/commandExecution/outputDelta".to_owned()),
+            Some("cargo test".to_owned()),
+            "hidden stdout line\n".to_owned(),
+        ),
+        TranscriptEvent::agent("visible agent line"),
+    ];
+    app.focus_pane = FocusPane::Main;
+    let first_id = app.push_tab(MainTabKind::CodexSession(Box::new(first)));
+    let second_id = app.push_tab(MainTabKind::CodexSession(Box::new(second)));
+    render_to_text(&mut app, 140, 26);
+    app.split_active_pane_right();
+    render_to_text(&mut app, 140, 26);
+    let second_pane = app.active_pane_id;
+    let first_pane = app.pane_tree.pane_for_tab(first_id).unwrap();
+    assert_ne!(first_pane, second_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(second_id));
+
+    app.focus_pane(first_pane);
+    render_to_text(&mut app, 140, 26);
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    assert_eq!(
+        app.codex_session_transcript_selection
+            .as_ref()
+            .map(|s| s.tab_id),
+        Some(first_id)
+    );
+    app.focus_pane(second_pane);
+    render_to_text(&mut app, 140, 26);
+    let first_body = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == first_id)
+        .copied()
+        .expect("unfocused first transcript body");
+    take_test_clipboard_text();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        first_body.area.x,
+        first_body.area.y,
+    ));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some(long_line));
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("copied transcript text")
+    );
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.active_pane_id, second_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(second_id));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(
+        app.codex_session_transcript_selection
+            .as_ref()
+            .map(|s| s.tab_id),
+        Some(first_id)
+    );
+    assert!(
+        app.codex_session_transcript_selection
+            .as_ref()
+            .unwrap()
+            .has_selection()
+    );
+
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    let second_body = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == second_id)
+        .copied()
+        .expect("focused second transcript body");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        second_body.area.x,
+        second_body.area.bottom().saturating_sub(1),
+    ));
+    let copied = take_test_clipboard_text().expect("copied folded transcript");
+    assert!(copied.contains("1 command"), "{copied}");
+    assert!(copied.contains("visible agent line"), "{copied}");
+    assert!(!copied.contains("$ cargo test"), "{copied}");
+    assert!(!copied.contains("hidden stdout line"), "{copied}");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("copied transcript text")
+    );
+    assert_eq!(app.active_pane_id, second_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(second_id));
+    assert_eq!(
+        app.codex_session_transcript_selection
+            .as_ref()
+            .map(|s| s.tab_id),
+        Some(second_id)
+    );
+
+    let old_body = second_body;
+    let hidden_id = app.push_tab(MainTabKind::Core(MainView::Dashboard));
+    render_to_text(&mut app, 140, 26);
+    assert_eq!(app.active_pane_tab_id(), Some(hidden_id));
+    assert!(
+        !app.layout
+            .codex_session_transcript_body_hits
+            .iter()
+            .any(|hit| hit.tab_id == second_id)
+    );
+    app.status_message = None;
+    app.error_message = None;
+    take_test_clipboard_text();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        old_body.area.x,
+        old_body.area.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.active_pane_tab_id(), Some(hidden_id));
+    assert_eq!(
+        app.codex_session_transcript_selection
+            .as_ref()
+            .map(|s| s.tab_id),
+        Some(second_id)
+    );
+}
+
+#[test]
+fn codex_session_right_click_unavailable_history_reports_error_without_focus_change() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_startup_tab(&mut app);
+    let mut session = codex_session_stub("Saved chat");
+    session.transcript = vec!["selected transcript".to_owned()];
+    app.focus_pane = FocusPane::Main;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    render_to_text(&mut app, 100, 24);
+    app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    let selection_before = app.codex_session_transcript_selection.clone();
+    let active_pane = app.active_pane_id;
+    app.codex_session_tab_mut_by_id(tab_id)
+        .unwrap()
+        .history_request = Some((uuid::Uuid::new_v4(), 1));
+    let body = app.layout.codex_session_transcript_body_hits[0];
+    app.status_message = Some("unchanged".to_owned());
+    app.error_message = None;
+    take_test_clipboard_text();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        body.area.x,
+        body.area.y,
+    ));
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("Transcript unavailable for copying")
+    );
+    assert_eq!(app.status_message.as_deref(), Some("unchanged"));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.active_pane_id, active_pane);
+    assert_eq!(app.active_pane_tab_id(), Some(tab_id));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.codex_session_transcript_selection, selection_before);
 }
 
 #[test]

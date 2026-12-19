@@ -1230,6 +1230,10 @@ impl TuiApp {
         };
         let width = display_width(&label) as u16;
         let toggle = Rect::new(area.right() - width, area.y, width, 1);
+        frame.render_widget(
+            Paragraph::new("").style(self.palette.composer_style()),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
         self.layout.composer_toggle = Some(toggle);
         frame.render_widget(
             Paragraph::new(label).style(self.palette.composer_accent_style()),
@@ -1301,7 +1305,10 @@ impl TuiApp {
             self.render_shared_header(frame, header, false);
         } else if !header.is_empty() {
             let line = self.composer_header_line(header, header.y);
-            frame.render_widget(Paragraph::new(line), header);
+            frame.render_widget(
+                Paragraph::new(line).style(self.palette.composer_style()),
+                header,
+            );
         }
         if !preview.is_empty() {
             self.render_composer_workflow_preview(frame, preview);
@@ -1808,10 +1815,16 @@ impl TuiApp {
                 icon_text,
                 Style::default()
                     .fg(self.palette.warning)
+                    .bg(self.palette.composer_bg)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" ", self.palette.composer_style()),
-            Span::styled(notice.label(), Style::default().fg(label_color)),
+            Span::styled(
+                notice.label(),
+                Style::default()
+                    .fg(label_color)
+                    .bg(self.palette.composer_bg),
+            ),
         ])
     }
 

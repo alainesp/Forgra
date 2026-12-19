@@ -26559,6 +26559,73 @@ fn modal_notice_is_right_aligned_clickable_and_stable_when_icon_blinks() {
     for x in first_label_x..first_label_x.saturating_add(notice_label.width() as u16) {
         assert_eq!(second[(x, second_hit.y)].fg, app.palette.warning);
     }
+    for buffer in [&first, &second] {
+        for x in composer.x..composer.right() {
+            assert_eq!(
+                buffer[(x, first_hit.y)].bg,
+                app.palette.composer_bg,
+                "header background at x={x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn expanded_workflow_composer_header_paints_notice_rows_with_composer_bg() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.icon_mode = IconMode::Ascii;
+    app.open_core_tab(MainView::Dashboard);
+    app.set_shared_composer_expanded(true);
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.set_prompt("draft".to_owned());
+    app.confirmation = Some(("Confirm?".to_owned(), ConfirmAction::QuitAfterAbortAllTasks));
+    app.composer.caret_epoch =
+        Instant::now() - COMPOSER_CARET_BLINK_INTERVAL - Duration::from_millis(50);
+
+    let notice_label = "Confirmation waiting";
+    let first = render_to_buffer(&mut app, 90, 24);
+    let first_text = buffer_to_text(&first);
+    let first_hit = app.layout.composer_dialog_notice_hit.expect("notice hit");
+    let composer = app.layout.composer.expect("composer area");
+    assert!(first_text.contains(notice_label), "{first_text}");
+    assert!(
+        !first_text.contains("[!] Confirmation waiting"),
+        "{first_text}"
+    );
+    assert_eq!(buffer_row_text(&first, first_hit.y, first_hit.x, 3), "   ");
+    assert_eq!(first_hit.y, composer.y);
+    for x in composer.x..composer.right() {
+        assert_eq!(
+            first[(x, composer.y)].bg,
+            app.palette.composer_bg,
+            "hidden blink header background at x={x}"
+        );
+    }
+
+    app.composer.caret_epoch = Instant::now();
+    let second = render_to_buffer(&mut app, 90, 24);
+    let second_text = buffer_to_text(&second);
+    let second_hit = app
+        .layout
+        .composer_dialog_notice_hit
+        .expect("notice hit after blink");
+    assert_eq!(first_hit, second_hit);
+    assert!(
+        second_text.contains("[!] Confirmation waiting"),
+        "{second_text}"
+    );
+    assert_eq!(
+        buffer_row_text(&second, second_hit.y, second_hit.x, 3),
+        "[!]"
+    );
+    for x in composer.x..composer.right() {
+        assert_eq!(
+            second[(x, composer.y)].bg,
+            app.palette.composer_bg,
+            "visible blink header background at x={x}"
+        );
+    }
 }
 
 #[test]
@@ -68088,8 +68155,30 @@ fn codex_session_question_with_composer_draft_uses_modal_notice() {
     );
     app.focus_pane = FocusPane::Composer;
     app.composer.set_prompt("draft prompt".to_owned());
+    app.icon_mode = IconMode::Ascii;
+    app.composer.caret_epoch =
+        Instant::now() - COMPOSER_CARET_BLINK_INTERVAL - Duration::from_millis(50);
 
-    render_to_text(&mut app, 100, 24);
+    let hidden = render_to_buffer(&mut app, 100, 24);
+    let hidden_hit = app.layout.composer_dialog_notice_hit.expect("notice hit");
+    let hidden_composer = app.layout.composer.expect("embedded composer area");
+    assert_eq!(hidden_hit.y, hidden_composer.y);
+    assert!(
+        buffer_to_text(&hidden).contains("Question waiting"),
+        "{}",
+        buffer_to_text(&hidden)
+    );
+    assert_eq!(
+        buffer_row_text(&hidden, hidden_hit.y, hidden_hit.x, 3),
+        "   "
+    );
+    for x in hidden_composer.x..hidden_composer.right() {
+        assert_eq!(
+            hidden[(x, hidden_composer.y)].bg,
+            app.palette.composer_bg,
+            "hidden embedded header background at x={x}"
+        );
+    }
 
     assert!(app.current_visible_modal_dialog().is_none());
     assert!(app.layout.user_question_option_hits.is_empty());
@@ -68097,6 +68186,29 @@ fn codex_session_question_with_composer_draft_uses_modal_notice() {
         app.modal_dialog_notice().map(|notice| notice.label()),
         Some("Question waiting".to_owned())
     );
+
+    app.composer.caret_epoch = Instant::now();
+    let visible = render_to_buffer(&mut app, 100, 24);
+    let visible_hit = app
+        .layout
+        .composer_dialog_notice_hit
+        .expect("notice hit after blink");
+    let visible_composer = app
+        .layout
+        .composer
+        .expect("embedded composer area after blink");
+    assert_eq!(hidden_hit, visible_hit);
+    assert_eq!(
+        buffer_row_text(&visible, visible_hit.y, visible_hit.x, 3),
+        "[!]"
+    );
+    for x in visible_composer.x..visible_composer.right() {
+        assert_eq!(
+            visible[(x, visible_composer.y)].bg,
+            app.palette.composer_bg,
+            "visible embedded header background at x={x}"
+        );
+    }
 
     app.reveal_pending_modal_dialogs();
     render_to_text(&mut app, 100, 24);

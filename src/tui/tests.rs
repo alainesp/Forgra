@@ -22491,6 +22491,333 @@ fn visible_codex_running_command_drives_animation_until_terminal() {
 }
 
 #[test]
+fn codex_session_streaming_history_boundary() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut saved = "previous line\n\n".repeat(32) + "Hello";
+    fs::write(&path, encoded_transcript(&TranscriptEvent::agent(&saved))).unwrap();
+    let mut history = super::tasks::indexed_history(&path, &Default::default(), false, None)
+        .unwrap()
+        .unwrap();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    app.focus_pane = FocusPane::Main;
+    let mut chat = codex_session_stub("stream");
+    chat.history = Some((1, history.clone()));
+    let buffer = chat.output_buffer.clone();
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.activate_tab_by_id(id);
+    let _guard = super::guarded_fs::forbid_io();
+    let frame = |app: &mut TuiApp| {
+        let text = render_to_buffer(app, 100, 16);
+        // Compare styled content without the independently animated tab spinner.
+        let area = app.layout.main_content.unwrap();
+        let mut content = Buffer::empty(area);
+        for position in area.positions() {
+            content[position] = text[position].clone();
+        }
+        let tab = codex_session_tab_ref(app, id);
+        let body = tab.render_cache.as_ref().unwrap().body.clone();
+        (content, tab.scroll, body)
+    };
+    let (first, initial, _) = frame(&mut app);
+    assert!(initial > 0, "{first:?}");
+    let width = app.layout.codex_session_transcript_body_hits[0].area.width;
+    let edge = format!("\n\n{}", "x".repeat(usize::from(width)));
+    let deltas = [
+        " world",
+        " con",
+        "tin",
+        "uous",
+        " **bo",
+        "ld**",
+        &edge,
+        "y",
+        "\n\nparagraph",
+    ];
+    let mut previous = initial;
+    for (index, delta) in deltas.into_iter().enumerate() {
+        if delta == "\n\nparagraph" {
+            app.scroll_codex_session_by_id(id, -6);
+            let screen = render_to_buffer(&mut app, 100, 16);
+            let (x, y) = text_position(&screen, "previous line").unwrap();
+            assert!(app.handle_codex_session_transcript_mouse_down(x, y));
+            assert!(app.handle_codex_session_transcript_mouse_drag(x + 5, y));
+            app.finish_codex_session_transcript_selection_drag();
+            previous = codex_session_tab_ref(&app, id).scroll;
+        }
+        let selection = |app: &TuiApp| {
+            app.codex_session_transcript_selection
+                .as_ref()
+                .map(|s| s.range())
+        };
+        let before = selection(&app);
+        push_codex_session_semantic_event(&buffer, 1, TranscriptEvent::agent(delta));
+        app.drain_codex_session_output_buffer(id);
+        let request = uuid::Uuid::new_v4();
+        let boundary = index as u64 + 2;
+        let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+        tab.pending_history = Some((boundary, tab.semantic_transcript_version));
+        tab.history_request = Some((request, tab.semantic_transcript_version));
+        let (live, scroll, cold) = frame(&mut app);
+        let (warm, _, cached) = frame(&mut app);
+        assert!(std::sync::Arc::ptr_eq(&cold, &cached));
+        assert_eq!(live, warm);
+        if index < 6 {
+            let text = buffer_area_text(&live, live.area);
+            assert!(text.contains("Hello world"), "{text}");
+            if index >= 3 {
+                assert!(text.contains("Hello world continuous"), "{text}");
+            }
+            assert_eq!(scroll, initial);
+        } else if delta == "y" {
+            assert_eq!(scroll, previous + 1);
+        } else if before.is_some() {
+            assert_eq!(scroll, previous);
+            assert_eq!(selection(&app), before);
+        }
+        previous = scroll;
+        saved.push_str(delta);
+        history.events[0] = TranscriptEvent::agent(&saved);
+        app.publish_chat_history(request, id, Ok((boundary, history.clone())));
+        let (published, after, _) = frame(&mut app);
+        assert_eq!(live, published);
+        assert_eq!(scroll, after);
+        assert_eq!(selection(&app), before);
+    }
+}
+
+#[test]
+fn codex_session_streaming_persisted_tool_boundary() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut writer = BatchedTranscriptWriter::new(fs::File::create(&path).unwrap());
+    let history = || {
+        super::tasks::indexed_history(&path, &Default::default(), false, None)
+            .unwrap()
+            .unwrap()
+    };
+    let saved = TranscriptEvent::agent("previous line\n\n".repeat(32) + "Before");
+    writer
+        .write_all(encoded_transcript(&saved).as_bytes())
+        .unwrap();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut chat = codex_session_stub("stream");
+    chat.history = Some((writer.boundary().unwrap(), history()));
+    let request = uuid::Uuid::new_v4();
+    chat.history_request = Some((request, 0));
+    let buffer = chat.output_buffer.clone();
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.activate_tab_by_id(id);
+    app.runtime_tx = Some(mpsc::unbounded_channel().0);
+    for event in [
+        TranscriptEvent::tool_call(
+            "item/started",
+            Some("read_file".into()),
+            serde_json::Value::Null,
+            "data",
+        ),
+        TranscriptEvent::agent("After"),
+    ] {
+        writer
+            .write_all(encoded_transcript(&event).as_bytes())
+            .unwrap();
+        push_persisted_event(&writer, &buffer, 1, event);
+        let _guard = super::guarded_fs::forbid_io();
+        app.drain_codex_session_output_buffer(id);
+    }
+    let published = (writer.boundary().unwrap(), history());
+    let _guard = super::guarded_fs::forbid_io();
+    let frame = |app: &mut TuiApp| {
+        let screen = render_to_buffer(app, 100, 16);
+        let mut area = app.layout.main_content.unwrap();
+        // Exclude the animated tab title.
+        area.y += 2;
+        area.height -= 2;
+        let text = buffer_area_text(&screen, area);
+        (text, codex_session_tab_ref(app, id).scroll)
+    };
+    let live = frame(&mut app);
+    assert!(
+        live.0.contains("After") && !live.0.contains("BeforeAfter"),
+        "{}",
+        live.0
+    );
+    assert_eq!(live, frame(&mut app));
+    app.publish_chat_history(request, id, Ok(published));
+    assert!(codex_session_tab_ref(&app, id).pending_history.is_none());
+    assert_eq!(live, frame(&mut app));
+}
+
+#[test]
+fn codex_session_streaming_after_folded_update() {
+    check_streaming_tool_update(false, true);
+}
+
+#[test]
+fn codex_session_streaming_expanded_snapshot() {
+    check_streaming_tool_update(true, true);
+    check_streaming_tool_update(true, false);
+}
+
+fn check_streaming_tool_update(expanded: bool, with_assistant: bool) {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let mut writer = BatchedTranscriptWriter::new(fs::File::create(&path).unwrap());
+    let tool = |id: &str, body: &str| {
+        TranscriptEvent::tool_output(Some("acp/tool".into()), Some("read_file".into()), body)
+            .with_item_id(Some(id.into()))
+            .with_status(Some("completed".into()))
+    };
+    let mut folds = TranscriptFoldState::default();
+    let mut saved = vec![tool("first", "original")];
+    if with_assistant {
+        saved.push(TranscriptEvent::agent("Before"));
+    }
+    if expanded {
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+    } else {
+        saved.push(tool("first", "updated"));
+    }
+    for event in saved {
+        writer
+            .write_all(encoded_transcript(&event).as_bytes())
+            .unwrap();
+    }
+    let history = || {
+        super::tasks::indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap()
+    };
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    let mut chat = codex_session_stub("stream");
+    chat.history = Some((writer.boundary().unwrap(), history()));
+    let request = uuid::Uuid::new_v4();
+    chat.history_request = Some((request, 0));
+    let buffer = chat.output_buffer.clone();
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.activate_tab_by_id(id);
+    app.transcript_fold_states.insert(id, folds.clone());
+    app.runtime_tx = Some(mpsc::unbounded_channel().0);
+    let update = if expanded { "first" } else { "second" };
+    for event in [tool(update, "updated"), TranscriptEvent::agent("After")] {
+        writer
+            .write_all(encoded_transcript(&event).as_bytes())
+            .unwrap();
+        push_persisted_event(&writer, &buffer, 1, event);
+        let _guard = super::guarded_fs::forbid_io();
+        app.drain_codex_session_output_buffer(id);
+    }
+    let published = (writer.boundary().unwrap(), history());
+    let _guard = super::guarded_fs::forbid_io();
+    let frame = |app: &mut TuiApp| {
+        let screen = render_to_buffer(app, 120, 24);
+        let mut area = app.layout.main_content.unwrap();
+        area.y += 2;
+        area.height -= 2;
+        buffer_area_text(&screen, area)
+    };
+    let live = frame(&mut app);
+    assert_eq!(live.contains("updated"), expanded, "{live}");
+    assert!(live.contains("After"), "{live}");
+    assert_eq!(
+        live.contains("BeforeAfter"),
+        expanded && with_assistant,
+        "{live}"
+    );
+    assert_eq!(live, frame(&mut app));
+    app.publish_chat_history(request, id, Ok(published));
+    assert_eq!(live, frame(&mut app));
+}
+
+#[test]
+fn codex_session_streaming_select_all_copy() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    fs::write(&path, encoded_transcript(&TranscriptEvent::agent("Hello"))).unwrap();
+    let history = super::tasks::indexed_history(&path, &Default::default(), false, None)
+        .unwrap()
+        .unwrap();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    let mut chat = codex_session_stub("stream");
+    chat.history = Some((fs::metadata(&path).unwrap().len(), history));
+    chat.markdown_log_path = path;
+    chat.semantic_transcript = vec![TranscriptEvent::agent(" world")];
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "stream".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    record.id = chat.session_id;
+    app.interactive_sessions.push(record);
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.activate_tab_by_id(id);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_text(&mut app, 120, 24);
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.copy_codex_session_transcript_selection(id);
+    assert!(app.pending_transcript_copy.is_some());
+    let TuiMessage::TranscriptCopy(_, _, result) = rx.blocking_recv().unwrap() else {
+        panic!()
+    };
+    assert!(result.unwrap().contains("Hello world"));
+}
+
+#[test]
+fn codex_session_streaming_plan_revisions_preserve_tool_offsets() {
+    let (_temp, root) = temp_root();
+    let plan = |revision: &str, body: &str| {
+        TranscriptEvent::tool_output(Some(PLAN_STREAM.into()), None, body)
+            .with_item_id(Some("turn".into()))
+            .with_status(Some(revision.into()))
+    };
+    let path = root.join("transcript.md");
+    fs::write(&path, encoded_transcript(&plan("1", "First"))).unwrap();
+    let history = super::tasks::indexed_history(&path, &Default::default(), false, None)
+        .unwrap()
+        .unwrap();
+    for revision in ["1", "2"] {
+        let mut app = test_app(root.clone());
+        clear_startup_tab(&mut app);
+        let mut chat = codex_session_stub("plan");
+        chat.history = Some((100, history.clone()));
+        chat.semantic_transcript = vec![
+            plan(revision, " step"),
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("read_file".into()), "data")
+                .with_item_id(Some("read".into()))
+                .with_status(Some("completed".into())),
+            TranscriptEvent::agent("After tool"),
+        ];
+        let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+        app.activate_tab_by_id(id);
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 24);
+        assert!(
+            text.contains("step") && text.contains("After tool"),
+            "{text}"
+        );
+        assert_eq!(text.contains("First step"), revision == "1", "{text}");
+        let cache = codex_session_tab_ref(&app, id)
+            .render_cache
+            .as_ref()
+            .unwrap();
+        assert_eq!(cache.header_lines[0].1, FoldId::Group(101));
+    }
+}
+
+#[test]
 fn codex_session_semantic_render_cache_reuses_and_invalidates() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);

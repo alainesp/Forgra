@@ -1548,6 +1548,8 @@ impl TuiApp {
     }
 
     pub(super) fn drain_codex_session_output_buffer(&mut self, tab_id: u64) {
+        use crate::artifacts::TranscriptEvent;
+
         let Some(buffer) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
             MainTabKind::CodexSession(tab) => Some(tab.output_buffer.clone()),
             _ => None,
@@ -1556,6 +1558,16 @@ impl TuiApp {
         };
         for batch in drain_codex_session_output(&buffer).batches {
             let persisted = batch.boundary.filter(|_| self.runtime_tx.is_some());
+            let folds = self
+                .transcript_fold_states
+                .get(&tab_id)
+                .filter(|_| {
+                    batch
+                        .semantic_events
+                        .iter()
+                        .any(|e| acp_snapshot_id(e).is_some())
+                })
+                .cloned();
             let mut refresh_history = false;
             let mut clear_transcript_selection = false;
             {
@@ -1572,12 +1584,50 @@ impl TuiApp {
                     clear_transcript_selection |= codex_session_retention_marker(tab) != before;
                 }
                 tab.turn_body_bytes += batch.semantic_body_bytes;
-                for event in batch.semantic_events {
+                for mut event in batch.semantic_events {
                     if persisted.is_some() && !transcript_message(&event) {
-                        // The durable record is the only copy of tool details.
-                        tab.semantic_transcript_version =
-                            tab.semantic_transcript_version.wrapping_add(1);
-                        continue;
+                        // Cumulative ACP snapshots replace the saved call's
+                        // details, so an expanded call needs the new body.
+                        let expanded_snapshot = if let (Some(id), Some(folds), Some((_, history))) =
+                            (acp_snapshot_id(&event), &folds, &tab.history)
+                        {
+                            history.events.iter().zip(&history.event_offsets).any(
+                                |(saved, &offset)| {
+                                    saved.item_id() == Some(id)
+                                        && folds.is_expanded(FoldId::Call(offset))
+                                },
+                            )
+                        } else {
+                            false
+                        };
+                        // A folded update can leave an earlier assistant message
+                        // as the last visible block. Keep new tools after it.
+                        if !expanded_snapshot
+                            && tab.semantic_transcript.is_empty()
+                            && !tab.history.as_ref().is_some_and(|(_, history)| {
+                                history
+                                    .events
+                                    .iter()
+                                    .rfind(|event| transcript_message(event))
+                                    .is_some_and(tasks::streamed_message)
+                            })
+                        {
+                            tab.semantic_transcript_version =
+                                tab.semantic_transcript_version.wrapping_add(1);
+                            continue;
+                        }
+                        if !expanded_snapshot {
+                            *event.body_mut() = String::new();
+                        }
+                        if let TranscriptEvent::ToolCall { params, .. } = &mut event {
+                            *params = Value::Null;
+                        }
+                        if let Some(command) = event.command()
+                            && command.len() > 4096
+                        {
+                            let prefix = command[..command.floor_char_boundary(4096)].to_owned();
+                            event = event.with_command(Some(prefix));
+                        }
                     }
                     let before = codex_session_retention_marker(tab);
                     append_codex_session_semantic_event(tab, event);
@@ -2223,10 +2273,11 @@ impl TuiApp {
                     };
                     let marker =
                         usize::from(overflow.dropped_events > 0 || overflow.dropped_bytes > 0);
-                    source.event_offsets.extend((0..live.len()).map(|i| {
+                    let absorbed = join_streamed_message(&mut source.events, &live);
+                    source.event_offsets.extend((absorbed..live.len()).map(|i| {
                         boundary as usize + overflow.dropped_events + i.saturating_sub(marker)
                     }));
-                    source.events.extend(live);
+                    source.events.extend(live.into_iter().skip(absorbed));
                     tasks::copy_history(&source, &folds, record.harness)
                 })()
                 .map_err(|e| format!("{e:#}"));
@@ -4815,6 +4866,17 @@ fn codex_session_retention_marker(tab: &CodexSessionTab) -> (usize, usize, Seman
     )
 }
 
+fn acp_snapshot_id(event: &crate::artifacts::TranscriptEvent) -> Option<&str> {
+    match event {
+        crate::artifacts::TranscriptEvent::ToolOutput {
+            method: Some(method),
+            item_id,
+            ..
+        } if method == "acp/tool" => item_id.as_deref(),
+        _ => None,
+    }
+}
+
 pub(super) fn append_codex_session_semantic_event(
     tab: &mut CodexSessionTab,
     event: crate::artifacts::TranscriptEvent,
@@ -5106,6 +5168,22 @@ pub(super) fn conversation_events(
     projected
 }
 
+// Join before projection turns distinct Plan revisions into agent text.
+// Return the number of live events absorbed so later offsets stay unchanged.
+fn join_streamed_message(
+    saved: &mut [crate::artifacts::TranscriptEvent],
+    live: &[crate::artifacts::TranscriptEvent],
+) -> usize {
+    if let (Some(last), Some(first)) = (saved.last_mut(), live.first())
+        && tasks::streamed_message(first)
+        && last.coalesces_with(first)
+    {
+        last.push_body(first.body());
+        return 1;
+    }
+    0
+}
+
 fn codex_session_transcript_text(
     tab: &CodexSessionTab,
     fold_state: &TranscriptFoldState,
@@ -5154,16 +5232,17 @@ fn codex_session_transcript_text(
         };
     }
     let overflow = tab.semantic_overflow;
-    let joined;
+    let mut joined;
+    let mut absorbed = 0;
     let events = if let Some((_, history)) = &tab.history {
         if tab.semantic_transcript.is_empty() || !fold_state.at_tail(&history.page_counts) {
             &history.events
         } else {
-            joined = [
-                history.events.as_slice(),
-                tab.semantic_transcript.as_slice(),
-            ]
-            .concat();
+            let live = &tab.semantic_transcript;
+            joined = Vec::with_capacity(history.events.len() + live.len());
+            joined.extend_from_slice(&history.events);
+            absorbed = join_streamed_message(&mut joined, live);
+            joined.extend_from_slice(&live[absorbed..]);
             &joined
         }
     } else {
@@ -5185,7 +5264,9 @@ fn codex_session_transcript_text(
                 if let Some(offset) = history.event_offsets.get(i) {
                     return *offset;
                 }
-                (*boundary as usize, i - history.events.len())
+                // The merged message keeps its saved offset. Later events
+                // still use their original index in the live buffer.
+                (*boundary as usize, i - history.events.len() + absorbed)
             } else {
                 (0, i)
             };

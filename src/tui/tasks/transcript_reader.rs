@@ -573,7 +573,7 @@ fn parameter_ranges(header: &str, start: u64) -> Vec<std::ops::Range<u64>> {
     ranges
 }
 
-fn streamed_message(event: &TranscriptEvent) -> bool {
+pub(in crate::tui) fn streamed_message(event: &TranscriptEvent) -> bool {
     matches!(event, TranscriptEvent::Agent { .. })
         || matches!(event, TranscriptEvent::ToolOutput { method: Some(method), .. }
             if method == codex_session::PLAN_STREAM)

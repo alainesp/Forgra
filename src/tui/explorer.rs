@@ -1,3 +1,5 @@
+mod icons;
+
 use super::*;
 use crate::path_containment::ContainmentRoots;
 
@@ -194,14 +196,21 @@ impl TuiApp {
             .iter()
             .map(|row| {
                 let marker = explorer_marker(row, self.icon_mode);
-                let icon = file_icon(row, self.icon_mode);
+                let icon = icons::span(
+                    row,
+                    &self.explorer.root,
+                    self.icon_mode,
+                    &self.theme_id,
+                    self.palette,
+                );
                 let suffix = if row.is_dir { "/" } else { "" };
                 let indent = "  ".repeat(row.depth);
                 let status = explorer_row_status(self.git_base_dir(), row, &self.git_status);
-                ListItem::new(Line::from(format!(
-                    "{indent}{marker}{icon} {}{suffix}",
-                    row.name
-                )))
+                ListItem::new(Line::from(vec![
+                    Span::raw(format!("{indent}{marker}")),
+                    icon,
+                    Span::raw(format!("{}{suffix}", row.name)),
+                ]))
                 .style(git_status_style(status, self.palette))
             })
             .collect::<Vec<_>>();
@@ -683,69 +692,6 @@ pub(super) fn tree_expansion_marker(is_dir: bool, expanded: bool, mode: IconMode
         (IconMode::Nerd | IconMode::Unicode, false) => "▸ ",
         (IconMode::Ascii, true) => "- ",
         (IconMode::Ascii, false) => "+ ",
-    }
-}
-
-pub(super) fn file_icon(row: &ExplorerRow, mode: IconMode) -> &'static str {
-    match mode {
-        IconMode::Ascii => {
-            if row.is_dir {
-                "[D]"
-            } else {
-                "[F]"
-            }
-        }
-        IconMode::Unicode => unicode_file_icon(row),
-        IconMode::Nerd => nerd_file_icon(row),
-    }
-}
-
-pub(super) fn unicode_file_icon(row: &ExplorerRow) -> &'static str {
-    if row.is_dir {
-        return "📁";
-    }
-    match row.name.as_str() {
-        "Cargo.toml" | "Cargo.lock" => "⚙",
-        "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" => "⬢",
-        ".env" | ".env.example" => "●",
-        _ => match row.path.extension().unwrap_or_default() {
-            "rs" => "R",
-            "md" | "markdown" => "◆",
-            "json" | "toml" | "yaml" | "yml" => "▣",
-            "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => "◇",
-            "css" | "scss" | "sass" => "▥",
-            "html" | "htm" => "⌂",
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "◩",
-            "lock" => "🔒",
-            _ => "□",
-        },
-    }
-}
-
-pub(super) fn nerd_file_icon(row: &ExplorerRow) -> &'static str {
-    if row.is_dir {
-        return "";
-    }
-    match row.name.as_str() {
-        "Cargo.toml" | "Cargo.lock" => "",
-        "README.md" | "README" => "󰂺",
-        "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" => "",
-        ".env" | ".env.example" => "",
-        ".gitignore" | ".gitattributes" => "",
-        _ => match row.path.extension().unwrap_or_default() {
-            "rs" => "",
-            "md" | "markdown" => "󰍔",
-            "json" => "",
-            "toml" | "yaml" | "yml" => "",
-            "js" | "mjs" | "cjs" => "",
-            "ts" => "",
-            "tsx" | "jsx" => "",
-            "css" | "scss" | "sass" => "",
-            "html" | "htm" => "",
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "",
-            "lock" => "",
-            _ => "",
-        },
     }
 }
 

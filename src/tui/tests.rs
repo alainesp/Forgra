@@ -59445,7 +59445,7 @@ fn side_panel_startup_and_resize_use_saved_width_and_ignore_saved_visibility() {
                 assert_eq!(app.layout.side_panel.is_some(), visible);
                 assert_eq!(app.active_side_panel, SidePanel::Git);
                 assert_eq!(
-                    activity_rail_item_has_selection_bg(&app, &buffer, ActivityRailItem::Git),
+                    activity_rail_item_is_active(&app, &buffer, ActivityRailItem::Git),
                     visible
                 );
                 if visible {
@@ -59544,7 +59544,7 @@ fn side_panel_pending_reveal_waits_for_physical_minimum() {
     let buffer = render_to_buffer(&mut app, 38, 24);
     assert!(app.layout.side_panel.is_none());
     assert_ne!(app.focus_pane, FocusPane::Side);
-    assert!(!activity_rail_item_has_selection_bg(
+    assert!(!activity_rail_item_is_active(
         &app,
         &buffer,
         ActivityRailItem::Git
@@ -68832,6 +68832,57 @@ fn workspace_state_persists_only_durable_tabs_and_pruned_panes() {
 }
 
 #[test]
+fn activity_rail_icons_fit_compact_widths_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.reveal_side_panel(SidePanel::Git);
+    for palette in [app.palette, ThemePalette::high_contrast()] {
+        app.palette = palette;
+        for (mode, marker, icons) in [
+            (IconMode::Ascii, "|", ["E", "G", "B", "A", "C", "S"]),
+            (IconMode::Unicode, "▎", ["◫", "⑂", "≡", "▤", "◔", "⚙︎"]),
+            (IconMode::Nerd, "▎", ["", "", "", "", "", ""]),
+        ] {
+            app.icon_mode = mode;
+            for width in 1..=3 {
+                let mut terminal = Terminal::new(TestBackend::new(width, 7)).unwrap();
+                let _guard = super::guarded_fs::forbid_io();
+                for _ in 0..2 {
+                    let frame = terminal
+                        .draw(|f| app.render_activity_rail(f, f.area()))
+                        .unwrap();
+                    for (y, icon) in icons.iter().enumerate() {
+                        assert_eq!(super::display_width(icon), 1);
+                        let active = y == 1;
+                        let fg = if active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        };
+                        for x in 0..width {
+                            let cell = &frame.buffer[(x, y as u16)];
+                            let expected = if x == u16::from(width > 1) {
+                                *icon
+                            } else if x == 0 && active {
+                                marker
+                            } else {
+                                " "
+                            };
+                            assert_eq!(cell.symbol(), expected);
+                            assert_eq!(cell.bg, Color::Reset);
+                            assert!(cell.modifier.is_empty());
+                            if expected != " " {
+                                assert_eq!(cell.fg, fg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn activity_rail_slots_preserve_compact_placement() {
     assert_eq!(activity_rail_slots(0), []);
     assert_eq!(activity_rail_slots(1), [(0, ActivityRailItem::Explorer)]);
@@ -68908,29 +68959,16 @@ fn activity_rail_settings_click_opens_settings_tab() {
     assert_eq!(app.active_side_panel, SidePanel::Git);
 
     let buffer = render_to_buffer(&mut app, 100, 20);
-    let rail = app.layout.activity_rail.unwrap();
-    let icon_bg = |app: &TuiApp, item| {
-        let y = app
-            .layout
-            .activity_rail_hits
-            .iter()
-            .find(|hit| hit.item == item)
-            .unwrap()
-            .y;
-        buffer[(rail.x.saturating_add(1), y)].bg
-    };
-    assert_eq!(
-        icon_bg(&app, ActivityRailItem::Settings),
-        app.palette.selection_bg
-    );
-    assert_ne!(
-        icon_bg(&app, ActivityRailItem::Explorer),
-        app.palette.selection_bg
-    );
-    assert_ne!(
-        icon_bg(&app, ActivityRailItem::Git),
-        app.palette.selection_bg
-    );
+    for item in [
+        ActivityRailItem::Settings,
+        ActivityRailItem::Explorer,
+        ActivityRailItem::Git,
+    ] {
+        assert_eq!(
+            activity_rail_item_is_active(&app, &buffer, item),
+            item == ActivityRailItem::Settings
+        );
+    }
 }
 
 #[test]
@@ -68966,8 +69004,8 @@ fn activity_rail_click_opens_and_highlights_main_view() {
         assert_eq!(app.active_side_panel, SidePanel::Git);
 
         let buffer = render_to_buffer(&mut app, 100, 20);
-        assert!(activity_rail_item_has_selection_bg(&app, &buffer, item));
-        assert!(!activity_rail_item_has_selection_bg(
+        assert!(activity_rail_item_is_active(&app, &buffer, item));
+        assert!(!activity_rail_item_is_active(
             &app,
             &buffer,
             ActivityRailItem::Settings
@@ -69019,12 +69057,12 @@ fn activity_rail_same_panel_click_hides_with_main_focus_highlight() {
     app.focus_pane = FocusPane::Main;
 
     let buffer = render_to_buffer(&mut app, 100, 20);
-    assert!(activity_rail_item_has_selection_bg(
+    assert!(activity_rail_item_is_active(
         &app,
         &buffer,
         ActivityRailItem::Settings
     ));
-    assert!(!activity_rail_item_has_selection_bg(
+    assert!(!activity_rail_item_is_active(
         &app,
         &buffer,
         ActivityRailItem::Git
@@ -69078,8 +69116,8 @@ fn activity_rail_side_panel_clicks_from_settings_keep_main_tab() {
         ));
 
         let buffer = render_to_buffer(&mut app, 100, 20);
-        assert!(activity_rail_item_has_selection_bg(&app, &buffer, item));
-        assert!(!activity_rail_item_has_selection_bg(
+        assert!(activity_rail_item_is_active(&app, &buffer, item));
+        assert!(!activity_rail_item_is_active(
             &app,
             &buffer,
             ActivityRailItem::Settings
@@ -69108,7 +69146,7 @@ fn activity_rail_settings_highlight_returns_with_main_focus() {
     ));
     assert_eq!(app.focus_pane, FocusPane::Side);
     let buffer = render_to_buffer(&mut app, 100, 20);
-    assert!(activity_rail_item_has_selection_bg(
+    assert!(activity_rail_item_is_active(
         &app,
         &buffer,
         ActivityRailItem::Git
@@ -69127,12 +69165,12 @@ fn activity_rail_settings_highlight_returns_with_main_focus() {
         Some(MainTabKind::Core(MainView::Settings))
     ));
     let buffer = render_to_buffer(&mut app, 100, 20);
-    assert!(activity_rail_item_has_selection_bg(
+    assert!(activity_rail_item_is_active(
         &app,
         &buffer,
         ActivityRailItem::Settings
     ));
-    assert!(!activity_rail_item_has_selection_bg(
+    assert!(!activity_rail_item_is_active(
         &app,
         &buffer,
         ActivityRailItem::Git
@@ -73075,11 +73113,7 @@ fn assert_button_focused(buffer: &Buffer, app: &TuiApp, area: Rect) {
     assert!(cell.modifier.contains(Modifier::BOLD));
 }
 
-fn activity_rail_item_has_selection_bg(
-    app: &TuiApp,
-    buffer: &Buffer,
-    item: ActivityRailItem,
-) -> bool {
+fn activity_rail_item_is_active(app: &TuiApp, buffer: &Buffer, item: ActivityRailItem) -> bool {
     let rail = app.layout.activity_rail.expect("activity rail");
     let y = app
         .layout
@@ -73088,8 +73122,20 @@ fn activity_rail_item_has_selection_bg(
         .find(|hit| hit.item == item)
         .expect("activity rail hit")
         .y;
-    (rail.x..rail.x.saturating_add(rail.width))
-        .any(|x| buffer[(x, y)].bg == app.palette.selection_bg)
+    let indicator = &buffer[(rail.x, y)];
+    let icon = &buffer[(rail.x + 1, y)];
+    if indicator.symbol() == " " {
+        assert_eq!(icon.fg, app.palette.muted);
+        return false;
+    }
+    let marker = match app.icon_mode {
+        IconMode::Ascii => "|",
+        _ => "▎",
+    };
+    assert_eq!(indicator.symbol(), marker);
+    assert_eq!(indicator.fg, app.palette.accent);
+    assert_eq!(icon.fg, app.palette.accent);
+    true
 }
 
 fn click_activity_rail_item(app: &mut TuiApp, item: ActivityRailItem) {
@@ -75884,6 +75930,7 @@ fn interactive_proposal_acp_interview_keeps_questions_and_masks_only_sensitive_a
                     question,
                     kind,
                     options: options.to_vec(),
+                    restored_indices: Vec::new(),
                     answer_sender,
                 },
             );

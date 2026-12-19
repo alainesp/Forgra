@@ -43,33 +43,33 @@ impl ActivityRailItem {
         match self {
             Self::Explorer => ActivityRailIcons {
                 ascii: "E",
-                unicode: "📁",
-                nerd: "",
+                unicode: "◫",
+                nerd: "",
             },
             Self::Git => ActivityRailIcons {
                 ascii: "G",
-                unicode: "⌁",
-                nerd: "",
+                unicode: "⑂",
+                nerd: "",
             },
             Self::Backlog => ActivityRailIcons {
                 ascii: "B",
-                unicode: "▣",
-                nerd: "",
+                unicode: "≡",
+                nerd: "",
             },
             Self::ArchivedTasks => ActivityRailIcons {
                 ascii: "A",
                 unicode: "▤",
-                nerd: "",
+                nerd: "",
             },
             Self::Charts => ActivityRailIcons {
                 ascii: "C",
-                unicode: "▁▃▆",
-                nerd: "",
+                unicode: "◔",
+                nerd: "",
             },
             Self::Settings => ActivityRailIcons {
                 ascii: "S",
                 unicode: "⚙︎",
-                nerd: "",
+                nerd: "",
             },
         }
     }

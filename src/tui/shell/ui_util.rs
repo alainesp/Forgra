@@ -20,23 +20,12 @@ pub(in crate::tui) fn alternate_pane_axis(axis: PaneAxis) -> PaneAxis {
     }
 }
 
-pub(in crate::tui) fn align_activity_rail_icon(item: ActivityRailItem, icon: &str) -> String {
-    let width = display_width(icon);
-    let rail_width = usize::from(ACTIVITY_RAIL_WIDTH);
-    if width >= rail_width {
+pub(in crate::tui) fn align_activity_rail_icon(icon: &str, indicator: &str, width: u16) -> String {
+    let padding = usize::from(width).saturating_sub(display_width(icon));
+    if padding == 0 {
         return icon.to_owned();
     }
-    let remaining = rail_width - width;
-    let left = match item {
-        ActivityRailItem::Explorer => remaining.saturating_sub(1),
-        ActivityRailItem::Git
-        | ActivityRailItem::Backlog
-        | ActivityRailItem::ArchivedTasks
-        | ActivityRailItem::Charts => remaining / 2,
-        ActivityRailItem::Settings => 0,
-    };
-    let right = remaining - left;
-    format!("{}{}{}", " ".repeat(left), icon, " ".repeat(right))
+    format!("{indicator}{icon}{}", " ".repeat(padding - 1))
 }
 
 pub(in crate::tui) fn point_in_rect(x: u16, y: u16, rect: Rect) -> bool {

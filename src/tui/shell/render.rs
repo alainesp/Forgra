@@ -943,7 +943,7 @@ impl TuiApp {
 
         let mut lines = vec![Line::from(""); area.height as usize];
         for (offset, item) in activity_rail_slots(area.height) {
-            lines[offset as usize] = self.activity_rail_line(item);
+            lines[offset as usize] = self.activity_rail_line(item, area.width);
             self.layout.activity_rail_hits.push(ActivityRailHit {
                 item,
                 y: area.y.saturating_add(offset),
@@ -956,7 +956,7 @@ impl TuiApp {
         );
     }
 
-    pub(in crate::tui) fn activity_rail_line(&self, item: ActivityRailItem) -> Line<'static> {
+    fn activity_rail_line(&self, item: ActivityRailItem, width: u16) -> Line<'static> {
         let active_core_view = self.active_core_view();
         let active_main_view = active_core_view.filter(|view| {
             matches!(
@@ -975,13 +975,21 @@ impl TuiApp {
         } else {
             side_panel_active
         };
-        let style = if active {
-            self.palette.selection_style()
+        let indicator = match (active, self.icon_mode) {
+            (false, _) => " ",
+            (true, IconMode::Ascii) => "|",
+            (true, _) => "▎",
+        };
+        let foreground = if active {
+            self.palette.accent
         } else {
-            self.palette.muted_style()
+            self.palette.muted
         };
         let icon = activity_icon(item, self.icon_mode);
-        Line::from(Span::styled(align_activity_rail_icon(item, icon), style))
+        Line::from(Span::styled(
+            align_activity_rail_icon(icon, indicator, width),
+            Style::default().fg(foreground),
+        ))
     }
 
     pub(in crate::tui) fn active_core_view(&self) -> Option<MainView> {

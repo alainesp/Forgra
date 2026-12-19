@@ -23,7 +23,9 @@ Invalid or non-durable saved tabs are pruned. Unreferenced valid tabs attach to 
 
 ### Responsive side panel
 
-The three-column activity rail stays visible. At startup and on resize, Forgra shows Explorer, Git, or Backlog when fewer than five panes are open and 80 columns remain for the workspace after the rail, saved panel width, and one-column divider. The default 32-column panel appears at 116 columns and hides below 116. A 42-column panel needs 126 columns.
+The three-column activity rail stays visible. Centered icons use regular weight on the normal background. The active icon and its left bar (| in ASCII mode) use the theme accent. Other icons are muted. A focused side panel takes precedence over Archived Tasks, Charts, or Settings. When Dashboard has focus, the visible side panel stays marked. At two columns the trailing space disappears, and at one column only the icon remains.
+
+At startup and on resize, Forgra shows Explorer, Git, or Backlog when fewer than five panes are open and 80 columns remain for the workspace after the rail, saved panel width, and one-column divider. The default 32-column panel appears at 116 columns and hides below 116. A 42-column panel needs 126 columns.
 
 Ctrl+B toggles the panel. Ctrl+E, Ctrl+G, activity rail clicks, and opening Backlog also override automatic visibility until the terminal crosses the cutoff in either direction or Forgra restarts. Below 39 columns, a reveal waits until the panel fits. Dragging the divider saves a width of 20 to 56 columns and keeps the panel open even if the workspace shrinks below 80 columns. The new width sets the next cutoff.
 

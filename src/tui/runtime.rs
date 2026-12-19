@@ -18,6 +18,7 @@ impl TuiApp {
             || self.dashboard_composer_busy()
             || self.explanations.values().any(explain::Panel::loading)
             || self.has_running_dashboard_animation()
+            || (self.dashboard_empty_wordmark_animating && self.dashboard_pane_visible())
         {
             merge_deadline(
                 &mut deadline,

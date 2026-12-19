@@ -3,6 +3,8 @@ use crate::acp::live_usage::{InvocationKey, LiveUsage};
 use crate::task_delivery::DeliveryChannel;
 use crate::tui::queue_status::queue_blocker_warning;
 
+pub(super) mod empty_state;
+
 const DASHBOARD_CARD_BORDER_HEIGHT: u16 = 2;
 const DASHBOARD_CARD_STATIC_LINES: usize = 4;
 const DASHBOARD_CARD_GAP: u16 = 2;
@@ -768,6 +770,9 @@ impl TuiApp {
         title: &'static str,
     ) {
         let scope = hit.scope;
+        if scope == TaskDetailHitScope::Dashboard {
+            self.dashboard_empty_wordmark_animating = false;
+        }
         self.dashboard_frame_cache.prepare(DashboardFrameCacheKey {
             pricing_period: PricingPeriod::current(),
             task_generation: self.task_dashboard_projection.published_generation(),
@@ -826,13 +831,24 @@ impl TuiApp {
         if cards.is_empty() {
             self.reset_task_card_grid_state(scope);
             self.clear_dashboard_card_text_selection_for_scope(scope);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    self.task_card_empty_message(scope),
-                    self.palette.muted_style(),
-                ))),
-                grid_area,
-            );
+            if scope == TaskDetailHitScope::Dashboard {
+                let filtered_message = self.dashboard_empty_message();
+                self.dashboard_empty_wordmark_animating = empty_state::render_empty_dashboard(
+                    frame,
+                    grid_area,
+                    filtered_message.as_deref(),
+                    self.icon_mode,
+                    self.palette,
+                );
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        self.task_card_empty_message(scope),
+                        self.palette.muted_style(),
+                    ))),
+                    grid_area,
+                );
+            }
             return;
         }
 
@@ -3252,25 +3268,25 @@ impl TuiApp {
         }
     }
 
-    fn dashboard_empty_message(&self) -> String {
+    fn dashboard_empty_message(&self) -> Option<String> {
         if self.recent_tasks.is_empty()
             && self.active_tasks.is_empty()
             && self.interactive_sessions.is_empty()
         {
-            "No workflow tasks yet".to_owned()
+            None
         } else if self.dashboard_max_age_hours == 0 {
-            "No dashboard tasks".to_owned()
+            Some("No dashboard tasks".to_owned())
         } else {
-            format!(
+            Some(format!(
                 "No dashboard tasks in the last {}h",
                 self.dashboard_max_age_hours
-            )
+            ))
         }
     }
 
     fn task_card_empty_message(&self, scope: TaskDetailHitScope) -> String {
         match scope {
-            TaskDetailHitScope::Dashboard => self.dashboard_empty_message(),
+            TaskDetailHitScope::Dashboard => self.dashboard_empty_message().unwrap_or_default(),
             TaskDetailHitScope::ArchivedTasks => self.archived_tasks_empty_message(),
             TaskDetailHitScope::Tab => String::new(),
         }

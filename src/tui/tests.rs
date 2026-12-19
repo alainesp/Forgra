@@ -302,7 +302,9 @@ fn dashboard_renders_task_card_feed_without_old_sections() {
 
     assert!(!text.contains("Architecture"));
     assert!(text.contains("Tasks"));
-    assert!(text.contains("No workflow tasks yet"));
+    assert!(!text.contains("No workflow tasks yet"));
+    assert!(text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(text.contains('█'));
     assert!(!text.contains("Review / Apply"));
     assert!(!text.contains("Blocked"));
     assert!(!text.contains("Done"));
@@ -2133,6 +2135,161 @@ fn dashboard_empty_state_distinguishes_filtered_history() {
 
     assert!(text.contains("No dashboard tasks in the last 1h"));
     assert!(!text.contains("No workflow tasks yet"));
+    assert!(text.contains('█'));
+    assert!(text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+}
+
+#[test]
+fn dashboard_empty_state_shows_wordmark_version_and_filtered_messages() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    app.palette.accent = Color::Rgb(200, 100, 50);
+    app.palette.muted = Color::Rgb(11, 22, 33);
+
+    let text = render_to_text(&mut app, 130, 32);
+    assert!(text.contains("Tasks"));
+    assert!(text.contains(&version));
+    assert!(text.contains('█'));
+    assert!(!text.contains("No workflow tasks yet"));
+    assert!(!text.contains("No dashboard tasks"));
+
+    let buffer = render_to_buffer(&mut app, 130, 32);
+    let block = (0..buffer.area.width)
+        .find_map(|x| {
+            (0..buffer.area.height)
+                .find(|y| buffer[(x, *y)].symbol() == "█")
+                .map(|y| (x, y))
+        })
+        .expect("wordmark block cell");
+    let cell = &buffer[block];
+    assert!(cell.modifier.contains(Modifier::BOLD));
+    let Color::Rgb(red, green, blue) = cell.fg else {
+        panic!("wordmark color was not RGB: {:?}", cell.fg);
+    };
+    assert!((170..=200).contains(&red), "{red}");
+    assert!((85..=100).contains(&green), "{green}");
+    assert!((43..=50).contains(&blue), "{blue}");
+    let (version_x, version_y) = text_position(&buffer, &version).unwrap();
+    let version_cell = &buffer[(version_x, version_y)];
+    assert_eq!(version_cell.fg, app.palette.muted);
+    assert!(!version_cell.modifier.contains(Modifier::BOLD));
+
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+    let mut backlog = dashboard_recent_task(&root, "backlog-hidden", TaskStatus::Backlog);
+    backlog.metadata.updated_at = OffsetDateTime::now_utc();
+    app.recent_tasks = vec![backlog];
+    let text = render_to_text(&mut app, 120, 24);
+    assert!(text.contains(&version));
+    assert!(text.contains('█'));
+    assert!(text.contains("No dashboard tasks"));
+    assert!(!text.contains("No workflow tasks yet"));
+
+    app.dashboard_max_age_hours = 1;
+    app.dashboard_max_age_hours_config = Some(1);
+    let mut old = dashboard_recent_task(&root, "old-completed", TaskStatus::Completed);
+    old.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(13);
+    app.recent_tasks = vec![old];
+    let text = render_to_text(&mut app, 120, 24);
+    assert!(text.contains(&version));
+    assert!(text.contains('█'));
+    assert!(text.contains("No dashboard tasks in the last 1h"));
+    assert!(!text.contains("No workflow tasks yet"));
+
+    app.icon_mode = IconMode::Ascii;
+    let text = render_to_text(&mut app, 120, 24);
+    assert!(text.contains(&version));
+    assert!(text.contains('#'));
+    assert!(!text.contains('█'));
+    assert!(text.contains("No dashboard tasks in the last 1h"));
+}
+
+#[test]
+fn dashboard_height_shortcut_keeps_title_only_and_clears_wordmark_animation() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.focus_pane = FocusPane::Main;
+    app.terminal_focused = false;
+    app.open_core_tab(MainView::Dashboard);
+    let now = Instant::now();
+
+    render_to_buffer(&mut app, 120, 28);
+    assert!(app.dashboard_empty_wordmark_animating);
+    assert_eq!(
+        app.next_animation_redraw_at(now),
+        Some(now + Duration::from_millis(250))
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    terminal
+        .draw(|frame| {
+            let pane = Rect::new(0, 0, 30, 4);
+            app.render_dashboard_for_view(frame, pane, 1, 1, MainView::Dashboard, true);
+        })
+        .unwrap();
+    let text = buffer_to_text(terminal.backend().buffer());
+    assert!(text.contains("Tasks"), "{text}");
+    assert!(!text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(!text.contains('█'));
+    assert!(!app.dashboard_empty_wordmark_animating);
+    assert_eq!(app.next_animation_redraw_at(now), None);
+}
+
+#[test]
+fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.focus_pane = FocusPane::Main;
+    app.terminal_focused = false;
+    app.open_core_tab(MainView::Dashboard);
+    let _guard = super::guarded_fs::forbid_io();
+    let now = Instant::now();
+
+    let text = render_to_text(&mut app, 120, 28);
+    assert!(text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(app.dashboard_empty_wordmark_animating);
+    assert_eq!(
+        app.next_animation_redraw_at(now),
+        Some(now + Duration::from_millis(250))
+    );
+
+    let palette = ThemePalette::default_theme();
+    for (width, height) in [(40, 9), (40, 6), (15, 5), (5, 20)] {
+        let stack = super::dashboard::empty_state::build_empty_dashboard_stack(
+            Rect::new(0, 0, width, height),
+            Some("No dashboard tasks in the last 1h"),
+            IconMode::Unicode,
+            palette,
+            Duration::from_millis(1_200),
+        );
+        assert!(stack.height <= height);
+    }
+    assert_eq!(
+        super::dashboard::empty_state::wordmark_rows(
+            super::dashboard::empty_state::WordmarkTier::Full,
+            IconMode::Ascii
+        )
+        .len(),
+        5
+    );
+    assert_eq!(
+        super::dashboard::empty_state::pulse_brightness_percent(Duration::from_millis(1_200)),
+        85
+    );
+    assert_eq!(
+        super::dashboard::empty_state::pulse_color_for_elapsed(
+            Color::Rgb(200, 100, 50),
+            Duration::from_millis(1_200)
+        ),
+        Color::Rgb(170, 85, 43)
+    );
+    assert_eq!(
+        super::dashboard::empty_state::version_label(),
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -2187,6 +2344,8 @@ fn archived_tasks_empty_when_dashboard_age_filter_is_disabled() {
 
     assert!(text.contains("No archived tasks"));
     assert!(!text.contains("Ancient-completed"));
+    assert!(!text.contains('█'));
+    assert!(!text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     assert!(!app.layout.main_content_hits.iter().any(|hit| {
         hit.scope == TaskDetailHitScope::ArchivedTasks
             && matches!(hit.kind, MainContentHitKind::DashboardCard(_))
@@ -2539,7 +2698,8 @@ fn dashboard_favorite_waits_for_delivery_and_group_completion() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     let empty = render_to_text(&mut app, 150, 30);
-    assert!(empty.contains("No workflow tasks yet"));
+    assert!(!empty.contains("No workflow tasks yet"));
+    assert!(empty.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     assert!(!empty.contains("Favorite"));
     let mut pending = dashboard_recent_task(&root, "pending", TaskStatus::Completed);
     pending.metadata.favorite = true;
@@ -64937,6 +65097,61 @@ fn running_delivery_schedules_animation_only_with_visible_dashboard() {
     assert!(app.next_animation_redraw_at(now).is_some());
     app.queue_worker_active = false;
     assert!(app.next_animation_redraw_at(now).is_some());
+}
+
+#[test]
+fn empty_dashboard_wordmark_animation_schedules_only_while_visible_and_drawn() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    app.focus_pane = FocusPane::Main;
+    app.terminal_focused = false;
+    let now = Instant::now();
+    app.open_core_tab(MainView::Dashboard);
+
+    assert_eq!(app.next_animation_redraw_at(now), None);
+
+    render_to_buffer(&mut app, 120, 28);
+    assert!(app.dashboard_empty_wordmark_animating);
+    assert_eq!(
+        app.next_animation_redraw_at(now),
+        Some(now + Duration::from_millis(250))
+    );
+
+    app.open_core_tab(MainView::Charts);
+    assert_eq!(app.next_animation_redraw_at(now), None);
+    app.open_core_tab(MainView::Dashboard);
+    assert_eq!(
+        app.next_animation_redraw_at(now),
+        Some(now + Duration::from_millis(250))
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(20, 20)).unwrap();
+    terminal
+        .draw(|frame| {
+            let pane = Rect::new(0, 0, 6, 10);
+            app.render_dashboard_for_view(frame, pane, 1, 1, MainView::Dashboard, true);
+        })
+        .unwrap();
+    assert!(!app.dashboard_empty_wordmark_animating);
+    assert_eq!(app.next_animation_redraw_at(now), None);
+
+    render_to_buffer(&mut app, 120, 28);
+    assert!(app.dashboard_empty_wordmark_animating);
+    clear_startup_tab(&mut app);
+    assert_eq!(app.next_animation_redraw_at(now), None);
+
+    app.open_core_tab(MainView::Dashboard);
+    render_to_buffer(&mut app, 120, 28);
+    assert!(app.dashboard_empty_wordmark_animating);
+    app.recent_tasks = vec![dashboard_recent_task(
+        &root,
+        "card arrived",
+        TaskStatus::Completed,
+    )];
+    render_to_buffer(&mut app, 120, 28);
+    assert!(!app.dashboard_empty_wordmark_animating);
+    assert_eq!(app.next_animation_redraw_at(now), None);
 }
 
 #[test]

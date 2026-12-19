@@ -41,10 +41,16 @@ pub(super) fn is_tests_result(
     }
 }
 
-pub(super) fn tests_result_body_text(
-    result: &RunTestsResult,
-    palette: ThemePalette,
-) -> Text<'static> {
+impl TestsDialogResult {
+    pub(super) fn text(&self, palette: ThemePalette) -> Text<'static> {
+        match self {
+            Self::Available(result) => tests_result_body_text(result, palette),
+            Self::Unavailable(message) => Text::from(message.clone()),
+        }
+    }
+}
+
+fn tests_result_body_text(result: &RunTestsResult, palette: ThemePalette) -> Text<'static> {
     let outcome = |passed| {
         if passed {
             Span::styled("Passed", palette.success)
@@ -134,7 +140,13 @@ impl CompletionResultDialog {
             .context("No execution was recorded for this step.")
             .and_then(|execution| CompletionResult::load(run, execution))
             .unwrap_or_else(|error| {
-                CompletionResult::Unavailable(format!("Result unavailable. {error:#}"))
+                let message = format!("Result unavailable. {error:#}");
+                let step = run.metadata.graph.as_ref().and_then(|g| g.step(step_id));
+                if is_tests_result(step, step_id, None) {
+                    CompletionResult::Tests(TestsDialogResult::Unavailable(message))
+                } else {
+                    CompletionResult::Unavailable(message)
+                }
             });
         let show_history = origin.is_some() && matches!(step_id, "implement" | "review");
         Self {
@@ -181,7 +193,8 @@ impl CompletionResult {
             |step| step.artifact_format == StepArtifactFormat::Markdown,
         );
         if !markdown && is_tests_result(step, id, None) {
-            return Ok(Self::Tests(load_tests_result(run, Some(execution))?));
+            let result = load_tests_result(run, Some(execution))?;
+            return Ok(Self::Tests(TestsDialogResult::Available(result)));
         }
         let dir = Utf8Path::new(&execution.execution_dir);
         let relative = dir.join(if markdown {
@@ -221,7 +234,8 @@ impl CompletionResult {
     ) -> Result<Self> {
         let value = serde_json::from_str(text)?;
         if is_tests_result(step, id, None) {
-            return Ok(Self::Tests(parse_tests_value(value, step)?));
+            let result = parse_tests_value(value, step)?;
+            return Ok(Self::Tests(TestsDialogResult::Available(result)));
         }
         validate_result_value(&value, step)?;
         let title = match step {
@@ -242,7 +256,9 @@ impl CompletionResult {
                 }
                 Self::Implementation(result)
             }
-            Some("RunTestsResult") => Self::Tests(parse_tests_value(value, step)?),
+            Some("RunTestsResult") => Self::Tests(TestsDialogResult::Available(parse_tests_value(
+                value, step,
+            )?)),
             Some("ReviewResultV3") => Self::Review(
                 match step {
                     Some(step) => parse_review_artifact(step, value)?,
@@ -274,7 +290,7 @@ impl CompletionResult {
                 return completion_markdown_body(markdown, width, palette, icon_mode);
             }
             Self::Implementation(result) => implementation_checkpoint_body_text(result, palette),
-            Self::Tests(result) => tests_result_body_text(result, palette),
+            Self::Tests(result) => result.text(palette),
             Self::Review(review, _) => {
                 let rows = review.checklist();
                 if rows.is_empty() {

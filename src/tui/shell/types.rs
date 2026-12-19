@@ -353,7 +353,7 @@ pub(in crate::tui) enum CompletionResult {
     Difficulty(String, crate::tui::model_execution::Forecast),
     Markdown(String),
     Implementation(ImplementationResult),
-    Tests(RunTestsResult),
+    Tests(TestsDialogResult),
     Review(ReviewResultV3, crate::workflows::types::ReviewImpact),
     Git(crate::workflows::types::CommitMessage),
     Json(String),
@@ -707,7 +707,7 @@ impl UserQuestionDialog {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tui) enum TestsCheckpointResult {
+pub(in crate::tui) enum TestsDialogResult {
     Available(RunTestsResult),
     Unavailable(String),
 }
@@ -721,7 +721,7 @@ pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
     Text(String),
     Implementation(ImplementationResult),
-    Tests(TestsCheckpointResult),
+    Tests(TestsDialogResult),
     CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),

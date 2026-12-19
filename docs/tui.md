@@ -507,6 +507,8 @@ Results, step previews, failures, approvals, questions, permission prompts, audi
 
 Failed or restored Tests checkpoints match the completed Tests preview's title and structured result, keep **Continue**, **Retry** and **Stop**, and show `Result unavailable…` instead of raw JSON when the result cannot be read or validated. Other checkpoints are unchanged.
 
+Tests previews and checkpoints size to the widest formatted line, title or full button row, including padding and borders. Short results can shrink to 36 columns for previews and 39 for checkpoints. Commands include their outcome and exit code in the measurement. Longer lines wrap when necessary, and the height follows the wrapped text and controls. When adjacent positions reveal the same amount of text, Forgra prefers fewer wrapped rows. This also applies to custom Tests steps and unavailable results.
+
 When the task card is visible, Forgra tries both sides, above and below, leaving a two-cell connector gap. The dialog can shrink to keep the card visible if its minimum width, controls and five body rows still fit, or the whole body if shorter. Forgra chooses the placement that hides the least content and centers the dialog if none qualifies. Harness Limits stays anchored to the footer.
 
 When a question overflows, use Page Up, Page Down or the mouse wheel over the question, even while typing an answer. The bottom border shows the visible line range. Up and Down keep the selected choice in view.

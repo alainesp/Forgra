@@ -982,11 +982,22 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let row_width =
         labels.iter().map(|s| s.len() as u16).sum::<u16>() + gap * (labels.len() - 1) as u16;
     let padding = if width < row_width + 6 { 0 } else { 2 };
-    let (popup, (body, stacked)) = fit_reading(
+    let tests = match &dialog.result {
+        CompletionResult::Tests(result) => Some(TestsSizing::new(
+            &result.text(palette),
+            completion_result_title_line(dialog, palette, icon_mode).width(),
+            row_width,
+            2 + 2 * padding,
+        )),
+        _ => None,
+    };
+    let compact = tests.is_some();
+    let (popup, (body, stacked)) = fit_dialog(
         area,
         width,
         COMPLETION_RESULT_DIALOG_MIN_WIDTH,
         anchor.as_ref(),
+        tests,
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
@@ -998,6 +1009,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
                     area,
                     w,
                     body.row_count() + usize::from(stacked),
+                    compact,
                 )
                 .height,
                 title: completion_result_title_line(dialog, palette, icon_mode).width(),
@@ -1720,7 +1732,12 @@ fn step_failure_width(area: Rect, dialog: &StepFailureDialog) -> u16 {
         .clamp(min_width, max_width)
 }
 
-fn completion_result_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
+fn completion_result_popup_rect(
+    area: Rect,
+    width: u16,
+    rendered_row_count: usize,
+    compact: bool,
+) -> Rect {
     let available_height = area
         .height
         .saturating_sub(4)
@@ -1728,7 +1745,8 @@ fn completion_result_popup_rect(area: Rect, width: u16, rendered_row_count: usiz
     let desired_height = u16::try_from(rendered_row_count)
         .unwrap_or(u16::MAX)
         .saturating_add(6);
-    centered_rect(width, desired_height.clamp(8, available_height), area)
+    let minimum = if compact { 0 } else { 8 };
+    centered_rect(width, desired_height.clamp(minimum, available_height), area)
 }
 
 fn feature_suggestions_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
@@ -2769,20 +2787,57 @@ fn completion_result_dialog_for_run_with_usage(
     Some(dialog)
 }
 
-// Measure once per distinct width and retain the winning rendered model.
-// Opposite sides share wrapping. The larger space dominates, and the
-// existing placement order resolves ties when both sides fit.
+struct TestsSizing {
+    preferred: u16,
+    minimum: u16,
+}
+
+impl TestsSizing {
+    fn new(text: &Text<'_>, title: usize, buttons: u16, chrome: u16) -> Self {
+        let minimum = buttons.saturating_add(chrome);
+        let body = text.width().saturating_add(usize::from(chrome));
+        let preferred = body.max(title + 2);
+        Self {
+            preferred: u16::try_from(preferred).unwrap_or(u16::MAX).max(minimum),
+            minimum,
+        }
+    }
+}
+
 pub(super) fn fit_reading<T>(
     area: Rect,
     width: u16,
     minimum: u16,
     anchor: Option<&DialogAnchor>,
+    measure: impl FnMut(u16) -> Reading<T>,
+) -> (Rect, T) {
+    fit_dialog(area, width, minimum, anchor, None, measure)
+}
+
+// Measure once per distinct width and retain the winning rendered model.
+// Opposite sides share wrapping. The larger space dominates, and the
+// existing placement order resolves ties when both sides fit.
+fn fit_dialog<T>(
+    area: Rect,
+    width: u16,
+    minimum: u16,
+    anchor: Option<&DialogAnchor>,
+    tests: Option<TestsSizing>,
     mut measure: impl FnMut(u16) -> Reading<T>,
 ) -> (Rect, T) {
     let card = anchor.filter(|a| a.task_card).map(|a| a.card_area);
     let limit = |n: u16| (u32::from(n) * 9 / 10) as u16;
     let width = width.min(area.width);
     let widest = width.max(limit(area.width));
+    // Start Tests at their natural width, even when a narrower layout
+    // could show the entire result by wrapping.
+    let (width, widest, minimum) = match &tests {
+        Some(size) => {
+            let preferred = size.preferred.min(widest);
+            (preferred, preferred, size.minimum)
+        }
+        None => (width, widest, minimum),
+    };
     let mut layouts = vec![(width, measure(width))];
     let original = layouts[0].1.baseline.min(area.height);
     let tallest = original.max(limit(area.height));
@@ -2832,6 +2887,7 @@ pub(super) fn fit_reading<T>(
                 } else {
                     (m.progress)(&m.model, visible)
                 }),
+                if tests.is_some() { m.rows } else { 0 },
                 m.title.saturating_sub(candidate.saturating_sub(2) as usize),
             );
             if initial.is_some_and(|old| loss >= old) {
@@ -2858,7 +2914,7 @@ pub(super) fn fit_reading<T>(
             if best.as_ref().is_none_or(|(old, _, _)| key < *old) {
                 best = Some((key, rect, index));
             }
-            if start == w || (visible >= m.rows && loss.1 == 0) {
+            if start == w || (visible >= m.rows && loss.2 == 0) {
                 break;
             }
         }
@@ -5676,11 +5732,28 @@ pub(in crate::tui) fn render_approval_dialog(
             None => layout,
         }
     };
-    let mut layout = fit_reading(
+    let tests = match &question.checkpoint_body {
+        Some(CheckpointBody::Tests(result)) => {
+            let buttons = approval_dialog_buttons_for_question(question).unwrap_or_default();
+            let labels = buttons
+                .iter()
+                .map(|&b| approval_button_label(question, b).len());
+            let gaps = buttons.len().saturating_sub(1) * APPROVAL_BUTTON_GAP.len();
+            Some(TestsSizing::new(
+                &result.text(palette),
+                tests_checkpoint_title(question).width(),
+                (labels.sum::<usize>() + gaps) as u16,
+                2 + APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN * 2,
+            ))
+        }
+        _ => None,
+    };
+    let mut layout = fit_dialog(
         area,
         width,
         APPROVAL_DIALOG_MIN_WIDTH,
         anchor.as_ref(),
+        tests,
         measure,
     );
     // Keep all findings visible if anchoring alone would force the checklist to scroll.
@@ -6129,6 +6202,14 @@ fn approval_dialog_footer_height(feedback_active: bool, show_question: bool) -> 
     }
 }
 
+fn tests_checkpoint_title(question: &UserQuestionDialog) -> Line<'static> {
+    let step_id = match &question.presentation {
+        UserQuestionPresentation::Checkpoint { step } => step.as_str(),
+        _ => question.step_id.as_str(),
+    };
+    Line::from(completion::result_title(step_id))
+}
+
 fn approval_dialog_title_line(
     question: &UserQuestionDialog,
     has_active_tasks: bool,
@@ -6141,13 +6222,7 @@ fn approval_dialog_title_line(
     let mut bottom = None;
     let mut title = match question.checkpoint_body.as_ref() {
         Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
-        Some(CheckpointBody::Tests(_)) => {
-            let step_id = match &question.presentation {
-                UserQuestionPresentation::Checkpoint { step } => step.as_str(),
-                _ => question.step_id.as_str(),
-            };
-            Line::from(completion::result_title(step_id))
-        }
+        Some(CheckpointBody::Tests(_)) => tests_checkpoint_title(question),
         Some(CheckpointBody::CommitMessage(_)) => Line::from(GIT_COMMIT_MESSAGE_TITLE),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
@@ -6228,13 +6303,7 @@ fn approval_dialog_body(
             body_width as usize,
         ),
         Some(CheckpointBody::Tests(result)) => {
-            let text = match result {
-                TestsCheckpointResult::Available(result) => {
-                    completion::tests_result_body_text(result, palette)
-                }
-                TestsCheckpointResult::Unavailable(message) => Text::from(message.clone()),
-            };
-            SelectableDialogBody::from_exact_text(text, body_width as usize)
+            SelectableDialogBody::from_exact_text(result.text(palette), body_width as usize)
         }
         Some(CheckpointBody::CommitMessage(message)) => SelectableDialogBody::from_exact_text(
             completion::commit_message_body_text(message),
@@ -10182,10 +10251,10 @@ impl TuiApp {
                         run,
                         run.metadata.latest_step_execution(step),
                     ) {
-                        Ok(result) => TestsCheckpointResult::Available(result),
-                        Err(error) => TestsCheckpointResult::Unavailable(format!(
-                            "Result unavailable. {error:#}"
-                        )),
+                        Ok(result) => TestsDialogResult::Available(result),
+                        Err(error) => {
+                            TestsDialogResult::Unavailable(format!("Result unavailable. {error:#}"))
+                        }
                     };
                     Some(CheckpointBody::Tests(result))
                 } else {

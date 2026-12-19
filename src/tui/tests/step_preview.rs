@@ -3387,6 +3387,141 @@ fn history_token_cells_cover_normal_zero_incomplete_and_unavailable_attempts() {
     assert!(history.markdown.contains("— / — / —"));
 }
 
+fn tests_preview(root: &Utf8Path, result: serde_json::Value) -> CompletionResultDialog {
+    let (mut run, _) =
+        single_artifact_recent_task(root, "verify", "output.json", &result.to_string());
+    attach_run_tests_step(root, &mut run, "verify");
+    CompletionResultDialog::for_step(
+        &run,
+        "verify",
+        run.metadata.latest_step_execution("verify"),
+        Some(TaskCardDialogOwner {
+            scope: TaskDetailHitScope::Dashboard,
+            selection: TaskCardSelection::Recent(run.metadata.id),
+        }),
+    )
+}
+
+#[test]
+fn tests_preview_sizes_to_buttons_unicode_and_unavailable_text_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let result = json!({"passed": true, "summary": "OK", "commands": []});
+    let short = tests_preview(&root, result);
+    let wide = tests_preview(
+        &root,
+        json!({"passed":true,"summary":format!("OK\n{}", "界".repeat(30)),"commands":[]}),
+    );
+    let missing = tests_preview(&root, json!({}));
+    let CompletionResult::Tests(TestsDialogResult::Unavailable(message)) = &missing.result else {
+        panic!("missing custom Tests result lost its type");
+    };
+    let missing_width = message.len() as u16 + 6;
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for (dialog, width, height) in [(short, 36, 8), (wide, 66, 9), (missing, missing_width, 7)] {
+        app.show_step_preview(dialog);
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 220, 36);
+            let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+            let popup = hit.dialog_area;
+            assert_eq!((popup.width, popup.height), (width, height));
+            assert!(text.contains("[ View Artifacts ]   [ Close ]"), "{text}");
+        }
+        let close = completion_result_button_hit(&app, CompletionResultDialogButton::Close);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close.area.x,
+            close.area.y,
+        ));
+        assert!(app.pending_completion_result_dialog().is_none());
+    }
+}
+
+#[test]
+fn tests_preview_command_reflows_scrolls_and_copies_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let mut result = failed_tests_result();
+    let arg = "x".repeat(128);
+    result["commands"][1]["command"] = json!(["cargo", arg]);
+    app.show_step_preview(tests_preview(&root, result));
+    let command = format!("Failed (exit 1)  cargo {arg}");
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 200, 36);
+        let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+        assert_eq!(hit.dialog_area.width, command.len() as u16 + 6);
+        assert_eq!(hit.row_count, 4);
+        assert!(text.contains(&command), "{text}");
+        render_to_text(&mut app, 150, 36);
+        let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+        assert_eq!(hit.dialog_area.width, 135);
+        assert!(hit.row_count > 4);
+        render_to_text(&mut app, 42, 12);
+        let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+        assert_eq!(hit.dialog_area.width, 42);
+        assert!(hit.row_count > 4 && hit.max_scroll > 0);
+        app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert!(app.pending_completion_result_dialog().unwrap().body_scroll > 0);
+        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        assert!(take_test_clipboard_text().unwrap().contains(&command));
+    }
+}
+
+#[test]
+fn tests_preview_prefers_visible_content_then_fewer_wraps_and_requires_five_rows() {
+    let (_temp, root) = temp_root();
+    let app = test_app(root.clone());
+    let mut dialog = tests_preview(
+        &root,
+        json!({"passed":true,"summary":"x".repeat(70),"commands":[]}),
+    );
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let render = |dialog: &mut CompletionResultDialog, card_area| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut hits = CompletionResultDialogHits::default();
+        terminal
+            .draw(|frame| {
+                hits = render_completion_result_dialog(
+                    frame,
+                    frame.area(),
+                    dialog,
+                    CompletionResultDialogRenderOptions {
+                        focused_button: CompletionResultDialogButton::Close,
+                        reading: &mut DialogReading::default(),
+                        selection: None,
+                        palette: app.palette,
+                        icon_mode: app.icon_mode,
+                        anchor: Some(DialogAnchor {
+                            card_area,
+                            task_card: true,
+                            connector_style: Default::default(),
+                            ownership_arrow: false,
+                        }),
+                    },
+                );
+            })
+            .unwrap();
+        hits.body.unwrap()
+    };
+    let card = Rect::new(50, 13, 20, 4);
+    let hit = render(&mut dialog, card);
+    assert_eq!(hit.dialog_area.width, 76);
+    assert_eq!(hit.row_count, 2);
+    assert!(hit.dialog_area.bottom() == 11 || hit.dialog_area.y == 19);
+
+    dialog.result = CompletionResult::Tests(TestsDialogResult::Unavailable("line\n".repeat(20)));
+    let side = render(&mut dialog, card);
+    assert!(side.dialog_area.right() == 48 || side.dialog_area.x == 72);
+    assert_eq!(side.max_scroll, 0);
+    let above = render(&mut dialog, Rect::new(20, 13, 80, 10));
+    assert_eq!(above.viewport_height, 5);
+    assert_eq!(above.dialog_area.bottom(), 11);
+    let centered = render(&mut dialog, Rect::new(20, 12, 80, 10));
+    assert_eq!(centered.dialog_area, Rect::new(42, 2, 36, 26));
+}
+
 fn failed_tests_result() -> serde_json::Value {
     json!({
         "passed": false,
@@ -3469,14 +3604,22 @@ fn waiting_failed_tests_checkpoint_renders_structured_tests_dialog() {
     let run = waiting_tests_checkpoint_task(&root, "tests");
     let (mut app, _tx, _logs) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    let text = render_to_text(&mut app, 120, 34);
-    assert_structured_tests_checkpoint(&text, "Tests");
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 120, 34);
+        assert_structured_tests_checkpoint(&text, "Tests");
+        let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        assert_eq!((popup.width, popup.height), (39, 10));
+    }
     for button in [
         ApprovalButton::Continue,
         ApprovalButton::Retry,
         ApprovalButton::Block,
     ] {
-        assert!(approval_button_hit(&app, button).area.width > 0);
+        let area = approval_button_hit(&app, button).area;
+        let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        assert!(area.width > 0);
+        assert_eq!(area.intersection(popup), area);
     }
 }
 
@@ -3497,6 +3640,8 @@ fn restored_blocked_tests_checkpoint_without_question_payload_matches_waiting_di
     app.selected_task_card = Some(selection);
     click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
     assert_structured_tests_checkpoint(&render_to_text(&mut app, 120, 34), "Tests");
+    let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+    assert_eq!(popup.width, 39);
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &app_tx,
@@ -3824,6 +3969,7 @@ fn review_clean_preview_shows_muted_selectable_no_findings_and_copies_it() {
             .as_ref()
             .unwrap()
             .clone();
+        assert_eq!(hit.dialog_area.width, 116);
         let (x, y) =
             text_position_in_area(&buffer, hit.text_area, "No findings.").expect("placeholder");
         assert_eq!((x, y), (hit.text_area.x, hit.text_area.y));

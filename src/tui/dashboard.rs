@@ -4527,18 +4527,12 @@ fn interactive_session_step_summaries_with_live(
                 live,
                 PricingPeriod::current(),
             );
-            let mut label = match turn.acp_launch.as_ref().map(|l| l.preset) {
+            let label = match turn.acp_launch.as_ref().map(|l| l.preset) {
                 Some(InteractivePreset::Plan) => "Plan".into(),
                 Some(InteractivePreset::Review) => "Review".into(),
                 _ if position == 0 => record.harness.label().to_owned(),
                 _ => format!("turn {}", turn.index),
             };
-            if let Some(cost) = &cost {
-                for source in cost.price_sources() {
-                    label.push_str(" · ");
-                    label.push_str(source);
-                }
-            }
             DashboardStepSummary {
                 label,
                 timer: started.then(|| {
@@ -6122,14 +6116,11 @@ mod tests {
             OffsetDateTime::now_utc(),
             &snapshots,
         );
+        assert_eq!(steps[0].label, "OpenCode");
         assert_eq!(steps[0].cost.as_deref(), Some("≈$0.15"));
-        assert!(
-            steps[0]
-                .label
-                .contains("one token per four Unicode characters")
-        );
         let cards = app.dashboard_cards();
         let card = dashboard_session_card(&cards, record.id);
+        assert_eq!(card.steps[0].label, "OpenCode");
         assert_eq!(card.steps[0].cost.as_deref(), Some("≈$0.15"));
 
         registration.handle.lock().reported_usd = Some(0.01);
@@ -6139,12 +6130,26 @@ mod tests {
             interactive_session_cost_summary_with_live(&record, &snapshots).text(),
             "$0.01+"
         );
+        let steps = interactive_session_step_summaries_with_live(
+            &record,
+            OffsetDateTime::now_utc(),
+            &snapshots,
+        );
+        assert_eq!(steps[0].label, "OpenCode");
+        assert_eq!(steps[0].cost.as_deref(), Some("$0.01+"));
         registration.handle.lock().reported_usd_final = true;
         let snapshots = app.live_acp_usage.snapshots();
         assert_eq!(
             interactive_session_cost_summary_with_live(&record, &snapshots).text(),
             "$0.01"
         );
+        let steps = interactive_session_step_summaries_with_live(
+            &record,
+            OffsetDateTime::now_utc(),
+            &snapshots,
+        );
+        assert_eq!(steps[0].label, "OpenCode");
+        assert_eq!(steps[0].cost.as_deref(), Some("$0.01"));
 
         record.update_turn_usage(
             Some(index),
@@ -6176,6 +6181,60 @@ mod tests {
             interactive_session_cost_summary_with_live(&record, &BTreeMap::new()).text(),
             "~$0.20"
         );
+    }
+
+    #[test]
+    fn interactive_chat_confirmed_zero_opencode_turn_keeps_base_label_and_hides_price_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        let mut record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::OpenCode,
+            "Confirmed zero",
+            InteractiveSessionStatus::Running,
+        );
+        record.acp = Some(true);
+        let index = record.push_running_turn(Some("opencode-go/gpt-6-luna".into()), None);
+        record.update_turn_usage(
+            Some(index),
+            StepUsageMetrics {
+                tokens_read: 10,
+                tokens_written: 4,
+                ..Default::default()
+            },
+            vec![RequestUsageRecord {
+                provider: Some("opencode".into()),
+                thread_id: Some("thread".into()),
+                turn_id: Some("turn".into()),
+                model: Some("GPT-6 Luna".into()),
+                model_id: Some("opencode-go/gpt-6-luna".into()),
+                input_tokens: 10,
+                output_tokens: 4,
+                cache_write_input_tokens: Some(0),
+                reported_turn_usd: Some(0.into()),
+                ..Default::default()
+            }],
+        );
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        app.interactive_sessions = vec![record.clone()];
+
+        let steps = interactive_session_step_summaries(&record, OffsetDateTime::now_utc());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].label, "OpenCode");
+        assert_eq!(steps[0].cost.as_deref(), Some("$0.00"));
+        assert!(!steps[0].label.contains("USD reported by provider"));
+        assert!(!steps[0].label.contains("confirmed final amount"));
+
+        let cards = app.dashboard_cards();
+        let card = dashboard_session_card(&cards, record.id);
+        assert_eq!(card.steps[0].label, "OpenCode");
+        assert_eq!(card.steps[0].cost.as_deref(), Some("$0.00"));
+        assert!(!card.steps[0].label.contains("USD reported by provider"));
+        assert!(!card.steps[0].label.contains("confirmed final amount"));
     }
 
     #[test]

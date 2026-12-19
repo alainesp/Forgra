@@ -3130,7 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_session_usage_folds_models_price_sources_and_explanations() {
+    fn interactive_session_usage_folds_models_and_explanations() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut record = usage_session(InteractiveHarness::Codex, &root);
         push_usage_turn(
@@ -3174,7 +3174,8 @@ mod tests {
         let amount = usage.cost.amount().expect("priced session");
         assert!((amount - 3.2).abs() < 0.000_001, "{amount}");
         assert_eq!(usage.cost.text().as_deref(), Some("$3.20"));
-        assert!(usage.cost.reported_usd);
+        assert!(!usage.cost.catalog_estimated);
+        assert!(!usage.cost.text_estimated);
         assert!(!usage.cost.is_partial());
         assert!(!usage.cost.is_incomplete());
         assert_eq!(

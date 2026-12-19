@@ -4385,12 +4385,9 @@ fn acp_historical_retries_match_in_charts_forecasts_and_task_output() {
     let bands = estimate_candidate_task_cost_bands(&history, &metadata, now);
     assert_eq!(bands[0].band.mean_usd, 0.12);
     let frame = render_first_step_folder(&mut app, metadata.id);
-    assert!(
-        frame.contains("~$0.12+")
-            && frame.contains("Google API rates")
-            && frame.contains("Assumed the requested model"),
-        "{frame}"
-    );
+    assert!(frame.contains("~$0.12+"), "{frame}");
+    assert!(!frame.contains("Google API rates"), "{frame}");
+    assert!(!frame.contains("Assumed the requested model"), "{frame}");
 }
 
 fn forecast_history_samples(run: &RecentTask) -> Vec<RecentTask> {

@@ -224,7 +224,6 @@ fn attempt_cost_details(usage: &task_cost::AttemptUsage) -> String {
     let mut lines = vec![format!("Attempt cost: {}", usage.cost_text())];
     if !usage.unavailable {
         let cost = &usage.cost;
-        lines.extend(cost.price_sources().into_iter().map(str::to_owned));
         let reasons: Vec<_> = cost
             .incomplete_reasons
             .iter()
@@ -282,4 +281,135 @@ fn usage_summary_label(usage: crate::artifacts::StepUsageMetrics) -> String {
         ));
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::live_usage::{LiveSegment, LiveUsage};
+    use crate::acp::provider::Provider as AcpProvider;
+    use task_cost::{PricingPeriod, estimate_live_acp_usage};
+
+    fn opencode_usage(
+        segments: Vec<LiveSegment>,
+        reported_usd: Option<f64>,
+        reported_usd_final: bool,
+    ) -> task_cost::AttemptUsage {
+        estimate_live_acp_usage(
+            &LiveUsage {
+                provider: AcpProvider::OpenCode,
+                prompts: [(1, segments)].into(),
+                reported_usd,
+                reported_usd_final,
+                ..Default::default()
+            },
+            PricingPeriod::Verified,
+        )
+    }
+
+    fn catalog_segment() -> LiveSegment {
+        LiveSegment {
+            model: Some("GPT-6 Luna".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_chars: 4_000_000,
+            output_chars: 400_000,
+            ..Default::default()
+        }
+    }
+
+    fn reported_tokens_segment() -> LiveSegment {
+        LiveSegment {
+            model: Some("GPT-6 Luna".into()),
+            model_id: Some("opencode-go/gpt-6-luna".into()),
+            input_tokens: Some(10),
+            output_tokens: Some(4),
+            ..Default::default()
+        }
+    }
+
+    fn assert_no_price_source_text(details: &str) {
+        for forbidden in [
+            "USD reported by provider",
+            "confirmed final amount",
+            "partial lower bound",
+            "Model vendor API rates",
+            "API-equivalent",
+            "one token per four",
+            "Google API rates",
+            "Anthropic API rates",
+            "Assumed the requested model",
+            "price source",
+            "price-source",
+        ] {
+            assert!(
+                !details.contains(forbidden),
+                "unexpected {forbidden:?} in {details:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attempt_cost_details_omit_price_sources_and_keep_diagnostics() {
+        let reported = opencode_usage(vec![reported_tokens_segment()], Some(0.0), true);
+        let reported_details = attempt_cost_details(&reported);
+        assert!(reported_details.contains("Attempt cost: $0.00"));
+        assert!(reported_details.contains("Tokens in: 10"));
+        assert_no_price_source_text(&reported_details);
+
+        let catalog_and_text = opencode_usage(vec![catalog_segment()], None, false);
+        let catalog_details = attempt_cost_details(&catalog_and_text);
+        assert!(catalog_details.contains("Attempt cost: ≈$0.15"));
+        assert!(
+            catalog_details.contains("cost estimate incomplete:"),
+            "{catalog_details:?}"
+        );
+        assert!(
+            catalog_details.contains("request_boundaries_unknown"),
+            "{catalog_details:?}"
+        );
+        assert!(catalog_details.contains("Tokens in: ≈1000000"));
+        assert_no_price_source_text(&catalog_details);
+
+        let partial = opencode_usage(vec![reported_tokens_segment()], Some(0.03), false);
+        let partial_details = attempt_cost_details(&partial);
+        assert!(partial_details.contains("Attempt cost: $0.03+"));
+        assert!(partial_details.contains("Tokens in: 10"));
+        assert_no_price_source_text(&partial_details);
+
+        let unpriced = opencode_usage(
+            vec![LiveSegment {
+                model: Some("Unlisted".into()),
+                model_id: Some("other/unlisted".into()),
+                input_chars: 4_000_000,
+                ..Default::default()
+            }],
+            None,
+            false,
+        );
+        let unpriced_details = attempt_cost_details(&unpriced);
+        assert!(unpriced_details.contains("Attempt cost: —"));
+        assert!(
+            unpriced_details
+                .contains("unpriced usage: tokens read/written/cached/cache-write 1000000/0/0/0")
+        );
+        assert!(unpriced_details.contains("Tokens in: ≈1000000"));
+        assert_no_price_source_text(&unpriced_details);
+
+        let mut summarized = catalog_and_text;
+        summarized.merge(&partial);
+        summarized.merge(&reported);
+        summarized.merge(&unpriced);
+        let details = attempt_cost_details(&summarized);
+        assert!(details.contains("Attempt cost: ≈$0.18+"), "{details}");
+        assert!(details.contains("cost estimate incomplete:"), "{details}");
+        assert!(details.contains("request_boundaries_unknown"), "{details}");
+        assert!(
+            details
+                .contains("unpriced usage: tokens read/written/cached/cache-write 1000000/0/0/0")
+        );
+        assert!(details.contains("Tokens in:"));
+        assert!(details.contains("Tokens out:"));
+        assert!(details.contains("Cached:"));
+        assert_no_price_source_text(&details);
+    }
 }

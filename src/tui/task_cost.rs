@@ -90,7 +90,6 @@ pub(in crate::tui) struct UsageCostResult {
     pub(in crate::tui) unpriced_usage: StepUsageMetrics,
     priced_requests: usize,
     missing_token_counts: bool,
-    pub(in crate::tui) reported_usd: bool,
     pub(in crate::tui) reported_usd_partial: bool,
     pub(in crate::tui) text_estimated: bool,
     /// Some component was priced from the bundled model-vendor catalog instead
@@ -111,7 +110,6 @@ impl UsageCostResult {
 
     fn merge(&mut self, other: Self) {
         self.amount_usd += other.amount_usd;
-        self.reported_usd |= other.reported_usd;
         self.reported_usd_partial |= other.reported_usd_partial;
         self.text_estimated |= other.text_estimated;
         self.catalog_estimated |= other.catalog_estimated;
@@ -160,32 +158,6 @@ impl UsageCostResult {
 
     pub(in crate::tui) fn is_partial(&self) -> bool {
         self.missing_token_counts || self.reported_usd_partial || !self.unpriced_usage.is_empty()
-    }
-
-    pub(in crate::tui) fn price_sources(&self) -> Vec<&'static str> {
-        let mut sources = Vec::new();
-        if self.text_estimated {
-            sources.push("≈ estimates missing usage at one token per four Unicode characters. The final cost may change or disappear.");
-        }
-        if self.reported_usd {
-            sources.push(if self.reported_usd_partial {
-                "USD reported by provider (partial lower bound; the final amount may be higher)"
-            } else {
-                "USD reported by provider (confirmed final amount)"
-            });
-        }
-        if self.catalog_estimated {
-            sources.push("Model vendor API rates (API-equivalent; not OpenCode billing).");
-        }
-        for reason in &self.incomplete_reasons {
-            match reason.as_str() {
-                "google_api_equivalent" => sources.push("Google API rates"),
-                "anthropic_api_equivalent" => sources.push("Anthropic API rates"),
-                "requested_model_assumed" => sources.push("Assumed the requested model"),
-                _ => {}
-            }
-        }
-        sources
     }
 
     pub(in crate::tui) fn text(&self) -> Option<String> {
@@ -708,7 +680,6 @@ fn reported_live_usd(usd: f64, confirmed_final: bool) -> UsageCostResult {
     UsageCostResult {
         amount_usd: usd,
         priced_requests: 1,
-        reported_usd: true,
         reported_usd_partial: !confirmed_final,
         ..Default::default()
     }
@@ -1155,7 +1126,6 @@ fn reported_turn_cost(turn: &[RequestUsageRecord]) -> Option<UsageCostResult> {
         return Some(UsageCostResult {
             amount_usd: usd,
             priced_requests: 1,
-            reported_usd: true,
             ..Default::default()
         });
     }
@@ -1168,7 +1138,6 @@ fn reported_turn_cost(turn: &[RequestUsageRecord]) -> Option<UsageCostResult> {
     Some(UsageCostResult {
         amount_usd: partial,
         priced_requests: 1,
-        reported_usd: true,
         reported_usd_partial: true,
         ..Default::default()
     })
@@ -1913,7 +1882,6 @@ mod tests {
             Some("$0.02+")
         );
         segment.input_tokens = Some(40_000);
-        assert!(price(&segment, Some(0.02)).reported_usd);
         segment.cache_write_input_tokens = Some(0);
         assert_eq!(
             price(&segment, Some(0.02)).text().as_deref(),
@@ -2081,7 +2049,6 @@ mod tests {
         records[0].reported_turn_usd = serde_json::Number::from_f64(0.20);
         let reported = price(&records);
         assert_eq!(reported.text().as_deref(), Some("$0.20"));
-        assert!(reported.reported_usd);
         records.push(record("gemini-4-neon-high", "retry", 40_000));
         assert_eq!(price(&records).text().as_deref(), Some("~$0.32"));
         records[1].model = Some("gemini-4-neon-high".into());
@@ -3084,7 +3051,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.text().as_deref(), Some("$0.42"));
-        assert!(result.reported_usd);
     }
 
     #[test]
@@ -3259,16 +3225,12 @@ mod tests {
         assert_eq!(provisional_zero.amount(), None);
         let partial = estimate_live_acp_cost(&snapshot(Some(0.03), false), PricingPeriod::Verified);
         assert_eq!(partial.text().as_deref(), Some("$0.03+"));
-        assert!(partial.reported_usd && partial.reported_usd_partial);
-        assert!(
-            partial
-                .price_sources()
-                .iter()
-                .any(|source| source.contains("partial lower bound"))
-        );
+        assert_cost(partial.amount(), 0.03);
+        assert!(partial.reported_usd_partial);
         let exact = estimate_live_acp_cost(&snapshot(Some(0.03), true), PricingPeriod::Verified);
         assert_eq!(exact.text().as_deref(), Some("$0.03"));
-        assert!(exact.reported_usd && !exact.reported_usd_partial);
+        assert_cost(exact.amount(), 0.03);
+        assert!(!exact.reported_usd_partial);
         assert_eq!(
             estimate_live_acp_cost(&snapshot(Some(0.0), true), PricingPeriod::Verified)
                 .text()
@@ -3297,8 +3259,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(price.text().as_deref(), Some("$0.03+"));
+        assert_cost(price.amount(), 0.03);
         assert!(price.reported_usd_partial);
-        assert!(price.price_sources().iter().any(|s| s.contains("partial")));
+        assert!(price.is_partial());
 
         let mut mixed = record.clone();
         mixed.reported_turn_usd = serde_json::Number::from_f64(0.03);
@@ -3341,14 +3304,9 @@ mod tests {
             let result = direct(model);
             assert_cost(result.amount(), expected);
             assert!(result.catalog_estimated);
-            assert!(!result.reported_usd);
+            assert!(!result.reported_usd_partial);
             assert!(!result.is_incomplete(), "{model}");
             assert_eq!(result.text(), Some(format!("~${expected:.2}")));
-            assert!(
-                result
-                    .price_sources()
-                    .contains(&"Model vendor API rates (API-equivalent; not OpenCode billing).")
-            );
             // Complete recorded catalog pricing is a quota-neutral estimate.
             assert_eq!(result.spend_amount(), None);
         }
@@ -3450,10 +3408,10 @@ mod tests {
         assert!(catalog.catalog_estimated && !catalog.is_incomplete());
         assert_eq!(catalog.spend_amount(), None);
 
-        for (reported_exact, reported_partial, expected, reported, partial) in [
-            (Some(0.02), None, "$0.02", true, false),
-            (Some(0.0), None, "$0.00", true, false),
-            (None, Some(0.03), "$0.03+", true, true),
+        for (reported_exact, reported_partial, expected, expected_amount, partial) in [
+            (Some(0.02), None, "$0.02", 0.02, false),
+            (Some(0.0), None, "$0.00", 0.0, false),
+            (None, Some(0.03), "$0.03+", 0.03, true),
         ] {
             let mut record = catalog_record("provider");
             record.reported_turn_usd = reported_exact.and_then(serde_json::Number::from_f64);
@@ -3461,21 +3419,10 @@ mod tests {
                 reported_partial.and_then(serde_json::Number::from_f64);
             let result = price(std::slice::from_ref(&record));
             assert_eq!(result.text().as_deref(), Some(expected));
-            assert_eq!(result.reported_usd, reported);
+            assert_cost(result.amount(), expected_amount);
             assert_eq!(result.reported_usd_partial, partial);
             assert!(!result.catalog_estimated);
-            assert!(
-                !result
-                    .price_sources()
-                    .iter()
-                    .any(|source| source.starts_with("Model vendor API rates"))
-            );
-            assert!(
-                result
-                    .price_sources()
-                    .iter()
-                    .any(|source| source.starts_with("USD reported by provider"))
-            );
+            assert_eq!(result.spend_amount(), Some(expected_amount));
         }
 
         // A zero partial report is provisional and falls back to the catalog.
@@ -3483,7 +3430,8 @@ mod tests {
         provisional.reported_turn_usd_partial = Some(0.into());
         let result = price(std::slice::from_ref(&provisional));
         assert_eq!(result.text().as_deref(), Some("~$0.20"));
-        assert!(result.catalog_estimated && !result.reported_usd);
+        assert_cost(result.amount(), 0.20);
+        assert!(result.catalog_estimated && !result.reported_usd_partial);
 
         let mut provider = catalog_record("provider");
         provider.model = Some("unlisted".into());
@@ -3491,12 +3439,8 @@ mod tests {
         provider.reported_turn_usd = serde_json::Number::from_f64(0.20);
         let mixed = price(&[catalog_record("catalog"), provider]);
         assert_eq!(mixed.text().as_deref(), Some("~$0.40"));
-        assert!(mixed.reported_usd && mixed.catalog_estimated && !mixed.is_partial());
-        let sources = mixed.price_sources();
-        assert!(sources.contains(&"USD reported by provider (confirmed final amount)"));
-        assert!(
-            sources.contains(&"Model vendor API rates (API-equivalent; not OpenCode billing).")
-        );
+        assert_cost(mixed.amount(), 0.40);
+        assert!(mixed.catalog_estimated && !mixed.reported_usd_partial && !mixed.is_partial());
         assert_cost(mixed.spend_amount(), 0.20);
     }
 
@@ -3639,15 +3583,8 @@ mod tests {
         ));
         assert_cost(complete.amount(), 0.15);
         assert_eq!(complete.text().as_deref(), Some("≈$0.15"));
-        assert!(complete.catalog_estimated && complete.text_estimated && !complete.reported_usd);
-        let sources = complete.price_sources();
         assert!(
-            sources
-                .iter()
-                .any(|source| source.contains("one token per four Unicode characters"))
-        );
-        assert!(
-            sources.contains(&"Model vendor API rates (API-equivalent; not OpenCode billing).")
+            complete.catalog_estimated && complete.text_estimated && !complete.reported_usd_partial
         );
 
         // Provider USD takes precedence even when the catalog estimate is complete.
@@ -3657,7 +3594,8 @@ mod tests {
             false,
         ));
         assert_eq!(partial.text().as_deref(), Some("$0.03+"));
-        assert!(partial.reported_usd && partial.reported_usd_partial);
+        assert_cost(partial.amount(), 0.03);
+        assert!(partial.reported_usd_partial);
         assert!(!partial.catalog_estimated);
         let exact = price(&snapshot(
             vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],
@@ -3665,6 +3603,8 @@ mod tests {
             true,
         ));
         assert_eq!(exact.text().as_deref(), Some("$0.03"));
+        assert_cost(exact.amount(), 0.03);
+        assert!(!exact.reported_usd_partial);
         assert!(!exact.catalog_estimated);
         assert_eq!(
             price(&snapshot(

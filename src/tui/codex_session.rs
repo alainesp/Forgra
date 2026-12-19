@@ -1683,7 +1683,7 @@ impl TuiApp {
         }
         let panel = embed_composer && self.plan_visible();
         let composer_height = if panel {
-            4
+            6
         } else if embed_composer {
             dynamic_composer_height_for_area(
                 &self.composer,
@@ -2652,6 +2652,44 @@ impl TuiApp {
         // The Codex reader owns both sides of an input exchange, including Ask.
         let recorded_by_reader = tab.harness == InteractiveHarness::Codex
             && request.kind == HarnessQuestionKind::CodexAppServerUserInput;
+        // Keep sensitive answers solely in the reply sent to the provider.
+        let mut selected;
+        let answer_text = if request.kind.is_acp_question()
+            && request
+                .explain
+                .as_ref()
+                .is_none_or(|identity| identity.secret)
+        {
+            "[REDACTED]"
+        } else if request.kind.is_multi_select() && !answer.selected_indices.is_empty() {
+            use crate::user_questions::sanitized_user_question_option_label;
+            selected = answer
+                .selected_indices
+                .iter()
+                .filter_map(|&index| request.options.get(index))
+                .map(|option| sanitized_user_question_option_label(&option.label))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Some(notes) = answer.notes.as_deref() {
+                selected.push('\n');
+                selected.push_str(notes.trim());
+            }
+            &selected
+        } else {
+            answer_text
+        };
+        let plan_question = (request.kind.is_acp()
+            && tab.ask.is_none()
+            && tab.active_options.as_ref().is_some_and(is_plan_request))
+        .then(|| {
+            let body = super::explain::question_text(&request.question);
+            crate::artifacts::TranscriptEvent::tool_output(
+                Some(ACP_PLAN_QUESTION.into()),
+                None,
+                format!("\n\n{body}\n\n"),
+            )
+            .redacted()
+        });
         if !recorded_by_reader
             && (tab.ask.is_some() || tab.harness.is_acp())
             && let Some(marker) = codex_session_answer_marker_event(turn_generation, answer_text)
@@ -2660,6 +2698,10 @@ impl TuiApp {
                 markdown: tab.active_markdown_path(),
                 jsonl: tab.jsonl_log_path.clone(),
             })?;
+            if let Some(question) = &plan_question {
+                writer.write_semantic_event(question)?;
+                tab.turn_body_bytes += question.body().len();
+            }
             writer.write_semantic_event(&marker)?;
             writer.flush()?;
             tab.turn_body_bytes += marker.body().len();
@@ -2671,6 +2713,9 @@ impl TuiApp {
         tab.pending_question = None;
         if recorded_by_reader {
             return Ok(());
+        }
+        if let Some(question) = plan_question {
+            append_codex_session_semantic_event(tab, question);
         }
         let text = answer_text.trim();
         if !text.is_empty() {
@@ -4201,6 +4246,7 @@ async fn handle_codex_session_server_request(
 }
 
 pub(super) const PLAN_STREAM: &str = "forgra/codex-session-plan";
+pub(super) const ACP_PLAN_QUESTION: &str = "forgra/acp-plan-question";
 
 // Keep deltas identifiable in the append-only transcript. A revised completion
 // supersedes just this turn's earlier plan, never adjacent assistant messages.
@@ -4632,10 +4678,19 @@ pub(super) fn launch_prompt_marker(
         options.display_prompt.as_deref().unwrap_or(&options.prompt),
         options.image_attachments.len(),
     );
-    codex_session_prompt_marker_event(generation, &text).or_else(|| {
-        let skill = options.skill.as_deref()?;
-        codex_session_prompt_marker_event(generation, &format!("${skill}"))
-    })
+    codex_session_prompt_marker_event(generation, &text)
+        .or_else(|| {
+            let skill = options.skill.as_deref()?;
+            codex_session_prompt_marker_event(generation, &format!("${skill}"))
+        })
+        .or_else(|| {
+            let files = options
+                .text_files
+                .iter()
+                .map(|f| f.label())
+                .collect::<Vec<_>>();
+            codex_session_prompt_marker_event(generation, &files.join("\n"))
+        })
 }
 
 pub(super) fn codex_session_turn_input(
@@ -5104,6 +5159,47 @@ fn codex_session_markdown_options_for_body_area(
     }
 }
 
+pub(super) fn transcript_has_proposal(
+    events: &[crate::artifacts::TranscriptEvent],
+    harness: InteractiveHarness,
+    proposal: &str,
+) -> bool {
+    use crate::artifacts::TranscriptEvent;
+    if harness.is_acp() {
+        // ACP saves redacted agent chunks, including the proposal delimiters.
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                TranscriptEvent::Agent { body } => Some(body.as_str()),
+                _ => None,
+            })
+            .collect();
+        return acp_chat::proposed_plan(&text)
+            .is_some_and(|plan| plan == crate::log_redaction::redact_secrets(proposal));
+    }
+    // Only the last Codex plan revision counts. Tools can separate its deltas.
+    let mut revision = None;
+    let mut text = String::new();
+    for event in events {
+        if let TranscriptEvent::ToolOutput {
+            method: Some(method),
+            item_id: Some(turn),
+            status,
+            body,
+            ..
+        } = event
+            && method == PLAN_STREAM
+        {
+            if revision != Some((turn, status)) {
+                revision = Some((turn, status));
+                text.clear();
+            }
+            text.push_str(body);
+        }
+    }
+    text.trim() == proposal
+}
+
 pub(super) fn conversation_events(
     events: &[crate::artifacts::TranscriptEvent],
     harness: InteractiveHarness,
@@ -5129,6 +5225,13 @@ pub(super) fn conversation_events(
     let mut secret_answers = 0;
     for (index, event) in events.iter().enumerate() {
         match event {
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                body,
+                ..
+            } if method == ACP_PLAN_QUESTION => {
+                projected.to_mut()[index] = TranscriptEvent::agent(body);
+            }
             TranscriptEvent::ToolCall { method, params, .. } if is_codex_question(method) => {
                 // Historical Ask logs may coalesce adjacent answers, losing
                 // the boundaries between secret and non-secret values.
@@ -5542,6 +5645,16 @@ mod tests {
                 .collect::<String>();
             let replay = decode_transcript_events(&markdown).unwrap().unwrap();
             assert_eq!(visible(&replay), "AfterNew");
+            assert!(transcript_has_proposal(
+                &replay,
+                InteractiveHarness::Codex,
+                "New"
+            ));
+            assert!(!transcript_has_proposal(
+                &replay,
+                InteractiveHarness::Codex,
+                "Plan text"
+            ));
         }
     }
     #[tokio::test]

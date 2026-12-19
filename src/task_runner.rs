@@ -116,6 +116,13 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 
 pub(crate) mod blocked_worktree;
 mod difficulty;
+
+pub(crate) struct InteractivePlan {
+    pub plan: String,
+    pub transcript: String,
+    pub source: serde_json::Value,
+    pub attachments: Vec<(String, Vec<u8>)>,
+}
 pub(crate) mod review_effort;
 mod types;
 #[cfg(test)]
@@ -1702,17 +1709,7 @@ fn begin_harness_invocation_audit(
     let selection = metadata
         .latest_step_execution(parent_step_id)
         .and_then(|exec| {
-            let mut selection = request
-                .execution
-                .output
-                .selection
-                .as_deref()
-                .cloned()
-                .or_else(|| {
-                    (request.step_id == difficulty::INVOCATION)
-                        .then(|| exec.requests.last().map(|r| r.selection.clone()))
-                        .flatten()
-                })?;
+            let mut selection = request.execution.output.selection.as_deref()?.clone();
             selection.step = request.step_id.clone();
             selection.model = request.options.model.clone();
             selection.effort = requested_effort_for_audit(request);
@@ -2499,6 +2496,24 @@ impl TaskRunner {
         options: TaskOptions,
         storage_base: Option<&Utf8Path>,
     ) -> Result<TaskOutcome> {
+        let (storage_base, mut metadata) =
+            self.prepare_metadata(workflow_id, input, jobs, options, storage_base)?;
+        let store = ArtifactStore::create(&storage_base, &metadata)?;
+        retain_workflow_input_image_attachments(&store, &mut metadata)?;
+        set_initial_dependency_status(&storage_base, &store, &mut metadata)?;
+        let mut outcome = TaskOutcome::from_store(&store, &metadata);
+        outcome.task_dir = store.root().to_path_buf();
+        Ok(outcome)
+    }
+
+    fn prepare_metadata(
+        &self,
+        workflow_id: &str,
+        input: WorkflowInput,
+        jobs: usize,
+        options: TaskOptions,
+        storage_base: Option<&Utf8Path>,
+    ) -> Result<(Utf8PathBuf, TaskMetadata)> {
         let workflow = self.registry.require(workflow_id)?;
         let graph = workflow.graph(&input)?;
         let target = normalize_existing_dir(&input.target, "target")?;
@@ -2536,12 +2551,81 @@ impl TaskRunner {
         )?;
         metadata.set_status(TaskStatus::Queued);
 
-        let store = ArtifactStore::create(&storage_base, &metadata)?;
-        retain_workflow_input_image_attachments(&store, &mut metadata)?;
-        set_initial_dependency_status(&storage_base, &store, &mut metadata)?;
-        let mut outcome = TaskOutcome::from_store(&store, &metadata);
-        outcome.task_dir = store.root().to_path_buf();
-        Ok(outcome)
+        Ok((storage_base, metadata))
+    }
+
+    pub(crate) fn prepare_interactive_plan(
+        &self,
+        base: &Utf8Path,
+        input: WorkflowInput,
+        options: TaskOptions,
+        import: InteractivePlan,
+    ) -> Result<Uuid> {
+        use crate::artifacts::{task_root, write_atomic_bytes, write_atomic_text};
+        use crate::launch_manifest::{TuiLaunchManifest, write_tui_launch_manifest};
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        anyhow::ensure!(
+            !input.user_prompt.trim().is_empty()
+                && !import.plan.trim().is_empty()
+                && input.image_attachments.is_empty(),
+            "Incomplete interactive plan"
+        );
+        anyhow::ensure!(
+            crate::artifacts::decode_transcript_events(&import.transcript)?
+                .is_some_and(|events| !events.is_empty()),
+            "Missing planning transcript"
+        );
+        let (base, mut metadata) =
+            self.prepare_metadata(workflow, input.clone(), 1, options.clone(), Some(base))?;
+        let id = metadata.id;
+        GitRepo::head_sha_at(&metadata.target)?;
+        let destination = task_root(&base, id);
+        crate::path_containment::ContainmentRoots::from_existing_dirs([(&*base, "workspace")])?
+            .resolve_relative_or_missing(
+                &base,
+                destination.strip_prefix(&base)?,
+                "interactive task",
+            )?;
+        let parent = destination.parent().context("Missing tasks directory")?;
+        fs::create_dir_all(parent)?;
+        // Publish the entire launch in one rename, including the restart manifest.
+        let staging = tempfile::tempdir_in(parent)?;
+        let staged = Utf8Path::from_path(staging.path()).context("Invalid staging path")?;
+        metadata.step_mut("plan")?.attempts = 1;
+        let sequence = metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+        difficulty::set_progress(&mut metadata, crate::artifacts::PlanClassification::Pending)?;
+        let execution = metadata
+            .step_executions
+            .last_mut()
+            .context("Missing Plan execution")?;
+        execution.interactive_import = true;
+        let dir = execution.execution_dir.clone();
+        let root = task_root(staged, id).join(&dir);
+        write_atomic_text(root.join("plan.md"), &import.plan)?;
+        write_atomic_text(root.join("prompt.md"), &input.user_prompt)?;
+        write_atomic_text(root.join("transcript.md"), &import.transcript)?;
+        write_atomic_text(
+            root.join("interactive-source.json"),
+            &serde_json::to_string_pretty(&import.source)?,
+        )?;
+        metadata
+            .add_step_execution_artifact_path(sequence, format!("{dir}/interactive-source.json"));
+        for (name, bytes) in import.attachments {
+            anyhow::ensure!(
+                Utf8Path::new(&name).file_name() == Some(name.as_str())
+                    && name.starts_with("attachment-")
+                    && !name.contains(':'),
+                "Invalid attachment name"
+            );
+            write_atomic_bytes(root.join(&name).as_std_path(), &bytes)?;
+            metadata.add_step_execution_artifact_path(sequence, format!("{dir}/{name}"));
+        }
+        let store = ArtifactStore::create(staged, &metadata)?;
+        let manifest = TuiLaunchManifest::start_workflow(workflow.to_owned(), input, 1, options)
+            .with_prepared_minimum(staged, id)?;
+        write_tui_launch_manifest(store.root(), &manifest)?;
+        fs::rename(store.root(), destination)?;
+        Ok(id)
     }
 
     pub(crate) fn prepare_existing_workflow_task(
@@ -3531,7 +3615,17 @@ impl TaskRunner {
         {
             // Exclude time spent stopped and reopen the same execution for classification.
             let plan = metadata.step_mut("plan")?;
-            if let (Some(start), Some(end)) = (plan.started_at, plan.completed_at) {
+            if plan.started_at.is_none() {
+                let now = OffsetDateTime::now_utc();
+                plan.started_at = Some(now);
+                metadata
+                    .step_executions
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.step_id == "plan")
+                    .context("missing imported Plan")?
+                    .started_at = now;
+            } else if let (Some(start), Some(end)) = (plan.started_at, plan.completed_at) {
                 let resumed_start = OffsetDateTime::now_utc() - (end - start);
                 plan.started_at = Some(resumed_start);
                 let execution = metadata
@@ -3544,6 +3638,7 @@ impl TaskRunner {
                 execution.completed_at = None;
             }
             mark_step_resumed_running(store, metadata, step, run_worktree, Some(harness))?;
+            send_step_started(control, store, metadata, step, run_worktree);
             return self
                 .finish_classified_plan(
                     step,
@@ -3556,6 +3651,7 @@ impl TaskRunner {
                     automatic_review_reworks,
                     harness,
                     harness_options,
+                    selection,
                 )
                 .await;
         }
@@ -4125,6 +4221,7 @@ impl TaskRunner {
                             automatic_review_reworks,
                             harness,
                             harness_options,
+                            selection,
                         )
                         .await;
                 }
@@ -17412,6 +17509,118 @@ mod tests {
                 fake.calls(),
                 ["plan", "plan_difficulty", "plan", "plan_difficulty"]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_proposal_classifies_first_and_revises() {
+        for automatic in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let rating = FakeAction::json(json!({
+                "difficulty":"low","reason":"One local edit is needed. Check the file directly."
+            }))
+            .with_usage(4, 5);
+            let classifications = if automatic {
+                vec![
+                    FakeAction::json(json!({"difficulty":"low","reason":"Incomplete."}))
+                        .with_usage(2, 3),
+                    rating,
+                ]
+            } else {
+                vec![rating, FakeAction::fail("offline".into())]
+            };
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("New plan".into())]),
+                ("plan_difficulty".into(), classifications),
+                ("implement".into(), vec![FakeAction::fail("stop".into())]),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = TaskOptions::default().with_step_automation_overrides([(
+                "plan".into(),
+                if automatic {
+                    StepAutomationMode::Automatic
+                } else {
+                    StepAutomationMode::Manual
+                },
+            )]);
+            let import = InteractivePlan {
+                plan: "Edit file".into(),
+                transcript: crate::artifacts::encode_transcript_event(
+                    &crate::artifacts::TranscriptEvent::agent("private chat"),
+                )
+                .unwrap(),
+                source: json!({"turns":[]}),
+                attachments: vec![("attachment-1.txt".into(), b"private snapshot".to_vec())],
+            };
+            let id = runner
+                .prepare_interactive_plan(
+                    &target,
+                    workflow_input(&target, "private interview"),
+                    options.clone(),
+                    import,
+                )
+                .unwrap();
+            let store = ArtifactStore::open(&target, id).unwrap();
+            crate::launch_manifest::read_tui_launch_manifest(store.root()).unwrap();
+            let before = store.read_metadata().unwrap();
+            assert!(before.step("plan").unwrap().started_at.is_none());
+            assert!(before.step_executions[0].requests.is_empty());
+            assert_eq!(
+                before.step_executions[0].difficulty,
+                Some(crate::artifacts::PlanClassification::Pending)
+            );
+            let transcript = store.execution(1).unwrap().transcript_path();
+            let boundary = fs::metadata(&transcript).unwrap().len();
+            let (event_sender, mut events) = mpsc::unbounded_channel();
+            let control = TaskControl {
+                event_sender: Some(event_sender),
+                ..TaskControl::default()
+            };
+            let outcome = runner
+                .start_prepared_with_options(&target, id, control, options)
+                .await
+                .unwrap();
+            let started = std::iter::from_fn(|| events.try_recv().ok())
+                .find(|event| matches!(event, TaskEvent::StepStarted { .. }));
+            assert!(matches!(
+                started,
+                Some(TaskEvent::StepStarted {
+                    step_id, transcript_path: Some(path), transcript_boundary, ..
+                }) if step_id == "plan" && path == transcript && transcript_boundary == boundary
+            ));
+            let requests = fake.requests();
+            assert_eq!(fake.calls()[0], "plan_difficulty");
+            let metadata = store.read_metadata().unwrap();
+            let plan = &metadata.step_executions[0];
+            let audits = store.read_harness_invocations("plan").unwrap();
+            let tokens: &[u64] = if automatic { &[3, 5] } else { &[5] };
+            assert_eq!(plan.requests.len(), tokens.len());
+            for (i, request) in plan.requests.iter().enumerate() {
+                assert_eq!(request.owner, plan.sequence);
+                assert_eq!(request.selection.step, "plan_difficulty");
+                assert_eq!(request.selection.role, Some(HarnessRole::WorkflowPlan));
+                assert_eq!(request.selection.model, requests[i].options.model);
+                assert_eq!(request.status, HarnessInvocationStatus::Completed);
+                assert_eq!(audits[i].selection.as_deref(), Some(request));
+                assert_eq!(audits[i].usage.tokens_written, tokens[i]);
+            }
+            assert!(
+                requests[0].prompt.contains("Edit file") && !requests[0].prompt.contains("private")
+            );
+            assert!(requests[0].image_attachments.is_empty());
+            if automatic {
+                assert_eq!(fake.calls()[2], "implement");
+            } else {
+                assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+                reject_plan_approval(&target, id, "plan", "change it").unwrap();
+                runner.resume(&target, id).await.unwrap();
+                assert_eq!(fake.calls(), ["plan_difficulty", "plan", "plan_difficulty"]);
+                assert_eq!(
+                    fs::read_to_string(store.execution(1).unwrap().root().join("plan.md")).unwrap(),
+                    "Edit file"
+                );
+            }
         }
     }
 

@@ -408,11 +408,15 @@ Start a message with an exact lowercase mode command to switch and send in one s
 
 After a standalone Plan turn is saved, Forgra offers **Implement this plan?** when you return to the chat. Codex must supply a native plan item or plan stream. Forgra asks Antigravity and OpenCode to wrap their final proposal in `<proposed_plan>...</proposed_plan>` after applying your prompt overrides. Questions, checklists and unmarked replies stay in chat.
 
-The proposal stays in the transcript. Forgra hides ACP proposal tags when displaying or copying text. When you’re following the latest output, the composer is empty and no other dialog is active, four rows of approval controls replace the composer. Scrolling up keeps your reading position.
+The proposal stays in the transcript. Forgra hides ACP proposal tags when displaying or copying text. When you’re following the latest output, the composer is empty and no other dialog is active, six rows of approval controls replace the composer. Scrolling up keeps your reading position.
 
 Each time the dialog opens, Forgra selects **Implement in this session** below 40% context usage and **Implement in a clear session** at 40% or higher. Both choices remain available. The first option shows usage such as `(Ctx 37%)`. If only a token count is available, it shows `(Ctx 42k)`. With no reading, it shows no suffix. Both fallback cases select the current session. Narrow panes shorten the labels to **This session** and **Clear session**.
 
 Use Up and Down to select an action and Enter to confirm immediately, or click an action. **Add additional details** focuses the Plan composer without sending anything. If you reopen the dialog with a draft, attachment or collapsed paste, Forgra selects this action and disables both implementation choices until you clear the input.
+
+**Copy plan** copies the complete Markdown proposal and leaves the panel open. Ctrl+C copies selected transcript text first and otherwise copies the plan. Both work with unsent input.
+
+**Send to plan_implement_review** queues the proposal immediately with saved workflow settings and selects the task on the Dashboard. Empty the composer before sending. The planning chat stays intact and **Open task** returns to that task. If preparation fails, copy the plan or retry Send. Only the task and its imported history survive a restart as a workflow handoff.
 
 Page Up, Page Down, Home, End and the mouse wheel scroll the transcript. Scrolling and resizing preserve your selection. Drag to select text and press Ctrl+C, or right-click inside the transcript body, to copy. Esc dismisses the controls. Click **Plan ready** or choose **Review Proposed Plan** in the command palette to jump to the end and reopen them. Starting another turn, switching modes or closing the tab clears the proposal. Queued turns prevent approval.
 

@@ -291,6 +291,155 @@ impl InteractiveSessionTerminalResult {
 }
 
 impl InteractiveSessionRecord {
+    pub(super) fn capture_plan(
+        &self,
+        base: &Utf8Path,
+        generation: u64,
+        proposal: &str,
+    ) -> Result<(WorkflowInput, crate::task_runner::InteractivePlan)> {
+        use crate::artifacts::{
+            TranscriptEvent, decode_transcript_events, encode_transcript_event,
+        };
+        use crate::log_redaction::redact_transcript_text as redact;
+        use anyhow::ensure;
+        use serde_json::json;
+
+        let count = self
+            .turns
+            .iter()
+            .rev()
+            .take_while(|t| {
+                t.status == InteractiveSessionTurnStatus::Completed
+                    && t.acp_launch
+                        .as_ref()
+                        .is_some_and(|l| l.preset == InteractivePreset::Plan && !l.compact)
+            })
+            .count();
+        let turns = &self.turns[self.turns.len() - count..];
+        ensure!(
+            turns.last().and_then(|t| t.turn_generation) == Some(generation),
+            "Missing completed Plan turn"
+        );
+        let workspace = ContainmentRoots::from_existing_dirs([(base, "workspace")])?;
+        let path = interactive_session_cleanup_artifact_roots(base)?.resolve_existing_file(
+            base,
+            self.transcript_path
+                .as_deref()
+                .context("Missing transcript path")?,
+            "planning transcript",
+        )?;
+        let path = workspace.resolve_existing_file(base, &path, "planning transcript")?;
+        let mut events = decode_transcript_events(&std::fs::read_to_string(path)?)?
+            .context("Missing transcript")?;
+        let markers = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| native_prompt_text(e).is_some())
+            .collect::<Vec<_>>();
+        ensure!(markers.len() >= count, "Missing prompt markers");
+        let selected = &markers[markers.len() - count..];
+        let first = turns[0].acp_launch.as_ref().unwrap();
+        // Image-only launches store the generated request in prompt. Text-only
+        // attachments have neither prompt, so retain their displayed file labels.
+        let request = [first.display_prompt.as_deref(), Some(first.prompt.as_str())]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| selected[0].1.body());
+        let input = WorkflowInput {
+            target: self.cwd.clone(),
+            user_prompt: redact(request),
+            input: None,
+            image_attachments: vec![],
+        };
+        let mut attachments = Vec::new();
+        let mut history = Vec::new();
+        for (turn, (_, event)) in turns.iter().zip(selected) {
+            let generation = turn.turn_generation.context("Missing turn identity")?;
+            let key = format!("codex-turn:{generation}");
+            ensure!(
+                event.item_id() == Some(&key)
+                    && markers
+                        .iter()
+                        .filter(|(_, e)| e.item_id() == Some(&key))
+                        .count()
+                        == 1,
+                "Ambiguous planning transcript"
+            );
+            let mut refs = Vec::new();
+            for launch in turn
+                .acp_launch
+                .iter()
+                .chain(turn.steering.iter().map(|s| &s.launch))
+            {
+                for image in &launch.image_attachments {
+                    let name = format!("attachment-{}.png", attachments.len() + 1);
+                    refs.push(json!({"file":name,"name":redact(&image.name)}));
+                    let path = checked_chat_attachment(base, image)?;
+                    let path = workspace.resolve_existing_file(base, &path, "planning image")?;
+                    attachments.push((name, std::fs::read(path)?));
+                }
+                for file in &launch.text_files {
+                    let name = format!("attachment-{}.txt", attachments.len() + 1);
+                    refs.push(json!({"file":name,"name":redact(&file.label())}));
+                    attachments.push((name, redact(&file.load(base, None)?).into_bytes()));
+                }
+            }
+            history.push(
+                json!({"index":turn.index,"generation":generation,"model":turn.requested_model,
+                "requested_effort":turn.requested_effort,"effective_effort":turn.effective_effort,
+                "started_at":turn.started_at,"completed_at":turn.completed_at,"usage":turn.usage,
+                "request_usage":turn.request_usage,"attachments":refs}),
+            );
+        }
+        ensure!(
+            transcript_has_proposal(&events[selected[count - 1].0 + 1..], self.harness, proposal),
+            "Incomplete planning transcript"
+        );
+        let mut events = events.split_off(selected[0].0);
+        if self.harness.is_acp() {
+            // Older ACP logs saved answers alone, without any sensitivity information.
+            // Check the original pairs before replay can insert steering between them.
+            let marker = |event: &TranscriptEvent, expected: &str| matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == expected);
+            ensure!(
+                events
+                    .windows(2)
+                    .all(|pair| !marker(&pair[1], CODEX_SESSION_ANSWER_METHOD)
+                        || marker(&pair[0], ACP_PLAN_QUESTION)),
+                "Incomplete planning transcript: missing ACP question"
+            );
+        }
+        self.replay_steering(&mut events);
+        let conversation = conversation_events(&events, self.harness);
+        // Projection includes provider questions and streamed plans as agent text.
+        for turn in conversation
+            .split(|e| native_prompt_text(e).is_some())
+            .skip(1)
+        {
+            ensure!(
+                turn.iter().any(|event| {
+                    matches!(event, TranscriptEvent::Agent { body } if !body.trim().is_empty())
+                }),
+                "Incomplete planning transcript: missing response"
+            );
+        }
+        let mut transcript = String::new();
+        for mut event in conversation.into_owned() {
+            if let TranscriptEvent::ToolCall { params, .. } = &mut event {
+                // Keep the readable tool description without raw provider arguments.
+                *params = serde_json::Value::Null;
+            }
+            transcript.push_str(&encode_transcript_event(&event.redacted())?);
+        }
+        let import = crate::task_runner::InteractivePlan {
+            plan: redact(proposal),
+            transcript,
+            attachments,
+            source: json!({"session_id":self.id,"provider":self.harness,"turns":history}),
+        };
+        Ok((input, import))
+    }
+
     #[cfg(test)]
     pub(super) fn new(
         harness: InteractiveHarness,

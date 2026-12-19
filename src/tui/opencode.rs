@@ -32,7 +32,7 @@ impl Snapshot {
             .join(self.id.to_string())
             .join("text.txt")
     }
-    fn load(&self, base: &Utf8Path, ask: Option<AskKey>) -> Result<String> {
+    pub(super) fn load(&self, base: &Utf8Path, ask: Option<AskKey>) -> Result<String> {
         let path = self.location(base, ask);
         let roots =
             crate::path_containment::ContainmentRoots::from_existing_dirs([(base, "workspace")])?;

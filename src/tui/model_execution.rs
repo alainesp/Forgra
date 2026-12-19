@@ -297,11 +297,12 @@ fn requests<'a>(
         })
     })
 }
-fn auxiliary(r: &ModelRequest) -> bool {
-    r.selection.step == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+fn auxiliary(e: &Execution, r: &ModelRequest) -> bool {
+    // Classification is the only workflow request for an imported Plan.
+    !e.interactive_import && r.selection.step == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
 }
 pub(super) fn main<'a>(meta: &'a TaskMetadata, e: &Execution) -> Option<&'a ModelRequest> {
-    requests(meta, e).rev().find(|r| !auxiliary(r))
+    requests(meta, e).rev().find(|r| !auxiliary(e, r))
 }
 pub(super) fn summary(meta: &TaskMetadata, e: &Execution, icons: IconMode) -> Option<String> {
     let r = main(meta, e)?;
@@ -647,8 +648,7 @@ fn history_rows(
     let ids: Vec<_> = meta
         .step_executions
         .iter()
-        .flat_map(|e| &e.requests)
-        .filter(|r| !auxiliary(r))
+        .flat_map(|e| e.requests.iter().filter(move |r| !auxiliary(e, r)))
         .flat_map(|r| {
             [r.selection.model.as_deref(), actual_model(r)]
                 .into_iter()
@@ -681,7 +681,7 @@ fn history_rows(
                 })
                 .collect();
             for r in requests(meta, e) {
-                if auxiliary(r) {
+                if auxiliary(e, r) {
                     if classifications.is_empty() {
                         classifications.insert(r.index);
                     }

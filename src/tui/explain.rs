@@ -100,9 +100,14 @@ impl UserQuestionDialog {
         let identity = self.explain.as_ref()?;
         (!identity.secret
             && matches!(self.presentation, UserQuestionPresentation::Question)
-            && self.question_kind.is_some_and(|kind| {
-                kind == HarnessQuestionKind::CodexAppServerUserInput || kind.is_acp_question()
-            })
+            && matches!(
+                self.question_kind,
+                Some(
+                    HarnessQuestionKind::CodexAppServerUserInput
+                        | HarnessQuestionKind::AcpQuestion { .. }
+                        | HarnessQuestionKind::AcpOpenCodeQuestion { .. }
+                )
+            )
             && (self.key.workflow_task_id().is_none() || identity.origin.is_some()))
         .then_some(identity.id)
     }
@@ -490,7 +495,7 @@ fn excerpt(s: &str) -> String {
     redact_secrets(s).chars().take(4000).collect()
 }
 
-fn question_text(question: &str) -> &str {
+pub(super) fn question_text(question: &str) -> &str {
     crate::acp::strip_question_request_token(question)
         .split("\nForm validation failed:")
         .next()
@@ -1177,6 +1182,10 @@ mod tests {
         for kind in [
             HarnessQuestionKind::AcpPermission,
             HarnessQuestionKind::AcpForm,
+            HarnessQuestionKind::AcpFormQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
             HarnessQuestionKind::CodexAppServerApproval,
         ] {
             q.question_kind = Some(kind);

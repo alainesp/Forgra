@@ -20281,6 +20281,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -20300,6 +20301,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -20319,6 +20321,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -20338,6 +20341,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -20512,6 +20516,7 @@ fn conflict_resolution_task_output_run(root: &Utf8Path, files: &[(&str, &str)]) 
         .collect();
     metadata.step_executions = vec![
         StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -20531,6 +20536,7 @@ fn conflict_resolution_task_output_run(root: &Utf8Path, files: &[(&str, &str)]) 
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -75340,6 +75346,21 @@ fn interactive_proposal_dialog_and_dispatch() {
                     .position(|s| s.contains("Implement this plan?"))
                     .unwrap();
                 assert!(rows[header + 3].contains("Add additional details"));
+                assert!(rows[header + 4].contains("Copy plan"));
+                assert!(rows[header + 5].contains("Send to plan_implement_review"));
+                app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                let copied = take_test_clipboard_text().unwrap();
+                assert!(
+                    copied.contains("plan body line 100")
+                        && !copied.contains("Implement this plan?")
+                );
+                set_test_clipboard_error(Some("offline".into()));
+                app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+                set_test_clipboard_error(None);
+                assert!(app.error_message.take().unwrap().contains("offline"));
+                assert!(app.plan_visible());
+                key(&mut app, KeyCode::Up);
+                key(&mut app, KeyCode::Up);
                 key(&mut app, KeyCode::Up);
                 let row = rows
                     .iter()
@@ -75416,6 +75437,9 @@ fn interactive_proposal_dialog_and_dispatch() {
                 key(&mut app, KeyCode::Down);
                 key(&mut app, KeyCode::Enter);
                 assert_eq!(app.composer.image_attachments.len(), 1);
+                assert!(app.plan_visible());
+                assert_eq!(take_test_clipboard_text().as_deref(), Some(plan.as_str()));
+                key(&mut app, KeyCode::Esc);
                 app.composer.image_attachments.clear();
                 app.handle_paste("a\nb\nc").unwrap();
                 assert!(!app.composer.collapsed_pastes.is_empty());
@@ -75647,6 +75671,427 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
         ] {
             assert_eq!(transcript.matches(text).count(), 1, "{transcript}");
         }
+    }
+}
+
+fn completed_plan_record(
+    root: &Utf8Path,
+    log: &Utf8Path,
+    harness: InteractiveHarness,
+    launch: &InteractiveLaunchOptions,
+) -> InteractiveSessionRecord {
+    let mut record = InteractiveSessionRecord::new(
+        harness,
+        "Plan".into(),
+        root.to_owned(),
+        Some(log.to_owned()),
+        vec![],
+        vec![],
+        1,
+    );
+    let index = record.push_pending_turn(None, None);
+    record.mark_turn_running(Some(index), 1);
+    record.mark_turn_terminal(Some(index), InteractiveSessionTurnStatus::Completed);
+    record.turns[0].acp_launch = Some(launch.clone());
+    record
+}
+
+#[test]
+fn interactive_proposal_acp_interview_keeps_questions_and_masks_only_sensitive_answers() {
+    use HarnessQuestionKind::{AcpFormQuestion, AcpOpenCodeQuestion, AcpQuestion};
+
+    for harness in [
+        InteractiveHarness::Antigravity,
+        InteractiveHarness::OpenCode,
+    ] {
+        let (_tmp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        let paths = codex_session_log_paths(&root).unwrap();
+        let mut launch = codex_launch_options("Plan");
+        launch.preset = InteractivePreset::Plan;
+        let record = completed_plan_record(&root, &paths.markdown, harness, &launch);
+        let marker = encode_transcript_event(&launch_prompt_marker(1, &launch).unwrap()).unwrap();
+        fs::write(&paths.markdown, &marker).unwrap();
+        let mut tab = codex_session_stub("Plan");
+        tab.harness = harness;
+        tab.markdown_log_path = paths.markdown.clone();
+        tab.jsonl_log_path = paths.jsonl;
+        tab.active_options = Some(launch);
+        let id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+        let options = ["apple", "orange", "plum", "Other"].map(|label| UserQuestionOption {
+            label: label.into(),
+            ..Default::default()
+        });
+        let other_index = Some(3);
+        let form = |multi| AcpFormQuestion { other_index, multi };
+        let (choice, multi) = if harness == InteractiveHarness::Antigravity {
+            let choice = AcpQuestion {
+                other_index,
+                multi: false,
+            };
+            (choice, form(true))
+        } else {
+            let question = |multi| AcpOpenCodeQuestion { other_index, multi };
+            (question(false), question(true))
+        };
+        for (kind, prompt, notes, secret) in [
+            (
+                choice,
+                "Enter value\nForm validation failed: orchid",
+                Some("orchid"),
+                true,
+            ),
+            (form(false), "Enter password", Some("marigold"), true),
+            (choice, "Which color?", Some("blue"), false),
+            (multi, "Private choices?", Some("lilac"), true),
+            (multi, "Which fruits?", None, false),
+            (multi, "Any others?", Some("pear"), false),
+        ] {
+            let (answer_sender, mut replies) = mpsc::unbounded_channel();
+            let mut question = prompt.to_owned();
+            let token = crate::acp::tag_question_request(&mut question);
+            app.handle_codex_session_event(
+                id,
+                CodexSessionEvent::UserQuestion {
+                    explain: (!secret).then(|| crate::user_questions::ExplainIdentity::new(true)),
+                    question,
+                    kind,
+                    options: options.to_vec(),
+                    answer_sender,
+                },
+            );
+            let answer = HarnessLiveAnswer {
+                selected_index: if notes.is_some() { 3 } else { 0 },
+                selected_indices: if kind.is_multi_select() {
+                    vec![0, 2]
+                } else {
+                    vec![]
+                },
+                answer: json!({"acpRequest":token}),
+                notes: notes.map(str::to_owned),
+            };
+            let text = super::codex_live_answer_text(&answer, &options);
+            app.answer_codex_session_user_question(id, 1, answer.clone(), &text)
+                .unwrap();
+            assert_eq!(replies.try_recv().unwrap(), answer);
+            assert!(
+                !fs::read_to_string(&paths.markdown)
+                    .unwrap()
+                    .contains(&token)
+            );
+        }
+        let log = fs::read_to_string(&paths.markdown).unwrap();
+        let chat = app.codex_session_tab_mut_by_id(id).unwrap();
+        for secret in ["orchid", "marigold", "lilac"] {
+            assert!(!log.contains(secret));
+            assert!(
+                chat.semantic_transcript
+                    .iter()
+                    .all(|e| !e.body().contains(secret))
+            );
+        }
+        let reply = encode_transcript_event(&TranscriptEvent::agent(
+            "<proposed_plan>Ship it</proposed_plan>",
+        ))
+        .unwrap();
+        fs::write(&paths.markdown, log + &reply).unwrap();
+        let (_, import) = record.capture_plan(&root, 1, "Ship it").unwrap();
+        let events = crate::artifacts::decode_transcript_events(&import.transcript)
+            .unwrap()
+            .unwrap();
+        let bodies: Vec<_> = events.iter().map(|e| e.body().trim()).collect();
+        assert_eq!(
+            bodies,
+            [
+                "Plan",
+                "Enter value",
+                "[REDACTED]",
+                "Enter password",
+                "[REDACTED]",
+                "Which color?",
+                "blue",
+                "Private choices?",
+                "[REDACTED]",
+                "Which fruits?",
+                "apple, plum",
+                "Any others?",
+                "apple, plum\npear",
+                "Ship it"
+            ]
+        );
+        let orphan = codex_session_answer_marker_event(1, "orchid").unwrap();
+        fs::write(
+            &paths.markdown,
+            marker + &encode_transcript_event(&orphan).unwrap() + &reply,
+        )
+        .unwrap();
+        assert!(record.capture_plan(&root, 1, "Ship it").is_err());
+    }
+}
+
+#[test]
+fn interactive_proposal_attachment_only_requests_and_redirected_roots() {
+    let (_tmp, root) = temp_root();
+    let log = codex_session_log_paths(&root).unwrap().markdown;
+    let mut launch = codex_launch_options(crate::prompt_catalog::IMAGE_ONLY_FALLBACK);
+    launch.display_prompt = Some(String::new());
+    launch.preset = InteractivePreset::Plan;
+    let images = interactive_transcript_dir(&root).join("attachments");
+    let image = images.join("example.png");
+    fs::create_dir_all(&images).unwrap();
+    fs::write(&image, b"test").unwrap();
+    launch.image_attachments.push(HarnessImageAttachment {
+        name: "example.png".into(),
+        path: image,
+        width: 1,
+        height: 1,
+        size_bytes: 4,
+        mime_type: "image/png".into(),
+    });
+    let save = |launch: &InteractiveLaunchOptions| {
+        let prompt = launch_prompt_marker(1, launch).unwrap();
+        let reply = TranscriptEvent::agent("Intro <proposed_plan>Ship it</proposed_plan>");
+        fs::write(
+            &log,
+            encode_transcript_event(&prompt).unwrap() + &encode_transcript_event(&reply).unwrap(),
+        )
+        .unwrap();
+        completed_plan_record(&root, &log, InteractiveHarness::OpenCode, launch)
+    };
+    let record = save(&launch);
+    let (input, import) = record.capture_plan(&root, 1, "Ship it").unwrap();
+    assert_eq!(
+        input.user_prompt,
+        crate::prompt_catalog::IMAGE_ONLY_FALLBACK
+    );
+    assert!(import.transcript.contains("[1 image(s)]"));
+    assert!(record.capture_plan(&root, 1, "Different plan").is_err());
+
+    for dir in [log.parent().unwrap(), images.as_path()] {
+        let (_outside, outside) = temp_root();
+        let redirected = outside.join(dir.strip_prefix(&root).unwrap());
+        fs::create_dir_all(redirected.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        create_dir_symlink(dir, &redirected).unwrap();
+        // Junctions work without Windows' symbolic link privilege.
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "New-Item -ItemType Junction -Path $env:LINK_PATH -Target $env:LINK_TARGET -ErrorAction Stop"])
+                .env("LINK_PATH", &redirected)
+                .env("LINK_TARGET", dir)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+        let mut redirected_record = record.clone();
+        if dir == images {
+            let local = codex_session_log_paths(&outside).unwrap().markdown;
+            fs::copy(&log, &local).unwrap();
+            redirected_record.transcript_path = Some(local);
+        }
+        let error = redirected_record
+            .capture_plan(&outside, 1, "Ship it")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("escapes allowed root"),
+            "{error:#}"
+        );
+    }
+    launch.image_attachments.clear();
+    launch.prompt.clear();
+    let file: super::opencode::Snapshot = serde_json::from_value(json!({
+        "path":"notes.txt","range":null,"bytes":4,
+        "digest":crate::trust_store::sha256_hex(b"test"),"id":uuid::Uuid::new_v4()
+    }))
+    .unwrap();
+    crate::artifacts::write_atomic_text(file.location(&root, None), "test").unwrap();
+    launch.text_files.push(file);
+    let record = save(&launch);
+    let (input, import) = record.capture_plan(&root, 1, "Ship it").unwrap();
+    assert!(input.user_prompt.contains("notes.txt"));
+    assert!(import.transcript.contains("notes.txt"));
+    assert_eq!(import.attachments[0].1, b"test");
+}
+
+#[tokio::test]
+async fn interactive_proposal_send_preserves_history_at_capacity() {
+    for harness in InteractiveHarness::all() {
+        let _open = (harness == InteractiveHarness::OpenCode)
+            .then(crate::harness_adapters::opencode_acp_shim);
+        let _shim = (harness != InteractiveHarness::OpenCode)
+            .then(|| crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat"));
+        let (_tmp, root) = temp_git_root();
+        fs::write(root.join("proposal-test"), "").unwrap();
+        if harness == InteractiveHarness::OpenCode {
+            crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+        }
+        let mut app = test_app(root.clone());
+        app.max_active_tasks = 0;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        let prompts = if harness == InteractiveHarness::OpenCode {
+            vec!["propose a plan"]
+        } else {
+            vec!["probe-plan-question", "probe-plan"]
+        };
+        for prompt in &prompts {
+            app.composer.set_prompt((*prompt).into());
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            while app.focused_chat().unwrap().status.is_running() {
+                app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+            }
+        }
+        let chat = app.active_pane_tab_id().unwrap();
+        let text = render_to_text(&mut app, 110, 32);
+        assert!(text.contains("Send to plan_implement_review"), "{text}");
+        let session = app.focused_chat().unwrap().session_id;
+        let log = app.focused_chat().unwrap().markdown_log_path.clone();
+        let path = interactive_transcript_dir(&root)
+            .join("attachments")
+            .join("example.png");
+        let launch = app
+            .interactive_sessions
+            .iter_mut()
+            .find(|r| r.id == session)
+            .unwrap()
+            .turns[0]
+            .acp_launch
+            .as_mut()
+            .unwrap();
+        if harness == InteractiveHarness::OpenCode {
+            let text = "snapshot content\napi_key=supersecret";
+            let file: super::opencode::Snapshot = serde_json::from_value(serde_json::json!({
+                "path":"notes.txt","range":null,"bytes":text.len(),
+                "digest":crate::trust_store::sha256_hex(text.as_bytes()),"id":uuid::Uuid::new_v4()
+            }))
+            .unwrap();
+            crate::artifacts::write_atomic_text(file.location(&root, None), text).unwrap();
+            launch.text_files.push(file);
+        }
+        launch.image_attachments.push(HarnessImageAttachment {
+            name: "example.png".into(),
+            path: path.clone(),
+            width: 1,
+            height: 1,
+            size_bytes: 4,
+            mime_type: "image/png".into(),
+        });
+        let send = |app: &mut TuiApp| {
+            let buffer = render_to_buffer(app, 110, 32);
+            let pos = text_position(&buffer, "5. ").unwrap();
+            app.handle_mouse_event_with_channels(
+                mouse(MouseEventKind::Down(MouseButton::Left), pos.0, pos.1),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        };
+        send(&mut app);
+        assert!(app.plan_visible() && app.error_message.take().is_some());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"test").unwrap();
+        let original = fs::read_to_string(&log).unwrap();
+        fs::write(&log, original.repeat(2)).unwrap();
+        send(&mut app);
+        assert!(app.error_message.take().unwrap().contains("Ambiguous"));
+        let mut events = crate::artifacts::decode_transcript_events(&original)
+            .unwrap()
+            .unwrap();
+        let at = events
+            .iter()
+            .rposition(|e| native_prompt_text(e).is_some())
+            .unwrap()
+            + 1;
+        let final_reply = events.split_off(at);
+        let command = "fetch --token private-command";
+        events.push(
+            TranscriptEvent::tool_output(Some("command".into()), Some(command.into()), "done")
+                .with_command(Some(command.into()))
+                .with_item_id(Some("api_key=private-id".into()))
+                .with_status(Some("password=private-status".into())),
+        );
+        let save = |events: &[TranscriptEvent]| {
+            let text: String = events
+                .iter()
+                .map(|e| encode_transcript_event(e).unwrap())
+                .collect();
+            fs::write(&log, text).unwrap();
+        };
+        if prompts.len() > 1 {
+            let mut missing = vec![events[0].clone(), events[at - 1].clone()];
+            missing.extend_from_slice(&final_reply);
+            save(&missing);
+            send(&mut app);
+            assert!(app.error_message.take().unwrap().contains("Incomplete"));
+            assert!(app.plan_visible() && app.active_tasks.is_empty());
+        }
+        for preliminary in [None, Some(TranscriptEvent::agent("Still planning..."))] {
+            events.extend(preliminary);
+            save(&events);
+            send(&mut app);
+            assert!(app.error_message.take().unwrap().contains("Incomplete"));
+            assert!(app.plan_visible());
+        }
+        events.extend(final_reply);
+        save(&events);
+        send(&mut app);
+        assert!(
+            app.error_message.is_none(),
+            "{harness:?} {:?}",
+            app.error_message
+        );
+        assert_ne!(app.active_pane_tab_id(), Some(chat));
+        let id = match app.selected_task_card.unwrap() {
+            TaskCardSelection::Active(key) => app.active_tasks[&key].task_id.unwrap(),
+            TaskCardSelection::Recent(id) => id,
+            other => panic!("{other:?}"),
+        };
+        let store = ArtifactStore::open(&root, id).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&log).unwrap();
+        app.activate_tab_by_id(chat);
+        assert!(render_to_text(&mut app, 110, 32).contains("Open task"));
+        send(&mut app);
+        assert_ne!(app.active_pane_tab_id(), Some(chat));
+        assert_eq!(app.active_tasks.len(), 1);
+        let execution = store.execution(1).unwrap();
+        if harness == InteractiveHarness::OpenCode {
+            let snapshot = fs::read_to_string(execution.root().join("attachment-2.txt")).unwrap();
+            assert!(snapshot.contains("snapshot content") && !snapshot.contains("supersecret"));
+        }
+        assert_eq!(
+            fs::read(execution.root().join("attachment-1.png")).unwrap(),
+            b"test"
+        );
+        assert_eq!(
+            fs::read_to_string(execution.prompt_path()).unwrap(),
+            prompts[0]
+        );
+        let transcript = fs::read_to_string(execution.transcript_path()).unwrap();
+        assert!(transcript.contains("fetch") && !transcript.contains("private-"));
+        for prompt in prompts {
+            assert!(transcript.contains(prompt));
+        }
+        assert!(
+            store.read_metadata().unwrap().step_executions[0]
+                .requests
+                .is_empty()
+        );
+        assert!(
+            app.codex_session_tab_mut_by_id(chat)
+                .unwrap()
+                .proposal
+                .is_some()
+        );
     }
 }
 

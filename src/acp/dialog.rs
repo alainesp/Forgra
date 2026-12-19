@@ -254,9 +254,20 @@ impl AcpDialog {
         {
             return answer_ask_questions(validator, questions, ask).await;
         }
+        // Generic forms also carry the sensitivity signal used by chat transcripts.
+        // Check the entire schema, including custom answer fields and references.
+        let safe_form = !sensitive_schema(schema, &form)
+            && schema["properties"].as_object().is_none_or(|properties| {
+                properties
+                    .keys()
+                    .all(|key| !crate::log_redaction::is_secret_key_name(key))
+            });
+        let identity =
+            |batch| safe_form.then(|| crate::user_questions::ExplainIdentity::new(batch));
         let Some(properties) = schema["properties"].as_object().filter(|p| !p.is_empty()) else {
             let base_question = self.question.clone();
             let mut question = self.question.clone();
+            question.explain = identity(false);
             loop {
                 let answer = ask(question.clone()).await?;
                 let selection = encode_dialog_selection(json!({
@@ -373,7 +384,7 @@ impl AcpDialog {
             let mut current_prompt = prompt(field_error);
             loop {
                 let answer = ask(HarnessUserQuestion {
-                    explain: None,
+                    explain: identity(field_count > 1),
                     restored_indices: Vec::new(),
                     kind: HarnessQuestionKind::AcpFormQuestion {
                         other_index,

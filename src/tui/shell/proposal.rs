@@ -7,6 +7,7 @@ pub(in crate::tui) struct PlanProposal {
     generation: u64,
     text: String,
     shown: bool,
+    task: Option<Uuid>,
     dialog: Option<PlanDialog>,
 }
 
@@ -14,6 +15,7 @@ pub(in crate::tui) struct PlanProposal {
 struct PlanDialog {
     selected: usize,
     actions: Rect,
+    offset: usize,
 }
 impl PlanProposal {
     pub(in crate::tui) fn new(generation: u64, text: String) -> Self {
@@ -21,6 +23,7 @@ impl PlanProposal {
             generation,
             text,
             shown: false,
+            task: None,
             dialog: None,
         }
     }
@@ -80,6 +83,7 @@ impl TuiApp {
             plan.dialog = Some(PlanDialog {
                 selected,
                 actions: Rect::default(),
+                offset: 0,
             });
         }
     }
@@ -148,7 +152,7 @@ impl TuiApp {
                 .style(palette.muted_style()),
             header,
         );
-        if blocked {
+        if blocked && (dialog.selected < 2 || (dialog.selected == 4 && plan.task.is_none())) {
             dialog.selected = 2;
         }
         let suffix = context
@@ -163,14 +167,24 @@ impl TuiApp {
         } else {
             ["This session", "Clear session"]
         };
-        let rows = [current, clear, "Add additional details"]
+        let send = if plan.task.is_some() {
+            "Open task"
+        } else if actions.width < 35 {
+            "Send to workflow"
+        } else {
+            "Send to plan_implement_review"
+        };
+        let offset = (dialog.selected + 1).saturating_sub(usize::from(actions.height));
+        dialog.offset = offset;
+        let rows = [current, clear, "Add additional details", "Copy plan", send]
             .into_iter()
             .enumerate()
+            .skip(offset)
             .map(|(i, label)| {
                 let selected = dialog.selected == i;
                 let style = if selected {
                     palette.composer_accent_style()
-                } else if blocked {
+                } else if blocked && (i < 2 || (i == 4 && plan.task.is_none())) {
                     palette.muted_style()
                 } else {
                     Style::default()
@@ -206,6 +220,15 @@ impl TuiApp {
         if key.kind != crossterm::event::KeyEventKind::Press {
             return Ok(());
         }
+        if key.code == KeyCode::Char('c')
+            && key.modifiers == KeyModifiers::CONTROL
+            && !self
+                .codex_session_transcript_selection
+                .as_ref()
+                .is_some_and(|s| Some(s.tab_id) == self.active_pane_tab_id() && s.has_selection())
+        {
+            return self.confirm_plan(3, tx);
+        }
         let blocked = self.plan_blocked();
         let Some(plan) = self.plan_mut() else {
             return Ok(());
@@ -215,8 +238,16 @@ impl TuiApp {
         };
         match key.code {
             KeyCode::Esc => plan.dialog = None,
-            KeyCode::Up if !blocked => d.selected = (d.selected + 2) % 3,
-            KeyCode::Down if !blocked => d.selected = (d.selected + 1) % 3,
+            KeyCode::Up | KeyCode::Down => {
+                let first = if blocked { 2 } else { 0 };
+                let last = if blocked && plan.task.is_none() { 3 } else { 4 };
+                d.selected = match key.code {
+                    KeyCode::Up if d.selected <= first => last,
+                    KeyCode::Up => d.selected - 1,
+                    _ if d.selected >= last => first,
+                    _ => d.selected + 1,
+                };
+            }
             KeyCode::Home
             | KeyCode::End
             | KeyCode::PageUp
@@ -243,13 +274,13 @@ impl TuiApp {
         }
         let point = (mouse.column, mouse.row).into();
         if self.plan_visible() {
-            if let Some(actions) = self
+            if let Some((actions, offset)) = self
                 .current_plan()
                 .and_then(|p| p.dialog.as_ref())
-                .map(|d| d.actions)
+                .map(|d| (d.actions, d.offset))
                 && actions.contains(point)
             {
-                self.confirm_plan(usize::from(mouse.row - actions.y), tx)?;
+                self.confirm_plan(offset + usize::from(mouse.row - actions.y), tx)?;
                 return Ok(true);
             }
         } else if let Some((id, generation, area)) = self.layout.plan_ready_hit
@@ -270,6 +301,49 @@ impl TuiApp {
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         if !self.plan_visible() {
+            return Ok(());
+        }
+        if choice == 3 {
+            match set_clipboard_text(&self.current_plan().unwrap().text) {
+                Ok(()) => {
+                    self.error_message = None;
+                    self.status_message = Some("Copied plan".into());
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("clipboard unavailable: {error:#}"))
+                }
+            }
+            return Ok(());
+        }
+        if choice == 4 {
+            let existing = self.current_plan().unwrap().task;
+            let id = match existing {
+                Some(id) => id,
+                None if self.plan_blocked() || !self.ensure_workspace_owner("send plan") => {
+                    return Ok(());
+                }
+                None => match self.import_proposal() {
+                    Ok(id) => {
+                        self.error_message = None;
+                        self.plan_mut().unwrap().task = Some(id);
+                        self.refresh_tasks();
+                        self.try_start_queued_tasks(tx);
+                        id
+                    }
+                    Err(error) => {
+                        self.error_message = Some(format!("Cannot send plan: {error:#}"));
+                        return Ok(());
+                    }
+                },
+            };
+            self.open_existing_dashboard_or_create();
+            self.selected_task_card = Some(
+                self.active_task_key_for_task_id(id)
+                    .map_or(TaskCardSelection::Recent(id), TaskCardSelection::Active),
+            );
+            return Ok(());
+        }
+        if choice > 4 {
             return Ok(());
         }
         if choice == 2 {
@@ -309,5 +383,30 @@ impl TuiApp {
         self.focus_pane = FocusPane::Composer;
         self.composer.focus = ComposerFocus::Prompt;
         self.submit_interactive_launch(None, &prompt, tx, SubmissionIntent::Automatic)
+    }
+}
+
+impl TuiApp {
+    fn import_proposal(&self) -> Result<Uuid> {
+        let tab = self.focused_chat().context("Missing planning chat")?;
+        let proposal = self.current_plan().context("Stale proposal")?;
+        let record = self
+            .interactive_sessions
+            .iter()
+            .find(|r| r.id == tab.session_id)
+            .context("Missing planning history")?;
+        anyhow::ensure!(
+            record.cwd == tab.cwd && record.harness == tab.harness && record.ask.is_none(),
+            "Chat identity changed"
+        );
+        let (input, import) =
+            record.capture_plan(&tab.state_dir, proposal.generation, &proposal.text)?;
+        let options = self.workflow_options(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID);
+        TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real()).prepare_interactive_plan(
+            &self.state_dir,
+            input,
+            options,
+            import,
+        )
     }
 }

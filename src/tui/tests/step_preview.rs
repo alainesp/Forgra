@@ -2095,6 +2095,35 @@ fn history_notes_count_auxiliary_classifications_and_explains() {
 }
 
 #[test]
+fn interactive_proposal_history_uses_classifier_model_and_tokens_without_io() {
+    use crate::tui::task_cost::{AttemptUsage, TokenCount, UsageTokens};
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let plan = &mut run.metadata.step_executions[0];
+    plan.interactive_import = true;
+    let mut classifier = recorded_request();
+    classifier.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    plan.requests.push(classifier);
+    let usage = AttemptUsage::from_cost(
+        None,
+        UsageTokens {
+            input: TokenCount::recorded(42),
+            output: TokenCount::recorded(8),
+            cached: TokenCount::recorded(0),
+        },
+    );
+    let usage = BTreeMap::from([(plan.sequence, usage)]);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let rows = model_execution::history_with_usage(&run.metadata, false, &usage);
+        let cells = &rows[0].settings[0];
+        assert!(cells.model.contains("Astra"));
+        assert_eq!(cells.confirmed, "Yes");
+        assert_eq!(cells.tokens, "42 / 8 / 0");
+    }
+}
+
+#[test]
 fn classifier_repair_history_counts_one_classification() {
     use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
     let (_temp, root) = temp_root();

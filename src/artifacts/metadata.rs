@@ -856,6 +856,8 @@ impl TranscriptStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interactive_import: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<StepStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1321,6 +1323,7 @@ impl TaskMetadata {
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
         self.step_executions.push(StepExecutionRecord {
+            interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
             requests: Vec::new(),
@@ -1760,6 +1763,7 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
+                    interactive_import: false,
                     outcome: None,
                     forecast: Vec::new(),
                     requests: Vec::new(),
@@ -1779,6 +1783,7 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
+                    interactive_import: false,
                     outcome: None,
                     forecast: Vec::new(),
                     requests: Vec::new(),

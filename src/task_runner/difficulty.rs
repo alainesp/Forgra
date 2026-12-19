@@ -231,6 +231,22 @@ pub(super) fn recoverable(
     let Some(plan) = metadata.step(&step.id) else {
         return Ok(false);
     };
+    if plan.status == StepStatus::Pending
+        && metadata.latest_step_execution("plan").is_some_and(|e| {
+            e.interactive_import
+                && e.attempt == plan.attempts
+                && matches!(e.difficulty, Some(Progress::Pending))
+        })
+    {
+        let execution = store.latest_execution("plan")?;
+        anyhow::ensure!(
+            execution
+                .output_path(StepArtifactFormat::Markdown)
+                .is_file(),
+            "Missing imported plan"
+        );
+        return Ok(true);
+    }
     if !matches!(
         plan.status,
         StepStatus::Running | StepStatus::Blocked | StepStatus::Failed
@@ -447,6 +463,7 @@ impl TaskRunner {
         automatic_review_reworks: &mut u32,
         harness: HarnessKind,
         mut profile: HarnessOptions,
+        selection: crate::artifacts::ModelSelection,
     ) -> Result<StepDisposition> {
         let plan = store.read_markdown_artifact("plan")?;
         let execution = metadata
@@ -504,6 +521,7 @@ impl TaskRunner {
                     .with_catalog_root(&options.catalog_root)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
                 );
+                execution.output.selection = Some(Box::new(selection));
                 execution.idle_recovery.policy.max_recoveries = 0;
                 let request = HarnessRequest {
                     harness,

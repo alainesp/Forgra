@@ -143,6 +143,10 @@ By default Implement and Review independently select profiles from the accepted 
 
 This applies to CLI, tracker and automation launches and existing tasks. Start, resume and retry read current project profiles while retaining the task’s graph, frozen prompts and saved [composer choices](tui.md#composer-workflows). Each invocation records its effective role and settings. Before a launch with images, Forgra checks all automatic candidates and each Manual selection for known incompatibilities. The selected model is checked again during execution.
 
+When you send a standalone interactive proposal to `plan_implement_review`, the task imports the consecutive completed Plan turns ending with that proposal. The first execution contains the original request in `prompt.md`, the final proposal in `plan.md`, a readable v3 `transcript.md`, and `interactive-source.json` with turn details and references to archived images and OpenCode text snapshots. These copies remain available after chat deletion. Attachments are for reference only. Historical usage stays with the chat.
+
+Scheduling acquires an isolated worktree from the chat’s Git target, excluding uncommitted edits. Plan timing and task usage begin with classification using the saved workflow Plan profile and only the proposal as input. The configured Plan checkpoint applies. Rejecting it starts a fresh planning attempt and retains the imported execution.
+
 Each Plan execution stores classification progress and, on success, a high, medium or low rating with a short explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer after its bounded repair attempt, unexpected question or ordinary provider failure produces a concise fixed-cause warning and a neutral Difficulty unavailable badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
 
 ### Codex Plan interview

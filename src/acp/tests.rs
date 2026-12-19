@@ -1608,6 +1608,31 @@ async fn whole_form_retries_invalid_json_and_schema_errors_with_local_references
 }
 
 #[tokio::test]
+async fn acp_form_transcript_sensitivity_covers_password_and_write_only_fields() {
+    for (field, secret) in [
+        (json!({"type":"string","format":"password"}), true),
+        (json!({"type":"string","writeOnly":true}), true),
+        (json!({"type":"string"}), false),
+    ] {
+        let schema = json!({"type":"object","properties":{"value":field}});
+        for dialog in [form_dialog(&schema), opencode_dialog(&schema, None)] {
+            let result = dialog
+                .interact(|q| {
+                    assert!(matches!(
+                        q.kind,
+                        crate::harness_adapters::HarnessQuestionKind::AcpFormQuestion { .. }
+                    ));
+                    assert_eq!(q.explain.is_none(), secret);
+                    std::future::ready(Ok(live_answer(0, "orchid")))
+                })
+                .await
+                .unwrap();
+            assert!(matches!(result, DialogAnswer::Reply(v) if v["content"]["value"] == "orchid"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn explain_acp_sensitivity_includes_references() {
     for key in ["isSensitive", "is_secret", "writeOnly"] {
         for referenced in [false, true] {

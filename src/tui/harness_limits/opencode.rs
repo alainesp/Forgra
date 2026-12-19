@@ -575,10 +575,7 @@ impl OpenCodeLimits {
         use DetailTextStyle::Warning;
         use HarnessLimitsDetailRow::{Styled, Text};
 
-        let mut rows = vec![Styled(vec![(
-            "OpenCode".to_owned(),
-            DetailTextStyle::Heading,
-        )])];
+        let mut rows = Vec::new();
         if let Some(sampled) = &self.snapshot {
             let age = relative_epoch_text(sampled.sampled_at, now_epoch_secs);
             rows.push(Text(format!("Refreshed: {age}")));
@@ -1093,7 +1090,6 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "OpenCode",
                 "Refreshed: now",
                 "Go",
                 "  5h         5% left  resets in 4h",
@@ -1107,7 +1103,7 @@ mod tests {
         );
         assert!(lines.iter().all(|line| !line.ends_with(' ')), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains('\t')), "{lines:?}");
-        let reset_starts: Vec<_> = lines[3..6]
+        let reset_starts: Vec<_> = lines[2..5]
             .iter()
             .map(|line| {
                 let offset = line.find("reset").unwrap();
@@ -1115,12 +1111,12 @@ mod tests {
             })
             .collect();
         assert_eq!(reset_starts, [22, 22, 22]);
-        let limited = &lines[4];
+        let limited = &lines[3];
         assert_eq!(
             display_width(&limited[..limited.find("limited").unwrap()]),
             41
         );
-        let reached = &lines[9];
+        let reached = &lines[8];
         assert_eq!(
             display_width(&reached[..reached.find("reached").unwrap()]),
             55

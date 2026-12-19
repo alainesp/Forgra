@@ -2072,6 +2072,9 @@ impl TuiApp {
                 if !detail.is_empty() {
                     detail.push(HarnessLimitsDetailRow::Text(String::new()));
                 }
+                if view == LimitsView::Overview {
+                    detail.push(HarnessLimitsDetailRow::Text("OpenCode".to_owned()));
+                }
                 detail.extend(rows);
             }
         }

@@ -112,6 +112,14 @@ fn limits_overlay_rows(app: &mut TuiApp, buffer: &Buffer) -> (Rect, Vec<String>)
     (popup, rows)
 }
 
+fn assert_no_dedicated_opencode_heading(rows: &[String]) {
+    assert!(
+        rows.iter()
+            .all(|row| !row.trim_start().starts_with("OpenCode")),
+        "dedicated OpenCode dialog should not repeat its heading: {rows:?}"
+    );
+}
+
 fn limits_row(rows: &[String], needle: &str) -> String {
     rows.iter()
         .find(|row| row.contains(needle))
@@ -190,10 +198,14 @@ fn opencode_footer_loading_empty_unavailable_and_failed_states_stay_quiet() {
     let mut loading = test_app(root.clone());
     select_opencode(&mut loading, None);
     loading.open_limits_view(Rect::default(), LimitsView::OpenCode);
-    let text = render_to_text(&mut loading, 120, 30);
+    let buffer = render_to_buffer(&mut loading, 120, 30);
+    let text = buffer_to_text(&buffer);
+    let (_, rows) = limits_overlay_rows(&mut loading, &buffer);
     assert!(text.contains("OpenCode Harness Limits"));
     assert!(text.contains("loading OpenCode limits"), "{text}");
     assert!(!text.contains("Reset Credits"));
+    assert_no_dedicated_opencode_heading(&rows);
+    assert_eq!(rows[0].trim(), "loading OpenCode limits", "{rows:?}");
 
     let (_temp, root) = temp_root();
     let mut empty = test_app(root);
@@ -201,11 +213,16 @@ fn opencode_footer_loading_empty_unavailable_and_failed_states_stay_quiet() {
     empty.sync_limit_relevance();
     deliver(&mut empty, Ok(LimitsOutcome::NoLimits));
     empty.open_limits_view(Rect::default(), LimitsView::OpenCode);
-    let text = render_to_text(&mut empty, 120, 30);
+    let buffer = render_to_buffer(&mut empty, 120, 30);
+    let text = buffer_to_text(&buffer);
+    let (_, rows) = limits_overlay_rows(&mut empty, &buffer);
     assert!(text.contains("no limits reported"), "{text}");
     assert!(!text.contains("limits unavailable"));
     assert!(!text.contains("error:"));
     assert!(!text.contains("Reset Credits"));
+    assert_no_dedicated_opencode_heading(&rows);
+    assert!(rows[0].starts_with("Refreshed:"), "{rows:?}");
+    assert_eq!(rows[1].trim(), "no limits reported", "{rows:?}");
 
     let (_temp, root) = temp_root();
     let mut unsupported = test_app(root);
@@ -213,10 +230,14 @@ fn opencode_footer_loading_empty_unavailable_and_failed_states_stay_quiet() {
     unsupported.sync_limit_relevance();
     deliver(&mut unsupported, Ok(LimitsOutcome::Unsupported));
     unsupported.open_limits_view(Rect::default(), LimitsView::OpenCode);
-    let text = render_to_text(&mut unsupported, 120, 30);
+    let buffer = render_to_buffer(&mut unsupported, 120, 30);
+    let text = buffer_to_text(&buffer);
+    let (_, rows) = limits_overlay_rows(&mut unsupported, &buffer);
     assert!(text.contains("limits unavailable"), "{text}");
     assert!(!text.contains("error:"));
     assert!(!text.contains("Reset Credits"));
+    assert_no_dedicated_opencode_heading(&rows);
+    assert_eq!(rows[0].trim(), "limits unavailable", "{rows:?}");
 
     let (_temp, root) = temp_root();
     let mut failed = test_app(root);
@@ -227,10 +248,14 @@ fn opencode_footer_loading_empty_unavailable_and_failed_states_stay_quiet() {
         Err("OpenCode usage limits request failed.".to_owned()),
     );
     failed.open_limits_view(Rect::default(), LimitsView::OpenCode);
-    let text = render_to_text(&mut failed, 120, 30);
+    let buffer = render_to_buffer(&mut failed, 120, 30);
+    let text = buffer_to_text(&buffer);
+    let (_, rows) = limits_overlay_rows(&mut failed, &buffer);
     assert!(text.contains("limits unavailable"), "{text}");
     assert!(text.contains("error: OpenCode usage limits request failed."));
     assert!(!text.contains("Reset Credits"));
+    assert_no_dedicated_opencode_heading(&rows);
+    assert_eq!(rows[0].trim(), "limits unavailable", "{rows:?}");
 }
 
 #[test]
@@ -269,7 +294,9 @@ fn opencode_footer_click_dialog_palette_overview_and_no_reset_controls() {
         app.harness_limits_overlay.as_ref().unwrap().view,
         LimitsView::OpenCode
     );
-    let text = render_to_text(&mut app, 160, 36);
+    let buffer = render_to_buffer(&mut app, 160, 36);
+    let text = buffer_to_text(&buffer);
+    let (_, rows) = limits_overlay_rows(&mut app, &buffer);
     assert!(text.contains("OpenCode Harness Limits"));
     assert!(text.contains("$12.40 left of $20.00"), "{text}");
     assert!(text.contains("All spend"));
@@ -278,6 +305,8 @@ fn opencode_footer_click_dialog_palette_overview_and_no_reset_controls() {
     assert!(!text.contains("Use banked reset"));
     assert!(!text.contains("wrk_fixture_private"));
     assert!(!text.contains("private@example.com"));
+    assert_no_dedicated_opencode_heading(&rows);
+    assert!(rows[0].starts_with("Refreshed:"), "{rows:?}");
     assert!(app.layout.banked_reset_hits.is_empty());
     app.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -307,9 +336,14 @@ fn opencode_footer_click_dialog_palette_overview_and_no_reset_controls() {
         app.harness_limits_overlay.as_ref().unwrap().view,
         LimitsView::OpenCode
     );
-    let text = render_to_text(&mut app, 160, 36);
+    let buffer = render_to_buffer(&mut app, 160, 36);
+    let text = buffer_to_text(&buffer);
+    let (_, rows) = limits_overlay_rows(&mut app, &buffer);
+    assert!(text.contains("OpenCode Harness Limits"), "{text}");
     assert!(text.contains("Go") && text.contains("85% left"), "{text}");
     assert!(text.contains("$12.40 left of $20.00"), "{text}");
+    assert_no_dedicated_opencode_heading(&rows);
+    assert!(rows[0].starts_with("Refreshed:"), "{rows:?}");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
         .unwrap();
 
@@ -801,11 +835,11 @@ fn opencode_overview_section_uses_the_same_aligned_rows() {
     app.open_limits_view(Rect::default(), LimitsView::OpenCode);
     let dedicated_buffer = render_to_buffer(&mut app, 160, 40);
     let (_, dedicated_rows) = limits_overlay_rows(&mut app, &dedicated_buffer);
-    let dedicated_start = dedicated_rows
-        .iter()
-        .position(|row| row.trim_end() == "OpenCode")
-        .expect("dedicated OpenCode heading");
-    let dedicated_section = &dedicated_rows[dedicated_start..];
+    assert_no_dedicated_opencode_heading(&dedicated_rows);
+    assert!(
+        dedicated_rows[0].starts_with("Refreshed:"),
+        "{dedicated_rows:?}"
+    );
     let needles = [
         "5h",
         "weekly",
@@ -816,7 +850,7 @@ fn opencode_overview_section_uses_the_same_aligned_rows() {
     ];
     let expected: Vec<_> = needles
         .iter()
-        .map(|needle| limits_row(dedicated_section, needle).trim_end().to_owned())
+        .map(|needle| limits_row(&dedicated_rows, needle).trim_end().to_owned())
         .collect();
 
     app.open_limits_view(Rect::default(), LimitsView::Overview);
@@ -827,6 +861,7 @@ fn opencode_overview_section_uses_the_same_aligned_rows() {
         .position(|row| row.trim_end() == "OpenCode")
         .expect("overview OpenCode heading");
     let overview_section = &overview_rows[overview_start..];
+    assert_eq!(overview_section[0].trim_end(), "OpenCode");
     assert!(
         overview_section.iter().any(|row| row.trim_end() == "Go"),
         "{overview_section:?}"
@@ -904,7 +939,8 @@ fn opencode_footer_and_dialog_render_and_type_without_io() {
     assert!(footer.contains("OpenCode Go 5h 85%"), "{footer}");
     app.open_limits_view(Rect::default(), LimitsView::OpenCode);
     let text = render_to_text(&mut app, 160, 36);
-    assert!(text.contains("OpenCode Go"), "{text}");
+    assert!(text.contains("OpenCode Harness Limits"), "{text}");
+    assert!(text.contains("Go") && text.contains("85% left"), "{text}");
     assert!(text.contains("Console budgets"), "{text}");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
         .unwrap();

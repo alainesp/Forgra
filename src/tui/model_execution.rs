@@ -628,25 +628,97 @@ fn changes(prev: &ModelRequest, r: &ModelRequest) -> Vec<String> {
     }
     changes
 }
-pub(super) const HEADERS: [&str; 12] = [
-    "Step",
-    "Status",
-    "Cost",
-    "Tokens in",
-    "Tokens out",
-    "Cached",
-    "Provider",
-    "Model",
-    "Effort",
-    "Confirmed",
-    "Profile",
-    "Notes",
-];
-pub(super) type Cells = [String; 12];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryColumn {
+    Step,
+    Status,
+    Cost,
+    Tokens,
+    Model,
+    Confirmed,
+    Notes,
+}
+
+impl HistoryColumn {
+    pub(super) const fn header(self) -> &'static str {
+        match self {
+            Self::Step => "Step",
+            Self::Status => "Status",
+            Self::Cost => "Cost",
+            Self::Tokens => "Tokens in/out/cached",
+            Self::Model => "Provider/Model/Effort",
+            Self::Confirmed => "Confirmed",
+            Self::Notes => "Notes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct HistoryCells {
+    pub step: String,
+    pub cost: String,
+    pub tokens: String,
+    pub model: String,
+    pub confirmed: String,
+    pub notes: String,
+}
+
+impl HistoryCells {
+    pub(super) fn value(&self, column: HistoryColumn) -> &str {
+        match column {
+            HistoryColumn::Step => &self.step,
+            HistoryColumn::Status => "",
+            HistoryColumn::Cost => &self.cost,
+            HistoryColumn::Tokens => &self.tokens,
+            HistoryColumn::Model => &self.model,
+            HistoryColumn::Confirmed => &self.confirmed,
+            HistoryColumn::Notes => &self.notes,
+        }
+    }
+
+    pub(super) fn values_mut(&mut self) -> [&mut String; 6] {
+        [
+            &mut self.step,
+            &mut self.cost,
+            &mut self.tokens,
+            &mut self.model,
+            &mut self.confirmed,
+            &mut self.notes,
+        ]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct HistoryRow {
     pub sequence: u32,
-    pub settings: Vec<Cells>,
+    pub status: String,
+    pub settings: Vec<HistoryCells>,
+}
+
+impl HistoryRow {
+    pub(super) fn value(&self, setting: usize, column: HistoryColumn) -> &str {
+        if column == HistoryColumn::Status {
+            return if setting == 0 { &self.status } else { "" };
+        }
+        self.settings
+            .get(setting)
+            .map_or("", |cells| cells.value(column))
+    }
+}
+
+pub(super) fn history_columns(rows: &[HistoryRow]) -> Vec<HistoryColumn> {
+    let mut columns = vec![HistoryColumn::Step];
+    if rows.iter().any(|row| row.status != "Completed") {
+        columns.push(HistoryColumn::Status);
+    }
+    columns.extend([
+        HistoryColumn::Cost,
+        HistoryColumn::Tokens,
+        HistoryColumn::Model,
+        HistoryColumn::Confirmed,
+        HistoryColumn::Notes,
+    ]);
+    columns
 }
 
 fn actual_model(r: &ModelRequest) -> Option<&str> {
@@ -662,20 +734,24 @@ fn actual_model(r: &ModelRequest) -> Option<&str> {
 fn selection_notes(r: &ModelRequest, full: bool) -> Vec<String> {
     let s = &r.selection;
     let mut notes = Vec::new();
-    if full {
-        notes.push(profile(s));
-    } else {
-        if s.manual {
-            notes.push("Manual".into());
-        }
-        if let Some(d) = s.difficulty {
-            notes.push(format!("{d:?} difficulty"));
-        } else if s.plan.is_some() && !s.manual {
-            notes.push("Difficulty unavailable".into());
-        }
-        if let Some(f) = &s.fallback {
-            notes.push(format!("Fallback: {f}"));
-        }
+    if s.manual {
+        notes.push(if full {
+            "Manually selected".into()
+        } else {
+            "Manual".into()
+        });
+    }
+    if let Some(d) = s.difficulty {
+        notes.push(format!("{d:?} difficulty"));
+    } else if s.plan.is_some() && !s.manual {
+        notes.push("Difficulty unavailable".into());
+    }
+    if let Some(f) = &s.fallback {
+        notes.push(if full {
+            f.clone()
+        } else {
+            format!("Fallback: {f}")
+        });
     }
     for (field, source) in [
         ("Provider", s.provider_origin),
@@ -838,19 +914,24 @@ fn history_rows(
                 } else {
                     "No"
                 };
-                let mut cells = std::array::from_fn(|_| String::new());
-                cells[6] = transition(provider, actual_provider.as_deref());
-                cells[7] = model;
-                cells[8] = effort;
-                cells[9] = confirmation.into();
-                cells[10] = profile_label(s).into();
-                cells[11] = selection_notes(r, full).join(" · ");
+                let cells = HistoryCells {
+                    model: [
+                        transition(provider, actual_provider.as_deref()),
+                        model,
+                        effort,
+                    ]
+                    .join(" / "),
+                    confirmed: confirmation.into(),
+                    notes: selection_notes(r, full).join(" · "),
+                    ..Default::default()
+                };
                 if !settings.contains(&cells) {
                     settings.push(cells);
                 }
             }
             let mut notes = vec![];
-            let outcome = if let Some(r) = main(meta, e) {
+            let main_request = main(meta, e);
+            let outcome = if let Some(r) = main_request {
                 if let Some(prev) = meta
                     .step_executions
                     .iter()
@@ -862,9 +943,11 @@ fn history_rows(
                 }
                 status(meta, e, r)
             } else {
-                settings.push(std::array::from_fn(|i| {
-                    if i == 11 { String::new() } else { "—".into() }
-                }));
+                settings.push(HistoryCells {
+                    model: "—".into(),
+                    confirmed: "—".into(),
+                    ..Default::default()
+                });
                 e.outcome.map_or_else(|| "—".into(), |v| format!("{v:?}"))
             };
             let explains = e
@@ -885,33 +968,38 @@ fn history_rows(
             }
             let first = &mut settings[0];
             let count = attempt_counts.get(e.step_id.as_str()).copied().unwrap_or(1);
-            first[0] = if count > 1 || e.attempt != 1 {
+            first.step = if count > 1 || e.attempt != 1 {
                 format!("{name} #{}", e.attempt)
             } else {
                 name
             };
-            first[1] = outcome;
-            let (cost, tokens_in, tokens_out, cached) = match usage.get(&e.sequence) {
+            let (cost, tokens) = match usage.get(&e.sequence) {
                 Some(usage) => (
                     usage.cost_text(),
-                    usage.tokens_in_compact(),
-                    usage.tokens_out_compact(),
-                    usage.cached_compact(),
+                    format!(
+                        "{} / {} / {}",
+                        usage.tokens_in_compact(),
+                        usage.tokens_out_compact(),
+                        usage.cached_compact()
+                    ),
                 ),
-                None => ("—".into(), "—".into(), "—".into(), "—".into()),
+                None => ("—".into(), "— / — / —".into()),
             };
-            first[2] = cost;
-            first[3] = tokens_in;
-            first[4] = tokens_out;
-            first[5] = cached;
+            first.cost = cost;
+            first.tokens = if main_request.is_some() {
+                tokens
+            } else {
+                "—".into()
+            };
             for note in notes {
-                if !first[11].is_empty() {
-                    first[11].push_str(" · ");
+                if !first.notes.is_empty() {
+                    first.notes.push_str(" · ");
                 }
-                first[11].push_str(&note);
+                first.notes.push_str(&note);
             }
             HistoryRow {
                 sequence: e.sequence,
+                status: outcome,
                 settings,
             }
         })
@@ -941,23 +1029,26 @@ fn format_history(rows: Vec<HistoryRow>) -> String {
             .replace("\r\n", "\n")
             .replace(['\r', '\n'], "<br>")
     }
-    let mut result = format!(
-        "| {} |\n| {} |",
-        HEADERS.join(" | "),
-        ["---"; 12].join(" | ")
-    );
+    let columns = history_columns(&rows);
+    let headers = columns
+        .iter()
+        .map(|column| column.header())
+        .collect::<Vec<_>>();
+    let separator = vec!["---"; columns.len()].join(" | ");
+    let mut result = format!("| {} |\n| {separator} |", headers.join(" | "));
     for row in rows {
-        let cells: [String; 12] = std::array::from_fn(|i| {
-            let mut values = row
-                .settings
-                .iter()
-                .map(|s| escape(&s[i]))
-                .collect::<Vec<_>>();
-            while values.last().is_some_and(String::is_empty) {
-                values.pop();
-            }
-            values.join("<br>")
-        });
+        let cells = columns
+            .iter()
+            .map(|&column| {
+                let mut values = (0..row.settings.len())
+                    .map(|setting| escape(row.value(setting, column)))
+                    .collect::<Vec<_>>();
+                while values.last().is_some_and(String::is_empty) {
+                    values.pop();
+                }
+                values.join("<br>")
+            })
+            .collect::<Vec<_>>();
         result.push_str(&format!("\n| {} |", cells.join(" | ")));
     }
     result

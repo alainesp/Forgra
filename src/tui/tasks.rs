@@ -127,81 +127,108 @@ struct HistoryLayout {
     fragments: Option<Vec<super::selectable_text::TableFragment>>,
     setting: usize,
     width: u16,
-    columns: [usize; 12],
-    ascii: bool,
+    columns: Vec<model_execution::HistoryColumn>,
+    widths: Vec<usize>,
 }
 
 impl HistoryLayout {
     fn new(rows: &[model_execution::HistoryRow], width: u16) -> Self {
+        use model_execution::HistoryColumn;
         use unicode_width::UnicodeWidthStr;
-        let mut columns = model_execution::HEADERS.map(UnicodeWidthStr::width);
-        for cells in rows.iter().flat_map(|r| &r.settings) {
-            for (size, value) in columns.iter_mut().zip(cells) {
-                *size = (*size).max(value.width());
+        let columns = model_execution::history_columns(rows);
+        let mut widths = columns
+            .iter()
+            .map(|column| UnicodeWidthStr::width(column.header()))
+            .collect::<Vec<_>>();
+        for row in rows {
+            for setting in 0..row.settings.len() {
+                for (index, column) in columns.iter().enumerate() {
+                    widths[index] = widths[index].max(row.value(setting, *column).width());
+                }
             }
         }
         let available = usize::from(width);
-        let total = |sizes: &[usize; 12]| {
-            sizes
+        let total = |widths: &[usize]| {
+            widths
                 .iter()
                 .filter(|&&v| v > 0)
                 .map(|v| v + 2)
                 .sum::<usize>()
                 .saturating_sub(2)
         };
-        if total(&columns) > available {
-            for (size, cap) in columns
-                .iter_mut()
-                .zip([14, 10, 7, 9, 10, 6, 8, 16, 12, 9, 10, 12])
-            {
+        if total(&widths) > available {
+            for (size, column) in widths.iter_mut().zip(&columns) {
+                let cap = match column {
+                    HistoryColumn::Step => 14,
+                    HistoryColumn::Status => 14,
+                    HistoryColumn::Cost => 7,
+                    HistoryColumn::Tokens => 24,
+                    HistoryColumn::Model => 28,
+                    HistoryColumn::Confirmed => 10,
+                    HistoryColumn::Notes => 12,
+                };
                 *size = (*size).min(cap);
             }
         }
-        for i in [11, 10, 9, 8, 6] {
-            if total(&columns) <= available {
+        for field in [
+            HistoryColumn::Notes,
+            HistoryColumn::Confirmed,
+            HistoryColumn::Model,
+            HistoryColumn::Tokens,
+            HistoryColumn::Cost,
+        ] {
+            if total(&widths) <= available {
                 break;
             }
-            columns[i] = 0;
-        }
-        if total(&columns) > available {
-            columns[3] = 0;
-            columns[4] = 0;
-            columns[5] = 0;
-        }
-        for i in [7, 2] {
-            if total(&columns) <= available {
-                break;
+            if let Some(index) = columns.iter().position(|column| *column == field) {
+                widths[index] = 0;
             }
-            columns[i] = 0;
         }
-        while total(&columns) > available {
-            let Some(i) = [0, 1]
-                .into_iter()
-                .filter(|&i| columns[i] > model_execution::HEADERS[i].len())
-                .max_by_key(|&i| columns[i])
-            else {
-                columns = [available.max(1), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        while total(&widths) > available {
+            let shrinkable = columns
+                .iter()
+                .enumerate()
+                .filter(|(index, column)| {
+                    matches!(column, HistoryColumn::Step | HistoryColumn::Status)
+                        && widths[*index] > UnicodeWidthStr::width(column.header())
+                })
+                .max_by_key(|(index, _)| widths[*index])
+                .map(|(index, _)| index);
+            let Some(index) = shrinkable else {
+                for (index, column) in columns.iter().enumerate() {
+                    widths[index] = if *column == HistoryColumn::Step {
+                        available.max(1)
+                    } else {
+                        0
+                    };
+                }
                 break;
             };
-            columns[i] -= 1;
+            widths[index] -= 1;
         }
-        if let Some(last) = [11, 7, 1, 0].into_iter().find(|&i| columns[i] > 0) {
-            let extra = available.saturating_sub(total(&columns));
-            columns[last] += extra;
+        if let Some(last) = (0..widths.len()).rev().find(|&index| widths[index] > 0) {
+            let extra = available.saturating_sub(total(&widths));
+            widths[last] += extra;
         }
         Self {
             width,
             columns,
+            widths,
             fragments: None,
             setting: 0,
-            ascii: false,
         }
     }
 
-    fn record(&mut self, field: usize, row: usize, column: usize, start: isize) {
+    fn record(
+        &mut self,
+        field: model_execution::HistoryColumn,
+        row: usize,
+        column: usize,
+        start: isize,
+    ) {
         if let Some(fragments) = &mut self.fragments {
             fragments.push(super::selectable_text::TableFragment {
-                cell: (self.setting, field),
+                cell: (self.setting, field as usize),
                 row,
                 column,
                 start,
@@ -209,20 +236,21 @@ impl HistoryLayout {
         }
     }
 
-    fn grid(&mut self, cells: &model_execution::Cells, start: usize) -> Vec<Line<'static>> {
+    fn grid(&mut self, values: &[String], start: usize) -> Vec<Line<'static>> {
         let mut lines = vec![Line::default()];
         let mut column: usize = 0;
-        let columns = self.columns;
-        for (i, (width, value)) in columns.into_iter().zip(cells.iter()).enumerate() {
+        let widths = self.widths.clone();
+        for (index, (width, value)) in widths.into_iter().zip(values.iter()).enumerate() {
             if width == 0 {
                 continue;
             }
+            let field = self.columns[index];
             let mut row = start;
             let wrapped = super::shared::soft_wrap_with_offsets(
                 &Line::from(value.clone()),
                 width as u16,
                 |offset| {
-                    self.record(i, row, column, offset as isize);
+                    self.record(field, row, column, offset as isize);
                     row += 1;
                 },
             );
@@ -238,15 +266,14 @@ impl HistoryLayout {
 
     fn append_labeled(
         &mut self,
-        field: usize,
-        cells: &model_execution::Cells,
+        field: model_execution::HistoryColumn,
+        value: &str,
         lines: &mut Vec<Line<'static>>,
     ) {
-        let label = model_execution::HEADERS[field];
-        let text = format!("{label}: {}", cells[field]);
+        let label = field.header();
+        let text = format!("{label}: {value}");
         let label_width = label.chars().count() + 2;
-        let base = lines.len();
-        let mut first_row = base;
+        let mut first_row = lines.len();
         let wrapped =
             super::shared::soft_wrap_with_offsets(&Line::from(text), self.width, |offset| {
                 self.record(field, first_row, 0, offset as isize - label_width as isize);
@@ -255,76 +282,39 @@ impl HistoryLayout {
         lines.extend(wrapped);
     }
 
-    fn append_tokens(&mut self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
-        let separator = if self.ascii { " - " } else { " · " };
-        let parts = [
-            (3, cells[3].as_str(), " in"),
-            (4, cells[4].as_str(), " out"),
-            (5, cells[5].as_str(), " cached"),
-        ];
-        let mut text = String::from("Tokens: ");
-        let mut ranges = Vec::with_capacity(parts.len());
-        for (index, (field, value, suffix)) in parts.iter().enumerate() {
-            if index > 0 {
-                text.push_str(separator);
-            }
-            let start = text.chars().count();
-            text.push_str(value);
-            let end = text.chars().count();
-            ranges.push((*field, start, end));
-            text.push_str(suffix);
-        }
-        let chars: Vec<char> = text.chars().collect();
-        let mut row_starts = Vec::new();
-        let wrapped =
-            super::shared::soft_wrap_with_offsets(&Line::from(text), self.width, |offset| {
-                row_starts.push(offset)
-            });
-        let base = lines.len();
-        for (row_index, &row_start) in row_starts.iter().enumerate() {
-            let row_end = row_starts
-                .get(row_index + 1)
-                .copied()
-                .unwrap_or(chars.len());
-            for &(field, field_start, field_end) in &ranges {
-                if row_start >= field_end || row_end <= field_start {
-                    continue;
-                }
-                let segment_start = row_start.max(field_start);
-                let prefix: String = chars[row_start..segment_start].iter().collect();
-                let column = display_width(&prefix);
-                let start = row_start as isize - field_start as isize
-                    + (segment_start - row_start) as isize;
-                self.record(field, base + row_index, column, start);
-            }
-        }
-        lines.extend(wrapped);
-    }
-
-    fn append(&mut self, cells: &model_execution::Cells, lines: &mut Vec<Line<'static>>) {
-        if self
+    fn append(
+        &mut self,
+        row: &model_execution::HistoryRow,
+        setting: usize,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        use model_execution::HistoryColumn;
+        let values = self
             .columns
             .iter()
-            .zip(cells.iter())
+            .map(|&column| row.value(setting, column).to_owned())
+            .collect::<Vec<_>>();
+        if self
+            .widths
+            .iter()
+            .zip(&values)
             .any(|(width, value)| *width > 0 && !value.is_empty())
         {
-            lines.extend(self.grid(cells, lines.len()));
+            lines.extend(self.grid(&values, lines.len()));
         }
-        for i in [7, 8, 9, 6] {
-            if self.columns[i] == 0 && !cells[i].is_empty() {
-                self.append_labeled(i, cells, lines);
-            }
-        }
-        if self.columns[3] == 0
-            && self.columns[4] == 0
-            && self.columns[5] == 0
-            && cells[3..=5].iter().any(|value| !value.is_empty())
-        {
-            self.append_tokens(cells, lines);
-        }
-        for i in [2, 1, 10, 11] {
-            if self.columns[i] == 0 && !cells[i].is_empty() {
-                self.append_labeled(i, cells, lines);
+        for field in [
+            HistoryColumn::Notes,
+            HistoryColumn::Confirmed,
+            HistoryColumn::Model,
+            HistoryColumn::Tokens,
+            HistoryColumn::Cost,
+            HistoryColumn::Status,
+        ] {
+            let Some(index) = self.columns.iter().position(|column| *column == field) else {
+                continue;
+            };
+            if self.widths[index] == 0 && !values[index].is_empty() {
+                self.append_labeled(field, &values[index], lines);
             }
         }
         self.setting += 1;
@@ -335,48 +325,150 @@ impl HistoryLayout {
 fn history_attempt_layout_wraps_without_clipping() {
     let mut row = model_execution::HistoryRow {
         sequence: 1,
-        settings: vec![
-            [
-                "Plan #1",
-                "Completed",
-                "~$0.12",
-                "1.2k",
-                "300",
-                "100",
-                "Codex",
-                "Astra 6.3",
-                "High",
-                "Yes",
-                "Plan",
-                "1 classification",
-            ]
-            .map(String::from),
-        ],
+        status: "Failed".into(),
+        settings: vec![model_execution::HistoryCells {
+            step: "Plan #1".into(),
+            cost: "~$0.12".into(),
+            tokens: "1.2k / 300 / 100".into(),
+            model: "Codex / Astra 6.3 / High".into(),
+            confirmed: "Yes".into(),
+            notes: "1 classification".into(),
+        }],
     };
     let mut layout = HistoryLayout::new(std::slice::from_ref(&row), 220);
     let mut lines = Vec::new();
-    layout.append(&row.settings[0], &mut lines);
+    layout.append(&row, 0, &mut lines);
     assert_eq!(lines.len(), 1);
-    let header = layout.grid(&model_execution::HEADERS.map(String::from), 0)[0].to_string();
-    for (label, value) in model_execution::HEADERS.iter().zip(&row.settings[0]) {
-        assert_eq!(header.find(label), lines[0].to_string().rfind(value));
+    let header = layout.header().to_string();
+    let columns = model_execution::history_columns(std::slice::from_ref(&row));
+    for column in &columns {
+        assert!(header.contains(column.header()));
     }
-    row.settings[0][7] = "long-identifier-".repeat(6);
-    row.settings[0][11] = "wrapped notes ".repeat(10);
+    for value in [
+        "Plan #1",
+        "Failed",
+        "~$0.12",
+        "1.2k / 300 / 100",
+        "Codex / Astra 6.3 / High",
+        "Yes",
+        "1 classification",
+    ] {
+        assert!(lines[0].to_string().contains(value));
+    }
+    row.settings[0].model = "long-identifier-".repeat(6);
+    row.settings[0].notes = "wrapped notes ".repeat(10);
     for width in 12..=120 {
         let mut layout = HistoryLayout::new(std::slice::from_ref(&row), width);
         lines.clear();
-        layout.append(&row.settings[0], &mut lines);
+        layout.append(&row, 0, &mut lines);
         assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         let text = lines.iter().map(Line::to_string).collect::<String>();
         assert_eq!(text.matches("wrapped").count(), 10);
         if width == 40 {
-            for label in ["Provider:", "Profile:", "Notes:"] {
-                assert!(text.contains(label));
+            for label in ["Provider/Model/Effort:", "Notes:"] {
+                assert!(text.contains(label), "{text}");
             }
-            assert!(text.contains("Completed"));
+            assert!(!text.contains("Profile:"));
+            assert!(text.contains("Failed"));
         }
     }
+}
+
+#[test]
+fn history_layout_keeps_merged_fields_whole_and_maps_selection_fragments() {
+    use model_execution::HistoryColumn;
+    let row = model_execution::HistoryRow {
+        sequence: 1,
+        status: "Failed".into(),
+        settings: vec![
+            model_execution::HistoryCells {
+                step: "Plan #1".into(),
+                cost: "~$0.12".into(),
+                tokens: "1.2M / 25.1k / 60".into(),
+                model: "Codex / Astra 6.3 / High".into(),
+                confirmed: "Yes".into(),
+                notes: "first note".into(),
+            },
+            model_execution::HistoryCells {
+                model: "Codex / Astra 6.3 / Low".into(),
+                confirmed: "No".into(),
+                notes: "second note".into(),
+                ..Default::default()
+            },
+        ],
+    };
+    for width in 1..=200 {
+        let mut layout = HistoryLayout::new(std::slice::from_ref(&row), width);
+        layout.fragments = Some(Vec::new());
+        let mut lines = Vec::new();
+        layout.append(&row, 0, &mut lines);
+        layout.append(&row, 1, &mut lines);
+        assert!(
+            lines.iter().all(|line| line.width() <= usize::from(width)),
+            "width {width}: {lines:?}"
+        );
+        let text = lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("Tokens:"), "width {width}: {text}");
+        assert!(!text.contains("Profile:"), "width {width}: {text}");
+        let fragments = layout.fragments.unwrap();
+        let has_cell = |setting: usize, field: HistoryColumn| {
+            fragments
+                .iter()
+                .any(|fragment| fragment.cell == (setting, field as usize))
+        };
+        assert!(has_cell(0, HistoryColumn::Tokens), "width {width}");
+        assert!(!has_cell(1, HistoryColumn::Tokens), "width {width}");
+        assert!(has_cell(0, HistoryColumn::Model), "width {width}");
+        assert!(has_cell(1, HistoryColumn::Model), "width {width}");
+    }
+    let narrow = {
+        let mut layout = HistoryLayout::new(std::slice::from_ref(&row), 40);
+        let mut lines = Vec::new();
+        layout.append(&row, 0, &mut lines);
+        layout.append(&row, 1, &mut lines);
+        lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        narrow.matches("Provider/Model/Effort:").count(),
+        2,
+        "{narrow}"
+    );
+    assert_eq!(
+        narrow.matches("Tokens in/out/cached:").count(),
+        1,
+        "{narrow}"
+    );
+    assert_eq!(narrow.matches("Notes:").count(), 2, "{narrow}");
+    let notes = narrow.find("Notes:").unwrap();
+    let confirmed = narrow.find("Confirmed:").unwrap();
+    let model = narrow.find("Provider/Model/Effort:").unwrap();
+    let tokens = narrow.find("Tokens in/out/cached:").unwrap();
+    assert!(
+        notes < confirmed && confirmed < model && model < tokens,
+        "{narrow}"
+    );
+    let wide = {
+        let mut layout = HistoryLayout::new(std::slice::from_ref(&row), 220);
+        let mut lines = Vec::new();
+        layout.append(&row, 0, &mut lines);
+        layout.append(&row, 1, &mut lines);
+        lines
+    };
+    assert_eq!(wide.len(), 2);
+    let first = wide[0].to_string();
+    let second = wide[1].to_string();
+    assert!(first.contains("1.2M / 25.1k / 60"), "{first}");
+    assert!(first.contains("Codex / Astra 6.3 / High"), "{first}");
+    assert!(!second.contains("1.2M"), "{second}");
+    assert!(second.contains("Codex / Astra 6.3 / Low"), "{second}");
 }
 
 pub(super) fn prepend_history(
@@ -389,8 +481,10 @@ pub(super) fn prepend_history(
     let mut layout = HistoryLayout::for_display(&mut rows, icons, width);
     let mut lines = vec![layout.header()];
     layout.fragments = Some(Vec::new());
-    for cells in rows.iter().flat_map(|row| &row.settings) {
-        layout.append(cells, &mut lines);
+    for row in &rows {
+        for setting in 0..row.settings.len() {
+            layout.append(row, setting, &mut lines);
+        }
     }
     body.prepend_table(
         Text::from(lines),
@@ -402,22 +496,32 @@ pub(super) fn prepend_history(
 
 impl HistoryLayout {
     fn for_display(rows: &mut [model_execution::HistoryRow], icons: IconMode, width: u16) -> Self {
-        for cell in rows.iter_mut().flat_map(|r| &mut r.settings).flatten() {
-            *cell = model_execution::ascii(&sanitize_plain_text(cell), icons)
+        let display = |value: &str| {
+            let mut text = model_execution::ascii(&sanitize_plain_text(value), icons)
                 .replace(['\n', '\r', '\t'], " ");
             if icons == IconMode::Ascii {
-                *cell = cell.replace('→', "->").replace('—', "-");
+                text = text.replace('→', "->").replace('—', "-");
+            }
+            text
+        };
+        for row in rows.iter_mut() {
+            row.status = display(&row.status);
+            for cells in &mut row.settings {
+                for value in cells.values_mut() {
+                    *value = display(value);
+                }
             }
         }
-        let mut layout = Self::new(rows, width);
-        layout.ascii = icons == IconMode::Ascii;
-        layout
+        Self::new(rows, width)
     }
 
     fn header(&mut self) -> Line<'static> {
-        let mut header = self
-            .grid(&model_execution::HEADERS.map(String::from), 0)
-            .remove(0);
+        let values = self
+            .columns
+            .iter()
+            .map(|column| column.header().to_owned())
+            .collect::<Vec<_>>();
+        let mut header = self.grid(&values, 0).remove(0);
         for span in &mut header.spans {
             span.style = span.style.add_modifier(Modifier::BOLD);
         }
@@ -440,12 +544,10 @@ impl HistoryDocument {
             .iter()
             .map(|row| {
                 let start = lines.len();
-                let settings = row
-                    .settings
-                    .iter()
-                    .map(|cells| {
+                let settings = (0..row.settings.len())
+                    .map(|setting| {
                         let offset = lines.len();
-                        layout.append(cells, &mut lines);
+                        layout.append(row, setting, &mut lines);
                         offset
                     })
                     .collect();

@@ -102,6 +102,10 @@ fn warning(icons: IconMode) -> &'static str {
     if icons == IconMode::Ascii { "!" } else { "⚠" }
 }
 pub(super) fn compact(r: &ModelRequest, running: bool, icons: IconMode) -> String {
+    request_label(r, Some(running), icons)
+}
+
+pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: IconMode) -> String {
     let mut fields = requested(&r.selection);
     let (_, confirmed_model, model_mismatch) = model_pair_display(
         r.selection.harness,
@@ -128,10 +132,12 @@ pub(super) fn compact(r: &ModelRequest, running: bool, icons: IconMode) -> Strin
             };
         } else if i == 2 && r.evidence.as_ref().is_some_and(|e| e.managed) {
             fields[i] = "Provider managed".into();
+        } else if running.is_none() {
+            continue;
         } else if r.evidence.is_none() {
             missing = true;
         } else {
-            fields[i].push_str(if running {
+            fields[i].push_str(if running == Some(true) {
                 " · Requested"
             } else {
                 " · Unconfirmed"
@@ -140,7 +146,7 @@ pub(super) fn compact(r: &ModelRequest, running: bool, icons: IconMode) -> Strin
     }
     let mut text = fields.join(" / ");
     if missing {
-        text.push_str(if running {
+        text.push_str(if running == Some(true) {
             " · Requested"
         } else {
             " · Unconfirmed"
@@ -209,45 +215,74 @@ fn title(id: &str) -> String {
         format!("{}{}", c.to_ascii_uppercase(), chars.as_str())
     })
 }
-pub(super) fn repair_preview(draft: &super::ReviewDraft) -> Option<String> {
+pub(super) struct RepairPreview {
+    pub model: String,
+    pub effort: String,
+    pub auto_target: String,
+    pub explanation: String,
+}
+
+fn explanation(d: &ReviewEffortDecision, manual: Option<&str>, target: &str) -> String {
+    let reason = d.reason.as_str();
+    let cause = match reason {
+        "Persistent High" => " for a repeated High finding".into(),
+        r if r.contains(" High") => format!(" for {r} findings"),
+        _ => String::new(),
+    };
+    if let Some(choice) = manual {
+        return format!(
+            "You chose {}. Auto would use {target}{cause}.",
+            review_effort_label(choice)
+        );
+    }
+    let from = d
+        .escalation_from
+        .as_deref()
+        .map_or(target, review_effort_label);
+    match reason {
+        "Pinned" => format!("Your configured override keeps effort at {target}."),
+        "Original" => format!("Same keeps the original {target} effort."),
+        "Baseline" => format!(
+            "Adaptive kept {target} because the selected findings didn’t warrant an increase."
+        ),
+        _ if d.escalation_from.is_none() => format!("No automatic increase is available{cause}."),
+        _ if d.requested == d.escalation_from && matches!(target, "Max" | "Ultra") => {
+            format!("{target} is above the automatic limit of XHigh.")
+        }
+        _ if d.requested == d.escalation_from => {
+            format!("Effort is already at the automatic limit of {target}.")
+        }
+        "Every repair" => format!("Always higher raised effort from {from} to {target}."),
+        _ => format!("Adaptive raised effort from {from} to {target}{cause}."),
+    }
+}
+
+pub(super) fn repair_preview(draft: &super::ReviewDraft) -> Option<RepairPreview> {
     let context = draft.context.as_ref()?;
     let auto = draft.recommendation()?;
-    let manual = draft
-        .effort
-        .as_deref()
-        .map(|value| context.resolve(&draft.checkpoint.artifact, &draft.indices(), Some(value)));
-    let choice = manual.as_ref().unwrap_or(&auto);
-    let conditional =
-        choice.harness == HarnessKind::Antigravity && context.requested_model.is_none();
-    let name = context.requested_model.as_deref().map_or_else(
-        || {
-            if conditional {
-                model_label(ANTIGRAVITY_DEFAULT_MODEL)
-            } else {
-                "Automatic".into()
-            }
-        },
-        |id| model(choice.harness, id),
-    );
-    let effort = |d: &ReviewEffortDecision| {
-        level(d.requested.as_deref().or(conditional.then_some("High"))).to_owned()
+    let implicit = auto.harness == HarnessKind::Antigravity && context.requested_model.is_none();
+    let name = match context.requested_model.as_deref() {
+        Some(id) => model(auto.harness, id),
+        None if implicit => model_label(ANTIGRAVITY_DEFAULT_MODEL),
+        None => "Automatic".into(),
     };
-    let mut text = format!(
-        "Rework with\nNext Implement repair · {} / {name} / {} · Planned{}\n{}",
-        provider(choice.harness),
-        effort(choice),
-        if conditional { " · If available" } else { "" },
-        adjustment(choice)
-    );
-    if manual.is_some() {
-        text.push_str(&format!(
-            "\nAuto would use {} · {}",
-            effort(&auto),
-            adjustment(&auto)
-        ));
-    }
-    Some(text)
+    let target = auto
+        .requested
+        .as_deref()
+        .map(review_effort_label)
+        .unwrap_or(if implicit { "High" } else { "Provider" });
+    let manual = draft.effort.as_deref();
+    Some(RepairPreview {
+        model: format!("{} / {name}", provider(auto.harness)),
+        effort: manual.map_or_else(
+            || format!("Auto · {target}"),
+            |v| review_effort_label(v).into(),
+        ),
+        auto_target: target.into(),
+        explanation: explanation(&auto, manual, target),
+    })
 }
+
 pub(super) fn adjustment(d: &ReviewEffortDecision) -> String {
     let reason = match d.reason.as_str() {
         "Manual" => "Manually selected",
@@ -932,4 +967,66 @@ fn history_review_repair_notes() {
         assert_eq!(repair_note(reason), format!("Review repair ({label})"));
     }
     assert_eq!(repair_note("other"), "Review repair");
+}
+
+#[test]
+fn review_repair_explanations() {
+    let mut d = ReviewEffortDecision {
+        review_step: "review".into(),
+        index: 1,
+        mode: crate::harness_config::ReviewReworkEffort::Adaptive,
+        harness: HarnessKind::Codex,
+        model: None,
+        baseline: Some("medium".into()),
+        requested: Some("high".into()),
+        manual: false,
+        escalation_from: Some("medium".into()),
+        increased: true,
+        reason: "2 High".into(),
+        highs: Vec::new(),
+    };
+    assert_eq!(
+        explanation(&d, Some("low"), "High"),
+        "You chose Low. Auto would use High for 2 High findings."
+    );
+    for (reason, expected) in [
+        (
+            "2 High",
+            "Adaptive raised effort from Medium to High for 2 High findings.",
+        ),
+        ("Persistent High", "for a repeated High finding."),
+        ("5 High or Medium", "for 5 High or Medium findings."),
+        (
+            "Every repair",
+            "Always higher raised effort from Medium to High.",
+        ),
+        ("Original", "Same keeps the original High effort."),
+        ("Pinned", "Your configured override keeps effort at High."),
+        (
+            "Baseline",
+            "Adaptive kept High because the selected findings didn’t warrant an increase.",
+        ),
+    ] {
+        d.reason = reason.into();
+        assert!(explanation(&d, None, "High").ends_with(expected));
+    }
+    d.reason = "Every repair".into();
+    d.escalation_from = d.requested.clone();
+    assert_eq!(
+        explanation(&d, None, "High"),
+        "Effort is already at the automatic limit of High."
+    );
+    for level in ["Max", "Ultra"] {
+        d.requested = Some(level.into());
+        d.escalation_from = d.requested.clone();
+        assert_eq!(
+            explanation(&d, None, level),
+            format!("{level} is above the automatic limit of XHigh.")
+        );
+    }
+    d.escalation_from = None;
+    assert_eq!(
+        explanation(&d, None, "High"),
+        "No automatic increase is available."
+    );
 }

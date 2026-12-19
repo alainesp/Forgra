@@ -1168,6 +1168,24 @@ fn difficulty_price_includes_both_requests_across_revisions() {
     assert_eq!(cost.amount_usd, 7.0);
 }
 
+#[test]
+fn review_request_evidence() {
+    let mut request = recorded_request();
+    let label = |r: &crate::artifacts::ModelRequest| {
+        model_execution::request_label(r, None, IconMode::Ascii)
+    };
+    assert!(label(&request).ends_with(" / Medium !"));
+    let evidence = request.evidence.as_mut().unwrap();
+    evidence.model = None;
+    evidence.effort = None;
+    assert!(label(&request).ends_with(" / High"));
+    assert!(!label(&request).contains("Unconfirmed"));
+    request.evidence.as_mut().unwrap().managed = true;
+    assert!(label(&request).ends_with(" / Provider managed"));
+    request.evidence = None;
+    assert!(label(&request).ends_with(" / High"));
+}
+
 fn recorded_request() -> crate::artifacts::ModelRequest {
     use crate::artifacts::{
         HarnessInvocationStatus, ModelRequest, ModelSelection, SelectionEvidence,

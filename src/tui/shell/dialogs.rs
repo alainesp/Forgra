@@ -5655,36 +5655,27 @@ pub(in crate::tui) fn render_approval_dialog(
         .as_deref()
         .and_then(|s| s.review.as_ref())
         .and_then(model_execution::repair_preview);
-    let summary = repair
-        .as_deref()
-        .map(|t| model_execution::ascii(t, icon_mode));
-    let available = width
-        .saturating_sub(2 + APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN * 2)
-        .max(1);
-    let inline = summary.as_deref().is_some_and(|text| {
-        area.height < 18
-            || SelectableDialogBody::from_exact_text(
-                Text::from(text.to_owned()),
-                available as usize,
-            )
-            .row_count()
-                > usize::from(area.height.saturating_sub(12))
-    });
     let mut selection = selection;
-    if let Some(draft) = state.as_deref_mut().and_then(|s| s.review.as_mut()) {
-        draft.inline_repair = inline;
-    }
-    let pinned = summary.filter(|_| !inline);
-    let pinned_body = |w: u16| {
-        let Some(text) = &pinned else {
+    let pinned_body = |w: u16, height: u16, controls: u16, findings: usize| {
+        let Some(preview) = &repair else {
             return Vec::new();
         };
-        SelectableDialogBody::from_exact_text(Text::from(text.clone()), usize::from(w))
-            .rows
-            .into_iter()
-            .take(usize::from(area.height.saturating_sub(12)))
-            .map(|row| Line::from(row.text))
-            .collect::<Vec<_>>()
+        let label = match w {
+            15.. => "Rework with",
+            10.. => "Rework",
+            _ => "",
+        };
+        let mut lines = vec![Line::from(label)];
+        let text = model_execution::ascii(&preview.explanation, icon_mode);
+        let rows = SelectableDialogBody::from_exact_text(Text::from(text), usize::from(w)).rows;
+        // Reserve borders, margins, repair row and up to three checklist lines.
+        if rows.len() + usize::from(controls) + 5 + findings.clamp(1, 3) <= usize::from(height) {
+            lines.extend(
+                rows.into_iter()
+                    .map(|row| Line::styled(row.text, palette.muted_style())),
+            );
+        }
+        lines
     };
     let measure = |width: u16| {
         let inner_width = width.saturating_sub(2).max(1);
@@ -5705,9 +5696,13 @@ pub(in crate::tui) fn render_approval_dialog(
             Vec::new()
         };
         let extra = button_rows.len().saturating_sub(1) as u16;
-        let footer_height = approval_dialog_footer_height(feedback.is_some(), show_question)
-            + extra
-            + pinned_body(content_width).len() as u16;
+        let controls = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
+        let limit = area
+            .height
+            .saturating_sub(4)
+            .min(APPROVAL_DIALOG_MAX_HEIGHT);
+        let footer_height =
+            controls + pinned_body(content_width, limit, controls, body.row_count()).len() as u16;
         let wrapped_body_row_count = body.row_count();
         let desired_height = u16::try_from(wrapped_body_row_count)
             .unwrap_or(u16::MAX)
@@ -5798,11 +5793,23 @@ pub(in crate::tui) fn render_approval_dialog(
         APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN,
         APPROVAL_DIALOG_CONTENT_VERTICAL_MARGIN,
     );
+    let controls = approval_dialog_footer_height(feedback.is_some(), show_question)
+        + button_rows.len().saturating_sub(1) as u16;
+    let pinned_lines = pinned_body(
+        content.width,
+        popup.height,
+        controls,
+        wrapped_body_row_count,
+    );
+    let footer_height = if repair.is_some() {
+        controls + pinned_lines.len() as u16
+    } else {
+        footer_height
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
         .split(content);
-    let pinned_lines = pinned_body(content.width);
     let info = Rect {
         height: chunks[1].height.min(pinned_lines.len() as u16),
         ..chunks[1]
@@ -5877,49 +5884,33 @@ pub(in crate::tui) fn render_approval_dialog(
     if let Some(bottom) = bottom {
         border = border.title_bottom(bottom);
     }
-    let effort_button = state.as_deref().and_then(|s| s.review.as_ref()).map(|d| {
-        let auto = d
-            .recommendation()
-            .and_then(|v| v.requested)
-            .unwrap_or_else(|| "Provider".into());
-        let value = d.effort.as_deref().map_or_else(
-            || format!("Auto · {}", review_effort_label(&auto)),
-            |s| review_effort_label(s).to_owned(),
-        );
-        let marker = if icon_mode == IconMode::Ascii {
-            "v"
-        } else {
-            "▾"
-        };
-        let mut label = model_execution::ascii(&format!("Effort [{value} {marker}]"), icon_mode);
-        if info.width >= 16 && !info.is_empty() && repair.is_some() {
-            if label.chars().count() + 15 > usize::from(info.width) {
-                label = model_execution::ascii(&format!("[F {value}]"), icon_mode);
+    let effort_button = repair
+        .as_ref()
+        .filter(|_| info.width >= 3 && info.height > 0)
+        .map(|preview| {
+            let marker = if icon_mode == IconMode::Ascii {
+                "v"
+            } else {
+                "▾"
+            };
+            let value = model_execution::ascii(&preview.effort, icon_mode);
+            let model = Line::from(preview.model.as_str());
+            let available = usize::from(info.width);
+            let label = [format!("Effort [{value} {marker}]"), format!("[F {value}]")]
+                .into_iter()
+                .find(|s| Line::from(s.as_str()).width() + model.width() + 15 <= available)
+                .unwrap_or_else(|| "[F]".into());
+            let width = Line::from(label.as_str()).width() as u16;
+            let rect = Rect::new(info.right() - width, info.y, width, 1);
+            if model.width() + usize::from(width) + 15 <= available {
+                let w = model.width() as u16;
+                frame.render_widget(
+                    model.style(palette.text_style()),
+                    Rect::new(rect.x - w - 3, info.y, w, 1),
+                );
             }
-            if label.chars().count() + 13 > usize::from(info.width) {
-                label = "[F]".into();
-            }
-            let width = (label.chars().count() as u16).min(info.width);
-            return (Rect::new(info.right() - width, info.y, width, 1), label);
-        }
-        if title.width() + label.chars().count() + 4 > usize::from(popup.width) {
-            label = format!("[F {marker}]");
-        }
-        let width = (label.chars().count() as u16).min(popup.width.saturating_sub(2));
-        (
-            Rect::new(
-                popup.right().saturating_sub(width + 1),
-                if title.width() + usize::from(width) + 2 > usize::from(popup.width) {
-                    popup.bottom().saturating_sub(1)
-                } else {
-                    popup.y
-                },
-                width,
-                1,
-            ),
-            label,
-        )
-    });
+            (rect, label)
+        });
     let border = if let (Some(plan), Some(state)) = (question.plan(), state.as_deref_mut()) {
         reading.rendered = scroll;
         state.plan_reading.current = *reading;
@@ -6094,10 +6085,9 @@ pub(in crate::tui) fn render_approval_dialog(
         && let Some(hit) = approval_body.as_mut()
     {
         let recommendation = d.recommendation();
-        let auto = recommendation
+        let auto = repair
             .as_ref()
-            .and_then(|v| v.requested.as_deref())
-            .map_or("Provider", review_effort_label);
+            .map_or("Provider", |preview| preview.auto_target.as_str());
         let reason = if d.levels().is_empty() {
             "Provider managed or unavailable".into()
         } else if let Some(v) = &recommendation {
@@ -6257,15 +6247,36 @@ fn approval_dialog_title_line(
     });
     let width = usize::from(body_layout.body_area.width);
     let selection_width = selection.as_ref().map_or(0, |text| 3 + text.len());
-    if let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref()
-        && title.width() + selection_width > width
-    {
-        let verdict = if review.artifact.is_blocking(review.minimum) {
-            "Blocked"
-        } else {
-            "Passed"
-        };
-        title = Line::from(format!("{verdict} · Minimum {:?}", review.minimum));
+    let progress = (body_layout.max_scroll > 0).then(|| {
+        let start = scroll.saturating_add(1);
+        let end = scroll
+            .saturating_add(body_layout.body_viewport_height as usize)
+            .min(body_layout.wrapped_body_row_count);
+        format!(" {start}-{end}/{}", body_layout.wrapped_body_row_count)
+    });
+    let width = width.saturating_sub(progress.as_ref().map_or(0, String::len));
+    let mut reviewer = None;
+    if let Some(CheckpointBody::Review(review)) = question.checkpoint_body.as_ref() {
+        let compact =
+            review_verdict_title_line(&review.artifact, review.minimum, palette, icon_mode, true);
+        if let Some(by) = draft.and_then(|d| d.reviewed_by.as_deref()) {
+            let by = model_execution::ascii(by, icon_mode);
+            let full = format!("Reviewed by {by}");
+            let fits = |left: &Line, right: &str| {
+                left.width() + selection_width + 3 + Line::from(right).width() <= width
+            };
+            if fits(&title, &full) {
+                reviewer = Some(full);
+            } else if fits(&title, &by) {
+                reviewer = Some(by);
+            } else if fits(&compact, &by) {
+                title = compact.clone();
+                reviewer = Some(by);
+            }
+        }
+        if title.width() + selection_width > width {
+            title = compact;
+        }
     }
     if let Some(selection) = selection {
         if title.width() + selection_width <= width {
@@ -6275,15 +6286,14 @@ fn approval_dialog_title_line(
             title = Line::from(selection);
         }
     }
-    if body_layout.max_scroll > 0 {
-        let start = scroll.saturating_add(1);
-        let end = scroll
-            .saturating_add(body_layout.body_viewport_height as usize)
-            .min(body_layout.wrapped_body_row_count);
-        title.spans.push(Span::styled(
-            format!(" {start}-{end}/{}", body_layout.wrapped_body_row_count),
-            palette.muted_style(),
-        ));
+    if let Some(progress) = progress {
+        title.push_span(Span::styled(progress, palette.muted_style()));
+    }
+    if let Some(by) = reviewer {
+        let gap = usize::from(body_layout.body_area.width)
+            .saturating_sub(title.width() + Line::from(by.as_str()).width());
+        title.push_span(" ".repeat(gap));
+        title.push_span(Span::styled(by, palette.muted_style()));
     }
     (title, bottom)
 }
@@ -6319,7 +6329,7 @@ fn approval_dialog_body(
         }
         Some(CheckpointBody::Review(review)) => {
             let draft = state.and_then(|state| state.review.as_ref());
-            return review_dialog_body(review, body_width, palette, draft, icon_mode);
+            return review_dialog_body(review, body_width, palette, draft);
         }
         Some(CheckpointBody::Text(body) | CheckpointBody::ConflictScope(body, _)) => {
             if matches!(
@@ -6746,20 +6756,10 @@ fn review_dialog_body(
     body_width: u16,
     palette: ThemePalette,
     draft: Option<&ReviewDraft>,
-    icons: IconMode,
 ) -> (SelectableDialogBody, Vec<usize>) {
     let mut builder = ExactTextBuilder::new(usize::from(body_width));
     let mut checkbox_rows = Vec::new();
     let mut focus = None;
-    if let Some(by) = draft.and_then(|d| d.reviewed_by.as_ref()) {
-        builder.push_block(
-            [
-                Line::from(model_execution::ascii(&format!("Reviewed by  {by}"), icons)),
-                Line::default(),
-            ],
-            None,
-        );
-    }
     let colors = palette.review_focus;
     for (position, row) in review.artifact.checklist().iter().enumerate() {
         if position > 0 {
@@ -6796,18 +6796,6 @@ fn review_dialog_body(
                 .add_modifier(Modifier::BOLD);
             focus = Some((rows, style));
         }
-    }
-    if let Some(preview) = draft
-        .filter(|d| d.inline_repair)
-        .and_then(model_execution::repair_preview)
-    {
-        builder.push_block([Line::default()], None);
-        builder.push_block(
-            model_execution::ascii(&preview, icons)
-                .lines()
-                .map(|line| Line::from(line.to_owned())),
-            None,
-        );
     }
     let mut body = builder.finish();
     body.focus = focus;
@@ -9415,12 +9403,11 @@ impl TuiApp {
             draft.acp_request = question.acp_request_token().map(str::to_owned);
             if saved.is_none() {
                 draft.review = review.map(|checkpoint| ReviewDraft {
-                    inline_repair: false,
                     reviewed_by: self.recent_task(question.task_id).and_then(|run| {
                         let e = run.metadata.latest_step_execution(&question.step_id)?;
-                        Some(model_execution::compact(
+                        Some(model_execution::request_label(
                             model_execution::main(&run.metadata, e)?,
-                            false,
+                            None,
                             self.icon_mode,
                         ))
                     }),

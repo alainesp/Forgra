@@ -12688,7 +12688,6 @@ fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
         effort: None,
         picker: None,
         reviewed_by: None,
-        inline_repair: false,
         cursor: 0,
         reveal_cursor: false,
         error: None,
@@ -12697,16 +12696,17 @@ fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
         draft.recommendation().unwrap().model.as_deref(),
         Some("Gemini Argon")
     );
-    assert!(
-        super::model_execution::repair_preview(&draft)
-            .unwrap()
-            .contains("AGY / Neon / High · Planned · If available")
-    );
+    let preview = super::model_execution::repair_preview(&draft).unwrap();
+    assert_eq!(preview.model, "AGY / Neon");
+    assert_eq!(preview.effort, "Auto · High");
     draft.effort = Some("Low".into());
+    let preview = super::model_execution::repair_preview(&draft).unwrap();
+    assert_eq!(preview.effort, "Low");
+    assert_eq!(preview.auto_target, "High");
     assert!(
-        super::model_execution::repair_preview(&draft)
-            .unwrap()
-            .contains("AGY / Neon / Low · Planned · If available")
+        preview
+            .explanation
+            .starts_with("You chose Low. Auto would use High")
     );
     audit.actual.as_mut().unwrap().model = Some("Gemini 4 Neon (Medium)".into());
     meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
@@ -12755,8 +12755,48 @@ fn review_effort_picker_cold_warm_and_dismissal() {
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let preview = render_to_text(&mut app, 110, 34);
-        assert!(preview.contains("Rework with") && preview.contains("Next Implement repair"));
-        assert!(preview.contains("Planned") && preview.contains("Original effort"));
+        assert!(preview.contains("Rework with") && preview.contains("Effort [Auto"));
+        assert!(!preview.contains("Planned") && !preview.contains("Unconfirmed"));
+        press(&mut app, KeyCode::Char(' '));
+        let changed = render_to_text(&mut app, 110, 34);
+        assert!(changed.contains("1 of 2 selected"));
+        assert!(!changed.contains("for 2 High findings"));
+        press(&mut app, KeyCode::Char(' '));
+        app.handle_key(ctrl_key('a'), &tx, &log).unwrap();
+        render_to_text(&mut app, 110, 34);
+        app.handle_key(ctrl_key('c'), &tx, &log).unwrap();
+        let copied = take_test_clipboard_text().unwrap();
+        assert!(copied.contains("one") && copied.contains("two"));
+        assert!(!copied.contains("Rework with"));
+        let draft = app
+            .user_question_state
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap();
+        draft.reviewed_by = Some("Codex / Astra 6.3 / High".into());
+        let wide = render_to_text(&mut app, 120, 34);
+        assert!(
+            wide.lines()
+                .any(|line| line.contains("selected") && line.contains("Astra"))
+        );
+        let draft = app
+            .user_question_state
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap();
+        draft.reviewed_by = Some("界".repeat(100));
+        let short = render_to_text(&mut app, 68, 14);
+        assert!(short.contains("Rework with") && !short.contains("界界"));
+        assert!(!short.contains("Adaptive"));
+        for width in 15..=17 {
+            let tiny = render_to_text(&mut app, width, 34);
+            assert!(tiny.contains("Rework") && tiny.contains("[F]"), "{tiny}");
+            assert!(!tiny.contains("Rework w"), "{tiny}");
+        }
         press(&mut app, KeyCode::Char('f'));
         assert!(render_to_text(&mut app, 110, 34).contains("Rework effort"));
         press(&mut app, KeyCode::Esc);

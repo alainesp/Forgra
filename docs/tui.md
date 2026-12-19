@@ -593,7 +593,7 @@ Use **Tab**, **Shift+Tab** or a click to switch focus. **Up**, **Down**, **Page 
 
 **Review rework effort** below **Minimum review impact** offers Same, Adaptive and Always higher. First-time onboarding preselects Adaptive and preserves a configured choice on rerun. Skip leaves project settings alone. See [review repair rules](workflows.md#review-repair-effort).
 
-**Reviewed by** identifies the Review request. **Rework with** describes the next Implement repair. The recommendation explains the original effort, policy and selected findings. A manual choice stays fixed while **Auto would use** follows the checklist.
+The title shows the reviewer’s provider, model and effort when space permits. Confirmed values replace requested ones, with warnings for mismatches. The fixed **Rework with** row shows the repair provider and model beside the **Effort** picker. Its explanation follows checklist changes, including what **Auto** would choose while a manual choice stays fixed. Short windows hide the explanation to leave room for findings and controls.
 
 In a Review checkpoint click the effort control or press **F** outside feedback. Use arrows and **Enter** to choose Auto or a model-supported level. **Esc** closes the picker. Auto updates as you check findings. A manual choice stays with the draft until a new review or restart. Empty reviews still need a note for Retry. The compact control shows **F** on narrow screens. Open the Implement execution folder to compare requested and confirmed effort.
 

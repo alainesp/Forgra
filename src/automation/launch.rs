@@ -57,7 +57,7 @@ pub(super) fn prepare_automation_launch(
         fired_at,
         next_due,
     } = request;
-    crate::checkout_gate::check(base, &input.target, None)?;
+    crate::checkout_gate::check_snapshot(base, &input.target)?;
     let serial = options.is_serial();
     let (outcome, manifest) =
         prepare_triggered_workflow_launch(base, &workflow_id, input, jobs, options)?;
@@ -155,9 +155,11 @@ pub(super) fn recover_prepared_automation_launches(
                 continue;
             }
         };
-        if let Err(error) =
-            crate::checkout_gate::check(&store.storage_base()?, &metadata.target, Some(task_id))
-        {
+        if let Err(error) = crate::checkout_gate::preflight(
+            &store.storage_base()?,
+            &metadata,
+            &crate::task_dependencies::EffectivePrerequisites::durable(&metadata),
+        ) {
             report.skipped.push(AutomationSkippedRule {
                 rule_id: source.rule_id.clone(),
                 reason: error.to_string(),

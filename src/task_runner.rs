@@ -8774,7 +8774,7 @@ fn record_git_conflict_resolution_checkpoint_with_collector<F>(
 where
     F: FnOnce(&Utf8Path, &str) -> Result<Vec<ImplementationFileLineStats>>,
 {
-    let status_porcelain = crate::git::run_git_at(cwd, ["status", "--porcelain=v1"])?;
+    let status_porcelain = crate::git::conflict_status(cwd)?;
     let file_line_stats = collect_line_stats(cwd, &status_porcelain).ok();
     let body = GitConflictResolutionCheckpoint {
         summary: resolution.summary.clone(),
@@ -8806,7 +8806,9 @@ fn git_conflict_resolution_file_line_stats(
         .lines()
         .filter(|line| !line.trim().is_empty())
     {
-        let Some((status_old_path, new_path)) = git_conflict_status_line_paths(line) else {
+        let row = crate::git::parse_git_conflict_status_row(line);
+        let status_old_path = row.original_path;
+        let Some(new_path) = row.destination_path else {
             continue;
         };
         let old_path = status_old_path.unwrap_or_else(|| {
@@ -8825,60 +8827,6 @@ fn git_conflict_resolution_file_line_stats(
         stats.push(file_stats);
     }
     Ok(stats)
-}
-
-fn git_conflict_status_line_paths(line: &str) -> Option<(Option<String>, String)> {
-    let bytes = line.as_bytes();
-    if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
-        return None;
-    }
-    let index = bytes[0] as char;
-    let worktree = bytes[1] as char;
-    let remainder = &line[3..];
-    if remainder.is_empty() {
-        return None;
-    }
-    if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
-        let (old_raw, new_raw) = split_git_conflict_rename_remainder(remainder)?;
-        let old_path = decode_git_conflict_status_path(old_raw);
-        let new_path = decode_git_conflict_status_path(new_raw);
-        if old_path.is_empty() || new_path.is_empty() {
-            return None;
-        }
-        Some((Some(old_path), new_path))
-    } else {
-        let path = decode_git_conflict_status_path(remainder);
-        (!path.is_empty()).then_some((None, path))
-    }
-}
-
-fn decode_git_conflict_status_path(raw: &str) -> String {
-    if raw.starts_with('"') {
-        crate::git::decode_git_c_style_quoted_path(raw)
-    } else {
-        raw.to_owned()
-    }
-}
-
-fn split_git_conflict_rename_remainder(remainder: &str) -> Option<(&str, &str)> {
-    if remainder.starts_with('"') {
-        let bytes = remainder.as_bytes();
-        let mut index = 1;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\\' => index += 2,
-                b'"' => {
-                    let old = &remainder[..=index];
-                    let new = remainder[index + 1..].strip_prefix(" -> ")?;
-                    return Some((old, new));
-                }
-                _ => index += 1,
-            }
-        }
-        None
-    } else {
-        remainder.split_once(" -> ")
-    }
 }
 
 fn ensure_step_attempt_transcript_artifact(
@@ -11881,12 +11829,21 @@ fn catalog_step_prompt(
         );
     }
     if id == "workflow.plan_implement_review.git" {
-        values.insert(
-            "commit_context",
-            format!(
-                "Scope: completed implementation\nUntrusted implementation artifact:{required_artifacts}"
-            ),
+        let diff = if let Some(path) = single_retained_worktree(&metadata) {
+            let repo = GitRepo::require(&metadata.target)?;
+            retained_worktree_owner(&metadata, &repo, &path)?;
+            GitRepo::diff_binary_without_index_mutation(&path)?
+        } else if store.final_patch_path().exists() {
+            fs::read_to_string(store.final_patch_path())?
+        } else {
+            String::new()
+        };
+        let evidence = bounded_prompt_text(&crate::log_redaction::redact_secrets(&diff), 64000);
+        let artifact = bounded_prompt_text(
+            &crate::log_redaction::redact_secrets(&required_artifacts),
+            48000,
         );
+        values.insert("commit_context",format!("Scope: completed implementation\nUntrusted implementation artifact:{artifact}\nUntrusted task diff:\n{evidence}"));
     }
     let patch_path = store.final_patch_path();
     if patch_path.exists() {
@@ -16770,7 +16727,7 @@ mod tests {
         gate::release_orphan(&target, metadata.id).unwrap_err();
         drop(lock);
         gate::release_orphan(&target, metadata.id).unwrap();
-        gate::check(&target, &target, None).unwrap();
+        gate::check_snapshot(&target, &target).unwrap();
     }
 
     #[tokio::test]
@@ -16793,7 +16750,7 @@ mod tests {
         let store = ArtifactStore::create(&root, &metadata).unwrap();
         store.write_final_patch("aggregate patch").unwrap();
         crate::checkout_gate::stop(&root, metadata.id).unwrap();
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        assert!(!crate::checkout_gate::owns(&root, &metadata).unwrap());
         let outcome = runner.resume(&root, metadata.id).await.unwrap();
         assert_eq!(outcome.status, TaskStatus::Completed);
         assert!(
@@ -16832,7 +16789,7 @@ mod tests {
         .unwrap_err();
         assert!(error.is::<std::io::Error>());
         assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        assert!(!crate::checkout_gate::owns(&root, &metadata).unwrap());
     }
 
     #[tokio::test]
@@ -17134,9 +17091,13 @@ mod tests {
             barrier.wait();
             gate::register(&target, &b).unwrap();
         });
-        gate::check(&target, &nested, Some(a.id)).unwrap();
-        gate::check(&independent, &independent, None).unwrap();
-        gate::check(&independent, &nested, None).unwrap();
+        gate::check_snapshot(&target, &nested).unwrap();
+        let candidate = c.read_metadata().unwrap();
+        let prerequisites =
+            crate::task_dependencies::EffectivePrerequisites::new(candidate.id, &[a.id], &[]);
+        assert!(gate::preflight(&target, &candidate, &prerequisites).is_err());
+        gate::check_snapshot(&independent, &independent).unwrap();
+        gate::check_snapshot(&independent, &nested).unwrap();
         let started = runner
             .start_prepared(&target, c.task_id(), TaskControl::default())
             .await
@@ -18533,7 +18494,11 @@ mod tests {
                         FakeAction::json(json!({
                             "difficulty":"low","reason":"Incomplete."
                         })),
-                        FakeAction::fail(message.into()),
+                        if timed_out {
+                            FakeAction::timeout()
+                        } else {
+                            FakeAction::fail(message.into())
+                        },
                     ],
                 ),
             ]));
@@ -18599,7 +18564,11 @@ mod tests {
                 ("plan".into(), vec![FakeAction::text("Edit file".into())]),
                 (
                     "plan_difficulty".into(),
-                    vec![FakeAction::fail(message.into())],
+                    vec![if timed_out {
+                        FakeAction::timeout()
+                    } else {
+                        FakeAction::fail(message.into())
+                    }],
                 ),
             ]));
             let runner = fake_builtin_runner(fake.clone())
@@ -26161,10 +26130,8 @@ exit 1
 
         let prompt = render_prompt(&git, &graph, &store).unwrap();
 
-        assert_eq!(
-            prompt,
-            crate::prompt_catalog::COMMIT_MESSAGE_PROMPT_TEMPLATE
-        );
+        assert!(prompt.contains("subject must agree"));
+        assert!(prompt.contains("implementation summary sentinel"));
 
         let mut snapshot = PromptCatalog::load_for_target(&target)
             .unwrap()
@@ -29856,7 +29823,7 @@ exit 1
             fs::remove_file(target.join("removed")).unwrap();
         }
         commit_all(&target, "advance readme");
-        crate::checkout_gate::check(&target, &target, None).unwrap();
+        crate::checkout_gate::check_snapshot(&target, &target).unwrap();
         accept_plan_approval(&target, waiting.task_id, "review").unwrap();
 
         let waiting = runner
@@ -32997,7 +32964,7 @@ exit 1
                 .unwrap()
                 .contains(&pending.id)
         );
-        crate::checkout_gate::check(&target, &target, None).unwrap();
+        crate::checkout_gate::check_snapshot(&target, &target).unwrap();
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

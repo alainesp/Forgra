@@ -1022,8 +1022,13 @@ pub async fn run() -> Result<()> {
     )
     .await;
     let restore_result = terminal_guard.restore();
+    if let Some(token) = app.opencode_read.take() {
+        token.cancel();
+    }
+    let fork = app.drain_opencode_fork().await;
     let accounting = app.drain_explanations().await;
     app.flush_workspace_writer()?;
+    fork?;
     accounting?;
     match result {
         #[cfg(unix)]

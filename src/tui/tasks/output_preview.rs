@@ -319,6 +319,8 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     let turn = &mut record.turns[0];
     turn.turn_generation = Some(1);
     turn.acp_launch = Some(InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,

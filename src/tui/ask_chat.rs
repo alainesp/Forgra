@@ -875,8 +875,8 @@ impl TuiApp {
         }
         self.interactive_sessions
             .retain(|r| r.ask.as_ref().is_none_or(|a| a.key != key));
+        self.invalidate_session_usage(record.id);
         self.interactive_sessions.push(record);
-        self.invalidate_interactive_session_usage_cache();
         self.invalidate_task_dashboard_projection(None);
         self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
         if background {

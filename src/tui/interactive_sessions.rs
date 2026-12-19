@@ -92,6 +92,8 @@ pub(super) struct InteractiveSessionTurnRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agent_selection: Option<AgentSelection>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) empty_review: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -479,6 +481,7 @@ impl InteractiveSessionRecord {
             ask: None,
             acp: harness.is_acp().then_some(true),
             empty_review: false,
+            agent_selection: None,
             composer_settings: None,
             linked_session: None,
             id: Uuid::new_v4(),
@@ -1305,6 +1308,11 @@ pub(super) fn is_steering_event(event: &crate::artifacts::TranscriptEvent) -> bo
 }
 
 impl TuiApp {
+    pub(super) fn invalidate_session_usage(&mut self, id: Uuid) {
+        self.interactive_session_usage_cache
+            .retain(|(session, _), _| *session != id);
+    }
+
     pub(super) fn invalidate_interactive_session_usage_cache(&mut self) {
         self.interactive_session_usage_cache.clear();
     }
@@ -1360,8 +1368,8 @@ impl TuiApp {
         record: InteractiveSessionRecord,
     ) -> Result<()> {
         save_interactive_session(&self.state_dir, &record)?;
+        self.invalidate_session_usage(record.id);
         self.interactive_sessions.push(record);
-        self.invalidate_interactive_session_usage_cache();
         self.invalidate_task_dashboard_projection(None);
         self.interactive_session_warning = None;
         Ok(())
@@ -1417,6 +1425,7 @@ impl TuiApp {
             if let Some(launch) = &acp_launch
                 && let Some(settings) = &launch.selections
             {
+                record.agent_selection.clone_from(&launch.agent_selection);
                 record.composer_settings = Some((launch.preset.persistent(), settings.clone()));
             }
             turn.acp_launch = acp_launch;
@@ -1526,7 +1535,7 @@ impl TuiApp {
                 }
                 self.interactive_sessions
                     .retain(|record| record.id != session_id);
-                self.invalidate_interactive_session_usage_cache();
+                self.invalidate_session_usage(session_id);
                 if self.selected_task_card == Some(TaskCardSelection::Session(session_id)) {
                     self.selected_task_card = None;
                 }
@@ -1697,7 +1706,7 @@ impl TuiApp {
                     }
                 }
                 self.interactive_sessions[index] = record;
-                self.invalidate_interactive_session_usage_cache();
+                self.invalidate_session_usage(session_id);
                 if ask {
                     self.refresh_ask_chart_cache();
                 }
@@ -1813,6 +1822,8 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                agent_selection: None,
+                provider_command: false,
                 text_files: vec![],
                 review: None,
                 compact: false,
@@ -1873,6 +1884,8 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -2332,6 +2345,8 @@ mod tests {
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -2597,6 +2612,8 @@ mod tests {
             },
         ));
         let launch = InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -2650,6 +2667,8 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
+                    agent_selection: None,
+                    provider_command: false,
                     text_files: vec![],
                     review: None,
                     compact: false,

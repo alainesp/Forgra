@@ -416,6 +416,8 @@ pub struct HarnessCatalogEntry {
     pub opencode_agents: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) effort_generations: BTreeMap<String, u64>,
     /// Models whose effort list came from an authoritative probe during the
     /// current discovery pass. Merge must not restore stale cached variants
     /// for these entries, even when the discovered list is empty.
@@ -424,6 +426,43 @@ pub struct HarnessCatalogEntry {
 }
 
 impl HarnessCatalogEntry {
+    fn accepts_effort_probe(
+        &self,
+        model: &str,
+        list_generation: Option<u64>,
+        started: u64,
+    ) -> bool {
+        // An overlapping bulk refresh can start before the probe and publish after it.
+        self.effort_generations
+            .get(model)
+            .is_none_or(|stamp| *stamp <= started)
+            && (self.generation == list_generation || self.models.iter().any(|m| m.value == model))
+    }
+
+    pub(crate) fn merge_effort_updates(&mut self, other: &Self) {
+        for model in &mut self.models {
+            let id = &model.value;
+            if let Some(&stamp) = other.effort_generations.get(id)
+                && self
+                    .effort_generations
+                    .get(id)
+                    .is_none_or(|current| *current < stamp)
+                && let Some(old) = other.models.iter().find(|m| m.value == *id)
+            {
+                model.efforts.clone_from(&old.efforts);
+                self.effort_generations.insert(id.clone(), stamp);
+                self.discovered_effort_models.insert(id.clone());
+            }
+        }
+    }
+    pub(crate) fn publish(&mut self, mut incoming: Self) {
+        if incoming.generation >= self.generation {
+            incoming.merge_effort_updates(self);
+            *self = incoming;
+        } else {
+            self.merge_effort_updates(&incoming);
+        }
+    }
     pub(crate) fn model_efforts(&self, harness: HarnessKind, model: &str) -> Option<Vec<String>> {
         if harness.real_kind() == HarnessKind::Antigravity {
             return self.antigravity_model_efforts(model);
@@ -632,11 +671,14 @@ pub(crate) fn persist_opencode_session_catalog(
     if !catalog.learn_opencode_session(session) {
         return Ok(false);
     }
-    catalog
-        .harnesses
-        .entry(HarnessKind::OpenCode)
-        .or_default()
-        .generation = Some(generation());
+    if let Some(model) = session.current_value("model") {
+        catalog
+            .harnesses
+            .entry(HarnessKind::OpenCode)
+            .or_default()
+            .effort_generations
+            .insert(model.to_owned(), generation());
+    }
     save_tui_model_catalog(base, &catalog)?;
     Ok(true)
 }
@@ -719,17 +761,28 @@ pub(crate) async fn refresh_progressively(
                 let (disk, _) = load_tui_model_catalog(&base);
                 let mut current = report.catalog.clone();
                 for (k, v) in disk.harnesses {
-                    if v.generation.is_some()
+                    if k == HarnessKind::OpenCode {
+                        current.harnesses.entry(k).or_default().publish(v);
+                    } else if v.generation.is_some()
                         && v.generation >= current.harnesses.get(&k).and_then(|h| h.generation)
                     {
                         current.harnesses.insert(k, v);
                     }
                 }
-                if current.harnesses.get(&kind).and_then(|v| v.generation) > Some(started) {
+                entry.generation = Some(started);
+                for model in &entry.discovered_effort_models {
+                    entry.effort_generations.insert(model.clone(), started);
+                }
+                if let Some(latest) = current.harnesses.get_mut(&kind)
+                    && latest.generation > Some(started)
+                {
+                    if kind == HarnessKind::OpenCode {
+                        latest.merge_effort_updates(&entry);
+                        save_tui_model_catalog(&base, &current)?;
+                    }
                     report.catalog = current;
                     return Ok(());
                 }
-                entry.generation = Some(started);
                 let (catalog, warnings) = merge_catalog_results(current, [(kind, Ok(entry))]);
                 report.warnings.extend(warnings);
                 if let Err(error) = save_tui_model_catalog(&base, &catalog) {
@@ -781,6 +834,7 @@ pub fn merge_catalog_results(
                 }
                 if harness.real_kind() == HarnessKind::OpenCode {
                     if let Some(previous) = cached.harnesses.get(&harness.real_kind()) {
+                        catalog.merge_effort_updates(previous);
                         // Model listing does not include variants; retain the last
                         // successfully learned display names and effort ordering
                         // only for models the current effort probe did not observe.
@@ -995,6 +1049,7 @@ async fn discover_opencode_catalog(
 pub(crate) async fn probe_selected_opencode_model(
     base: &Utf8Path,
     model: String,
+    list_generation: Option<u64>,
 ) -> Result<HarnessCatalogEntry> {
     crate::runtime_config::check_launch_harness_settings(base)?;
     let started = generation();
@@ -1012,17 +1067,17 @@ pub(crate) async fn probe_selected_opencode_model(
         bail!("{warning}")
     }
     let entry = catalog.harnesses.entry(HarnessKind::OpenCode).or_default();
-    if entry.generation > Some(started) && entry.discovered_effort_models.contains(&model) {
+    if !entry.accepts_effort_probe(&model, list_generation, started) {
         return Ok(entry.clone());
     }
     if !entry.models.iter().any(|m| m.value == model) {
-        entry.models.push(HarnessModel::plain(model));
+        entry.models.push(HarnessModel::plain(model.clone()));
     }
     apply_opencode_efforts(entry, &discovered.efforts);
     if entry.generation <= Some(started) && !discovered.agents.is_empty() {
         entry.opencode_agents = discovered.agents;
     }
-    entry.generation = Some(generation());
+    entry.effort_generations.insert(model, started);
     let updated = entry.clone();
     save_tui_model_catalog(base, &catalog)?;
     Ok(updated)
@@ -3023,6 +3078,33 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         );
         assert!(parse_opencode_models("").is_err());
         assert!(parse_opencode_models("not-a-provider-model").is_err());
+    }
+
+    #[test]
+    fn opencode_targeted_effort_survives_bulk_and_not_removal() {
+        let mut early = HarnessCatalogEntry {
+            generation: Some(1),
+            models: vec![HarnessModel::plain("p/m")],
+            ..Default::default()
+        };
+        let mut bulk = early.clone();
+        early.models.push(HarnessModel::plain("p/removed"));
+        early.models[0].efforts = vec!["high".into()];
+        early.effort_generations.insert("p/m".into(), 3);
+        bulk.generation = Some(2);
+        bulk.effort_generations.insert("p/m".into(), 2);
+        assert!(bulk.accepts_effort_probe("p/m", early.generation, 3));
+        assert!(!bulk.accepts_effort_probe("p/removed", early.generation, 3));
+        assert!(bulk.accepts_effort_probe("p/new", bulk.generation, 3));
+        early.publish(bulk);
+        assert_eq!(early.models[0].efforts, ["high"]);
+        assert_eq!(early.models.len(), 1);
+        let mut removed = HarnessCatalogEntry {
+            generation: Some(4),
+            ..Default::default()
+        };
+        removed.publish(early);
+        assert!(removed.models.is_empty());
     }
 
     #[test]

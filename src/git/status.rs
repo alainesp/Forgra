@@ -1,3 +1,134 @@
+pub(crate) fn conflict_status(cwd: &Utf8Path) -> Result<String> {
+    fn display(path: &str) -> String {
+        if !path.contains(" -> ")
+            && !path.contains(['"', '\\'])
+            && !path.chars().any(char::is_control)
+        {
+            return path.to_owned();
+        }
+        let mut text = String::from("\"");
+        for c in path.chars() {
+            match c {
+                '"' | '\\' => {
+                    text.push('\\');
+                    text.push(c);
+                }
+                c if c.is_ascii_control() => text.push_str(&format!("\\{:03o}", c as u8)),
+                _ => text.push(c),
+            }
+        }
+        text.push('"');
+        text
+    }
+    let bytes = run_git_bytes_at(cwd, ["status", "--porcelain=v1", "-z"])?;
+    let mut text = String::new();
+    for entry in parse_git_status_porcelain_z(&bytes) {
+        let Some(dest) = entry.paths.first() else {
+            continue;
+        };
+        text.push_str(&entry.status);
+        text.push(' ');
+        if let Some(old) = entry.paths.get(1) {
+            text.push_str(&display(old));
+            text.push_str(" -> ");
+        }
+        text.push_str(&display(dest));
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+pub(crate) struct ParsedGitConflictStatusRow<'a> {
+    pub(crate) line: &'a str,
+    pub(crate) status: Option<(char, char)>,
+    pub(crate) remainder: &'a str,
+    pub(crate) original_path: Option<String>,
+    pub(crate) destination_path: Option<String>,
+}
+
+pub(crate) fn parse_git_conflict_status_row(line: &str) -> ParsedGitConflictStatusRow<'_> {
+    let malformed = || ParsedGitConflictStatusRow {
+        line,
+        status: None,
+        remainder: line,
+        original_path: None,
+        destination_path: None,
+    };
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
+        return malformed();
+    }
+    let remainder = &line[3..];
+    if remainder.is_empty() {
+        return malformed();
+    }
+    let status = (bytes[0] as char, bytes[1] as char);
+    let decode = |raw: &str| {
+        if raw.is_empty() {
+            return None;
+        }
+        if !raw.starts_with('"') {
+            return Some(raw.to_owned());
+        }
+        let mut escaped = false;
+        for (i, c) in raw.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+            }
+            if c == '"' {
+                return (i + 1 == raw.len() && i > 1)
+                    .then(|| crate::git::decode_git_c_style_quoted_path(raw));
+            }
+        }
+        None
+    };
+    let mut original_path = None;
+    let destination_path = if matches!(status.0, 'R' | 'C') || matches!(status.1, 'R' | 'C') {
+        split_git_conflict_rename_remainder(remainder).and_then(|(old, new)| {
+            if !new.starts_with('"') && new.contains(" -> ") {
+                return None;
+            }
+            let path = decode(new)?;
+            original_path = Some(decode(old)?);
+            Some(path)
+        })
+    } else {
+        decode(remainder)
+    };
+    ParsedGitConflictStatusRow {
+        line,
+        status: Some(status),
+        remainder,
+        original_path,
+        destination_path,
+    }
+}
+
+fn split_git_conflict_rename_remainder(remainder: &str) -> Option<(&str, &str)> {
+    if remainder.starts_with('"') {
+        let bytes = remainder.as_bytes();
+        let mut index = 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => {
+                    let old = &remainder[..=index];
+                    let new = remainder[index + 1..].strip_prefix(" -> ")?;
+                    return Some((old, new));
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    } else {
+        remainder.split_once(" -> ")
+    }
+}
+
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
@@ -231,6 +362,32 @@ mod tests {
     use crate::git::test_support::temp_git_repo;
 
     use super::*;
+
+    #[test]
+    fn conflict_rows_distinguish_literal_arrows() {
+        let row = parse_git_conflict_status_row(r#"R  "a -> b" -> "new λ""#);
+        assert_eq!(row.original_path.as_deref(), Some("a -> b"));
+        assert_eq!(row.destination_path.as_deref(), Some("new λ"));
+        assert_eq!(
+            parse_git_conflict_status_row("C  old -> new")
+                .original_path
+                .as_deref(),
+            Some("old")
+        );
+        assert_eq!(
+            parse_git_conflict_status_row(" M a -> b")
+                .destination_path
+                .as_deref(),
+            Some("a -> b")
+        );
+        for invalid in ["R  a -> b -> c", "C  old -> \"unterminated", "R  old"] {
+            assert!(
+                parse_git_conflict_status_row(invalid)
+                    .destination_path
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn parses_nul_status_and_name_status_paths() {

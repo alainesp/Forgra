@@ -75,7 +75,7 @@ fn rendered_hitboxes_use_terminal_display_width() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: Some("界界".to_owned()),
             effort: None,
             codex_service_tier: None,

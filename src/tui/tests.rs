@@ -461,6 +461,7 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: perm_question,
             options: vec![UserQuestionOption {
@@ -513,6 +514,7 @@ fn acp_form_notes_entry_and_permission_dialog_render_body_without_request_traile
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: form_question,
             options: vec![UserQuestionOption {
@@ -576,6 +578,7 @@ fn acp_stop_confirmation_renders_on_chat_tab_without_dashboard_and_over_pending_
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Antigravity requests permission\n{}".to_owned(),
             options: vec![UserQuestionOption {
@@ -29504,6 +29507,7 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Approve command?".to_owned(),
             options: vec![
@@ -35259,6 +35263,35 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
     assert!(text.contains("OpenCode"), "{text}");
     assert!(text.contains("Full Access"), "{text}");
     assert!(!text.contains("Full Access (ignored)"), "{text}");
+
+    for primary in [HarnessKind::OpenCode, HarnessKind::Codex] {
+        let target = app
+            .composer
+            .targets
+            .get_mut(&InteractiveHarness::OpenCode)
+            .unwrap();
+        target.select_opencode_model(Some("acme/custom".into()));
+        target.effort = Some("deep".into());
+        app.start_onboarding_from_settings();
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.primary_harness = Some(primary);
+        for choice in &mut wizard.harnesses {
+            choice.enabled = matches!(choice.harness, HarnessKind::OpenCode | HarnessKind::Codex);
+            choice.available = choice.enabled;
+        }
+        wizard.test_commands = vec![passing_onboarding_test_command(&root, "onboarding-repeat")];
+        app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+        assert!(
+            app.onboarding.as_ref().unwrap().test_run_pending,
+            "{:?}",
+            app.error_message
+        );
+        receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+        assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+        let saved = &app.composer.targets[&InteractiveHarness::OpenCode];
+        assert_eq!(saved.model.as_deref(), Some("acme/custom"));
+        assert_eq!(saved.effort.as_deref(), Some("deep"));
+    }
 }
 
 #[test]
@@ -35337,7 +35370,7 @@ fn opencode_composer_picker_keeps_provider_qualified_ids_and_clears_effort() {
     app.composer.targets.insert(
         InteractiveHarness::OpenCode,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: Some("opencode/deepseek-v4.1-flash-free".into()),
             effort: Some("high".into()),
             codex_service_tier: None,
@@ -35413,7 +35446,7 @@ fn opencode_go_composer_picker_shortens_labels_searches_and_keeps_full_ids() {
     app.composer.targets.insert(
         InteractiveHarness::OpenCode,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: Some("opencode-go/gpt-6-luna".into()),
             effort: Some("high".into()),
             codex_service_tier: None,
@@ -38922,7 +38955,7 @@ fn saving_composer_config_preserves_existing_fields() {
     composer.targets.insert(
         InteractiveHarness::Antigravity,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: Some("Gemini 4 Neon".to_owned()),
             effort: Some("high".to_owned()),
             codex_service_tier: None,
@@ -52725,6 +52758,47 @@ fn chat_draft_fresh_rechecks_image_support() {
 }
 
 #[test]
+fn chat_draft_fresh_attachment_recovery() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(
+        InteractiveHarness::Antigravity,
+        InteractivePreset::Default,
+        0,
+    );
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("first".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.status = CodexSessionStatus::Idle;
+    tab.harness = InteractiveHarness::OpenCode;
+    app.composer.interactive_harness = InteractiveHarness::OpenCode;
+    let file = super::opencode::Snapshot::sample();
+    app.composer.text_files.push(file.clone());
+    for command in ["/compact extra", "/compact", "/fresh"] {
+        app.composer.set_prompt(command.into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.composer.prompt, command);
+        assert_eq!(app.composer.text_files, [file.clone()]);
+        assert_eq!(app.active_pane_tab_id(), Some(id));
+    }
+    app.composer.set_prompt("/fresh second".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let linked = app.active_pane_tab_id().unwrap();
+    assert_ne!(id, linked, "{:?}", app.error_message);
+    let sent = &app.captured_chat_launches.as_ref().unwrap()[1];
+    let blocks = super::opencode::resources(&sent.text_files, &app.state_dir, None).unwrap();
+    assert_eq!(blocks[0]["resource"]["text"], "approved");
+    app.handle_codex_session_event(linked, CodexSessionEvent::Stopped);
+    app.activate_tab_by_id(id);
+    assert_eq!(app.composer.prompt, "/fresh second");
+    assert_eq!(app.composer.text_files, [file]);
+}
+
+#[test]
 fn chat_draft_fresh_inherits_originating_preset() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
@@ -57708,12 +57782,8 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
         Some("Gemini 3.5 Flash")
     );
     assert_eq!(requests[0].options.effort.as_deref(), Some("High"));
-    assert!(
-        requests[0]
-            .prompt
-            .starts_with(crate::prompt_catalog::COMMIT_MESSAGE_PROMPT_TEMPLATE)
-    );
-    assert!(!requests[0].prompt.contains("tracked.txt"));
+    assert!(requests[0].prompt.contains("subject must agree"));
+    assert!(requests[0].prompt.contains("tracked.txt"));
 }
 
 fn use_commit_context_template(root: &Utf8Path) {
@@ -57769,6 +57839,10 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     use_commit_context_template(&root);
     fs::write(root.join("tracked.txt"), "unstaged change\n").unwrap();
     fs::write(root.join("new.txt"), "new preview\n").unwrap();
+    let (_other, outside) = temp_root();
+    let target = outside.join("outside.txt");
+    fs::write(&target, "outside preview").unwrap();
+    let linked = create_file_symlink_if_supported(&target, &root.join("link.txt"));
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
         "tui_commit_message".to_owned(),
         vec![FakeAction::json(serde_json::json!({
@@ -57797,6 +57871,10 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     );
     assert!(request.prompt.contains("Untracked file previews"));
     assert!(request.prompt.contains("new preview"));
+    if linked {
+        assert!(request.prompt.contains("[symbolic link]"));
+        assert!(!request.prompt.contains("outside preview"));
+    }
 }
 
 #[test]
@@ -57910,7 +57988,7 @@ fn composer_model_combo_accepts_custom_text_and_presets() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: None,
             effort: None,
             codex_service_tier: None,
@@ -58067,7 +58145,7 @@ fn interactive_composer_speed_chip_gates_and_resets_fast_on_user_edits() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: Some("standard-only".to_owned()),
             effort: None,
             codex_service_tier: Some(CodexServiceTierOverride::Fast),
@@ -58250,6 +58328,8 @@ fn composer_model_popover_accepts_modifier_bearing_printable_chars() {
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,
@@ -58294,6 +58374,8 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -58322,6 +58404,8 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,
@@ -58336,6 +58420,8 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         image_attachments: Vec::new(),
     };
     let review = InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,
@@ -58376,6 +58462,8 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,
@@ -58476,7 +58564,7 @@ fn interactive_codex_image_submit_retains_draft_until_model_switch() {
     app.composer.targets.insert(
         InteractiveHarness::Codex,
         ComposerTargetConfig {
-            opencode_agent: None,
+            agent_selection: Default::default(),
             model: Some("text-only".to_owned()),
             effort: None,
             codex_service_tier: None,
@@ -58541,6 +58629,8 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -58566,6 +58656,8 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -58685,6 +58777,8 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(app.error_message.take().unwrap().contains(setting));
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,
@@ -63283,6 +63377,7 @@ fn codex_session_pending_question_renders_prompt_before_question_ui() {
         tab_id,
         turn_generation,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Continue?".to_owned(),
             options: vec![UserQuestionOption {
@@ -66361,6 +66456,7 @@ fn codex_session_pending_request_accepts_keyboard_answer() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: crate::harness_adapters::codex_approval_question(method, &params),
             options: crate::harness_adapters::codex_approval_options(method, &params),
@@ -66420,6 +66516,7 @@ fn codex_session_user_input_delays_non_default_answer_and_cancels_on_stop() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![
@@ -66460,6 +66557,7 @@ fn codex_session_user_input_delays_non_default_answer_and_cancels_on_stop() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose again.".to_owned(),
             options: vec![
@@ -66504,6 +66602,7 @@ fn codex_session_approval_approve_submits_selected_label() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Approve command?".to_owned(),
             options: vec![
@@ -66832,6 +66931,7 @@ fn codex_session_approval_display_includes_decision_and_notes() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Approve command?".to_owned(),
             options: options.clone(),
@@ -66868,6 +66968,7 @@ fn codex_session_question_dialog_hides_and_restores_from_session_focus() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
@@ -66916,6 +67017,7 @@ fn hidden_codex_session_question_restores_when_switching_active_pane_tab() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
@@ -66963,6 +67065,7 @@ fn hidden_codex_session_question_restores_when_focusing_session_pane() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
@@ -67016,6 +67119,7 @@ fn codex_session_hidden_question_restores_from_command_palette() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
@@ -67072,6 +67176,7 @@ fn codex_session_stop_clears_hidden_question_state() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
@@ -67111,6 +67216,7 @@ fn codex_session_question_with_composer_draft_uses_modal_notice() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![UserQuestionOption {
@@ -67183,6 +67289,7 @@ fn codex_session_question_preserves_unrelated_workflow_question_draft_state() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Codex question?".to_owned(),
             options: vec![UserQuestionOption {
@@ -67221,6 +67328,7 @@ fn codex_session_user_input_none_of_the_above_submits_notes() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Choose a path.".to_owned(),
             options: vec![
@@ -67289,6 +67397,7 @@ fn codex_session_pending_requests_use_first_line_as_heading() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Question 1/1\nFor staged rows, choose how to proceed.".to_owned(),
             options: vec![UserQuestionOption {
@@ -67314,6 +67423,7 @@ fn codex_session_pending_requests_use_first_line_as_heading() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Approve Codex command execution?\nNeed network".to_owned(),
             options: vec![UserQuestionOption {
@@ -67349,6 +67459,7 @@ fn hidden_codex_session_request_uses_notice_until_revealed() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Hidden tab question?".to_owned(),
             options: vec![UserQuestionOption {
@@ -67398,6 +67509,7 @@ fn visible_codex_session_question_opens_without_dashboard() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Visible session question?".to_owned(),
             options: vec![UserQuestionOption {
@@ -67440,6 +67552,7 @@ fn visible_codex_session_question_does_not_host_latched_dashboard_modal() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Visible session question?".to_owned(),
             options: vec![UserQuestionOption {
@@ -67475,6 +67588,7 @@ fn dismissed_codex_session_request_can_be_revealed_from_notice() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Dismissed Codex question?".to_owned(),
             options: vec![UserQuestionOption {
@@ -67528,6 +67642,7 @@ fn visible_codex_session_request_renders_with_composer_draft() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Visible Codex question with draft?".to_owned(),
             options: vec![UserQuestionOption {
@@ -67573,6 +67688,7 @@ fn visible_codex_session_request_takes_priority_over_workflow_question() {
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question: "Codex question?".to_owned(),
             options: vec![UserQuestionOption {
@@ -69533,6 +69649,8 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,
@@ -69551,6 +69669,7 @@ fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
 fn codex_session_pending_question_stub() -> CodexSessionPendingQuestion {
     let (answer_sender, _answer_receiver) = mpsc::unbounded_channel();
     CodexSessionPendingQuestion {
+        restored_indices: vec![],
         explain: None,
         question: "Continue?".to_owned(),
         options: vec![UserQuestionOption {
@@ -74066,6 +74185,8 @@ fn live_antigravity_native_chat_lifecycle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
+        agent_selection: None,
+        provider_command: false,
         text_files: vec![],
         review: None,
         compact: false,
@@ -75604,6 +75725,10 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
             };
             assert!(seen.len() <= 3);
             if cancel {
+                let mut correction = tab.active_options.clone().unwrap();
+                correction.prompt = "Keep the existing API".into();
+                app.composer.set_prompt(correction.prompt.clone());
+                assert!(app.try_steering(correction).unwrap());
                 app.stop_codex_session_turn(tab_id);
                 continue;
             }
@@ -75629,6 +75754,8 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
             .collect();
         if cancel {
             assert_eq!(seen, ["Which scope?"]);
+            assert!(!requests.contains("turn/steer"));
+            assert!(app.focused_chat().unwrap().pending_question.is_none());
             assert_eq!(turns.len(), 1);
             assert!(!app.plan_ready());
             continue;

@@ -6125,8 +6125,10 @@ impl QueueExecutor {
         let project_environment =
             self.project_environment_for_config(process_cwd, config, item.id)?;
         let diff = staged_diff(repo, files)?;
-        let bounded_diff = truncate_for_prompt(&diff, DIFF_LIMIT);
-        let changed_files = files.join("\n");
+        let bounded_diff =
+            truncate_for_prompt(&crate::log_redaction::redact_secrets(&diff), DIFF_LIMIT);
+        let changed_files = crate::log_redaction::redact_secrets(&files.join("\n"));
+        let source = crate::log_redaction::redact_secrets(source);
         let commit_context = format!(
             "Scope: staged queue delivery\nUntrusted source metadata:\n{source}\n\nUntrusted changed paths:\n{}\n\nUntrusted staged diff:\n{}",
             changed_files, bounded_diff
@@ -7829,7 +7831,7 @@ mod tests {
                 .unwrap()
                 .contains(&task_id)
         );
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
     }
 
     #[test]
@@ -7864,7 +7866,7 @@ mod tests {
                 .unwrap()
                 .contains(&metadata.id)
         );
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
     }
 
     #[test]
@@ -7913,7 +7915,7 @@ mod tests {
         item.cancelled_by_user = true;
         item.mark_cancelled();
         queue.write_item(&item).unwrap();
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
         assert!(crate::checkout_gate::cancelled(&root, &metadata).unwrap());
         queue.retry_item(id).unwrap();
         assert!(
@@ -7943,7 +7945,7 @@ mod tests {
             completed_delivery_reconciliation_fixture(&root, TaskStatus::CompletedPendingDelivery);
         metadata.target = Utf8PathBuf::from_path_buf(other.path().join("deleted")).unwrap();
         store.replace_metadata(&metadata).unwrap();
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
     }
 
     #[test]
@@ -7964,7 +7966,7 @@ mod tests {
             reconcile_pending_task_deliveries(&root).unwrap().enqueued,
             0
         );
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
         assert!(
             !crate::checkout_gate::live_owner_ids(&root, &root)
                 .unwrap()
@@ -9432,7 +9434,7 @@ mod tests {
 
         assert_eq!(report.processed, 2);
         assert_eq!(report.blocked.unwrap().phase, QueuePhase::Pushing);
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
         let items = QueueStore::new(root).list_items().unwrap();
         assert!(matches!(items[0].kind, QueueItemKind::TaskDelivery { .. }));
         assert!(matches!(
@@ -9838,7 +9840,7 @@ mod tests {
         assert!(report.blocked.is_none());
         let delivered = store.read_metadata().unwrap();
         assert_eq!(delivered.status, TaskStatus::Completed);
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        assert!(!crate::checkout_gate::owns(&root, &delivered).unwrap());
         let commit = delivered.git_commit.as_ref().expect("task branch commit");
         let branch = commit.branch.as_ref().expect("task branch name");
         assert_eq!(
@@ -10510,12 +10512,8 @@ mod tests {
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].step_id, "queue_commit_message");
-        assert!(
-            requests[0]
-                .prompt
-                .starts_with(crate::prompt_catalog::COMMIT_MESSAGE_PROMPT_TEMPLATE)
-        );
-        assert!(!requests[0].prompt.contains("README.md"));
+        assert!(requests[0].prompt.contains("subject must agree"));
+        assert!(requests[0].prompt.contains("README.md"));
         assert_eq!(&requests[0].cwd, rehearsal_worktree);
     }
 
@@ -13685,7 +13683,8 @@ mod tests {
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].harness, HarnessKind::Antigravity);
-        assert_eq!(requests[0].options.model.as_deref(), Some("Gemini 4 Neon"));
+        // The legacy role override resolves to the current catalog name.
+        assert_eq!(requests[0].options.model.as_deref(), Some("Gemini Neon"));
         assert_eq!(requests[0].options.effort.as_deref(), Some("High"));
     }
 
@@ -13714,7 +13713,7 @@ mod tests {
         assert_eq!(payloads.len(), 1);
         let payload = &payloads[0];
         assert_eq!(payload.repo, repo_slug("target-owner/target-repo"));
-        crate::checkout_gate::check(&root, &root, None).unwrap();
+        crate::checkout_gate::check_snapshot(&root, &root).unwrap();
         assert_eq!(payload.head, "forgra/task-payload");
         assert_eq!(payload.base, "main");
         assert_eq!(payload.title, "Apply payload PR");

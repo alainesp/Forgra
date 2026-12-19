@@ -200,6 +200,9 @@ impl Session {
     }
 
     pub(crate) fn opencode_model_id_for_report(&self, reported: &str) -> Option<String> {
+        if reported.contains('/') {
+            return Some(reported.to_owned());
+        }
         let option = self.config_option("model");
         if let Some(option) = option {
             let choices = select_options(option);
@@ -219,7 +222,7 @@ impl Session {
                 return names.into_iter().next().map(str::to_owned);
             }
         }
-        reported.contains('/').then(|| reported.to_owned())
+        None
     }
 
     pub(crate) fn opencode_context_matches_current_model(&self) -> bool {
@@ -1184,9 +1187,14 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         Ok(id)
     }
     async fn read(&mut self) -> Result<Value> {
-        let line = self.lines.next_line().await?.with_context(|| {
-            format!("{} acp closed its connection", self.provider.command_name())
-        })?;
+        let line = self
+            .lines
+            .next_line()
+            .await?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .with_context(|| {
+                format!("{} acp closed its connection", self.provider.command_name())
+            })?;
         serde_json::from_str(&line).context("invalid ACP message")
     }
     async fn unsupported(&mut self, id: &Value) -> Result<()> {
@@ -1820,14 +1828,15 @@ async fn run_connected_with_session<
 ) -> Result<Outcome> {
     let mut pending_text = String::new();
     let provider = client.provider;
-    let prompt = run_prompt(client, turn, &mut pending_text, host, opened);
-    let result = if timeout.is_zero() {
-        prompt.await
-    } else {
-        tokio::time::timeout(timeout, prompt)
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+    let prompt = run_prompt(client, turn, &mut pending_text, host, opened, deadline);
+    let result = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, prompt)
             .await
             .with_context(|| format!("{} ACP step timed out", provider.display_name()))
             .and_then(|r| r)
+    } else {
+        prompt.await
     };
     if provider == Provider::OpenCode {
         host.progress(crate::agent_progress::Update::ProviderNotice(None));
@@ -1950,6 +1959,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     pending_text: &mut String,
     host: &mut impl Host,
     opened: Option<(Session, bool, Resolution)>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Outcome> {
     let provider = client.provider;
     let open_code = provider == Provider::OpenCode;
@@ -2058,8 +2068,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 if usage.has_terminal_report() {
                     settlement_done = true;
                 } else {
-                    settlement_deadline =
-                        Some(tokio::time::Instant::now() + OPENCODE_SETTLEMENT_TIMEOUT);
+                    let now = tokio::time::Instant::now();
+                    let budget = deadline.map_or(OPENCODE_SETTLEMENT_TIMEOUT, |end| {
+                        end.saturating_duration_since(now)
+                            .saturating_sub(Duration::from_millis(50))
+                            .min(OPENCODE_SETTLEMENT_TIMEOUT)
+                    });
+                    settlement_done = budget.is_zero();
+                    settlement_deadline = (!settlement_done).then_some(now + budget);
                 }
             }
             flush_agent_text(host, pending_text)?;
@@ -2164,13 +2180,46 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 settlement_done = true;
                 continue;
             }
-            msg=client.read(), if !finished || settling => TurnEvent::Message(msg?),
+            msg=client.read(), if !finished || settling => match msg {
+                Err(e) if finished && settling && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)) => {
+                    settlement_deadline = None;
+                    settlement_done = true;
+                    continue;
+                }
+                result => TurnEvent::Message(result?),
+            },
         };
-        last_activity = tokio::time::Instant::now();
-        if warned {
-            host.progress(crate::agent_progress::Update::ProviderNotice(None));
+        let relevant = match &event {
+            TurnEvent::Message(msg) if msg.get("method").is_none() => {
+                msg["id"].as_u64().is_some_and(|id| {
+                    outstanding_prompts.contains_key(&id) || steering_requests.contains_key(&id)
+                })
+            }
+            TurnEvent::Message(msg) => {
+                msg["params"]["sessionId"] == session.session_id
+                    && match msg["method"].as_str() {
+                        Some("session/update") => {
+                            let update = &msg["params"]["update"];
+                            current_prompt_update(update, &outstanding_prompts)
+                                && current_prompt_update(&msg["params"], &outstanding_prompts)
+                                && update["_meta"].get("opencode/child-session").is_none()
+                                && (is_opencode_activity(update)
+                                    || update["sessionUpdate"] == "usage_update"
+                                    || opencode::retry(update).is_some())
+                        }
+                        Some("session/request_permission" | "elicitation/create") => true,
+                        _ => false,
+                    }
+            }
+            _ => true,
+        };
+        if relevant {
+            last_activity = tokio::time::Instant::now();
+            if warned {
+                host.progress(crate::agent_progress::Update::ProviderNotice(None));
+            }
+            warned = false;
         }
-        warned = false;
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
                 settlement_done = false;
@@ -2302,8 +2351,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 settlement_deadline = None;
                                 settlement_done = true;
                             }
-                        } else if is_opencode_activity(update) {
-                            usage.note_activity();
                         }
                     } else if msg.get("method").is_some() && msg.get("id").is_some() {
                         client.unsupported(&msg["id"]).await?;
@@ -2315,13 +2362,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         continue;
                     }
                     let update = &msg["params"]["update"];
-                    if is_opencode_activity(update) {
-                        usage.note_activity();
-                    }
                     if opencode::child_update(host, &mut child_tools, update)? {
                         continue;
                     }
-                    if let Some(retry) = opencode::retry(update) {
+                    if relevant && is_opencode_activity(update) {
+                        usage.note_activity();
+                    }
+                    if relevant && let Some(retry) = opencode::retry(update) {
                         retry_at = retry.as_ref().map(|(at, _)| *at);
                         host.progress(crate::agent_progress::Update::ProviderNotice(None));
                         if let Some((_, note)) = retry {

@@ -211,7 +211,7 @@ where
     ensure!(values.is_object(), "Invalid OpenCode form draft");
     let mut index = 0;
     let mut error = String::new();
-    let mut revalidate = false;
+    let mut navigation = super::FormNavigation::default();
     let message = dialog.params["message"].as_str().unwrap_or_default();
     let sensitive = [
         "password",
@@ -229,19 +229,16 @@ where
     });
     loop {
         if index == fields.len() {
-            match form.validator.validate(&values) {
-                Ok(()) => {
-                    return Ok(DialogAnswer::Reply(
-                        json!({"action":"accept","content":values}),
-                    ));
-                }
-                Err(validation) => {
-                    let offending = fields
-                        .iter()
-                        .position(|field| validation_error_matches_field(&validation, &field.key));
-                    error = format!("Form validation failed: {validation}");
-                    index = offending.unwrap_or(0);
-                    revalidate = true;
+            match navigation.validate(
+                &form.validator,
+                &values,
+                fields.iter().map(|f| f.key.as_str()),
+                sensitive,
+            ) {
+                Ok(answer) => return Ok(answer),
+                Err((field, message)) => {
+                    index = field;
+                    error = message;
                     continue;
                 }
             }
@@ -282,6 +279,7 @@ where
             } else {
                 None
             };
+            let keep = navigation.add_keep(&mut options);
             let mut extra = Vec::new();
             if !typed.is_empty() && !sensitive {
                 extra.push(format!(
@@ -311,6 +309,10 @@ where
                 restored_indices: restored_indices.clone(),
             })
             .await?;
+            if navigation.keep(keep, &answer) {
+                next_values = values.clone();
+                break;
+            }
             let mut next = candidate.clone();
             if f.multi {
                 let notes = answer
@@ -382,41 +384,6 @@ where
         {
             write_json(path, &values)?;
         }
-        if revalidate {
-            revalidate = false;
-            index = fields.len();
-        } else {
-            index += 1;
-        }
+        index = navigation.next(index, fields.len());
     }
-}
-
-fn validation_error_matches_field(error: &jsonschema::ValidationError<'_>, key: &str) -> bool {
-    let instance = error.instance_path.as_str();
-    if let Some(property) = instance
-        .trim_start_matches('/')
-        .split('/')
-        .next()
-        .filter(|property| !property.is_empty())
-    {
-        let property = property.strip_suffix("_custom").unwrap_or(property);
-        if property == key {
-            return true;
-        }
-    }
-    let mut path = error
-        .schema_path
-        .as_str()
-        .trim_start_matches('/')
-        .split('/');
-    while let Some(part) = path.next() {
-        if part == "properties"
-            && path
-                .next()
-                .is_some_and(|property| property.strip_suffix("_custom").unwrap_or(property) == key)
-        {
-            return true;
-        }
-    }
-    false
 }

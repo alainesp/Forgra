@@ -1,4 +1,5 @@
 use super::*;
+use uuid::Uuid;
 
 async fn wait_for_rendered(
     app: &mut TuiApp,
@@ -291,6 +292,62 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
         "{text}"
     );
     assert!(text.contains("Ctx 10%"), "{text}");
+
+    assert!(reopened.focused_chat().unwrap().resolve_acp_defaults);
+    let role = interactive_preset_role(reopened.composer.interactive_preset);
+    let mut profile = crate::harness_config::default_profile_for_role(role);
+    profile.harness = HarnessKind::OpenCode;
+    profile.opencode_agent = Some("builder".into());
+    reopened.forgra_config.roles.insert(role, "work".into());
+    reopened
+        .forgra_config
+        .harness_profiles
+        .insert("work".into(), profile);
+    reopened.clear_chat_in_place();
+    assert_eq!(
+        reopened.composer.active_target_config().agent_selection,
+        AgentSelection::Inherit
+    );
+    reopened
+        .forgra_config
+        .harness_profiles
+        .get_mut("work")
+        .unwrap()
+        .opencode_agent = Some("updated".into());
+    assert_eq!(
+        reopened
+            .effective_composer_target_config(
+                InteractiveHarness::OpenCode,
+                reopened.composer.interactive_preset,
+            )
+            .agent_selection,
+        AgentSelection::Explicit("updated".into())
+    );
+}
+
+#[test]
+fn opencode_text_attachment_blocks_send_after_harness_switch() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    let file = super::super::opencode::Snapshot::sample();
+    app.composer.text_files.push(file.clone());
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.persist_composer_config();
+    assert_eq!(
+        app.focused_chat().unwrap().harness,
+        InteractiveHarness::Codex
+    );
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for prompt in ["", "use the file"] {
+        app.composer.set_prompt(prompt.into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(app.error_message.as_deref().unwrap().contains("OpenCode"));
+        assert_eq!(app.composer.prompt, prompt);
+        assert_eq!(app.composer.text_files, [file.clone()]);
+        assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -318,6 +375,7 @@ fn opencode_agent_picker_cold_warm_typing_and_repaint_are_disk_free() {
     assert_eq!(
         app.composer
             .active_target_config()
+            .harness_options()
             .opencode_agent
             .as_deref(),
         Some("bu")
@@ -338,6 +396,38 @@ async fn opencode_fork_preserves_history_and_filters_external_sessions() {
         .unwrap();
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     let parent = app.focused_chat().unwrap().session_id;
+    app.fork_chat(&tx).unwrap();
+    app.opencode_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx)
+        .unwrap();
+    app.composer.set_prompt("preserve this draft".into());
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while app.opencode_fork.is_some() {
+            app.handle_tui_message_with_sender(rx.recv().await.unwrap(), &tx);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.focused_chat().unwrap().session_id, parent);
+    assert_eq!(app.composer.prompt, "preserve this draft");
+    assert!(
+        app.interactive_sessions
+            .iter()
+            .any(|r| r.linked_session == Some(parent))
+    );
+    app.composer.clear_prompt();
+    app.fork_chat(&tx).unwrap();
+    app.opencode_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx)
+        .unwrap();
+    // Quit without processing the completion message.
+    app.drain_opencode_fork().await.unwrap();
+    assert_eq!(
+        load_interactive_sessions(&root)
+            .unwrap()
+            .iter()
+            .filter(|r| r.linked_session == Some(parent))
+            .count(),
+        2
+    );
     app.fork_chat(&tx).unwrap();
     tokio::time::timeout(Duration::from_secs(12), async {
         while app.opencode_view.is_some() {
@@ -363,9 +453,11 @@ async fn opencode_fork_preserves_history_and_filters_external_sessions() {
             .unwrap()
             .contains("OpenCode chat reply")
     );
-    let listed = crate::acp::sessions::list(&root, BTreeSet::from(["fake-opencode".into()]))
-        .await
-        .unwrap();
+    let (listed, partial) =
+        crate::acp::sessions::list(&root, BTreeSet::from(["fake-opencode".into()]))
+            .await
+            .unwrap();
+    assert!(!partial);
     assert_eq!(listed.len(), 2);
     assert!(listed[0].preview);
     assert!(!listed[1].preview);
@@ -381,5 +473,152 @@ async fn opencode_fork_preserves_history_and_filters_external_sessions() {
     assert_eq!(fork.session_id, "forked-opencode");
     assert!(
         matches!(messages.as_slice(),[sessions::Message::Agent(text)] if text=="inherited response")
+    );
+}
+
+#[test]
+fn opencode_file_picker_cold_warm_no_io() {
+    use super::super::opencode::{FilePicker, View};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (tx, log) = test_channels();
+    app.opencode_view = Some(View::Files(FilePicker::new(
+        (0..20000).map(|i| format!("dir/file-{i}")).collect(),
+        String::new(),
+    )));
+    let _guard = super::super::guarded_fs::forbid_io();
+    for code in [
+        KeyCode::Char('f'),
+        KeyCode::Down,
+        KeyCode::Backspace,
+        KeyCode::Esc,
+    ] {
+        let _ = render_to_buffer(&mut app, 100, 24);
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap();
+    }
+    assert!(app.opencode_view.is_none());
+}
+
+#[tokio::test]
+async fn opencode_loading_escape_cancels_reads_and_detaches_forks() {
+    use super::super::opencode::View;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let (tx, _) = test_channels();
+    let id = Uuid::new_v4();
+    let token = CancellationToken::new();
+    app.opencode_read = Some(token.clone());
+    app.opencode_view = Some(View::Loading(id));
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    app.opencode_key(esc, &tx).unwrap();
+    assert!(token.is_cancelled());
+    app.opencode_result(id, Err(anyhow::anyhow!("stale")));
+    assert!(app.error_message.is_none());
+    app.opencode_fork = Some((id, tokio::spawn(async { Ok(()) })));
+    app.opencode_view = Some(View::Loading(id));
+    app.composer.set_prompt("draft".into());
+    app.opencode_key(esc, &tx).unwrap();
+    assert_eq!(app.opencode_fork.as_ref().unwrap().0, id);
+    assert!(app.opencode_view.is_none());
+    app.opencode_result(id, Err(anyhow::anyhow!("fork failed")));
+    assert_eq!(app.error_message.as_deref(), Some("fork failed"));
+    assert_eq!(app.composer.prompt, "draft");
+}
+
+#[test]
+fn session_usage_invalidation_preserves_unrelated_periods() {
+    use super::super::task_cost::PricingPeriod;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    for id in [a, b] {
+        for period in [PricingPeriod::Verified, PricingPeriod::JanuaryRates] {
+            app.interactive_session_usage_cache
+                .insert((id, period), Default::default());
+        }
+    }
+    app.invalidate_session_usage(a);
+    assert_eq!(app.interactive_session_usage_cache.len(), 2);
+    assert!(
+        app.interactive_session_usage_cache
+            .keys()
+            .all(|(id, _)| *id == b)
+    );
+}
+
+#[test]
+fn opencode_agent_intent_round_trips_and_plan_command_skips_template() {
+    let (_temp, root) = temp_root();
+    let mut options = codex_launch_options("/provider inspect");
+    options.preset = InteractivePreset::Plan;
+    options.provider_command = true;
+    for selection in [
+        AgentSelection::Inherit,
+        AgentSelection::ProviderDefault,
+        AgentSelection::Explicit("builder".into()),
+    ] {
+        options.agent_selection = Some(selection.clone());
+        let saved = serde_json::to_value(&options).unwrap();
+        let restored: InteractiveLaunchOptions = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.agent_selection, Some(selection));
+        let (prepared, _) = catalog_interactive_launch_options(&root, restored).unwrap();
+        assert_eq!(prepared.prompt, "/provider inspect");
+        assert!(prepared.provider_command);
+    }
+}
+
+#[tokio::test]
+async fn opencode_plan_provider_commands_are_separate_read_only_turns() {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("start".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    app.composer.interactive_preset = InteractivePreset::Plan;
+    for (index, command) in ["/provider inspect-demo extra", "/inspect-demo extra"]
+        .into_iter()
+        .enumerate()
+    {
+        app.composer.set_prompt(command.into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert!(!app.plan_ready());
+        let record = &app.interactive_sessions[0];
+        assert_eq!(record.turns.len(), index + 2);
+        assert!(record.last_replay().unwrap().provider_command);
+    }
+    for command in ["/fresh", "/provider unavailable"] {
+        app.composer.set_prompt(command.into());
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert_eq!(app.composer.prompt, command);
+        assert!(app.error_message.is_some());
+        assert_eq!(app.interactive_sessions[0].turns.len(), 3);
+    }
+    let launch = app.interactive_sessions[0]
+        .turns
+        .last_mut()
+        .unwrap()
+        .acp_launch
+        .as_mut()
+        .unwrap();
+    let mut legacy = serde_json::to_value(&*launch).unwrap();
+    legacy.as_object_mut().unwrap().remove("provider_command");
+    legacy["prompt"] = json!("/inspect-demo extra");
+    *launch = serde_json::from_value(legacy).unwrap();
+    app.composer.set_prompt("/fresh".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    assert_eq!(app.composer.prompt, "/fresh");
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("Re-enter the provider command explicitly.")
     );
 }

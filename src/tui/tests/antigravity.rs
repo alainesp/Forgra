@@ -292,6 +292,7 @@ fn show_chat_question(
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: q.restored_indices,
             explain: None,
             question: q.question,
             options: q.options,
@@ -1013,4 +1014,44 @@ fn acp_stop_persists_final_usage_before_releasing_the_turn() {
         .as_deref(),
         Some("$0.20")
     );
+}
+
+#[test]
+fn interactive_acp_restores_selections_per_request() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let tab = open_question_chat(&mut app, &root);
+    for multi in [true, false] {
+        let restored = if multi { vec![0, 1] } else { vec![1] };
+        let (_, _rx) = show_chat_question(
+            &mut app,
+            tab,
+            HarnessUserQuestion {
+                explain: None,
+                question: "Select colors".into(),
+                kind: HarnessQuestionKind::AcpOpenCodeQuestion {
+                    other_index: None,
+                    multi,
+                },
+                options: ["Red", "Green"]
+                    .map(|label| UserQuestionOption {
+                        label: label.into(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                restored_indices: restored.clone(),
+            },
+        );
+        assert_eq!(
+            app.pending_user_question_dialog().unwrap().restored_indices,
+            restored
+        );
+        let _ = render_to_text(&mut app, 100, 30);
+        let state = app.user_question_state.as_ref().unwrap();
+        if multi {
+            assert_eq!(state.checked_options.len(), 2);
+        } else {
+            assert_eq!(state.selected_option, 1);
+        }
+    }
 }

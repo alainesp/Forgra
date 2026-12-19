@@ -299,19 +299,22 @@ impl AcpDialog {
         let mut values = json!({});
         let mut index = 0;
         let mut error = String::new();
-        let mut revalidate = false;
+        let mut navigation = FormNavigation::default();
         loop {
             if index == field_count {
-                match validator.validate(&values) {
-                    Ok(()) => {
-                        return Ok(DialogAnswer::Reply(
-                            json!({"action":"accept","content":values}),
-                        ));
-                    }
-                    Err(validation) => {
-                        error = format!("Form validation failed: {validation}");
-                        index = form_validation_property_index(&entries, &validation).unwrap_or(0);
-                        revalidate = true;
+                match navigation.validate(
+                    &form.validator,
+                    &values,
+                    entries.iter().map(|(id, _)| id.as_str()),
+                    sensitive_schema(schema, &form)
+                        || properties
+                            .keys()
+                            .any(|key| crate::log_redaction::is_secret_key_name(key)),
+                ) {
+                    Ok(answer) => return Ok(answer),
+                    Err((field, message)) => {
+                        index = field;
+                        error = message;
                         continue;
                     }
                 }
@@ -340,6 +343,7 @@ impl AcpDialog {
                 options.push(option("Other", "Write a custom answer"));
                 index
             });
+            let keep = navigation.add_keep(&mut options);
             let hint = |key: &str| field[key].as_str().or_else(|| definition[key].as_str());
             let heading = hint("title").unwrap_or(id);
             let description = hint("description").unwrap_or("");
@@ -394,6 +398,10 @@ impl AcpDialog {
                     options: options.clone(),
                 })
                 .await?;
+                if navigation.keep(keep, &answer) {
+                    error.clear();
+                    break;
+                }
                 let mut candidate = values.clone();
                 if let Some(companion) = companion {
                     candidate.as_object_mut().unwrap().remove(companion);
@@ -502,12 +510,7 @@ impl AcpDialog {
                 error.clear();
                 break;
             }
-            if revalidate {
-                revalidate = false;
-                index = field_count;
-            } else {
-                index += 1;
-            }
+            index = navigation.next(index, field_count);
         }
     }
 
@@ -1138,36 +1141,76 @@ fn parse_form_custom_value(text: &str, string_value: bool) -> Result<Value> {
     }
 }
 
-fn form_validation_property_index(
-    entries: &[(&String, &Value)],
-    validation: &jsonschema::ValidationError<'_>,
-) -> Option<usize> {
-    let instance = validation.instance_path.as_str();
-    if let Some(property) = instance
-        .trim_start_matches('/')
-        .split('/')
-        .next()
-        .filter(|property| !property.is_empty())
-        && let Some(index) = entries.iter().position(|(id, _)| id.as_str() == property)
-    {
-        return Some(index);
+#[derive(Default)]
+struct FormNavigation {
+    targeted: bool,
+    reviewing: bool,
+}
+impl FormNavigation {
+    fn validate<'a>(
+        &mut self,
+        validator: &jsonschema::Validator,
+        values: &Value,
+        keys: impl Iterator<Item = &'a str> + Clone,
+        sensitive: bool,
+    ) -> std::result::Result<DialogAnswer, (usize, String)> {
+        let Err(validation) = validator.validate(values) else {
+            return Ok(DialogAnswer::Reply(
+                json!({"action":"accept","content":values}),
+            ));
+        };
+        let property = validation
+            .instance_path
+            .as_str()
+            .strip_prefix('/')
+            .and_then(|p| p.split('/').next())
+            .or_else(|| {
+                validation
+                    .schema_path
+                    .as_str()
+                    .strip_prefix("/properties/")
+                    .and_then(|p| p.split('/').next())
+            });
+        let field = property.and_then(|raw| {
+            let name = raw.replace("~1", "/").replace("~0", "~");
+            keys.clone().position(|key| key == name).or_else(|| {
+                name.strip_suffix("_custom")
+                    .and_then(|parent| keys.clone().position(|key| key == parent))
+            })
+        });
+        self.targeted = field.is_some();
+        self.reviewing = field.is_none();
+        let message = if sensitive {
+            "Form validation failed. Check your answers.".to_owned()
+        } else {
+            format!("Form validation failed: {validation}")
+        };
+        Err((field.unwrap_or_default(), message))
     }
-    let mut path = validation
-        .schema_path
-        .as_str()
-        .trim_start_matches('/')
-        .split('/');
-    while let Some(part) = path.next() {
-        if part == "properties" {
-            if let Some(property) = path.next()
-                && let Some(index) = entries.iter().position(|(id, _)| id.as_str() == property)
-            {
-                return Some(index);
-            }
-            break;
+    fn add_keep(&self, options: &mut Vec<UserQuestionOption>) -> Option<usize> {
+        self.reviewing.then(|| {
+            let index = options.len();
+            options.push(option("Keep current answer", "Review next field"));
+            index
+        })
+    }
+    fn keep(&self, index: Option<usize>, answer: &HarnessLiveAnswer) -> bool {
+        self.reviewing
+            && index.is_some_and(|keep| {
+                // Restored checkboxes can still be selected alongside Keep.
+                answer.selected_indices.contains(&keep)
+                    || (answer.selected_indices.is_empty()
+                        && answer.selected_index == keep
+                        && answer.notes.as_deref().is_none_or(str::is_empty))
+            })
+    }
+    fn next(&mut self, index: usize, count: usize) -> usize {
+        if std::mem::take(&mut self.targeted) {
+            count
+        } else {
+            index + 1
         }
     }
-    None
 }
 
 fn form_choices(field: &Value, form: &FormSchema) -> Vec<(String, Value)> {

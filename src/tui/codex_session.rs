@@ -27,8 +27,7 @@ pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 #[derive(Debug, Clone)]
 struct LinkedStartup {
     origin: Uuid,
-    prompt: String,
-    images: Vec<ComposerImageAttachment>,
+    recovery: FailedChatInput,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +325,7 @@ pub(super) enum CodexSessionEvent {
         chunk: String,
     },
     UserQuestion {
+        restored_indices: Vec<usize>,
         explain: Option<Box<crate::user_questions::ExplainIdentity>>,
         question: String,
         options: Vec<UserQuestionOption>,
@@ -350,6 +350,7 @@ pub(super) enum CodexSessionEvent {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionPendingQuestion {
+    pub(super) restored_indices: Vec<usize>,
     pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub(super) question: String,
     pub(super) options: Vec<UserQuestionOption>,
@@ -469,10 +470,11 @@ impl TuiApp {
             self.new_chat_draft(id, self.composer.interactive_harness, chat.cwd.clone());
         let mut config = self.composer.config();
         if chat.harness.is_acp() && chat.acp_settings.is_some() {
-            config.targets.insert(
-                chat.harness,
-                self.effective_composer_target_config(chat.harness, config.interactive_preset),
-            );
+            let effective =
+                self.effective_composer_target_config(chat.harness, config.interactive_preset);
+            let target = config.targets.entry(chat.harness).or_default();
+            target.model = effective.model;
+            target.effort = effective.effort;
         }
         if is_draft {
             draft.session_id = old_session;
@@ -516,7 +518,7 @@ impl TuiApp {
         harness: InteractiveHarness,
         options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
-        linked: Option<(Uuid, Utf8PathBuf, Vec<ComposerImageAttachment>)>,
+        linked: Option<(Uuid, Utf8PathBuf, FailedChatInput)>,
     ) {
         if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
             self.error_message = Some(error.to_string());
@@ -576,7 +578,7 @@ impl TuiApp {
         replay.submitted = Some(false);
         replay.selections = Some(self.composer.chat_selections());
         let acp_launch = Some(replay);
-        let linked_startup = linked.map(|(origin, _, images)| {
+        let linked_startup = linked.map(|(origin, _, mut recovery)| {
             let prompt = match &options.skill {
                 Some(skill) => format!("/{skill} {}", options.prompt),
                 None => options.prompt.clone(),
@@ -588,11 +590,9 @@ impl TuiApp {
                 Some(_) => "/review".into(),
                 None => prompt,
             };
-            LinkedStartup {
-                origin,
-                prompt,
-                images,
-            }
+            recovery.prompt = prompt;
+            recovery.pastes.clear();
+            LinkedStartup { origin, recovery }
         });
         let session_title = interactive_session_title(harness, &options);
         let session_attachments = options.image_attachments.clone();
@@ -635,6 +635,7 @@ impl TuiApp {
                 self.composer.chat_approval,
             )
         });
+        record.agent_selection.clone_from(&options.agent_selection);
         record.linked_session = linked_startup.as_ref().map(|linked| linked.origin);
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
@@ -757,7 +758,9 @@ impl TuiApp {
             return true;
         }
         if harness.is_acp() && (tab.thread_id.is_some() || is_running) {
-            if let Some(agent) = &tab.acp_edits.opencode_agent {
+            if options.agent_selection.is_none()
+                && let Some(agent) = &tab.acp_edits.opencode_agent
+            {
                 options.harness_options.opencode_agent = Some(agent.clone());
             }
             if !tab.resolve_acp_defaults || tab.acp_edits.model.is_some() {
@@ -1100,7 +1103,7 @@ impl TuiApp {
                     {
                         mark_submitted(record);
                     }
-                    self.invalidate_interactive_session_usage_cache();
+                    self.invalidate_session_usage(id);
                     self.error_message = Some(format!("Cannot save submission: {error:#}"));
                 }
                 if let Some(pending) = pending {
@@ -1208,6 +1211,7 @@ impl TuiApp {
                     tab.history.is_none() && codex_session_retention_marker(tab) != before;
             }
             CodexSessionEvent::UserQuestion {
+                restored_indices,
                 explain,
                 question,
                 options,
@@ -1216,6 +1220,7 @@ impl TuiApp {
             } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 tab.pending_question = Some(CodexSessionPendingQuestion {
+                    restored_indices,
                     explain,
                     question,
                     options,
@@ -1355,8 +1360,13 @@ impl TuiApp {
                     }
                     self.finish_first_send(session_id, *pending);
                 }
-                self.interactive_sessions.retain(|r| !r.empty_review);
-                self.invalidate_interactive_session_usage_cache();
+                self.interactive_sessions.retain(|r| {
+                    if r.empty_review {
+                        self.interactive_session_usage_cache
+                            .retain(|(id, _), _| *id != r.id);
+                    }
+                    !r.empty_review
+                });
                 self.status_message = Some(
                     if queued {
                         "No changes to review. Recover unsent messages with Ctrl+R"
@@ -1470,10 +1480,7 @@ impl TuiApp {
             Some(linked) if pending.cleared => {
                 pending.draft =
                     self.new_chat_draft(tab_id, pending.draft.harness, pending.draft.cwd.clone());
-                pending.input.prompt = linked.prompt;
-                pending.input.images = linked.images;
-                pending.input.pastes.clear();
-                pending.input.corrections_before = 0;
+                pending.input = linked.recovery;
                 None
             }
             Some(linked) => Some(linked.origin),
@@ -2550,7 +2557,7 @@ impl TuiApp {
             checkpoint_body: None,
             live_task_key: None,
             question_kind: Some(pending.kind),
-            restored_indices: Vec::new(),
+            restored_indices: pending.restored_indices.clone(),
         })
     }
 
@@ -4411,11 +4418,8 @@ async fn record_codex_input(
         explain.origin = Some((context.base_dir.to_owned(), resolved));
     }
     let answer = ask_codex_session_question(
-        input.explain,
+        input.clone(),
         identity,
-        input.question,
-        input.options.clone(),
-        input.kind,
         context.cancellation_token.clone(),
         context.app_tx.clone(),
     )
@@ -4448,11 +4452,14 @@ async fn ask_codex_session_approval(
 ) -> Result<bool> {
     let options = codex_approval_options(method, params);
     let answer = ask_codex_session_question(
-        None,
+        HarnessUserQuestion {
+            explain: None,
+            question,
+            options: options.clone(),
+            kind: HarnessQuestionKind::CodexAppServerApproval,
+            restored_indices: vec![],
+        },
         identity,
-        question,
-        options.clone(),
-        HarnessQuestionKind::CodexAppServerApproval,
         cancellation_token,
         app_tx,
     )
@@ -4511,11 +4518,8 @@ pub(super) async fn resolve_codex_session_approval(
 }
 
 async fn ask_codex_session_question(
-    explain: Option<Box<crate::user_questions::ExplainIdentity>>,
+    input: HarnessUserQuestion,
     identity: CodexSessionTurnIdentity,
-    question: String,
-    options: Vec<UserQuestionOption>,
-    kind: HarnessQuestionKind,
     cancellation_token: CancellationToken,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<HarnessLiveAnswer> {
@@ -4524,10 +4528,11 @@ async fn ask_codex_session_question(
         .send(codex_session_event_message(
             identity,
             CodexSessionEvent::UserQuestion {
-                explain,
-                question,
-                options,
-                kind,
+                restored_indices: input.restored_indices,
+                explain: input.explain,
+                question: input.question,
+                options: input.options,
+                kind: input.kind,
                 answer_sender,
             },
         ))
@@ -5405,6 +5410,8 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
             text_files: vec![],
             review: None,
             compact: false,

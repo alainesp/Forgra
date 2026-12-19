@@ -366,22 +366,21 @@ pub(crate) fn cancelled(base: &Utf8Path, m: &TaskMetadata) -> Result<bool> {
     has_record(base, m, true)
 }
 
-pub(crate) fn check(base: &Utf8Path, target: &Utf8Path, id: Option<Uuid>) -> Result<()> {
-    check_inner(base, target, id).map_err(|error| Deferred(format!("{error:#}")).into())
+pub(crate) fn check_snapshot(base: &Utf8Path, target: &Utf8Path) -> Result<()> {
+    Gate::new(base, target)
+        .and_then(|gate| snapshot(&gate, base, None))
+        .map(|_| ())
+        .map_err(|error| Deferred(format!("{error:#}")).into())
 }
 
-fn check_inner(base: &Utf8Path, target: &Utf8Path, id: Option<Uuid>) -> Result<()> {
-    let gate = Gate::new(base, target)?;
-    let snapshot = snapshot(&gate, base, None)?;
-    let candidate = id.unwrap_or_else(Uuid::nil);
-    let prerequisites = EffectivePrerequisites::new(candidate, &[], &[]);
-    let decision = decide_admission(candidate, &prerequisites, None, &snapshot.owners);
-    ensure!(
-        decision.is_admitted(),
-        "Waiting for Git commit {}",
-        relevant_labels(&decision.prerequisite_owners)
-    );
-    Ok(())
+pub(crate) fn preflight(
+    base: &Utf8Path,
+    task: &TaskMetadata,
+    prerequisites: &EffectivePrerequisites,
+) -> Result<()> {
+    Gate::new(base, &task.target)
+        .and_then(|gate| snapshot(&gate, base, None)?.admit_task(base, task, prerequisites))
+        .map_err(|error| Deferred(format!("{error:#}")).into())
 }
 
 #[cfg(test)]
@@ -419,8 +418,9 @@ pub(crate) struct AdmissionDecision {
     pub(crate) prerequisite_owners: Vec<AdmissionOwner>,
 }
 
+#[cfg(test)]
 impl AdmissionDecision {
-    pub(crate) fn is_admitted(&self) -> bool {
+    fn is_admitted(&self) -> bool {
         self.diagnostic_owners.is_empty() && self.prerequisite_owners.is_empty()
     }
 }

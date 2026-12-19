@@ -935,6 +935,7 @@ mod tests {
         turns: Vec<InteractiveSessionTurnRecord>,
     ) -> InteractiveSessionRecord {
         InteractiveSessionRecord {
+            agent_selection: None,
             ask: None,
             acp: None,
             empty_review: false,

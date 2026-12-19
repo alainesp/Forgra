@@ -454,11 +454,15 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                 runtime.stderr.as_str(),
                 runtime.stdout.as_str()
             ));
-            bail!(
-                "Codex app-server turn timed out after {}s{}",
-                runtime.request.timeout.as_secs(),
-                tail
-            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "Codex app-server turn timed out after {}s{}",
+                    runtime.request.timeout.as_secs(),
+                    tail
+                ),
+            )
+            .into());
         }
         let pending = if let Some(pending) = runtime.pending_messages.pop_front() {
             pending

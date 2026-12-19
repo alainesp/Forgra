@@ -1286,7 +1286,7 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 }
                 send_update(
                     &mut stdout,
-                    r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"}]}"#,
+                    r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"},{"name":"inspect-demo","description":"Inspect this session"}]}"#,
                 )?;
                 send_result(
                     &mut stdout,
@@ -1331,7 +1331,17 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                     pending = Some((id, WaitingFor::Form));
                     continue;
                 }
-                if line.contains("/compact") {
+                if line.contains("/inspect-demo") {
+                    if line.contains("proposed_plan") || mode != "forgra-readonly" {
+                        return Err(std::io::Error::other(
+                            "provider command lost Plan restrictions",
+                        ));
+                    }
+                    send_chunk(
+                        &mut stdout,
+                        "<proposed_plan>provider output</proposed_plan>",
+                    )?;
+                } else if line.contains("/compact") {
                     send_update(
                         &mut stdout,
                         r#"{"sessionUpdate":"compaction_update","status":"completed","compactionId":"opencode-compact-1"}"#,

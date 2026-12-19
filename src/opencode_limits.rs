@@ -415,6 +415,9 @@ async fn collect_until(
     let output = output.map_err(|_| anyhow!("Could not run OpenCode usage limits."))?;
     if output.status.success() {
         let outcome = parse_usage(&output.stdout);
+        if outcome == LimitsOutcome::Unsupported {
+            bail!("OpenCode usage limits request failed.");
+        }
         check_probe(shutdown, deadline)?;
         return Ok(outcome);
     }
@@ -426,6 +429,19 @@ async fn collect_until(
     };
     let diagnostic = String::from_utf8_lossy(diagnostic);
     let diagnostic = diagnostic.trim().to_ascii_lowercase();
+    if [
+        "http 401",
+        "http 403",
+        "unauthorized",
+        "unauthenticated",
+        "authentication required",
+        "not logged in",
+    ]
+    .iter()
+    .any(|message| diagnostic.contains(message))
+    {
+        bail!("OpenCode authentication failed. Check your login and retry.");
+    }
     if diagnostic.contains("http 404")
         || diagnostic.contains("http 405")
         || diagnostic.contains("404 not found")
@@ -630,7 +646,7 @@ mod tests {
         let scenario_path = record.with_extension("opencode-limits-scenario");
         for (scenario, expected) in [
             ("null", "no-limits"),
-            ("unsupported", "unsupported"),
+            ("unsupported", "failed"),
             ("unsupported-version", "unsupported"),
             ("combined", "limits"),
             ("partial-malformed", "limits"),

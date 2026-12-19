@@ -330,3 +330,9 @@ An OpenCode session runs a single prompt at a time. After ten minutes without ac
 Permission dialogs and user questions suspend inactivity checks. A provider retry suspends them until the announced retry time or an earlier retry-start notification. An explicit step deadline and manual cancellation still apply. The provider can schedule successive waits indefinitely without a deadline.
 
 Child tools appear with their session identity in the transcript. The parent answer supplies the artifact. Parent prompt tokens and the aggregate session cost remain the accounting sources.
+
+## OpenCode completion and form correction
+
+After a successful prompt, Forgra waits up to 500 ms for a final usage report within the execution deadline. A closed connection during this optional wait leaves accounting incomplete. A required continuation still needs a successful response.
+
+When validation identifies a field, the form returns to it. Otherwise, review each field in order and choose **Keep current answer** or supply a replacement. Forgra validates the complete form again after the last field.

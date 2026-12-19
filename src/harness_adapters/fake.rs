@@ -23,6 +23,8 @@ enum FakeOutcome {
     },
     InvalidJson(String),
     Fail(String),
+    #[cfg(test)]
+    Timeout,
     WaitUntilCancelled,
 }
 
@@ -85,6 +87,10 @@ impl FakeAction {
         Self::new(FakeOutcome::InvalidJson(text))
     }
 
+    #[cfg(test)]
+    pub(crate) fn timeout() -> Self {
+        Self::new(FakeOutcome::Timeout)
+    }
     pub fn fail(message: String) -> Self {
         Self::new(FakeOutcome::Fail(message))
     }
@@ -314,6 +320,10 @@ async fn fake_response(
                 None,
                 None,
             ))
+        }
+        #[cfg(test)]
+        FakeOutcome::Timeout => {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request timed out").into())
         }
         FakeOutcome::Fail(message) => bail!("{message}"),
         FakeOutcome::WaitUntilCancelled => {

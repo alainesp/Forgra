@@ -173,15 +173,7 @@ impl Host for ChatHost<'_> {
             dialog
                 .interact(|mut q| {
                     acp::tag_question_request(&mut q.question);
-                    ask_codex_session_question(
-                        q.explain,
-                        identity,
-                        q.question,
-                        q.options,
-                        q.kind,
-                        token.clone(),
-                        tx.clone(),
-                    )
+                    ask_codex_session_question(q, identity, token.clone(), tx.clone())
                 })
                 .await
         }))
@@ -295,7 +287,7 @@ pub(super) async fn run_acp_chat(
     } else {
         launch.thread_id.is_some() || path.try_exists()?
     };
-    let proposing = launch.ask.is_none() && is_plan_request(&options);
+    let proposing = !options.provider_command && launch.ask.is_none() && is_plan_request(&options);
     let mut prompt = if options.compact {
         "/compact".to_owned()
     } else {
@@ -773,6 +765,7 @@ impl TuiApp {
             tab.acp_edits.model.clone_from(&targets.model);
             tab.acp_edits.effort.clone_from(&targets.effort);
         }
+        let selection = record.agent_selection.clone();
         let mut record = record.clone();
         record.attach_live_tab(id);
         save_interactive_session(&self.state_dir, &record)?;
@@ -783,7 +776,7 @@ impl TuiApp {
         {
             *r = record;
         }
-        self.invalidate_interactive_session_usage_cache();
+        self.invalidate_session_usage(tab.session_id);
         self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
         if background {
             self.request_chat_history(id, true);
@@ -792,14 +785,19 @@ impl TuiApp {
             self.composer.chat_approval = settings.approval_policy;
             self.composer.interactive_preset = preset.persistent();
             let target = self.composer.active_target_config_mut();
-            target.opencode_agent = settings.opencode_agent;
+            target.agent_selection = selection.unwrap_or_else(|| {
+                settings
+                    .opencode_agent
+                    .map(AgentSelection::Explicit)
+                    .unwrap_or_default()
+            });
             target.model = settings.model;
             target.effort = settings.effort;
             target.codex_service_tier = settings.codex_service_tier;
         } else if !codex {
             // Legacy ACP sessions inherit their native choices until explicitly edited.
             let target = self.composer.active_target_config_mut();
-            target.opencode_agent = None;
+            target.agent_selection = AgentSelection::Inherit;
             target.model = None;
             target.effort = None;
         }

@@ -6328,7 +6328,7 @@ fn git_conflict_resolution_checkpoint_body_text(
         .status_porcelain
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(parse_git_conflict_status_row)
+        .map(crate::git::parse_git_conflict_status_row)
         .collect::<Vec<_>>();
     lines.push(checkpoint_subsection_heading(
         format!("Git changes ({})", status_rows.len()),
@@ -6396,74 +6396,6 @@ fn git_conflict_resolution_checkpoint_body_text(
     }
 
     Text::from(lines)
-}
-
-struct ParsedGitConflictStatusRow<'a> {
-    line: &'a str,
-    status: Option<(char, char)>,
-    remainder: &'a str,
-    destination_path: Option<String>,
-}
-
-fn parse_git_conflict_status_row(line: &str) -> ParsedGitConflictStatusRow<'_> {
-    let malformed = || ParsedGitConflictStatusRow {
-        line,
-        status: None,
-        remainder: line,
-        destination_path: None,
-    };
-    let bytes = line.as_bytes();
-    if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
-        return malformed();
-    }
-    let remainder = &line[3..];
-    if remainder.is_empty() {
-        return malformed();
-    }
-    let status = (bytes[0] as char, bytes[1] as char);
-    let destination_path = git_conflict_status_destination_path(status, remainder);
-    ParsedGitConflictStatusRow {
-        line,
-        status: Some(status),
-        remainder,
-        destination_path,
-    }
-}
-
-fn git_conflict_status_destination_path(status: (char, char), remainder: &str) -> Option<String> {
-    let raw = if matches!(status.0, 'R' | 'C') || matches!(status.1, 'R' | 'C') {
-        let (_, new_raw) = split_git_conflict_rename_remainder(remainder)?;
-        new_raw
-    } else {
-        remainder
-    };
-    let path = if raw.starts_with('"') {
-        crate::git::decode_git_c_style_quoted_path(raw)
-    } else {
-        raw.to_owned()
-    };
-    (!path.is_empty()).then_some(path)
-}
-
-fn split_git_conflict_rename_remainder(remainder: &str) -> Option<(&str, &str)> {
-    if remainder.starts_with('"') {
-        let bytes = remainder.as_bytes();
-        let mut index = 1;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\\' => index += 2,
-                b'"' => {
-                    let old = &remainder[..=index];
-                    let new = remainder[index + 1..].strip_prefix(" -> ")?;
-                    return Some((old, new));
-                }
-                _ => index += 1,
-            }
-        }
-        None
-    } else {
-        remainder.split_once(" -> ")
-    }
 }
 
 fn git_conflict_status_styles(
@@ -9961,7 +9893,7 @@ impl TuiApp {
                 checkpoint_body: None,
                 live_task_key: None,
                 question_kind: Some(pending.kind),
-                restored_indices: Vec::new(),
+                restored_indices: pending.restored_indices.clone(),
             })
         })
     }

@@ -344,9 +344,7 @@ impl TuiApp {
                             .harnesses
                             .entry(HarnessKind::OpenCode)
                             .or_default();
-                        if entry.generation >= current.generation {
-                            *current = entry;
-                        }
+                        current.publish(entry);
                     }
                 }
             }

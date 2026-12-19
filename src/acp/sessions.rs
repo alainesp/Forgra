@@ -65,8 +65,25 @@ fn listing(v: &Value, root: &Utf8Path) -> Option<Listing> {
         preview: v["additionalDirectories"] == json!([]),
     })
 }
-pub(crate) async fn list(root: &Utf8Path, managed: BTreeSet<String>) -> Result<Vec<Listing>> {
-    let (mut c, caps) = connect(root).await?;
+pub(crate) async fn list(
+    root: &Utf8Path,
+    managed: BTreeSet<String>,
+) -> Result<(Vec<Listing>, bool)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut c, caps) = tokio::time::timeout_at(deadline, connect(root)).await??;
+    list_connected(&mut c, &caps, root, managed, deadline).await
+}
+
+pub(super) async fn list_connected<
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+>(
+    c: &mut Connection<W, R>,
+    caps: &Value,
+    root: &Utf8Path,
+    managed: BTreeSet<String>,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<Listing>, bool)> {
     ensure!(
         caps["sessionCapabilities"]["list"].is_object(),
         "OpenCode does not advertise session/list"
@@ -75,7 +92,18 @@ pub(crate) async fn list(root: &Utf8Path, managed: BTreeSet<String>) -> Result<V
     let mut cursors = BTreeSet::new();
     let mut results = vec![];
     loop {
-        let reply = c.call("session/list", params.clone()).await?;
+        if cursors.len() >= 100 || tokio::time::Instant::now() >= deadline {
+            return Ok((results, true));
+        }
+        let Ok(reply) =
+            tokio::time::timeout_at(deadline, c.call("session/list", params.clone())).await
+        else {
+            return Ok((results, true));
+        };
+        let reply = match reply {
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => return Ok((results, true)),
+            result => result?,
+        };
         for row in reply["sessions"]
             .as_array()
             .context("Missing OpenCode session list")?
@@ -97,7 +125,7 @@ pub(crate) async fn list(root: &Utf8Path, managed: BTreeSet<String>) -> Result<V
         );
         params["cursor"] = json!(cursor);
     }
-    Ok(results)
+    Ok((results, false))
 }
 fn scoped(root: &Utf8Path, id: &str) -> Value {
     json!({"sessionId":id,"cwd":root,"mcpServers":[],"additionalDirectories":[]})
@@ -162,6 +190,11 @@ async fn history(c: &mut Connection, root: &Utf8Path, id: &str) -> Result<Vec<Me
     }
 }
 pub(crate) async fn preview(root: &Utf8Path, id: &str) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(30), preview_scoped(root, id))
+        .await
+        .context("Preview timed out. Retry from the session list.")?
+}
+async fn preview_scoped(root: &Utf8Path, id: &str) -> Result<String> {
     let (mut c, caps) = connect(root).await?;
     ensure!(
         caps["loadSession"] == true
@@ -171,6 +204,7 @@ pub(crate) async fn preview(root: &Utf8Path, id: &str) -> Result<String> {
     ensure!(
         list(root, BTreeSet::new())
             .await?
+            .0
             .iter()
             .any(|s| s.id == id && s.preview),
         "Session scope changed. Preview disabled"

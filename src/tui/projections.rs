@@ -340,7 +340,10 @@ fn overlay_execution_usage(
     for (key, snapshot) in snapshots {
         if key.task != task_id
             || key.execution != execution_sequence
-            || parts.invocations.contains_key(key)
+            || projection
+                .executions
+                .values()
+                .any(|row| row.parts.invocations.contains_key(key))
             || !live_key_active(projection, key)
         {
             continue;
@@ -1677,6 +1680,61 @@ impl TuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_estimate_has_one_destination() {
+        let task = Uuid::new_v4();
+        let key = InvocationKey {
+            task,
+            step: "git".into(),
+            execution: 1,
+            invocation: 1,
+        };
+        let mut projection = DashboardTaskProjection::default();
+        projection
+            .steps
+            .entry(key.step.clone())
+            .or_default()
+            .active_execution = Some(1);
+        projection.executions.entry(1).or_default();
+        projection
+            .executions
+            .entry(2)
+            .or_default()
+            .parts
+            .invocations
+            .insert(
+                key.clone(),
+                DashboardInvocationUsage {
+                    running_acp: true,
+                    usage: Default::default(),
+                },
+            );
+        let live = crate::acp::live_usage::LiveUsage {
+            reported_usd: Some(1.0),
+            reported_usd_final: true,
+            ..Default::default()
+        };
+        let period = PricingPeriod::current();
+        let expected = task_cost::estimate_live_acp_usage(&live, period);
+        let snapshots = BTreeMap::from([(key, live)]);
+        assert_ne!(expected, task_cost::AttemptUsage::default());
+        for seq in [1, 2] {
+            let usage = overlay_execution_usage(
+                task,
+                seq,
+                &projection,
+                &projection.executions[&seq],
+                &snapshots,
+                period,
+            );
+            if seq == 1 {
+                assert_eq!(usage, task_cost::AttemptUsage::default());
+            } else {
+                assert_eq!(usage, expected);
+            }
+        }
+    }
 
     #[test]
     fn stale_results_are_ignored_and_invalidations_coalesce() {

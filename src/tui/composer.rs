@@ -170,9 +170,17 @@ struct ComposerWorkflowPreviewRender<'a> {
     scroll_y: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(super) enum AgentSelection {
+    #[default]
+    Inherit,
+    ProviderDefault,
+    Explicit(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct ComposerTargetConfig {
-    pub(super) opencode_agent: Option<String>,
+    pub(super) agent_selection: AgentSelection,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     pub(super) codex_service_tier: Option<CodexServiceTierOverride>,
@@ -180,9 +188,20 @@ pub(super) struct ComposerTargetConfig {
 }
 
 impl ComposerTargetConfig {
+    pub(super) fn select_opencode_model(&mut self, model: Option<String>) -> bool {
+        if self.model == model {
+            return false;
+        }
+        self.model = model;
+        self.effort = None;
+        true
+    }
     pub(super) fn harness_options(&self) -> HarnessOptions {
         HarnessOptions {
-            opencode_agent: self.opencode_agent.clone(),
+            opencode_agent: match &self.agent_selection {
+                AgentSelection::Explicit(name) => Some(name.clone()),
+                _ => None,
+            },
             model: normalized_optional_value(self.model.as_deref()),
             effort: normalized_optional_value(self.effort.as_deref()),
             codex_service_tier: self.codex_service_tier,
@@ -268,6 +287,10 @@ pub(super) struct ComposerState {
 
 #[derive(Clone, PartialEq)]
 pub(super) enum SubmissionIntent {
+    Replay,
+    Replacement,
+    Compact,
+    ProviderCommand,
     Review(ReviewTarget),
     Automatic,
     Queue,
@@ -958,6 +981,10 @@ enum ComposerWorkflowTitleMenuAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveLaunchOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agent_selection: Option<AgentSelection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) provider_command: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) text_files: Vec<opencode::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4704,12 +4731,10 @@ impl TuiApp {
                         if let Some(id) = &model {
                             self.probe_opencode_model(id);
                         }
-                        let changed_model = self.composer.active_target_config().model != model;
-                        let target = self.composer.active_target_config_mut();
-                        if changed_model {
-                            target.effort = None;
-                        }
-                        target.model = model.clone();
+                        let changed_model = self
+                            .composer
+                            .active_target_config_mut()
+                            .select_opencode_model(model.clone());
                         if let Some(tab) = self.focused_acp_session_mut() {
                             tab.acp_edits.model = model;
                             if changed_model {
@@ -5830,8 +5855,7 @@ impl TuiApp {
                         return Ok(false);
                     }
                     "/provider" if self.focused_ask().is_none() => {
-                        anyhow::ensure!(!rest.trim().is_empty(), "Specify a provider command");
-                        self.submit_interactive_composer(app_tx)?;
+                        self.submit_provider_command(rest, app_tx)?;
                         return Ok(false);
                     }
                     "/fork" => {
@@ -5848,180 +5872,22 @@ impl TuiApp {
                 self.open_chat_picker(picker);
                 return Ok(false);
             }
-            if let Some(session) = self.focused_chat()
-                && matches!(token, "/fresh" | "/clear" | "/compact")
-            {
-                let harness = session.harness;
-                let preset = self.composer.interactive_preset;
-                let linked = (session.session_id, session.cwd.clone());
-                if token == "/clear" && rest.trim().is_empty() {
-                    self.clear_chat_in_place();
-                    return Ok(false);
-                }
-                if let Err(error) =
-                    crate::runtime_config::check_launch_harness_settings(&self.state_dir)
-                {
-                    self.error_message = Some(error.to_string());
-                    return Ok(false);
-                }
-                let compact = token == "/compact";
-                if session.is_draft
-                    || (!compact && session.status.is_running())
-                    || token == "/clear"
-                {
-                    self.error_message = Some(
-                        "Use /clear without arguments or /fresh in an idle conversation".into(),
-                    );
-                    return Ok(false);
-                }
-                if compact
-                    && (!rest.trim().is_empty()
-                        || !self.composer.image_attachments.is_empty()
-                        || harness.is_acp()
-                            && !session.acp_settings.as_ref().is_some_and(|s| {
-                                s.available_commands().iter().any(|(n, _)| n == "compact")
-                            }))
-                {
-                    self.error_message = Some(
-                        "Use /compact without arguments or images in a session that supports it"
-                            .into(),
-                    );
-                    return Ok(false);
-                }
-                let mut options = InteractiveLaunchOptions {
-                    text_files: vec![],
-                    review: None,
-                    compact,
-                    selections: None,
-                    native_thread: None,
-                    display_prompt: None,
-                    submitted: None,
-                    prompt: if compact {
-                        "/compact".into()
-                    } else {
-                        rest.trim().to_owned()
-                    },
-                    skill: None,
-                    preset,
-                    harness_options: self.interactive_harness_options(harness, preset),
-                    image_attachments: vec![],
+            if self.focused_chat().is_some() && matches!(token, "/fresh" | "/clear" | "/compact") {
+                let prompt = rest.trim();
+                let intent = match token {
+                    "/clear" => {
+                        if prompt.is_empty() {
+                            self.clear_chat_in_place();
+                        } else {
+                            self.error_message = Some("Use /clear without arguments.".into());
+                        }
+                        return Ok(false);
+                    }
+                    "/compact" => SubmissionIntent::Compact,
+                    _ if prompt.is_empty() => SubmissionIntent::Replay,
+                    _ => SubmissionIntent::Replacement,
                 };
-                if !compact && harness.is_acp() {
-                    let effective = self.effective_composer_target_config(harness, preset);
-                    options.harness_options.model = effective.model;
-                    options.harness_options.effort = effective.effort;
-                }
-                if compact {
-                    self.error_message = None;
-                    if self.submit_focused_codex_session_turn(options, app_tx)
-                        && self.error_message.is_none()
-                    {
-                        self.composer.clear_submitted_prompt_and_attachments();
-                        self.composer.slash_completion = None;
-                    }
-                    return Ok(false);
-                }
-                let recovery_images = if rest.trim().is_empty() {
-                    let saved = self
-                        .interactive_sessions
-                        .iter()
-                        .find(|r| r.id == linked.0)
-                        .and_then(|r| r.last_replay());
-                    let Some(saved) = saved else {
-                        self.error_message =
-                            Some("Exact replay unavailable. Use /fresh <prompt> or /clear.".into());
-                        return Ok(false);
-                    };
-                    if saved.text_files.is_empty()
-                        && saved.prompt.trim().is_empty()
-                        && saved.skill.is_none()
-                        && saved.image_attachments.is_empty()
-                    {
-                        self.error_message = Some("Empty replay. Use /fresh <prompt>.".into());
-                        return Ok(false);
-                    }
-                    options.display_prompt = Some(
-                        saved
-                            .display_prompt
-                            .clone()
-                            .unwrap_or_else(|| saved.prompt.clone()),
-                    );
-                    if saved.preset == InteractivePreset::Review {
-                        self.apply_review_preset(harness, &mut options);
-                        options.review = saved.review.clone();
-                    }
-                    options.prompt = saved.prompt.clone();
-                    options.text_files.clone_from(&saved.text_files);
-                    options.skill = saved.skill.clone();
-                    options.image_attachments = saved.image_attachments.clone();
-                    if !options.image_attachments.is_empty()
-                        && !self.validate_chat_images(
-                            harness.harness_kind(),
-                            options.harness_options.model.as_deref(),
-                        )
-                    {
-                        return Ok(false);
-                    }
-                    if harness == InteractiveHarness::Codex
-                        && options.skill.is_some()
-                        && super::codex_session::codex_session_turn_input(&linked.1, &options)
-                            .is_err()
-                    {
-                        self.error_message =
-                            Some("Replay skill unavailable. Use /fresh <prompt> or /clear.".into());
-                        return Ok(false);
-                    }
-                    if options.image_attachments.len() > COMPOSER_IMAGE_ATTACHMENT_LIMIT {
-                        self.error_message =
-                            Some("Replay attachment unavailable. Use /fresh <prompt>.".into());
-                        return Ok(false);
-                    }
-                    let mut images = Vec::new();
-                    for image in &options.image_attachments {
-                        let Ok(png_bytes) = checked_chat_attachment(&self.state_dir, image)
-                            .and_then(|path| Ok(fs::read(path)?))
-                        else {
-                            self.error_message =
-                                Some("Replay attachment unavailable. Use /fresh <prompt>.".into());
-                            return Ok(false);
-                        };
-                        images.push(ComposerImageAttachment {
-                            name: image.name.clone(),
-                            width: image.width,
-                            height: image.height,
-                            size_bytes: image.size_bytes,
-                            png_bytes,
-                        });
-                    }
-                    images
-                } else {
-                    if !self.validate_composer_image_input(
-                        harness.harness_kind(),
-                        options.harness_options.model.as_deref(),
-                    ) {
-                        return Ok(false);
-                    }
-                    options.image_attachments =
-                        self.persist_composer_images_for_interactive_submission()?;
-                    self.composer.image_attachments.clone()
-                };
-                self.error_message = None;
-                options
-                    .display_prompt
-                    .get_or_insert_with(|| options.prompt.clone());
-                let previous_id = linked.0;
-                self.open_native_chat(
-                    harness,
-                    options,
-                    app_tx,
-                    Some((linked.0, linked.1, recovery_images)),
-                );
-                if self.error_message.is_none()
-                    && let Some(previous) = self.chat_drafts.get_mut(&previous_id)
-                {
-                    previous.clear_submitted_prompt_and_attachments();
-                    previous.slash_completion = None;
-                }
+                self.submit_interactive_launch(None, prompt, app_tx, intent)?;
                 return Ok(false);
             }
             if let Some(session) = self.focused_acp_session() {
@@ -6042,7 +5908,11 @@ impl TuiApp {
                 {
                     self.composer.mode = ComposerMode::Interactive;
                     self.composer.interactive_harness = acp_harness;
-                    self.submit_interactive_composer(app_tx)?;
+                    if acp_harness == InteractiveHarness::OpenCode {
+                        self.submit_provider_command(&line, app_tx)?;
+                    } else {
+                        self.submit_interactive_composer(app_tx)?;
+                    }
                     return Ok(false);
                 }
             }
@@ -7262,6 +7132,233 @@ impl TuiApp {
         self.composer.reset_caret_blink();
     }
 
+    fn submit_session_command(
+        &mut self,
+        rest: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        intent: SubmissionIntent,
+    ) -> Result<()> {
+        let Some(session) = self.focused_chat() else {
+            return Ok(());
+        };
+        let harness = session.harness;
+        let preset = self.composer.interactive_preset;
+        let linked = (session.session_id, session.cwd.clone());
+        let compact = intent == SubmissionIntent::Compact;
+        let attached =
+            !self.composer.image_attachments.is_empty() || !self.composer.text_files.is_empty();
+        if compact && (attached || !rest.trim().is_empty()) {
+            self.error_message = Some("Use /compact without arguments or attachments.".into());
+            return Ok(());
+        }
+        if intent == SubmissionIntent::Replay && attached {
+            self.error_message = Some("Use /fresh <prompt> to send new attachments.".into());
+            return Ok(());
+        }
+        if session.is_draft || (!compact && session.status.is_running()) {
+            self.error_message =
+                Some("Use /clear without arguments or /fresh in an idle conversation".into());
+            return Ok(());
+        }
+        if compact
+            && harness.is_acp()
+            && !session
+                .acp_settings
+                .as_ref()
+                .is_some_and(|s| s.available_commands().iter().any(|(n, _)| n == "compact"))
+        {
+            self.error_message = Some("This session does not support /compact.".into());
+            return Ok(());
+        }
+        let mut options = InteractiveLaunchOptions {
+            agent_selection: (harness == InteractiveHarness::OpenCode)
+                .then(|| self.composer.active_target_config().agent_selection),
+            provider_command: false,
+            text_files: vec![],
+            review: None,
+            compact,
+            selections: None,
+            native_thread: None,
+            display_prompt: None,
+            submitted: None,
+            prompt: if compact {
+                "/compact".into()
+            } else {
+                rest.trim().to_owned()
+            },
+            skill: None,
+            preset,
+            harness_options: self.interactive_harness_options(harness, preset),
+            image_attachments: vec![],
+        };
+        if !compact && harness.is_acp() {
+            let effective = self.effective_composer_target_config(harness, preset);
+            options.harness_options.model = effective.model;
+            options.harness_options.effort = effective.effort;
+        }
+        if compact {
+            self.error_message = None;
+            if self.submit_focused_codex_session_turn(options, app_tx)
+                && self.error_message.is_none()
+            {
+                self.composer.clear_submitted_prompt_and_attachments();
+                self.composer.slash_completion = None;
+            }
+            return Ok(());
+        }
+        let mut recovery = self.composer.snapshot_input(0);
+        if intent == SubmissionIntent::Replay {
+            let saved = self
+                .interactive_sessions
+                .iter()
+                .find(|r| r.id == linked.0)
+                .and_then(|r| r.last_replay());
+            let Some(saved) = saved else {
+                self.error_message =
+                    Some("Exact replay unavailable. Use /fresh <prompt> or /clear.".into());
+                return Ok(());
+            };
+            // Older launches stored the advertised shortcut verbatim.
+            let legacy_command = harness == InteractiveHarness::OpenCode
+                && saved
+                    .prompt
+                    .split_whitespace()
+                    .next()
+                    .and_then(|token| token.strip_prefix('/'))
+                    .is_some_and(|name| {
+                        name == "provider"
+                            || session.acp_settings.as_ref().is_some_and(|settings| {
+                                settings.available_commands().iter().any(|(n, _)| n == name)
+                            })
+                    });
+            if saved.provider_command || legacy_command {
+                self.error_message = Some("Re-enter the provider command explicitly.".into());
+                return Ok(());
+            }
+            if saved.text_files.is_empty()
+                && saved.prompt.trim().is_empty()
+                && saved.skill.is_none()
+                && saved.image_attachments.is_empty()
+            {
+                self.error_message = Some("Empty replay. Use /fresh <prompt>.".into());
+                return Ok(());
+            }
+            options.display_prompt = Some(
+                saved
+                    .display_prompt
+                    .clone()
+                    .unwrap_or_else(|| saved.prompt.clone()),
+            );
+            if saved.preset == InteractivePreset::Review {
+                self.apply_review_preset(harness, &mut options);
+                options.review = saved.review.clone();
+            }
+            options.prompt = saved.prompt.clone();
+            recovery.text_files = match opencode::recover(&saved.text_files, &self.state_dir) {
+                Ok(files) => files,
+                Err(error) => {
+                    self.error_message = Some(format!("Replay attachment unavailable. {error}"));
+                    return Ok(());
+                }
+            };
+            options.text_files.clone_from(&saved.text_files);
+            options.skill = saved.skill.clone();
+            options.image_attachments = saved.image_attachments.clone();
+            if !options.image_attachments.is_empty()
+                && !self.validate_chat_images(
+                    harness.harness_kind(),
+                    options.harness_options.model.as_deref(),
+                )
+            {
+                return Ok(());
+            }
+            if harness == InteractiveHarness::Codex
+                && options.skill.is_some()
+                && super::codex_session::codex_session_turn_input(&linked.1, &options).is_err()
+            {
+                self.error_message =
+                    Some("Replay skill unavailable. Use /fresh <prompt> or /clear.".into());
+                return Ok(());
+            }
+            if options.image_attachments.len() > COMPOSER_IMAGE_ATTACHMENT_LIMIT {
+                self.error_message =
+                    Some("Replay attachment unavailable. Use /fresh <prompt>.".into());
+                return Ok(());
+            }
+            let mut images = Vec::new();
+            for image in &options.image_attachments {
+                let Ok(png_bytes) = checked_chat_attachment(&self.state_dir, image)
+                    .and_then(|path| Ok(fs::read(path)?))
+                else {
+                    self.error_message =
+                        Some("Replay attachment unavailable. Use /fresh <prompt>.".into());
+                    return Ok(());
+                };
+                images.push(ComposerImageAttachment {
+                    name: image.name.clone(),
+                    width: image.width,
+                    height: image.height,
+                    size_bytes: image.size_bytes,
+                    png_bytes,
+                });
+            }
+            recovery.images = images;
+        } else {
+            if !self.validate_composer_image_input(
+                harness.harness_kind(),
+                options.harness_options.model.as_deref(),
+            ) {
+                return Ok(());
+            }
+            if !self.prepare_attachments(harness, &mut options)? {
+                return Ok(());
+            }
+        };
+        self.error_message = None;
+        options
+            .display_prompt
+            .get_or_insert_with(|| options.prompt.clone());
+        let previous_id = linked.0;
+        self.open_native_chat(
+            harness,
+            options,
+            app_tx,
+            Some((linked.0, linked.1, recovery)),
+        );
+        if self.error_message.is_none()
+            && let Some(previous) = self.chat_drafts.get_mut(&previous_id)
+        {
+            previous.clear_submitted_prompt_and_attachments();
+            previous.slash_completion = None;
+        }
+        Ok(())
+    }
+
+    fn submit_provider_command(
+        &mut self,
+        command: &str,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let command = command.trim().trim_start_matches('/');
+        let name = command.split_whitespace().next().unwrap_or_default();
+        if !self
+            .focused_acp_session()
+            .and_then(|s| s.acp_settings.as_ref())
+            .is_some_and(|s| s.available_commands().iter().any(|(n, _)| n == name))
+        {
+            self.error_message = Some(format!(
+                "Provider command '{name}' unavailable in this session"
+            ));
+            return Ok(());
+        }
+        self.submit_interactive_launch(
+            None,
+            &format!("/provider {command}"),
+            tx,
+            SubmissionIntent::ProviderCommand,
+        )
+    }
+
     fn submit_interactive_composer(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -7318,6 +7415,12 @@ impl TuiApp {
             self.error_message = Some(error.to_string());
             return Ok(());
         }
+        if matches!(
+            intent,
+            SubmissionIntent::Replay | SubmissionIntent::Replacement | SubmissionIntent::Compact
+        ) {
+            return self.submit_session_command(raw_prompt, app_tx, intent);
+        }
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset.persistent();
         let prompt = self
@@ -7368,6 +7471,9 @@ impl TuiApp {
             harness_options.model.clone()
         };
         let mut options = InteractiveLaunchOptions {
+            agent_selection: (selected_harness == InteractiveHarness::OpenCode)
+                .then(|| self.composer.active_target_config().agent_selection),
+            provider_command: intent == SubmissionIntent::ProviderCommand,
             text_files: vec![],
             review: None,
             compact: false,
@@ -7408,24 +7514,29 @@ impl TuiApp {
         {
             return Ok(());
         }
-        if selected_harness == InteractiveHarness::OpenCode {
-            options.text_files.clone_from(&self.composer.text_files);
-            opencode::persist(&mut options.text_files, &self.state_dir, self.focused_ask())?;
+        if !self.prepare_attachments(selected_harness, &mut options)? {
+            return Ok(());
         }
-        options.image_attachments = self.persist_composer_images_for_interactive_submission()?;
         self.error_message = None;
         if clear_for_review {
             // Move only this submission to the new draft for history and first-send recovery.
             let prompt = std::mem::take(&mut self.composer.prompt);
             let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
             let images = std::mem::take(&mut self.composer.image_attachments);
+            let files = std::mem::take(&mut self.composer.text_files);
             self.clear_chat_in_place();
+            self.composer.text_files = files;
             self.composer.set_prompt(prompt);
             self.composer.collapsed_pastes = pastes;
             self.composer.image_attachments = images;
         }
         let steering = match intent {
-            SubmissionIntent::Queue | SubmissionIntent::Review(_) => false,
+            SubmissionIntent::Replay
+            | SubmissionIntent::Replacement
+            | SubmissionIntent::Compact
+            | SubmissionIntent::ProviderCommand
+            | SubmissionIntent::Queue
+            | SubmissionIntent::Review(_) => false,
             SubmissionIntent::Automatic => match self.try_steering(options.clone()) {
                 Ok(sent) => sent,
                 Err(error) => {
@@ -7489,6 +7600,24 @@ impl TuiApp {
                 .join("composer-attachments")
                 .join(Uuid::new_v4().to_string()),
         )
+    }
+
+    fn prepare_attachments(
+        &mut self,
+        selected_harness: InteractiveHarness,
+        options: &mut InteractiveLaunchOptions,
+    ) -> Result<bool> {
+        if selected_harness == InteractiveHarness::OpenCode {
+            options.text_files.clone_from(&self.composer.text_files);
+            opencode::persist(&mut options.text_files, &self.state_dir, self.focused_ask())?;
+        } else if !self.composer.text_files.is_empty() {
+            self.error_message = Some(
+                "Switch back to OpenCode or remove the text attachments before sending.".into(),
+            );
+            return Ok(false);
+        }
+        options.image_attachments = self.persist_composer_images_for_interactive_submission()?;
+        Ok(true)
     }
 
     fn persist_composer_images_for_interactive_submission(
@@ -7869,10 +7998,14 @@ impl TuiApp {
         }
         let role = interactive_preset_role(preset);
         if harness_kind == HarnessKind::OpenCode {
-            if config.opencode_agent.is_none()
+            if config.agent_selection == AgentSelection::Inherit
                 && let Some(profile) = crate::harness_config::profile_for_role(profiles, role)
             {
-                config.opencode_agent.clone_from(&profile.opencode_agent);
+                config.agent_selection = profile
+                    .opencode_agent
+                    .clone()
+                    .map(AgentSelection::Explicit)
+                    .unwrap_or_default();
             }
             if config.model.is_none()
                 && config.effort.is_none()
@@ -8068,7 +8201,11 @@ impl TuiApp {
                 self.composer.interactive_preset,
                 self.composer.chat_selections(),
             );
+            let selection = self.composer.active_target_config().agent_selection;
             self.update_interactive_session(*id, |record| {
+                if record.harness == InteractiveHarness::OpenCode {
+                    record.agent_selection = Some(selection);
+                }
                 record.composer_settings = Some(selections);
             });
         }
@@ -8077,6 +8214,7 @@ impl TuiApp {
             let harness = self.composer.interactive_harness;
             if let Some(target) = self.composer.targets.get(&harness) {
                 let mut saved = target.clone();
+                saved.agent_selection = AgentSelection::Inherit;
                 // Resolved Plan defaults belong only to the implementation chat.
                 if let Some((provider, pinned)) = &mut self.composer.implementation_target
                     && *provider == harness
@@ -9024,7 +9162,7 @@ pub(super) fn catalog_interactive_launch_options_from_snapshot(
     mut options: InteractiveLaunchOptions,
     snapshot: Box<PromptSnapshot>,
 ) -> Result<(InteractiveLaunchOptions, Box<PromptSnapshot>)> {
-    if options.compact {
+    if options.compact || options.provider_command {
         return Ok((options, snapshot));
     }
     let catalog = PromptCatalog::load_for_target(target)?;

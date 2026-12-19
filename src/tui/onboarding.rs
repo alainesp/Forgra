@@ -1538,11 +1538,14 @@ impl TuiApp {
             save_tui_onboarding_apply_config(&self.state_dir, marker, &overrides, git, max_active)
                 .map_err(|error| format!("TUI config save failed: {error:#}"))?;
             if let Some(model) = opencode_model {
-                self.composer
+                let target = self
+                    .composer
                     .targets
                     .entry(InteractiveHarness::OpenCode)
-                    .or_default()
-                    .model = Some(model.to_owned());
+                    .or_default();
+                if target.model.is_none() {
+                    target.select_opencode_model(Some(model.to_owned()));
+                }
             }
             save_tui_composer_config(&self.state_dir, &self.composer.config())
                 .map_err(|error| format!("TUI config save failed: {error:#}"))?;

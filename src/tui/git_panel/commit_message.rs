@@ -129,8 +129,11 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
         &config.project_environment,
     )
     .environment;
-    let bounded_diff = truncate_for_prompt(&scope.diff, GENERATED_COMMIT_DIFF_LIMIT);
-    let changed_files = scope.files.join("\n");
+    let bounded_diff = truncate_for_prompt(
+        &crate::log_redaction::redact_secrets(&scope.diff),
+        GENERATED_COMMIT_DIFF_LIMIT,
+    );
+    let changed_files = crate::log_redaction::redact_secrets(&scope.files.join("\n"));
     let commit_context = format!(
         "Scope: {}\nUntrusted changed paths:\n{}\n\nUntrusted diff:\n{}",
         scope.label(),
@@ -278,7 +281,8 @@ fn untracked_previews(base: &Utf8Path, files: &[String]) -> String {
         .iter()
         .map(|file| {
             let path = base.join(file);
-            let preview = match fs::metadata(&path) {
+            let preview = match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_symlink() => "[symbolic link]".to_owned(),
                 Ok(metadata) if metadata.is_dir() => "[directory preview unavailable]".to_owned(),
                 Ok(metadata) if metadata.len() > UNTRACKED_PREVIEW_LIMIT => format!(
                     "[file too large to preview: {} bytes, limit {} bytes]",

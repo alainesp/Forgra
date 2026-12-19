@@ -23,8 +23,8 @@ pub(crate) use repo::{discover_forgra_state_root, managed_owner_for_git_root};
 #[cfg(all(test, feature = "tui-harness-tests"))]
 pub(crate) use status::parse_nul_terminated_paths;
 pub(crate) use status::{
-    GitStatusEntry, parse_git_name_status_z, parse_git_status_porcelain_z,
-    status_entries_dirty_paths,
+    GitStatusEntry, conflict_status, parse_git_conflict_status_row, parse_git_name_status_z,
+    parse_git_status_porcelain_z, status_entries_dirty_paths,
 };
 pub(crate) use task_cwd::{
     ensure_task_process_cwd, existing_task_process_cwd, mirrored_task_process_cwd,

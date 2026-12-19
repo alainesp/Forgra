@@ -523,3 +523,26 @@ fn task_status_predicates_cover_lifecycle_checks() {
         );
     }
 }
+
+#[test]
+fn request_usage_cost_is_exclusive_and_sparse() {
+    let mut record = crate::artifacts::RequestUsageRecord::default();
+    assert_eq!(
+        serde_json::to_value(&record).unwrap(),
+        serde_json::json!({})
+    );
+    record.reported_turn_usd = Some(0.into());
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(
+        serde_json::from_value::<crate::artifacts::RequestUsageRecord>(value).unwrap(),
+        record
+    );
+    record.reported_turn_usd_partial = Some(1.into());
+    assert!(serde_json::to_value(record).is_err());
+    for invalid in [
+        serde_json::json!({"reported_turn_usd":0,"reported_turn_usd_partial":1}),
+        serde_json::json!({"unknown":1}),
+    ] {
+        assert!(serde_json::from_value::<crate::artifacts::RequestUsageRecord>(invalid).is_err());
+    }
+}

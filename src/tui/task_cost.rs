@@ -1186,11 +1186,12 @@ fn opencode_record_model(request: &RequestUsageRecord) -> Option<&str> {
     }) {
         return None;
     }
-    [request.model_id.as_deref(), request.model.as_deref()]
-        .into_iter()
-        .flatten()
+    request
+        .model_id
+        .as_deref()
         .filter(|model| !model.is_empty())
-        .find(|model| opencode::ENTRIES.iter().any(|entry| entry.id == *model))
+        .or(request.model.as_deref())
+        .filter(|model| opencode::ENTRIES.iter().any(|entry| entry.id == *model))
 }
 
 fn estimate_cost_result(
@@ -1424,12 +1425,6 @@ fn estimate_request_cost(
             .unwrap_or(fallback_provider)
     };
     let open_code = provider == Provider::OpenCode;
-    let open_code_unconfirmed = request.incomplete_reasons.iter().any(|reason| {
-        matches!(
-            reason.as_str(),
-            "requested_model_assumed" | "observed_model_missing"
-        )
-    });
     let same_provider = provider == fallback_provider;
     let observed_model = if request
         .incomplete_reasons
@@ -1464,23 +1459,15 @@ fn estimate_request_cost(
             })
             .map(|rates| (provider, rates))
     } else if open_code {
-        if open_code_unconfirmed {
-            None
-        } else {
-            [request.model_id.as_deref(), request.model.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|model| !model.is_empty())
-                .find_map(|model| {
-                    text_model_rates(
-                        provider,
-                        model,
-                        tier,
-                        request_input.unwrap_or_default(),
-                        period,
-                    )
-                })
-        }
+        opencode_record_model(request).and_then(|model| {
+            text_model_rates(
+                provider,
+                model,
+                tier,
+                request_input.unwrap_or_default(),
+                period,
+            )
+        })
     } else {
         let models = [request.model_id.as_deref().filter(|_| agy), observed_model];
         models.into_iter().flatten().find_map(|model| {
@@ -3554,6 +3541,14 @@ mod tests {
                 .amount(),
             0.20,
         );
+        let mut unknown_id = actual.clone();
+        unknown_id.request_usage[0].model_id = Some("other/unlisted".into());
+        assert_eq!(
+            estimate_step_cost_result_at(&unknown_id, PricingPeriod::Verified)
+                .unwrap()
+                .amount(),
+            None
+        );
         let mut unconfirmed_record = actual.clone();
         unconfirmed_record.request_usage[0]
             .incomplete_reasons
@@ -3629,6 +3624,13 @@ mod tests {
         };
         let price =
             |snapshot: &LiveUsage| estimate_live_acp_cost(snapshot, PricingPeriod::Verified);
+
+        let mut unknown_id = segment("other/unlisted", 4_000_000, 0);
+        unknown_id.model = Some("opencode-go/gpt-6-luna".into());
+        assert_eq!(
+            price(&snapshot(vec![unknown_id], None, false)).amount(),
+            None
+        );
 
         let complete = price(&snapshot(
             vec![segment("opencode-go/gpt-6-luna", 4_000_000, 400_000)],

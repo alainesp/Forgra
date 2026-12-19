@@ -196,33 +196,38 @@ pub struct RequestUsageWatermark {
     pub cache_write_input_tokens: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RequestUsageRecord {
-    /// Full confirmed USD amount for this Forgra turn, carried once across its ACP prompt reports.
-    pub reported_turn_usd: Option<serde_json::Number>,
-    /// Positive lower bound shown while a provider-reported charge is not final.
-    pub reported_turn_usd_partial: Option<serde_json::Number>,
-    pub model_id: Option<String>,
-    pub thread_id: Option<String>,
-    pub turn_id: Option<String>,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_input_tokens: u64,
-    pub cache_write_input_tokens: Option<u64>,
-    pub provider: Option<String>,
-    pub cache_write_5m_tokens: Option<u64>,
-    pub cache_write_1h_tokens: Option<u64>,
-    pub cache_write_30m_tokens: Option<u64>,
-    pub cache_write_12h_tokens: Option<u64>,
-    pub model: Option<String>,
-    pub service_tier: Option<String>,
-    pub cumulative_watermark: Option<RequestUsageWatermark>,
-    pub incomplete_reasons: Vec<String>,
+macro_rules! request_usage_record {
+    ($( $(#[$attr:meta])* $name:ident: $ty:ty, )*) => {
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        pub struct RequestUsageRecord {
+            $(pub $name: $ty,)*
+        }
+
+        #[derive(Serialize,Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RequestUsageRecordRaw {
+            $($(#[$attr])* $name: $ty,)*
+        }
+
+        impl Serialize for RequestUsageRecord {
+            fn serialize<S:serde::Serializer>(&self, serializer:S)->std::result::Result<S::Ok,S::Error>{
+                self.validate_cost().map_err(serde::ser::Error::custom)?;
+                RequestUsageRecordRaw { $($name:self.$name.clone(),)* }.serialize(serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for RequestUsageRecord {
+            fn deserialize<D:serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Self,D::Error>{
+                let raw=RequestUsageRecordRaw::deserialize(deserializer)?;
+                let record=Self { $($name:raw.$name,)* };
+                record.validate_cost().map_err(serde::de::Error::custom)?;
+                Ok(record)
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RequestUsageRecordRaw {
+request_usage_record! {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reported_turn_usd: Option<serde_json::Number>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,88 +266,14 @@ struct RequestUsageRecordRaw {
     incomplete_reasons: Vec<String>,
 }
 
-impl TryFrom<RequestUsageRecordRaw> for RequestUsageRecord {
-    type Error = &'static str;
-
-    fn try_from(raw: RequestUsageRecordRaw) -> std::result::Result<Self, Self::Error> {
-        if raw.reported_turn_usd.is_some() && raw.reported_turn_usd_partial.is_some() {
-            return Err("reported_turn_usd and reported_turn_usd_partial cannot both be populated");
-        }
-        Ok(Self {
-            reported_turn_usd: raw.reported_turn_usd,
-            reported_turn_usd_partial: raw.reported_turn_usd_partial,
-            model_id: raw.model_id,
-            thread_id: raw.thread_id,
-            turn_id: raw.turn_id,
-            input_tokens: raw.input_tokens,
-            output_tokens: raw.output_tokens,
-            cached_input_tokens: raw.cached_input_tokens,
-            cache_write_input_tokens: raw.cache_write_input_tokens,
-            provider: raw.provider,
-            cache_write_5m_tokens: raw.cache_write_5m_tokens,
-            cache_write_1h_tokens: raw.cache_write_1h_tokens,
-            cache_write_30m_tokens: raw.cache_write_30m_tokens,
-            cache_write_12h_tokens: raw.cache_write_12h_tokens,
-            model: raw.model,
-            service_tier: raw.service_tier,
-            cumulative_watermark: raw.cumulative_watermark,
-            incomplete_reasons: raw.incomplete_reasons,
-        })
-    }
-}
-
-impl TryFrom<&RequestUsageRecord> for RequestUsageRecordRaw {
-    type Error = &'static str;
-
-    fn try_from(record: &RequestUsageRecord) -> std::result::Result<Self, Self::Error> {
-        if record.reported_turn_usd.is_some() && record.reported_turn_usd_partial.is_some() {
-            return Err("reported_turn_usd and reported_turn_usd_partial cannot both be populated");
-        }
-        Ok(Self {
-            reported_turn_usd: record.reported_turn_usd.clone(),
-            reported_turn_usd_partial: record.reported_turn_usd_partial.clone(),
-            model_id: record.model_id.clone(),
-            thread_id: record.thread_id.clone(),
-            turn_id: record.turn_id.clone(),
-            input_tokens: record.input_tokens,
-            output_tokens: record.output_tokens,
-            cached_input_tokens: record.cached_input_tokens,
-            cache_write_input_tokens: record.cache_write_input_tokens,
-            provider: record.provider.clone(),
-            cache_write_5m_tokens: record.cache_write_5m_tokens,
-            cache_write_1h_tokens: record.cache_write_1h_tokens,
-            cache_write_30m_tokens: record.cache_write_30m_tokens,
-            cache_write_12h_tokens: record.cache_write_12h_tokens,
-            model: record.model.clone(),
-            service_tier: record.service_tier.clone(),
-            cumulative_watermark: record.cumulative_watermark,
-            incomplete_reasons: record.incomplete_reasons.clone(),
-        })
-    }
-}
-
-impl Serialize for RequestUsageRecord {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        RequestUsageRecordRaw::try_from(self)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for RequestUsageRecord {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RequestUsageRecordRaw::deserialize(deserializer)?;
-        Self::try_from(raw).map_err(serde::de::Error::custom)
-    }
-}
-
 impl RequestUsageRecord {
+    fn validate_cost(&self) -> std::result::Result<(), &'static str> {
+        if self.reported_turn_usd.is_some() && self.reported_turn_usd_partial.is_some() {
+            return Err("reported_turn_usd and reported_turn_usd_partial cannot both be populated");
+        }
+        Ok(())
+    }
+
     pub fn cache_writes(&self) -> Option<u64> {
         self.cache_write_input_tokens.or_else(|| {
             [

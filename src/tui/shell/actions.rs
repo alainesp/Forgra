@@ -87,8 +87,8 @@ impl TuiApp {
                             }
                             self.chat_drafts.remove(&id);
                             self.interactive_sessions.retain(|r| r.id != id);
+                            self.invalidate_session_usage(id);
                         }
-                        self.invalidate_interactive_session_usage_cache();
                         self.remove_active_tasks_for_persisted_run(task_id);
                         self.status_message = Some(format!("removed {task_id}"));
                         self.refresh_tasks();

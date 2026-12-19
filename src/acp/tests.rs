@@ -4527,6 +4527,11 @@ async fn opencode_idle_warns_then_cancels_without_second_prompt() {
     let script = async {
         opencode_boot(&mut server).await;
         let start = tokio::time::Instant::now();
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            server.send(json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk"}}})).await.unwrap();
+            server.send(json!({"id":99999,"result":{}})).await.unwrap();
+        }
         let cancel = server.read().await.unwrap();
         assert_eq!(cancel["method"], "session/cancel");
         assert_eq!(start.elapsed(), Duration::from_secs(1200));
@@ -4543,6 +4548,43 @@ async fn opencode_idle_warns_then_cancels_without_second_prompt() {
             .count(),
         1
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_idle_ignores_completed_interview_prompt() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    host.continuation = Some("next question".into());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        let first = opencode_boot(&mut server).await;
+        finish(&mut server, &first, Value::Null).await;
+        let second = server.read().await.unwrap();
+        assert_eq!(second["method"], "session/prompt");
+        for prompt in [&second, &first, &first, &first] {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"agent_message_chunk","promptId":prompt["id"]}),
+            )
+            .await;
+        }
+        let start = tokio::time::Instant::now();
+        assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+        assert_eq!(start.elapsed(), Duration::from_secs(300));
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert!(result.err().unwrap().is::<Stalled>());
+    assert!(host.events.iter().any(|e| e.body().contains("10 minutes")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -5820,4 +5862,181 @@ async fn opencode_setup_usage_context_is_saved_and_seeded() {
             model_id: "p/m".into(),
         })
     );
+}
+
+#[tokio::test]
+async fn root_constraint_reviews_second_field() {
+    let schema = json!({"type":"object","properties":{"a":{"type":"string","enum":["A","B"]},"b":{"type":"string","enum":["A","B"]}},"required":["a","b"],"not":{"properties":{"b":{"const":"A"}},"required":["b"]}});
+    for dialog in [
+        form_dialog(&schema),
+        opencode_dialog(&schema, Some("Configure")),
+    ] {
+        let mut answers = [0, 0, 2, 1].into_iter();
+        let result = dialog
+            .interact(|_| std::future::ready(Ok(live_answer(answers.next().unwrap(), ""))))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, DialogAnswer::Reply(v) if v["content"] == json!({"a":"A","b":"B"}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn opencode_multiselect_keep_accepts_restored_checks_during_review() {
+    let schema = json!({"type":"object","properties":{
+        "a":{"type":"array","items":{"type":"string","enum":["A","B"]}},
+        "b":{"type":"string","enum":["A","B"]}
+    },"required":["a","b"],"not":{"properties":{"b":{"const":"A"}},"required":["b"]}});
+    let mut step = 0;
+    let reply = opencode_dialog(&schema, Some("Configure"))
+        .interact(|q| {
+            step += 1;
+            std::future::ready(Ok(match step {
+                1 => multi_live_answer(&[0], None),
+                2 => live_answer(0, ""),
+                3 => {
+                    assert_eq!(q.restored_indices, [0]);
+                    multi_live_answer(&[0, 2], None)
+                }
+                4 => live_answer(1, ""),
+                _ => panic!("unexpected question"),
+            }))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reply, DialogAnswer::Reply(v) if v["content"] == json!({"a":["A"],"b":"B"})));
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_settlement_only_after_success() {
+    for (complete, close, timeout) in [(true, true, 1000), (false, true, 1000), (true, false, 40)] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut client, mut server) = wires();
+        client.provider = Provider::OpenCode;
+        let (mut host, _) = test_host();
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            read_only: false,
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async move {
+            let prompt = opencode_boot(&mut server).await;
+            if complete {
+                finish(&mut server, &prompt, json!({})).await;
+            }
+            if !close {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::from_millis(timeout)),
+            script
+        );
+        assert_eq!(result.is_ok(), complete, "{:?}", result.err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_pagination_retains_verified_rows_at_both_bounds() {
+    for pages in [1, 100] {
+        let (mut client, mut server) = wires();
+        let caps = json!({"sessionCapabilities":{"list":{},"additionalDirectories":{}},"loadSession":true});
+        let script = async {
+            for page in 0..pages {
+                let call = server.read().await.unwrap();
+                assert_eq!(call["method"], "session/list");
+                server.send(json!({"id":call["id"],"result":{"nextCursor":page.to_string(),"sessions":[{"sessionId":format!("s{page}"),"cwd":"root","additionalDirectories":[]},{"sessionId":"foreign","cwd":"other"}]}})).await.unwrap();
+            }
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (result, ()) = tokio::join!(
+            sessions::list_connected(
+                &mut client,
+                &caps,
+                Utf8Path::new("root"),
+                BTreeSet::new(),
+                deadline
+            ),
+            script
+        );
+        let (items, partial) = result.unwrap();
+        assert!(partial);
+        assert_eq!(items.len(), pages);
+        assert!(items.iter().all(|item| item.preview));
+        assert_eq!(tokio::time::Instant::now() >= deadline, pages == 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_interview_older_cost_does_not_replace_latest_balance() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("interview.json");
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    for resume in [false, true] {
+        let (mut client, mut server) = wires();
+        client.provider = Provider::OpenCode;
+        let (mut host, _) = test_host();
+        if !resume {
+            host.continuation = Some("next question".into());
+        }
+        let turn = Turn {
+            read_only: false,
+            resume,
+            session_file: Some(&path),
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let first = opencode_boot(&mut server).await;
+            if resume {
+                update(&mut server, opencode_usd_update(1.0, 50, 100)).await;
+                finish(&mut server, &first, Value::Null).await;
+            } else {
+                let mut early = opencode_usd_update(0.25, 10, 100);
+                early["promptId"] = first["id"].clone();
+                update(&mut server, early.clone()).await;
+                finish(&mut server, &first, Value::Null).await;
+                let second = server.read().await.unwrap();
+                assert_eq!(second["method"], "session/prompt");
+                let mut latest = opencode_usd_update(0.75, 40, 100);
+                latest["promptId"] = second["id"].clone();
+                update(&mut server, latest).await;
+                early["usage"]["inputTokens"] = json!(25);
+                update(&mut server, early).await;
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"agent_message_chunk","promptId":first["id"]}),
+                )
+                .await;
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"tool_call","_meta":{"opencode/child-session":{"id":"c"}}}),
+                )
+                .await;
+                finish(&mut server, &second, Value::Null).await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::from_secs(10)),
+            script
+        );
+        let outcome = result.unwrap();
+        if !resume {
+            assert_eq!(outcome.request_usage[0].input_tokens, 25);
+            assert_eq!(outcome.request_usage[1].input_tokens, 10);
+        }
+        assert_eq!(
+            outcome.request_usage[0]
+                .reported_turn_usd
+                .as_ref()
+                .and_then(|n| n.as_f64()),
+            Some(if resume { 0.25 } else { 0.75 })
+        );
+        assert_eq!(
+            read_json::<Session>(&path).unwrap().last_session_usd,
+            Some(if resume { 1.0 } else { 0.75 })
+        );
+    }
 }

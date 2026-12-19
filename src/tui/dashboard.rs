@@ -6274,6 +6274,8 @@ mod tests {
             ] {
                 record.push_running_turn(None, None);
                 record.turns.last_mut().unwrap().acp_launch = Some(InteractiveLaunchOptions {
+                    agent_selection: None,
+                    provider_command: false,
                     text_files: vec![],
                     review: None,
                     compact: false,

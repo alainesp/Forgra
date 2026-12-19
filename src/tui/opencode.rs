@@ -15,6 +15,18 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) fn sample() -> Self {
+        let text = "approved".to_string();
+        Self {
+            path: "sample.md".into(),
+            range: None,
+            bytes: text.len(),
+            digest: crate::trust_store::sha256_hex(text.as_bytes()),
+            id: Uuid::new_v4(),
+            text,
+        }
+    }
     pub(super) fn label(&self) -> String {
         format!(
             "{}{} · {} B",
@@ -80,6 +92,19 @@ pub(super) fn persist(files: &mut [Snapshot], base: &Utf8Path, ask: Option<AskKe
     }
     Ok(())
 }
+pub(super) fn recover(files: &[Snapshot], base: &Utf8Path) -> Result<Vec<Snapshot>> {
+    validate(files)?;
+    files
+        .iter()
+        .map(|file| {
+            Ok(Snapshot {
+                text: file.load(base, None)?,
+                ..file.clone()
+            })
+        })
+        .collect()
+}
+
 pub(super) fn resources(
     files: &[Snapshot],
     base: &Utf8Path,
@@ -105,8 +130,9 @@ fn eligible(root: &Utf8Path, p: &str) -> bool {
         })
         && !crate::harness_adapters::sensitive_path_within_workspace(&root.join(path), root)
 }
-fn candidates(root: &Utf8Path) -> Result<Vec<String>> {
-    let output = std::process::Command::new("git")
+async fn candidates(root: &Utf8Path) -> Result<Vec<String>> {
+    let output = tokio::process::Command::new("git")
+        .kill_on_drop(true)
         .current_dir(root)
         .args([
             "ls-files",
@@ -115,7 +141,8 @@ fn candidates(root: &Utf8Path) -> Result<Vec<String>> {
             "--exclude-standard",
             "-z",
         ])
-        .output()?;
+        .output()
+        .await?;
     ensure!(output.status.success(), "Cannot enumerate workspace files");
     Ok(output
         .stdout
@@ -125,15 +152,66 @@ fn candidates(root: &Utf8Path) -> Result<Vec<String>> {
         .map(str::to_owned)
         .collect())
 }
-fn snapshot(root: &Utf8Path, path: &str, range: Option<(usize, usize)>) -> Result<View> {
+async fn read_selection(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    range: Option<(usize, usize)>,
+) -> Result<(Option<String>, usize)> {
+    const LIMIT: usize = 128 * 1024;
+    let (first, last) = range.unwrap_or((1, usize::MAX));
+    ensure!(first > 0 && first <= last, "Invalid line range");
+    let mut bytes = [0u8; 8192];
+    let mut carry = 0;
+    let mut lines = 0;
+    let mut unfinished = false;
+    let mut selected = Some(String::new());
+    loop {
+        let n = tokio::io::AsyncReadExt::read(&mut reader, &mut bytes[carry..]).await?;
+        if n == 0 {
+            ensure!(carry == 0, "Only UTF-8 text can be attached");
+            break;
+        }
+        let end = carry + n;
+        let chunk = match std::str::from_utf8(&bytes[..end]) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])?,
+            Err(_) => anyhow::bail!("Only UTF-8 text can be attached"),
+        };
+        ensure!(!chunk.contains('\0'), "Binary content cannot be attached");
+        for part in chunk.split_inclusive('\n') {
+            if (first..=last).contains(&(lines + 1))
+                && let Some(text) = &mut selected
+            {
+                if text.len() + part.len() <= LIMIT {
+                    text.push_str(part);
+                } else {
+                    selected = None;
+                }
+            }
+            unfinished = !part.ends_with('\n');
+            if !unfinished {
+                lines += 1;
+            }
+        }
+        let valid = chunk.len();
+        carry = end - valid;
+        bytes.copy_within(valid..end, 0);
+    }
+    lines += usize::from(unfinished);
+    ensure!(range.is_none() || last <= lines, "Invalid line range");
+    Ok((selected, lines))
+}
+
+async fn snapshot(root: &Utf8Path, path: &str, range: Option<(usize, usize)>) -> Result<View> {
     ensure!(
-        eligible(root, path) && candidates(root)?.iter().any(|v| v == path),
+        eligible(root, path) && candidates(root).await?.iter().any(|v| v == path),
         "Ineligible workspace path"
     );
-    let status = std::process::Command::new("git")
+    let status = tokio::process::Command::new("git")
+        .kill_on_drop(true)
         .current_dir(root)
         .args(["check-ignore", "--no-index", "-q", "--", path])
-        .status()?;
+        .status()
+        .await?;
     ensure!(status.code() == Some(1), "Ignored or unverifiable path");
     let roots =
         crate::path_containment::ContainmentRoots::from_existing_dirs([(root, "workspace")])?;
@@ -142,27 +220,10 @@ fn snapshot(root: &Utf8Path, path: &str, range: Option<(usize, usize)>) -> Resul
         root.join(path).canonicalize_utf8()? == root.canonicalize_utf8()?.join(path),
         "Linked files cannot be attached"
     );
-    let text = fs::read_to_string(&resolved).context("Only UTF-8 text can be attached")?;
-    ensure!(!text.contains('\0'), "Binary content cannot be attached");
-    let selected = if let Some((a, b)) = range {
-        ensure!(
-            a > 0 && a <= b && b <= text.lines().count(),
-            "Invalid line range"
-        );
-        text.split_inclusive('\n')
-            .skip(a - 1)
-            .take(b - a + 1)
-            .collect()
-    } else {
-        text
+    let (selected, lines) = read_selection(tokio::fs::File::open(resolved).await?, range).await?;
+    let Some(selected) = selected else {
+        return Ok(View::Range(path.into(), String::new(), lines));
     };
-    if selected.len() > 128 * 1024 {
-        return Ok(View::Range(
-            path.into(),
-            String::new(),
-            selected.lines().count(),
-        ));
-    }
     let text = crate::log_redaction::redact_secrets(&selected);
     let redacted = text != selected;
     Ok(View::Preview(
@@ -180,14 +241,64 @@ fn snapshot(root: &Utf8Path, path: &str, range: Option<(usize, usize)>) -> Resul
 }
 
 type Tx = mpsc::UnboundedSender<TuiMessage>;
+pub(super) struct FilePicker {
+    paths: Vec<String>,
+    normalized: Vec<String>,
+    matches: Vec<usize>,
+    query: String,
+    selected: usize,
+}
+impl FilePicker {
+    pub(super) fn new(paths: Vec<String>, query: String) -> Self {
+        let normalized = paths.iter().map(|s| s.to_lowercase()).collect();
+        let mut picker = Self {
+            paths,
+            normalized,
+            matches: Vec::new(),
+            query,
+            selected: 0,
+        };
+        picker.search();
+        picker
+    }
+    fn search(&mut self) {
+        let q = self.query.to_lowercase();
+        self.matches.clear();
+        self.matches.extend(
+            self.normalized
+                .iter()
+                .enumerate()
+                .filter_map(|(i, path)| path.contains(&q).then_some(i)),
+        );
+        self.selected = 0;
+    }
+    fn visible(&self, height: usize) -> String {
+        let mut lines = vec![format!("Search  {}", self.query)];
+        lines.extend(
+            self.matches
+                .iter()
+                .enumerate()
+                .skip(self.selected.saturating_sub(5))
+                .take(height)
+                .map(|(i, &index)| {
+                    format!(
+                        "{} {}",
+                        if i == self.selected { "›" } else { " " },
+                        self.paths[index]
+                    )
+                }),
+        );
+        lines.join("\n")
+    }
+}
 pub(super) enum View {
     Loading(Uuid),
     Agent(Option<HarnessRole>, Vec<String>, String, usize, String),
-    Files(Vec<String>, String, usize),
+    Files(FilePicker),
     Range(String, String, usize),
     Preview(Snapshot, bool, u16),
     Trust(Box<Trust>, usize),
-    Sessions(Vec<Listing>, String, usize),
+    Sessions(Vec<Listing>, String, usize, bool),
     History(String, String, u16),
     Forked(Box<InteractiveSessionRecord>),
 }
@@ -261,9 +372,9 @@ impl View {
                 format!("{state}\n{}", choices(&filter(ids, q), q, *i)),
                 0,
             ),
-            Self::Files(ids, q, i) => (
+            Self::Files(picker) => (
                 "Text files · Enter preview · Ctrl+L select lines · Delete remove",
-                choices(&filter(ids, q), q, *i),
+                picker.visible(usize::from(area.height)),
                 0,
             ),
             Self::Range(path, q, count) => (
@@ -297,8 +408,12 @@ impl View {
                 ),
                 0,
             ),
-            Self::Sessions(items, q, i) => (
-                "OpenCode Sessions · Enter preview · Ctrl+F Fork into Forgra",
+            Self::Sessions(items, q, i, partial) => (
+                if *partial {
+                    "Partial results · reopen to retry"
+                } else {
+                    "OpenCode Sessions · Enter preview · Ctrl+F Fork into Forgra"
+                },
                 choices(
                     &filter(&items.iter().map(Listing::label).collect::<Vec<_>>(), q),
                     q,
@@ -326,20 +441,22 @@ impl View {
 impl TuiApp {
     pub(super) fn publish_catalog(&mut self, mut catalog: HarnessCatalog) {
         for (kind, entry) in &self.model_catalog.harnesses {
-            if entry.generation > catalog.harnesses.get(kind).and_then(|e| e.generation) {
+            if *kind == HarnessKind::OpenCode {
+                let incoming = catalog.harnesses.entry(*kind).or_default();
+                let mut merged = entry.clone();
+                merged.publish(std::mem::take(incoming));
+                *incoming = merged;
+            } else if entry.generation > catalog.harnesses.get(kind).and_then(|e| e.generation) {
                 catalog.harnesses.insert(*kind, entry.clone());
             }
         }
         self.model_catalog = catalog;
     }
     pub(super) fn probe_opencode_model(&mut self, model: &str) {
+        let catalog = self.model_catalog.harnesses.get(&HarnessKind::OpenCode);
         if model.is_empty()
             || !self.owns_workspace()
-            || self
-                .model_catalog
-                .harness(HarnessKind::OpenCode)
-                .discovered_effort_models
-                .contains(model)
+            || catalog.is_some_and(|entry| entry.discovered_effort_models.contains(model))
         {
             return;
         }
@@ -353,9 +470,14 @@ impl TuiApp {
         }
         let root = self.state_dir.clone();
         let model = model.to_owned();
+        let list_generation = catalog.and_then(|entry| entry.generation);
         tokio::spawn(async move {
-            let result =
-                crate::harness_catalog::probe_selected_opencode_model(&root, model.clone()).await;
+            let result = crate::harness_catalog::probe_selected_opencode_model(
+                &root,
+                model.clone(),
+                list_generation,
+            )
+            .await;
             let _ = tx.send(TuiMessage::Efforts(model, Box::new(result)));
         });
     }
@@ -404,33 +526,75 @@ impl TuiApp {
                 state
             };
         ids.insert(0, "Provider default".into());
+        if role.is_none() {
+            ids.insert(0, "Inherit role".into());
+        }
         self.opencode_view = Some(View::Agent(role, ids, String::new(), 0, state.into()));
     }
     fn oc_job(
         &mut self,
         tx: &Tx,
+        fork: bool,
         job: impl std::future::Future<Output = Result<View>> + Send + 'static,
     ) {
         let id = Uuid::new_v4();
+        if let Some(token) = self.opencode_read.take() {
+            token.cancel();
+        }
         self.opencode_view = Some(View::Loading(id));
         let tx = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx.send(TuiMessage::OpenCode(id, Box::new(job.await)));
-        });
+        if fork {
+            let handle = tokio::spawn(async move {
+                let result = job.await;
+                // Shutdown can drop the message receiver before publication finishes.
+                let status = result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e:#}"));
+                let _ = tx.send(TuiMessage::OpenCode(id, Box::new(result)));
+                status
+            });
+            self.opencode_fork = Some((id, handle));
+        } else {
+            let token = tokio_util::sync::CancellationToken::new();
+            self.opencode_read = Some(token.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    _=token.cancelled()=>{},
+                    result=job=>{let _=tx.send(TuiMessage::OpenCode(id,Box::new(result)));}
+                }
+            });
+        }
+    }
+    pub(super) async fn drain_opencode_fork(&mut self) -> Result<()> {
+        if let Some((_, handle)) = self.opencode_fork.take() {
+            handle.await.context("OpenCode fork worker stopped")??;
+            eprintln!("OpenCode fork saved to Dashboard");
+        }
+        Ok(())
     }
     pub(super) fn opencode_result(&mut self, id: Uuid, result: Result<View>) {
-        if !matches!(self.opencode_view,Some(View::Loading(current)) if current==id) {
+        let visible = matches!(self.opencode_view,Some(View::Loading(current)) if current==id);
+        if matches!(self.opencode_fork, Some((current, _)) if current == id) {
+            self.opencode_fork = None;
+        } else if !visible {
             return;
+        } else {
+            self.opencode_read = None;
         }
-        self.opencode_view = None;
+        if visible {
+            self.opencode_view = None;
+        }
         match result {
             Err(error) => self.error_message = Some(format!("{error:#}")),
             Ok(View::Forked(record)) => {
-                if record.linked_session.is_some() {
+                if visible && record.linked_session.is_some() {
                     self.composer.set_prompt(String::new());
                 }
                 self.interactive_sessions.push(*record.clone());
-                self.invalidate_interactive_session_usage_cache();
+                self.invalidate_session_usage(record.id);
+                if !visible {
+                    self.invalidate_task_dashboard_projection(None);
+                    self.status_message = Some("Fork saved to Dashboard".into());
+                    return;
+                }
                 if let Err(e) = self.reopen_acp_session(&record) {
                     self.error_message = Some(e.to_string());
                 }
@@ -452,30 +616,34 @@ impl TuiApp {
             .iter()
             .map(|s| s.path.clone())
             .collect::<Vec<_>>();
-        self.oc_job(tx, async move {
-            tokio::task::spawn_blocking(move || {
-                let mut files = candidates(&root)?;
-                // A deleted or newly ignored file must still be removable.
-                for path in attached {
-                    if !files.contains(&path) {
-                        files.push(path);
-                    }
+        self.oc_job(tx, false, async move {
+            let mut files = candidates(&root).await?;
+            // A deleted or newly ignored file must still be removable.
+            for path in attached {
+                if !files.contains(&path) {
+                    files.push(path);
                 }
-                Ok(View::Files(files, query, 0))
-            })
-            .await?
+            }
+            Ok(View::Files(FilePicker::new(files, query)))
         });
     }
     fn preview_text(&mut self, path: String, range: Option<(usize, usize)>, tx: &Tx) {
         let root = self.oc_root();
-        self.oc_job(tx, async move {
-            tokio::task::spawn_blocking(move || snapshot(&root, &path, range)).await?
-        });
+        self.oc_job(
+            tx,
+            false,
+            async move { snapshot(&root, &path, range).await },
+        );
     }
     pub(super) fn opencode_key(&mut self, key: KeyEvent, tx: &Tx) -> Result<()> {
         let mut view = self.opencode_view.take().unwrap();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if key.code == KeyCode::Esc && !matches!(view, View::Loading(_)) {
+        if key.code == KeyCode::Esc {
+            if matches!(view, View::Loading(_))
+                && let Some(token) = self.opencode_read.take()
+            {
+                token.cancel();
+            }
             return Ok(());
         }
         match &mut view {
@@ -555,13 +723,21 @@ impl TuiApp {
                         && !value.chars().any(char::is_control),
                     "Invalid primary agent"
                 );
-                let agent = (value != "Provider default").then_some(value);
+                let inherit = role.is_none() && value == "Inherit role";
+                let agent = (!inherit && value != "Provider default").then_some(value);
                 if let Some(role) = *role {
                     let mut p = profile_for_role_or_default(&self.forgra_config, role);
                     p.opencode_agent = agent;
                     self.save_role_profile(role, p, false);
                 } else {
-                    self.composer.active_target_config_mut().opencode_agent = agent.clone();
+                    self.composer.active_target_config_mut().agent_selection = if inherit {
+                        AgentSelection::Inherit
+                    } else {
+                        agent
+                            .clone()
+                            .map(AgentSelection::Explicit)
+                            .unwrap_or(AgentSelection::ProviderDefault)
+                    };
                     if let Some(tab) = self.focused_acp_session_mut() {
                         tab.acp_edits.opencode_agent = agent.clone();
                     }
@@ -577,13 +753,14 @@ impl TuiApp {
                 }
                 return Ok(());
             }
-            View::Files(ids, q, i)
+            View::Files(picker)
                 if matches!(key.code, KeyCode::Enter | KeyCode::Delete)
                     || (ctrl && key.code == KeyCode::Char('l')) =>
             {
-                let path = filter(ids, q)
-                    .get(*i)
-                    .cloned()
+                let path = picker
+                    .matches
+                    .get(picker.selected)
+                    .map(|&i| picker.paths[i].clone())
                     .context("No matching file")?;
                 if key.code == KeyCode::Delete {
                     self.composer.text_files.retain(|v| v.path != path);
@@ -593,7 +770,7 @@ impl TuiApp {
                 }
                 return Ok(());
             }
-            View::Sessions(items, q, i)
+            View::Sessions(items, q, i, _)
                 if key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('f')) =>
             {
                 let item = items
@@ -610,7 +787,7 @@ impl TuiApp {
                         "Preview disabled because additional directories may be granted. Use Fork into Forgra."
                     );
                     let root = self.state_dir.clone();
-                    self.oc_job(tx, async move {
+                    self.oc_job(tx, false, async move {
                         Ok(View::History(
                             item.title,
                             sessions::preview(&root, &item.id).await?,
@@ -620,21 +797,36 @@ impl TuiApp {
                 }
                 return Ok(());
             }
-            View::Agent(_, _, q, i, _) | View::Files(_, q, i) | View::Sessions(_, q, i) => {
-                match key.code {
-                    KeyCode::Up => *i = i.saturating_sub(1),
-                    KeyCode::Down => *i = i.saturating_add(1),
-                    KeyCode::Backspace => {
-                        q.pop();
-                        *i = 0;
-                    }
-                    KeyCode::Char(c) if !ctrl => {
-                        q.push(c);
-                        *i = 0;
-                    }
-                    _ => {}
+            View::Files(picker) => match key.code {
+                KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    picker.selected =
+                        (picker.selected + 1).min(picker.matches.len().saturating_sub(1))
                 }
-            }
+                KeyCode::Backspace => {
+                    if picker.query.pop().is_some() {
+                        picker.search();
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    picker.query.push(c);
+                    picker.search();
+                }
+                _ => {}
+            },
+            View::Agent(_, _, q, i, _) | View::Sessions(_, q, i, _) => match key.code {
+                KeyCode::Up => *i = i.saturating_sub(1),
+                KeyCode::Down => *i = i.saturating_add(1),
+                KeyCode::Backspace => {
+                    q.pop();
+                    *i = 0;
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    q.push(c);
+                    *i = 0;
+                }
+                _ => {}
+            },
             _ => {}
         }
         self.opencode_view = Some(view);
@@ -654,7 +846,7 @@ impl TuiApp {
             .filter(|r| r.harness == InteractiveHarness::OpenCode)
             .map(|r| interactive_session_dir(&root, r.id).join("acp.json"))
             .collect::<Vec<_>>();
-        self.oc_job(tx, async move {
+        self.oc_job(tx, false, async move {
             let mut managed = BTreeSet::new();
             for path in paths {
                 if path.try_exists()? {
@@ -663,11 +855,8 @@ impl TuiApp {
                     );
                 }
             }
-            Ok(View::Sessions(
-                sessions::list(&root, managed).await?,
-                String::new(),
-                0,
-            ))
+            let (items, partial) = sessions::list(&root, managed).await?;
+            Ok(View::Sessions(items, String::new(), 0, partial))
         });
     }
     pub(super) fn fork_chat(&mut self, tx: &Tx) -> Result<()> {
@@ -715,6 +904,9 @@ impl TuiApp {
                 self.composer.chat_selections(),
             )
         });
+        let selection = parent
+            .as_ref()
+            .map(|_| self.composer.active_target_config().agent_selection);
         let external = parent.is_none();
         let default_agent = parent
             .as_ref()
@@ -723,7 +915,11 @@ impl TuiApp {
             .as_ref()
             .and_then(|(id, _)| self.interactive_sessions.iter().find(|r| r.id == *id))
             .cloned();
-        self.oc_job(tx, async move {
+        ensure!(
+            self.opencode_fork.is_none(),
+            "A fork is already in progress"
+        );
+        self.oc_job(tx,true, async move {
             let catalog = crate::prompt_catalog::PromptCatalog::load_from_owner(&root)?
                 .snapshot_for_interactive();
             let paths = codex_session::codex_session_log_paths(&state)?;
@@ -738,6 +934,7 @@ impl TuiApp {
             );
             record.live_tab_id = None;
             record.linked_session = parent.as_ref().map(|p| p.0);
+            record.agent_selection=selection;
             record.composer_settings = settings;
             record.mark_terminal(InteractiveSessionStatus::Completed);
             let local = if let Some((_, path)) = parent {
@@ -897,11 +1094,36 @@ mod tests {
         assert!(load(&folds).events.iter().any(|e| e.body() == "answer 0"));
     }
 
-    #[test]
-    fn opencode_text_snapshot_bounds_and_containment() {
+    #[tokio::test]
+    async fn streamed_ranges_and_large_picker() {
+        let text = format!("{}€\r\n{}\nlast", "a".repeat(8191), "b".repeat(200_000));
+        assert_eq!(
+            read_selection(text.as_bytes(), None).await.unwrap(),
+            (None, 3)
+        );
+        assert_eq!(
+            read_selection(text.as_bytes(), Some((3, 3))).await.unwrap(),
+            (Some("last".into()), 3)
+        );
+        for bad in [b"ok\n\xff".as_slice(), b"ok\n\0", b"ok\n\xc2"] {
+            assert!(read_selection(bad, Some((1, 1))).await.is_err());
+        }
+        let mut picker = FilePicker::new(
+            (0..50000).map(|i| format!("File-{i}")).collect(),
+            String::new(),
+        );
+        assert_eq!(picker.visible(12).lines().count(), 13);
+        picker.query = "file-49999".into();
+        picker.search();
+        assert_eq!(picker.matches, [49999]);
+    }
+
+    #[tokio::test]
+    async fn opencode_text_snapshot_bounds_and_containment() {
         let (_temp, root) = crate::test_support::temp_git_repo();
         fs::write(root.join("sample.md"), "first\nsecond\nthird").unwrap();
-        let View::Preview(file, false, _) = snapshot(&root, "sample.md", Some((2, 2))).unwrap()
+        let View::Preview(file, false, _) =
+            snapshot(&root, "sample.md", Some((2, 2))).await.unwrap()
         else {
             panic!()
         };
@@ -920,12 +1142,12 @@ mod tests {
         assert!(!eligible(&root, ".env"));
         fs::write(root.join("large.md"), "a".repeat(131073)).unwrap();
         assert!(matches!(
-            snapshot(&root, "large.md", None),
+            snapshot(&root, "large.md", None).await,
             Ok(View::Range(..))
         ));
         fs::write(root.join("binary"), b"x\0y").unwrap();
-        assert!(snapshot(&root, "binary", None).is_err());
+        assert!(snapshot(&root, "binary", None).await.is_err());
         fs::write(root.join(".gitignore"), "sample.md\n").unwrap();
-        assert!(snapshot(&root, "sample.md", None).is_err());
+        assert!(snapshot(&root, "sample.md", None).await.is_err());
     }
 }

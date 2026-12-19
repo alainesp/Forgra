@@ -165,3 +165,5 @@ A checkout waiting for Git delivery skips new fires without consuming their keys
 ## OpenCode unattended recovery
 
 Authorize the repository and each Full Access profile, role mapping and explicit primary agent before scheduling a writable run. Workers cannot grant trust. A stalled OpenCode turn retains its worktree for manual recovery. Inspect the task before resuming or retrying. Provider retry waits can occupy a worker indefinitely. Configure a step deadline when a bounded run is required.
+
+Prepared task recovery checks the checkout against the saved direct prerequisites and any diagnostic origin. A new trigger first verifies that the checkout ownership snapshot is readable. The runner checks admission again under lock before execution.

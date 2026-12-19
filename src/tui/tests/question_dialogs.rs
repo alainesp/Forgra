@@ -877,6 +877,7 @@ fn show_chat_acp_question(
     app.handle_codex_session_event(
         tab_id,
         CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
             explain: None,
             question,
             options: choices
@@ -1529,6 +1530,7 @@ fn explain_chat_repeated_questions_replace_identity() {
             app.handle_codex_session_event(
                 tab,
                 CodexSessionEvent::UserQuestion {
+                    restored_indices: vec![],
                     explain: Some(identity),
                     question: "Choose".into(),
                     kind: if harness == InteractiveHarness::Codex {

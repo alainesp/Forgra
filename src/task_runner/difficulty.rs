@@ -117,9 +117,13 @@ fn append_repair_failure_diagnostic(
     store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(text))
 }
 
-fn is_timeout_error(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_lowercase();
-    text.contains("timed out") || text.contains("timeout")
+enum ClassificationAttempt {
+    Success(Progress),
+    Invalid(ClassificationFailure),
+    Timeout,
+    ProviderFailure,
+    Cancelled,
+    SafetyViolation(StepDisposition),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -451,6 +455,60 @@ fn repair_prompt(
 
 impl TaskRunner {
     #[allow(clippy::too_many_arguments)]
+    async fn classification_attempt(
+        &self,
+        request: HarnessRequest,
+        step: &Step,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+        control: &TaskControl,
+        attempt: u32,
+        guard: &Option<ReadOnlyWorktreeGuard>,
+        capture: &mut TranscriptStreamCapture,
+    ) -> Result<ClassificationAttempt> {
+        use ClassificationAttempt::*;
+        if control.cancellation_token.is_cancelled() {
+            return Ok(Cancelled);
+        }
+        let response = self
+            .execute_audited_harness_request(
+                request, store, metadata, "plan", "plan", attempt, control, capture,
+            )
+            .await;
+        if let Some(disposition) = finish_classifier_safety_violation(
+            guard, step, store, metadata, control, attempt, capture,
+        )? {
+            return Ok(SafetyViolation(disposition));
+        }
+        if control.cancellation_token.is_cancelled() {
+            return Ok(Cancelled);
+        }
+        match response {
+            Ok(value) => Ok(match classify_response(value) {
+                Ok(result) => Success(result),
+                Err(invalid) => Invalid(invalid),
+            }),
+            Err(error) => {
+                if let Some(provider) = error.downcast_ref::<ProviderError>()
+                    && !is_user_abort_error(&error.to_string())
+                {
+                    if provider.0.is::<tokio::time::error::Elapsed>()
+                        || provider
+                            .0
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+                    {
+                        return Ok(Timeout);
+                    }
+                    return Ok(ProviderFailure);
+                }
+                finish_transcript(store, metadata, capture, TranscriptStatus::Failed, None)?;
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_classified_plan(
         &self,
         step: &Step,
@@ -540,228 +598,101 @@ impl TaskRunner {
                     options: profile,
                     execution,
                 };
-                let repair_template = request.clone();
                 let mut capture = TranscriptStreamCapture::default();
                 let guard = read_only_worktree_snapshot(step, worktree)?;
-                let response = self
-                    .execute_audited_harness_request(
-                        request,
-                        store,
-                        metadata,
-                        "plan",
-                        "plan",
-                        attempt,
-                        control,
-                        &mut capture,
-                    )
-                    .await;
-                if let Some(disposition) = finish_classifier_safety_violation(
-                    &guard,
-                    step,
-                    store,
-                    metadata,
-                    control,
-                    attempt,
-                    &mut capture,
-                )? {
-                    return Ok(disposition);
-                }
-                if control.cancellation_token.is_cancelled() {
-                    finish_transcript(
-                        store,
-                        metadata,
-                        &mut capture,
-                        TranscriptStatus::Cancelled,
-                        None,
-                    )?;
-                    bail!("cancelled during difficulty classification");
-                }
-                let timed_out = response.as_ref().is_err_and(is_timeout_error);
-                match response {
-                    Ok(response) => match classify_response(response) {
-                        Ok(progress) => {
+                let mut request = request;
+                let mut initial_cause = None;
+                let mut result = None;
+                for number in 1..=2 {
+                    use ClassificationAttempt::*;
+                    let outcome = self
+                        .classification_attempt(
+                            request.clone(),
+                            step,
+                            store,
+                            metadata,
+                            control,
+                            attempt,
+                            &guard,
+                            &mut capture,
+                        )
+                        .await?;
+                    let (progress, status) = match outcome {
+                        Success(progress) => (progress, TranscriptStatus::Completed),
+                        SafetyViolation(disposition) => return Ok(disposition),
+                        Cancelled => {
                             finish_transcript(
                                 store,
                                 metadata,
                                 &mut capture,
-                                TranscriptStatus::Completed,
-                                Some(&progress),
+                                TranscriptStatus::Cancelled,
+                                None,
                             )?;
-                            progress
+                            bail!("cancelled during difficulty classification");
                         }
-                        Err(initial_failure) => {
-                            let initial_cause = initial_failure.cause;
-                            let initial_rejected = initial_failure.rejected_evidence();
+                        Invalid(failure) => {
+                            let cause = failure.cause;
+                            let evidence = failure.rejected_evidence();
                             append_transcript_diagnostic(
                                 store,
                                 metadata,
                                 &mut capture,
-                                1,
-                                false,
-                                initial_cause,
-                                &initial_rejected,
+                                number,
+                                number == 2,
+                                cause,
+                                &evidence,
                             )?;
-                            if control.cancellation_token.is_cancelled() {
-                                finish_transcript(
-                                    store,
-                                    metadata,
-                                    &mut capture,
-                                    TranscriptStatus::Cancelled,
-                                    None,
-                                )?;
-                                bail!("cancelled during difficulty classification");
+                            if number == 1 {
+                                initial_cause = Some(cause);
+                                request.prompt =
+                                    repair_prompt(metadata, &prompt, cause, &evidence)?;
+                                continue;
                             }
-                            let repair_prompt =
-                                repair_prompt(metadata, &prompt, initial_cause, &initial_rejected)?;
-                            let mut repair_request = repair_template;
-                            repair_request.prompt = repair_prompt;
-                            let repair_response = self
-                                .execute_audited_harness_request(
-                                    repair_request,
-                                    store,
-                                    metadata,
-                                    "plan",
-                                    "plan",
-                                    attempt,
-                                    control,
-                                    &mut capture,
-                                )
-                                .await;
-                            if let Some(disposition) = finish_classifier_safety_violation(
-                                &guard,
-                                step,
-                                store,
-                                metadata,
-                                control,
-                                attempt,
-                                &mut capture,
-                            )? {
-                                return Ok(disposition);
-                            }
-                            if control.cancellation_token.is_cancelled() {
-                                finish_transcript(
-                                    store,
-                                    metadata,
-                                    &mut capture,
-                                    TranscriptStatus::Cancelled,
-                                    None,
-                                )?;
-                                bail!("cancelled during difficulty classification");
-                            }
-                            let repair_timed_out =
-                                repair_response.as_ref().is_err_and(is_timeout_error);
-                            match repair_response {
-                                Ok(response) => match classify_response(response) {
-                                    Ok(progress) => {
-                                        finish_transcript(
-                                            store,
-                                            metadata,
-                                            &mut capture,
-                                            TranscriptStatus::Completed,
-                                            Some(&progress),
-                                        )?;
-                                        progress
-                                    }
-                                    Err(final_failure) => {
-                                        let final_cause = final_failure.cause;
-                                        let final_rejected = final_failure.rejected_evidence();
-                                        append_transcript_diagnostic(
-                                            store,
-                                            metadata,
-                                            &mut capture,
-                                            2,
-                                            true,
-                                            final_cause,
-                                            &final_rejected,
-                                        )?;
-                                        let progress = Progress::Skipped {
-                                            warning: format!(
-                                                "Difficulty unavailable because the classifier returned an invalid response after one repair attempt: {final_cause}. Initial validation cause: {initial_cause}."
-                                            ),
-                                        };
-                                        finish_transcript(
-                                            store,
-                                            metadata,
-                                            &mut capture,
-                                            TranscriptStatus::Failed,
-                                            Some(&progress),
-                                        )?;
-                                        progress
-                                    }
+                            let first =
+                                initial_cause.expect("repair follows a local validation failure");
+                            (
+                                Progress::Skipped {
+                                    warning: format!(
+                                        "Difficulty unavailable because the classifier returned an invalid response after one repair attempt: {cause}. Initial validation cause: {first}."
+                                    ),
                                 },
-                                Err(error)
-                                    if error.is::<ProviderError>()
-                                        && !is_user_abort_error(&error.to_string()) =>
-                                {
-                                    append_repair_failure_diagnostic(
-                                        store,
-                                        metadata,
-                                        &mut capture,
-                                        repair_timed_out,
-                                    )?;
-                                    let warning = if repair_timed_out {
-                                        "Difficulty unavailable because the classifier returned an invalid response and the repair request timed out."
-                                    } else {
-                                        "Difficulty unavailable because the classifier returned an invalid response and the repair request failed."
-                                    };
-                                    let progress = Progress::Skipped {
-                                        warning: warning.into(),
-                                    };
-                                    let status = if repair_timed_out {
-                                        TranscriptStatus::TimedOut
-                                    } else {
-                                        TranscriptStatus::Failed
-                                    };
-                                    finish_transcript(
-                                        store,
-                                        metadata,
-                                        &mut capture,
-                                        status,
-                                        Some(&progress),
-                                    )?;
-                                    progress
-                                }
-                                Err(error) => {
-                                    finish_transcript(
-                                        store,
-                                        metadata,
-                                        &mut capture,
-                                        TranscriptStatus::Failed,
-                                        None,
-                                    )?;
-                                    return Err(error);
-                                }
-                            }
+                                TranscriptStatus::Failed,
+                            )
                         }
-                    },
-                    Err(error)
-                        if error.is::<ProviderError>()
-                            && !is_user_abort_error(&error.to_string()) =>
-                    {
-                        let progress = Progress::Skipped {
-                            warning:
+                        Timeout | ProviderFailure => {
+                            let timed_out = matches!(outcome, Timeout);
+                            let warning = if number == 2 {
+                                append_repair_failure_diagnostic(
+                                    store,
+                                    metadata,
+                                    &mut capture,
+                                    timed_out,
+                                )?;
+                                if timed_out {
+                                    "Difficulty unavailable because the classifier returned an invalid response and the repair request timed out."
+                                } else {
+                                    "Difficulty unavailable because the classifier returned an invalid response and the repair request failed."
+                                }
+                            } else {
                                 "Difficulty unavailable because the classifier request failed."
-                                    .into(),
-                        };
-                        let status = if timed_out {
-                            TranscriptStatus::TimedOut
-                        } else {
-                            TranscriptStatus::Failed
-                        };
-                        finish_transcript(store, metadata, &mut capture, status, Some(&progress))?;
-                        progress
-                    }
-                    Err(error) => {
-                        finish_transcript(
-                            store,
-                            metadata,
-                            &mut capture,
-                            TranscriptStatus::Failed,
-                            None,
-                        )?;
-                        return Err(error);
-                    }
+                            };
+                            (
+                                Progress::Skipped {
+                                    warning: warning.into(),
+                                },
+                                if timed_out {
+                                    TranscriptStatus::TimedOut
+                                } else {
+                                    TranscriptStatus::Failed
+                                },
+                            )
+                        }
+                    };
+                    finish_transcript(store, metadata, &mut capture, status, Some(&progress))?;
+                    result = Some(progress);
+                    break;
                 }
+                result.expect("only the first invalid response can request repair")
             }
         };
         if let Progress::Skipped { warning } = &result {

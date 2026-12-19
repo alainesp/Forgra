@@ -639,55 +639,136 @@ impl OpenCodeLimits {
         let meters = go_meter_rows(&snapshot.go);
         if meters.is_empty() {
             rows.push(Styled(vec![("  not reported".to_owned(), Muted)]));
-        }
-        for (window, detail_label, meter) in meters {
-            let tone = go_tone(window, meter, sampled_at);
-            let remaining = go_remaining_percent(meter);
-            let mut segments = vec![
-                (format!("  {detail_label:<6} "), Normal),
-                (format!("{remaining:>3}% left"), FooterToneStyle::tone(tone)),
-            ];
-            if meter.limited {
-                segments.push((" limited".to_owned(), DetailTextStyle::Error));
+        } else {
+            let go_rows: Vec<GoTableRow> = meters
+                .into_iter()
+                .map(|(window, detail_label, meter)| GoTableRow {
+                    label: detail_label.to_owned(),
+                    remaining: format!("{}% left", go_remaining_percent(meter)),
+                    tone: go_tone(window, meter, sampled_at),
+                    reset: reset_detail_text(meter.resets_at_epoch_secs, now_epoch_secs),
+                    limited: meter.limited,
+                })
+                .collect();
+            let label_width = go_rows
+                .iter()
+                .map(|row| display_width(&row.label))
+                .max()
+                .unwrap_or(0);
+            let remaining_width = go_rows
+                .iter()
+                .map(|row| display_width(&row.remaining))
+                .max()
+                .unwrap_or(0);
+            let reset_width = go_rows
+                .iter()
+                .map(|row| display_width(&row.reset))
+                .max()
+                .unwrap_or(0);
+            for row in go_rows {
+                let mut segments = vec![
+                    ("  ".to_owned(), Normal),
+                    (pad_display_width(&row.label, label_width), Normal),
+                    ("  ".to_owned(), Normal),
+                ];
+                let leading = remaining_width.saturating_sub(display_width(&row.remaining));
+                if leading > 0 {
+                    segments.push((" ".repeat(leading), Normal));
+                }
+                segments.push((row.remaining, FooterToneStyle::tone(row.tone)));
+                segments.push(("  ".to_owned(), Normal));
+                segments.push((row.reset.clone(), Normal));
+                if row.limited {
+                    let trailing = reset_width.saturating_sub(display_width(&row.reset));
+                    if trailing > 0 {
+                        segments.push((" ".repeat(trailing), Normal));
+                    }
+                    segments.push(("  ".to_owned(), Normal));
+                    segments.push(("limited".to_owned(), DetailTextStyle::Error));
+                }
+                rows.push(Styled(segments));
             }
-            segments.push((
-                format!(
-                    "  {}",
-                    reset_detail_text(meter.resets_at_epoch_secs, now_epoch_secs)
-                ),
-                Normal,
-            ));
-            rows.push(Styled(segments));
         }
         rows.push(Styled(vec![("Console budgets".to_owned(), Heading)]));
         if snapshot.budgets.is_empty() {
             rows.push(Styled(vec![("  none reported".to_owned(), Muted)]));
-        }
-        for budget in &snapshot.budgets {
-            let tone = budget_tone(budget);
-            let remaining = format_usd_cents(budget.remaining_cents());
-            let limit = format_usd_cents(budget.limit_cents);
-            let mut segments = vec![
-                (
-                    format!("  {remaining} left of {limit}"),
-                    FooterToneStyle::tone(tone),
-                ),
-                (format!("  {}", coverage_label(&budget.coverage)), Normal),
-            ];
-            if budget.reached() {
-                segments.push(("  reached".to_owned(), DetailTextStyle::Error));
+        } else {
+            let budget_rows: Vec<BudgetTableRow> = snapshot
+                .budgets
+                .iter()
+                .map(|budget| {
+                    let remaining = format_usd_cents(budget.remaining_cents());
+                    let limit = format_usd_cents(budget.limit_cents);
+                    BudgetTableRow {
+                        phrase: format!("{remaining} left of {limit}"),
+                        tone: budget_tone(budget),
+                        coverage: coverage_label(&budget.coverage),
+                        reset: reset_detail_text(budget.resets_at_epoch_secs, now_epoch_secs),
+                        reached: budget.reached(),
+                    }
+                })
+                .collect();
+            let phrase_width = budget_rows
+                .iter()
+                .map(|row| display_width(&row.phrase))
+                .max()
+                .unwrap_or(0);
+            let coverage_width = budget_rows
+                .iter()
+                .map(|row| display_width(&row.coverage))
+                .max()
+                .unwrap_or(0);
+            let reset_width = budget_rows
+                .iter()
+                .map(|row| display_width(&row.reset))
+                .max()
+                .unwrap_or(0);
+            for row in budget_rows {
+                let mut segments = vec![
+                    ("  ".to_owned(), Normal),
+                    (row.phrase.clone(), FooterToneStyle::tone(row.tone)),
+                ];
+                let phrase_trailing = phrase_width.saturating_sub(display_width(&row.phrase));
+                if phrase_trailing > 0 {
+                    segments.push((" ".repeat(phrase_trailing), Normal));
+                }
+                segments.push(("  ".to_owned(), Normal));
+                segments.push((row.coverage.clone(), Normal));
+                let coverage_trailing = coverage_width.saturating_sub(display_width(&row.coverage));
+                if coverage_trailing > 0 {
+                    segments.push((" ".repeat(coverage_trailing), Normal));
+                }
+                segments.push(("  ".to_owned(), Normal));
+                segments.push((row.reset.clone(), Normal));
+                if row.reached {
+                    let reset_trailing = reset_width.saturating_sub(display_width(&row.reset));
+                    if reset_trailing > 0 {
+                        segments.push((" ".repeat(reset_trailing), Normal));
+                    }
+                    segments.push(("  ".to_owned(), Normal));
+                    segments.push(("reached".to_owned(), DetailTextStyle::Error));
+                }
+                rows.push(Styled(segments));
             }
-            segments.push((
-                format!(
-                    "  {}",
-                    reset_detail_text(budget.resets_at_epoch_secs, now_epoch_secs)
-                ),
-                Normal,
-            ));
-            rows.push(Styled(segments));
         }
         rows
     }
+}
+
+struct GoTableRow {
+    label: String,
+    remaining: String,
+    tone: FooterTone,
+    reset: String,
+    limited: bool,
+}
+
+struct BudgetTableRow {
+    phrase: String,
+    tone: FooterTone,
+    coverage: String,
+    reset: String,
+    reached: bool,
 }
 
 struct FooterToneStyle;
@@ -859,7 +940,7 @@ mod tests {
             ["OpenCode Go 5h 85% wk 70% mo 60% · budget $12.40 left"]
         );
         let detail = limits.detail_lines(&[], 1_792_890_000).join("\n");
-        assert!(detail.contains("  5h      85% left"));
+        assert!(detail.contains("  5h       85% left"));
         assert!(detail.contains("$12.40 left of $20.00  All spend"));
     }
 
@@ -930,16 +1011,169 @@ mod tests {
         assert!(text.contains("5h 0%"));
         assert!(text.contains("wk 0%"));
         assert!(text.contains("$0.00 left"));
-        let detail = limits.detail_lines(&[], 100).join("\n");
-        assert!(detail.contains("0% left limited"));
+        let lines = limits.detail_lines(&[], 100);
+        let detail = lines.join("\n");
         assert!(detail.contains("$0.00 left of $0.00"));
         assert!(detail.contains("reached"));
-        assert!(
-            limits
-                .detail_lines(&[], 100)
+        for label in ["5h", "weekly"] {
+            let line = lines
                 .iter()
-                .any(|line| line.contains("5h") && line.contains("0% left"))
+                .find(|line| line.trim_start().starts_with(label))
+                .unwrap();
+            assert!(line.contains("0% left"), "{line}");
+            assert!(line.ends_with("limited"), "{line}");
+        }
+        let monthly = lines
+            .iter()
+            .find(|line| line.trim_start().starts_with("monthly"))
+            .unwrap();
+        assert!(monthly.contains("60% left"), "{monthly}");
+        assert!(!monthly.ends_with("limited"), "{monthly}");
+        let budget = lines
+            .iter()
+            .find(|line| line.trim_start().starts_with("$0.00 left"))
+            .unwrap();
+        assert!(budget.ends_with("reached"), "{budget}");
+    }
+
+    #[test]
+    fn snapshot_rows_align_go_and_budget_columns_exactly() {
+        let now = 1_000_000_000_i64;
+        let reset = |seconds: i64| (now + seconds) * 1000;
+        let snapshot = snapshot(json!({
+            "go": {
+                "rolling": {
+                    "percent": 95,
+                    "limited": false,
+                    "resetsAt": reset(4 * 3600)
+                },
+                "weekly": {
+                    "percent": 30,
+                    "limited": true,
+                    "resetsAt": reset(3 * 86400)
+                },
+                "monthly": {
+                    "percent": 0,
+                    "limited": false
+                }
+            },
+            "budgets": [{
+                "id": "all",
+                "limit": 20,
+                "spent": 7.6,
+                "coverage": "all",
+                "models": [],
+                "vendors": []
+            }, {
+                "id": "models",
+                "limit": 5,
+                "spent": 1.5,
+                "coverage": "models",
+                "models": [],
+                "vendors": [],
+                "resetsAt": reset(20 * 86400)
+            }, {
+                "id": "zero",
+                "limit": 0,
+                "spent": 0,
+                "coverage": "all",
+                "models": [],
+                "vendors": [],
+                "resetsAt": reset(3 * 86400)
+            }]
+        }));
+        let mut limits = OpenCodeLimits::default();
+        accept(
+            &mut limits,
+            LimitsOutcome::Limits(snapshot),
+            Instant::now(),
+            now,
         );
+        let lines = limits.detail_lines(&[], now);
+        assert_eq!(
+            lines,
+            [
+                "OpenCode",
+                "Refreshed: now",
+                "Go",
+                "  5h         5% left  resets in 4h",
+                "  weekly     0% left  resets in 3d       limited",
+                "  monthly  100% left  reset unavailable",
+                "Console budgets",
+                "  $12.40 left of $20.00  All spend  reset unavailable",
+                "  $3.50 left of $5.00    Models     resets in 20d",
+                "  $0.00 left of $0.00    All spend  resets in 3d       reached",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.ends_with(' ')), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains('\t')), "{lines:?}");
+        let reset_starts: Vec<_> = lines[3..6]
+            .iter()
+            .map(|line| {
+                let offset = line.find("reset").unwrap();
+                display_width(&line[..offset])
+            })
+            .collect();
+        assert_eq!(reset_starts, [22, 22, 22]);
+        let limited = &lines[4];
+        assert_eq!(
+            display_width(&limited[..limited.find("limited").unwrap()]),
+            41
+        );
+        let reached = &lines[9];
+        assert_eq!(
+            display_width(&reached[..reached.find("reached").unwrap()]),
+            55
+        );
+    }
+
+    #[test]
+    fn budget_alignment_measures_wide_unicode_coverage_in_display_columns() {
+        let now = 1_000_000_000_i64;
+        let reset = (now + 3 * 86400) * 1000;
+        let snapshot = snapshot(json!({
+            "budgets": [{
+                "id": "wide",
+                "limit": 10,
+                "spent": 6,
+                "coverage": "models",
+                "models": [],
+                "vendors": ["モデル"],
+                "resetsAt": reset
+            }, {
+                "id": "ascii",
+                "limit": 5,
+                "spent": 1,
+                "coverage": "models",
+                "models": [],
+                "vendors": [],
+                "resetsAt": reset
+            }]
+        }));
+        let mut limits = OpenCodeLimits::default();
+        accept(
+            &mut limits,
+            LimitsOutcome::Limits(snapshot),
+            Instant::now(),
+            now,
+        );
+        let lines = limits.detail_lines(&[], now);
+        let budget_lines: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("resets in 3d"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(budget_lines.len(), 2);
+        assert!(budget_lines.contains(&"  $4.00 left of $10.00  モデル  resets in 3d"));
+        assert!(budget_lines.contains(&"  $4.00 left of $5.00   Models  resets in 3d"));
+        let reset_starts: Vec<_> = budget_lines
+            .iter()
+            .map(|line| {
+                let offset = line.find("resets in 3d").unwrap();
+                display_width(&line[..offset])
+            })
+            .collect();
+        assert_eq!(reset_starts, [32, 32]);
     }
 
     #[test]

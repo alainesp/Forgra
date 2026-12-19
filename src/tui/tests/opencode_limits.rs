@@ -46,6 +46,110 @@ fn combined_limits() -> LimitsOutcome {
     }))
 }
 
+fn aligned_limits() -> LimitsOutcome {
+    limits_outcome(json!({
+        "go": {
+            "rolling": {"percent": 15, "limited": false, "resetsAt": 1_793_491_200_000_i64},
+            "weekly": {"percent": 30, "limited": true},
+            "monthly": {"percent": 0, "limited": false, "resetsAt": 1_793_491_200_000_i64}
+        },
+        "budgets": [{
+            "id": "all",
+            "limit": 20,
+            "spent": 7.6,
+            "coverage": "all",
+            "models": [],
+            "vendors": []
+        }, {
+            "id": "models",
+            "limit": 5,
+            "spent": 1.5,
+            "coverage": "models",
+            "models": [],
+            "vendors": ["alpha", "beta"],
+            "resetsAt": 1_793_491_200_000_i64
+        }, {
+            "id": "zero",
+            "limit": 0,
+            "spent": 0,
+            "coverage": "all",
+            "models": [],
+            "vendors": []
+        }]
+    }))
+}
+
+fn long_coverage_limits() -> LimitsOutcome {
+    limits_outcome(json!({
+        "budgets": [{
+            "id": "long",
+            "limit": 20,
+            "spent": 20,
+            "coverage": "models",
+            "models": [],
+            "vendors": [
+                "alpha",
+                "beta",
+                "gamma",
+                "delta",
+                "epsilon",
+                "zeta-id-01",
+                "eta-id-02"
+            ]
+        }]
+    }))
+}
+
+fn limits_overlay_rows(app: &mut TuiApp, buffer: &Buffer) -> (Rect, Vec<String>) {
+    let popup = app
+        .harness_limits_overlay
+        .as_ref()
+        .and_then(|overlay| overlay.area)
+        .expect("limits overlay area");
+    let rows = (popup.y + 1..popup.y + popup.height.saturating_sub(1))
+        .map(|y| buffer_row_text(buffer, y, popup.x + 1, popup.width.saturating_sub(2)))
+        .collect();
+    (popup, rows)
+}
+
+fn limits_row(rows: &[String], needle: &str) -> String {
+    rows.iter()
+        .find(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("missing row containing {needle:?}: {rows:?}"))
+        .clone()
+}
+
+fn row_fragment_column(row: &str, fragment: &str) -> usize {
+    let offset = row
+        .find(fragment)
+        .unwrap_or_else(|| panic!("missing fragment {fragment:?} in {row:?}"));
+    UnicodeWidthStr::width(&row[..offset])
+}
+
+fn assert_limits_row_fragment_error_style(
+    app: &TuiApp,
+    buffer: &Buffer,
+    popup: Rect,
+    rows: &[String],
+    needle: &str,
+    fragment: &str,
+) {
+    let (row_index, row) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.contains(needle))
+        .unwrap_or_else(|| panic!("missing row containing {needle:?}: {rows:?}"));
+    let x = popup.x + 1 + row_fragment_column(row, fragment) as u16;
+    let y = popup.y + 1 + row_index as u16;
+    let cell = &buffer[(x, y)];
+    let expected = app.palette.footer_style(FooterTone::Error);
+    assert_eq!(Some(cell.fg), expected.fg, "{fragment} in {needle}");
+    assert_eq!(
+        cell.modifier, expected.add_modifier,
+        "{fragment} in {needle}"
+    );
+}
+
 fn render_limits_footer(app: &mut TuiApp, width: u16) -> (String, Vec<FooterFieldHit>) {
     app.footer_config.fields.clear();
     app.footer_config.right_fields = vec![FooterField::HarnessLimits];
@@ -621,6 +725,171 @@ fn opencode_activity_hooks_fire_from_task_step_and_chat_terminal_events() {
     app.handle_codex_session_event(tab_id, CodexSessionEvent::Stopped);
     // Both hooks only mark the background request; nothing blocks the event loop.
     assert!(!app.opencode_limits.pending());
+}
+
+#[test]
+fn opencode_dialog_renders_aligned_rows_and_error_styled_trailing_statuses() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    select_opencode(&mut app, Some("opencode/fixture-model"));
+    app.sync_limit_relevance();
+    deliver(&mut app, Ok(aligned_limits()));
+    app.open_limits_view(Rect::default(), LimitsView::OpenCode);
+    let buffer = render_to_buffer(&mut app, 160, 40);
+    let (popup, rows) = limits_overlay_rows(&mut app, &buffer);
+
+    let go_5h = limits_row(&rows, "5h");
+    let go_weekly = limits_row(&rows, "weekly");
+    let go_monthly = limits_row(&rows, "monthly");
+    assert!(go_5h.contains("85% left"), "{go_5h}");
+    assert!(go_weekly.contains("0% left"), "{go_weekly}");
+    assert!(go_monthly.contains("100% left"), "{go_monthly}");
+    assert!(!go_5h.contains("limited"), "{go_5h}");
+    assert!(go_weekly.trim_end().ends_with("limited"), "{go_weekly}");
+    assert!(!go_monthly.contains("limited"), "{go_monthly}");
+    let go_reset_columns =
+        [&go_5h, &go_weekly, &go_monthly].map(|row| row_fragment_column(row, "reset"));
+    assert_eq!(
+        go_reset_columns[0], go_reset_columns[1],
+        "{go_5h:?} {go_weekly:?}"
+    );
+    assert_eq!(
+        go_reset_columns[0], go_reset_columns[2],
+        "{go_5h:?} {go_monthly:?}"
+    );
+
+    let all_budget = limits_row(&rows, "$12.40 left of $20.00");
+    let models_budget = limits_row(&rows, "$3.50 left of $5.00");
+    let zero_budget = limits_row(&rows, "$0.00 left of $0.00");
+    assert!(models_budget.contains("alpha, beta"), "{models_budget}");
+    assert!(!all_budget.contains("reached"), "{all_budget}");
+    assert!(!models_budget.contains("reached"), "{models_budget}");
+    assert!(zero_budget.trim_end().ends_with("reached"), "{zero_budget}");
+    let coverage_columns = [&all_budget, &models_budget, &zero_budget].map(|row| {
+        let fragment = if row.contains("All spend") {
+            "All spend"
+        } else {
+            "alpha, beta"
+        };
+        row_fragment_column(row, fragment)
+    });
+    assert_eq!(coverage_columns[0], coverage_columns[1]);
+    assert_eq!(coverage_columns[0], coverage_columns[2]);
+    let budget_reset_columns =
+        [&all_budget, &models_budget, &zero_budget].map(|row| row_fragment_column(row, "reset"));
+    assert_eq!(budget_reset_columns[0], budget_reset_columns[1]);
+    assert_eq!(budget_reset_columns[0], budget_reset_columns[2]);
+
+    assert_limits_row_fragment_error_style(&app, &buffer, popup, &rows, "weekly", "limited");
+    assert_limits_row_fragment_error_style(
+        &app,
+        &buffer,
+        popup,
+        &rows,
+        "$0.00 left of $0.00",
+        "reached",
+    );
+}
+
+#[test]
+fn opencode_overview_section_uses_the_same_aligned_rows() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    select_opencode(&mut app, Some("opencode/fixture-model"));
+    app.sync_limit_relevance();
+    deliver(&mut app, Ok(aligned_limits()));
+    app.open_limits_view(Rect::default(), LimitsView::OpenCode);
+    let dedicated_buffer = render_to_buffer(&mut app, 160, 40);
+    let (_, dedicated_rows) = limits_overlay_rows(&mut app, &dedicated_buffer);
+    let dedicated_start = dedicated_rows
+        .iter()
+        .position(|row| row.trim_end() == "OpenCode")
+        .expect("dedicated OpenCode heading");
+    let dedicated_section = &dedicated_rows[dedicated_start..];
+    let needles = [
+        "5h",
+        "weekly",
+        "monthly",
+        "$12.40 left of $20.00",
+        "$3.50 left of $5.00",
+        "$0.00 left of $0.00",
+    ];
+    let expected: Vec<_> = needles
+        .iter()
+        .map(|needle| limits_row(dedicated_section, needle).trim_end().to_owned())
+        .collect();
+
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    let overview_buffer = render_to_buffer(&mut app, 160, 50);
+    let (overview_popup, overview_rows) = limits_overlay_rows(&mut app, &overview_buffer);
+    let overview_start = overview_rows
+        .iter()
+        .position(|row| row.trim_end() == "OpenCode")
+        .expect("overview OpenCode heading");
+    let overview_section = &overview_rows[overview_start..];
+    assert!(
+        overview_section.iter().any(|row| row.trim_end() == "Go"),
+        "{overview_section:?}"
+    );
+    assert!(
+        overview_section
+            .iter()
+            .any(|row| row.trim_end() == "Console budgets"),
+        "{overview_section:?}"
+    );
+    let actual: Vec<_> = needles
+        .iter()
+        .map(|needle| limits_row(overview_section, needle).trim_end().to_owned())
+        .collect();
+    assert_eq!(actual, expected);
+    let go_reset_columns: Vec<_> = actual[..3]
+        .iter()
+        .map(|row| row_fragment_column(row, "reset"))
+        .collect();
+    assert!(go_reset_columns.windows(2).all(|pair| pair[0] == pair[1]));
+    let budget_reset_columns: Vec<_> = actual[3..]
+        .iter()
+        .map(|row| row_fragment_column(row, "reset"))
+        .collect();
+    assert!(
+        budget_reset_columns
+            .windows(2)
+            .all(|pair| pair[0] == pair[1])
+    );
+    assert_limits_row_fragment_error_style(
+        &app,
+        &overview_buffer,
+        overview_popup,
+        &overview_rows,
+        "$0.00 left of $0.00",
+        "reached",
+    );
+}
+
+#[test]
+fn opencode_narrow_dialog_wraps_long_coverage_without_truncation() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    select_opencode(&mut app, Some("opencode/fixture-model"));
+    app.sync_limit_relevance();
+    deliver(&mut app, Ok(long_coverage_limits()));
+    app.open_limits_view(Rect::default(), LimitsView::OpenCode);
+    let text = render_to_text(&mut app, 40, 30);
+    for fragment in [
+        "$0.00 left of $20.00",
+        "alpha,",
+        "beta,",
+        "gamma,",
+        "delta,",
+        "epsilon,",
+        "zeta-id-01",
+        "eta-id-02",
+        "reset unavailable",
+        "reached",
+    ] {
+        assert!(text.contains(fragment), "missing {fragment:?} in:\n{text}");
+    }
+    assert!(!text.contains('…'), "{text}");
 }
 
 #[test]

@@ -33,7 +33,7 @@ pub(super) fn start(
             format!("\nClassification repair attempt (invocation {invocation})\n"),
         )
     } else {
-        let request = TranscriptRequest::Classification { invocation };
+        let request = TranscriptRequest::classification(invocation);
         execution.transcripts.push(AuxiliaryTranscript {
             request,
             status: TranscriptStatus::Running,

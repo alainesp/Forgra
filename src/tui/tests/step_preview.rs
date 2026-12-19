@@ -2076,7 +2076,7 @@ fn history_notes_count_auxiliary_classifications_and_explains() {
     let exec = &mut meta.step_executions[0];
     exec.requests = vec![recorded_request(), classifier];
     exec.transcripts.push(AuxiliaryTranscript {
-        request: TranscriptRequest::Classification { invocation: 2 },
+        request: TranscriptRequest::classification(2),
         status: TranscriptStatus::Failed,
     });
     for number in 1..=5 {
@@ -2160,7 +2160,7 @@ fn classifier_repair_history_counts_one_classification() {
     let exec = &mut meta.step_executions[0];
     exec.requests = vec![recorded_request(), first, repair];
     exec.transcripts.push(AuxiliaryTranscript {
-        request: TranscriptRequest::Classification { invocation: 2 },
+        request: TranscriptRequest::classification(2),
         status: TranscriptStatus::Failed,
     });
     let rows = model_execution::history(meta, false);

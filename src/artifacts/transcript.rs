@@ -1106,10 +1106,7 @@ mod tests {
                 },
                 "{\"unexpected\":1,\"overview\":\"raw\"}\n",
             ),
-            (
-                TranscriptRequest::Classification { invocation: 1 },
-                "```json\n{\n  \"diff",
-            ),
+            (TranscriptRequest::classification(1), "```json\n{\n  \"diff"),
         ] {
             let mut capture = TranscriptStreamCapture::default();
             for body in ["Checking {name}. ", response] {
@@ -1135,7 +1132,10 @@ mod tests {
         task.record_step_execution_start("plan", 1, time::OffsetDateTime::UNIX_EPOCH);
         let store = ArtifactStore::create(&root, &task).unwrap();
         let execution = &task.step_executions[0];
-        let request = TranscriptRequest::Classification { invocation: 1 };
+        let request = TranscriptRequest::Classification {
+            invocation: 1,
+            filename: crate::artifacts::ClassificationFilename::LegacyTranscript,
+        };
         let path = store
             .root()
             .join(&execution.execution_dir)

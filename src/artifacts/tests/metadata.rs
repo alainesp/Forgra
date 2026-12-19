@@ -525,6 +525,74 @@ fn task_status_predicates_cover_lifecycle_checks() {
 }
 
 #[test]
+fn classification_transcript_requests_default_to_legacy_and_round_trip_current_filename() {
+    let legacy_value = json!({"classification": {"invocation": 3}});
+    let legacy: TranscriptRequest = serde_json::from_value(legacy_value.clone()).unwrap();
+    assert_eq!(legacy.filename(), "classification-transcript.md");
+    assert_eq!(serde_json::to_value(legacy).unwrap(), legacy_value);
+
+    let explicit_legacy: TranscriptRequest = serde_json::from_value(
+        json!({"classification": {"invocation": 3, "filename": "legacy_transcript"}}),
+    )
+    .unwrap();
+    assert_eq!(explicit_legacy, legacy);
+    assert_eq!(serde_json::to_value(explicit_legacy).unwrap(), legacy_value);
+
+    let current = TranscriptRequest::classification(3);
+    assert_eq!(current.filename(), "classification.md");
+    let value = serde_json::to_value(current).unwrap();
+    assert_eq!(
+        value,
+        json!({"classification": {"invocation": 3, "filename": "plan_markdown"}})
+    );
+    let parsed: TranscriptRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(parsed, current);
+    assert_eq!(parsed.filename(), "classification.md");
+
+    assert!(
+        serde_json::from_value::<TranscriptRequest>(
+            json!({"classification": {"invocation": 3, "filename": "../classification.md"}})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn metadata_validation_allows_one_classification_per_filename_and_invocation() {
+    let make_metadata = |transcripts: Vec<TranscriptRequest>| {
+        let mut metadata =
+            TaskMetadata::new("test", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
+        metadata.record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+        metadata.step_executions[0].transcripts = transcripts
+            .into_iter()
+            .map(|request| AuxiliaryTranscript {
+                request,
+                status: TranscriptStatus::Completed,
+            })
+            .collect();
+        metadata
+    };
+    let legacy = |invocation| TranscriptRequest::Classification {
+        invocation,
+        filename: ClassificationFilename::LegacyTranscript,
+    };
+
+    make_metadata(vec![legacy(1), TranscriptRequest::classification(2)])
+        .validate_execution_identities()
+        .unwrap();
+    assert!(
+        make_metadata(vec![legacy(1), TranscriptRequest::classification(1)])
+            .validate_execution_identities()
+            .is_err()
+    );
+    assert!(
+        make_metadata(vec![legacy(1), legacy(2)])
+            .validate_execution_identities()
+            .is_err()
+    );
+}
+
+#[test]
 fn request_usage_cost_is_exclusive_and_sparse() {
     let mut record = crate::artifacts::RequestUsageRecord::default();
     assert_eq!(

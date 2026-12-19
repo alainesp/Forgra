@@ -657,7 +657,7 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
         .transcripts
         .iter()
         .filter_map(|t| match t.request {
-            TranscriptRequest::Classification { invocation } => Some(invocation),
+            TranscriptRequest::Classification { invocation, .. } => Some(invocation),
             _ => None,
         })
         .collect::<std::collections::BTreeSet<_>>()

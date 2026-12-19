@@ -1792,6 +1792,59 @@ fn checkout_gate_startup_preserves_running_rework_before_interruption() {
 }
 
 #[test]
+fn startup_interruption_appends_to_legacy_classification_transcript_without_new_file() {
+    use crate::artifacts::{
+        AuxiliaryTranscript, ClassificationFilename, TranscriptRequest, TranscriptStatus,
+    };
+    let (_temp, root) = temp_git_root();
+    let mut metadata = TaskMetadata::new(
+        "plan_implement_review",
+        root.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = TaskStatus::Running;
+    metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
+    let legacy = TranscriptRequest::Classification {
+        invocation: 2,
+        filename: ClassificationFilename::LegacyTranscript,
+    };
+    metadata.step_executions[0]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request: legacy,
+            status: TranscriptStatus::Running,
+        });
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let execution = &metadata.step_executions[0];
+    store
+        .append_auxiliary_event(
+            execution,
+            legacy,
+            &TranscriptEvent::agent("Legacy activity\n"),
+        )
+        .unwrap();
+    store.replace_metadata(&metadata).unwrap();
+
+    assert_eq!(recover_running_tasks_on_startup(&root).unwrap(), 1);
+    let recovered = store.read_metadata().unwrap();
+    assert_eq!(recovered.status, TaskStatus::Stopped);
+    assert_eq!(
+        recovered.step_executions[0].transcripts[0].status,
+        TranscriptStatus::Interrupted
+    );
+    let execution_root = store
+        .root()
+        .join(&metadata.step_executions[0].execution_dir);
+    assert!(!execution_root.join("classification.md").exists());
+    let source = fs::read_to_string(execution_root.join("classification-transcript.md")).unwrap();
+    let text = crate::artifacts::visible_transcript_text(&source);
+    assert!(text.contains("Legacy activity"), "{text}");
+    assert!(text.contains("Classification interrupted."), "{text}");
+}
+
+#[test]
 fn checkout_gate_idle_stop_requires_confirmation_in_saved_task_output() {
     let (_temp, root) = temp_git_root();
     let (mut app, tx, logs) = test_app_with_channels(root.clone());
@@ -4129,7 +4182,7 @@ fn transcript_usage_is_partitioned_by_execution_request_and_destination() {
         step.explanation_usage.push(record);
     }
     transcripts.push(AuxiliaryTranscript {
-        request: TranscriptRequest::Classification { invocation: 2 },
+        request: TranscriptRequest::classification(2),
         status: TranscriptStatus::Completed,
     });
     metadata.steps = vec![step];
@@ -4204,15 +4257,9 @@ fn transcript_usage_is_partitioned_by_execution_request_and_destination() {
             .unwrap()
             .ends_with('+')
     );
-    assert!(
-        !headers["01-plan/classification-transcript.md"]
-            .cost
-            .is_partial()
-    );
+    assert!(!headers["01-plan/classification.md"].cost.is_partial());
     assert_eq!(
-        headers["01-plan/classification-transcript.md"]
-            .tokens
-            .tokens_read,
+        headers["01-plan/classification.md"].tokens.tokens_read,
         2000
     );
     assert_eq!(
@@ -4244,7 +4291,7 @@ fn transcript_usage_is_partitioned_by_execution_request_and_destination() {
             "transcript.md",
             "Explain 01 (cancelled)",
             "Explain 02",
-            "Classification"
+            "classification.md"
         ]
     );
     app.activate_task_output_index(tab, 3);
@@ -4284,7 +4331,7 @@ fn classifier_repair_invocations_share_one_classification_transcript_and_cost() 
     metadata.step_executions[0]
         .transcripts
         .push(AuxiliaryTranscript {
-            request: TranscriptRequest::Classification { invocation: 2 },
+            request: TranscriptRequest::classification(2),
             status: TranscriptStatus::Completed,
         });
     let store = ArtifactStore::create(&root, &metadata).unwrap();
@@ -4315,13 +4362,81 @@ fn classifier_repair_invocations_share_one_classification_transcript_and_cost() 
     store
         .append_auxiliary_event(
             execution,
-            TranscriptRequest::Classification { invocation: 2 },
+            TranscriptRequest::classification(2),
             &TranscriptEvent::agent("Saved classification activity"),
         )
         .unwrap();
     app.refresh_tasks();
     let projection = &app.dashboard_task_projections[&metadata.id];
     let headers = &projection.transcripts;
+    assert_eq!(headers["01-plan/transcript.md"].tokens.tokens_read, 1_000);
+    assert_eq!(headers["01-plan/classification.md"].tokens.tokens_read, 500);
+    assert_eq!(headers.len(), 2);
+    assert!(!headers.contains_key("01-plan/classification-transcript.md"));
+    assert!(!headers.contains_key("01-plan/classification-2.md"));
+}
+
+#[test]
+fn legacy_classifier_repair_usage_stays_on_legacy_filename() {
+    use crate::artifacts::{
+        AuxiliaryTranscript, ClassificationFilename, TranscriptRequest, TranscriptStatus,
+    };
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("plan", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::Codex),
+        "gpt-5.3-codex",
+        StepUsageMetrics::default(),
+    )];
+    metadata.record_step_execution_start("plan", 1, now);
+    let legacy = TranscriptRequest::Classification {
+        invocation: 2,
+        filename: ClassificationFilename::LegacyTranscript,
+    };
+    metadata.step_executions[0]
+        .transcripts
+        .push(AuxiliaryTranscript {
+            request: legacy,
+            status: TranscriptStatus::Completed,
+        });
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let mut audits = Vec::new();
+    for (index, (step, tokens)) in [
+        ("plan", 1_000),
+        ("plan_difficulty", 200),
+        ("plan_difficulty", 300),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut audit = dashboard_harness_invocation_audit(
+            step,
+            1,
+            HarnessInvocationStatus::Completed,
+            "gpt-5.3-codex",
+            StepUsageMetrics {
+                tokens_read: tokens,
+                ..Default::default()
+            },
+        );
+        audit.invocation_index = index as u32 + 1;
+        audits.push(audit);
+    }
+    store.write_harness_invocations("plan", &audits).unwrap();
+    let execution = &metadata.step_executions[0];
+    store
+        .append_auxiliary_event(
+            execution,
+            legacy,
+            &TranscriptEvent::agent("Saved legacy classification activity"),
+        )
+        .unwrap();
+    app.refresh_tasks();
+    let headers = &app.dashboard_task_projections[&metadata.id].transcripts;
     assert_eq!(headers["01-plan/transcript.md"].tokens.tokens_read, 1_000);
     assert_eq!(
         headers["01-plan/classification-transcript.md"]
@@ -4330,7 +4445,133 @@ fn classifier_repair_invocations_share_one_classification_transcript_and_cost() 
         500
     );
     assert_eq!(headers.len(), 2);
-    assert!(!headers.contains_key("01-plan/classification-transcript-2.md"));
+    assert!(!headers.contains_key("01-plan/classification.md"));
+}
+
+#[test]
+fn classification_artifacts_use_stored_filename_order_and_transcript_preview() {
+    use crate::artifacts::{
+        AuxiliaryTranscript, ClassificationFilename, TranscriptRequest, TranscriptStatus,
+    };
+    let (_temp, root) = temp_root();
+    let (mut run, plan_path) = single_artifact_recent_task(&root, "plan", "plan.md", "Plan body");
+    let execution_root = plan_path.parent().unwrap().to_path_buf();
+    fs::write(
+        execution_root.join("transcript.md"),
+        encoded_transcript(&TranscriptEvent::agent("Plan transcript\n")),
+    )
+    .unwrap();
+    let explain = TranscriptRequest::Explain {
+        number: 1,
+        request_id: uuid::Uuid::new_v4(),
+    };
+    fs::write(
+        execution_root.join(explain.filename()),
+        encoded_transcript(&TranscriptEvent::agent("Explain activity\n")),
+    )
+    .unwrap();
+    let current = TranscriptRequest::classification(2);
+    let legacy = TranscriptRequest::Classification {
+        invocation: 3,
+        filename: ClassificationFilename::LegacyTranscript,
+    };
+    fs::write(
+        execution_root.join(current.filename()),
+        encoded_transcript(&TranscriptEvent::agent("New classification activity\n")),
+    )
+    .unwrap();
+    fs::write(
+        execution_root.join(legacy.filename()),
+        encoded_transcript(&TranscriptEvent::agent("Legacy classification activity\n")),
+    )
+    .unwrap();
+    run.metadata.step_executions[0].transcripts = vec![
+        AuxiliaryTranscript {
+            request: explain,
+            status: TranscriptStatus::Completed,
+        },
+        AuxiliaryTranscript {
+            request: current,
+            status: TranscriptStatus::Failed,
+        },
+        AuxiliaryTranscript {
+            request: legacy,
+            status: TranscriptStatus::Interrupted,
+        },
+    ];
+    let task_id = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task_id);
+    let tab = app.active_tab_id().unwrap();
+    let entries = app.task_output_state_for_tab(tab).unwrap().entries;
+    let files = task_output_file_labels_and_paths(&entries);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "transcript.md",
+            "Explain 01",
+            "classification.md (failed)",
+            "classification-transcript.md (interrupted)",
+            "plan.md",
+        ]
+    );
+
+    let current_index = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { label, .. } if label == "classification.md (failed)"
+            )
+        })
+        .unwrap();
+    app.activate_task_output_index(tab, current_index);
+    let text = render_to_text(&mut app, 160, 24);
+    assert!(text.contains("New classification activity"), "{text}");
+    assert!(!text.contains("forgra:transcript"), "{text}");
+    assert!(text.contains("classification.md (failed)"), "{text}");
+
+    let legacy_index = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::File { label, .. }
+                    if label == "classification-transcript.md (interrupted)"
+            )
+        })
+        .unwrap();
+    app.activate_task_output_index(tab, legacy_index);
+    let text = render_to_text(&mut app, 160, 24);
+    assert!(text.contains("Legacy classification activity"), "{text}");
+    assert!(!text.contains("forgra:transcript"), "{text}");
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = super::guarded_fs::forbid_io();
+    for width in [160, 120, 160] {
+        let _ = render_to_buffer(&mut app, width, 24);
+    }
+}
+
+#[test]
+fn classification_markdown_uses_transcript_filename_detection() {
+    assert!(super::tasks::artifact_name_is_transcript(
+        "01-plan/classification.md"
+    ));
+    assert!(super::tasks::artifact_name_is_transcript(
+        "01-plan/classification-transcript.md"
+    ));
+    assert!(super::tasks::artifact_name_is_transcript(
+        "01-plan/explain-01-transcript.md"
+    ));
+    assert!(!super::tasks::artifact_name_is_transcript(
+        "01-plan/plan.md"
+    ));
 }
 
 #[test]

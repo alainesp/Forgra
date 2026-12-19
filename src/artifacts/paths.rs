@@ -184,6 +184,7 @@ pub(super) fn validate_auxiliary_name(name: &str) -> Result<()> {
             | "stdout.log"
             | "stderr.log"
             | "transcript.md"
+            | "classification.md"
             | "harness-invocations.json"
             | "output.json"
             | "output.md"

@@ -850,6 +850,7 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
         "stdout.log",
         "stderr.log",
         "transcript.md",
+        "classification.md",
         "harness-invocations.json",
         "patch.patch",
         "delivery-rework.patch",
@@ -1017,7 +1018,7 @@ fn relative_store_validates_main_and_auxiliary_transcripts() {
     let relative = Utf8Path::new(base.file_name().unwrap());
     let mut task = TaskMetadata::new("plan", base.to_owned(), None, TaskKind::Workflow, 1);
     task.record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
-    let request = TranscriptRequest::Classification { invocation: 1 };
+    let request = TranscriptRequest::classification(1);
     task.step_executions[0]
         .transcripts
         .push(AuxiliaryTranscript {
@@ -1030,6 +1031,9 @@ fn relative_store_validates_main_and_auxiliary_transcripts() {
     store
         .append_auxiliary_event(execution, request, &event)
         .unwrap();
+    let execution_root = store.root().join(&execution.execution_dir);
+    assert!(execution_root.join("classification.md").is_file());
+    assert!(!execution_root.join("classification-transcript.md").exists());
     ArtifactStore::open(relative, task.id).unwrap();
     store
         .append_attempt_transcript_event("plan", 1, &event)

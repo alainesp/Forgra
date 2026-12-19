@@ -745,18 +745,53 @@ pub struct AuxiliaryTranscript {
     pub status: TranscriptStatus,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassificationFilename {
+    #[default]
+    LegacyTranscript,
+    PlanMarkdown,
+}
+
+impl ClassificationFilename {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::LegacyTranscript)
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::LegacyTranscript => "classification-transcript.md",
+            Self::PlanMarkdown => "classification.md",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptRequest {
-    Explain { number: u32, request_id: Uuid },
-    Classification { invocation: u32 },
+    Explain {
+        number: u32,
+        request_id: Uuid,
+    },
+    Classification {
+        invocation: u32,
+        #[serde(default, skip_serializing_if = "ClassificationFilename::is_legacy")]
+        filename: ClassificationFilename,
+    },
 }
 
 impl TranscriptRequest {
+    pub fn classification(invocation: u32) -> Self {
+        Self::Classification {
+            invocation,
+            filename: ClassificationFilename::PlanMarkdown,
+        }
+    }
+
     pub fn filename(self) -> String {
         match self {
             Self::Explain { number, .. } => format!("explain-{number:02}-transcript.md"),
-            Self::Classification { .. } => "classification-transcript.md".into(),
+            Self::Classification { filename, .. } => filename.filename().to_owned(),
         }
     }
 }
@@ -1289,7 +1324,7 @@ impl TaskMetadata {
                     TranscriptRequest::Explain { number, request_id } => {
                         number > 0 && explanations.insert(request_id)
                     }
-                    TranscriptRequest::Classification { invocation } => {
+                    TranscriptRequest::Classification { invocation, .. } => {
                         record.step_id == "plan" && invocation > 0 && invocations.insert(invocation)
                     }
                 };

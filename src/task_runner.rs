@@ -1997,14 +1997,33 @@ fn record_harness_invocation_event(
                 let execution = metadata
                     .latest_step_execution("plan")
                     .context("missing Plan")?;
-                stream_capture.auxiliary_activity(
-                    store,
-                    execution,
-                    crate::artifacts::TranscriptRequest::Classification {
-                        invocation: invocation_index,
-                    },
-                    event,
-                )?;
+                let request = execution
+                    .transcripts
+                    .iter()
+                    .rev()
+                    .find_map(|transcript| match transcript.request {
+                        crate::artifacts::TranscriptRequest::Classification {
+                            invocation, ..
+                        } if invocation == invocation_index => Some(transcript.request),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        execution.transcripts.iter().rev().find_map(|transcript| {
+                            match transcript.request {
+                                crate::artifacts::TranscriptRequest::Classification { .. }
+                                    if transcript.status
+                                        == crate::artifacts::TranscriptStatus::Running =>
+                                {
+                                    Some(transcript.request)
+                                }
+                                _ => None,
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        crate::artifacts::TranscriptRequest::classification(invocation_index)
+                    });
+                stream_capture.auxiliary_activity(store, execution, request, event)?;
                 return Ok(());
             }
             HarnessStreamEvent::Stdout { .. } | HarnessStreamEvent::Stderr { .. } => return Ok(()),
@@ -17746,13 +17765,10 @@ mod tests {
         assert!(plan.total_elapsed_ms(OffsetDateTime::now_utc()) < 3_600_000);
         assert_eq!(plan.started_at, Some(execution.started_at));
         assert_eq!(plan.completed_at, execution.completed_at);
-        let source = fs::read_to_string(
-            store
-                .root()
-                .join(&execution.execution_dir)
-                .join("classification-transcript.md"),
-        )
-        .unwrap();
+        let execution_root = store.root().join(&execution.execution_dir);
+        assert!(execution_root.join("classification.md").is_file());
+        assert!(!execution_root.join("classification-transcript.md").exists());
+        let source = fs::read_to_string(execution_root.join("classification.md")).unwrap();
         let text = decoded_transcript_text(&source);
         assert!(text.contains("Classify plan.md"));
         assert_eq!(text.matches("Preserving the plan").count(), 1);
@@ -17869,9 +17885,7 @@ mod tests {
                 assert_eq!(execution.transcripts.len(), 1);
                 assert_eq!(
                     execution.transcripts[0].request,
-                    crate::artifacts::TranscriptRequest::Classification {
-                        invocation: triple[1].invocation_index
-                    }
+                    crate::artifacts::TranscriptRequest::classification(triple[1].invocation_index)
                 );
                 assert_eq!(
                     execution.transcripts[0].status,
@@ -18352,13 +18366,10 @@ mod tests {
             crate::artifacts::TranscriptStatus::Failed
         );
         assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 3);
-        let source = fs::read_to_string(
-            store
-                .root()
-                .join(&execution.execution_dir)
-                .join("classification-transcript.md"),
-        )
-        .unwrap();
+        let execution_root = store.root().join(&execution.execution_dir);
+        assert!(execution_root.join("classification.md").is_file());
+        assert!(!execution_root.join("classification-transcript.md").exists());
+        let source = fs::read_to_string(execution_root.join("classification.md")).unwrap();
         let text = decoded_transcript_text(&source);
         assert!(
             text.contains("Classification attempt 1 rejected: reason must contain two or three complete sentences.")
@@ -18422,6 +18433,139 @@ mod tests {
             crate::artifacts::TranscriptStatus::Completed
         );
         assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_running_classification_resumes_with_streamed_repair_and_original_filename() {
+        use crate::artifacts::{
+            AuxiliaryTranscript, ClassificationFilename, TranscriptRequest, TranscriptStatus,
+        };
+
+        fn emit_semantic(request: &HarnessRequest, text: &str) {
+            request
+                .execution
+                .output
+                .event_sender
+                .as_ref()
+                .expect("event sender")
+                .send(HarnessStreamEvent::SemanticTranscript {
+                    step_id: request.step_id.clone(),
+                    event: TranscriptEvent::agent(format!("{text}\n")),
+                })
+                .expect("semantic event receiver");
+        }
+
+        let (_temp, target) = temp_git_repo();
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![scripted_action(|_| {
+                    Ok(scripted_markdown_response("Legacy plan body"))
+                })],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    scripted_action(|request| {
+                        emit_semantic(&request, "streamed legacy attempt one");
+                        Ok(scripted_invalid_json_response("not json"))
+                    }),
+                    scripted_action(|request| {
+                        emit_semantic(&request, "streamed legacy attempt two");
+                        scripted_json_response(json!({
+                            "difficulty": "low",
+                            "reason": "Legacy plan is local. Verify the file directly."
+                        }))
+                    }),
+                ],
+            ),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, adapter.clone());
+        let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters)
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::with_checks([
+                unknown_rate_limit(HarnessKind::Codex),
+                unknown_rate_limit(HarnessKind::Codex),
+                reached_rate_limit(HarnessKind::Codex),
+            ])));
+
+        let task = runner
+            .start(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Stopped);
+        assert_eq!(adapter.calls(), ["plan"]);
+        let store = ArtifactStore::open(&target, task.task_id).unwrap();
+        let mut stopped = store.read_metadata().unwrap();
+        assert_eq!(
+            stopped.step_executions[0].difficulty,
+            Some(crate::artifacts::PlanClassification::Pending)
+        );
+
+        let next_invocation = store
+            .read_harness_invocations("plan")
+            .unwrap()
+            .last()
+            .map(|audit| audit.invocation_index + 1)
+            .unwrap_or(1);
+        let legacy = TranscriptRequest::Classification {
+            invocation: next_invocation,
+            filename: ClassificationFilename::LegacyTranscript,
+        };
+        let execution = stopped.latest_step_execution("plan").unwrap().clone();
+        store
+            .append_auxiliary_event(
+                &execution,
+                legacy,
+                &TranscriptEvent::agent("Existing legacy activity\n"),
+            )
+            .unwrap();
+        stopped
+            .step_executions
+            .iter_mut()
+            .find(|candidate| candidate.sequence == execution.sequence)
+            .unwrap()
+            .transcripts
+            .push(AuxiliaryTranscript {
+                request: legacy,
+                status: TranscriptStatus::Running,
+            });
+        store.replace_metadata(&stopped).unwrap();
+
+        let resumed = runner.resume(&target, task.task_id).await.unwrap();
+        assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+        let metadata = store.read_metadata().unwrap();
+        let execution = metadata.latest_step_execution("plan").unwrap();
+        assert_eq!(execution.transcripts.len(), 1);
+        assert_eq!(execution.transcripts[0].request, legacy);
+        assert_eq!(execution.transcripts[0].status, TranscriptStatus::Completed);
+        assert!(matches!(
+            execution.difficulty,
+            Some(crate::artifacts::PlanClassification::Classified { .. })
+        ));
+        let execution_root = store.root().join(&execution.execution_dir);
+        assert!(!execution_root.join("classification.md").exists());
+        let source =
+            fs::read_to_string(execution_root.join("classification-transcript.md")).unwrap();
+        let text = decoded_transcript_text(&source);
+        for expected in [
+            "Existing legacy activity",
+            "streamed legacy attempt one",
+            "streamed legacy attempt two",
+            "Classification repair attempt",
+            "Classification attempt 1 rejected: non-JSON output.",
+            "Low difficulty",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        assert_eq!(
+            adapter.calls(),
+            ["plan", "plan_difficulty", "plan_difficulty"]
+        );
     }
 
     #[tokio::test]
@@ -18509,21 +18653,16 @@ mod tests {
         assert_eq!(execution.transcripts.len(), 1);
         assert_eq!(
             execution.transcripts[0].request,
-            crate::artifacts::TranscriptRequest::Classification {
-                invocation: audits[1].invocation_index
-            }
+            crate::artifacts::TranscriptRequest::classification(audits[1].invocation_index)
         );
         assert_eq!(
             execution.transcripts[0].status,
             crate::artifacts::TranscriptStatus::Completed
         );
-        let source = fs::read_to_string(
-            store
-                .root()
-                .join(&execution.execution_dir)
-                .join("classification-transcript.md"),
-        )
-        .unwrap();
+        let execution_root = store.root().join(&execution.execution_dir);
+        assert!(execution_root.join("classification.md").is_file());
+        assert!(!execution_root.join("classification-transcript.md").exists());
+        let source = fs::read_to_string(execution_root.join("classification.md")).unwrap();
         let text = decoded_transcript_text(&source);
         assert!(text.contains(
             "Classification attempt 1 rejected: reason must contain two or three complete sentences."
@@ -18591,13 +18730,10 @@ mod tests {
                 }
             );
             assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 3);
-            let source = fs::read_to_string(
-                store
-                    .root()
-                    .join(&execution.execution_dir)
-                    .join("classification-transcript.md"),
-            )
-            .unwrap();
+            let execution_root = store.root().join(&execution.execution_dir);
+            assert!(execution_root.join("classification.md").is_file());
+            assert!(!execution_root.join("classification-transcript.md").exists());
+            let source = fs::read_to_string(execution_root.join("classification.md")).unwrap();
             let text = decoded_transcript_text(&source);
             assert!(text.contains("Classification attempt 1 rejected"));
             assert!(text.contains(if timed_out {
@@ -18698,13 +18834,12 @@ mod tests {
         assert!(repair_prompt.len() < rejected.len());
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
-        let source = fs::read_to_string(
-            store
-                .root()
-                .join(&metadata.step_executions[0].execution_dir)
-                .join("classification-transcript.md"),
-        )
-        .unwrap();
+        let execution_root = store
+            .root()
+            .join(&metadata.step_executions[0].execution_dir);
+        assert!(execution_root.join("classification.md").is_file());
+        assert!(!execution_root.join("classification-transcript.md").exists());
+        let source = fs::read_to_string(execution_root.join("classification.md")).unwrap();
         let text = decoded_transcript_text(&source);
         assert!(text.contains("API_KEY=[REDACTED]"));
         assert!(!text.contains("tail-secret-value"));

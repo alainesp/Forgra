@@ -4616,7 +4616,7 @@ fn set_task_output_content_scroll_for_kind(kind: &mut MainTabKind, scroll: usize
 pub(super) fn artifact_name_is_transcript(value: &str) -> bool {
     let normalized = value.replace('\\', "/").to_ascii_lowercase();
     let name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
-    name == "transcript.md" || name.ends_with("-transcript.md")
+    name == "transcript.md" || name == "classification.md" || name.ends_with("-transcript.md")
 }
 
 pub(super) fn task_step_executor_label(

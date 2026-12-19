@@ -167,9 +167,15 @@ impl Session {
         let Some((id, label)) = self.current_choice("model") else {
             return true;
         };
-        ![id, label, model_choice(id, label).0]
+        let base = model_choice(id, label).0;
+        let same = [id, label, base]
             .iter()
             .any(|value| model.eq_ignore_ascii_case(value))
+            || (self.provider() == Provider::Antigravity
+                && [id, label, base].iter().any(|value| {
+                    crate::harness_catalog::antigravity::same_model_family(model, value)
+                }));
+        !same
     }
 
     pub(crate) fn select_option_entries(&self, category: &str) -> Option<Vec<(String, String)>> {
@@ -354,9 +360,7 @@ impl Session {
             .iter()
             .filter_map(|(label, id)| {
                 let (model, level) = model_choice(id, label);
-                (model.eq_ignore_ascii_case(name)
-                    || (is_antigravity_default_model(name) && is_antigravity_default_model(id)))
-                .then_some((id, level))
+                model.eq_ignore_ascii_case(name).then_some((id, level))
             })
             .collect();
         let Some(&(first_id, _)) = matching.first() else {

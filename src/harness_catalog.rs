@@ -38,7 +38,7 @@ const OPENCODE_DISCOVERY_ATTEMPTS: usize = 3;
 const OPENCODE_DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.3-astra";
 const CODEX_GIT_FALLBACK_MODEL: &str = "gpt-6.2-sol";
-pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini 4 Neon";
+pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini Neon";
 pub(crate) const ANTIGRAVITY_DEFAULT_EFFORT: &str = "High";
 
 #[derive(Debug, thiserror::Error)]
@@ -50,8 +50,7 @@ pub(crate) struct UnsupportedImageInput {
 }
 
 pub(crate) fn is_antigravity_default_model(value: &str) -> bool {
-    value.eq_ignore_ascii_case(ANTIGRAVITY_DEFAULT_MODEL)
-        || value.eq_ignore_ascii_case("gemini-4-neon")
+    antigravity::is_default_model(value)
 }
 pub const DEFAULT_REASONING_EFFORT: &str = "medium";
 pub const GIT_CONFLICT_REASONING_EFFORT: &str = "xhigh";
@@ -64,14 +63,26 @@ const ANTIGRAVITY_FALLBACK_MODELS: &[FallbackHarnessModelInfo] = &[
         default_effort: Some(ANTIGRAVITY_DEFAULT_EFFORT),
     },
     FallbackHarnessModelInfo {
-        value: "Gemini 4 Carbon",
+        value: "Gemini Carbon",
         efforts: &["Low", "Medium", "High"],
         is_default: false,
         default_effort: None,
     },
     FallbackHarnessModelInfo {
-        value: "Gemini 4 Hydrogen",
+        value: "Gemini Helium",
         efforts: &["Low", "Medium", "High", "XHigh"],
+        is_default: false,
+        default_effort: None,
+    },
+    FallbackHarnessModelInfo {
+        value: "Gemini Hydrogen",
+        efforts: &["Low", "Medium", "High", "XHigh"],
+        is_default: false,
+        default_effort: None,
+    },
+    FallbackHarnessModelInfo {
+        value: "Gemini Argon",
+        efforts: &["Low", "Medium", "High"],
         is_default: false,
         default_effort: None,
     },
@@ -187,13 +198,19 @@ impl HarnessCatalog {
         {
             return;
         }
-        if let Some(neon) =
-            self.model_for_harness(HarnessKind::Antigravity, ANTIGRAVITY_DEFAULT_MODEL)
-        {
-            *model = Some(neon.value);
-            if effort.is_none() {
-                *effort = neon.default_effort;
-            }
+        let entry = self.harness(HarnessKind::Antigravity);
+        let Some(neon_name) = antigravity::resolve_offered_name(
+            ANTIGRAVITY_DEFAULT_MODEL,
+            entry.models.iter().map(|model| model.value.as_str()),
+        ) else {
+            return;
+        };
+        let Some(neon) = entry.models.iter().find(|model| model.value == neon_name) else {
+            return;
+        };
+        *model = Some(neon.value.clone());
+        if effort.is_none() {
+            *effort = neon.default_effort.clone();
         }
     }
 
@@ -252,6 +269,14 @@ impl HarnessCatalog {
     ) -> Option<String> {
         let harness = harness.real_kind();
         let models = self.models_for_harness(harness);
+        if harness == HarnessKind::Antigravity
+            && let Some(name) = antigravity::resolve_offered_name(
+                ANTIGRAVITY_DEFAULT_MODEL,
+                models.iter().map(|model| model.value.as_str()),
+            )
+        {
+            return Some(name.to_owned());
+        }
         let preferred = codex_fallback_models(role)[0];
         models
             .iter()
@@ -1664,7 +1689,7 @@ mod tests {
             catalog
                 .models
                 .iter()
-                .all(|model| !model.value.contains("Argon"))
+                .all(|model| model.value != "Orchestrator (Argon)")
         );
     }
 
@@ -1697,23 +1722,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (
-                    "Gemini 4 Neon",
+                    "Gemini Neon",
                     vec!["Low", "Medium", "High", "XHigh"],
                     true,
                     Some("High")
                 ),
+                ("Gemini Carbon", vec!["Low", "Medium", "High"], false, None),
                 (
-                    "Gemini 4 Carbon",
-                    vec!["Low", "Medium", "High"],
-                    false,
-                    None
-                ),
-                (
-                    "Gemini 4 Hydrogen",
+                    "Gemini Helium",
                     vec!["Low", "Medium", "High", "XHigh"],
                     false,
                     None
                 ),
+                (
+                    "Gemini Hydrogen",
+                    vec!["Low", "Medium", "High", "XHigh"],
+                    false,
+                    None
+                ),
+                ("Gemini Argon", vec!["Low", "Medium", "High"], false, None),
                 ("Orchestrator (Neon)", vec![], false, None),
                 ("Orchestrator (Carbon)", vec![], false, None),
                 (
@@ -1733,7 +1760,7 @@ mod tests {
         let catalog = HarnessCatalog::with_static_fallbacks();
         assert_eq!(
             catalog.default_model_for_harness(HarnessKind::Antigravity, None),
-            Some("Gemini 4 Neon".to_owned())
+            Some("Gemini Neon".to_owned())
         );
     }
 
@@ -2270,6 +2297,227 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_parses_renamed_models_and_gemini_helium() {
+        let entry = parse_antigravity_models(
+            "\
+gemini-4-neon-low\tGemini Neon (Low)
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-carbon-low\tGemini Carbon (Low)
+gemini-4-carbon-high\tGemini Carbon (High)
+gemini-helium-low\tGemini Helium (Low)
+gemini-helium-high\tGemini Helium (High)
+gemini-helium-xhigh\tGemini Helium (XHigh)
+gemini-4-hydrogen-low\tGemini Hydrogen (Low)
+gemini-4-hydrogen-high\tGemini Hydrogen (High)
+gemini-4-argon-low\tGemini Argon (Low)
+gemini-4-argon-high\tGemini Argon (High)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+        )
+        .unwrap();
+        assert_eq!(
+            entry
+                .models
+                .iter()
+                .map(|model| (
+                    model.value.as_str(),
+                    model.efforts.iter().map(String::as_str).collect::<Vec<_>>(),
+                    model.is_default,
+                    model.default_effort.as_deref(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("Gemini Neon", vec!["Low", "High"], true, Some("High")),
+                ("Gemini Carbon", vec!["Low", "High"], false, None),
+                ("Gemini Helium", vec!["Low", "High", "XHigh"], false, None),
+                ("Gemini Hydrogen", vec!["Low", "High"], false, None),
+                ("Gemini Argon", vec!["Low", "High"], false, None),
+                ("Orchestrator (Neon)", vec![], false, None),
+            ]
+        );
+        assert_eq!(
+            entry
+                .antigravity_model_labels
+                .get("gemini-helium-xhigh")
+                .map(String::as_str),
+            Some("Gemini Helium (XHigh)")
+        );
+        assert_eq!(
+            split_antigravity_model_effort("gemini-helium-high\tGemini Helium (High)"),
+            Some(("Gemini Helium".into(), "High".into()))
+        );
+        for value in [
+            "Gemini Neon",
+            "Gemini 4 Neon",
+            "gemini-4-neon",
+            "gemini-4-neon-high",
+        ] {
+            assert!(is_antigravity_default_model(value), "{value}");
+        }
+        for value in [
+            "Gemini Helium",
+            "gemini-helium",
+            "Gemini Hydrogen",
+            "Gemini 4 Hydrogen",
+            "Orchestrator (Neon)",
+            "Orchestrator (Carbon)",
+        ] {
+            assert!(!is_antigravity_default_model(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn antigravity_alias_resolution_handles_rollout_states_and_distinct_models() {
+        use antigravity::resolve_offered_name;
+        let new_only = ["Opaque", "Gemini Neon"];
+        assert_eq!(
+            resolve_offered_name("Gemini 4 Neon", new_only),
+            Some("Gemini Neon")
+        );
+        assert_eq!(
+            resolve_offered_name("gemini-4-neon", new_only),
+            Some("Gemini Neon")
+        );
+        assert_eq!(resolve_offered_name("Gemini Carbon", new_only), None);
+        assert_eq!(resolve_offered_name("Custom", new_only), None);
+        let legacy_only = ["Gemini 4 Neon", "Other"];
+        assert_eq!(
+            resolve_offered_name("Gemini Neon", legacy_only),
+            Some("Gemini 4 Neon")
+        );
+        assert_eq!(
+            resolve_offered_name("gemini-4-neon", legacy_only),
+            Some("Gemini 4 Neon")
+        );
+        let both = ["Gemini 4 Neon", "Gemini Neon"];
+        assert_eq!(
+            resolve_offered_name("Gemini 4 Neon", both),
+            Some("Gemini Neon")
+        );
+        assert_eq!(
+            resolve_offered_name("gemini-4-neon", both),
+            Some("Gemini Neon")
+        );
+        let others = ["Gemini Helium", "Orchestrator (Neon)", "Custom"];
+        assert_eq!(resolve_offered_name("Gemini 4 Hydrogen", others), None);
+        assert_eq!(resolve_offered_name("Gemini Hydrogen", others), None);
+        assert_eq!(
+            resolve_offered_name("Gemini Helium", others),
+            Some("Gemini Helium")
+        );
+        assert_eq!(resolve_offered_name("Gemini 4 Helium", others), None);
+        assert_eq!(
+            resolve_offered_name("Orchestrator (Neon)", others),
+            Some("Orchestrator (Neon)")
+        );
+        assert_eq!(resolve_offered_name("Custom", others), Some("Custom"));
+    }
+
+    #[test]
+    fn antigravity_cached_selection_and_preview_resolve_renames_without_guessing() {
+        let catalog = HarnessCatalog::with_static_fallbacks();
+        let entry = catalog.harness(HarnessKind::Antigravity);
+        assert_eq!(
+            entry.antigravity_selection(Some("Gemini 4 Neon"), Some("high")),
+            (Some("Gemini Neon".into()), Some("High".into()))
+        );
+        assert_eq!(
+            entry.antigravity_selection(Some("gemini-4-neon-xhigh\tGemini 4 Neon"), None),
+            (Some("Gemini Neon".into()), Some("XHigh".into()))
+        );
+        assert_eq!(
+            entry.antigravity_selection(Some("Gemini 4 Hydrogen"), None),
+            (Some("Gemini Hydrogen".into()), None)
+        );
+        let mut model = Some("Gemini 4 Neon".to_owned());
+        let mut effort = None;
+        catalog.preview_antigravity_selection(&mut model, &mut effort);
+        assert_eq!(model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(effort.as_deref(), Some("High"));
+        assert_eq!(
+            entry.select_antigravity_model(Some("Gemini 4 Neon"), None, "Gemini Neon"),
+            (Some("Gemini Neon".into()), None)
+        );
+        assert_eq!(
+            entry.select_antigravity_model(Some("Gemini 4 Neon"), Some("Medium"), "Gemini Neon"),
+            (Some("Gemini Neon".into()), Some("Medium".into()))
+        );
+        assert_eq!(
+            entry.select_antigravity_model(Some("Gemini Neon"), None, "Gemini Helium"),
+            (Some("Gemini Helium".into()), Some("XHigh".into()))
+        );
+
+        let legacy = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Antigravity,
+                parse_antigravity_models("gemini-4-neon-high\tGemini 4 Neon (High)").unwrap(),
+            )]),
+        };
+        let mut model = None;
+        let mut effort = None;
+        legacy.preview_antigravity_selection(&mut model, &mut effort);
+        assert_eq!(model.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(effort.as_deref(), Some("High"));
+        assert_eq!(
+            legacy
+                .harness(HarnessKind::Antigravity)
+                .antigravity_selection(Some("Gemini Neon"), None),
+            (Some("Gemini 4 Neon".into()), None)
+        );
+
+        let both = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Antigravity,
+                parse_antigravity_models(
+                    "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)",
+                )
+                .unwrap(),
+            )]),
+        };
+        let mut model = Some("Gemini 4 Neon".to_owned());
+        let mut effort = None;
+        both.preview_antigravity_selection(&mut model, &mut effort);
+        assert_eq!(model.as_deref(), Some("Gemini Neon"));
+
+        let unavailable = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Antigravity,
+                parse_antigravity_models("gemini-helium-high\tGemini Helium (High)").unwrap(),
+            )]),
+        };
+        let entry = unavailable.harness(HarnessKind::Antigravity);
+        assert_eq!(
+            entry.antigravity_selection(Some("Gemini 4 Hydrogen"), None),
+            (Some("Gemini 4 Hydrogen".into()), None)
+        );
+        assert_eq!(
+            entry.antigravity_selection(Some("Gemini 4 Neon"), None),
+            (Some("Gemini 4 Neon".into()), None)
+        );
+        let mut model = Some("Gemini 1 Custom".to_owned());
+        let mut effort = Some("High".to_owned());
+        unavailable.preview_antigravity_selection(&mut model, &mut effort);
+        assert_eq!(model.as_deref(), Some("Gemini 1 Custom"));
+        assert_eq!(effort.as_deref(), Some("High"));
+    }
+
+    #[test]
+    fn antigravity_default_model_prefers_canonical_name_during_rollout() {
+        let catalog = HarnessCatalog {
+            harnesses: BTreeMap::from([(
+                HarnessKind::Antigravity,
+                parse_antigravity_models(
+                    "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)",
+                )
+                .unwrap(),
+            )]),
+        };
+        assert_eq!(
+            catalog.default_model_for_harness(HarnessKind::Antigravity, None),
+            Some("Gemini Neon".to_owned())
+        );
+    }
+
+    #[test]
     fn rejects_unknown_catalog_fields() {
         assert!(
             serde_json::from_str::<HarnessCatalog>(
@@ -2367,7 +2615,7 @@ mod tests {
         assert!(warning.unwrap().contains("TUI model catalog ignored"));
         assert_eq!(
             invalid.default_model_for_harness(HarnessKind::Antigravity, None),
-            Some("Gemini 4 Neon".to_owned())
+            Some("Gemini Neon".to_owned())
         );
 
         fs::remove_file(&path).unwrap();
@@ -2427,7 +2675,7 @@ mod tests {
         assert!(loaded.models_for_harness(HarnessKind::Codex).is_empty());
         assert_eq!(
             loaded.models_for_harness(HarnessKind::Antigravity)[0].value,
-            "Gemini 4 Neon"
+            "Gemini Neon"
         );
     }
 

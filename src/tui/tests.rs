@@ -12299,7 +12299,7 @@ fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
     };
     assert_eq!(
         draft.recommendation().unwrap().model.as_deref(),
-        Some("Gemini 4 Argon")
+        Some("Gemini Argon")
     );
     assert!(
         super::model_execution::repair_preview(&draft)
@@ -40880,9 +40880,11 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
             .collect::<Vec<_>>(),
         [
             "",
-            "Gemini 4 Neon",
-            "Gemini 4 Carbon",
-            "Gemini 4 Hydrogen",
+            "Gemini Neon",
+            "Gemini Carbon",
+            "Gemini Helium",
+            "Gemini Hydrogen",
+            "Gemini Argon",
             "Orchestrator (Neon)",
             "Orchestrator (Carbon)",
             "Claude Opus 5.5",
@@ -54184,7 +54186,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     let model_entries = app.workflow_model_entries_for_step(&workflow_id, step);
     let model_index = model_entries
         .iter()
-        .position(|entry| entry.value == "Gemini 4 Carbon")
+        .position(|entry| entry.value == "Gemini Carbon")
         .unwrap();
     assert_eq!(model_entries[model_index].label, "(built-in) Carbon");
     app.fresh_catalogs.push(HarnessKind::Antigravity);
@@ -54214,7 +54216,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
             .get(&workflow_id)
             .and_then(|steps| steps.get("plan"))
             .and_then(|override_config| override_config.model.as_deref()),
-        Some("Gemini 4 Carbon")
+        Some("Gemini Carbon")
     );
     let buffer = render_to_buffer(&mut app, 260, 30);
     let model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
@@ -55260,7 +55262,7 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
     app.set_role_profile(HarnessRole::ImplementMedium, profile);
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("Gemini 4 Neon"));
+    assert_eq!(options.model.as_deref(), Some("Gemini Neon"));
     assert_eq!(options.effort.as_deref(), Some("High"));
     let profile = app
         .workflow_preview_profiles(&workflow)

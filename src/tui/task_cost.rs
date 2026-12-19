@@ -2791,6 +2791,46 @@ mod tests {
     }
 
     #[test]
+    fn google_renamed_labels_legacy_names_and_helium_effort_aliases_price_the_same() {
+        let usage = StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        };
+        for (model, expected) in [
+            ("Gemini Neon", 3.0),
+            ("Gemini 4 Neon", 3.0),
+            ("gemini-neon", 3.0),
+            ("gemini-4-neon", 3.0),
+            ("Gemini Neon (High)", 3.0),
+            ("Gemini Carbon", 4.0),
+            ("Gemini 4 Carbon", 4.0),
+            ("gemini-carbon", 4.0),
+            ("Gemini Hydrogen", 1.5),
+            ("Gemini 4 Hydrogen", 1.5),
+            ("gemini-hydrogen", 1.5),
+            ("Gemini Argon", 4.0),
+            ("Gemini 4 Argon", 4.0),
+            ("gemini-argon", 4.0),
+            ("Gemini Helium", 1.5),
+            ("gemini-helium", 1.5),
+            ("gemini-helium-high", 1.5),
+            ("Gemini Helium (High)", 1.5),
+        ] {
+            assert_cost(
+                estimate_usage_cost_usd(usage, Provider::Antigravity, model),
+                expected,
+            );
+        }
+        for model in ["Orchestrator (Neon)", "Orchestrator (Carbon)"] {
+            assert_eq!(
+                estimate_usage_cost_usd(usage, Provider::Antigravity, model),
+                None,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn google_catalog_exact_id_is_matched_before_effort_suffix_stripping() {
         let record = RequestUsageRecord {
             provider: Some("antigravity".into()),

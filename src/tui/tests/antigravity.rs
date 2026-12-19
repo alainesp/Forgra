@@ -3,8 +3,9 @@ use crate::artifacts::RequestUsageRecord;
 use crate::harness_catalog::{antigravity::OBSERVED_MODELS, parse_antigravity_models};
 use crate::tui::task_cost::{PricingPeriod, estimate_interactive_turn_cost};
 
-const NEON: &str = "Gemini 4 Neon";
-const ARGON: &str = "Gemini 4 Argon";
+const NEON: &str = "Gemini Neon";
+const ARGON: &str = "Gemini Argon";
+const LEGACY_NEON: &str = "Gemini 4 Neon";
 
 #[tokio::test]
 async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_reply() {
@@ -601,11 +602,12 @@ fn antigravity_model_switches_across_role_step_and_composer_pickers() {
         for (model, index, expected_name, expected_effort) in [
             (true, 1, NEON, None),
             (false, 1, NEON, Some("Low")),
-            (true, 2, ARGON, Some("Low")),
+            (true, 2, "Gemini Carbon", Some("Low")),
+            (true, 5, ARGON, Some("Low")),
             (true, 1, NEON, Some("Low")),
             (false, 4, NEON, Some("XHigh")),
-            (true, 2, ARGON, Some("High")),
-            (true, 4, "Orchestrator (Argon)", None),
+            (true, 5, ARGON, Some("High")),
+            (true, 7, "Orchestrator (Argon)", None),
         ] {
             picker.choose(&mut app, model, index);
             let options = picker.options(&app);
@@ -656,11 +658,11 @@ fn antigravity_reopens_legacy_role_step_and_composer_selections() {
     app.handle_composer_mouse_down(hit.area.x, hit.area.y);
     assert!(matches!(
         &app.composer.popover,
-        Some(ComposerPopover::WorkflowModel { value, selected_entry: Some(_), .. }) if value == NEON
+        Some(ComposerPopover::WorkflowModel { value, selected_entry: Some(_), .. }) if value == LEGACY_NEON
     ));
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let saved = app.workflow_node_override("ask", "ask").unwrap();
-    assert_eq!(saved.model.as_deref(), Some(NEON));
+    assert_eq!(saved.model.as_deref(), Some(LEGACY_NEON));
     assert_eq!(saved.effort.as_deref(), Some("Low"));
 }
 
@@ -903,6 +905,39 @@ fn antigravity_open_chat_switches_using_the_pending_models_efforts() {
     );
     Picker::Composer.choose(&mut app, true, 3);
     assert_eq!(app.focused_acp_session().unwrap().acp_edits.effort, None);
+}
+
+#[test]
+fn saved_task_antigravity_aliases_are_not_rewritten_by_loading_and_selection() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let mut audit = dashboard_harness_invocation_audit(
+        "ask",
+        1,
+        HarnessInvocationStatus::Completed,
+        "Gemini 4 Neon (High)",
+        StepUsageMetrics::default(),
+    );
+    audit.harness = HarnessKind::Antigravity;
+    audit.requested_model = Some("Gemini 4 Neon".into());
+    metadata.steps[0].harness = Some(HarnessKind::Antigravity);
+    metadata.steps[0].latest_harness_invocation = Some(StepHarnessInvocationSummary::from(&audit));
+    store.replace_metadata(&metadata).unwrap();
+    let path = task_metadata_path(&task_root(&root, id));
+    let before = fs::read(&path).unwrap();
+
+    let mut app = test_app(root);
+    app.refresh_tasks();
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
+    Picker::Composer.choose(&mut app, true, 1);
+    let options = app
+        .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
+    assert_eq!(options.model.as_deref(), Some(NEON));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(String::from_utf8(before).unwrap().contains("Gemini 4 Neon"));
 }
 
 #[test]

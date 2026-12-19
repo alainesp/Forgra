@@ -2667,6 +2667,42 @@ mod tests {
         assert!(profile.effort.is_none());
     }
 
+    #[test]
+    fn antigravity_legacy_aliases_preview_without_rewriting_saved_config() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let saved = r#"{
+            "harness_profiles": {
+                "legacy": { "harness": "antigravity", "model": "Gemini 4 Neon", "effort": "High" }
+            },
+            "roles": { "plan": "legacy" }
+        }"#;
+        fs::write(&path, saved).unwrap();
+
+        let (config, warning) = load_forgra_config(&root);
+        assert_eq!(warning, None);
+        let catalog = HarnessCatalog::with_static_fallbacks();
+        let saved_profile = profile_for_role(&config, HarnessRole::WorkflowPlan)
+            .unwrap()
+            .clone();
+        assert_eq!(saved_profile.model.as_deref(), Some("Gemini 4 Neon"));
+        let effective = effective_profile_for_role(&config, &catalog, HarnessRole::WorkflowPlan);
+        assert_eq!(effective.model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(effective.effort.as_deref(), Some("High"));
+        let preview = saved_profile.for_display(&catalog);
+        assert_eq!(preview.model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(preview.effort.as_deref(), Some("High"));
+        assert_eq!(fs::read_to_string(path).unwrap(), saved);
+        assert_eq!(
+            profile_for_role(&config, HarnessRole::WorkflowPlan)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("Gemini 4 Neon")
+        );
+    }
+
     fn assert_effective_role(
         config: &ForgraConfig,
         catalog: &HarnessCatalog,

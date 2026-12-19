@@ -1260,6 +1260,73 @@ mod tests {
     }
 
     #[test]
+    fn acp_antigravity_preferred_notices_follow_model_family_aliases() {
+        let mut request = extraction_request(".".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        request.execution.output.event_sender = Some(tx);
+        let mut host = WorkflowHost {
+            request: &request,
+            session: None,
+            prior: None,
+            clarification_sent: false,
+        };
+        let mut s = Session {
+            provider: Some(HarnessKind::Antigravity),
+            completed_compaction_ids: Default::default(),
+            last_session_usd: None,
+            opencode_context: None,
+            session_id: "s".into(),
+            cwd: ".".into(),
+            config: Value::Null,
+            commands: Value::Null,
+            images: None,
+            writable_agent: None,
+        };
+        let mut observe = |config| {
+            s.config = config;
+            host.session(&s).unwrap();
+            let HarnessStreamEvent::Selection { evidence, .. } = rx.try_recv().unwrap() else {
+                panic!("missing session evidence")
+            };
+            evidence
+        };
+        let unavailable = observe(json!([{
+            "category": "model", "currentValue": "helium-high",
+            "options": [{"value": "helium-high", "name": "Gemini Helium (High)"}]
+        }]));
+        assert_eq!(unavailable.model.as_deref(), Some("Gemini Helium"));
+        assert_eq!(
+            unavailable.fallback.as_deref(),
+            Some("Preferred model unavailable")
+        );
+        for (label, id, expected_fallback) in [
+            ("Gemini Neon (High)", "new-high", None),
+            ("Gemini 4 Neon (High)", "legacy-high", None),
+            (
+                "Gemini Neon (Low)",
+                "new-low",
+                Some("Preferred effort unavailable"),
+            ),
+            (
+                "Gemini 4 Neon (Low)",
+                "legacy-low",
+                Some("Preferred effort unavailable"),
+            ),
+            (
+                "Orchestrator (Neon)",
+                "orchestrator",
+                Some("Preferred model unavailable"),
+            ),
+        ] {
+            let observed = observe(json!([{
+                "category": "model", "currentValue": id,
+                "options": [{"value": id, "name": label}]
+            }]));
+            assert_eq!(observed.fallback.as_deref(), expected_fallback, "{label}");
+        }
+    }
+
+    #[test]
     fn acp_plan_role_respects_json_extraction_schema() {
         let (_temp, cwd) = crate::test_support::temp_utf8_dir();
         let request = extraction_request(cwd);

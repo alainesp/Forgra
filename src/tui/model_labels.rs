@@ -83,6 +83,9 @@ fn short_label(value: &str) -> Option<String> {
             };
             (label, rest)
         }
+        ("gemini", [family, rest @ ..]) if is_unversioned_gemini_family(family) => {
+            (title(family), rest)
+        }
         _ => return None,
     };
     while let [word, rest @ ..] = qualifiers {
@@ -142,6 +145,13 @@ fn is_name(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
 }
 
+fn is_unversioned_gemini_family(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "neon" | "carbon" | "helium" | "hydrogen" | "argon"
+    )
+}
+
 fn is_variant(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
@@ -172,7 +182,7 @@ fn title(word: &str) -> String {
         "xhigh" => return "XHigh".into(),
         "api" | "oss" | "gpt" | "ai" | "xl" => return word.to_ascii_uppercase(),
         "astra" | "sol" | "codex" | "law" | "sonnet" | "haiku" | "opus" | "neon" | "argon"
-        | "hydrogen" | "carbon" | "flash" | "live" => {}
+        | "hydrogen" | "carbon" | "helium" | "flash" | "live" => {}
         _ if !is_variant(word) && word != lower => return word.to_owned(),
         _ => {}
     }
@@ -215,6 +225,13 @@ mod tests {
             ("Claude Sonnet 5.5", "Sonnet 5.5"),
             ("claude-opus-4-6", "Opus 4.6"),
             ("Gemini 4 Neon", "Neon"),
+            ("Gemini Neon", "Neon"),
+            ("Gemini Carbon", "Carbon"),
+            ("Gemini Helium", "Helium"),
+            ("Gemini Helium (High)", "Helium (High)"),
+            ("Gemini Hydrogen", "Hydrogen"),
+            ("Gemini Argon", "Argon"),
+            ("gemini-helium-high", "Helium High"),
             ("Gemini 3.5 Flash", "Flash 3.5"),
             ("gemini-3.5-flash-lite", "Flash 3.5 Lite"),
             ("Gemini 3.1 Pro Preview", "Pro 3.1 Preview"),
@@ -291,6 +308,7 @@ mod tests {
             "gpt-6..1",
             "claude-test",
             "gemini-pro-orchestrator-neon",
+            "Gemini Unknown",
             "vendor/gpt-5.5",
             "my-gpt-5",
             "界界",
@@ -312,6 +330,10 @@ mod tests {
                 "5.5"
             ]),
             ["Gemini 4 Neon", "gemini-4-neon", "5", "5", "gpt-5.5", "5.5"]
+        );
+        assert_eq!(
+            model_labels(["Gemini Neon", "Gemini 4 Neon", "gemini-4-neon"]),
+            ["Gemini Neon", "Gemini 4 Neon", "gemini-4-neon"]
         );
         assert_eq!(
             model_labels([

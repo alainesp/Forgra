@@ -1,6 +1,6 @@
 # Text inference pricing audit
 
-**December 15, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026**.
+**December 19, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026** and the Gemini Helium and renamed-label pricing verification on **December 18–19, 2026**.
 
 Rates are USD per million text tokens. Pairs give input/output. [Forgra’s estimator](../src/tui/task_cost.rs) uses bundled rates effective **when the estimate is displayed**, so even an old task can change price or become unpriced. It uses the observed provider, model, service tier, request input size and cache categories where available. Missing request boundaries imply short context. Missing or automatic OpenAI tiers use Standard with an uncertainty marker. Unknown tiers can leave a request unpriced.
 
@@ -38,7 +38,7 @@ The [Claude lifecycle table](https://platform.claude.com/docs/en/about-claude/mo
 
 ## Google Gemini Developer API
 
-The [bundled Google table](../src/tui/task_cost/google.rs) covers 25 identifiers including redirects, with model-specific Standard, Batch, Flex, Priority, Contributor and free rates. [Google pricing](https://aistudio.google.com/docs/pricing) checked December 15 confirms Gemini 4 Neon, Forgra’s preferred Antigravity model when advertised, at $3/$15 Standard with $0.15 cached reads. Carbon and Argon use $4/$20. Gemini 3.1 Pro Preview changes bands above 200,000 input tokens.
+The [bundled Google table](../src/tui/task_cost/google.rs) covers 30 identifiers including redirects, with model-specific Standard, Batch, Flex, Priority, Contributor and free rates. [Google pricing](https://aistudio.google.com/docs/pricing) checked December 18–19 confirms Gemini Neon (listed as Gemini 4 Neon in the API table), Forgra’s preferred Antigravity model when advertised, at $3/$15 Standard with $0.15 cached reads. Carbon and Argon use $4/$20. Gemini Helium uses Google’s Developer API text rates: Standard $1.50/$7.50 with $0.075 cached reads; Batch and Flex $0.75/$3.75 with $0.0375 cached reads; Priority $2.70/$13.50 with $0.135 cached reads; and Free at $0. Gemini Helium is distinct from Gemini Hydrogen, which keeps its existing rates and Contributor eligibility; Forgra does not copy Hydrogen’s Contributor tier to Helium or infer Gemini 4 IDs from arbitrary unversioned names. Explicit aliases map the renamed labels `gemini-neon`, `gemini-carbon`, `gemini-hydrogen` and `gemini-argon` to their Gemini 4 IDs while preserving historical rates. Gemini 3.1 Pro Preview changes bands above 200,000 input tokens.
 
 [Google’s lifecycle notices](https://aistudio.google.com/docs/deprecations) confirm Flash 3.5 routes to 3.6 and Flash 3.7 to 3.8. Since December 1, 2026, 2.5 Pro routes to 3.8 Flash and 2.5 Flash to 3.5 Flash-Lite. The redirect supersedes the old 2.5 Pro long-context band.
 

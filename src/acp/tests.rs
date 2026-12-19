@@ -2558,6 +2558,200 @@ fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
     }
 }
 
+#[test]
+fn antigravity_saved_neon_aliases_resolve_across_rollout_states() {
+    let session = |options: Value| Session {
+        provider: Some(crate::workflows::types::HarnessKind::Antigravity),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        opencode_context: None,
+        session_id: "s".into(),
+        cwd: ".".into(),
+        images: None,
+        commands: Value::Null,
+        writable_agent: None,
+        config: json!([{"id": "model", "currentValue": "other", "options": options}]),
+    };
+
+    let new_only = session(json!([
+        {"value": "opaque-high", "name": "Gemini Neon (High)"},
+        {"value": "opaque-low", "name": "Gemini Neon (Low)"},
+        {"value": "helium-high", "name": "Gemini Helium (High)"}
+    ]));
+    for requested in ["Gemini 4 Neon", "gemini-4-neon", "Gemini Neon"] {
+        assert_eq!(
+            new_only
+                .provider_model_selection(Some(requested), None, true)
+                .unwrap(),
+            (Some("opaque-high".into()), None),
+            "{requested}"
+        );
+    }
+    assert_eq!(
+        new_only
+            .provider_model_selection(Some("Gemini 4 Neon"), Some("Low"), true)
+            .unwrap(),
+        (Some("opaque-low".into()), None)
+    );
+
+    let legacy_only = session(json!([
+        {"value": "legacy-high", "name": "Gemini 4 Neon (High)"},
+        {"value": "legacy-low", "name": "Gemini 4 Neon (Low)"}
+    ]));
+    for requested in ["Gemini Neon", "Gemini 4 Neon", "gemini-4-neon"] {
+        assert_eq!(
+            legacy_only
+                .provider_model_selection(Some(requested), None, true)
+                .unwrap(),
+            (Some("legacy-high".into()), None),
+            "{requested}"
+        );
+    }
+    assert_eq!(
+        legacy_only
+            .provider_model_selection(Some("Gemini Neon"), Some("Low"), true)
+            .unwrap(),
+        (Some("legacy-low".into()), None)
+    );
+
+    let both = session(json!([
+        {"value": "legacy-high", "name": "Gemini 4 Neon (High)"},
+        {"value": "legacy-low", "name": "Gemini 4 Neon (Low)"},
+        {"value": "new-high", "name": "Gemini Neon (High)"},
+        {"value": "new-low", "name": "Gemini Neon (Low)"}
+    ]));
+    assert_eq!(
+        both.provider_model_selection(Some("Gemini 4 Neon"), None, true)
+            .unwrap(),
+        (Some("new-high".into()), None)
+    );
+    assert_eq!(
+        both.provider_model_selection(Some("Gemini 4 Neon"), Some("Low"), true)
+            .unwrap(),
+        (Some("new-low".into()), None)
+    );
+
+    let both_with_family_ids = session(json!([
+        {"value": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+        {"value": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+        {"value": "new-high", "name": "Gemini Neon (High)"},
+        {"value": "new-low", "name": "Gemini Neon (Low)"}
+    ]));
+    assert_eq!(
+        both_with_family_ids
+            .provider_model_selection(Some("Gemini Neon"), None, true)
+            .unwrap(),
+        (Some("new-high".into()), None)
+    );
+    assert_eq!(
+        both_with_family_ids
+            .provider_model_selection(Some("Gemini 4 Neon"), Some("Low"), true)
+            .unwrap(),
+        (Some("new-low".into()), None)
+    );
+
+    let neither = session(json!([
+        {"value": "helium-high", "name": "Gemini Helium (High)"},
+        {"value": "custom", "name": "Custom Model"}
+    ]));
+    assert_eq!(
+        neither
+            .provider_model_selection(Some("Gemini 4 Neon"), None, true)
+            .unwrap(),
+        (Some("Gemini 4 Neon".into()), None)
+    );
+    assert_eq!(
+        neither
+            .provider_model_selection(Some("gemini-4-neon"), None, true)
+            .unwrap(),
+        (Some("gemini-4-neon".into()), None)
+    );
+    assert_eq!(
+        neither
+            .provider_model_selection(Some("Gemini 4 Hydrogen"), None, true)
+            .unwrap(),
+        (Some("Gemini 4 Hydrogen".into()), None)
+    );
+}
+
+#[test]
+fn antigravity_changes_model_treats_family_aliases_as_unchanged() {
+    let session = |current: &str, label: &str| Session {
+        provider: Some(crate::workflows::types::HarnessKind::Antigravity),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        opencode_context: None,
+        session_id: "s".into(),
+        cwd: ".".into(),
+        images: None,
+        commands: Value::Null,
+        writable_agent: None,
+        config: json!([{"id": "model", "currentValue": current, "options": [
+            {"value": current, "name": label}
+        ]}]),
+    };
+    let canonical = session("neon-high", "Gemini Neon (High)");
+    for requested in [
+        "Gemini Neon",
+        "Gemini 4 Neon",
+        "gemini-4-neon",
+        "gemini-4-neon-high",
+        "neon-high",
+        "Gemini Neon (High)",
+    ] {
+        assert!(!canonical.changes_model(Some(requested)), "{requested}");
+    }
+    for requested in [
+        "Gemini Helium",
+        "Gemini Hydrogen",
+        "Orchestrator (Neon)",
+        "Custom",
+    ] {
+        assert!(canonical.changes_model(Some(requested)), "{requested}");
+    }
+    let legacy = session("gemini-4-neon-high", "Gemini 4 Neon (High)");
+    assert!(!legacy.changes_model(Some("Gemini Neon")));
+    assert!(!legacy.changes_model(Some("gemini-4-neon")));
+    assert!(legacy.changes_model(Some("Gemini Helium")));
+}
+
+#[test]
+fn antigravity_saved_hydrogen_never_selects_helium() {
+    let session = |options: Value| Session {
+        provider: Some(crate::workflows::types::HarnessKind::Antigravity),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        opencode_context: None,
+        session_id: "s".into(),
+        cwd: ".".into(),
+        images: None,
+        commands: Value::Null,
+        writable_agent: None,
+        config: json!([{"id": "model", "currentValue": "other", "options": options}]),
+    };
+    let helium_only = session(json!([
+        {"value": "opaque-helium-high", "name": "Gemini Helium (High)"},
+        {"value": "opaque-helium-low", "name": "Gemini Helium (Low)"}
+    ]));
+    for requested in ["Gemini 4 Hydrogen", "Gemini Hydrogen", "gemini-4-hydrogen"] {
+        let (model, effort) = helium_only
+            .provider_model_selection(Some(requested), None, true)
+            .unwrap();
+        assert_eq!(model.as_deref(), Some(requested), "{requested}");
+        assert_eq!(effort, None);
+    }
+    let both = session(json!([
+        {"value": "helium-high", "name": "Gemini Helium (High)"},
+        {"value": "hydrogen-high", "name": "Gemini Hydrogen (High)"},
+        {"value": "hydrogen-low", "name": "Gemini Hydrogen (Low)"}
+    ]));
+    assert_eq!(
+        both.provider_model_selection(Some("Gemini 4 Hydrogen"), None, true)
+            .unwrap(),
+        (Some("hydrogen-high".into()), None)
+    );
+}
+
 #[tokio::test]
 async fn form_review_validation_failure_returns_to_edit_instead_of_aborting() {
     let dialog = AcpDialog::new(

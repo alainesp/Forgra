@@ -10,7 +10,9 @@ mod task_cwd;
 mod test_support;
 mod worktrees;
 
-pub(crate) use patch::{ReplayPatch, UntrackedPathCaptureBudgetExceeded};
+pub(crate) use patch::{
+    ReplayPatch, UntrackedPathCaptureBudgetExceeded, decode_git_c_style_quoted_path,
+};
 
 pub(crate) use commands::{
     GitCommandOutput, git_command, run_git_at, run_git_bytes_at, run_git_checked_at,

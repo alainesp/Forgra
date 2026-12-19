@@ -3617,6 +3617,342 @@ mod tests {
 
         assert_eq!(fallback.spans[0].style, palette.muted_style());
     }
+
+    fn conflict_checkpoint_with_stats(
+        status_porcelain: &str,
+        file_line_stats: Option<Vec<ImplementationFileLineStats>>,
+    ) -> GitConflictResolutionCheckpoint {
+        GitConflictResolutionCheckpoint {
+            summary: "resolved".to_owned(),
+            originally_conflicted_paths: vec!["README.md".to_owned()],
+            status_porcelain: status_porcelain.to_owned(),
+            file_line_stats,
+        }
+    }
+
+    fn conflict_line<'a>(text: &'a Text<'static>, expected: &str) -> &'a Line<'static> {
+        text.lines
+            .iter()
+            .find(|line| line_plain_text(line) == expected)
+            .unwrap_or_else(|| {
+                let lines = text.lines.iter().map(line_plain_text).collect::<Vec<_>>();
+                panic!("missing line {expected:?}; lines: {lines:?}")
+            })
+    }
+
+    #[test]
+    fn conflict_checkpoint_headings_and_fallbacks_use_shared_styles() {
+        let palette = ThemePalette::default();
+        let result = GitConflictResolutionCheckpoint {
+            summary: "  \n ".to_owned(),
+            originally_conflicted_paths: Vec::new(),
+            status_porcelain: " \n\n".to_owned(),
+            file_line_stats: Some(Vec::new()),
+        };
+
+        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
+        let heading_style = Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD);
+        for heading in [
+            "Summary",
+            "Originally conflicted paths (0)",
+            "Git changes (0)",
+        ] {
+            let line = conflict_line(&text, heading);
+            assert_eq!(line.spans[0].style, heading_style);
+        }
+        for fallback in ["No summary reported.", "None", "Clean"] {
+            let line = conflict_line(&text, fallback);
+            assert_eq!(line.spans[0].style, palette.muted_style());
+        }
+    }
+
+    #[test]
+    fn conflict_checkpoint_colors_git_status_columns_and_paths() {
+        let palette = ThemePalette::default();
+        let status = [
+            "M  staged.rs",
+            " M unstaged.rs",
+            "A  staged_add.rs",
+            "AM worktree_add.rs",
+            "D  staged_del.rs",
+            " D worktree_del.rs",
+            "R  old.rs -> new.rs",
+            "RM old_modified.rs -> new_modified.rs",
+            "?? untracked.rs",
+            "!! ignored.rs",
+            "UU conflict.rs",
+            "AA addadd.rs",
+            "DD deldel.rs",
+            "AU au.rs",
+            "UA ua.rs",
+            "DU du.rs",
+            "UD ud.rs",
+            "Z  unknown.rs",
+            "M malformed.rs",
+        ]
+        .join("\n");
+        let result = conflict_checkpoint_with_stats(&status, None);
+
+        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
+        let style = |fg: Color| Style::default().fg(fg);
+        let conflict_style = style(palette.error).add_modifier(Modifier::BOLD);
+        let mut expected = vec![
+            (
+                "M  staged.rs",
+                Some((style(palette.success), palette.text_style())),
+            ),
+            (
+                " M unstaged.rs",
+                Some((palette.text_style(), style(palette.warning))),
+            ),
+            (
+                "A  staged_add.rs",
+                Some((style(palette.success), palette.text_style())),
+            ),
+            (
+                "AM worktree_add.rs",
+                Some((style(palette.success), style(palette.warning))),
+            ),
+            (
+                "D  staged_del.rs",
+                Some((style(palette.error), palette.text_style())),
+            ),
+            (
+                " D worktree_del.rs",
+                Some((palette.text_style(), style(palette.error))),
+            ),
+            (
+                "R  old.rs -> new.rs",
+                Some((style(palette.renamed), palette.text_style())),
+            ),
+            (
+                "RM old_modified.rs -> new_modified.rs",
+                Some((style(palette.renamed), style(palette.warning))),
+            ),
+            (
+                "?? untracked.rs",
+                Some((style(palette.accent), style(palette.accent))),
+            ),
+            (
+                "!! ignored.rs",
+                Some((palette.muted_style(), palette.muted_style())),
+            ),
+            ("UU conflict.rs", Some((conflict_style, conflict_style))),
+            ("AA addadd.rs", Some((conflict_style, conflict_style))),
+            ("DD deldel.rs", Some((conflict_style, conflict_style))),
+            ("AU au.rs", Some((conflict_style, conflict_style))),
+            ("UA ua.rs", Some((conflict_style, conflict_style))),
+            ("DU du.rs", Some((conflict_style, conflict_style))),
+            ("UD ud.rs", Some((conflict_style, conflict_style))),
+            (
+                "Z  unknown.rs",
+                Some((palette.text_style(), palette.text_style())),
+            ),
+        ];
+        expected.push(("M malformed.rs", None));
+
+        for (line_text, expected_styles) in expected {
+            let line = conflict_line(&text, line_text);
+            match expected_styles {
+                Some((index_style, worktree_style)) => {
+                    assert_eq!(line.spans[0].style, index_style, "{line_text}");
+                    assert_eq!(line.spans[1].style, worktree_style, "{line_text}");
+                    let path = line_text[3..].to_owned();
+                    assert_eq!(line.spans[2].content, " ");
+                    assert_eq!(line.spans[3].content, path);
+                    assert_eq!(line.spans[3].style, palette.text_style(), "{line_text}");
+                }
+                None => {
+                    assert_eq!(line.spans.len(), 1, "{line_text}");
+                    assert_eq!(line.spans[0].content, line_text);
+                    assert_eq!(line.spans[0].style, palette.text_style(), "{line_text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conflict_checkpoint_aligns_stats_and_matches_quoted_and_wide_paths() {
+        let palette = ThemePalette::default();
+        let rows = [
+            " M short.rs",
+            "?? unicode/文件.rs",
+            "R  \"old name.rs\" -> \"new name.rs\"",
+            r#"?? "caf\303\251.rs""#,
+            " M missing.rs",
+        ];
+        let stats = vec![
+            ImplementationFileLineStats {
+                path: "short.rs".to_owned(),
+                deleted: 1,
+                added: 0,
+                modified: 0,
+            },
+            ImplementationFileLineStats {
+                path: "unicode/文件.rs".to_owned(),
+                deleted: 0,
+                added: 2,
+                modified: 0,
+            },
+            ImplementationFileLineStats {
+                path: "new name.rs".to_owned(),
+                deleted: 10,
+                added: 3,
+                modified: 5,
+            },
+            ImplementationFileLineStats {
+                path: "café.rs".to_owned(),
+                deleted: 0,
+                added: 0,
+                modified: 0,
+            },
+        ];
+        let status = rows.join("\n");
+        let result = conflict_checkpoint_with_stats(&status, Some(stats.clone()));
+
+        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
+        let heading = conflict_line(&text, "Git changes (5)");
+        assert_eq!(
+            heading.spans[0].style,
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD)
+        );
+
+        let max_width = rows
+            .iter()
+            .map(|row| UnicodeWidthStr::width(*row))
+            .max()
+            .unwrap();
+        for row in rows {
+            let line = conflict_line_for_prefix(&text, row);
+            let path_text = if row.starts_with("R  ") {
+                "\"old name.rs\" -> \"new name.rs\""
+            } else {
+                &row[3..]
+            };
+            assert_eq!(line.spans[3].content, path_text);
+            assert_eq!(line.spans[3].style, palette.text_style());
+            let expected_gap = max_width
+                .saturating_sub(UnicodeWidthStr::width(row))
+                .saturating_add(2);
+            assert_eq!(line.spans[4].content, " ".repeat(expected_gap), "{row}");
+            assert_eq!(line.spans[4].style, Style::default());
+        }
+
+        let stats_text = |line: &Line<'static>| {
+            line.spans[5..]
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+
+        let short = conflict_line_for_prefix(&text, " M short.rs");
+        assert_eq!(
+            stats_text(short),
+            format!("{:<3}  {:<2}  {:<2}", "-1", "", "")
+        );
+        let deleted = short
+            .spans
+            .iter()
+            .find(|span| span.content == "-1")
+            .expect("deleted badge");
+        assert_eq!(deleted.style, Style::default().fg(palette.error));
+        assert!(short.spans.iter().all(|span| span.content != "+0"));
+        assert!(short.spans.iter().all(|span| span.content != "~0"));
+
+        let unicode = conflict_line_for_prefix(&text, "?? unicode/文件.rs");
+        assert_eq!(
+            stats_text(unicode),
+            format!("{:<3}  {:<2}  {:<2}", "", "+2", "")
+        );
+        let added = unicode
+            .spans
+            .iter()
+            .find(|span| span.content == "+2")
+            .expect("added badge");
+        assert_eq!(added.style, Style::default().fg(palette.success));
+
+        let renamed = conflict_line_for_prefix(&text, "R  \"old name.rs\"");
+        assert_eq!(
+            stats_text(renamed),
+            format!("{:<3}  {:<2}  {:<2}", "-10", "+3", "~5")
+        );
+        let deleted = renamed
+            .spans
+            .iter()
+            .find(|span| span.content == "-10")
+            .expect("deleted badge");
+        assert_eq!(deleted.style, Style::default().fg(palette.error));
+        let added = renamed
+            .spans
+            .iter()
+            .find(|span| span.content == "+3")
+            .expect("added badge");
+        assert_eq!(added.style, Style::default().fg(palette.success));
+        let modified = renamed
+            .spans
+            .iter()
+            .find(|span| span.content == "~5")
+            .expect("modified badge");
+        assert_eq!(modified.style, Style::default().fg(palette.warning));
+
+        let quoted = conflict_line_for_prefix(&text, r#"?? "caf\303\251.rs""#);
+        assert!(
+            quoted
+                .spans
+                .iter()
+                .all(|span| span.content != "line stats unavailable")
+        );
+        assert_eq!(
+            stats_text(quoted),
+            format!("{:<3}  {:<2}  {:<2}", "", "", "")
+        );
+
+        let missing = conflict_line_for_prefix(&text, " M missing.rs");
+        let unavailable = missing
+            .spans
+            .iter()
+            .find(|span| span.content == "line stats unavailable")
+            .expect("unavailable placeholder");
+        assert_eq!(unavailable.style, palette.muted_style());
+    }
+
+    fn conflict_line_for_prefix<'a>(text: &'a Text<'static>, prefix: &str) -> &'a Line<'static> {
+        text.lines
+            .iter()
+            .find(|line| line_plain_text(line).starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing line starting with {prefix:?}"))
+    }
+
+    #[test]
+    fn conflict_checkpoint_without_stats_omits_stats_area() {
+        let palette = ThemePalette::default();
+        let result = conflict_checkpoint_with_stats("M  README.md", None);
+        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
+        let row = conflict_line(&text, "M  README.md");
+        assert_eq!(line_plain_text(row), "M  README.md");
+        assert!(!line_plain_text(row).contains("line stats unavailable"));
+    }
+
+    #[test]
+    fn conflict_checkpoint_stats_with_no_entries_omit_columns_and_show_unavailable() {
+        let palette = ThemePalette::default();
+        let result = conflict_checkpoint_with_stats("M  README.md", Some(Vec::new()));
+        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
+        let row = conflict_line_for_prefix(&text, "M  README.md");
+        let unavailable = row
+            .spans
+            .iter()
+            .find(|span| span.content == "line stats unavailable")
+            .expect("unavailable placeholder");
+        assert_eq!(unavailable.style, palette.muted_style());
+        assert!(row.spans.iter().all(|span| !span.content.starts_with('-')));
+        assert!(row.spans.iter().all(|span| !span.content.starts_with('+')));
+        assert!(row.spans.iter().all(|span| !span.content.starts_with('~')));
+    }
 }
 
 fn clamp_popup_axis(value: u16, min: u16, max: u16) -> u16 {
@@ -5881,7 +6217,7 @@ fn approval_dialog_body(
         ),
         Some(CheckpointBody::GitConflictResolution(result)) => {
             SelectableDialogBody::from_exact_text(
-                git_conflict_resolution_checkpoint_body_text(result),
+                git_conflict_resolution_checkpoint_body_text(result, palette),
                 body_width as usize,
             )
         }
@@ -5925,22 +6261,230 @@ fn approval_dialog_body(
 
 fn git_conflict_resolution_checkpoint_body_text(
     result: &GitConflictResolutionCheckpoint,
+    palette: ThemePalette,
 ) -> Text<'static> {
-    let paths = if result.originally_conflicted_paths.is_empty() {
-        "None".to_owned()
+    let mut lines = Vec::new();
+    lines.push(checkpoint_subsection_heading("Summary", palette));
+    let summary = result.summary.trim();
+    if summary.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No summary reported.",
+            palette.muted_style(),
+        )));
     } else {
-        result.originally_conflicted_paths.join("\n")
-    };
-    let status = if result.status_porcelain.trim().is_empty() {
-        "Clean".to_owned()
+        for line in summary.lines() {
+            if line.is_empty() {
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    line.to_owned(),
+                    palette.text_style(),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(checkpoint_subsection_heading(
+        format!(
+            "Originally conflicted paths ({})",
+            result.originally_conflicted_paths.len()
+        ),
+        palette,
+    ));
+    if result.originally_conflicted_paths.is_empty() {
+        lines.push(Line::from(Span::styled("None", palette.muted_style())));
     } else {
-        result.status_porcelain.trim_end().to_owned()
+        for path in &result.originally_conflicted_paths {
+            lines.push(Line::from(Span::styled(path.clone(), palette.text_style())));
+        }
+    }
+    lines.push(Line::from(""));
+    let status_rows = result
+        .status_porcelain
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(parse_git_conflict_status_row)
+        .collect::<Vec<_>>();
+    lines.push(checkpoint_subsection_heading(
+        format!("Git changes ({})", status_rows.len()),
+        palette,
+    ));
+    if status_rows.is_empty() {
+        lines.push(Line::from(Span::styled("Clean", palette.muted_style())));
+    } else {
+        let (deleted_slot_width, added_slot_width, modified_slot_width) = result
+            .file_line_stats
+            .as_deref()
+            .map(line_stat_slot_widths)
+            .unwrap_or_default();
+        let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
+            stats
+                .iter()
+                .map(|stats| (stats.path.as_str(), stats))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let row_column_width = status_rows
+            .iter()
+            .map(|row| UnicodeWidthStr::width(row.line))
+            .max()
+            .unwrap_or_default();
+        for row in &status_rows {
+            let row_width = UnicodeWidthStr::width(row.line);
+            let mut spans = match row.status {
+                Some((index, worktree)) => {
+                    let (index_style, worktree_style) =
+                        git_conflict_status_styles(index, worktree, palette);
+                    vec![
+                        Span::styled(index.to_string(), index_style),
+                        Span::styled(worktree.to_string(), worktree_style),
+                        Span::styled(" ", palette.text_style()),
+                        Span::styled(row.remainder.to_owned(), palette.text_style()),
+                    ]
+                }
+                None => vec![Span::styled(row.line.to_owned(), palette.text_style())],
+            };
+            if result.file_line_stats.is_some() {
+                spans.push(Span::raw(" ".repeat(
+                    row_column_width.saturating_sub(row_width).saturating_add(2),
+                )));
+                match stats_by_path.as_ref().and_then(|stats| {
+                    row.destination_path
+                        .as_deref()
+                        .and_then(|path| stats.get(path).copied())
+                }) {
+                    Some(stats) => append_line_stat_slots(
+                        &mut spans,
+                        stats,
+                        deleted_slot_width,
+                        added_slot_width,
+                        modified_slot_width,
+                        palette,
+                    ),
+                    None => spans.push(Span::styled(
+                        "line stats unavailable",
+                        palette.muted_style(),
+                    )),
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    Text::from(lines)
+}
+
+struct ParsedGitConflictStatusRow<'a> {
+    line: &'a str,
+    status: Option<(char, char)>,
+    remainder: &'a str,
+    destination_path: Option<String>,
+}
+
+fn parse_git_conflict_status_row(line: &str) -> ParsedGitConflictStatusRow<'_> {
+    let malformed = || ParsedGitConflictStatusRow {
+        line,
+        status: None,
+        remainder: line,
+        destination_path: None,
     };
-    Text::from(format!(
-        "Summary\n{}\n\nOriginally conflicted paths\n{}\n\nCurrent git status --porcelain=v1\n{}",
-        result.summary.trim(),
-        paths,
-        status
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
+        return malformed();
+    }
+    let remainder = &line[3..];
+    if remainder.is_empty() {
+        return malformed();
+    }
+    let status = (bytes[0] as char, bytes[1] as char);
+    let destination_path = git_conflict_status_destination_path(status, remainder);
+    ParsedGitConflictStatusRow {
+        line,
+        status: Some(status),
+        remainder,
+        destination_path,
+    }
+}
+
+fn git_conflict_status_destination_path(status: (char, char), remainder: &str) -> Option<String> {
+    let raw = if matches!(status.0, 'R' | 'C') || matches!(status.1, 'R' | 'C') {
+        let (_, new_raw) = split_git_conflict_rename_remainder(remainder)?;
+        new_raw
+    } else {
+        remainder
+    };
+    let path = if raw.starts_with('"') {
+        crate::git::decode_git_c_style_quoted_path(raw)
+    } else {
+        raw.to_owned()
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+fn split_git_conflict_rename_remainder(remainder: &str) -> Option<(&str, &str)> {
+    if remainder.starts_with('"') {
+        let bytes = remainder.as_bytes();
+        let mut index = 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => {
+                    let old = &remainder[..=index];
+                    let new = remainder[index + 1..].strip_prefix(" -> ")?;
+                    return Some((old, new));
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    } else {
+        remainder.split_once(" -> ")
+    }
+}
+
+fn git_conflict_status_styles(
+    index: char,
+    worktree: char,
+    palette: ThemePalette,
+) -> (Style, Style) {
+    if matches!(
+        (index, worktree),
+        ('U', 'U') | ('A', 'A') | ('D', 'D') | ('A', 'U') | ('U', 'A') | ('D', 'U') | ('U', 'D')
+    ) {
+        let conflict = Style::default()
+            .fg(palette.error)
+            .add_modifier(Modifier::BOLD);
+        return (conflict, conflict);
+    }
+    if (index, worktree) == ('?', '?') {
+        let untracked = Style::default().fg(palette.accent);
+        return (untracked, untracked);
+    }
+    if (index, worktree) == ('!', '!') {
+        let ignored = palette.muted_style();
+        return (ignored, ignored);
+    }
+    let index_style = match index {
+        'A' | 'M' => Style::default().fg(palette.success),
+        'D' => Style::default().fg(palette.error),
+        'R' | 'C' => Style::default().fg(palette.renamed),
+        _ => palette.text_style(),
+    };
+    let worktree_style = match worktree {
+        'A' => Style::default().fg(palette.success),
+        'M' => Style::default().fg(palette.warning),
+        'D' => Style::default().fg(palette.error),
+        'R' | 'C' => Style::default().fg(palette.renamed),
+        _ => palette.text_style(),
+    };
+    (index_style, worktree_style)
+}
+
+fn checkpoint_subsection_heading(text: impl Into<String>, palette: ThemePalette) -> Line<'static> {
+    Line::from(Span::styled(
+        text.into(),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
     ))
 }
 
@@ -5949,12 +6493,7 @@ fn implementation_checkpoint_body_text(
     palette: ThemePalette,
 ) -> Text<'static> {
     let mut lines = Vec::new();
-    lines.push(Line::from(Span::styled(
-        "Summary",
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
+    lines.push(checkpoint_subsection_heading("Summary", palette));
     let validation_summary_lines = implementation_validation_summary_lines(&result.summary);
     if validation_summary_lines.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -5971,23 +6510,16 @@ fn implementation_checkpoint_body_text(
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Validation summary",
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
+    lines.push(checkpoint_subsection_heading("Validation summary", palette));
     for line in implementation_validation_summary_lines(&result.validation_summary) {
         lines.push(Line::from(Span::styled(line, palette.text_style())));
     }
     lines.push(Line::from(""));
 
-    lines.push(Line::from(Span::styled(
+    lines.push(checkpoint_subsection_heading(
         format!("Changed files ({})", result.changed_files.len()),
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
+        palette,
+    ));
     if result.changed_files.is_empty() {
         lines.push(Line::from(Span::styled(
             "No changed files reported.",
@@ -6003,7 +6535,7 @@ fn implementation_checkpoint_body_text(
         let (deleted_slot_width, added_slot_width, modified_slot_width) = result
             .file_line_stats
             .as_deref()
-            .map(implementation_line_stat_slot_widths)
+            .map(line_stat_slot_widths)
             .unwrap_or_default();
         let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
             stats
@@ -6028,35 +6560,14 @@ fn implementation_checkpoint_body_text(
                 .as_ref()
                 .and_then(|stats| stats.get(file.as_str()))
             {
-                Some(stats) => {
-                    implementation_line_stat_slot(
-                        &mut row,
-                        stats.deleted,
-                        '-',
-                        deleted_slot_width,
-                        palette.error,
-                    );
-                    if added_slot_width > 0 || modified_slot_width > 0 {
-                        row.push(Span::raw("  "));
-                    }
-                    implementation_line_stat_slot(
-                        &mut row,
-                        stats.added,
-                        '+',
-                        added_slot_width,
-                        palette.success,
-                    );
-                    if modified_slot_width > 0 {
-                        row.push(Span::raw("  "));
-                    }
-                    implementation_line_stat_slot(
-                        &mut row,
-                        stats.modified,
-                        '~',
-                        modified_slot_width,
-                        palette.warning,
-                    );
-                }
+                Some(stats) => append_line_stat_slots(
+                    &mut row,
+                    stats,
+                    deleted_slot_width,
+                    added_slot_width,
+                    modified_slot_width,
+                    palette,
+                ),
                 None if stats_by_path.is_some() => {
                     row.push(Span::styled(
                         "line stats unavailable",
@@ -6125,9 +6636,7 @@ fn implementation_validation_summary_line_fragments(line: &str) -> Vec<String> {
     fragments
 }
 
-fn implementation_line_stat_slot_widths(
-    stats: &[ImplementationFileLineStats],
-) -> (usize, usize, usize) {
+fn line_stat_slot_widths(stats: &[ImplementationFileLineStats]) -> (usize, usize, usize) {
     stats
         .iter()
         .fold((0, 0, 0), |(deleted, added, modified), stats| {
@@ -6143,7 +6652,32 @@ fn implementation_line_stat_slot_widths(
         })
 }
 
-fn implementation_line_stat_slot(
+fn append_line_stat_slots(
+    row: &mut Vec<Span<'static>>,
+    stats: &ImplementationFileLineStats,
+    deleted_slot_width: usize,
+    added_slot_width: usize,
+    modified_slot_width: usize,
+    palette: ThemePalette,
+) {
+    line_stat_slot(row, stats.deleted, '-', deleted_slot_width, palette.error);
+    if added_slot_width > 0 || modified_slot_width > 0 {
+        row.push(Span::raw("  "));
+    }
+    line_stat_slot(row, stats.added, '+', added_slot_width, palette.success);
+    if modified_slot_width > 0 {
+        row.push(Span::raw("  "));
+    }
+    line_stat_slot(
+        row,
+        stats.modified,
+        '~',
+        modified_slot_width,
+        palette.warning,
+    );
+}
+
+fn line_stat_slot(
     row: &mut Vec<Span<'static>>,
     count: u32,
     prefix: char,
@@ -6160,11 +6694,11 @@ fn implementation_line_stat_slot(
 
     let label = format!("{prefix}{count}");
     let label_width = UnicodeWidthStr::width(label.as_str());
-    row.push(implementation_line_stat_badge(label, foreground));
+    row.push(line_stat_badge(label, foreground));
     row.push(Span::raw(" ".repeat(width.saturating_sub(label_width))));
 }
 
-fn implementation_line_stat_badge(text: String, foreground: Color) -> Span<'static> {
+fn line_stat_badge(text: String, foreground: Color) -> Span<'static> {
     Span::styled(text, Style::default().fg(foreground))
 }
 

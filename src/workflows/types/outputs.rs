@@ -194,6 +194,8 @@ pub struct GitConflictResolutionCheckpoint {
     pub summary: String,
     pub originally_conflicted_paths: Vec<String>,
     pub status_porcelain: String,
+    #[serde(default)]
+    pub file_line_stats: Option<Vec<ImplementationFileLineStats>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -584,6 +586,39 @@ mod tests {
             body: Some(String::new()),
         };
         assert!(validate_commit_message_contract(&empty_body).is_err());
+    }
+
+    #[test]
+    fn git_conflict_checkpoint_deserializes_legacy_and_round_trips_line_stats() {
+        let legacy_value = json!({
+            "summary": "resolved README",
+            "originally_conflicted_paths": ["README.md"],
+            "status_porcelain": "M  README.md\n"
+        });
+        let legacy: GitConflictResolutionCheckpoint =
+            serde_json::from_value(legacy_value.clone()).unwrap();
+        assert_eq!(legacy.file_line_stats, None);
+
+        let checkpoint = GitConflictResolutionCheckpoint {
+            summary: "resolved README".to_owned(),
+            originally_conflicted_paths: vec!["README.md".to_owned()],
+            status_porcelain: "M  README.md\n".to_owned(),
+            file_line_stats: Some(vec![ImplementationFileLineStats {
+                path: "README.md".to_owned(),
+                deleted: 1,
+                added: 2,
+                modified: 3,
+            }]),
+        };
+        let value = serde_json::to_value(&checkpoint).unwrap();
+        let round_trip: GitConflictResolutionCheckpoint =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(round_trip, checkpoint);
+
+        let schema = output_schema::<GitConflictResolutionCheckpoint>();
+        assert_schema_title(&schema, "GitConflictResolutionCheckpoint");
+        assert_schema_valid(&legacy_value, &schema);
+        assert_schema_valid(&value, &schema);
     }
 
     #[test]

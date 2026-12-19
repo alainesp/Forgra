@@ -8557,10 +8557,36 @@ fn record_git_conflict_resolution_checkpoint(
     resolution: &ConflictResolutionResult,
     conflicts: &[String],
 ) -> Result<()> {
+    record_git_conflict_resolution_checkpoint_with_collector(
+        store,
+        metadata,
+        step,
+        cwd,
+        resolution,
+        conflicts,
+        git_conflict_resolution_file_line_stats,
+    )
+}
+
+fn record_git_conflict_resolution_checkpoint_with_collector<F>(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step: &Step,
+    cwd: &Utf8Path,
+    resolution: &ConflictResolutionResult,
+    conflicts: &[String],
+    collect_line_stats: F,
+) -> Result<()>
+where
+    F: FnOnce(&Utf8Path, &str) -> Result<Vec<ImplementationFileLineStats>>,
+{
+    let status_porcelain = crate::git::run_git_at(cwd, ["status", "--porcelain=v1"])?;
+    let file_line_stats = collect_line_stats(cwd, &status_porcelain).ok();
     let body = GitConflictResolutionCheckpoint {
         summary: resolution.summary.clone(),
         originally_conflicted_paths: conflicts.to_vec(),
-        status_porcelain: crate::git::run_git_at(cwd, ["status", "--porcelain=v1"])?,
+        status_porcelain,
+        file_line_stats,
     };
     record_step_auxiliary_json(
         store,
@@ -8571,6 +8597,94 @@ fn record_git_conflict_resolution_checkpoint(
         StepAuxiliaryArtifactKind::Output,
     )?;
     Ok(())
+}
+
+fn git_conflict_resolution_file_line_stats(
+    cwd: &Utf8Path,
+    status_porcelain: &str,
+) -> Result<Vec<ImplementationFileLineStats>> {
+    if status_porcelain.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let old_paths = diff_old_path_by_changed_path(cwd)?;
+    let mut stats = Vec::new();
+    for line in status_porcelain
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+    {
+        let Some((status_old_path, new_path)) = git_conflict_status_line_paths(line) else {
+            continue;
+        };
+        let old_path = status_old_path.unwrap_or_else(|| {
+            old_paths
+                .get(&new_path)
+                .cloned()
+                .unwrap_or_else(|| new_path.clone())
+        });
+        if new_path.ends_with('/') || cwd.join(&new_path).is_dir() {
+            continue;
+        }
+        let Some(file_stats) = implementation_file_line_stats_for_path(cwd, &old_path, &new_path)
+        else {
+            continue;
+        };
+        stats.push(file_stats);
+    }
+    Ok(stats)
+}
+
+fn git_conflict_status_line_paths(line: &str) -> Option<(Option<String>, String)> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
+        return None;
+    }
+    let index = bytes[0] as char;
+    let worktree = bytes[1] as char;
+    let remainder = &line[3..];
+    if remainder.is_empty() {
+        return None;
+    }
+    if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
+        let (old_raw, new_raw) = split_git_conflict_rename_remainder(remainder)?;
+        let old_path = decode_git_conflict_status_path(old_raw);
+        let new_path = decode_git_conflict_status_path(new_raw);
+        if old_path.is_empty() || new_path.is_empty() {
+            return None;
+        }
+        Some((Some(old_path), new_path))
+    } else {
+        let path = decode_git_conflict_status_path(remainder);
+        (!path.is_empty()).then_some((None, path))
+    }
+}
+
+fn decode_git_conflict_status_path(raw: &str) -> String {
+    if raw.starts_with('"') {
+        crate::git::decode_git_c_style_quoted_path(raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn split_git_conflict_rename_remainder(remainder: &str) -> Option<(&str, &str)> {
+    if remainder.starts_with('"') {
+        let bytes = remainder.as_bytes();
+        let mut index = 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => {
+                    let old = &remainder[..=index];
+                    let new = remainder[index + 1..].strip_prefix(" -> ")?;
+                    return Some((old, new));
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    } else {
+        remainder.split_once(" -> ")
+    }
 }
 
 fn ensure_step_attempt_transcript_artifact(
@@ -14989,6 +15103,7 @@ mod tests {
                     summary: "resolved README".to_owned(),
                     originally_conflicted_paths: vec!["README.md".to_owned()],
                     status_porcelain: "M  README.md\n".to_owned(),
+                    file_line_stats: None,
                 },
             )
             .unwrap();
@@ -29469,6 +29584,148 @@ exit 1
                 .unwrap()
                 .contains("resolved")
         );
+    }
+
+    fn record_conflict_checkpoint_for_test(target: &Utf8Path) -> GitConflictResolutionCheckpoint {
+        let store = create_blocked_git_conflict_checkpoint(target);
+        let mut metadata = store.read_metadata().unwrap();
+        let step = metadata
+            .graph
+            .as_ref()
+            .unwrap()
+            .step("git")
+            .unwrap()
+            .clone();
+        record_git_conflict_resolution_checkpoint(
+            &store,
+            &mut metadata,
+            &step,
+            target,
+            &ConflictResolutionResult {
+                resolved: true,
+                summary: "resolved README".to_owned(),
+                remaining_paths: Vec::new(),
+                blocker: None,
+            },
+            &["README.md".to_owned()],
+        )
+        .unwrap();
+        read_json(latest_step_execution_file(
+            &store,
+            "git",
+            GIT_CONFLICT_RESULT_FILE,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn git_conflict_resolution_checkpoint_records_per_file_line_stats() {
+        let (_temp, target) = temp_git_repo();
+        fs::write(target.join("modify.txt"), "old\n").unwrap();
+        fs::write(target.join("delete.txt"), "one\ntwo\n").unwrap();
+        fs::write(target.join("rename-old.txt"), "alpha\nbeta\n").unwrap();
+        commit_all(&target, "seed conflict stats");
+        fs::write(target.join("modify.txt"), "new\n").unwrap();
+        fs::remove_file(target.join("delete.txt")).unwrap();
+        crate::git::run_git_status_at(&target, ["mv", "rename-old.txt", "rename-new.txt"]).unwrap();
+        fs::write(target.join("rename-new.txt"), "alpha\nchanged\n").unwrap();
+        fs::write(target.join("untracked.txt"), "new\n").unwrap();
+        fs::write(target.join("staged-add.txt"), "a\nb\n").unwrap();
+        crate::git::run_git_status_at(&target, ["add", "staged-add.txt"]).unwrap();
+        fs::write(target.join("asset.bin"), [0_u8, 1, 2, 3]).unwrap();
+        crate::git::run_git_status_at(&target, ["add", "asset.bin"]).unwrap();
+        fs::create_dir_all(target.join("untracked-dir")).unwrap();
+        fs::write(target.join("untracked-dir/inside.txt"), "inside\n").unwrap();
+
+        GitRepo::require(&target)
+            .unwrap()
+            .ensure_forgra_excluded()
+            .unwrap();
+        let checkpoint = record_conflict_checkpoint_for_test(&target);
+        assert_eq!(checkpoint.summary, "resolved README");
+        assert!(
+            checkpoint
+                .status_porcelain
+                .contains("rename-old.txt -> rename-new.txt"),
+            "{}",
+            checkpoint.status_porcelain
+        );
+        let stats = checkpoint.file_line_stats.expect("file line stats");
+        let by_path = stats
+            .iter()
+            .map(|stats| {
+                (
+                    stats.path.as_str(),
+                    (stats.deleted, stats.added, stats.modified),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(by_path.get("modify.txt"), Some(&(0, 0, 1)));
+        assert_eq!(by_path.get("delete.txt"), Some(&(2, 0, 0)));
+        assert_eq!(by_path.get("rename-new.txt"), Some(&(0, 0, 1)));
+        assert_eq!(by_path.get("untracked.txt"), Some(&(0, 1, 0)));
+        assert_eq!(by_path.get("staged-add.txt"), Some(&(0, 2, 0)));
+        assert!(!by_path.contains_key("asset.bin"));
+        assert!(
+            by_path
+                .keys()
+                .all(|path| !path.starts_with("untracked-dir")),
+            "{by_path:?}"
+        );
+        assert_eq!(stats.len(), 5, "{stats:?}");
+    }
+
+    #[test]
+    fn git_conflict_resolution_checkpoint_records_empty_stats_for_clean_worktree() {
+        let (_temp, target) = temp_git_repo();
+        GitRepo::require(&target)
+            .unwrap()
+            .ensure_forgra_excluded()
+            .unwrap();
+        let checkpoint = record_conflict_checkpoint_for_test(&target);
+        assert_eq!(checkpoint.status_porcelain, "");
+        assert_eq!(checkpoint.file_line_stats, Some(Vec::new()));
+    }
+
+    #[test]
+    fn git_conflict_resolution_checkpoint_records_none_when_stats_collection_fails() {
+        let (_temp, target) = temp_git_repo();
+        GitRepo::require(&target)
+            .unwrap()
+            .ensure_forgra_excluded()
+            .unwrap();
+        let store = create_blocked_git_conflict_checkpoint(&target);
+        let mut metadata = store.read_metadata().unwrap();
+        let step = metadata
+            .graph
+            .as_ref()
+            .unwrap()
+            .step("git")
+            .unwrap()
+            .clone();
+        record_git_conflict_resolution_checkpoint_with_collector(
+            &store,
+            &mut metadata,
+            &step,
+            &target,
+            &ConflictResolutionResult {
+                resolved: true,
+                summary: "resolved README".to_owned(),
+                remaining_paths: Vec::new(),
+                blocker: None,
+            },
+            &["README.md".to_owned()],
+            |_, _| Err(anyhow!("stats collection failed")),
+        )
+        .unwrap();
+        let checkpoint: GitConflictResolutionCheckpoint = read_json(latest_step_execution_file(
+            &store,
+            "git",
+            GIT_CONFLICT_RESULT_FILE,
+        ))
+        .unwrap();
+        assert_eq!(checkpoint.summary, "resolved README");
+        assert_eq!(checkpoint.file_line_stats, None);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

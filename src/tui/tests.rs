@@ -11756,10 +11756,12 @@ fn conflict_resolution_dialog_renders_body_and_only_continue_block_buttons() {
     assert!(text.contains("Conflict Resolution"));
     assert!(text.contains("Summary"));
     assert!(text.contains("resolved README"));
-    assert!(text.contains("Originally conflicted paths"));
+    assert!(text.contains("Originally conflicted paths (1)"));
     assert!(text.contains("README.md"));
-    assert!(text.contains("Current git status --porcelain=v1"));
+    assert!(text.contains("Git changes (1)"));
     assert!(text.contains("M  README.md"));
+    assert!(!text.contains("Current git status --porcelain=v1"));
+    assert!(!text.contains("line stats unavailable"));
     assert!(text.contains("[ Continue ]"));
     assert!(text.contains("[ Stop ]"));
     assert!(!text.contains("[ Retry ]"));
@@ -11781,6 +11783,97 @@ fn conflict_resolution_dialog_renders_body_and_only_continue_block_buttons() {
             .iter()
             .any(|hit| hit.button == ApprovalButton::Retry)
     );
+}
+
+#[test]
+fn conflict_resolution_dialog_renders_styled_status_rows_and_line_stats() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "git",
+        "Conflict resolution completed. Continue or stop the workflow.",
+        UserQuestionPresentation::GitConflictResolution {
+            step: "git".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let artifact_path = run
+        .metadata
+        .step("git")
+        .and_then(|step| {
+            step.auxiliary_artifacts
+                .iter()
+                .rev()
+                .find(|artifact| artifact.path.ends_with("conflict_resolution_result.json"))
+        })
+        .map(|artifact| run.task_dir.join(&artifact.path))
+        .expect("conflict resolution artifact");
+    write_json(
+        &artifact_path,
+        &json!({
+            "summary": "resolved README",
+            "originally_conflicted_paths": ["README.md"],
+            "status_porcelain": "M  README.md\nR  old.rs -> new.rs\n?? missing.rs\n",
+            "file_line_stats": [
+                {"path": "README.md", "deleted": 2, "added": 0, "modified": 3},
+                {"path": "new.rs", "deleted": 0, "added": 1, "modified": 0}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let buffer = render_to_buffer(&mut app, 110, 32);
+    let text = buffer_to_text(&buffer);
+    for label in [
+        "Conflict Resolution",
+        "Summary",
+        "resolved README",
+        "Originally conflicted paths (1)",
+        "Git changes (3)",
+        "M  README.md",
+        "R  old.rs -> new.rs",
+        "?? missing.rs",
+        "-2",
+        "+1",
+        "~3",
+        "line stats unavailable",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert!(!text.contains("+0"));
+    assert!(!text.contains("~0"));
+
+    let palette = app.palette;
+    let heading_row = row_containing(&buffer, "Git changes (3)").expect("git heading row");
+    let heading = text_position_in_row(&buffer, "Git changes (3)", heading_row).unwrap();
+    assert_eq!(buffer[heading].fg, palette.accent);
+    assert!(buffer[heading].modifier.contains(Modifier::BOLD));
+
+    let modified_row = row_containing(&buffer, "M  README.md").expect("modified row");
+    let status = text_position_in_row(&buffer, "M  README.md", modified_row).unwrap();
+    assert_eq!(buffer[status].fg, palette.success);
+    let path = text_position_in_row(&buffer, "README.md", modified_row).unwrap();
+    assert_eq!(buffer[path].fg, palette.text);
+    let deleted = text_position_in_row(&buffer, "-2", modified_row).unwrap();
+    assert_eq!(buffer[deleted].fg, palette.error);
+    let modified = text_position_in_row(&buffer, "~3", modified_row).unwrap();
+    assert_eq!(buffer[modified].fg, palette.warning);
+
+    let renamed_row = row_containing(&buffer, "R  old.rs -> new.rs").expect("renamed row");
+    let renamed = text_position_in_row(&buffer, "R  old.rs -> new.rs", renamed_row).unwrap();
+    assert_eq!(buffer[renamed].fg, palette.renamed);
+    let added = text_position_in_row(&buffer, "+1", renamed_row).unwrap();
+    assert_eq!(buffer[added].fg, palette.success);
+
+    let missing_row = row_containing(&buffer, "?? missing.rs").expect("missing row");
+    let untracked = text_position_in_row(&buffer, "??", missing_row).unwrap();
+    assert_eq!(buffer[untracked].fg, palette.accent);
+    let unavailable = text_position_in_row(&buffer, "line stats unavailable", missing_row).unwrap();
+    assert_eq!(buffer[unavailable].fg, palette.muted);
 }
 
 #[test]
@@ -68298,6 +68391,7 @@ pub(super) fn waiting_question_task_with_id(
                         summary: "resolved README".to_owned(),
                         originally_conflicted_paths: vec!["README.md".to_owned()],
                         status_porcelain: "M  README.md\n".to_owned(),
+                        file_line_stats: None,
                     },
                 )
                 .unwrap();

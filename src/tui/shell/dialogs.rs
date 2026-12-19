@@ -5770,6 +5770,13 @@ fn approval_dialog_title_line(
     let mut bottom = None;
     let mut title = match question.checkpoint_body.as_ref() {
         Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
+        Some(CheckpointBody::Tests(_)) => {
+            let step_id = match &question.presentation {
+                UserQuestionPresentation::Checkpoint { step } => step.as_str(),
+                _ => question.step_id.as_str(),
+            };
+            Line::from(completion::result_title(step_id))
+        }
         Some(CheckpointBody::CommitMessage(_)) => Line::from(GIT_COMMIT_MESSAGE_TITLE),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
@@ -5859,6 +5866,15 @@ fn approval_dialog_body(
             implementation_checkpoint_body_text(result, palette),
             body_width as usize,
         ),
+        Some(CheckpointBody::Tests(result)) => {
+            let text = match result {
+                TestsCheckpointResult::Available(result) => {
+                    completion::tests_result_body_text(result, palette)
+                }
+                TestsCheckpointResult::Unavailable(message) => Text::from(message.clone()),
+            };
+            SelectableDialogBody::from_exact_text(text, body_width as usize)
+        }
         Some(CheckpointBody::CommitMessage(message)) => SelectableDialogBody::from_exact_text(
             completion::commit_message_body_text(message),
             body_width as usize,
@@ -9536,35 +9552,47 @@ impl TuiApp {
             .unwrap_or_default();
         let checkpoint_body = match &presentation {
             UserQuestionPresentation::Checkpoint { step } => {
-                let artifact_path = checkpoint_artifact_path(run, step);
-                let output_type_title = value
+                let graph_step = run
+                    .metadata
+                    .graph
                     .as_ref()
-                    .and_then(queued_question_output_schema_title)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        run.metadata
-                            .graph
-                            .as_ref()
-                            .and_then(|graph| graph.step(step))
+                    .and_then(|graph| graph.step(step));
+                let queued_schema_title =
+                    value.as_ref().and_then(queued_question_output_schema_title);
+                if completion::is_tests_result(graph_step, step, queued_schema_title) {
+                    let result = match completion::load_tests_result(
+                        run,
+                        run.metadata.latest_step_execution(step),
+                    ) {
+                        Ok(result) => TestsCheckpointResult::Available(result),
+                        Err(error) => TestsCheckpointResult::Unavailable(format!(
+                            "Result unavailable. {error:#}"
+                        )),
+                    };
+                    Some(CheckpointBody::Tests(result))
+                } else {
+                    let artifact_path = checkpoint_artifact_path(run, step);
+                    let output_type_title = queued_schema_title.map(str::to_owned).or_else(|| {
+                        graph_step
                             .and_then(|step| step.output_type_title())
                             .map(str::to_owned)
                     });
-                match output_type_title.as_deref() {
-                    Some("ImplementationResult") => {
-                        match read_json::<ImplementationResult>(&artifact_path) {
-                            Ok(result) => Some(CheckpointBody::Implementation(result)),
-                            Err(_) => {
-                                checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text)
+                    match output_type_title.as_deref() {
+                        Some("ImplementationResult") => {
+                            match read_json::<ImplementationResult>(&artifact_path) {
+                                Ok(result) => Some(CheckpointBody::Implementation(result)),
+                                Err(_) => checkpoint_artifact_text(&artifact_path)
+                                    .map(CheckpointBody::Text),
                             }
                         }
-                    }
-                    Some("CommitMessage") => match read_json::<CommitMessage>(&artifact_path) {
-                        Ok(message) if validate_commit_message_contract(&message).is_ok() => {
-                            Some(CheckpointBody::CommitMessage(message))
-                        }
+                        Some("CommitMessage") => match read_json::<CommitMessage>(&artifact_path) {
+                            Ok(message) if validate_commit_message_contract(&message).is_ok() => {
+                                Some(CheckpointBody::CommitMessage(message))
+                            }
+                            _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
+                        },
                         _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
-                    },
-                    _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
+                    }
                 }
             }
             UserQuestionPresentation::PlanApproval { plan_step } => {

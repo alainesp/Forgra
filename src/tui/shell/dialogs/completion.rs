@@ -15,6 +15,96 @@ pub(super) fn commit_message_body_text(message: &CommitMessage) -> Text<'static>
     text
 }
 
+pub(super) fn result_title(step_id: &str) -> String {
+    match step_id {
+        "ask" => "Ask",
+        "plan" => "Plan",
+        "implement" => "Implement",
+        "review" => "Review",
+        "git" => GIT_COMMIT_MESSAGE_TITLE,
+        _ => step_display_name(step_id),
+    }
+    .to_owned()
+}
+
+pub(super) fn is_tests_result(
+    step: Option<&Step>,
+    step_id: &str,
+    output_schema_title: Option<&str>,
+) -> bool {
+    match step {
+        Some(step) => {
+            matches!(step.tool_spec(), Some(ToolSpec::RunTests { .. }))
+                || step.output_type_title() == Some("RunTestsResult")
+        }
+        None => output_schema_title == Some("RunTestsResult") || step_id == "tests",
+    }
+}
+
+pub(super) fn tests_result_body_text(
+    result: &RunTestsResult,
+    palette: ThemePalette,
+) -> Text<'static> {
+    let outcome = |passed| {
+        if passed {
+            Span::styled("Passed", palette.success)
+        } else {
+            Span::styled("Failed", palette.error)
+        }
+    };
+    let mut text = Text::from(Line::from(outcome(result.passed)));
+    text.extend(Text::from(result.summary.clone()));
+    for command in &result.commands {
+        let status = command.status_code.map_or_else(
+            || " (no exit code)".to_owned(),
+            |code| format!(" (exit {code})"),
+        );
+        text.push_line(Line::from(vec![
+            outcome(command.success),
+            Span::raw(status),
+            Span::raw(format!("  {}", run_test_command_display(&command.command))),
+        ]));
+    }
+    text
+}
+
+fn validate_result_value(value: &serde_json::Value, step: Option<&Step>) -> Result<()> {
+    if let Some(step) = step
+        && !step.output_schema.is_null()
+    {
+        validate_json(value, &step.output_schema)
+            .map_err(|_| anyhow!("The result does not match the saved step schema."))?;
+    }
+    Ok(())
+}
+
+fn parse_tests_value(value: serde_json::Value, step: Option<&Step>) -> Result<RunTestsResult> {
+    validate_result_value(&value, step)?;
+    Ok(serde_json::from_value(value)?)
+}
+
+pub(super) fn load_tests_result(
+    run: &RecentTask,
+    execution: Option<&StepExecutionRecord>,
+) -> Result<RunTestsResult> {
+    let execution = execution.context("No execution was recorded for this step.")?;
+    let id = execution.step_id.as_str();
+    let step = run.metadata.graph.as_ref().and_then(|graph| graph.step(id));
+    let relative = Utf8Path::new(&execution.execution_dir).join("output.json");
+    let roots = ContainmentRoots::from_existing_dirs([(run.task_dir.as_path(), "task directory")])?;
+    let path = roots.resolve_existing_relative_file(&run.task_dir, &relative, "result artifact")?;
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("Could not read result artifact '{relative}'"))?;
+    if text.trim().is_empty() {
+        bail!("Result artifact '{relative}' is empty.");
+    }
+    let result = (|| -> Result<RunTestsResult> {
+        let value = serde_json::from_str(&text)?;
+        parse_tests_value(value, step)
+    })();
+    result.with_context(|| format!("Invalid result artifact '{relative}'"))
+}
+
 impl CompletionResultDialog {
     #[allow(dead_code)]
     pub(in crate::tui) fn for_step(
@@ -39,14 +129,7 @@ impl CompletionResultDialog {
         origin: Option<TaskCardDialogOwner>,
         usage: &std::collections::BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
     ) -> Self {
-        let title = match step_id {
-            "ask" => "Ask",
-            "plan" => "Plan",
-            "implement" => "Implement",
-            "review" => "Review",
-            "git" => GIT_COMMIT_MESSAGE_TITLE,
-            _ => step_display_name(step_id),
-        };
+        let title = result_title(step_id);
         let result = execution
             .context("No execution was recorded for this step.")
             .and_then(|execution| CompletionResult::load(run, execution))
@@ -65,7 +148,7 @@ impl CompletionResultDialog {
             step_id: step_id.to_owned(),
             execution: execution.map(|e| e.sequence),
             origin,
-            title: title.to_owned(),
+            title,
             difficulty: None,
             result,
             plan_reading: PlanReading::default(),
@@ -85,12 +168,22 @@ impl CompletionResult {
         // A step's current artifact pointer can belong to a different Review cycle.
         let id = execution.step_id.as_str();
         let step = run.metadata.graph.as_ref().and_then(|graph| graph.step(id));
-        let dir = Utf8Path::new(&execution.execution_dir);
         let markdown_name = if id == "plan" { "plan.md" } else { "output.md" };
         let markdown = step.map_or_else(
-            || matches!(id, "ask" | "plan") || run.task_dir.join(dir).join(markdown_name).is_file(),
+            || {
+                matches!(id, "ask" | "plan")
+                    || run
+                        .task_dir
+                        .join(Utf8Path::new(&execution.execution_dir))
+                        .join(markdown_name)
+                        .is_file()
+            },
             |step| step.artifact_format == StepArtifactFormat::Markdown,
         );
+        if !markdown && is_tests_result(step, id, None) {
+            return Ok(Self::Tests(load_tests_result(run, Some(execution))?));
+        }
+        let dir = Utf8Path::new(&execution.execution_dir);
         let relative = dir.join(if markdown {
             markdown_name
         } else {
@@ -127,12 +220,10 @@ impl CompletionResult {
         minimum: ReviewImpact,
     ) -> Result<Self> {
         let value = serde_json::from_str(text)?;
-        if let Some(step) = step
-            && !step.output_schema.is_null()
-        {
-            validate_json(&value, &step.output_schema)
-                .map_err(|_| anyhow!("The result does not match the saved step schema."))?;
+        if is_tests_result(step, id, None) {
+            return Ok(Self::Tests(parse_tests_value(value, step)?));
         }
+        validate_result_value(&value, step)?;
         let title = match step {
             Some(step) => step.output_type_title(),
             None => match id {
@@ -151,7 +242,7 @@ impl CompletionResult {
                 }
                 Self::Implementation(result)
             }
-            Some("RunTestsResult") => Self::Tests(serde_json::from_value(value)?),
+            Some("RunTestsResult") => Self::Tests(parse_tests_value(value, step)?),
             Some("ReviewResultV3") => Self::Review(
                 match step {
                     Some(step) => parse_review_artifact(step, value)?,
@@ -183,29 +274,7 @@ impl CompletionResult {
                 return completion_markdown_body(markdown, width, palette, icon_mode);
             }
             Self::Implementation(result) => implementation_checkpoint_body_text(result, palette),
-            Self::Tests(result) => {
-                let outcome = |passed| {
-                    if passed {
-                        Span::styled("Passed", palette.success)
-                    } else {
-                        Span::styled("Failed", palette.error)
-                    }
-                };
-                let mut text = Text::from(Line::from(outcome(result.passed)));
-                text.extend(Text::from(result.summary.clone()));
-                for command in &result.commands {
-                    let status = command.status_code.map_or_else(
-                        || " (no exit code)".to_owned(),
-                        |code| format!(" (exit {code})"),
-                    );
-                    text.push_line(Line::from(vec![
-                        outcome(command.success),
-                        Span::raw(status),
-                        Span::raw(format!("  {}", run_test_command_display(&command.command))),
-                    ]));
-                }
-                text
-            }
+            Self::Tests(result) => tests_result_body_text(result, palette),
             Self::Review(review, minimum) => {
                 let (verdict, icon, style) =
                     review_checkpoint_verdict_parts(review, *minimum, palette, icon_mode);

@@ -168,7 +168,7 @@ impl ReviewResultV3 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TestCommandResult {
     pub command: Vec<String>,
@@ -180,7 +180,7 @@ pub struct TestCommandResult {
     pub stderr: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunTestsResult {
     pub passed: bool,

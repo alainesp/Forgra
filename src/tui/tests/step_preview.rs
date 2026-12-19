@@ -3162,3 +3162,310 @@ fn history_token_cells_cover_normal_zero_incomplete_and_unavailable_attempts() {
     assert!(history.markdown.contains("1.0M+ / 500+ / —"));
     assert!(history.markdown.contains("— / — / —"));
 }
+
+fn failed_tests_result() -> serde_json::Value {
+    json!({
+        "passed": false,
+        "summary": "workflow tests failed",
+        "commands": [
+            {
+                "command": ["cargo", "fmt", "--check"],
+                "status_code": 0,
+                "success": true,
+                "stdout": "hidden fmt stdout",
+                "stderr": "hidden fmt stderr"
+            },
+            {
+                "command": ["cargo", "test"],
+                "status_code": 1,
+                "success": false,
+                "stdout": "hidden test stdout",
+                "stderr": "hidden test stderr"
+            }
+        ]
+    })
+}
+
+fn attach_run_tests_step(root: &Utf8Path, run: &mut RecentTask, step_id: &str) {
+    let step = Step::tool::<RunTestsResult>(
+        step_id,
+        ToolSpec::RunTests {
+            commands: Vec::new(),
+        },
+        Vec::new(),
+        StepMode::ReadOnly,
+    )
+    .unwrap();
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(vec![step]).unwrap());
+    let store = ArtifactStore::find_from(root, run.metadata.id).unwrap();
+    store.replace_metadata(&run.metadata).unwrap();
+    run.metadata = store.read_metadata().unwrap();
+}
+
+fn waiting_tests_checkpoint_task(root: &Utf8Path, step_id: &str) -> RecentTask {
+    let prompt = "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or stop the task.";
+    let mut run = waiting_question_task_with_id(
+        root,
+        None,
+        "checkpoint",
+        step_id,
+        prompt,
+        UserQuestionPresentation::Checkpoint {
+            step: step_id.to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    attach_run_tests_step(root, &mut run, step_id);
+    write_json(step_artifact_path(&run, step_id), &failed_tests_result()).unwrap();
+    run
+}
+
+fn assert_structured_tests_checkpoint(text: &str, title: &str) {
+    assert!(text.contains(title), "{text}");
+    assert!(!text.contains("Workflow Checkpoint"), "{text}");
+    assert!(text.contains("Failed"), "{text}");
+    assert!(text.contains("workflow tests failed"), "{text}");
+    assert!(text.contains("Passed (exit 0)"), "{text}");
+    assert!(text.contains("cargo fmt --check"), "{text}");
+    assert!(text.contains("Failed (exit 1)"), "{text}");
+    assert!(text.contains("cargo test"), "{text}");
+    assert!(!text.contains("\"passed\""), "{text}");
+    assert!(!text.contains("\"summary\""), "{text}");
+    assert!(!text.contains("hidden fmt stdout"), "{text}");
+    assert!(!text.contains("hidden test stderr"), "{text}");
+    assert!(text.contains("[ Continue ]"), "{text}");
+    assert!(text.contains("[ Retry ]"), "{text}");
+    assert!(text.contains("[ Stop ]"), "{text}");
+}
+
+#[test]
+fn waiting_failed_tests_checkpoint_renders_structured_tests_dialog() {
+    let (_temp, root) = temp_root();
+    let run = waiting_tests_checkpoint_task(&root, "tests");
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 120, 34);
+    assert_structured_tests_checkpoint(&text, "Tests");
+    for button in [
+        ApprovalButton::Continue,
+        ApprovalButton::Retry,
+        ApprovalButton::Block,
+    ] {
+        assert!(approval_button_hit(&app, button).area.width > 0);
+    }
+}
+
+#[test]
+fn restored_blocked_tests_checkpoint_without_question_payload_matches_waiting_dialog() {
+    let (_temp, root) = temp_root();
+    let run = reworkable_tests_blocked_task(&root);
+    write_json(step_artifact_path(&run, "tests"), &failed_tests_result()).unwrap();
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    store.remove_question("tests").unwrap();
+    let run = RecentTask {
+        task_dir: store.root().to_path_buf(),
+        metadata: store.read_metadata().unwrap(),
+    };
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.recent_tasks = vec![run.clone()];
+    let selection = TaskCardSelection::Recent(run.metadata.id);
+    app.selected_task_card = Some(selection);
+    click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+    assert_structured_tests_checkpoint(&render_to_text(&mut app, 120, 34), "Tests");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.pending_user_question_dialog().is_none());
+    click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+    assert_structured_tests_checkpoint(&render_to_text(&mut app, 120, 34), "Tests");
+}
+
+#[test]
+fn custom_run_tests_step_uses_display_name_in_preview_and_checkpoint() {
+    let (_preview_temp, preview_root) = temp_root();
+    let (mut preview_run, _) = single_artifact_recent_task(
+        &preview_root,
+        "verify",
+        "output.json",
+        &failed_tests_result().to_string(),
+    );
+    attach_run_tests_step(&preview_root, &mut preview_run, "verify");
+    let execution = preview_run
+        .metadata
+        .latest_step_execution("verify")
+        .unwrap()
+        .clone();
+    let (mut preview_app, _, _) = test_app_with_channels(preview_root);
+    preview_app.show_step_preview(CompletionResultDialog::for_step(
+        &preview_run,
+        "verify",
+        Some(&execution),
+        None,
+    ));
+    let preview_text = render_to_text(&mut preview_app, 120, 34);
+    assert!(preview_text.contains("verify"), "{preview_text}");
+    assert!(!preview_text.contains("Tests"), "{preview_text}");
+    assert!(preview_text.contains("Failed (exit 1)"), "{preview_text}");
+    assert!(preview_text.contains("[ Close ]"), "{preview_text}");
+
+    let (_checkpoint_temp, checkpoint_root) = temp_root();
+    let checkpoint_run = waiting_tests_checkpoint_task(&checkpoint_root, "verify");
+    let (mut checkpoint_app, _, _) = test_app_with_channels(checkpoint_root);
+    checkpoint_app.selected_task_card = Some(TaskCardSelection::Recent(checkpoint_run.metadata.id));
+    let checkpoint_text = render_to_text(&mut checkpoint_app, 120, 34);
+    assert_structured_tests_checkpoint(&checkpoint_text, "verify");
+    assert!(!checkpoint_text.contains("Tests"), "{checkpoint_text}");
+}
+
+#[test]
+fn unavailable_tests_checkpoint_shows_result_unavailable_instead_of_raw_json() {
+    for (name, content) in [("invalid", Some("{ malformed")), ("missing", None)] {
+        let (_temp, root) = temp_root();
+        let run = waiting_tests_checkpoint_task(&root, "tests");
+        let (mut app, _, _) = test_app_with_channels(root.clone());
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        let path = step_artifact_path(&run, "tests");
+        if let Some(content) = content {
+            fs::write(&path, content).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        project_fixture_tasks(&mut app);
+        let text = render_to_text(&mut app, 120, 34);
+        assert!(text.contains("Tests"), "{name}: {text}");
+        assert!(text.contains("Result unavailable."), "{name}: {text}");
+        assert!(!text.contains("Workflow Checkpoint"), "{name}: {text}");
+        assert!(!text.contains("\"passed\""), "{name}: {text}");
+        assert!(text.contains("[ Continue ]"), "{name}: {text}");
+        assert!(text.contains("[ Retry ]"), "{name}: {text}");
+        assert!(text.contains("[ Stop ]"), "{name}: {text}");
+        drop(app);
+
+        let preview = CompletionResultDialog::for_step(
+            &run,
+            "tests",
+            run.metadata.latest_step_execution("tests"),
+            None,
+        );
+        let (mut preview_app, _, _) = test_app_with_channels(root);
+        preview_app.show_step_preview(preview);
+        let preview_text = render_to_text(&mut preview_app, 120, 34);
+        assert!(
+            preview_text.contains("Result unavailable."),
+            "{name}: {preview_text}"
+        );
+        assert!(
+            !preview_text.contains("\"passed\""),
+            "{name}: {preview_text}"
+        );
+    }
+}
+
+fn waiting_reworkable_tests_checkpoint(root: &Utf8Path) -> (RecentTask, ArtifactStore) {
+    let run = reworkable_tests_blocked_task(root);
+    let store = ArtifactStore::find_from(root, run.metadata.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.status = TaskStatus::WaitingForUser;
+    metadata.step_mut("tests").unwrap().status = StepStatus::WaitingForUser;
+    metadata.step_mut("tests").unwrap().error = None;
+    store.replace_metadata(&metadata).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    (
+        RecentTask {
+            task_dir: store.root().to_path_buf(),
+            metadata,
+        },
+        store,
+    )
+}
+
+#[test]
+fn structured_tests_checkpoint_continue_retry_and_stop_keep_action_paths() {
+    let (_continue_temp, continue_root) = temp_root();
+    let (continue_run, continue_store) = waiting_reworkable_tests_checkpoint(&continue_root);
+    let (mut app, app_tx, log_tx) = test_app_with_channels(continue_root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(continue_run.metadata.id));
+    let initial = render_to_text(&mut app, 120, 34);
+    assert!(initial.contains("Tests"), "{initial}");
+    assert!(!initial.contains("Workflow Checkpoint"), "{initial}");
+    assert!(initial.contains("Failed (exit 1)"), "{initial}");
+    assert!(initial.contains("cargo fmt --check"), "{initial}");
+    assert!(!initial.contains("fmt stdout"), "{initial}");
+    let continue_hit = approval_button_hit(&app, ApprovalButton::Continue);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            continue_hit.area.x,
+            continue_hit.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let metadata = continue_store.read_metadata().unwrap();
+    assert_eq!(metadata.status, TaskStatus::Queued);
+    assert!(!continue_store.question_path("tests").exists());
+
+    let (_retry_temp, retry_root) = temp_root();
+    let (retry_run, retry_store) = waiting_reworkable_tests_checkpoint(&retry_root);
+    let (mut app, app_tx, log_tx) = test_app_with_channels(retry_root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(retry_run.metadata.id));
+    render_to_buffer(&mut app, 120, 34);
+    let retry = approval_button_hit(&app, ApprovalButton::Retry);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            retry.area.x,
+            retry.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    for ch in "fix tests".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let reworks = retry_store.test_reworks_for_step("tests").unwrap();
+    assert_eq!(reworks.len(), 1);
+    assert!(!reworks[0].automatic);
+    assert_eq!(reworks[0].feedback, "fix tests");
+    assert!(!retry_store.question_path("tests").exists());
+
+    let (_stop_temp, stop_root) = temp_root();
+    let (stop_run, stop_store) = waiting_reworkable_tests_checkpoint(&stop_root);
+    let (mut app, app_tx, log_tx) = test_app_with_channels(stop_root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(stop_run.metadata.id));
+    render_to_buffer(&mut app, 120, 34);
+    let stop = approval_button_hit(&app, ApprovalButton::Block);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            stop.area.x,
+            stop.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let metadata = stop_store.read_metadata().unwrap();
+    assert_eq!(metadata.status, TaskStatus::Blocked);
+    assert_eq!(metadata.step("tests").unwrap().status, StepStatus::Blocked);
+    assert!(!stop_store.question_path("tests").exists());
+}

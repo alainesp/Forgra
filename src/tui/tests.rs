@@ -15933,7 +15933,7 @@ fn dashboard_resume_reopens_hidden_checkpoint_dialogs() {
             UserQuestionPresentation::Checkpoint {
                 step: "tests".to_owned(),
             },
-            "Workflow Checkpoint",
+            "Tests",
         ),
         (
             UserQuestionPresentation::Failure {

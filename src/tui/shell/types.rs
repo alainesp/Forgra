@@ -707,6 +707,12 @@ impl UserQuestionDialog {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum TestsCheckpointResult {
+    Available(RunTestsResult),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum CheckpointBody {
     Plan {
         execution: Option<u32>,
@@ -715,6 +721,7 @@ pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
     Text(String),
     Implementation(ImplementationResult),
+    Tests(TestsCheckpointResult),
     CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),

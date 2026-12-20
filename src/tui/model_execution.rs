@@ -199,6 +199,15 @@ impl Forecast {
             plan.into_iter()
                 .flat_map(|e| &e.forecast)
                 .map(|s| {
+                    if s.disabled {
+                        return [
+                            format!("{} — Disabled", title(&s.step)),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        ];
+                    }
                     let [provider, model, effort] = planned_values(s).0;
                     [
                         title(&s.step),

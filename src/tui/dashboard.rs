@@ -2796,6 +2796,10 @@ impl TuiApp {
         let Some((run, step_id)) = self.task_card_step_output_target(selection, step_index) else {
             return;
         };
+        if crate::task_options::disabled_builtin_review(&run.metadata, &step_id) {
+            self.status_message = Some("Review was disabled for this task".to_owned());
+            return;
+        }
         if step_id == "rework" && run.metadata.active_implementation() != "implement" {
             let mut dialog = CompletionResultDialog::for_step(
                 run,
@@ -5248,12 +5252,16 @@ fn dashboard_step_tokens(
         .iter()
         .enumerate()
         .map(|(index, id)| {
-            let status = run
-                .metadata
-                .step(id)
-                .map(|step| (step.status, step.attempts))
-                .unwrap_or((crate::artifacts::StepStatus::Pending, 0));
-            let summary = steps
+            let disabled_review = crate::task_options::disabled_builtin_review(&run.metadata, id);
+            let status = if disabled_review {
+                (crate::artifacts::StepStatus::Pending, 0)
+            } else {
+                run.metadata
+                    .step(id)
+                    .map(|step| (step.status, step.attempts))
+                    .unwrap_or((crate::artifacts::StepStatus::Pending, 0))
+            };
+            let mut summary = steps
                 .get(index)
                 .cloned()
                 .unwrap_or_else(|| DashboardStepSummary {
@@ -5263,11 +5271,20 @@ fn dashboard_step_tokens(
                     round_cost: DashboardCostSummary::default(),
                     synthetic_state: None,
                 });
-            let (task_status, step_status, attempts) = summary
-                .synthetic_state
-                .map_or((run.metadata.status, status.0, status.1), |state| {
-                    (state.task_status, state.step_status, state.attempts)
-                });
+            if disabled_review {
+                summary.timer = None;
+                summary.cost = None;
+                summary.synthetic_state = None;
+            }
+            let (task_status, step_status, attempts) = if disabled_review {
+                (run.metadata.status, status.0, status.1)
+            } else {
+                summary
+                    .synthetic_state
+                    .map_or((run.metadata.status, status.0, status.1), |state| {
+                        (state.task_status, state.step_status, state.attempts)
+                    })
+            };
             DashboardStepToken {
                 step_index: index,
                 symbol: dashboard_step_icon(task_status, step_status, attempts, icon_mode)
@@ -7175,6 +7192,68 @@ mod tests {
             assert!(text.split_whitespace().any(|s| s == "tests"), "{text}");
         }
         assert_eq!(step_display_name("tests"), "Tests");
+    }
+
+    #[test]
+    fn disabled_review_marker_matches_unrun_step_unicode_and_ascii() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = dashboard_test_task(&root, "Disabled review", TaskStatus::Completed);
+        run.metadata.workflow_id = "plan_implement_review".to_owned();
+        let mut options = TaskOptions::default();
+        options.review_minimum = ReviewMinimum::Disabled;
+        run.metadata.runtime_options = Some(options);
+        let graph = crate::workflows::built_in_registry()
+            .unwrap()
+            .require("plan_implement_review")
+            .unwrap()
+            .graph(&crate::workflows::types::WorkflowInput {
+                user_prompt: "disabled".to_owned(),
+                target: root.clone(),
+                input: None,
+                image_attachments: Vec::new(),
+            })
+            .unwrap();
+        run.metadata.steps = graph
+            .steps()
+            .iter()
+            .map(|step| {
+                let mut state = StepTaskMetadata::pending(step);
+                state.status = if step.id == "review" {
+                    StepStatus::Skipped
+                } else {
+                    StepStatus::Completed
+                };
+                state
+            })
+            .collect();
+        run.metadata.set_test_graph(graph);
+        let palette = ThemePalette::default_theme();
+        for mode in [IconMode::Unicode, IconMode::Ascii] {
+            let tokens = dashboard_step_tokens(&run, &[], mode, palette);
+            let review = tokens.iter().find(|token| token.label == "review").unwrap();
+            assert_eq!(
+                review.symbol,
+                dashboard_step_icon(
+                    TaskStatus::Completed,
+                    crate::artifacts::StepStatus::Pending,
+                    0,
+                    mode,
+                )
+            );
+            assert_eq!(
+                review.style,
+                dashboard_step_style(
+                    TaskStatus::Completed,
+                    crate::artifacts::StepStatus::Pending,
+                    0,
+                    palette,
+                )
+            );
+            assert_eq!(review.style.fg, Some(Color::DarkGray));
+            assert!(review.timer.is_none() && review.cost.is_none());
+        }
     }
 
     #[test]

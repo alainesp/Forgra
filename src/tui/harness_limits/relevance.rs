@@ -135,6 +135,13 @@ fn workflow_models(
         .steps()
         .iter()
         .filter(|step| composer_workflow_step_has_profile(step))
+        .filter(|step| {
+            !crate::task_options::builtin_review_step_disabled(
+                &metadata.workflow_id,
+                &step.id,
+                options.review_minimum,
+            )
+        })
         .flat_map(|step| {
             possible_step_profiles(Some(metadata), step, options, config, catalog)
                 .into_iter()
@@ -250,10 +257,18 @@ impl TuiApp {
             .and_then(|cache| cache.graph.as_ref())
             .map(|graph| {
                 let profiles = self.workflow_preview_profiles(id);
+                let review_minimum = profiles.review_minimum();
                 graph
                     .steps()
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
+                    .filter(|step| {
+                        !crate::task_options::builtin_review_step_disabled(
+                            id,
+                            &step.id,
+                            review_minimum,
+                        )
+                    })
                     .flat_map(|step| profiles.candidates(step))
                     .filter_map(|profile| QuotaModel::new(profile.harness, profile.model))
                     .collect()

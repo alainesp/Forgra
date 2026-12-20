@@ -862,6 +862,8 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 ),
                 PreferenceRow::Control(label, action) => {
+                    let disabled = action == SettingsAction::ReviewEffort
+                        && !self.settings_review_effort_enabled();
                     let line = self.settings_action_line(
                         label,
                         action,
@@ -869,18 +871,21 @@ impl TuiApp {
                         column,
                         usize::from(inner.width),
                     );
-                    let mut area = rect;
-                    if action == SettingsAction::SaveGlobalDefaults {
-                        area.x = rect.x.saturating_add(2);
-                        area.width = line.width().min(rect.width as usize).saturating_sub(2) as u16;
+                    if !disabled {
+                        let mut area = rect;
+                        if action == SettingsAction::SaveGlobalDefaults {
+                            area.x = rect.x.saturating_add(2);
+                            area.width =
+                                line.width().min(rect.width as usize).saturating_sub(2) as u16;
+                        }
+                        self.layout.main_content_hits.push(MainContentHit {
+                            pane_id,
+                            tab_id,
+                            scope: TaskDetailHitScope::Tab,
+                            area,
+                            kind: MainContentHitKind::SettingsAction(action),
+                        });
                     }
-                    self.layout.main_content_hits.push(MainContentHit {
-                        pane_id,
-                        tab_id,
-                        scope: TaskDetailHitScope::Tab,
-                        area,
-                        kind: MainContentHitKind::SettingsAction(action),
-                    });
                     line
                 }
             };
@@ -896,7 +901,13 @@ impl TuiApp {
         column: usize,
         width: usize,
     ) -> Line<'static> {
-        let style = preference_row_style(selected, self.palette);
+        let review_effort_disabled =
+            action == SettingsAction::ReviewEffort && !self.settings_review_effort_enabled();
+        let style = if review_effort_disabled {
+            self.palette.muted_style()
+        } else {
+            preference_row_style(selected, self.palette)
+        };
         let (value, picker, hint) = match action {
             SettingsAction::MaxActiveTasks => (
                 PreferenceValue::Plain(
@@ -925,13 +936,17 @@ impl TuiApp {
                         .label()
                         .to_owned(),
                 ),
-                true,
+                !review_effort_disabled,
                 None,
             ),
             SettingsAction::MinimumReviewImpact => (
-                PreferenceValue::Plain(format!("{:?}", self.forgra_config.review.minimum_impact)),
+                PreferenceValue::Plain(self.forgra_config.review.minimum_impact.label().to_owned()),
                 true,
-                Some("Findings below the minimum are optional."),
+                Some(if self.forgra_config.review.minimum_impact.is_disabled() {
+                    "Tests proceed directly to Git."
+                } else {
+                    "Findings below the minimum are optional."
+                }),
             ),
             SettingsAction::SaveGlobalDefaults => {
                 let title = truncate_display_width(label, width.saturating_sub(4));

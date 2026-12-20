@@ -290,7 +290,7 @@ Use `{{#if review_all_findings_selected}}…{{/if}}` for complete, nonempty sele
 
 Numbered rework history keeps the complete original review and, for filtered rework, the selected zero-based indices in the original array. Resume and retry use the recorded selection. A later Review examines the work afresh and can report skipped issues again.
 
-Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Tests and Review repairs keep the selected Implement role and use its effort as the baseline. An explicit Manual effort stays pinned unless you choose a different effort for that repair. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review.
+Submitting the [Review checklist](tui.md#review-checkpoint) records the feedback and resets Implement and its descendants. Manual submissions leave the automatic Review budget unchanged. Tests and Review repairs keep the selected Implement role and use its effort as the baseline. An explicit Manual effort stays pinned unless you choose a different effort for that repair. In `plan_implement_review`, Tests run after Implement clears its checkpoint. Passing Tests lead to a fresh read-only Review unless the saved minimum is Disabled, in which case Review is skipped and execution continues directly to Git.
 
 #### Review repair effort
 
@@ -305,8 +305,13 @@ The default review prompt `workflow.plan_implement_review.review_v3` receives th
 | Low | High, Medium, Low | None |
 | Medium (default) | High, Medium | Low |
 | High | High | Medium, Low |
+| Disabled | None; Review is skipped and Tests proceed directly to Git | Not produced |
 
 The TUI, CLI and unattended automation save the minimum in task options at launch or queue time, including when queueing from Backlog. Checkpoint answers, restarts, retries and resumes keep that value. Older tasks without a saved minimum use Low. Automatic Review advances without spending its rework attempt when every finding is optional. Manual Review always pauses.
+
+`ReviewMinimum` adds `disabled` to the three `ReviewImpact` finding levels. Disabled applies only to the built-in workflow Review step; standalone interactive reviews, reviewer role settings and unrelated workflows are unchanged. No finding qualifies against Disabled, and `ReviewResultV3` continues to accept only High, Medium and Low findings. The workflow graph and frozen prompt snapshots stay intact. When execution reaches a disabled Review in either Manual or Automatic mode, including after Tests or delivery rework, Forgra persists `Skipped` with zero attempts before dispatch, produces no reviewer invocation, artifact, checkpoint, usage or rework, and continues to Git through its normal execution path. An explicit Review retry is rejected before changing task state.
+
+Reviewer-specific image validation, skill resolution, Plan difficulty forecasts and active usage reservations exclude disabled Review. The forecast shows `Review — Disabled` without a provider, model, effort or reservation. Normal configuration validation and prompt snapshots still run. Disabling Review adds no delivery warning.
 
 ```json
 {"blockers":[{"impact":"high","issue":"src/storage.rs:42 discards pending changes when recovery fails."}]}
@@ -332,7 +337,7 @@ Manual checkpoints are attached to completed steps, after the artifact is durabl
 - CLI `--reject [feedback]` or `--reject-file <path>` resumes after resetting Plan, a generic step or a failed step for retry. Rejecting a Review with no findings retries Review alone with its configured effort and any retry feedback. Rejecting a Review with findings or failed Tests records rework and resets Implement and its descendants. Conflict checkpoints reject this action.
 - `--dismiss` leaves the task blocked.
 - CLI `--answer-json` and `--answer-file` record ask-user or harness input without resuming. Answer any remaining questions, then run `forgra task resume <task_id>`. Live TUI dialogs can return answers to the waiting worker directly.
-- `task retry-step` normally resets only the requested step and visits it and unfinished steps with the saved options. Other completed or skipped steps stay terminal. For a blocked failed test, retrying Tests or its implementation can instead start test rework from Implement. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, test, and delivery safeguards.
+- `task retry-step` normally resets only the requested step and visits it and unfinished steps with the saved options. Other completed or skipped steps stay terminal. Retrying the built-in Review step of a task with Disabled saved fails with an explanation before changing task state. For a blocked failed test, retrying Tests or its implementation can instead start test rework from Implement. An explicit git-step retry replays the latest durable `original.patch`, including after a completed task released its pooled worktree, before applying the normal stale-HEAD, conflict, path-scope, test, and delivery safeguards.
 
 Continuing from a failed step marks that step skipped. Downstream model prompts render a visible `Step skipped; no artifact produced.` marker for a skipped required artifact instead of opening a nonexistent file; a missing artifact from any completed or otherwise non-skipped prerequisite remains an error.
 

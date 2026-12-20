@@ -6809,7 +6809,7 @@ fn review_dialog_body(
 
 fn review_checkpoint_verdict_parts(
     review: &ReviewResultV3,
-    minimum: ReviewImpact,
+    minimum: crate::workflows::types::ReviewMinimum,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> (&'static str, &'static str, Style) {
@@ -6834,7 +6834,7 @@ fn review_checkpoint_verdict_parts(
 
 pub(super) fn review_verdict_title_line(
     review: &ReviewResultV3,
-    minimum: ReviewImpact,
+    minimum: crate::workflows::types::ReviewMinimum,
     palette: ThemePalette,
     icon_mode: IconMode,
     compact: bool,
@@ -6847,12 +6847,12 @@ pub(super) fn review_verdict_title_line(
             "Passed"
         };
         Line::from(Span::styled(
-            format!("{verdict} · Minimum {minimum:?}"),
+            format!("{verdict} · Minimum {}", minimum.label()),
             style,
         ))
     } else {
         Line::from(Span::styled(
-            format!("{icon} {label} · Minimum {minimum:?}"),
+            format!("{icon} {label} · Minimum {}", minimum.label()),
             style,
         ))
     }

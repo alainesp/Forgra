@@ -8,7 +8,7 @@ use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, CodexServiceTier
 use crate::harness_config::HarnessProfile;
 use crate::labels::normalize_labels;
 use crate::workflows::types::{
-    HarnessKind, HarnessRole, Step, StepAutomationMode, TaskAutomationMode,
+    HarnessKind, HarnessRole, ReviewMinimum, Step, StepAutomationMode, TaskAutomationMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +84,7 @@ pub struct TaskOptions {
     #[serde(default)]
     pub(crate) review_rework_effort: crate::harness_config::ReviewReworkEffort,
     #[serde(default = "legacy_review_minimum")]
-    pub(crate) review_minimum: crate::workflows::types::ReviewImpact,
+    pub(crate) review_minimum: ReviewMinimum,
     #[serde(deserialize_with = "step_map")]
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
     #[serde(deserialize_with = "step_map")]
@@ -110,15 +110,31 @@ pub struct TaskOptions {
     git_delivery: Option<TaskDeliveryOptions>,
 }
 
-fn legacy_review_minimum() -> crate::workflows::types::ReviewImpact {
-    crate::workflows::types::ReviewImpact::Low
+fn legacy_review_minimum() -> ReviewMinimum {
+    ReviewMinimum::Low
 }
 
-pub(crate) fn review_minimum(metadata: &TaskMetadata) -> crate::workflows::types::ReviewImpact {
+pub(crate) fn review_minimum(metadata: &TaskMetadata) -> ReviewMinimum {
     metadata
         .runtime_options
         .as_ref()
         .map_or_else(legacy_review_minimum, |options| options.review_minimum)
+}
+
+/// Disabled applies only to the built-in Plan → Implement → Review → Git
+/// Review step, never to work from another workflow or a custom graph step.
+pub(crate) fn builtin_review_step_disabled(
+    workflow_id: &str,
+    step_id: &str,
+    minimum: ReviewMinimum,
+) -> bool {
+    workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+        && step_id == "review"
+        && minimum.is_disabled()
+}
+
+pub(crate) fn disabled_builtin_review(metadata: &TaskMetadata, step_id: &str) -> bool {
+    builtin_review_step_disabled(&metadata.workflow_id, step_id, review_minimum(metadata))
 }
 
 impl TaskOptions {

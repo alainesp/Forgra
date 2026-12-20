@@ -451,6 +451,32 @@ fn unavailable_difficulty_badge_stays_plain_without_io() {
 }
 
 #[test]
+fn disabled_review_forecast_shows_only_step_and_disabled_label() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "## My plan");
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    let mut disabled = recorded_request().selection;
+    disabled.disabled = true;
+    disabled.step = "review".into();
+    disabled.role = None;
+    disabled.model = None;
+    disabled.effort = None;
+    disabled.manual = false;
+    run.metadata.step_executions[0].forecast.push(disabled);
+    let forecast = model_execution::Forecast::new(Some(&run.metadata.step_executions[0]));
+    assert_eq!(
+        forecast.rows(),
+        &[[
+            "Review — Disabled".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ]]
+    );
+}
+
+#[test]
 fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     let (_temp, root) = temp_root();
     let mut run = waiting_question_task_with_id(
@@ -1651,6 +1677,7 @@ fn recorded_request() -> crate::artifacts::ModelRequest {
         index: 1,
         status: HarnessInvocationStatus::Completed,
         selection: ModelSelection {
+            disabled: false,
             step: "plan".into(),
             role: Some(HarnessRole::WorkflowPlan),
             plan: None,
@@ -4396,7 +4423,7 @@ fn structured_tests_checkpoint_continue_retry_and_stop_keep_action_paths() {
 
 fn review_preview_task(
     root: &Utf8Path,
-    minimum: crate::workflows::types::ReviewImpact,
+    minimum: crate::workflows::types::ReviewMinimum,
     blockers: serde_json::Value,
 ) -> RecentTask {
     let (mut run, _) = single_artifact_recent_task(
@@ -4414,7 +4441,7 @@ fn review_preview_task(
 
 #[test]
 fn review_preview_verdict_titles_style_and_bodies_without_io() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     for (blocking, blockers, expected_title, expected_body) in [
         (
             true,
@@ -4434,7 +4461,7 @@ fn review_preview_verdict_titles_style_and_bodies_without_io() {
     ] {
         for theme in crate::tui::config::THEME_INFOS {
             let (_temp, root) = temp_root();
-            let run = review_preview_task(&root, ReviewImpact::High, blockers.clone());
+            let run = review_preview_task(&root, ReviewMinimum::High, blockers.clone());
             let (mut app, _tx, _logs) = test_app_with_channels(root);
             app.palette = (theme.palette)();
             let expected_color = if blocking {
@@ -4505,9 +4532,9 @@ fn review_preview_verdict_titles_style_and_bodies_without_io() {
 
 #[test]
 fn review_clean_preview_shows_muted_selectable_no_findings_and_copies_it() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     let (_temp, root) = temp_root();
-    let run = review_preview_task(&root, ReviewImpact::Medium, json!([]));
+    let run = review_preview_task(&root, ReviewMinimum::Medium, json!([]));
     let (mut app, tx, logs) = test_app_with_channels(root);
     app.show_step_preview(CompletionResultDialog::for_step(
         &run,
@@ -4543,7 +4570,7 @@ fn review_clean_preview_shows_muted_selectable_no_findings_and_copies_it() {
 
 #[test]
 fn review_preview_copy_findings_and_placeholder_with_history_without_io() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     for archived in [false, true] {
         for (blockers, expected_body) in [
             (
@@ -4556,7 +4583,7 @@ fn review_preview_copy_findings_and_placeholder_with_history_without_io() {
             (json!([]), "No findings."),
         ] {
             let (_temp, root) = temp_root();
-            let mut run = review_preview_task(&root, ReviewImpact::Medium, blockers);
+            let mut run = review_preview_task(&root, ReviewMinimum::Medium, blockers);
             let mut request = recorded_request();
             request.selection.step = "review".into();
             request.selection.role = Some(HarnessRole::WorkflowReview);
@@ -4615,7 +4642,7 @@ fn review_preview_copy_findings_and_placeholder_with_history_without_io() {
 
 #[test]
 fn review_preview_ascii_and_narrow_compact_titles_without_io() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     for (blockers, expected_title) in [
         (
             json!([{"impact": "high", "issue": "blocking"}]),
@@ -4627,7 +4654,7 @@ fn review_preview_ascii_and_narrow_compact_titles_without_io() {
         ),
     ] {
         let (_temp, root) = temp_root();
-        let run = review_preview_task(&root, ReviewImpact::High, blockers);
+        let run = review_preview_task(&root, ReviewMinimum::High, blockers);
         let (mut app, _tx, _logs) = test_app_with_channels(root);
         app.icon_mode = IconMode::Ascii;
         app.show_step_preview(CompletionResultDialog::for_step(
@@ -4676,7 +4703,7 @@ fn review_preview_ascii_and_narrow_compact_titles_without_io() {
         ),
     ] {
         let (_temp, root) = temp_root();
-        let run = review_preview_task(&root, ReviewImpact::High, blockers);
+        let run = review_preview_task(&root, ReviewMinimum::High, blockers);
         let (mut app, _tx, _logs) = test_app_with_channels(root);
         app.show_step_preview(CompletionResultDialog::for_step(
             &run,
@@ -4733,13 +4760,13 @@ fn review_preview_ascii_and_narrow_compact_titles_without_io() {
 
 #[test]
 fn review_invalid_or_unavailable_preview_keeps_neutral_title() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     let (_invalid_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "review", "output.json", "not json");
     run.metadata
         .runtime_options
         .get_or_insert_default()
-        .review_minimum = ReviewImpact::High;
+        .review_minimum = ReviewMinimum::High;
     let (mut app, _tx, _logs) = test_app_with_channels(root.clone());
     app.show_step_preview(CompletionResultDialog::for_step(
         &run,

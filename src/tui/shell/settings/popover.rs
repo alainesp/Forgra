@@ -7,6 +7,10 @@ impl TuiApp {
         };
         match &popover {
             SettingsPopover::ReviewEffort { selected } => {
+                if !self.settings_review_effort_enabled() {
+                    self.settings.popover = None;
+                    return;
+                }
                 let entries = crate::harness_config::ReviewReworkEffort::ALL
                     .map(|impact| impact.label().to_owned());
                 self.render_settings_list_popover(
@@ -21,7 +25,7 @@ impl TuiApp {
                 );
             }
             SettingsPopover::ReviewImpact { selected } => {
-                let entries = REVIEW_IMPACTS.map(|impact| format!("{impact:?}"));
+                let entries = REVIEW_IMPACTS.map(|impact| impact.label().to_owned());
                 self.render_settings_list_popover(
                     frame,
                     area,

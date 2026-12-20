@@ -41,15 +41,24 @@ impl TaskCostForecastInput {
 
     #[cfg(test)]
     fn with_defaults(metadata: TaskMetadata) -> Self {
+        let options = metadata.runtime_options.clone().unwrap_or_default();
         Self::new(
             metadata,
-            TaskOptions::default(),
+            options,
             crate::harness_config::ForgraConfig::default(),
             HarnessCatalog::with_static_fallbacks(),
         )
     }
 
     fn step_harness_kinds(&self, step: &StepTaskMetadata) -> BTreeSet<HarnessKind> {
+        if crate::task_options::builtin_review_step_disabled(
+            &self.metadata.workflow_id,
+            &step.id,
+            self.run_options.review_minimum,
+        ) || crate::task_options::disabled_builtin_review(&self.metadata, &step.id)
+        {
+            return BTreeSet::new();
+        }
         let Some(graph_step) = self
             .metadata
             .graph
@@ -659,7 +668,14 @@ fn estimate_remaining_task_cost_bands(
     let period = PricingPeriod::at(now);
     let mut unfinished = BTreeMap::<HarnessKind, Vec<(&str, f64)>>::new();
     for step in &input.metadata.steps {
-        if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+        if matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
+            || crate::task_options::builtin_review_step_disabled(
+                &input.metadata.workflow_id,
+                &step.id,
+                input.run_options.review_minimum,
+            )
+            || crate::task_options::disabled_builtin_review(&input.metadata, &step.id)
+        {
             continue;
         }
         for harness in input.step_harness_kinds(step) {
@@ -1159,6 +1175,47 @@ mod tests {
         );
         assert_eq!(already_reset[0].windows.len(), 1);
         assert_eq!(already_reset[0].windows[0].kind, LimitWindowKind::Weekly);
+    }
+
+    #[test]
+    fn disabled_review_excludes_forecast_and_active_usage_reservations() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let runs = [1, 3, 5, 7, 9]
+            .into_iter()
+            .map(|cost| {
+                recent(metadata(
+                    crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+                    TaskStatus::Completed,
+                    now - time::Duration::days(1),
+                    vec![dollar_step("review", cost, StepStatus::Completed)],
+                ))
+            })
+            .collect::<Vec<_>>();
+        let tasks = limit_task_metadata(&runs, []);
+        let task = metadata(
+            crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+            TaskStatus::Running,
+            now,
+            vec![
+                dollar_step("implement", 4, StepStatus::Completed),
+                dollar_step("review", 0, StepStatus::Running),
+            ],
+        );
+        let mut options = TaskOptions::default();
+        options.review_minimum = ReviewMinimum::Disabled;
+        let candidate = forecast_input(task.clone(), options);
+        assert!(
+            estimate_remaining_task_cost_bands(&tasks, &candidate, now).is_empty(),
+            "disabled Review must not reserve reviewer usage"
+        );
+        let reserved = active_limit_reservations(&tasks, &[candidate], Uuid::new_v4(), now);
+        assert!(reserved.is_empty());
+
+        let enabled = forecast_input(task, TaskOptions::default());
+        assert!(
+            !estimate_remaining_task_cost_bands(&tasks, &enabled, now).is_empty(),
+            "enabled Review keeps its reviewer reservation"
+        );
     }
 
     #[test]

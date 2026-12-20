@@ -86,16 +86,32 @@ pub(in crate::tui) fn settings_first_action() -> SettingsAction {
         .expect("Preferences has controls")
 }
 
-pub(in crate::tui) fn settings_next_action(action: SettingsAction) -> SettingsAction {
-    let mut actions = preference_actions();
-    actions.find(|&item| item == action);
-    actions.next().unwrap_or(action)
+pub(in crate::tui) fn settings_next_action(
+    action: SettingsAction,
+    review_effort_enabled: bool,
+) -> SettingsAction {
+    let actions = preference_actions().collect::<Vec<_>>();
+    let Some(index) = actions.iter().position(|&item| item == action) else {
+        return action;
+    };
+    actions[index.saturating_add(1)..]
+        .iter()
+        .copied()
+        .find(|item| *item != SettingsAction::ReviewEffort || review_effort_enabled)
+        .unwrap_or(action)
 }
 
-pub(in crate::tui) fn settings_previous_action(action: SettingsAction) -> SettingsSelection {
-    preference_actions()
-        .take_while(|&item| item != action)
-        .last()
+pub(in crate::tui) fn settings_previous_action(
+    action: SettingsAction,
+    review_effort_enabled: bool,
+) -> SettingsSelection {
+    let actions = preference_actions().collect::<Vec<_>>();
+    let index = actions.iter().position(|&item| item == action).unwrap_or(0);
+    actions[..index]
+        .iter()
+        .rev()
+        .copied()
+        .find(|item| *item != SettingsAction::ReviewEffort || review_effort_enabled)
         .map(SettingsSelection::Action)
         .unwrap_or_else(|| SettingsSelection::Role(settings_roles().len().saturating_sub(1)))
 }

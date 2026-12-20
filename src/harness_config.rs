@@ -552,7 +552,7 @@ impl ReviewReworkEffort {
 pub struct ReviewConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rework_effort: Option<ReviewReworkEffort>,
-    pub minimum_impact: crate::workflows::types::ReviewImpact,
+    pub minimum_impact: crate::workflows::types::ReviewMinimum,
 }
 
 impl<'de> Deserialize<'de> for ReviewConfig {
@@ -612,7 +612,7 @@ pub(crate) fn update_review_effort(base: &Utf8Path, effort: ReviewReworkEffort) 
 }
 pub(crate) fn update_review_minimum(
     base: &Utf8Path,
-    minimum: crate::workflows::types::ReviewImpact,
+    minimum: crate::workflows::types::ReviewMinimum,
 ) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
@@ -915,7 +915,7 @@ pub(crate) fn apply_onboarding_config(
     approval_policy: ApprovalPolicy,
     queue_tests: Option<&[Vec<String>]>,
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
-    minimum: Option<(crate::workflows::types::ReviewImpact, ReviewReworkEffort)>,
+    minimum: Option<(crate::workflows::types::ReviewMinimum, ReviewReworkEffort)>,
 ) -> Result<Option<serde_json::Value>> {
     if !HarnessKind::REAL_HARNESSES.contains(&primary_harness) {
         bail!(
@@ -986,7 +986,7 @@ pub(crate) fn apply_onboarding_config(
 
 pub(crate) fn restore_onboarding_review(
     base: &Utf8Path,
-    applied: (crate::workflows::types::ReviewImpact, ReviewReworkEffort),
+    applied: (crate::workflows::types::ReviewMinimum, ReviewReworkEffort),
     previous: Option<serde_json::Value>,
 ) -> Result<()> {
     let path = config_path(base);

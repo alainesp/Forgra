@@ -99,10 +99,10 @@ use crate::workflows::types::{
     ConflictResolutionResult, FeatureSuggestionsResult, FinalWorkflowResult, ForEachItemsResult,
     GateResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind, HarnessRole,
     ImplementationFileLineStats, PermissionPosture, ResearchEvidenceKind, ResearchStatus,
-    ReviewImpact, ReviewResultV3, RunTestsResult, Step, StepArtifactFormat, StepAutomationMode,
-    StepCheckpointKind, StepKind, StepMode, ToolSpec, UserQuestion, UserQuestionOption,
-    UserQuestionPresentation, WorkflowGraph, WorkflowInput, feature_suggestion_title_key,
-    validate_conflict_resolution_contract,
+    ReviewImpact, ReviewMinimum, ReviewResultV3, RunTestsResult, Step, StepArtifactFormat,
+    StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec, UserQuestion,
+    UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
+    feature_suggestion_title_key, validate_conflict_resolution_contract,
 };
 use conflict_scope::{Continuation, Phase};
 pub(crate) use conflict_scope::{
@@ -701,6 +701,7 @@ fn explain_base(
         },
         fallback,
         rework: None,
+        disabled: false,
     }
 }
 
@@ -726,6 +727,29 @@ pub(crate) fn execution_forecast(
         .into_iter()
         .filter_map(|id| {
             let step = graph.step(id)?;
+            if crate::task_options::builtin_review_step_disabled(
+                &meta.workflow_id,
+                &step.id,
+                opts.review_minimum,
+            ) || crate::task_options::disabled_builtin_review(meta, &step.id)
+            {
+                return Some(crate::artifacts::ModelSelection {
+                    step: step.id.clone(),
+                    role: None,
+                    plan: Some(plan.sequence),
+                    difficulty: rating,
+                    manual: false,
+                    harness: step.harness,
+                    model: None,
+                    effort: None,
+                    provider_origin: crate::artifacts::SelectionOrigin::Profile,
+                    model_origin: crate::artifacts::SelectionOrigin::Profile,
+                    effort_origin: crate::artifacts::SelectionOrigin::Profile,
+                    fallback: None,
+                    rework: None,
+                    disabled: true,
+                });
+            }
             let role = role_for_rating(step, opts, meta, rating);
             let mut selection = explained_profile(step, role, opts, config, catalog).1;
             selection.plan = Some(plan.sequence);
@@ -810,6 +834,14 @@ fn reconcile_pinned_skill_sources(
 
     for step in graph.steps() {
         if !should_run_step(metadata, &step.id, retry_step) {
+            continue;
+        }
+        if crate::task_options::builtin_review_step_disabled(
+            &metadata.workflow_id,
+            &step.id,
+            run_options.review_minimum,
+        ) || crate::task_options::disabled_builtin_review(metadata, &step.id)
+        {
             continue;
         }
         if !step_emits_harness_request_with_skill(step) {
@@ -1042,13 +1074,21 @@ pub(crate) fn validate_workflow_image_input(
 ) -> Result<()> {
     let repo = GitRepo::require(target)?;
     let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
+    let mut options = options.clone();
+    if settings.harness_config.review.minimum_impact.is_disabled() {
+        options.review_minimum = ReviewMinimum::Disabled;
+    }
     validate_image_profiles(
         None,
         graph,
-        options,
+        &options,
         &settings.harness_config,
         &settings.model_catalog,
     )
+}
+
+fn builtin_review_step_shape(step: &Step) -> bool {
+    step.id == "review" && step.checkpoint_kind() == Some(StepCheckpointKind::ReviewResult)
 }
 
 fn validate_image_profiles(
@@ -1064,6 +1104,17 @@ fn validate_image_profiles(
         .iter()
         .filter(|step| matches!(step.kind, StepKind::Harness))
     {
+        let disabled_review = builtin_review_step_shape(step)
+            && (options.review_minimum.is_disabled()
+                && task.is_none_or(|metadata| {
+                    metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                })
+                || task.is_some_and(|metadata| {
+                    crate::task_options::disabled_builtin_review(metadata, &step.id)
+                }));
+        if disabled_review {
+            continue;
+        }
         for (role, profile) in possible_step_profiles(task, step, options, config, catalog) {
             if let Err(error) =
                 catalog.validate_image_input(profile.harness, profile.model.as_deref())
@@ -3188,7 +3239,11 @@ impl TaskRunner {
         let execution_store = ArtifactStore::find_from(base, task_id)?;
         let _execution_lock = execution_store.acquire_execution_lock()?;
         let saved = execution_store.read_metadata()?;
-        require_saved_step(&saved, &saved.action_id(step_id)?)?;
+        let saved_action = saved.action_id(step_id)?;
+        require_saved_step(&saved, &saved_action)?;
+        if crate::task_options::disabled_builtin_review(&saved, &saved_action) {
+            bail!("Cannot retry Review because it was disabled for this task.");
+        }
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         // Recovering an interrupted send-back can advance the active round.
         let action = metadata.action_id(step_id)?;
@@ -3636,6 +3691,16 @@ impl TaskRunner {
         automatic_review_reworks: &'a mut u32,
     ) -> Pin<Box<dyn Future<Output = Result<StepDisposition>> + Send + 'a>> {
         Box::pin(async move {
+            if crate::task_options::builtin_review_step_disabled(
+                &metadata.workflow_id,
+                &step.id,
+                options.run_options.review_minimum,
+            ) || crate::task_options::disabled_builtin_review(metadata, &step.id)
+            {
+                metadata.update_step(&step.id, StepTaskMetadata::mark_skipped)?;
+                store.write_runtime_metadata_preserving_user_fields(metadata)?;
+                return Ok(StepDisposition::Continue);
+            }
             match &step.kind {
                 StepKind::Harness => {
                     self.execute_harness_step(
@@ -7769,7 +7834,7 @@ pub(crate) fn parse_review_artifact(step: &Step, value: Value) -> Result<ReviewR
 
 fn qualifying_feedback(
     review: &ReviewResultV3,
-    minimum: ReviewImpact,
+    minimum: ReviewMinimum,
     note: &str,
 ) -> Result<(String, Vec<usize>)> {
     let (indices, mut lines): (Vec<_>, Vec<_>) = review
@@ -10459,7 +10524,7 @@ fn test_command_transcript_event(batch_id: Uuid, event: TestCommandProgress) -> 
 }
 
 fn gate_artifact_passed(
-    minimum: ReviewImpact,
+    minimum: ReviewMinimum,
     source: Option<&Step>,
     value: Value,
 ) -> Result<bool> {
@@ -10887,7 +10952,7 @@ pub fn override_blocking_review_approval(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewCheckpoint {
     pub artifact: ReviewResultV3,
-    pub minimum: ReviewImpact,
+    pub minimum: ReviewMinimum,
     question_path: Option<String>,
     attempt: u32,
     execution: Option<u32>,
@@ -17870,7 +17935,7 @@ mod tests {
             },
         )]);
 
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::High).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
         let pending = runner
             .create_pending_with_options(
                 "readonly",
@@ -17880,9 +17945,9 @@ mod tests {
             )
             .unwrap();
 
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::Low).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
         let mut options = options;
-        options.review_minimum = ReviewImpact::High;
+        options.review_minimum = ReviewMinimum::High;
         let started = runner
             .start_prepared(&target, pending.task_id, TaskControl::default())
             .await
@@ -27997,7 +28062,7 @@ exit 1
     #[tokio::test]
     async fn review_manual_block_waits_and_dismiss_blocks_run() {
         let (_temp, target) = temp_git_repo();
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::Low).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -28577,7 +28642,7 @@ exit 1
     #[tokio::test]
     async fn review_automatic_falls_back_to_manual_after_retry_limit() {
         let (_temp, target) = temp_git_repo();
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::Low).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -33703,7 +33768,7 @@ exit 1
 
     async fn resume_review_blocked_run_waits_for_user_action(enqueue_before_resume: bool) {
         let (_temp, target) = temp_git_repo();
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::Low).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -34286,7 +34351,7 @@ exit 1
     #[tokio::test]
     async fn review_selection_survives_resume_retry_and_custom_templates() {
         let (_temp, target) = temp_git_repo();
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::High).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
         let mut implement =
             mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![])
                 .unwrap()
@@ -34344,8 +34409,8 @@ exit 1
         let mut metadata = store.read_metadata().unwrap();
         let graph = metadata.graph.clone().unwrap();
         let question = metadata.step("review").unwrap().pending_question.clone();
-        assert_eq!(review_minimum(&metadata), ReviewImpact::High);
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::Low).unwrap();
+        assert_eq!(review_minimum(&metadata), ReviewMinimum::High);
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
         store
             .append_review_rework("review", "implement", "old history")
             .unwrap();
@@ -34455,7 +34520,7 @@ exit 1
         )
         .unwrap();
         assert_eq!(next.requested.as_deref(), Some("medium"));
-        assert_eq!(review_minimum(&current), ReviewImpact::High);
+        assert_eq!(review_minimum(&current), ReviewMinimum::High);
         assert_ne!(current.step("review").unwrap().pending_question, question);
         assert_eq!(store.read_artifact("review").unwrap(), original);
     }
@@ -36043,7 +36108,7 @@ exit 1
     #[tokio::test]
     async fn blocking_review_saves_and_releases_implementation_worktree() {
         let (_temp, target) = temp_git_repo();
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::Low).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -38061,8 +38126,8 @@ exit 1
     fn review_minimum_queued_launch_uses_target_repository() {
         let (_workspace, base) = temp_git_repo();
         let (_repo, target) = temp_git_repo();
-        crate::harness_config::update_review_minimum(&base, ReviewImpact::Low).unwrap();
-        crate::harness_config::update_review_minimum(&target, ReviewImpact::High).unwrap();
+        crate::harness_config::update_review_minimum(&base, ReviewMinimum::Low).unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
         let mode = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
         crate::harness_config::update_review_effort(&target, mode).unwrap();
         let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
@@ -38079,12 +38144,344 @@ exit 1
         );
         assert_eq!(
             manifest.workflow_options().unwrap().review_minimum,
-            ReviewImpact::High
+            ReviewMinimum::High
         );
         let store = ArtifactStore::open(&base, task.task_id).unwrap();
         assert_eq!(
             review_minimum(&store.read_metadata().unwrap()),
-            ReviewImpact::High
+            ReviewMinimum::High
+        );
+    }
+
+    fn disabled_review_test_options(review_automation: StepAutomationMode) -> TaskOptions {
+        TaskOptions::default().with_step_automation_overrides([
+            ("plan".to_owned(), StepAutomationMode::Automatic),
+            ("implement".to_owned(), StepAutomationMode::Automatic),
+            ("review".to_owned(), review_automation),
+        ])
+    }
+
+    fn disabled_review_fake_actions() -> Vec<(String, Vec<FakeAction>)> {
+        vec![
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(difficulty_response(
+                    "low",
+                    "One local edit. Verify the file directly.",
+                ))],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("README.md", "changed\n")],
+            ),
+            (
+                "review".into(),
+                vec![FakeAction::fail("disabled Review must not run".into())],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value("Deliver change"))],
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn disabled_review_skips_to_git_in_manual_and_automatic_modes() {
+        for review_automation in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {
+            let (_temp, target) = temp_git_repo();
+            crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled).unwrap();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions(
+                disabled_review_fake_actions(),
+            ));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = disabled_review_test_options(review_automation);
+            let outcome = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    options,
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.status, TaskStatus::Completed);
+            assert_eq!(
+                fake.calls(),
+                ["plan", "plan_difficulty", "implement", "git"]
+            );
+            assert!(
+                fake.requests()
+                    .iter()
+                    .all(|request| request.step_id != "review")
+            );
+            let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+            let metadata = store.read_metadata().unwrap();
+            assert_eq!(review_minimum(&metadata), ReviewMinimum::Disabled);
+            let review = metadata.step("review").unwrap();
+            assert_eq!(review.status, StepStatus::Skipped);
+            assert_eq!(review.attempts, 0);
+            assert!(review.artifact.is_none());
+            assert!(review.started_at.is_none());
+            assert!(review.completed_at.is_none());
+            assert_eq!(review.usage, StepUsageMetrics::default());
+            assert!(
+                metadata
+                    .step_executions
+                    .iter()
+                    .all(|execution| execution.step_id != "review")
+            );
+            assert!(!store.question_path("review").exists());
+            assert!(store.latest_review_rework("implement").unwrap().is_none());
+            assert_eq!(
+                metadata.step("tests").unwrap().status,
+                StepStatus::Completed
+            );
+            assert_eq!(metadata.step("git").unwrap().status, StepStatus::Completed);
+            let plan = metadata.latest_step_execution("plan").unwrap();
+            let forecast = plan
+                .forecast
+                .iter()
+                .find(|selection| selection.step == "review")
+                .expect("disabled review forecast");
+            assert!(forecast.disabled);
+            assert!(forecast.role.is_none());
+            assert!(forecast.model.is_none());
+            assert!(forecast.effort.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_review_skips_after_manual_tests_approval_and_saved_restart() {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions(
+            disabled_review_fake_actions(),
+        ));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::default().with_step_automation_overrides([
+            ("plan".to_owned(), StepAutomationMode::Automatic),
+            ("implement".to_owned(), StepAutomationMode::Automatic),
+            ("tests".to_owned(), StepAutomationMode::Manual),
+            ("review".to_owned(), StepAutomationMode::Automatic),
+        ]);
+        let waiting = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        assert_eq!(
+            store.read_metadata().unwrap().step("tests").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        assert!(!fake.calls().iter().any(|call| call == "review"));
+
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
+        accept_plan_approval(&target, waiting.task_id, "tests").unwrap();
+        let completed = runner.resume(&target, waiting.task_id).await.unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "implement", "git"]
+        );
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(review_minimum(&metadata), ReviewMinimum::Disabled);
+        assert_eq!(metadata.step("review").unwrap().status, StepStatus::Skipped);
+        assert_eq!(metadata.step("review").unwrap().attempts, 0);
+        assert_eq!(
+            metadata.step("tests").unwrap().status,
+            StepStatus::Completed
+        );
+        assert_eq!(metadata.step("git").unwrap().status, StepStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn disabled_review_skips_after_automatic_failed_test_recovery() {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled).unwrap();
+        let mut actions = disabled_review_fake_actions();
+        let implement = actions
+            .iter_mut()
+            .find(|(step, _)| step == "implement")
+            .unwrap();
+        implement
+            .1
+            .push(implementation_edit("README.md", "fixed\n"));
+        let fake = Arc::new(FakeHarnessAdapter::with_actions(actions));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::with_run_test_commands([(
+            "tests".to_owned(),
+            vec![flaky_test_command(&target)],
+        )])
+        .with_step_automation_overrides([
+            ("plan".to_owned(), StepAutomationMode::Automatic),
+            ("implement".to_owned(), StepAutomationMode::Automatic),
+            ("review".to_owned(), StepAutomationMode::Automatic),
+        ])
+        .with_automation(TaskAutomationMode::Automatic);
+        let completed = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "implement", "rework-1", "git"]
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|request| request.step_id != "review")
+        );
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        let review = metadata.step("review").unwrap();
+        assert_eq!(review.status, StepStatus::Skipped);
+        assert_eq!(review.attempts, 0);
+        assert!(store.latest_review_rework("implement").unwrap().is_none());
+        let reworks = store.test_reworks_for_step("tests").unwrap();
+        assert_eq!(reworks.len(), 1);
+        assert!(reworks[0].automatic);
+    }
+
+    #[tokio::test]
+    async fn disabled_review_rejects_explicit_retry_without_state_changes() {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions(
+            disabled_review_fake_actions(),
+        ));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let completed = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                disabled_review_test_options(StepAutomationMode::Automatic),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        let before = serde_json::to_value(store.read_metadata().unwrap()).unwrap();
+        let calls = fake.calls();
+        let error = runner
+            .retry_step(&target, completed.task_id, "review")
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("disabled") && message.contains("Review"),
+            "{message}"
+        );
+        assert_eq!(
+            serde_json::to_value(store.read_metadata().unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(fake.calls(), calls);
+    }
+
+    #[tokio::test]
+    async fn disabled_review_snapshots_for_prepared_tasks_and_skips_review_skill_resolution() {
+        let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled).unwrap();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions(
+            disabled_review_fake_actions(),
+        ));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::with_step_harness_overrides([(
+            "review".to_owned(),
+            StepHarnessOverride {
+                skill: Some(StepSkillOverride::Skill("missing-review-skill".into())),
+                ..Default::default()
+            },
+        )])
+        .with_step_automation_overrides([
+            ("plan".to_owned(), StepAutomationMode::Automatic),
+            ("implement".to_owned(), StepAutomationMode::Automatic),
+            ("review".to_owned(), StepAutomationMode::Automatic),
+        ]);
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "queued disabled review"),
+                1,
+                options,
+            )
+            .unwrap();
+        crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
+        let completed = runner
+            .start_prepared(&target, prepared.task_id, TaskControl::default())
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|request| request.step_id != "review")
+        );
+        let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(review_minimum(&metadata), ReviewMinimum::Disabled);
+        assert_eq!(metadata.step("review").unwrap().status, StepStatus::Skipped);
+
+        let (_other_temp, other) = temp_git_repo();
+        crate::harness_config::update_review_minimum(&other, ReviewMinimum::High).unwrap();
+        let mut enabled_actions = disabled_review_fake_actions();
+        enabled_actions
+            .iter_mut()
+            .find(|(step, _)| step == "review")
+            .unwrap()
+            .1 = vec![FakeAction::json(json!({"blockers": []}))];
+        let fake = Arc::new(FakeHarnessAdapter::with_actions(enabled_actions));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let prepared = runner
+            .prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&other, "queued enabled review"),
+                1,
+                disabled_review_test_options(StepAutomationMode::Automatic),
+            )
+            .unwrap();
+        crate::harness_config::update_review_minimum(&other, ReviewMinimum::Disabled).unwrap();
+        let completed = runner
+            .start_prepared(&other, prepared.task_id, TaskControl::default())
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "implement", "review", "git"]
+        );
+        let metadata = ArtifactStore::open(&other, prepared.task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap();
+        assert_eq!(review_minimum(&metadata), ReviewMinimum::High);
+        assert_eq!(
+            metadata.step("review").unwrap().status,
+            StepStatus::Completed
         );
     }
 
@@ -38092,9 +38489,10 @@ exit 1
     fn review_minimum_matrix_and_legacy_options() {
         use ReviewImpact::*;
         for (minimum, expected) in [
-            (Low, [true, true, true]),
-            (Medium, [false, true, true]),
-            (High, [false, false, true]),
+            (ReviewMinimum::Low, [true, true, true]),
+            (ReviewMinimum::Medium, [false, true, true]),
+            (ReviewMinimum::High, [false, false, true]),
+            (ReviewMinimum::Disabled, [false, false, false]),
         ] {
             for (impact, blocks) in [Low, Medium, High].into_iter().zip(expected) {
                 assert_eq!(impact.qualifies(minimum), blocks);
@@ -38107,7 +38505,25 @@ exit 1
             serde_json::from_value::<TaskOptions>(saved)
                 .unwrap()
                 .review_minimum,
-            Low
+            ReviewMinimum::Low
+        );
+        assert_eq!(
+            serde_json::to_value(ReviewMinimum::Disabled).unwrap(),
+            json!("disabled")
+        );
+        assert_eq!(
+            serde_json::from_value::<ReviewMinimum>(json!("disabled")).unwrap(),
+            ReviewMinimum::Disabled
+        );
+        assert!(
+            serde_json::from_value::<ReviewImpact>(json!("disabled")).is_err(),
+            "Disabled must not be a finding impact"
+        );
+        assert!(
+            serde_json::from_value::<ReviewResultV3>(json!({
+                "blockers": [{"impact": "disabled", "issue": "not a valid finding"}]
+            }))
+            .is_err()
         );
         for invalid in [
             json!(["high"]),
@@ -38129,6 +38545,15 @@ exit 1
                 r#"{"review":{"minimum_impact":"low","minimum_impact":"high"}}"#
             )
             .is_err()
+        );
+        assert_eq!(
+            crate::harness_config::parse_forgra_config(
+                r#"{"review":{"minimum_impact":"disabled"}}"#
+            )
+            .unwrap()
+            .review
+            .minimum_impact,
+            ReviewMinimum::Disabled
         );
     }
 
@@ -38186,18 +38611,18 @@ exit 1
         let step =
             read_only_step::<ReviewResultV3>("review", HarnessKind::FakeCodex, Vec::new()).unwrap();
         assert!(
-            gate_artifact_passed(ReviewImpact::Low, Some(&step), json!({"blockers": []})).unwrap()
+            gate_artifact_passed(ReviewMinimum::Low, Some(&step), json!({"blockers": []})).unwrap()
         );
         assert!(
             !gate_artifact_passed(
-                ReviewImpact::Low,
+                ReviewMinimum::Low,
                 Some(&step),
                 json!({"blockers": [{"impact":"high","issue":"Unhandled empty input"}]})
             )
             .unwrap()
         );
         assert!(
-            gate_artifact_passed(ReviewImpact::Low, Some(&step), json!({"verdict": "pass"}))
+            gate_artifact_passed(ReviewMinimum::Low, Some(&step), json!({"verdict": "pass"}))
                 .is_err()
         );
     }
@@ -38213,19 +38638,19 @@ exit 1
         assert!(
             !validate(json!({"blockers": []}))
                 .unwrap()
-                .is_blocking(ReviewImpact::Low)
+                .is_blocking(ReviewMinimum::Low)
         );
         assert!(
-            gate_artifact_passed(ReviewImpact::Low, Some(&step), json!({"blockers": []})).unwrap()
+            gate_artifact_passed(ReviewMinimum::Low, Some(&step), json!({"blockers": []})).unwrap()
         );
         for impact in ["high", "medium", "low"] {
             let value = json!({"blockers": [{"impact": impact, "issue": "Failure"}]});
             assert!(
                 validate(value.clone())
                     .unwrap()
-                    .is_blocking(ReviewImpact::Low)
+                    .is_blocking(ReviewMinimum::Low)
             );
-            assert!(!gate_artifact_passed(ReviewImpact::Low, Some(&step), value).unwrap());
+            assert!(!gate_artifact_passed(ReviewMinimum::Low, Some(&step), value).unwrap());
         }
         let mut limit: Vec<_> = (1..=20)
             .map(|i| json!({"impact": "low", "issue": format!("Failure {i}")}))

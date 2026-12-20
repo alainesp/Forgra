@@ -308,6 +308,25 @@ mod tests {
     }
 
     #[test]
+    fn global_defaults_include_disabled_review_minimum() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join(".forgra/defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"review":{"minimum_impact":"disabled","rework_effort":"adaptive"}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["config"]["review"],
+            json!({"minimum_impact":"disabled","rework_effort":"adaptive"})
+        );
+    }
+
+    #[test]
     fn global_defaults_validate_before_creation_and_race_safely() {
         let (_home, home) = temp_utf8_dir();
         let path = home.join("defaults.json").into_std_path_buf();

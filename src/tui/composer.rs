@@ -1967,6 +1967,9 @@ impl TuiApp {
             let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
                 continue;
             };
+            if node.disabled {
+                continue;
+            }
             let Some(node_y) = node_layout.y.checked_sub(preview.scroll_y) else {
                 continue;
             };
@@ -2015,6 +2018,9 @@ impl TuiApp {
             let Some(source_node) = composer_layout.nodes.get(edge.from) else {
                 continue;
             };
+            if source_node.disabled {
+                continue;
+            }
             let candidates = composer_workflow_connector_label_candidates(
                 &composer_layout.layout.lines,
                 &composer_layout.layout.nodes,
@@ -2063,6 +2069,13 @@ impl TuiApp {
         let Some(icon) = composer_workflow_final_automation_icon(graph, composer_layout) else {
             return;
         };
+        if composer_layout
+            .nodes
+            .iter()
+            .any(|node| node.step_id == icon.step_id && node.disabled)
+        {
+            return;
+        }
         let Some(row_index) = icon.y.checked_sub(preview.scroll_y) else {
             return;
         };
@@ -3027,6 +3040,13 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> Vec<ComposerWorkflowTitleMenuEntry> {
+        if crate::task_options::builtin_review_step_disabled(
+            workflow_id,
+            &step.id,
+            self.workflow_preview_profiles(workflow_id).review_minimum(),
+        ) {
+            return Vec::new();
+        }
         let override_config = self.workflow_node_override(workflow_id, &step.id);
         let mut entries = Vec::new();
 
@@ -4242,6 +4262,13 @@ impl TuiApp {
     }
 
     fn open_composer_workflow_skill_editor(&mut self, workflow_id: &str, step: &Step) {
+        if crate::task_options::builtin_review_step_disabled(
+            workflow_id,
+            &step.id,
+            self.workflow_preview_profiles(workflow_id).review_minimum(),
+        ) {
+            return;
+        }
         let current = self
             .workflow_node_override(workflow_id, &step.id)
             .and_then(|override_config| override_config.skill.as_ref());
@@ -5874,6 +5901,14 @@ impl TuiApp {
         let Some(step) = self.composer_workflow_step(&hit.step_id) else {
             return;
         };
+        if crate::task_options::builtin_review_step_disabled(
+            &hit.workflow_id,
+            &step.id,
+            self.workflow_preview_profiles(&hit.workflow_id)
+                .review_minimum(),
+        ) {
+            return;
+        }
         if self
             .composer_workflow_title_menu_entries(&hit.workflow_id, &step)
             .is_empty()
@@ -5894,6 +5929,14 @@ impl TuiApp {
         else {
             return;
         };
+        if crate::task_options::builtin_review_step_disabled(
+            &hit.workflow_id,
+            &step.id,
+            self.workflow_preview_profiles(&hit.workflow_id)
+                .review_minimum(),
+        ) {
+            return;
+        }
         match hit.field {
             ComposerWorkflowField::Automation => {
                 let next = match self.effective_workflow_step_automation(&hit.workflow_id, &step) {
@@ -8639,6 +8682,13 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<(String, Option<CodexServiceTierOverride>, bool)> {
         let profiles = self.workflow_preview_profiles(workflow_id);
+        if crate::task_options::builtin_review_step_disabled(
+            workflow_id,
+            &step.id,
+            profiles.review_minimum(),
+        ) {
+            return Vec::new();
+        }
         let mut candidates = profiles.candidates(step);
         let automatic = candidates.len() > 1;
         candidates.retain(|p| p.harness.real_kind() == HarnessKind::Codex);

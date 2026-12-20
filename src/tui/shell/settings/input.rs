@@ -100,6 +100,10 @@ impl TuiApp {
         SettingsSelection::Role(role_index)
     }
 
+    pub(in crate::tui) fn settings_review_effort_enabled(&self) -> bool {
+        self.forgra_config.review.minimum_impact != ReviewMinimum::Disabled
+    }
+
     fn settings_move_selection(&mut self, forward: bool) {
         self.settings_sync_selected_side();
         let mode = self.settings.layout_mode;
@@ -148,11 +152,12 @@ impl TuiApp {
                 }
             }
             SettingsSelection::Action(action) => {
+                let enabled = self.settings_review_effort_enabled();
                 if forward {
                     self.settings.selection =
-                        SettingsSelection::Action(settings_next_action(action));
+                        SettingsSelection::Action(settings_next_action(action, enabled));
                 } else {
-                    match settings_previous_action(action) {
+                    match settings_previous_action(action, enabled) {
                         SettingsSelection::Action(previous) => {
                             self.settings.selection = SettingsSelection::Action(previous);
                         }
@@ -360,6 +365,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         trigger: SettingsActionTrigger,
     ) {
+        if action == SettingsAction::ReviewEffort && !self.settings_review_effort_enabled() {
+            return;
+        }
         self.settings_sync_selected_side();
         if self.settings.page == SettingsPage::GitHub {
             self.select_github_action(action);
@@ -492,6 +500,9 @@ impl TuiApp {
         };
         match popover {
             SettingsPopover::ReviewEffort { mut selected } => {
+                if !self.settings_review_effort_enabled() {
+                    return;
+                }
                 let count = crate::harness_config::ReviewReworkEffort::ALL.len();
                 match key.code {
                     KeyCode::Esc => return,

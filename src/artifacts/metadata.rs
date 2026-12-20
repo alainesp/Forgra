@@ -2031,6 +2031,9 @@ pub struct ModelSelection {
     pub effort_origin: SelectionOrigin,
     pub fallback: Option<String>,
     pub rework: Option<Box<ReviewEffortDecision>>,
+    /// A built-in Review step disabled by the task's saved minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// A snapshot from one provider turn, independent of usage attribution.

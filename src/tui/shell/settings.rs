@@ -1,9 +1,13 @@
 use super::*;
 
-use crate::workflows::types::ReviewImpact;
+use crate::workflows::types::ReviewMinimum;
 
-const REVIEW_IMPACTS: [ReviewImpact; 3] =
-    [ReviewImpact::Low, ReviewImpact::Medium, ReviewImpact::High];
+const REVIEW_IMPACTS: [ReviewMinimum; 4] = [
+    ReviewMinimum::Low,
+    ReviewMinimum::Medium,
+    ReviewMinimum::High,
+    ReviewMinimum::Disabled,
+];
 
 mod catalog;
 mod github_page;

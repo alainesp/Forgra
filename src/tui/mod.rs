@@ -116,9 +116,10 @@ mod deps {
         AuditCodebaseFinding, AuditCodebaseGap, AuditCodebaseModule, AuditCodebaseModulesResult,
         AuditCodebaseSummaryResult, FeatureSuggestion, FeatureSuggestionsResult,
         ForEachItemsResult, GitConflictResolutionCheckpoint, HarnessImageAttachment, HarnessKind,
-        HarnessRole, ImplementationResult, PermissionPosture, ReviewResultV3, RunTestsResult, Step,
-        StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind, StepMode, ToolSpec,
-        UserQuestionOption, UserQuestionPresentation, WorkflowGraph, WorkflowInput,
+        HarnessRole, ImplementationResult, PermissionPosture, ReviewMinimum, ReviewResultV3,
+        RunTestsResult, Step, StepArtifactFormat, StepAutomationMode, StepCheckpointKind, StepKind,
+        StepMode, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
+        WorkflowInput,
     };
     pub(super) use crate::workflows::{
         AUDIT_CODEBASE_MODULES_STEP_ID, AUDIT_CODEBASE_MODULES_WORKFLOW_ID,

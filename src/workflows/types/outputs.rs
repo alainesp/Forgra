@@ -96,9 +96,10 @@ pub enum ReviewImpact {
 }
 
 impl ReviewImpact {
-    pub(crate) fn qualifies(self, minimum: Self) -> bool {
-        // Declaration order is highest impact first.
-        self <= minimum
+    pub(crate) fn qualifies(self, minimum: ReviewMinimum) -> bool {
+        minimum
+            .review_impact()
+            .is_some_and(|minimum| self <= minimum)
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -106,6 +107,47 @@ impl ReviewImpact {
             Self::High => "HIGH",
             Self::Medium => "MEDIUM",
             Self::Low => "LOW",
+        }
+    }
+}
+
+/// The repository review threshold. Unlike `ReviewImpact`, it also controls
+/// whether the built-in Review step runs at all.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
+pub enum ReviewMinimum {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Disabled,
+}
+
+impl ReviewMinimum {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Disabled];
+
+    pub(crate) fn review_impact(self) -> Option<ReviewImpact> {
+        match self {
+            Self::Low => Some(ReviewImpact::Low),
+            Self::Medium => Some(ReviewImpact::Medium),
+            Self::High => Some(ReviewImpact::High),
+            Self::Disabled => None,
+        }
+    }
+
+    pub(crate) fn is_disabled(self) -> bool {
+        self == Self::Disabled
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Disabled => "Disabled",
         }
     }
 }
@@ -154,7 +196,7 @@ impl ReviewResultV3 {
         rows
     }
 
-    pub(crate) fn is_blocking(&self, minimum: ReviewImpact) -> bool {
+    pub(crate) fn is_blocking(&self, minimum: ReviewMinimum) -> bool {
         self.blockers
             .iter()
             .any(|finding| finding.impact.qualifies(minimum))

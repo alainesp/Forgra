@@ -261,7 +261,7 @@ impl CompletionResult {
         text: &str,
         step: Option<&Step>,
         id: &str,
-        minimum: ReviewImpact,
+        minimum: crate::workflows::types::ReviewMinimum,
     ) -> Result<Self> {
         let value = serde_json::from_str(text)?;
         if is_tests_result(step, id, None) {

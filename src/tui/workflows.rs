@@ -87,6 +87,10 @@ impl WorkflowPreviewProfiles<'_> {
         }
         profile
     }
+
+    pub(super) fn review_minimum(&self) -> ReviewMinimum {
+        self.config.review.minimum_impact
+    }
 }
 
 pub(super) fn tui_workflow_list(mut workflows: Vec<WorkflowSummary>) -> Vec<WorkflowSummary> {
@@ -261,12 +265,18 @@ impl TuiApp {
         density: ComposerWorkflowLabelDensity,
     ) -> ComposerWorkflowGraphLayout {
         let profiles = self.workflow_preview_profiles(workflow_id);
+        let review_minimum = profiles.review_minimum();
         let nodes = graph
             .steps()
             .iter()
             .map(|step| {
                 let automation = self.effective_workflow_step_automation(workflow_id, step);
-                let candidates = if composer_workflow_step_has_profile(step) {
+                let disabled = crate::task_options::builtin_review_step_disabled(
+                    workflow_id,
+                    &step.id,
+                    review_minimum,
+                );
+                let candidates = if !disabled && composer_workflow_step_has_profile(step) {
                     profiles.candidates(step)
                 } else {
                     Vec::new()
@@ -277,6 +287,7 @@ impl TuiApp {
                     self.icon_mode,
                     &candidates,
                     density,
+                    disabled,
                 )
             })
             .collect::<Vec<_>>();
@@ -611,6 +622,13 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<PickerEntry> {
         let profiles = self.workflow_preview_profiles(workflow_id);
+        if crate::task_options::builtin_review_step_disabled(
+            workflow_id,
+            &step.id,
+            profiles.review_minimum(),
+        ) {
+            return Vec::new();
+        }
         let profile = profiles.display_profile(step);
         self.with_model_status(
             &profiles.catalog,
@@ -631,6 +649,13 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<PickerEntry> {
         let profiles = self.workflow_preview_profiles(workflow_id);
+        if crate::task_options::builtin_review_step_disabled(
+            workflow_id,
+            &step.id,
+            profiles.review_minimum(),
+        ) {
+            return Vec::new();
+        }
         let profile = profiles.display_profile(step);
         effort_picker_entries(
             &profiles.catalog,
@@ -716,6 +741,7 @@ pub(super) struct ComposerWorkflowNodeVisual {
     pub(super) detail: String,
     pub(super) detail_segments: Vec<ComposerWorkflowDetailSegment>,
     pub(super) connector_label: String,
+    pub(super) disabled: bool,
     style: WorkflowNodeStyle,
 }
 
@@ -941,6 +967,7 @@ pub(super) const COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH: usize = 44;
 enum WorkflowNodeStyle {
     ReadOnly,
     Mutating,
+    Disabled,
 }
 
 fn composer_workflow_node_visual(
@@ -949,10 +976,17 @@ fn composer_workflow_node_visual(
     icon_mode: IconMode,
     profiles: &[HarnessProfile],
     density: ComposerWorkflowLabelDensity,
+    disabled: bool,
 ) -> ComposerWorkflowNodeVisual {
-    let (detail, detail_segments) = composer_workflow_detail_row(step, profiles, density);
+    let (detail, detail_segments) = if disabled {
+        ("Disabled".to_owned(), Vec::new())
+    } else {
+        composer_workflow_detail_row(step, profiles, density)
+    };
     let title = composer_workflow_title_row(step_display_name(&step.id));
-    let style = if step.mode == StepMode::Mutating {
+    let style = if disabled {
+        WorkflowNodeStyle::Disabled
+    } else if step.mode == StepMode::Mutating {
         WorkflowNodeStyle::Mutating
     } else {
         WorkflowNodeStyle::ReadOnly
@@ -964,6 +998,7 @@ fn composer_workflow_node_visual(
         detail,
         detail_segments,
         connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
+        disabled,
         style,
     }
 }
@@ -1145,6 +1180,11 @@ fn workflow_mermaid_node_style(
             mermaid_rgb_from_color(palette.diff_modify_bg, mermaid_text::types::Rgb(84, 70, 22)),
             mermaid_rgb_from_color(palette.warning, mermaid_text::types::Rgb(230, 180, 0)),
             mermaid_rgb_from_color(palette.text, mermaid_text::types::Rgb(230, 230, 230)),
+        ),
+        WorkflowNodeStyle::Disabled => (
+            mermaid_rgb_from_color(palette.composer_bg, mermaid_text::types::Rgb(40, 40, 40)),
+            mermaid_rgb_from_color(palette.muted, mermaid_text::types::Rgb(120, 120, 120)),
+            mermaid_rgb_from_color(palette.muted, mermaid_text::types::Rgb(160, 160, 160)),
         ),
     };
     mermaid_text::types::NodeStyle {

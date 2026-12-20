@@ -79,9 +79,9 @@ use crate::workflows::types::{
     AuditCodebaseSummaryResult, AuditConfidence, CommitMessage, FeatureEvidence, FeatureSuggestion,
     FeatureSuggestionsResult, FindingLocation, GateResult, GitConflictResolutionCheckpoint,
     HarnessImageAttachment, HarnessKind, HarnessRole, ImplementationResult, PermissionPosture,
-    ResearchEvidenceKind, RunTestsResult, Step, StepAutomationMode, StepMode, TaskAutomationMode,
-    TestCommandResult, ToolSpec, UserQuestionOption, UserQuestionPresentation, WorkflowGraph,
-    WorkflowInput,
+    ResearchEvidenceKind, ReviewMinimum, RunTestsResult, Step, StepAutomationMode, StepMode,
+    TaskAutomationMode, TestCommandResult, ToolSpec, UserQuestionOption, UserQuestionPresentation,
+    WorkflowGraph, WorkflowInput,
 };
 
 use super::TuiApp;
@@ -14468,7 +14468,7 @@ fn review_minimum_completed_preview_uses_saved_threshold() {
     run.metadata
         .runtime_options
         .get_or_insert_default()
-        .review_minimum = crate::workflows::types::ReviewImpact::High;
+        .review_minimum = crate::workflows::types::ReviewMinimum::High;
     let execution = run.metadata.latest_step_execution("review").unwrap();
     write_json(
         run.task_dir
@@ -14569,7 +14569,7 @@ fn settings_review_impact_tracks_split_pane_and_resize() {
                 if below {
                     row.area.y + 2
                 } else {
-                    row.area.y - 4
+                    row.area.y - 5
                 }
             );
         }
@@ -14619,7 +14619,7 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
             .unwrap()
             .review
             .minimum_impact,
-        crate::workflows::types::ReviewImpact::High
+        crate::workflows::types::ReviewMinimum::High
     );
     render_to_text(&mut app, 140, 42);
     let row = main_hit(&app, |kind| {
@@ -14657,8 +14657,265 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
     );
     assert_eq!(
         test_app(root).forgra_config.review.minimum_impact,
-        crate::workflows::types::ReviewImpact::Low
+        crate::workflows::types::ReviewMinimum::Low
     );
+}
+
+#[test]
+fn disabled_review_settings_gray_effort_preserves_choice_and_skips_navigation() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(&root, r#"{"review":{"rework_effort":"always_higher"}}"#);
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReviewImpact);
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+        app.handle_settings_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert_eq!(config.review.minimum_impact, ReviewMinimum::Disabled);
+    assert_eq!(
+        config.review.rework_effort,
+        Some(crate::harness_config::ReviewReworkEffort::AlwaysHigher)
+    );
+    assert_eq!(
+        app.forgra_config.review.minimum_impact,
+        ReviewMinimum::Disabled
+    );
+    assert_eq!(
+        app.forgra_config.review.rework_effort,
+        Some(crate::harness_config::ReviewReworkEffort::AlwaysHigher)
+    );
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 140, 42);
+            let text = buffer_to_text(&buffer);
+            assert!(text.contains("Disabled"), "{text}");
+            assert!(text.contains("Tests proceed directly to Git."), "{text}");
+            assert!(text.contains("Always higher"), "{text}");
+            assert!(!app.layout.main_content_hits.iter().any(|hit| matches!(
+                hit.kind,
+                MainContentHitKind::SettingsAction(SettingsAction::ReviewEffort)
+            )));
+            let (value_x, value_y) = text_position(&buffer, "Always higher").unwrap();
+            assert_eq!(buffer[(value_x, value_y)].fg, app.palette.muted);
+        }
+    }
+    app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::SaveGlobalDefaults)
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Action(SettingsAction::MinimumReviewImpact)
+    );
+    let row = row_containing(&render_to_buffer(&mut app, 140, 42), "Review rework effort").unwrap();
+    let panel = app.layout.preference_panels[0];
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        panel.x + 4,
+        row,
+    ));
+    assert!(app.settings.popover.is_none());
+    app.settings.selection = SettingsSelection::Action(SettingsAction::ReviewEffort);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+}
+
+#[test]
+fn disabled_review_onboarding_gray_effort_and_help_without_io() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"review":{"minimum_impact":"disabled","rework_effort":"always_higher"}}"#,
+    );
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.onboarding.as_mut().unwrap().step = OnboardingStep::Setup;
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 120, 40);
+            let text = buffer_to_text(&buffer);
+            assert!(text.contains("Disabled"), "{text}");
+            assert!(text.contains("Tests proceed directly to Git."), "{text}");
+            assert!(text.contains("Always higher"), "{text}");
+            let (value_x, value_y) = text_position(&buffer, "Always higher").unwrap();
+            assert_eq!(buffer[(value_x, value_y)].fg, app.palette.muted);
+            assert!(
+                !app.layout
+                    .onboarding_actions
+                    .iter()
+                    .any(|(_, action)| matches!(
+                        action,
+                        OnboardingAction::Setting(OnboardingSetupFocus::Effort, _)
+                    ))
+            );
+        }
+    }
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::Automation
+    );
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::MaxActive
+    );
+    let wizard = app.onboarding.as_mut().unwrap();
+    wizard.setup_focus = OnboardingSetupFocus::Effort;
+    wizard.effort = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
+    wizard.minimum = ReviewMinimum::Disabled;
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx)
+        .unwrap();
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().effort,
+        crate::harness_config::ReviewReworkEffort::AlwaysHigher
+    );
+    assert_eq!(
+        app.forgra_config.review.rework_effort,
+        Some(crate::harness_config::ReviewReworkEffort::AlwaysHigher)
+    );
+}
+
+#[test]
+fn disabled_review_dashboard_and_archived_click_shows_status_without_opening_output() {
+    let (_temp, root) = temp_root();
+    let graph = crate::workflows::built_in_registry()
+        .unwrap()
+        .require("plan_implement_review")
+        .unwrap()
+        .graph(&crate::workflows::types::WorkflowInput {
+            user_prompt: "disabled".to_owned(),
+            target: root.clone(),
+            input: None,
+            image_attachments: Vec::new(),
+        })
+        .unwrap();
+    let mut metadata =
+        TaskMetadata::new("Disabled review", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.workflow_id = "plan_implement_review".to_owned();
+    metadata.status = TaskStatus::Completed;
+    let mut options = TaskOptions::default();
+    options.review_minimum = ReviewMinimum::Disabled;
+    metadata.runtime_options = Some(options);
+    metadata.steps = graph
+        .steps()
+        .iter()
+        .map(|step| {
+            let mut state = crate::artifacts::StepTaskMetadata::pending(step);
+            state.status = if step.id == "review" {
+                StepStatus::Skipped
+            } else {
+                StepStatus::Completed
+            };
+            state
+        })
+        .collect();
+    metadata.set_test_graph(graph);
+    let id = metadata.id;
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![RecentTask {
+        metadata,
+        task_dir: root.join("task"),
+    }];
+    let selection = TaskCardSelection::Recent(id);
+    app.open_core_tab(MainView::Dashboard);
+    app.open_dashboard_step_output(selection, 3);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Review was disabled for this task")
+    );
+    assert!(app.pending_completion_result_dialog().is_none());
+    app.status_message = None;
+    app.open_core_tab(MainView::ArchivedTasks);
+    app.open_archived_step_output(selection, 3);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Review was disabled for this task")
+    );
+    assert!(app.pending_completion_result_dialog().is_none());
+}
+
+#[test]
+fn disabled_review_composer_node_is_gray_disabled_and_inactive_without_io() {
+    use crate::task_options::RoleSelection;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    assert_eq!(workflow, "plan_implement_review");
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    app.update_workflow_node_override(&workflow, "review", |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.harness = Some(HarnessKind::Codex);
+        node.model = Some("gpt-5.4".to_owned());
+    });
+    app.forgra_config.review.minimum_impact = ReviewMinimum::Disabled;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 260, 30);
+            let text = buffer_to_text(&buffer);
+            let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+            let review = layout
+                .nodes
+                .iter()
+                .find(|node| node.step_id == "review")
+                .unwrap();
+            assert!(review.disabled);
+            assert_eq!(review.detail, "Disabled");
+            assert!(review.detail_segments.is_empty());
+            let preview = composer_workflow_preview_strip_text(&app, &text);
+            assert!(preview.contains("REVIEW"), "{preview}");
+            assert!(preview.contains("Disabled"), "{preview}");
+            assert!(!preview.contains("gpt-5.4"), "{preview}");
+            assert!(
+                app.layout
+                    .composer_workflow_field_hits
+                    .iter()
+                    .all(|hit| hit.step_id != "review")
+            );
+            assert!(
+                app.layout
+                    .composer_workflow_title_hits
+                    .iter()
+                    .all(|hit| hit.step_id != "review")
+            );
+        }
+        let buffer = render_to_buffer(&mut app, 260, 30);
+        let (x, y) = text_position(&buffer, "REVIEW").unwrap();
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x + 1, y));
+        assert!(app.composer.popover.is_none());
+        let (x, y) = text_position(&buffer, "Disabled").unwrap();
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert!(app.composer.popover.is_none());
+    }
+    assert_eq!(
+        app.workflow_node_override(&workflow, "review")
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("gpt-5.4")
+    );
+    app.forgra_config.review.minimum_impact = ReviewMinimum::Medium;
+    let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    let review = layout
+        .nodes
+        .iter()
+        .find(|node| node.step_id == "review")
+        .unwrap();
+    assert!(!review.disabled);
+    assert_ne!(review.detail, "Disabled");
+    assert!(!review.detail_segments.is_empty());
 }
 
 #[test]
@@ -35139,7 +35396,7 @@ fn onboarding_setup_reveals_focus_on_short_terminals_without_io() {
 
 #[test]
 fn onboarding_controls_scroll_reset_and_navigate_without_io() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.icon_mode = IconMode::Ascii;
@@ -35170,7 +35427,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
         assert!(render_to_text(&mut app, 72, 15).contains("> Minimum review impact"));
         let wizard = app.onboarding.as_ref().unwrap();
         assert_eq!(wizard.max_active, None);
-        assert_eq!(wizard.minimum, ReviewImpact::Low);
+        assert_eq!(wizard.minimum, ReviewMinimum::Low);
         for key in [
             KeyCode::Char(' '),
             KeyCode::BackTab,
@@ -35183,7 +35440,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
         }
         let wizard = app.onboarding.as_ref().unwrap();
         assert_eq!(wizard.setup_focus, OnboardingSetupFocus::Automation);
-        assert_eq!(wizard.minimum, ReviewImpact::Medium);
+        assert_eq!(wizard.minimum, ReviewMinimum::Medium);
     }
 }
 
@@ -35252,7 +35509,7 @@ async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
 
 #[tokio::test]
 async fn onboarding_failed_apply_restores_review_before_skip() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     for fail_trust in [true, false] {
         let (_temp, root) = temp_root();
         init_git_repo(&root);
@@ -35268,7 +35525,7 @@ async fn onboarding_failed_apply_restores_review_before_skip() {
         )));
         let wizard = app.onboarding.as_mut().unwrap();
         wizard.automation = OnboardingAutomationChoice::Auto;
-        wizard.minimum = ReviewImpact::Low;
+        wizard.minimum = ReviewMinimum::Low;
         wizard.test_commands = vec![passing_onboarding_test_command(&root, "save-check")];
         let target = if fail_trust {
             crate::codex_trust::trust_path_for_repo(&root).unwrap()
@@ -35284,7 +35541,7 @@ async fn onboarding_failed_apply_restores_review_before_skip() {
         app.apply_onboarding_with_adapters(&tx, HarnessAdapterMap::new());
         receive_and_handle_onboarding_test_run_finished(&mut app, &mut rx).await;
         drop(fault);
-        assert_eq!(app.onboarding.as_ref().unwrap().minimum, ReviewImpact::Low);
+        assert_eq!(app.onboarding.as_ref().unwrap().minimum, ReviewMinimum::Low);
         let error = app.error_message.as_deref().unwrap();
         assert!(error.contains("injected onboarding failure"), "{error}");
         let wizard = app.onboarding.as_ref().unwrap();
@@ -35316,7 +35573,7 @@ async fn onboarding_failed_apply_restores_review_before_skip() {
 
 #[tokio::test]
 async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferences() {
-    use crate::workflows::types::ReviewImpact;
+    use crate::workflows::types::ReviewMinimum;
     let (_temp, root) = temp_root();
     let path = crate::harness_config::config_path(&root);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -35330,13 +35587,13 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     )));
     let wizard = app.onboarding.as_mut().unwrap();
     assert_eq!(wizard.max_active, Some(1));
-    assert_eq!(wizard.minimum, ReviewImpact::High);
+    assert_eq!(wizard.minimum, ReviewMinimum::High);
     assert_eq!(
         wizard.effort,
         crate::harness_config::ReviewReworkEffort::Adaptive
     );
     wizard.max_active = None;
-    wizard.minimum = ReviewImpact::Low;
+    wizard.minimum = ReviewMinimum::Low;
     wizard.effort = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
     let mut newer: serde_json::Value = serde_json::from_slice(&fs::read(&tui).unwrap()).unwrap();
     newer["workflow_overrides"]["plan_implement_review"]["tests"]["commands"] = json!([["newer"]]);
@@ -35345,7 +35602,7 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut rx).await;
     assert!(app.onboarding.is_none(), "{:?}", app.error_message);
     assert_eq!(app.max_active_tasks, default_max_active_tasks());
-    assert_eq!(app.forgra_config.review.minimum_impact, ReviewImpact::Low);
+    assert_eq!(app.forgra_config.review.minimum_impact, ReviewMinimum::Low);
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&tui).unwrap()).unwrap();
     assert_eq!(saved["tasks"], json!({"dashboard_max_age_hours":12}));
     assert_eq!(
@@ -35361,7 +35618,7 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     assert!(app.onboarding.is_none());
     app.start_onboarding_from_settings();
     let wizard = app.onboarding.as_mut().unwrap();
-    assert_eq!(wizard.minimum, ReviewImpact::Low);
+    assert_eq!(wizard.minimum, ReviewMinimum::Low);
     assert_eq!(
         wizard.effort,
         crate::harness_config::ReviewReworkEffort::AlwaysHigher
@@ -35369,14 +35626,14 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     wizard.effort = crate::harness_config::ReviewReworkEffort::Same;
     assert_eq!(wizard.max_active, None);
     wizard.max_active = Some(1);
-    wizard.minimum = ReviewImpact::High;
+    wizard.minimum = ReviewMinimum::High;
     app.skip_onboarding();
     assert_eq!(
         app.forgra_config.review.rework_effort,
         Some(crate::harness_config::ReviewReworkEffort::AlwaysHigher)
     );
     assert_eq!(app.max_active_tasks_config, None);
-    assert_eq!(app.forgra_config.review.minimum_impact, ReviewImpact::Low);
+    assert_eq!(app.forgra_config.review.minimum_impact, ReviewMinimum::Low);
 }
 
 #[test]
@@ -47500,6 +47757,63 @@ fn composer_workflow_image_submit_blocks_known_text_only_antigravity_model_befor
 }
 
 #[test]
+fn disabled_review_skips_text_only_reviewer_image_validation() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "review": { "minimum_impact": "disabled" },
+            "harness_profiles": {
+                "review": { "harness": "antigravity", "model": "text-only" }
+            },
+            "roles": { "review": "review" }
+        }"#,
+    );
+    let catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(
+            HarnessKind::Antigravity,
+            HarnessCatalogEntry {
+                models: vec![HarnessModel {
+                    value: "text-only".to_owned(),
+                    display: None,
+                    is_default: false,
+                    context_window_tokens: None,
+                    input_modalities: Some(vec!["text".to_owned()]),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    codex_fast: CodexFastCapability::Unknown,
+                    codex_ultrafast: CodexFastCapability::Unknown,
+                }],
+                fallback_efforts: Vec::new(),
+                ..Default::default()
+            },
+        )]),
+    };
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.composer.workflow_id = "plan_implement_review".to_owned();
+    app.max_active_tasks = 0;
+    app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 8))
+        .unwrap();
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.composer.image_attachments.len(), 0);
+    let metadata = read_active_task_metadata(app.active_tasks.values().next().unwrap());
+    assert_eq!(
+        crate::task_options::review_minimum(&metadata),
+        ReviewMinimum::Disabled
+    );
+    assert_eq!(metadata.input.unwrap().image_attachments.len(), 1);
+}
+
+#[test]
 fn composer_slash_commands_reject_images_for_unsupported_commands() {
     assert!(slash_command_rejects_image_attachments("/audit-codebase"));
     assert!(slash_command_rejects_image_attachments("/for-each"));
@@ -48206,7 +48520,7 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
     let backlog_attachment_path = item.image_attachments[0].path.clone();
     crate::harness_config::update_review_minimum(
         &root,
-        crate::workflows::types::ReviewImpact::High,
+        crate::workflows::types::ReviewMinimum::High,
     )
     .unwrap();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
@@ -48236,7 +48550,7 @@ fn backlog_enter_queues_with_current_target_options_and_removes_item() {
     let input = metadata.input.as_ref().unwrap();
     assert_eq!(
         crate::task_options::review_minimum(&metadata),
-        crate::workflows::types::ReviewImpact::High
+        crate::workflows::types::ReviewMinimum::High
     );
     assert_eq!(input.user_prompt, "Queued backlog task");
     assert_same_path(&input.target, &root);
@@ -60231,7 +60545,7 @@ fn seed_review_approval_run(root: &Utf8Path, review_artifact: serde_json::Value)
     run.metadata
         .runtime_options
         .get_or_insert_default()
-        .review_minimum = crate::workflows::types::ReviewImpact::Low;
+        .review_minimum = crate::workflows::types::ReviewMinimum::Low;
     run.metadata.set_status(TaskStatus::WaitingForUser);
     run.metadata
         .step_mut("review")

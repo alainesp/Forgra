@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn prepares_ordinary_launch_manifest_metadata_and_common_fire_state() {
         let (_temp, root) = crate::test_support::temp_git_repo();
-        let minimum = crate::workflows::types::ReviewImpact::High;
+        let minimum = crate::workflows::types::ReviewMinimum::High;
         crate::harness_config::update_review_minimum(&root, minimum).unwrap();
         crate::runtime_config::tui_document::update_workflow_git_delivery(
             &root,

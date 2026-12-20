@@ -1748,13 +1748,18 @@ impl TuiApp {
             .any(|&area| point_in_rect(column, row, area))
         {
             if self.settings.popover.is_none() {
+                let enabled = self.settings_review_effort_enabled();
                 let action = match self.settings.selection {
                     SettingsSelection::Role(_) => settings_first_action(),
-                    SettingsSelection::Action(action) if delta > 0 => settings_next_action(action),
-                    SettingsSelection::Action(action) => match settings_previous_action(action) {
-                        SettingsSelection::Action(previous) => previous,
-                        SettingsSelection::Role(_) => action,
-                    },
+                    SettingsSelection::Action(action) if delta > 0 => {
+                        settings_next_action(action, enabled)
+                    }
+                    SettingsSelection::Action(action) => {
+                        match settings_previous_action(action, enabled) {
+                            SettingsSelection::Action(previous) => previous,
+                            SettingsSelection::Role(_) => action,
+                        }
+                    }
                 };
                 self.settings.selection = SettingsSelection::Action(action);
             }

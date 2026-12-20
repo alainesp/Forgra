@@ -6,7 +6,7 @@ use crate::harness_config::ReviewReworkEffort;
 use crate::task_tests::{
     DEFAULT_TEST_TIMEOUT, TestCommandProgress, TestFailurePolicy, TestRunOptions, run_test_commands,
 };
-use crate::workflows::types::ReviewImpact;
+use crate::workflows::types::ReviewMinimum;
 use crate::workflows::types::TestCommandResult;
 use time::format_description::well_known::Rfc3339;
 
@@ -252,7 +252,7 @@ pub(super) struct OnboardingWizard {
     pub(super) tests_only: bool,
     pub(super) max_active: Option<usize>,
     pub(super) effort: ReviewReworkEffort,
-    pub(super) minimum: ReviewImpact,
+    pub(super) minimum: ReviewMinimum,
     cpu_limit: usize,
     git_request: Option<u64>,
     git: OnboardingGit,
@@ -301,7 +301,7 @@ impl OnboardingWizard {
         let mut wizard = Self {
             tests_only: false,
             max_active: None,
-            minimum: ReviewImpact::default(),
+            minimum: ReviewMinimum::default(),
             effort: ReviewReworkEffort::Adaptive,
             cpu_limit: crate::runtime_config::available_cpus(),
             git_request: None,
@@ -433,14 +433,21 @@ impl OnboardingWizard {
         self.enables(HarnessKind::OpenCode)
     }
 
+    pub(super) fn review_effort_controls_enabled(&self) -> bool {
+        self.minimum != ReviewMinimum::Disabled
+    }
+
     fn focus_order(&self) -> Vec<OnboardingSetupFocus> {
-        vec![
+        let mut order = vec![
             OnboardingSetupFocus::Automation,
             OnboardingSetupFocus::Harnesses,
             OnboardingSetupFocus::MaxActive,
             OnboardingSetupFocus::Review,
-            OnboardingSetupFocus::Effort,
-        ]
+        ];
+        if self.review_effort_controls_enabled() {
+            order.push(OnboardingSetupFocus::Effort);
+        }
+        order
     }
 
     fn apply_enabled(&self) -> bool {
@@ -469,7 +476,7 @@ impl OnboardingWizard {
     pub(super) fn with_settings(
         mut self,
         max_active: Option<usize>,
-        minimum: ReviewImpact,
+        minimum: ReviewMinimum,
     ) -> Self {
         self.max_active = max_active;
         self.minimum = minimum;
@@ -482,6 +489,11 @@ impl OnboardingWizard {
     }
 
     fn move_focus(&mut self, delta: isize) {
+        if self.setup_focus == OnboardingSetupFocus::Effort
+            && !self.review_effort_controls_enabled()
+        {
+            self.setup_focus = OnboardingSetupFocus::Review;
+        }
         let order = self.focus_order();
         let current = order
             .iter()
@@ -508,10 +520,13 @@ impl OnboardingWizard {
                 )
             }
             OnboardingSetupFocus::Effort => {
-                self.effort = ReviewReworkEffort::ALL[offset_index(self.effort as usize, 3, delta)]
+                if self.review_effort_controls_enabled() {
+                    self.effort =
+                        ReviewReworkEffort::ALL[offset_index(self.effort as usize, 3, delta)];
+                }
             }
             OnboardingSetupFocus::Review => {
-                let values = [ReviewImpact::Low, ReviewImpact::Medium, ReviewImpact::High];
+                let values = ReviewMinimum::ALL;
                 let index = values.iter().position(|v| *v == self.minimum).unwrap();
                 self.minimum = values[offset_index(index, values.len(), delta)];
             }
@@ -1091,11 +1106,14 @@ impl TuiApp {
                         }
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
                         OnboardingSetupFocus::Review => {
-                            onboarding.minimum = ReviewImpact::default()
+                            onboarding.minimum = ReviewMinimum::default()
                         }
-                        OnboardingSetupFocus::Effort => {
+                        OnboardingSetupFocus::Effort
+                            if onboarding.review_effort_controls_enabled() =>
+                        {
                             onboarding.effort = ReviewReworkEffort::Adaptive
                         }
+                        OnboardingSetupFocus::Effort => {}
                         OnboardingSetupFocus::Automation => {}
                     },
                     KeyCode::Char('p') | KeyCode::Char('P')

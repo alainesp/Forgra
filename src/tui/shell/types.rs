@@ -358,7 +358,7 @@ pub(in crate::tui) enum CompletionResult {
     Markdown(String),
     Implementation(ImplementationResult),
     Tests(TestsDialogResult),
-    Review(ReviewResultV3, crate::workflows::types::ReviewImpact),
+    Review(ReviewResultV3, crate::workflows::types::ReviewMinimum),
     Git(crate::workflows::types::CommitMessage),
     Json(String),
     Unavailable(String),

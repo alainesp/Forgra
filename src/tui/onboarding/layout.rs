@@ -55,6 +55,9 @@ impl TuiApp {
                 key
             }
             Action::Setting(focus, key) => {
+                if focus == Focus::Effort && !w.review_effort_controls_enabled() {
+                    return Ok(());
+                }
                 w.setup_focus = focus;
                 key
             }
@@ -494,11 +497,12 @@ impl Body {
                 Focus::Review,
                 "Minimum review impact",
                 "Impact",
-                format!("{:?}", w.minimum),
+                w.minimum.label().to_owned(),
                 match w.minimum {
-                    ReviewImpact::Low => "All review findings block progress.",
-                    ReviewImpact::Medium => "Medium and High findings block progress.",
-                    ReviewImpact::High => "Only High findings block progress.",
+                    ReviewMinimum::Low => "All review findings block progress.",
+                    ReviewMinimum::Medium => "Medium and High findings block progress.",
+                    ReviewMinimum::High => "Only High findings block progress.",
+                    ReviewMinimum::Disabled => "Tests proceed directly to Git.",
                 },
             ),
             (
@@ -519,9 +523,20 @@ impl Body {
                 },
             ),
         ] {
-            let focused = focus == w.setup_focus;
+            let disabled = focus == Focus::Effort && !w.review_effort_controls_enabled();
+            let focused = focus == w.setup_focus && !disabled;
+            let text_style = if disabled {
+                p.muted_style()
+            } else {
+                p.text_style()
+            };
+            let control_style = if disabled {
+                p.muted_style()
+            } else {
+                primary_dialog_button_style(p)
+            };
             let mut row = self.row(focused);
-            row.push(if self.width < 59 { short } else { label }, p.text_style());
+            row.push(if self.width < 59 { short } else { label }, text_style);
             if self.width < 43 {
                 self.rows.push(row);
                 row = Row::default();
@@ -539,22 +554,22 @@ impl Body {
             let col = row.line.width();
             row.control(
                 prev,
-                primary_dialog_button_style(p),
-                Some(Action::Setting(focus, KeyCode::Left)),
+                control_style,
+                (!disabled).then_some(Action::Setting(focus, KeyCode::Left)),
             );
             row.pad(col + 5);
-            row.push(value, p.text_style());
+            row.push(value, text_style);
             row.pad(col + 19);
             row.control(
                 next,
-                primary_dialog_button_style(p),
-                Some(Action::Setting(focus, KeyCode::Right)),
+                control_style,
+                (!disabled).then_some(Action::Setting(focus, KeyCode::Right)),
             );
             row.pad(col + 24);
             row.control(
                 "[Reset]",
-                p.text_style(),
-                Some(Action::Setting(focus, KeyCode::Char(' '))),
+                text_style,
+                (!disabled).then_some(Action::Setting(focus, KeyCode::Char(' '))),
             );
             self.rows.push(row);
             self.wrap(4, description, p.muted_style());

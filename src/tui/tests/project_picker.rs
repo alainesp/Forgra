@@ -274,6 +274,8 @@ fn project_picker_anchors_above_clicked_section_and_clamps_on_narrow_terminals()
     .unwrap();
     render_to_buffer(&mut app, 32, 14);
     let area = app.layout.project_picker_area.expect("project picker area");
+    assert_eq!(area.height, 12);
+    assert_eq!(app.layout.project_picker_row_hits.len(), 10);
     assert!(area.y + area.height <= hit.area.y);
     assert_eq!(area.x + area.width, 32);
     assert!(area.x <= hit.area.x);
@@ -309,7 +311,8 @@ fn project_picker_anchors_above_clicked_section_and_clamps_on_narrow_terminals()
         .iter()
         .map(|hit| hit.area)
         .collect::<Vec<_>>();
-    assert!(!narrow_rows.is_empty());
+    assert_eq!(narrow_rows.len(), usize::from(narrow.height - 2));
+    assert_eq!(narrow_rows[0].y, narrow.y + 1);
     assert!(
         narrow_rows
             .iter()
@@ -327,7 +330,28 @@ fn project_picker_filters_navigates_scrolls_and_dismisses() {
     let mut app = configure_project_app(&root, rows, Arc::new(RecordingLauncher::default()));
     let (tx, _rx) = mpsc::unbounded_channel();
     app.open_project_picker(branch_picker_test_anchor(), &tx);
+    app.project_snapshot.insert(
+        1,
+        row(&root.join("UnavailableBeta"), false, Some("missing")),
+    );
+    app.project_registry_refresh_pending = true;
+    let buffer = render_to_buffer(&mut app, 100, 16);
+    let popup = app.layout.project_picker_area.unwrap();
+    let text = buffer_area_text(&buffer, popup);
+    assert_eq!(popup.height, 6);
+    assert!(text.lines().nth(1).unwrap().contains("Alpha"));
+    for hidden in ["Unavailable", "Refreshing", "Filter:", "Enter opens"] {
+        assert!(!text.contains(hidden));
+    }
+    assert_eq!(app.layout.project_picker_row_hits.len(), 4);
+    press_key(&mut app, &tx, KeyCode::Down);
+    let picker = app.project_picker.as_ref().unwrap();
+    assert_eq!(
+        picker.matching_indices(&app.project_snapshot)[picker.selected],
+        2
+    );
     type_query(&mut app, &tx, "BeTa");
+    assert!(render_to_text(&mut app, 100, 16).contains("Projects (BeTa)"));
     {
         let picker = app.project_picker.as_ref().unwrap();
         let matches = picker.matching_indices(&app.project_snapshot);
@@ -356,9 +380,16 @@ fn project_picker_filters_navigates_scrolls_and_dismisses() {
     press_key(&mut app, &tx, KeyCode::Up);
     assert_eq!(app.project_picker.as_ref().unwrap().selected, 0);
 
-    render_to_buffer(&mut app, 80, 14);
+    let buffer = render_to_buffer(&mut app, 80, 14);
     let popup = app.layout.project_picker_area.unwrap();
-    let inside_non_row = (popup.x + 2, popup.y + 1);
+    assert!(
+        buffer_area_text(&buffer, popup)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("Projects─")
+    );
+    let inside_non_row = (popup.x + 2, popup.y);
     app.handle_mouse_event_with_channels(
         mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -389,7 +420,7 @@ fn project_picker_filters_navigates_scrolls_and_dismisses() {
         .collect::<Vec<_>>();
     let mut app = configure_project_app(&root, many, Arc::new(RecordingLauncher::default()));
     app.open_project_picker(branch_picker_test_anchor(), &tx);
-    for _ in 0..7 {
+    for _ in 0..10 {
         press_key(&mut app, &tx, KeyCode::Down);
     }
     render_to_buffer(&mut app, 70, 10);
@@ -429,24 +460,33 @@ fn project_picker_distinguishes_loading_empty_warning_and_no_match_states() {
     app.open_project_picker(branch_picker_test_anchor(), &tx);
     let text = render_to_text(&mut app, 80, 16);
     assert!(text.contains("Loading projects..."));
+    assert_eq!(app.layout.project_picker_area.unwrap().height, 3);
+    assert!(app.layout.project_picker_row_hits.is_empty());
 
     app.project_loaded = true;
     app.project_snapshot = vec![row(&root, true, None)];
     let buffer = render_to_buffer(&mut app, 80, 16);
     let area = app.layout.project_picker_area.unwrap();
     let popup_text = buffer_area_text(&buffer, area);
-    assert!(popup_text.contains("No other registered projects"));
+    assert!(popup_text.contains("No available projects"));
     assert!(!popup_text.contains(&workspace_name(&root)));
 
     app.project_snapshot = vec![planet_walker_row(&root.join("Other"))];
     app.project_picker.as_mut().unwrap().query = "does-not-match".to_owned();
     let text = render_to_text(&mut app, 80, 16);
     assert!(text.contains("No matching projects"));
+    assert!(app.layout.project_picker_row_hits.is_empty());
 
     app.project_picker.as_mut().unwrap().query.clear();
     app.project_registry_warning = Some("Project registry refresh failed: invalid json".to_owned());
-    let text = render_to_text(&mut app, 80, 16);
-    assert!(text.contains("Project registry refresh failed: invalid json"));
+    let buffer = render_to_buffer(&mut app, 80, 16);
+    let text = buffer_area_text(&buffer, app.layout.project_picker_area.unwrap());
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .contains("Project registry refresh failed: invalid json")
+    );
     assert!(text.contains("Other"));
     assert!(text.contains(&root.join("Other").to_string()));
 }
@@ -682,6 +722,7 @@ fn enter_and_row_click_launch_exact_stored_directory_with_fake_launcher() {
         .first()
         .copied()
         .expect("project row hit");
+    assert_eq!(hit.area.y, app.layout.project_picker_area.unwrap().y + 1);
     app.handle_mouse_event_with_channels(
         mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -741,8 +782,9 @@ fn duplicate_activations_are_blocked_while_pending_and_pending_target_is_shown()
     )
     .unwrap();
     assert_eq!(*launcher.calls.lock().unwrap(), 1);
-    let text = render_to_text(&mut app, 100, 16);
-    assert!(text.contains("opening Other"));
+    let buffer = render_to_buffer(&mut app, 100, 16);
+    let text = buffer_area_text(&buffer, app.layout.project_picker_area.unwrap());
+    assert!(text.lines().last().unwrap().contains("opening Other"));
     assert!(text.contains(other.as_str()));
     launcher.release();
     let message = receive_message(&mut rx);
@@ -765,8 +807,14 @@ fn launch_failure_keeps_picker_open_or_reports_error_when_closed() {
     app.handle_tui_message_with_sender(message, &tx);
     assert!(app.project_picker.is_some());
     assert!(app.error_message.is_none());
-    let text = render_to_text(&mut app, 100, 16);
-    assert!(text.contains("Could not open Other"));
+    let buffer = render_to_buffer(&mut app, 100, 16);
+    let text = buffer_area_text(&buffer, app.layout.project_picker_area.unwrap());
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .contains("Could not open Other")
+    );
     assert!(text.contains("spawn failed"));
 
     // Closing the picker during the spawn still reports failure via error_message.
@@ -833,36 +881,14 @@ fn launch_worker_revalidates_target_and_disabled_rows_do_not_spawn() {
     let text = render_to_text(&mut app, 100, 16);
     assert!(text.contains("Could not open nested"));
 
-    // Clicking a disabled row keeps the picker open and reports why.
-    let (_temp3, root3) = temp_root();
-    let disabled = root3.join("Missing");
-    let mut app = configure_project_app(
-        &root3,
-        vec![row(&disabled, false, Some("missing"))],
-        Arc::new(RecordingLauncher::default()),
-    );
-    let (tx, _rx) = mpsc::unbounded_channel();
+    app.project_snapshot = vec![row(&root2.join("Missing"), false, Some("missing"))];
     app.open_project_picker(branch_picker_test_anchor(), &tx);
-    render_to_buffer(&mut app, 100, 16);
-    let hit = app
-        .layout
-        .project_picker_row_hits
-        .first()
-        .copied()
-        .expect("disabled row hit");
-    app.handle_mouse_event_with_channels(
-        mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            hit.area.x,
-            hit.area.y,
-        ),
-        &tx,
-        &mpsc::unbounded_channel().0,
-    )
-    .unwrap();
-    assert!(app.project_picker.is_some());
     let text = render_to_text(&mut app, 100, 16);
-    assert!(text.contains("Missing is unavailable: missing"));
+    assert!(text.contains("No available projects"));
+    assert!(app.layout.project_picker_row_hits.is_empty());
+    press_key(&mut app, &tx, KeyCode::Enter);
+    assert!(app.project_launch_pending.is_none());
+    assert!(app.project_picker.as_ref().unwrap().feedback.is_none());
 }
 
 #[test]
@@ -971,9 +997,17 @@ fn no_ui_thread_io_while_opening_filtering_navigating_rendering_and_clicking_lau
     app.project_loaded = true;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let anchor = branch_picker_test_anchor();
+    let snapshot = std::mem::take(&mut app.project_snapshot);
+    app.project_loaded = false;
     {
         let _guard = crate::tui::guarded_fs::forbid_io();
         app.open_project_picker(anchor, &tx);
+        render_to_buffer(&mut app, 90, 16);
+        type_query(&mut app, &tx, "x");
+        render_to_buffer(&mut app, 90, 16);
+        press_key(&mut app, &tx, KeyCode::Backspace);
+        app.project_snapshot = snapshot;
+        app.project_loaded = true;
         type_query(&mut app, &tx, "oth");
         press_key(&mut app, &tx, KeyCode::Backspace);
         press_key(&mut app, &tx, KeyCode::Down);

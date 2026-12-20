@@ -60,7 +60,7 @@ impl ProjectPickerState {
         rows.iter()
             .enumerate()
             .filter_map(|(index, row)| {
-                if row.omitted {
+                if !row.enabled() {
                     return None;
                 }
                 (query.is_empty()
@@ -72,18 +72,16 @@ impl ProjectPickerState {
     }
 
     pub(super) fn clamp_for_filter(&mut self, rows: &[ProjectRow]) {
-        let len = self.matching_indices(rows).len();
-        if len == 0 {
-            self.selected = 0;
-            self.scroll = 0;
-        } else {
-            self.selected = self.selected.min(len - 1);
-            self.scroll = self.scroll.min(len - 1);
-        }
+        self.clamp_selection(self.matching_indices(rows).len());
     }
 
-    fn clamp_scroll(&mut self, rows: &[ProjectRow], visible_rows: usize) {
-        let len = self.matching_indices(rows).len();
+    fn clamp_selection(&mut self, len: usize) {
+        let last = len.saturating_sub(1);
+        self.selected = self.selected.min(last);
+        self.scroll = self.scroll.min(last);
+    }
+
+    fn clamp_scroll(&mut self, len: usize, visible_rows: usize) {
         if len == 0 || visible_rows == 0 {
             self.scroll = 0;
             return;
@@ -93,7 +91,7 @@ impl ProjectPickerState {
         } else if self.selected >= self.scroll.saturating_add(visible_rows) {
             self.scroll = self.selected.saturating_sub(visible_rows - 1);
         }
-        self.scroll = self.scroll.min(len.saturating_sub(visible_rows.min(len)));
+        self.scroll = self.scroll.min(len.saturating_sub(visible_rows));
     }
 
     fn move_selection(&mut self, rows: &[ProjectRow], delta: isize) {
@@ -585,30 +583,8 @@ impl TuiApp {
             self.project_snapshot.get(index).cloned()
         });
         let Some(row) = selected else {
-            let message = if !self.project_loaded {
-                "projects are still loading"
-            } else if self.project_snapshot.iter().any(|row| !row.omitted) {
-                "no matching projects"
-            } else {
-                "no other registered projects"
-            };
-            if let Some(picker) = self.project_picker.as_mut() {
-                picker.feedback = Some(message.to_owned());
-            }
-            self.error_message = Some(message.to_owned());
             return;
         };
-        if let Some(reason) = &row.disabled_reason {
-            let message = format!("{} is unavailable: {reason}", row.name);
-            if let Some(picker) = self.project_picker.as_mut() {
-                picker.feedback = Some(message.clone());
-            }
-            self.error_message = Some(message);
-            return;
-        }
-        if row.omitted {
-            return;
-        }
         let target = ProjectLaunchTarget {
             path: row.path.clone(),
             name: row.name.clone(),
@@ -639,192 +615,110 @@ impl TuiApp {
     pub(super) fn render_project_picker(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.layout.project_picker_area = None;
         self.layout.project_picker_row_hits.clear();
-        if self.project_picker.is_none() {
-            return;
-        }
         let palette = self.palette;
-        let warning = self.project_registry_warning.clone();
-        let launch_pending = self.project_launch_pending.clone();
-        let loaded = self.project_loaded;
-        let refreshing = self.project_registry_refresh_pending;
-        let total_projects = self
-            .project_snapshot
-            .iter()
-            .filter(|row| !row.omitted)
-            .count();
         let rows = &self.project_snapshot;
         let Some(picker) = self.project_picker.as_mut() else {
             return;
         };
-        picker.clamp_for_filter(rows);
         let matches = picker.matching_indices(rows);
+        picker.clamp_selection(matches.len());
         let visible_rows = matches.len().clamp(1, MAX_PROJECT_PICKER_ROWS);
-        let (status_text, status_color) = project_picker_status(ProjectPickerStatus {
-            feedback: picker.feedback.as_deref(),
-            warning: warning.as_deref(),
-            launch_pending: launch_pending.as_ref(),
-            loaded,
-            refreshing,
-            total_projects,
-            no_matches: matches.is_empty(),
-            palette,
-        });
-        let width = project_picker_width(picker, rows, &status_text, area.width);
-        let height = project_picker_height(visible_rows, area.height);
+        let title = if picker.query.is_empty() {
+            "Projects".to_owned()
+        } else {
+            format!("Projects ({})", picker.query)
+        };
+        let feedback = if let Some(target) = &self.project_launch_pending {
+            Some((
+                format!("opening {} ({})...", target.name, target.path),
+                palette.accent,
+            ))
+        } else {
+            picker
+                .feedback
+                .as_ref()
+                .or(self.project_registry_warning.as_ref())
+                .map(|message| (message.clone(), palette.error))
+        };
+        let width = project_picker_width(
+            rows,
+            &title,
+            feedback.as_ref().map_or("", |(text, _)| text),
+            area.width,
+        );
+        let height = visible_rows as u16 + 2;
         let popup = project_picker_rect(picker.anchor, width, height, area);
         self.layout.project_picker_area = Some(popup);
         let inner = inner_panel_rect(popup);
-        let row_capacity = inner.height.saturating_sub(2) as usize;
-        picker.clamp_scroll(rows, row_capacity);
-        let scroll = picker.scroll;
-        let selected = picker.selected;
-        let query = picker.query.clone();
-        let visible = matches
-            .iter()
-            .skip(scroll)
-            .take(row_capacity)
-            .copied()
-            .collect::<Vec<_>>();
-        let items = visible
-            .iter()
-            .map(|index| {
-                let row = &rows[*index];
-                let disabled = row.disabled_reason.is_some();
-                let name_style = Style::default().fg(if disabled {
-                    palette.muted
-                } else {
-                    palette.text
-                });
-                let mut spans = vec![
-                    Span::styled(row.name.clone(), name_style),
-                    Span::styled(
-                        format!("  {}", row.path),
-                        Style::default().fg(palette.muted),
-                    ),
-                ];
-                if let Some(reason) = &row.disabled_reason {
-                    spans.push(Span::styled(
-                        format!("  ({reason})"),
-                        Style::default().fg(palette.muted),
-                    ));
-                }
-                ListItem::new(Line::from(truncate_spans_to_width(spans, inner.width)))
-            })
-            .collect::<Vec<_>>();
-        let selected_disabled = matches
-            .get(selected)
-            .and_then(|index| rows.get(*index))
-            .is_some_and(|row| !row.enabled());
-
+        let mut block = panel_block(title, palette);
+        if let Some((text, color)) = feedback {
+            block = block.title_bottom(Span::styled(text, Style::default().fg(color)));
+        }
         frame.render_widget(Clear, popup);
-        frame.render_widget(panel_block("Projects", palette), popup);
+        frame.render_widget(block, popup);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let query_line = Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(palette.muted)),
-            Span::styled(query, Style::default().fg(palette.text)),
-        ]);
-        frame.render_widget(
-            Paragraph::new(query_line),
-            Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            },
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                status_text,
-                Style::default().fg(status_color),
-            ))),
-            Rect {
-                x: inner.x,
-                y: inner.y.saturating_add(1),
-                width: inner.width,
-                height: 1,
-            },
-        );
-        let rows_area = Rect {
-            x: inner.x,
-            y: inner.y.saturating_add(2),
-            width: inner.width,
-            height: inner.height.saturating_sub(2),
-        };
-        for (screen_index, _) in visible.iter().enumerate() {
+        if matches.is_empty() {
+            let message = if !self.project_loaded {
+                "Loading projects..."
+            } else if rows.iter().any(ProjectRow::enabled) {
+                "No matching projects"
+            } else {
+                "No available projects"
+            };
+            frame.render_widget(
+                Paragraph::new(message).style(Style::default().fg(palette.muted)),
+                inner,
+            );
+            return;
+        }
+
+        let capacity = usize::from(inner.height);
+        picker.clamp_scroll(matches.len(), capacity);
+        let mut items = Vec::with_capacity(capacity);
+        for (offset, &index) in matches
+            .iter()
+            .skip(picker.scroll)
+            .take(capacity)
+            .enumerate()
+        {
+            let row = &rows[index];
+            let spans = vec![
+                Span::styled(row.name.clone(), Style::default().fg(palette.text)),
+                Span::styled(
+                    format!("  {}", row.path),
+                    Style::default().fg(palette.muted),
+                ),
+            ];
+            items.push(ListItem::new(Line::from(truncate_spans_to_width(
+                spans,
+                inner.width,
+            ))));
             self.layout
                 .project_picker_row_hits
                 .push(ProjectPickerRowHit {
-                    index: scroll.saturating_add(screen_index),
+                    index: picker.scroll + offset,
                     area: Rect {
-                        x: rows_area.x,
-                        y: rows_area.y.saturating_add(screen_index as u16),
-                        width: rows_area.width,
+                        y: inner.y + offset as u16,
                         height: 1,
+                        ..inner
                     },
                 });
         }
         let mut state = ListState::default();
-        if !items.is_empty() && selected >= scroll {
-            state.select(Some(selected.saturating_sub(scroll).min(items.len() - 1)));
-        }
-        let highlight_style = if selected_disabled {
-            Style::default().fg(palette.muted)
-        } else {
-            palette.selection_style()
-        };
+        state.select(Some(picker.selected - picker.scroll));
         frame.render_stateful_widget(
-            List::new(items).highlight_style(highlight_style),
-            rows_area,
+            List::new(items).highlight_style(palette.selection_style()),
+            inner,
             &mut state,
         );
     }
 }
 
-struct ProjectPickerStatus<'a> {
-    feedback: Option<&'a str>,
-    warning: Option<&'a str>,
-    launch_pending: Option<&'a ProjectLaunchTarget>,
-    loaded: bool,
-    refreshing: bool,
-    total_projects: usize,
-    no_matches: bool,
-    palette: ThemePalette,
-}
-
-fn project_picker_status(status: ProjectPickerStatus<'_>) -> (String, Color) {
-    let palette = status.palette;
-    if let Some(target) = status.launch_pending {
-        return (
-            format!("opening {} ({})...", target.name, target.path),
-            palette.accent,
-        );
-    }
-    if let Some(feedback) = status.feedback {
-        return (feedback.to_owned(), palette.error);
-    }
-    if let Some(warning) = status.warning {
-        return (warning.to_owned(), palette.error);
-    }
-    if !status.loaded {
-        return ("Loading projects...".to_owned(), palette.muted);
-    }
-    if status.total_projects == 0 {
-        return ("No other registered projects".to_owned(), palette.muted);
-    }
-    if status.no_matches {
-        return ("No matching projects".to_owned(), palette.muted);
-    }
-    if status.refreshing {
-        return ("Refreshing projects...".to_owned(), palette.muted);
-    }
-    ("Enter opens in a new terminal".to_owned(), palette.muted)
-}
-
 fn project_picker_width(
-    picker: &ProjectPickerState,
     rows: &[ProjectRow],
+    title: &str,
     status_text: &str,
     terminal_width: u16,
 ) -> u16 {
@@ -835,38 +729,19 @@ fn project_picker_width(
     let min_width = 36.min(max_width);
     let row_width = rows
         .iter()
-        .filter(|row| !row.omitted)
+        .filter(|row| row.enabled())
         .map(|row| {
-            let mut width = display_width(&row.name)
+            display_width(&row.name)
                 .saturating_add(2)
-                .saturating_add(display_width(row.path.as_str()));
-            if let Some(reason) = &row.disabled_reason {
-                width = width
-                    .saturating_add(2)
-                    .saturating_add(display_width(reason))
-                    .saturating_add(2);
-            }
-            width
+                .saturating_add(display_width(row.path.as_str()))
         })
         .max()
         .unwrap_or(0);
-    let query_width = display_width("Filter: ").saturating_add(display_width(&picker.query));
-    let status_width = display_width(status_text);
-    let title_width = display_width("Projects");
     let content_width = row_width
-        .max(query_width)
-        .max(status_width)
-        .max(title_width)
+        .max(display_width(title))
+        .max(display_width(status_text))
         .min(usize::from(u16::MAX)) as u16;
     content_width.saturating_add(4).clamp(min_width, max_width)
-}
-
-fn project_picker_height(visible_rows: usize, terminal_height: u16) -> u16 {
-    if terminal_height == 0 {
-        return 0;
-    }
-    let desired = visible_rows.saturating_add(4).min(usize::from(u16::MAX)) as u16;
-    desired.clamp(4.min(terminal_height), terminal_height)
 }
 
 fn project_picker_rect(anchor: Rect, width: u16, height: u16, area: Rect) -> Rect {
@@ -881,7 +756,7 @@ fn project_picker_rect(anchor: Rect, width: u16, height: u16, area: Rect) -> Rec
     let width = width.min(area.width);
     let mut height = height.min(area.height);
     let available_above = anchor.y.saturating_sub(area.y);
-    if available_above >= 4 {
+    if available_above >= 3 {
         height = height.min(available_above);
     }
     if width == 0 || height == 0 {

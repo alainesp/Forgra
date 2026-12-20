@@ -476,7 +476,7 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
         let area = app.layout.composer.unwrap();
         let header = buffer_row_text(&buffer, area.y, area.x, area.width);
         assert!(
-            header.contains("Read-only") && header.ends_with("Ctx 42k"),
+            header.contains("Read-Only") && header.ends_with("Ctx 42k"),
             "{header}"
         );
         let text = render_to_text(&mut app, 100, 30);
@@ -815,7 +815,7 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     assert_eq!(session.cwd, root);
     let session_id = session.session_id;
     let text = render_to_text(&mut app, 100, 30);
-    assert!(text.contains("Read-only"), "{text}");
+    assert!(text.contains("Read-Only"), "{text}");
     app.composer.set_prompt("/plan".into());
     assert_eq!(app.composer_slash_command_matches()[0].name, "/plan");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &log)
@@ -824,7 +824,10 @@ fn continue_dialog_and_output_preserve_draft_and_reopen_one_chat() {
     assert!(app.composer.prompt.is_empty());
     let header = render_to_text(&mut app, 100, 30);
     assert!(
-        header.contains("Read-only") && header.contains("Plan"),
+        header.contains("Read-Only")
+            && header
+                .find("Plan")
+                .is_some_and(|plan| plan < header.find("Read-Only").unwrap()),
         "{header}"
     );
     for command in ["/review", "/clear", "/approval", "/provider"] {

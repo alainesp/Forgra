@@ -75,6 +75,9 @@ const COMPOSER_PROMPT_ROW_COUNT: usize = COMPOSER_PROMPT_ROWS as usize;
 pub(super) const COMPOSER_PROMPT_PREFIX_WIDTH: usize = 3;
 pub(super) const COMPOSER_CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const COMPOSER_HINT: &str = "Ask Forgra to work on this repository";
+const INTERACTIVE_HEADER_ACTION_LABEL: &str = "Plan ready";
+const INTERACTIVE_HEADER_ACTION_SEPARATOR: &str = " | ";
+const INTERACTIVE_HEADER_FIELD_SEPARATOR: &str = " / ";
 const COLLAPSED_PASTE_MIN_LINES: usize = 3;
 const PROMPT_HISTORY_LIMIT: usize = 100;
 pub(super) const AUDIT_CODEBASE_CONFIRM_TASK_THRESHOLD: usize = 100;
@@ -195,6 +198,24 @@ pub(super) struct ComposerControlHit {
     pub(super) x_start: u16,
     pub(super) x_end: u16,
     pub(super) y: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveHeaderFieldKind {
+    Provider,
+    Model,
+    Effort,
+    Speed,
+    Mode,
+    Access,
+}
+
+#[derive(Debug, Clone)]
+struct InteractiveHeaderField {
+    kind: InteractiveHeaderFieldKind,
+    chip: Option<ComposerChip>,
+    label: String,
+    style: Style,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1684,6 +1705,9 @@ impl TuiApp {
         y: u16,
         workflow_header: Option<&ComposerWorkflowHeaderGeometry>,
     ) -> Line<'static> {
+        if self.focused_chat().is_some() {
+            return self.composer_interactive_chat_header_line(area, y);
+        }
         let prefix_before_name = display_width(" ")
             .saturating_add(display_width("Workflow"))
             .saturating_add(display_width(": "));
@@ -1892,26 +1916,7 @@ impl TuiApp {
         self.layout
             .composer_control_hits
             .retain(|hit| hit.y != y || hit.x_end < area.x.saturating_add(left_width));
-        let mut gap = area.width.saturating_sub(left_width + right_width);
-        if self.composer.mode == ComposerMode::Interactive
-            && let Some(id) = self.active_pane_tab_id()
-            && let Some(status) = self.focused_chat().and_then(|tab| {
-                tab.live_status(
-                    self.icon_mode,
-                    tui_running_status_frame(),
-                    self.palette,
-                    gap.saturating_sub(2).into(),
-                )
-            })
-        {
-            let width = status.width() as u16;
-            let pad = (gap - width) / 2;
-            let rect = Rect::new(area.x + left_width + pad, y, width, 1);
-            self.layout.progress_hits.push((rect, id));
-            spans.push(Span::raw(" ".repeat(pad.into())));
-            spans.extend(status.spans);
-            gap -= pad + width;
-        }
+        let gap = area.width.saturating_sub(left_width + right_width);
         if right_width > 0 && gap > 0 {
             spans.push(Span::raw(" ".repeat(gap.into())));
         }
@@ -1941,6 +1946,372 @@ impl TuiApp {
             ));
         }
         Line::from(spans)
+    }
+
+    fn composer_interactive_chat_header_line(&mut self, area: Rect, y: u16) -> Line<'static> {
+        if area.is_empty() {
+            return Line::default();
+        }
+        let notice_spans = self
+            .chat_composer
+            .is_some()
+            .then(|| self.composer_dialog_notice_spans())
+            .flatten()
+            .map(|spans| truncate_spans_to_width(spans, area.width))
+            .filter(|spans| !spans.is_empty());
+        let notice_width = notice_spans.as_ref().map_or(0, |spans| spans_width(spans));
+        let (mut fields, plan_ready, plan_hit, context) = {
+            let chat = self
+                .focused_chat()
+                .expect("interactive chat header requires a chat");
+            let harness = chat.harness;
+            let target_config =
+                self.effective_composer_target_config(harness, self.composer.interactive_preset);
+            let unspecified = match harness {
+                InteractiveHarness::Antigravity => "Auto",
+                InteractiveHarness::OpenCode => "Default",
+                InteractiveHarness::Codex => "",
+            };
+            let model = model_label(target_config.model.as_deref().unwrap_or(unspecified));
+            let effort = target_config
+                .effort
+                .as_deref()
+                .filter(|effort| !is_default_acp_effort(harness.harness_kind(), effort))
+                .unwrap_or(unspecified)
+                .to_owned();
+            let speed = if harness == InteractiveHarness::Codex {
+                target_config
+                    .codex_service_tier
+                    .unwrap_or_else(|| self.composer_role_speed())
+                    .display_label()
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            let shown = if chat.status.is_running()
+                && chat
+                    .active_options
+                    .as_ref()
+                    .is_some_and(|options| options.preset == InteractivePreset::Review)
+            {
+                InteractivePreset::Review
+            } else {
+                self.composer.interactive_preset.persistent()
+            };
+            let mode = (shown != InteractivePreset::Default).then(|| shown.label().to_owned());
+            let access = self.interactive_chat_header_access(chat);
+            let palette = self.palette;
+            let mut fields = Vec::new();
+            let mut push_field = |kind: InteractiveHeaderFieldKind,
+                                  chip: Option<ComposerChip>,
+                                  label: String,
+                                  style: Style| {
+                if !label.is_empty() {
+                    fields.push(InteractiveHeaderField {
+                        kind,
+                        chip,
+                        label,
+                        style,
+                    });
+                }
+            };
+            push_field(
+                InteractiveHeaderFieldKind::Provider,
+                Some(ComposerChip::Target),
+                harness.label().to_owned(),
+                Style::default(),
+            );
+            push_field(
+                InteractiveHeaderFieldKind::Model,
+                Some(ComposerChip::Model),
+                model,
+                Style::default(),
+            );
+            push_field(
+                InteractiveHeaderFieldKind::Effort,
+                Some(ComposerChip::Effort),
+                effort,
+                Style::default(),
+            );
+            if harness == InteractiveHarness::Codex {
+                push_field(
+                    InteractiveHeaderFieldKind::Speed,
+                    Some(ComposerChip::Speed),
+                    speed,
+                    Style::default(),
+                );
+            }
+            if let Some(mode) = mode {
+                push_field(
+                    InteractiveHeaderFieldKind::Mode,
+                    None,
+                    mode,
+                    Style::default().fg(palette.renamed),
+                );
+            }
+            if let Some((label, style)) = access {
+                push_field(InteractiveHeaderFieldKind::Access, None, label, style);
+            }
+            let plan_ready = self.plan_ready();
+            let plan_hit = plan_ready
+                .then(|| {
+                    self.active_pane_tab_id()
+                        .zip(self.focused_chat())
+                        .map(|(id, tab)| (id, tab.turn_generation))
+                })
+                .flatten();
+            let context = chat.progress.context.and_then(|ctx| {
+                let id = self.active_pane_tab_id()?;
+                let base = Style::default().fg(palette.accent);
+                let span = Span::styled(ctx.label(), ctx.style(base, palette));
+                let width = span.width().min(usize::from(u16::MAX)) as u16;
+                Some((span, width, id))
+            });
+            (fields, plan_ready, plan_hit, context)
+        };
+
+        let preferred_width = 1usize.saturating_add(interactive_header_selected_width(
+            &fields,
+            &vec![true; fields.len()],
+            plan_ready,
+        ));
+        let context = context.filter(|(_, width, _)| {
+            let right_with_context =
+                usize::from(notice_width) + usize::from(notice_width > 0) + usize::from(*width);
+            let left_available = usize::from(area.width)
+                .saturating_sub(right_with_context)
+                .saturating_sub(usize::from(right_with_context > 0));
+            left_available >= preferred_width
+        });
+        let right_width = notice_width
+            .saturating_add(u16::from(notice_width > 0 && context.is_some()))
+            .saturating_add(context.as_ref().map_or(0, |(_, width, _)| *width));
+        let left_available = area
+            .width
+            .saturating_sub(right_width)
+            .saturating_sub(u16::from(right_width > 0));
+        let prefix_width = usize::from(left_available > 0);
+        let content_budget = usize::from(left_available).saturating_sub(prefix_width);
+        let mut selected = vec![false; fields.len()];
+        let mut action_selected = false;
+        let fits = |fields: &[InteractiveHeaderField], selected: &[bool], action: bool| {
+            interactive_header_selected_width(fields, selected, action) <= content_budget
+        };
+        for kind in [
+            InteractiveHeaderFieldKind::Access,
+            InteractiveHeaderFieldKind::Mode,
+        ] {
+            if let Some(index) = fields.iter().position(|field| field.kind == kind) {
+                selected[index] = true;
+                if !fits(&fields, &selected, action_selected) {
+                    selected[index] = false;
+                }
+            }
+        }
+        if plan_ready {
+            action_selected = true;
+            if !fits(&fields, &selected, action_selected) {
+                action_selected = false;
+            }
+        }
+        for kind in [
+            InteractiveHeaderFieldKind::Provider,
+            InteractiveHeaderFieldKind::Effort,
+            InteractiveHeaderFieldKind::Speed,
+        ] {
+            if let Some(index) = fields.iter().position(|field| field.kind == kind) {
+                selected[index] = true;
+                if !fits(&fields, &selected, action_selected) {
+                    selected[index] = false;
+                }
+            }
+        }
+        if let Some(index) = fields
+            .iter()
+            .position(|field| field.kind == InteractiveHeaderFieldKind::Model)
+        {
+            selected[index] = true;
+            if !fits(&fields, &selected, action_selected) {
+                selected[index] = false;
+                let base = interactive_header_selected_width(&fields, &selected, action_selected);
+                let delimiter_width = if selected.iter().any(|selected| *selected) {
+                    display_width(INTERACTIVE_HEADER_FIELD_SEPARATOR)
+                } else if action_selected {
+                    display_width(INTERACTIVE_HEADER_ACTION_SEPARATOR)
+                } else {
+                    0
+                };
+                let available = content_budget
+                    .saturating_sub(base)
+                    .saturating_sub(delimiter_width);
+                if available > 0 {
+                    let full = fields[index].label.clone();
+                    let truncated = truncate_display_width(&full, available);
+                    if !truncated.is_empty() {
+                        fields[index].label = truncated;
+                        selected[index] = true;
+                        if !fits(&fields, &selected, action_selected) {
+                            selected[index] = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        let palette = self.palette;
+        let mut spans = Vec::new();
+        let mut x = area.x;
+        if left_available > 0 {
+            push_raw(&mut spans, &mut x, " ");
+        }
+        let any_field = selected.iter().any(|selected| *selected);
+        if action_selected {
+            let action_x = x;
+            push_styled(
+                &mut spans,
+                &mut x,
+                if any_field {
+                    "Plan ready | "
+                } else {
+                    "Plan ready"
+                },
+                palette.composer_accent_style(),
+            );
+            let action_width = display_width(INTERACTIVE_HEADER_ACTION_LABEL) as u16;
+            if let Some((id, generation)) = plan_hit
+                && action_x.saturating_add(action_width) <= area.right()
+            {
+                self.layout.plan_ready_hit =
+                    Some((id, generation, Rect::new(action_x, y, action_width, 1)));
+            }
+        }
+        let mut first_field = true;
+        for (field, is_selected) in fields.iter().zip(&selected) {
+            if !is_selected {
+                continue;
+            }
+            if !first_field {
+                self.push_composer_header_separator(&mut spans, &mut x);
+            }
+            first_field = false;
+            if let Some(chip) = field.chip {
+                self.push_composer_control(&mut spans, &mut x, y, chip, field.label.clone());
+            } else {
+                spans.push(Span::styled(field.label.clone(), field.style));
+                x = x.saturating_add(display_width(&field.label).min(usize::from(u16::MAX)) as u16);
+            }
+        }
+        let context = context.map(|(span, width, id)| {
+            let rect = Rect::new(area.right().saturating_sub(width), y, width, 1);
+            self.layout.progress_hits.push((rect, id));
+            span
+        });
+        let left_width = spans_width(&spans);
+        let mut gap = area.width.saturating_sub(left_width + right_width);
+        if let Some(id) = self.active_pane_tab_id()
+            && let Some(status) = self.focused_chat().and_then(|tab| {
+                tab.live_status(
+                    self.icon_mode,
+                    tui_running_status_frame(),
+                    self.palette,
+                    gap.saturating_sub(2).into(),
+                )
+            })
+        {
+            let width = status.width() as u16;
+            let pad = (gap - width) / 2;
+            let rect = Rect::new(area.x + left_width + pad, y, width, 1);
+            self.layout.progress_hits.push((rect, id));
+            spans.push(Span::raw(" ".repeat(pad.into())));
+            spans.extend(status.spans);
+            gap -= pad + width;
+        }
+        if right_width > 0 && gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap.into())));
+        }
+        if let Some(notice) = notice_spans {
+            let notice_x = area
+                .x
+                .saturating_add(area.width.saturating_sub(right_width));
+            self.layout.composer_dialog_notice_hit = Some(Rect {
+                x: notice_x,
+                y,
+                width: notice_width,
+                height: 1,
+            });
+            spans.extend(notice);
+            if context.is_some() {
+                spans.push(Span::raw(" "));
+            }
+        }
+        if let Some(span) = context {
+            spans.push(span);
+        }
+        Line::from(spans)
+    }
+
+    fn interactive_chat_active_turn(
+        &self,
+        chat: &CodexSessionTab,
+    ) -> Option<&InteractiveSessionTurnRecord> {
+        let index = chat.active_turn_index?;
+        self.interactive_sessions
+            .iter()
+            .find(|record| record.id == chat.session_id)?
+            .turns
+            .iter()
+            .find(|turn| turn.index == index)
+    }
+
+    fn interactive_chat_ask_full_access_active(&self, chat: &CodexSessionTab) -> bool {
+        if !chat.status.is_running() {
+            return false;
+        }
+        let Some(turn) = self.interactive_chat_active_turn(chat) else {
+            return false;
+        };
+        if !turn.status.is_running() {
+            return false;
+        }
+        if let (Some(turn_generation), Some(active_generation)) =
+            (turn.turn_generation, chat.active_turn_generation)
+            && turn_generation != active_generation
+        {
+            return false;
+        }
+        if let Some(turn_generation) = turn.turn_generation
+            && turn_generation != chat.turn_generation
+        {
+            return false;
+        }
+        turn.approval
+            .as_ref()
+            .is_some_and(|approval| approval.effective == ApprovalPolicy::FullAccess)
+    }
+
+    fn interactive_chat_header_access(&self, chat: &CodexSessionTab) -> Option<(String, Style)> {
+        let palette = self.palette;
+        if chat.ask.is_some() {
+            if chat.harness == InteractiveHarness::OpenCode
+                && self.interactive_chat_ask_full_access_active(chat)
+            {
+                return Some((
+                    ApprovalPolicy::FullAccess.display_label().to_owned(),
+                    palette.muted_style(),
+                ));
+            }
+            return Some(("Read-Only".to_owned(), Style::default().fg(palette.skipped)));
+        }
+        let policy = if chat.status.is_running() {
+            self.interactive_chat_active_turn(chat)
+                .and_then(|turn| turn.approval.as_ref())
+                .map(|approval| approval.effective)
+        } else {
+            self.composer
+                .chat_approval
+                .filter(|_| self.composer.interactive_preset == InteractivePreset::Default)
+        }?;
+        Some((policy.display_label().to_owned(), palette.muted_style()))
     }
 
     fn composer_dialog_notice_spans(&self) -> Option<Vec<Span<'static>>> {
@@ -10245,6 +10616,34 @@ pub(super) fn interactive_preset_role(preset: InteractivePreset) -> HarnessRole 
         InteractivePreset::Review => HarnessRole::ReviewHigh,
         InteractivePreset::Default => HarnessRole::ImplementMedium,
     }
+}
+
+fn interactive_header_selected_width(
+    fields: &[InteractiveHeaderField],
+    selected: &[bool],
+    action: bool,
+) -> usize {
+    let any_field = selected.iter().any(|selected| *selected);
+    let mut selected_fields = fields
+        .iter()
+        .zip(selected)
+        .filter_map(|(field, selected)| selected.then_some(field));
+    let mut width: usize = 0;
+    if action {
+        width = width.saturating_add(display_width(INTERACTIVE_HEADER_ACTION_LABEL));
+        if any_field {
+            width = width.saturating_add(display_width(INTERACTIVE_HEADER_ACTION_SEPARATOR));
+        }
+    }
+    if let Some(first) = selected_fields.next() {
+        width = width.saturating_add(display_width(&first.label));
+        for field in selected_fields {
+            width = width
+                .saturating_add(display_width(INTERACTIVE_HEADER_FIELD_SEPARATOR))
+                .saturating_add(display_width(&field.label));
+        }
+    }
+    width
 }
 
 fn push_raw(spans: &mut Vec<Span<'static>>, x: &mut u16, text: &'static str) {

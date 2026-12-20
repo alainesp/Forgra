@@ -2052,67 +2052,47 @@ impl TuiApp {
         let now_epoch = OffsetDateTime::now_utc().unix_timestamp();
         let view = overlay.view;
         let mut detail = Vec::new();
-        let codex_shows = match view {
-            LimitsView::Codex => true,
-            LimitsView::Overview => {
-                self.limit_relevance.codex
-                    || self
-                        .harness_limits
-                        .iter()
-                        .any(|entry| entry.harness.real_kind() == HarnessKind::Codex)
-                    || self.harness_limits_pending
-                    || self.codex_limits_warning.is_some()
-            }
-            LimitsView::Antigravity | LimitsView::OpenCode => false,
-        };
-        if codex_shows {
-            let entries = if view == LimitsView::Codex {
-                self.harness_limits
-                    .iter()
-                    .find(|entry| entry.harness.real_kind() == HarnessKind::Codex)
-                    .map(std::slice::from_ref)
-                    .unwrap_or_default()
-            } else {
-                self.harness_limits.as_slice()
-            };
-            let mut codex_rows = harness_limits_detail_rows(
+        if view == LimitsView::Overview {
+            detail.extend(self.codex_overview_rows(overlay.codex_read_due, now_epoch));
+        } else if view == LimitsView::Codex {
+            let entries = self
+                .harness_limits
+                .iter()
+                .find(|entry| entry.harness.real_kind() == HarnessKind::Codex)
+                .map(std::slice::from_ref)
+                .unwrap_or_default();
+            detail.extend(harness_limits_detail_rows(
                 entries,
                 self.harness_limits_pending,
-                self.harness_limits_last_refresh
-                    .map(|last_refresh| last_refresh.elapsed()),
+                self.harness_limits_last_refresh.map(|last| last.elapsed()),
                 self.harness_limits_warning.as_deref(),
-            );
-            if !entries
-                .iter()
-                .any(|entry| entry.harness.real_kind() == HarnessKind::Codex)
-            {
-                codex_rows.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
+            ));
+            if entries.is_empty() {
+                detail.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
             }
-            detail.extend(codex_rows);
         }
         if self.agy_limits.shows_in(view) {
-            let rows = self.agy_limits.detail_rows(now_epoch);
-            if !rows.is_empty() {
-                if view == LimitsView::Overview || !detail.is_empty() {
-                    detail.push(HarnessLimitsDetailRow::Text(String::new()));
-                    detail.push(HarnessLimitsDetailRow::Text("Antigravity".to_owned()));
-                }
-                detail.extend(rows);
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Antigravity".into()));
+            }
+            if view == LimitsView::Overview && !self.owns_workspace() {
+                detail.push(HarnessLimitsDetailRow::Text(
+                    OWNER_LIMITS_UNAVAILABLE.into(),
+                ));
+            } else {
+                detail.extend(self.agy_limits.detail_rows(now_epoch));
             }
         }
         if self.opencode_limits.shows_in(view) {
-            let rows = self
-                .opencode_limits
-                .detail_rows(&self.limit_relevance.opencode_models, now_epoch);
-            if !rows.is_empty() {
-                if !detail.is_empty() {
-                    detail.push(HarnessLimitsDetailRow::Text(String::new()));
-                }
-                if view == LimitsView::Overview {
-                    detail.push(HarnessLimitsDetailRow::Text("OpenCode".to_owned()));
-                }
-                detail.extend(rows);
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("OpenCode".into()));
             }
+            detail.extend(
+                self.opencode_limits
+                    .detail_rows(&self.limit_relevance.opencode_models, now_epoch),
+            );
         }
         let reset_index = detail
             .iter()

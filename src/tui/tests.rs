@@ -30238,14 +30238,10 @@ fn modal_dialogs_suppress_harness_limits_overlay() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
-        positions: ReadingRows::default(),
-        view: LimitsView::Overview,
-        confirmation: None,
         anchor: Rect::new(10, 10, 12, 1),
         area: Some(Rect::new(10, 4, 32, 8)),
-        scroll: 0,
         viewport_rows: 6,
-        max_scroll: 0,
+        ..Default::default()
     });
     app.confirmation = Some((
         "Abort all active workflow tasks?".to_owned(),
@@ -30314,27 +30310,19 @@ fn codex_pending_request_suppresses_harness_limits_overlay() {
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
-        positions: ReadingRows::default(),
-        view: LimitsView::Overview,
-        confirmation: None,
         anchor: hit.area,
         area: Some(Rect::new(40, 18, 32, 8)),
-        scroll: 0,
         viewport_rows: 6,
-        max_scroll: 0,
+        ..Default::default()
     });
     render_to_text(&mut app, 120, 28);
     assert!(app.harness_limits_overlay.is_none());
 
     app.harness_limits_overlay = Some(HarnessLimitsOverlay {
-        positions: ReadingRows::default(),
-        view: LimitsView::Overview,
-        confirmation: None,
         anchor: hit.area,
         area: Some(Rect::new(40, 18, 32, 8)),
-        scroll: 0,
         viewport_rows: 6,
-        max_scroll: 0,
+        ..Default::default()
     });
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -43997,8 +43985,6 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Doctor",
             "Settings",
             "Harness Limits",
-            "Antigravity Harness Limits",
-            "OpenCode Harness Limits",
             "Split pane right",
             "Split pane down",
             "Focus pane left",

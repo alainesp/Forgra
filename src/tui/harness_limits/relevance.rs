@@ -463,18 +463,7 @@ impl TuiApp {
         let codex = models.contains(&QuotaModel::Codex);
         if codex != self.limit_relevance.codex {
             self.limit_relevance.codex = codex;
-            let now = OffsetDateTime::now_utc().unix_timestamp();
-            self.limit_relevance.codex_read_due = codex
-                && !self.harness_limits.iter().any(|entry| {
-                    let HarnessLimitStatus::CodexUsage(limits) = &entry.status else {
-                        return false;
-                    };
-                    let windows = codex_usage_windows(limits);
-                    (limits.is_reached() || !windows.is_empty())
-                        && windows.iter().all(|window| {
-                            window.resets_at_epoch_secs.is_none_or(|reset| reset > now)
-                        })
-                });
+            self.limit_relevance.codex_read_due = codex && !self.has_current_codex_windows();
         }
         self.agy_limits.models = models
             .into_iter()

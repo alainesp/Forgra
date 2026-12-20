@@ -517,6 +517,9 @@ impl TuiApp {
 
     pub(in crate::tui) fn begin_harness_limits_refresh(&mut self) -> u64 {
         self.limit_relevance.codex_read_due = false;
+        if let Some(overlay) = &mut self.harness_limits_overlay {
+            overlay.codex_read_due = false;
+        }
         self.harness_limits_generation += 1;
         self.harness_limits_pending = true;
         self.harness_limits_refresh_due = false;
@@ -533,7 +536,11 @@ impl TuiApp {
         {
             return false;
         }
-        let include_codex = self.limit_relevance.codex;
+        let include_codex = self.limit_relevance.codex
+            || self
+                .harness_limits_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.view == LimitsView::Overview);
         let generation = self.begin_harness_limits_refresh();
         let base = self.state_dir.clone();
         let tx = app_tx.clone();

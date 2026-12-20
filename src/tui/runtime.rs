@@ -400,6 +400,7 @@ pub(super) fn handle_terminal_event(
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, app_tx, log_tx),
         Event::Resize(width, _) => {
+            app.layout.banked_reset_hits.clear();
             if let Some(opencode::View::AskTrust(dialog)) = &mut app.opencode_view {
                 dialog.visible = false;
             }
@@ -855,14 +856,21 @@ where
     })
 }
 
-fn service_harness_limits_refresh(
+pub(super) fn service_harness_limits_refresh(
     app: &mut TuiApp,
     app_tx: &mpsc::UnboundedSender<TuiMessage>,
     now: Instant,
     next_harness_limits_refresh: &mut Instant,
 ) -> bool {
     let scheduled_due = now >= *next_harness_limits_refresh;
-    if !app.harness_limits_refresh_due && !scheduled_due && !app.limit_relevance.codex_read_due {
+    if !app.harness_limits_refresh_due
+        && !scheduled_due
+        && !app.limit_relevance.codex_read_due
+        && !app
+            .harness_limits_overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.codex_read_due)
+    {
         return false;
     }
     if app.harness_limits_pending {

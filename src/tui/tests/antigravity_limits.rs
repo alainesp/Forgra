@@ -944,7 +944,7 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(
         app.harness_limits_overlay.as_ref().unwrap().view,
-        LimitsView::Antigravity
+        LimitsView::Overview
     );
     assert!(render_to_text(&mut app, 120, 42).contains("3rdParty"));
     key(&mut app, KeyCode::Esc);

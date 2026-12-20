@@ -193,13 +193,7 @@ impl AntigravityLimits {
     }
 
     pub(in crate::tui) fn shows_in(&self, view: LimitsView) -> bool {
-        match view {
-            LimitsView::Overview => {
-                self.is_relevant() || self.pending || self.sample.is_some() || self.error.is_some()
-            }
-            LimitsView::Antigravity => true,
-            LimitsView::Codex | LimitsView::OpenCode => false,
-        }
+        matches!(view, LimitsView::Overview | LimitsView::Antigravity)
     }
 
     pub(in crate::tui) fn next_reset_redraw(&self, now: Instant) -> Option<Instant> {
@@ -394,8 +388,7 @@ impl TuiApp {
             .is_some_and(|o| self.agy_limits.shows_in(o.view));
         if !self.owns_workspace() {
             if (direct || self.agy_limits.is_relevant()) && self.agy_limits.error.is_none() {
-                self.agy_limits.error =
-                    Some("Quota reads run in the TUI that owns this workspace.".into());
+                self.agy_limits.error = Some(OWNER_LIMITS_UNAVAILABLE.into());
                 return true;
             }
             return false;
@@ -657,6 +650,25 @@ mod tests {
         assert!(text.contains("did not report the Gemini quota group"));
         assert!(text.contains("did not report the 3rdParty quota group"));
         assert!(!text.contains("Stale") && !text.contains("warning"));
+    }
+
+    #[test]
+    fn antigravity_limits_overview_reads_unselected_and_stale_quotas() {
+        let mut limits = AntigravityLimits::default();
+        let direct = limits.shows_in(LimitsView::Overview);
+        let now = Instant::now();
+        assert!(limits.begin_refresh(direct, now));
+        assert!(!limits.begin_refresh(direct, now));
+        for (age, reset, due) in [(0, 600, false), (300, 600, true), (20, 10, true)] {
+            let snapshot = serde_json::from_value(json!({"quota": {
+                "gemini-weekly": {"remaining_fraction": 0.7, "reset_in_seconds": reset}
+            }}))
+            .unwrap();
+            limits.finish(Ok(snapshot), current_epoch_secs() - age);
+            limits.on_open();
+            assert!(!limits.begin_refresh(false, now));
+            assert_eq!(limits.begin_refresh(direct, now), due);
+        }
     }
 
     #[test]

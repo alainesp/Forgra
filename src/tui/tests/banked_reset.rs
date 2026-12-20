@@ -429,3 +429,71 @@ fn harness_limits_banked_reset_styles_eligibility_and_reviews_non_expiring_credi
     assert!(!app.confirming_banked_reset());
     assert!(!app.harness_limits_pending);
 }
+
+#[test]
+fn harness_limits_overview_enter_requires_current_visible_reset_button() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let limits = parse_codex_rate_limit_payload(&json!({
+        "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 95}},
+        "rateLimitResetCredits": {"availableCount": 1, "credits": [{
+            "id": "first", "status": "available", "resetType": "codexRateLimits",
+            "expiresAt": null
+        }]}
+    }))
+    .unwrap();
+    publish_usage_limits(
+        &mut app,
+        vec![HarnessLimitEntry {
+            harness: HarnessKind::Codex,
+            status: HarnessLimitStatus::CodexUsage(limits),
+        }],
+    );
+    assert!(app.banked_reset_choice().is_ok());
+    let batch = |app: &mut TuiApp, events| {
+        handle_terminal_event_batch_direct(app, &tx, &logs, events, Instant::now()).unwrap();
+    };
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let enter = || key(KeyCode::Enter);
+    app.writer = Some(WorkspaceWriter::start(app.state_dir.clone()));
+    let guard = crate::tui::guarded_fs::forbid_io();
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    batch(&mut app, vec![enter()]);
+    assert!(!app.confirming_banked_reset());
+    render_to_text(&mut app, 60, 10);
+    let hit = app.layout.banked_reset_hits[0];
+    batch(&mut app, vec![key(KeyCode::End), enter()]);
+    assert!(app.layout.banked_reset_hits.is_empty());
+    assert!(!app.confirming_banked_reset());
+    // Reflow preserves the top logical row. End now targets the narrower layout.
+    render_to_text(&mut app, 32, 8);
+    batch(&mut app, vec![key(KeyCode::End), enter()]);
+    assert!(!app.confirming_banked_reset());
+    let text = render_to_text(&mut app, 32, 8);
+    assert!(text.contains("OpenCode"), "{text}");
+    assert!(app.layout.banked_reset_hits.is_empty());
+    batch(&mut app, vec![enter(), key(KeyCode::Home), enter()]);
+    assert!(!app.confirming_banked_reset());
+    render_to_text(&mut app, 60, 10);
+    assert!(!app.layout.banked_reset_hits.is_empty());
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, hit.x, hit.y));
+    assert!(app.layout.banked_reset_hits.is_empty());
+    batch(&mut app, vec![enter(), key(KeyCode::Home)]);
+    assert!(!app.confirming_banked_reset());
+    render_to_text(&mut app, 100, 40);
+    batch(&mut app, vec![Event::Resize(32, 6), enter()]);
+    assert!(!app.confirming_banked_reset());
+    render_to_text(&mut app, 100, 40);
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    batch(&mut app, vec![enter()]);
+    assert!(!app.confirming_banked_reset());
+    render_to_text(&mut app, 100, 40);
+    batch(&mut app, vec![enter(), key(KeyCode::Tab), enter()]);
+    assert!(app.confirming_banked_reset());
+    assert!(!app.harness_limits_pending);
+    app.open_limits_view(Rect::default(), LimitsView::Codex);
+    batch(&mut app, vec![enter()]);
+    assert!(app.confirming_banked_reset());
+    drop(guard);
+    app.flush_workspace_writer().unwrap();
+}

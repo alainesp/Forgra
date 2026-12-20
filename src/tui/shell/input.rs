@@ -1282,6 +1282,7 @@ impl TuiApp {
 
     pub(in crate::tui) fn open_limits_view(&mut self, anchor: Rect, view: LimitsView) {
         self.clear_transient_overlays();
+        self.layout.banked_reset_hits.clear();
         if self.agy_limits.shows_in(view) {
             self.agy_limits.on_open();
         }
@@ -1290,6 +1291,10 @@ impl TuiApp {
                 .on_open(OffsetDateTime::now_utc().unix_timestamp());
         }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {
+            codex_read_due: view == LimitsView::Overview
+                && self.owns_workspace()
+                && !self.harness_limits_pending
+                && self.codex_limits_need_refresh(),
             anchor,
             view,
             ..Default::default()
@@ -1331,40 +1336,36 @@ impl TuiApp {
             }
             return true;
         }
-        match key.code {
-            KeyCode::Enter => self.confirm_banked_reset(),
-            KeyCode::Esc => self.harness_limits_overlay = None,
-            KeyCode::Up => overlay.scroll = overlay.scroll.saturating_sub(1),
-            KeyCode::Down => {
-                overlay.scroll = overlay.scroll.saturating_add(1).min(overlay.max_scroll);
+        let scroll = match key.code {
+            KeyCode::Enter => {
+                if overlay.view == LimitsView::Codex || !self.layout.banked_reset_hits.is_empty() {
+                    self.confirm_banked_reset();
+                }
+                return true;
             }
-            KeyCode::PageUp => {
-                overlay.scroll = overlay.scroll.saturating_sub(overlay.viewport_rows.max(1));
+            KeyCode::Esc => {
+                self.harness_limits_overlay = None;
+                return true;
             }
-            KeyCode::PageDown => {
-                overlay.scroll = overlay
-                    .scroll
-                    .saturating_add(overlay.viewport_rows.max(1))
-                    .min(overlay.max_scroll);
-            }
-            KeyCode::Home => overlay.scroll = 0,
-            KeyCode::End => overlay.scroll = overlay.max_scroll,
+            KeyCode::Up => overlay.scroll.saturating_sub(1),
+            KeyCode::Down => overlay.scroll.saturating_add(1),
+            KeyCode::PageUp => overlay.scroll.saturating_sub(overlay.viewport_rows.max(1)),
+            KeyCode::PageDown => overlay.scroll.saturating_add(overlay.viewport_rows.max(1)),
+            KeyCode::Home => 0,
+            KeyCode::End => overlay.max_scroll,
             _ => return false,
-        }
+        };
+        self.scroll_harness_limits_overlay_to(scroll);
         true
     }
 
-    fn scroll_harness_limits_overlay_by_rows(&mut self, delta: isize) {
-        let Some(overlay) = self.harness_limits_overlay.as_mut() else {
-            return;
-        };
-        if delta < 0 {
-            overlay.scroll = overlay.scroll.saturating_sub(delta.unsigned_abs());
-        } else {
-            overlay.scroll = overlay
-                .scroll
-                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
-                .min(overlay.max_scroll);
+    fn scroll_harness_limits_overlay_to(&mut self, scroll: usize) {
+        if let Some(overlay) = self.harness_limits_overlay.as_mut() {
+            let scroll = scroll.min(overlay.max_scroll);
+            if scroll != overlay.scroll {
+                overlay.scroll = scroll;
+                self.layout.banked_reset_hits.clear();
+            }
         }
     }
 
@@ -1695,12 +1696,16 @@ impl TuiApp {
                 .saturating_add_signed(delta.saturating_mul(3));
             return;
         }
-        if self.harness_limits_overlay.as_ref().is_some_and(|overlay| {
-            overlay
+        if let Some(overlay) = &self.harness_limits_overlay
+            && overlay
                 .area
                 .is_some_and(|area| point_in_rect(column, row, area))
-        }) {
-            self.scroll_harness_limits_overlay_by_rows(delta.saturating_mul(3));
+        {
+            self.scroll_harness_limits_overlay_to(
+                overlay
+                    .scroll
+                    .saturating_add_signed(delta.saturating_mul(3)),
+            );
             return;
         }
         if self.charts.picker.is_some() {

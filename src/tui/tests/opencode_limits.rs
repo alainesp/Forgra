@@ -318,7 +318,7 @@ fn opencode_footer_click_dialog_palette_overview_and_no_reset_controls() {
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
         .unwrap();
 
-    // The palette opens the dedicated view even when the footer is hidden.
+    // The former palette name opens the overview even when the footer is hidden.
     app.harness_limits_overlay = None;
     app.footer_config.fields.clear();
     app.footer_config.right_fields.clear();
@@ -334,16 +334,15 @@ fn opencode_footer_click_dialog_palette_overview_and_no_reset_controls() {
     .unwrap();
     assert_eq!(
         app.harness_limits_overlay.as_ref().unwrap().view,
-        LimitsView::OpenCode
+        LimitsView::Overview
     );
-    let buffer = render_to_buffer(&mut app, 160, 36);
-    let text = buffer_to_text(&buffer);
-    let (_, rows) = limits_overlay_rows(&mut app, &buffer);
-    assert!(text.contains("OpenCode Harness Limits"), "{text}");
+    let text = render_to_text(&mut app, 160, 36);
+    assert!(
+        text.contains("Codex Usage") && text.contains("Antigravity"),
+        "{text}"
+    );
     assert!(text.contains("Go") && text.contains("85% left"), "{text}");
     assert!(text.contains("$12.40 left of $20.00"), "{text}");
-    assert_no_dedicated_opencode_heading(&rows);
-    assert!(rows[0].starts_with("Refreshed:"), "{rows:?}");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
         .unwrap();
 
@@ -368,9 +367,7 @@ fn opencode_footer_click_dialog_palette_overview_and_no_reset_controls() {
     assert!(text.contains("Console budgets"), "{text}");
 }
 
-#[test]
-fn opencode_only_overview_omits_codex_reset_controls() {
-    let (_temp, root) = temp_root();
+fn opencode_only_app(root: Utf8PathBuf) -> TuiApp {
     let roles = crate::harness_config::HARNESS_ROLE_INFOS
         .iter()
         .map(|info| format!(r#""{}":"oc""#, info.id))
@@ -390,6 +387,13 @@ fn opencode_only_overview_omits_codex_reset_controls() {
     app.sync_limit_relevance();
     assert!(app.limit_relevance.opencode);
     assert!(!app.limit_relevance.codex);
+    app
+}
+
+#[test]
+fn opencode_only_overview_includes_all_providers_without_changing_footer() {
+    let (_temp, root) = temp_root();
+    let mut app = opencode_only_app(root);
     deliver(&mut app, Ok(combined_limits()));
     let (footer, hits) = render_limits_footer(&mut app, 160);
     assert!(footer.contains("OpenCode Go 5h 85%"), "{footer}");
@@ -398,9 +402,9 @@ fn opencode_only_overview_omits_codex_reset_controls() {
     app.open_limits_view(Rect::default(), LimitsView::Overview);
     let text = render_to_text(&mut app, 160, 40);
     assert!(text.contains("OpenCode"), "{text}");
-    assert!(!text.contains("Codex Usage"), "{text}");
-    assert!(!text.contains("Reset Credits"), "{text}");
-    assert!(!text.contains("Use banked reset"), "{text}");
+    assert!(text.contains("Codex Usage"), "{text}");
+    assert!(text.contains("Antigravity"), "{text}");
+    assert!(text.contains("Use banked reset"), "{text}");
     assert!(app.layout.banked_reset_hits.is_empty());
 }
 
@@ -954,4 +958,216 @@ fn opencode_footer_and_dialog_render_and_type_without_io() {
     .unwrap();
     let text = render_to_text(&mut app, 160, 36);
     assert!(text.contains("OpenCode"), "{text}");
+}
+
+#[test]
+fn harness_limits_aliases_open_overview_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = opencode_only_app(root);
+    app.footer_config.fields.clear();
+    app.footer_config.right_fields.clear();
+    let (tx, _) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for query in [
+        "harness limits",
+        "codex",
+        "antigravity",
+        "opencode",
+        "codex harness limits",
+        "antigravity harness limits",
+        "opencode harness limits",
+    ] {
+        app.command_palette = Some(CommandPalette {
+            query: String::new(),
+            selected: 0,
+        });
+        for ch in query.chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        let palette = app.command_palette.as_ref().unwrap();
+        assert_eq!(palette.query, query);
+        let entries = app.palette_entries(query);
+        let mut matches = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.label.contains("Harness Limits"));
+        let (index, entry) = matches.next().unwrap();
+        assert_eq!(entry.label, "Harness Limits");
+        assert!(matches.next().is_none());
+        app.command_palette.as_mut().unwrap().selected = index;
+        key(&mut app, KeyCode::Enter);
+        let overlay = app.harness_limits_overlay.as_ref().unwrap();
+        assert_eq!(overlay.view, LimitsView::Overview);
+        assert_eq!(overlay.scroll, 0);
+        let text = render_to_text(&mut app, 40, 8);
+        assert!(text.contains("Codex Usage"), "{text}");
+        assert!(app.layout.footer_field_hits.is_empty());
+        key(&mut app, KeyCode::End);
+        assert!(app.harness_limits_overlay.as_ref().unwrap().scroll > 0);
+        key(&mut app, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn harness_limits_overview_renders_independent_results_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = opencode_only_app(root);
+    app.footer_config.fields.clear();
+    app.footer_config.right_fields.clear();
+    let render = |app: &mut TuiApp| {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        app.open_limits_view(Rect::default(), LimitsView::Overview);
+        let buffer = render_to_buffer(app, 130, 42);
+        let (_, rows) = limits_overlay_rows(app, &buffer);
+        let headings: Vec<_> = rows
+            .iter()
+            .map(|row| row.trim())
+            .filter(|row| matches!(*row, "Codex Usage" | "Antigravity" | "OpenCode"))
+            .collect();
+        assert_eq!(headings, ["Codex Usage", "Antigravity", "OpenCode"]);
+        rows.join("\n")
+    };
+    let cold = render(&mut app);
+    assert_eq!(cold.matches("refreshing").count(), 2);
+    assert!(cold.contains("loading OpenCode limits"));
+    for failed in [None, Some("Codex"), Some("Antigravity"), Some("OpenCode")] {
+        let entry = if failed == Some("Codex") {
+            HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status: HarnessLimitStatus::Error {
+                    message: "codex offline".into(),
+                },
+            }
+        } else {
+            codex_available_limit_entry(17.0, 21.0, None, None)
+        };
+        publish_usage_limits(&mut app, vec![entry]);
+        let agy = if failed == Some("Antigravity") {
+            Err("agy offline".into())
+        } else {
+            Ok(serde_json::from_value(json!({
+                "quota": {"gemini-weekly": {"remaining_fraction": 0.64}}
+            }))
+            .unwrap())
+        };
+        app.agy_limits
+            .finish(agy, OffsetDateTime::now_utc().unix_timestamp());
+        if failed == Some("OpenCode") {
+            deliver(&mut app, Err("opencode offline".into()));
+        } else {
+            deliver(&mut app, Ok(combined_limits()));
+        }
+        let text = render(&mut app);
+        for (name, success, error) in [
+            ("Codex", "83% left", "codex offline"),
+            ("Antigravity", "64%", "agy offline"),
+            ("OpenCode", "85% left", "opencode offline"),
+        ] {
+            let expected = if failed == Some(name) { error } else { success };
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+    let (footer, hits) = render_limits_footer(&mut app, 160);
+    assert!(
+        !footer.contains("Codex") && !footer.contains("Agy"),
+        "{footer}"
+    );
+    assert!(hits.iter().all(|hit| hit.view == LimitsView::OpenCode));
+}
+
+#[tokio::test]
+async fn harness_limits_overview_coalesces_and_follows_up_only_while_open() {
+    let (_temp, root) = temp_root();
+    let mut app = opencode_only_app(root.clone());
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("banked-reset");
+    let limits = json!({
+        "rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": 17}}
+    });
+    fs::write(root.join("limits.json"), limits.to_string()).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut next = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
+    let mut service = |app: &mut TuiApp| {
+        super::super::runtime::service_harness_limits_refresh(app, &tx, Instant::now(), &mut next)
+    };
+    for close in [true, false] {
+        app.begin_harness_limits_refresh();
+        app.open_limits_view(Rect::default(), LimitsView::Overview);
+        assert!(!service(&mut app));
+        publish_usage_limits(&mut app, vec![]);
+        assert!(!app.limit_relevance.codex_read_due);
+        if close {
+            app.harness_limits_overlay = None;
+            assert!(!service(&mut app));
+        }
+    }
+    assert!(service(&mut app));
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    assert!(!service(&mut app));
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert!(!service(&mut app));
+    assert!(render_to_text(&mut app, 120, 40).contains("83% left"));
+    assert!(!app.limit_relevance.codex);
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    assert!(!service(&mut app));
+    app.harness_limits_last_refresh = Some(Instant::now() - HARNESS_LIMITS_REFRESH_INTERVAL);
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    assert!(service(&mut app));
+    app.handle_tui_message(rx.recv().await.unwrap());
+    let calls = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+
+    for entry in [
+        codex_available_limit_entry(12.0, 34.0, Some(1), None),
+        codex_available_limit_entry(12.0, 34.0, None, Some(1)),
+        HarnessLimitEntry {
+            harness: HarnessKind::Codex,
+            status: HarnessLimitStatus::Error {
+                message: "offline".into(),
+            },
+        },
+    ] {
+        publish_usage_limits(&mut app, vec![entry]);
+        app.open_limits_view(Rect::default(), LimitsView::Overview);
+        assert!(app.harness_limits_overlay.as_ref().unwrap().codex_read_due);
+        app.harness_limits_overlay = None;
+        assert!(!service(&mut app));
+    }
+
+    write_forgra_config(
+        &root,
+        r#"{"harness_profiles":{"git":{"harness":"claude"}}}"#,
+    );
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    assert!(service(&mut app));
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert!(!service(&mut app));
+    let text = render_to_text(&mut app, 120, 40);
+    assert!(
+        text.contains("limits unavailable") && text.contains("harness_profiles.git.harness"),
+        "{text}"
+    );
+}
+
+#[test]
+fn harness_limits_overview_passive_workspace_explains_owner_only_reads() {
+    let (_temp, root) = temp_root();
+    let owner = test_app(root.clone());
+    let mut app = test_app(root);
+    assert!(owner.owns_workspace() && !app.owns_workspace());
+    app.open_limits_view(Rect::default(), LimitsView::Overview);
+    let (tx, _) = mpsc::unbounded_channel();
+    assert!(!app.start_harness_limits_refresh(&tx));
+    app.service_antigravity_limits(&tx, Instant::now(), &CancellationToken::new());
+    assert!(app.opencode_overlay_direct());
+    deliver(&mut app, Ok(combined_limits()));
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let (_, rows) = limits_overlay_rows(&mut app, &buffer);
+    let text = rows.join("\n");
+    assert_eq!(text.matches("owns this workspace").count(), 2, "{text}");
+    assert!(text.contains("85% left"), "{text}");
 }

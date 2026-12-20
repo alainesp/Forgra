@@ -772,6 +772,7 @@ pub(in crate::tui) enum LimitsView {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct HarnessLimitsOverlay {
+    pub(in crate::tui) codex_read_due: bool,
     pub(in crate::tui) positions: ReadingRows,
     pub(in crate::tui) view: LimitsView,
     pub(in crate::tui) confirmation: Option<BankedResetConfirmation>,

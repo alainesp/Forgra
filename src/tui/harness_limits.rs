@@ -15,6 +15,8 @@ pub(super) use opencode::OpenCodeLimits;
 pub(super) use relevance::{LimitRelevance, QuotaModel, StepQuota};
 
 pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+pub(super) const OWNER_LIMITS_UNAVAILABLE: &str =
+    "Limits unavailable. Quota reads run in the TUI that owns this workspace.";
 const LIMIT_STATIC_WARNING_PERCENT: f64 = 70.0;
 const LIMIT_STATIC_ERROR_PERCENT: f64 = 90.0;
 const LIMIT_PACE_WARNING_FLOOR_PERCENT: f64 = 10.0;
@@ -290,6 +292,7 @@ fn harness_limits_detail_rows_at(
         if index > 0 {
             lines.push(Text(String::new()));
         }
+        lines.push(Text(harness_limit_detail_header(entry.harness).to_owned()));
         lines.extend(harness_limit_detail_rows_for_entry(entry, now_epoch_secs));
     }
     lines
@@ -301,7 +304,7 @@ fn harness_limit_detail_rows_for_entry(
 ) -> Vec<HarnessLimitsDetailRow> {
     use HarnessLimitsDetailRow::{ResetCredits, Text};
 
-    let mut lines = vec![Text(harness_limit_detail_header(entry.harness).to_owned())];
+    let mut lines = Vec::new();
     let reset_credits = match &entry.status {
         HarnessLimitStatus::CodexUsage(limits) => {
             for window in codex_usage_windows(limits) {
@@ -352,6 +355,62 @@ pub(super) struct BankedResetConfirmation {
 }
 
 impl TuiApp {
+    fn has_current_codex_windows(&self) -> bool {
+        let now = current_epoch_secs();
+        self.harness_limits.iter().any(|entry| {
+            let HarnessLimitStatus::CodexUsage(limits) = &entry.status else {
+                return false;
+            };
+            let windows = codex_usage_windows(limits);
+            (limits.is_reached() || !windows.is_empty())
+                && windows
+                    .iter()
+                    .all(|window| window.resets_at_epoch_secs.is_none_or(|reset| reset > now))
+        })
+    }
+
+    pub(super) fn codex_limits_need_refresh(&self) -> bool {
+        self.harness_limits_last_refresh
+            .is_none_or(|last| last.elapsed() >= HARNESS_LIMITS_REFRESH_INTERVAL)
+            || !self.has_current_codex_windows()
+    }
+
+    pub(super) fn codex_overview_rows(
+        &self,
+        read_due: bool,
+        now: i64,
+    ) -> Vec<HarnessLimitsDetailRow> {
+        use HarnessLimitsDetailRow::{ResetCredits, Text};
+
+        let mut rows = vec![Text("Codex Usage".into())];
+        let entry = self
+            .harness_limits
+            .iter()
+            .find(|entry| entry.harness.real_kind() == HarnessKind::Codex);
+        if !self.owns_workspace() {
+            rows.push(Text(OWNER_LIMITS_UNAVAILABLE.into()));
+        } else if self.harness_limits_pending || read_due {
+            rows.push(Text("refreshing".into()));
+        } else if entry.is_none() {
+            rows.push(Text("limits unavailable".into()));
+        }
+        if let Some(warning) = &self.harness_limits_warning {
+            rows.push(Text(format!("warning: {warning}")));
+        }
+        if let Some(entry) = entry {
+            if let Some(last) = self.harness_limits_last_refresh {
+                rows.push(Text(format!(
+                    "Refreshed: {}",
+                    relative_elapsed_text(last.elapsed())
+                )));
+            }
+            rows.extend(harness_limit_detail_rows_for_entry(entry, now));
+        } else {
+            rows.push(ResetCredits { known_empty: false });
+        }
+        rows
+    }
+
     pub(super) fn banked_reset_choice(&self) -> Result<(f64, SelectedResetCredit), &'static str> {
         if self.harness_limits_pending {
             return Err("Refreshing limits…");

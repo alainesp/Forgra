@@ -22,7 +22,7 @@ pub(in crate::tui) enum PaletteEntryKind {
     BrowseOpenCode,
     RefreshProviders,
     Core(MainView),
-    HarnessLimits(LimitsView),
+    HarnessLimits,
     File(Utf8PathBuf),
     GitChange(GitChangeEntry),
     RecentTask(Uuid),
@@ -160,17 +160,14 @@ impl TuiApp {
             PaletteEntry::new("Refresh providers", PaletteEntryKind::RefreshProviders),
             PaletteEntry::new("Doctor", PaletteEntryKind::Core(MainView::Doctor)),
             PaletteEntry::new("Settings", PaletteEntryKind::Core(MainView::Settings)),
-            PaletteEntry::new(
+            PaletteEntry::with_search_terms(
                 "Harness Limits",
-                PaletteEntryKind::HarnessLimits(LimitsView::Overview),
-            ),
-            PaletteEntry::new(
-                "Antigravity Harness Limits",
-                PaletteEntryKind::HarnessLimits(LimitsView::Antigravity),
-            ),
-            PaletteEntry::new(
-                "OpenCode Harness Limits",
-                PaletteEntryKind::HarnessLimits(LimitsView::OpenCode),
+                PaletteEntryKind::HarnessLimits,
+                [
+                    "Codex Harness Limits",
+                    "Antigravity Harness Limits",
+                    "OpenCode Harness Limits",
+                ],
             ),
             PaletteEntry::new("Split pane right", PaletteEntryKind::SplitRight),
             PaletteEntry::new("Split pane down", PaletteEntryKind::SplitDown),
@@ -313,18 +310,15 @@ impl TuiApp {
                     }
                 }
             }
-            PaletteEntryKind::HarnessLimits(view) => {
+            PaletteEntryKind::HarnessLimits => {
                 let anchor = self
                     .layout
                     .footer_field_hits
                     .iter()
-                    .find(|hit| {
-                        hit.field == FooterField::HarnessLimits
-                            && (view == LimitsView::Overview || hit.view == view)
-                    })
+                    .find(|hit| hit.field == FooterField::HarnessLimits)
                     .map(|hit| hit.area)
                     .unwrap_or_default();
-                self.open_limits_view(anchor, view);
+                self.open_limits_view(anchor, LimitsView::Overview);
             }
             PaletteEntryKind::Core(view) => self.open_core_tab(view),
             PaletteEntryKind::File(path) => self.open_file_tab(path),

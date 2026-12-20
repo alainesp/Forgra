@@ -929,9 +929,12 @@ impl TuiApp {
                     self.fresh_limit_windows.clear();
                     return;
                 };
-                // A configured-role refresh may have started before Codex became relevant.
-                self.limit_relevance.codex_read_due =
-                    self.limit_relevance.codex && entries.is_empty() && refresh.warning.is_none();
+                // A configured-role refresh may predate either source of Codex demand.
+                let skipped_codex = entries.is_empty() && refresh.warning.is_none();
+                self.limit_relevance.codex_read_due = self.limit_relevance.codex && skipped_codex;
+                if let Some(overlay) = &mut self.harness_limits_overlay {
+                    overlay.codex_read_due = overlay.view == LimitsView::Overview && skipped_codex;
+                }
                 self.codex_limits_warning = harness_limit_error_summary(&entries);
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());

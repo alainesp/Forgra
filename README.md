@@ -4,6 +4,8 @@
 
 > `v0.1.0` early beta — built from source (Rust 1.92+, Git; Git 2.45+ recommended). Supported on **Windows**, **Linux**, and **Apple Silicon on macOS 26** (`arm64`).
 
+[![Forgra dashboard showing the file explorer, active and completed tasks, and the workflow from Plan through Git](docs/images/forgra.png)](docs/images/forgra.png)
+
 ---
 
 ## How Forgra Works

@@ -1002,7 +1002,10 @@ fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, 
     };
     let prompt = if request.output_format == StepArtifactFormat::Json {
         if request.step_id == PLAN_DIFFICULTY_INVOCATION {
-            prompt_with_plan_difficulty_contract(&prompt)
+            prompt_with_plan_difficulty_contract(
+                &prompt,
+                request.output_schema["properties"]["difficulty"]["type"] == "integer",
+            )
         } else {
             prompt_with_schema(&prompt, &request.output_schema)?
         }
@@ -1372,6 +1375,12 @@ mod tests {
                 request.prompt
             ),
         ] {
+            let mut numeric = request.clone();
+            numeric.output_schema["properties"]["difficulty"]["type"] = json!("integer");
+            let (text, plan) = workflow_prompt(&numeric, prompt.clone()).unwrap();
+            assert!(!plan);
+            assert!(text.ends_with(crate::artifacts::NUMERIC_CONTRACT));
+            assert!(!text.contains("Respond with JSON matching this schema:"));
             let (rendered, plan) = workflow_prompt(&request, prompt).unwrap();
             assert!(!plan);
             assert!(rendered.contains("Include only `difficulty` and `reason`."));

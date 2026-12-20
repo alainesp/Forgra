@@ -129,21 +129,38 @@ Each model-backed attempt can carry a list of request snapshots. The invocation 
 
 ### Plan difficulty
 
-After classification the runner saves an immutable Implement and Review forecast on that Plan execution, including the High fallback after a failed classification. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
+After classification the runner saves an immutable Implement and Review forecast on that Plan execution, including the automatic fallback after a failed classification. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
 
-After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. Classification also runs when both steps use Manual role selection.
+After saving each validated `plan.md`, Plan makes one fresh read-only request before approval or automatic progression. The editable `workflow.plan_implement_review.difficulty_numeric` prompt is frozen at task creation. Only the saved plan is supplied as task input. The request inherits Plan's provider, model, effort, service tier and timeout. Its usage and elapsed time count toward Plan. Classification also runs when both steps use Manual role selection.
 
-ACP difficulty requests append a clean JSON output contract that asks for only `difficulty` and `reason` and warns against schema metadata; raw JSON Schema text is not appended for this request. The local advisory parser accepts the validated `difficulty` and `reason` fields while ignoring harmless extra top-level keys such as an echoed `title` or schema metadata. Codex native output enforcement keeps the strict schema with no title and rejects extra properties. Other ACP JSON workflow prompts retain the existing schema-based transport contract.
+The classifier reports four integers. Add one to the sum of architectural interactions (0–3), implementation complexity (0–2), defect risk (0–2) and verification difficulty (0–2). The reported `difficulty` must equal this raw score. A two- or three-sentence explanation must address any material risks. The rubric calibrates work from a typo (1) to concurrent delivery with crash recovery across platforms (10).
 
-A locally invalid classifier response (missing or non-JSON output, invalid shape or fields, wrong sentence count, or an unexpected returned tool use or question) gets one bounded repair attempt inside the active classification operation. The repair reuses the frozen `callsite.task.invalid_json_retry` template with a classifier-specific instruction, the same isolated read-only request profile, and a bounded redacted rejected-output block. Provider failures, timeouts, rate limits, cancellation and worktree safeguards do not trigger repair. A successful repair leaves no Plan warning. If the repair also fails validation or the repair request fails or times out, classification becomes skipped and the Plan warning states the fixed validation causes; the shared transcript records each attempt’s cause, bounded redacted rejected output and the final result or failure. Repair state is not durable across process interruption; an interrupted `Submitted` classification still becomes skipped with the `High` fallback. Existing skipped or classified task records are not reclassified or migrated.
+Rust validates the sum before enforcing a minimum of 7 for material changes to permissions, sensitive information, data integrity, durable execution recovery or Git isolation and delivery. The `material_risks` list must contain distinct known values. Incidental mentions and display-only changes do not qualify. For example, a permission change with components 1, 1, 2 and 0 scores 5 before adjustment and routes as High at 7. The `scored` record keeps both values, the tier, components, risks and explanation. Forgra checks their consistency again before routing and leaves inconsistent evidence intact.
 
-By default Implement and Review independently select profiles from the accepted Plan attempt. A revision replaces the previous rating. Missing, invalid, skipped or unavailable results use the configured High profiles without adding a rating.
+ACP appends a textual JSON contract and tolerates harmless echoed schema metadata. Codex uses a strict title-free schema that excludes extra properties.
+
+A locally invalid classifier response (missing or non-JSON output, invalid shape or fields, wrong sentence count, or an unexpected returned tool use or question) gets one bounded repair attempt inside the active classification operation. The repair reuses the frozen `callsite.task.invalid_json_retry` template with a classifier-specific instruction, the same isolated read-only request profile, and a bounded redacted rejected-output block. Provider failures, timeouts, rate limits, cancellation and worktree safeguards do not trigger repair. A successful repair leaves no Plan warning. If the repair also fails validation or the repair request fails or times out, classification becomes skipped and the Plan warning states the fixed validation causes; the shared transcript records each attempt’s cause, bounded redacted rejected output and the final result or failure. Repair state is not durable across process interruption; an interrupted `Submitted` classification still becomes skipped with the applicable automatic fallback. Existing skipped, scored or classified task records are not reclassified or migrated.
+
+By default Implement and Review independently select profiles from the accepted Plan attempt. Each revision has its own assessment. Missing or invalid results leave the score absent. The frozen version 2 snapshot determines the contract and fallback. Numeric tasks use XHigh when classification is unavailable. Tasks with the original `workflow.plan_implement_review.difficulty` template retain the three categorical tiers and High fallback. Tasks with neither template skip classification and use High. Historical tasks exclude XHigh from automatic preflight checks. Retired project overrides remain visible as orphaned entries.
 
 | Plan rating | Implement role | Codex default | Review role | Codex default |
 | --- | --- | --- | --- | --- |
-| High or unavailable | `implement_high` | Astra 6.3 High | `review_high` | Astra 6.3 High |
-| Medium | `implement_medium` | Astra 6.3 Medium | `review_medium` | Astra 6.3 High |
-| Low | `implement_low` | Sol 6.2 High | `review_low` | Astra 6.3 High |
+| XHigh (9–10) | `implement_xhigh` | Astra 6.3 High | `review_xhigh` | Astra 6.3 High |
+| High (7–8) | `implement_high` | Astra 6.3 High | `review_high` | Astra 6.3 High |
+| Medium (4–6) | `implement_medium` | Astra 6.3 Medium | `review_medium` | Astra 6.3 High |
+| Low (1–3) | `implement_low` | Sol 6.2 High | `review_low` | Astra 6.3 High |
+
+Difficulty and reasoning effort are independent. Manual steps inherit Implement Medium or Review High. An example `.forgra/config.json` fragment assigns separate XHigh profiles.
+
+```json
+{
+  "roles": {"implement_xhigh": "build", "review_xhigh": "inspect"},
+  "harness_profiles": {
+    "build": {"harness": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+    "inspect": {"harness": "antigravity", "model": "Gemini Neon", "effort": "XHigh"}
+  }
+}
+```
 
 This applies to CLI, tracker and automation launches and existing tasks. Start, resume and retry read current project profiles while retaining the task’s graph, frozen prompts and saved [composer choices](tui.md#composer-workflows). Each invocation records its effective role and settings. Before a launch with images, Forgra checks all automatic candidates and each Manual selection for known incompatibilities. The selected model is checked again during execution.
 
@@ -151,7 +168,7 @@ When you send a proposal from a standalone chat or an Ask continuation to `plan_
 
 Scheduling acquires an isolated worktree from the chat’s Git target, excluding uncommitted edits. Plan timing and task usage begin with classification using the saved workflow Plan profile and only the proposal as input. The configured Plan checkpoint applies. Rejecting it starts a fresh planning attempt and retains the imported execution.
 
-Each Plan execution stores classification progress and, on success, a high, medium or low rating with a short explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer after its bounded repair attempt, unexpected question or ordinary provider failure produces a concise fixed-cause warning and a neutral Difficulty unavailable badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
+Each Plan execution stores classification progress and, on success, the assessment and explanation. Resume reuses the result or starts a pending request. An uncertain submission, invalid answer after its bounded repair attempt, unexpected question or ordinary provider failure produces a concise fixed-cause warning and a neutral Difficulty unavailable badge. Cancellation, rate limits and worktree safeguards still apply. Older tasks without the frozen prompt skip classification.
 
 ### Codex Plan interview
 

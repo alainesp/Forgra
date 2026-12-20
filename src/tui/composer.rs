@@ -3043,7 +3043,10 @@ impl TuiApp {
                 trailing_action: None,
             });
         }
-        if let Some(profile) = candidates.first() {
+        let mut approvals = candidates
+            .iter()
+            .map(|p| p.approval_policy.unwrap_or(ApprovalPolicy::AskUser));
+        if let Some(first) = approvals.next() {
             let [provider, model, effort] = workflow_profile_labels(step, &candidates, false);
             if !self.composer_workflow_field_is_visible(
                 workflow_id,
@@ -3078,10 +3081,13 @@ impl TuiApp {
                     trailing_action: None,
                 });
             }
-            let approval = profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser);
+            let approval = approvals.all(|policy| policy == first).then_some(first);
+            let label = approval.map_or("Multiple", ApprovalPolicy::display_label);
             entries.push(ComposerWorkflowTitleMenuEntry {
-                label: format!("Approval: {}", approval.display_label()),
-                action: ComposerWorkflowTitleMenuAction::EditApproval(approval),
+                label: format!("Approval: {label}"),
+                action: ComposerWorkflowTitleMenuAction::EditApproval(
+                    approval.unwrap_or(ApprovalPolicy::AskUser),
+                ),
                 trailing_action: None,
             });
         }
@@ -3156,14 +3162,16 @@ impl TuiApp {
             });
         }
 
-        if let Some(profile) = candidates
+        let mut speeds = candidates
             .iter()
-            .find(|p| p.harness.real_kind() == HarnessKind::Codex)
-        {
-            let configured = profile.codex_service_tier.unwrap_or_default();
+            .filter(|p| p.harness.real_kind() == HarnessKind::Codex)
+            .map(|p| p.codex_service_tier.unwrap_or_default());
+        if let Some(first) = speeds.next() {
+            let speed = speeds.all(|tier| tier == first).then_some(first);
+            let label = speed.map_or("Multiple", CodexServiceTier::display_label);
             entries.push(ComposerWorkflowTitleMenuEntry {
-                label: format!("Speed: {}", configured.display_label()),
-                action: ComposerWorkflowTitleMenuAction::EditSpeed(configured),
+                label: format!("Speed: {label}"),
+                action: ComposerWorkflowTitleMenuAction::EditSpeed(speed.unwrap_or_default()),
                 trailing_action: None,
             });
         }

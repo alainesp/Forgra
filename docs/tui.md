@@ -85,7 +85,7 @@ The repository projection owns one file index for the project for the TUI lifeti
 
 Persisted task-detail tabs build their Artifacts tree from recorded execution directories. Fileless executions are omitted; each remaining execution appears once in sequence order with canonical user-facing prompt, transcript, output, patch, and explicit diagnostic files. Raw logs, harness audits, questions, answers, and control records remain hidden, and separate step-metadata folders are not rendered.
 
-On Dashboard and Archived Tasks, click **Difficulty: High**, **Medium** or **Low** on the bottom border to read the displayed task’s Plan assessment. Scroll the explanation and press Escape or click Close to return. The badge follows the displayed child in a group and disappears during revisions. A failed assessment shows a neutral, clickable **Difficulty unavailable** badge. The explanation includes the saved Plan forecast when available. Narrow cards shorten the badge and omit progress readings that would overlap it. Difficulty is independent of editable labels.
+On Dashboard and Archived Tasks, click a badge such as **Difficulty: 8/10 · High** on the bottom border to read the displayed task’s Plan assessment. Scroll the explanation and press Escape or click Close to return. The badge follows the displayed child in a group and disappears during revisions. A failed assessment shows a neutral, clickable **Difficulty unavailable** badge. The explanation includes the four [component scores](workflows.md#plan-difficulty), any material risks and minimum adjustment, and the original Plan forecast when available. Older categorical ratings keep their labels without a score. Automatic steps show **XHigh fallback** for unavailable numeric results or **High fallback** for older tasks. Manual choices remain labeled **Manual**. Narrow cards shorten the badge and omit progress readings that would overlap it. Difficulty is independent of editable labels.
 
 Workflows waiting for a worker, dependencies, Git or limit confirmation stay in **Queued**. Once a worker takes a new or resumed task, its card shows **STARTING** in **Active** until task metadata confirms **RUNNING**. A deferred launch returns to **Queued** immediately with its waiting reason.
 
@@ -181,9 +181,9 @@ Actions validate the entire settings document they depend on. Missing files use 
 
 In a fresh workspace, the workflow Git menu shows `Commit to: current branch`, `Push: on`, and `PR: off`. The queue pushes after successful delivery. Saved workflow choices override workspace defaults, and each workflow launch records its choices in the task.
 
-Settings → General lists `git`, `git_conflict_resolution`, `ask` and `plan`. Under **Plan difficulty**, Implement and Review each have High, Medium and Low rows with independent harness, model, effort, Speed and approval controls. The table scrolls with the selection. [Onboarding](#onboarding-and-validation) applies the primary harness and approval policy to all role profiles.
+Settings → General lists `git`, `git_conflict_resolution`, `ask` and `plan`. Under **Plan difficulty**, Implement and Review each have XHigh (9–10), High (7–8), Medium (4–6) and Low (1–3) rows with independent harness, model, effort, Speed and approval controls. The table scrolls with the selection. [Onboarding](#onboarding-and-validation) applies the primary harness and approval policy to all role profiles.
 
-Forgra expands legacy `roles.implement` and `roles.review` mappings in memory. Each copy retains explicit fields and uses [difficulty defaults](workflows.md#plan-difficulty) for missing values. Explicit difficulty mappings win. Saving a role or applying onboarding writes the expanded mappings. With **Full Access** selected, pressing Enter or clicking **OpenCode · Trust Full Access** or **Codex · Trust Full Access** saves the provider and trusts the selected role immediately. Trusting OpenCode also authorizes repository configuration and plugins. Antigravity keeps Full Access through its own permission handling. Existing read-only restrictions still apply.
+Forgra expands legacy `roles.implement` and `roles.review` mappings in memory. Each copy retains explicit fields and uses [difficulty defaults](workflows.md#plan-difficulty) for missing values. Missing XHigh mappings copy the resolved High profiles before edits. Explicit difficulty mappings win. Loading makes no writes and trust remains specific to each profile. Saving a role or applying onboarding writes the expanded mappings. With **Full Access** selected, pressing Enter or clicking **OpenCode · Trust Full Access** or **Codex · Trust Full Access** saves the provider and trusts the selected role immediately. Trusting OpenCode also authorizes repository configuration and plugins. Antigravity keeps Full Access through its own permission handling. Existing read-only restrictions still apply.
 
 Editing a shared profile splits off the selected role. Other roles whose trust mapping changed need renewed approval. If trust cannot be saved, Settings keeps the saved profile, reports the error and shows `Full Access (ignored)`. Reselect the provider or Full Access to retry. Model, effort and Speed edits never grant trust. Leaving Full Access revokes the profile's trust.
 
@@ -404,7 +404,7 @@ In the owning TUI, when the OpenAI weekly allowance has 5% or less remaining, **
 
 ## Composer workflows
 
-Open the **Implement** or **Review** title and toggle **Role selection** between **By difficulty** (default) and **Manual**. These controls are independent of checkpoint automation. The diagram compares provider, model and effort separately across each step’s three profiles. It shows **Multiple** only for fields that differ. Click a field to open its usual picker. Committing a choice switches that step to Manual. Cancelling keeps the previous mode.
+Open the **Implement** or **Review** title and toggle **Role selection** between **By difficulty** (default) and **Manual**. These controls are independent of checkpoint automation. The diagram compares provider, model and effort separately across each step’s four profiles. It shows **Multiple** only for fields that differ. Click a field to open its usual picker. Committing a choice switches that step to Manual. Cancelling keeps the previous mode.
 
 Manual starts from Implement Medium or Review High. Switching back to By difficulty remembers your choices. Approval and compatible Speed overrides apply in both modes. Each mode is saved as `role_selection` (`by_difficulty` or `manual`) in the step’s `workflow_overrides` entry in `.forgra/tui.json` for composer launches. Older overrides with a harness, model or effort imply Manual. Other overrides keep automatic routing.
 
@@ -756,7 +756,7 @@ On first launch without a [Project Tests import](#global-defaults) and each time
 
 On **1 Setup**, the pointer and highlighted row show keyboard focus. Radio markers show the automation choice and primary harness. Click an automation choice, a harness checkbox or a primary marker to change it. Choosing a primary also enables it. Click the adjustment buttons or **Reset** beside a setting. Reset restores automatic concurrency, Medium impact or Adaptive effort. Scroll the body with the wheel, **Page Up**, **Page Down**, **Home** or **End**.
 
-Every **Apply** with Antigravity as primary resets all ten roles to these settings, overwriting manual model and effort edits. Each role gets its own profile and the selected automation approval policy. The warning below the harness list appears only while Antigravity is primary. Skip and secondary selection leave this preset unapplied.
+Every **Apply** with Antigravity as primary resets all twelve roles to these settings, overwriting manual model and effort edits. Each role gets its own profile and the selected automation approval policy. The warning below the harness list also appears for an OpenCode primary. Skip and secondary selection leave this preset unapplied.
 
 | Role | Model | Effort |
 | --- | --- | --- |
@@ -764,9 +764,11 @@ Every **Apply** with Antigravity as primary resets all ten roles to these settin
 | `git_conflict_resolution` | Gemini Neon | XHigh |
 | `ask` | Gemini Neon | XHigh |
 | `plan` | Gemini Neon | XHigh |
+| `implement_xhigh` | Gemini Neon | High |
 | `implement_high` | Gemini Neon | High |
 | `implement_medium` | Gemini Helium | XHigh |
 | `implement_low` | Gemini Helium | High |
+| `review_xhigh` | Gemini Neon | XHigh |
 | `review_high` | Gemini Neon | XHigh |
 | `review_medium` | Gemini Neon | High |
 | `review_low` | Gemini Helium | XHigh |
@@ -775,7 +777,7 @@ Forgra saves these values even when the catalog is incomplete. Live ACP validati
 
 Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Max active tasks, Minimum review impact and Review rework effort.
 
-Every **Apply** with OpenCode as primary resets all ten role profiles to `opencode-go/deepseek-v4.1-flash`, replacing manual edits and separating shared profiles. Git uses `low`. Conflict resolution, Ask and Plan use `max`. Implement and Review use `max` for High, `high` for Medium and `low` for Low.
+Every **Apply** with OpenCode as primary resets all twelve role profiles to `opencode-go/deepseek-v4.1-flash`, replacing manual edits and separating shared profiles. Git uses `low`. Conflict resolution, Ask and Plan use `max`. Implement and Review use `max` for XHigh and High, `high` for Medium and `low` for Low.
 
 **Applying with OpenCode enabled grants repository trust**, including project configuration and plugins, even as a secondary harness. The composer receives the default model only if none is configured. An existing OpenCode model and effort survive reapplying setup. With another primary, that primary supplies the role settings.
 
@@ -799,7 +801,7 @@ The owner can apply or skip onboarding. Skip saves a completion marker and leave
 
 The TUI composer applies the step automation preset to both public workflows. Manual adds a completion checkpoint to Ask. New CLI tasks use the shared role profiles but skip TUI step overrides, including automation and workflow test commands. [Delivery tests](worktrees.md#delivery-phases) apply to tasks from either launcher.
 
-Semi-auto writes `provider_auto` to all ten role profiles. [Runtime restrictions](workflows.md#harness-and-runtime-resolution) still apply. Applying Full Access authorizes the primary Codex or OpenCode role profiles. OpenCode stores separate Full Access fingerprints. Review that choice carefully. Even with Full Access, Codex, Antigravity, and OpenCode can pause for interview answers. Antigravity and OpenCode sign-in instructions are in [First run](cli.md#first-run).
+Semi-auto writes `provider_auto` to all twelve role profiles. [Runtime restrictions](workflows.md#harness-and-runtime-resolution) still apply. Applying Full Access authorizes the primary Codex or OpenCode role profiles. OpenCode stores separate Full Access fingerprints. Review that choice carefully. Even with Full Access, Codex, Antigravity, and OpenCode can pause for interview answers. Antigravity and OpenCode sign-in instructions are in [First run](cli.md#first-run).
 
 Set workflow commands under `workflow_overrides.plan_implement_review.tests.commands`. Unknown settings block saves.
 

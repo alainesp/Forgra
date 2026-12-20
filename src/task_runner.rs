@@ -396,7 +396,7 @@ fn record_retry_attempt(
 /// The graph keeps its structural roles. Only the invocation and its previews
 /// use a difficulty profile. A manual step inherits any missing fields from
 /// the same profile as its chat preset.
-pub(crate) fn automatic_roles(step: &Step, options: &TaskOptions) -> Option<[HarnessRole; 3]> {
+pub(crate) fn automatic_roles(step: &Step, options: &TaskOptions) -> Option<[HarnessRole; 4]> {
     if options
         .harness_override_for_step(&step.id)
         .is_some_and(StepHarnessOverride::manual)
@@ -428,17 +428,37 @@ fn role_for_rating(
     if meta.workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
         return step.harness_role;
     }
-    let Some([high, medium, low]) = automatic_roles(step, options) else {
+    let Some(family) = automatic_roles(step, options) else {
         return step.harness_role.map(HarnessRole::manual_profile);
     };
-    Some(match rating {
-        Some(Difficulty::Low) => low,
-        Some(Difficulty::Medium) => medium,
-        _ => high,
-    })
+    let fallback = if meta.numeric_difficulty() {
+        Difficulty::XHigh
+    } else {
+        Difficulty::High
+    };
+    family
+        .into_iter()
+        .zip(Difficulty::DESCENDING)
+        .find_map(|(role, tier)| (tier == rating.unwrap_or(fallback)).then_some(role))
+}
+
+// Composer previews have no task yet. Existing tasks use only the roles reachable
+// under the classifier contract frozen when they were created.
+fn candidate_roles(
+    family: [HarnessRole; 4],
+    task: Option<&TaskMetadata>,
+) -> impl Iterator<Item = HarnessRole> + use<> {
+    let numeric = task.is_none_or(TaskMetadata::numeric_difficulty);
+    family
+        .into_iter()
+        .zip(crate::artifacts::Difficulty::DESCENDING)
+        .filter_map(move |(role, tier)| {
+            (numeric || tier != crate::artifacts::Difficulty::XHigh).then_some(role)
+        })
 }
 
 pub(crate) fn possible_step_profiles(
+    task: Option<&TaskMetadata>,
     step: &Step,
     options: &TaskOptions,
     config: &ForgraConfig,
@@ -451,7 +471,9 @@ pub(crate) fn possible_step_profiles(
         )
     };
     match automatic_roles(step, options) {
-        Some(roles) => roles.into_iter().map(|role| resolve(Some(role))).collect(),
+        Some(roles) => candidate_roles(roles, task)
+            .map(|role| resolve(Some(role)))
+            .collect(),
         None => vec![resolve(step.harness_role.map(HarnessRole::manual_profile))],
     }
 }
@@ -665,12 +687,13 @@ pub(crate) fn execution_forecast(
     let Some(plan) = meta.latest_step_execution("plan") else {
         return vec![];
     };
-    let rating = match plan.difficulty {
-        Some(crate::artifacts::PlanClassification::Classified { difficulty, .. }) => {
-            Some(difficulty)
-        }
-        Some(crate::artifacts::PlanClassification::Skipped { .. }) => None,
-        _ => return vec![],
+    let rating = match &plan.difficulty {
+        None
+        | Some(
+            crate::artifacts::PlanClassification::Pending
+            | crate::artifacts::PlanClassification::Submitted,
+        ) => return vec![],
+        Some(result) => meta.routing_tier(result),
     };
     ["implement", "review"]
         .into_iter()
@@ -768,7 +791,7 @@ fn reconcile_pinned_skill_sources(
             .is_some_and(|plan| plan.status != StepStatus::Completed)
             || retry_step == Some("plan")
         {
-            possible_step_profiles(step, run_options, harness_config, catalog)
+            possible_step_profiles(Some(metadata), step, run_options, harness_config, catalog)
                 .iter()
                 .any(|(_, p)| p.harness.real_kind() == HarnessKind::Codex)
         } else {
@@ -903,7 +926,7 @@ impl GraphExecutionSettings {
                 && options.role_override(role).is_none();
             let roles = automatic_roles(step, &options)
                 .into_iter()
-                .flatten()
+                .flat_map(|family| candidate_roles(family, Some(metadata)))
                 .chain([role.manual_profile()])
                 .filter(|_| inherited)
                 .chain(conflict);
@@ -930,7 +953,13 @@ impl GraphExecutionSettings {
             .as_ref()
             .is_some_and(|input| !input.image_attachments.is_empty())
         {
-            validate_image_profiles(graph, options, &self.harness_config, &self.model_catalog)?;
+            validate_image_profiles(
+                Some(metadata),
+                graph,
+                options,
+                &self.harness_config,
+                &self.model_catalog,
+            )?;
         }
         Ok(())
     }
@@ -965,6 +994,7 @@ pub(crate) fn validate_workflow_image_input(
     let repo = GitRepo::require(target)?;
     let settings = load_graph_execution_settings(&repo.root, &repo.root)?;
     validate_image_profiles(
+        None,
         graph,
         options,
         &settings.harness_config,
@@ -973,6 +1003,7 @@ pub(crate) fn validate_workflow_image_input(
 }
 
 fn validate_image_profiles(
+    task: Option<&TaskMetadata>,
     graph: &WorkflowGraph,
     options: &TaskOptions,
     config: &ForgraConfig,
@@ -984,7 +1015,7 @@ fn validate_image_profiles(
         .iter()
         .filter(|step| matches!(step.kind, StepKind::Harness))
     {
-        for (role, profile) in possible_step_profiles(step, options, config, catalog) {
+        for (role, profile) in possible_step_profiles(task, step, options, config, catalog) {
             if let Err(error) =
                 catalog.validate_image_input(profile.harness, profile.model.as_deref())
             {
@@ -17715,6 +17746,18 @@ mod tests {
         (runner, fake)
     }
 
+    fn difficulty_response(tier: &str, reason: &str) -> serde_json::Value {
+        let (raw, a, b, c, d) = match tier {
+            "low" => (2, 1, 0, 0, 0),
+            "medium" => (4, 1, 1, 1, 0),
+            "high" => (7, 2, 2, 1, 1),
+            "xhigh" => (9, 3, 2, 2, 1),
+            _ => panic!("unknown fixture tier"),
+        };
+        json!({"difficulty":raw,"architectural_interactions":a,"implementation_complexity":b,
+            "defect_risk":c,"verification_difficulty":d,"material_risks":[],"reason":reason})
+    }
+
     #[tokio::test]
     async fn plan_difficulty_follows_provider_and_revision() {
         for harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
@@ -17730,9 +17773,10 @@ mod tests {
                 (
                     "plan_difficulty".into(),
                     vec![
-                        FakeAction::json(
-                            json!({"difficulty":"low","reason":"One local edit is needed. Check the file directly."}),
-                        ),
+                        FakeAction::json(difficulty_response(
+                            "low",
+                            "One local edit is needed. Check the file directly.",
+                        )),
                         FakeAction::fail("offline".into()),
                     ],
                 ),
@@ -17764,10 +17808,12 @@ mod tests {
             let metadata = store.read_metadata().unwrap();
             assert!(matches!(
                 metadata.latest_step_execution("plan").unwrap().difficulty,
-                Some(crate::artifacts::PlanClassification::Classified {
-                    difficulty: crate::artifacts::Difficulty::Low,
-                    ..
-                })
+                Some(crate::artifacts::PlanClassification::Scored(
+                    crate::artifacts::Assessment {
+                        tier: crate::artifacts::Difficulty::Low,
+                        ..
+                    }
+                ))
             ));
             let calls = fake.requests();
             assert_eq!(calls[1].harness, harness);
@@ -17805,7 +17851,7 @@ mod tests {
             assert_eq!(original.forecast[0].role, Some(HarnessRole::ImplementLow));
             assert_eq!(original.requests.len(), 2);
             let revision = &metadata.step_executions[1];
-            assert_eq!(revision.forecast[0].role, Some(HarnessRole::ImplementHigh));
+            assert_eq!(revision.forecast[0].role, Some(HarnessRole::ImplementXHigh));
             assert_eq!(revision.forecast[1].difficulty, None);
             assert_eq!(revision.forecast[1].plan, Some(revision.sequence));
             accept_plan_approval(&target, outcome.task_id, "plan").unwrap();
@@ -17813,7 +17859,7 @@ mod tests {
             let step = accepted.graph.as_ref().unwrap().step("implement").unwrap();
             assert_eq!(
                 selected_role(step, accepted.runtime_options.as_ref().unwrap(), &accepted),
-                Some(HarnessRole::ImplementHigh)
+                Some(HarnessRole::ImplementXHigh)
             );
             assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 4);
             assert!(!metadata.step("plan").unwrap().warnings.is_empty());
@@ -17828,14 +17874,14 @@ mod tests {
     async fn interactive_proposal_classifies_first_and_revises() {
         for automatic in [false, true] {
             let (_temp, target) = temp_git_repo();
-            let rating = FakeAction::json(json!({
-                "difficulty":"low","reason":"One local edit is needed. Check the file directly."
-            }))
+            let rating = FakeAction::json(difficulty_response(
+                "low",
+                "One local edit is needed. Check the file directly.",
+            ))
             .with_usage(4, 5);
             let classifications = if automatic {
                 vec![
-                    FakeAction::json(json!({"difficulty":"low","reason":"Incomplete."}))
-                        .with_usage(2, 3),
+                    FakeAction::json(difficulty_response("low", "Incomplete.")).with_usage(2, 3),
                     rating,
                 ]
             } else {
@@ -17960,7 +18006,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .templates
-            .remove("workflow.plan_implement_review.difficulty");
+            .remove("workflow.plan_implement_review.difficulty_numeric");
         store.replace_metadata(&metadata).unwrap();
         let outcome = runner.resume(&target, prepared.task_id).await.unwrap();
         assert_eq!(outcome.status, TaskStatus::WaitingForUser);
@@ -17978,6 +18024,17 @@ mod tests {
         let graph = meta.graph.as_ref().unwrap();
         let opts = meta.runtime_options.as_ref().unwrap();
         assert_eq!(
+            possible_step_profiles(
+                Some(&meta),
+                graph.step("review").unwrap(),
+                opts,
+                &ForgraConfig::default(),
+                &HarnessCatalog::default()
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
             selected_role(graph.step("implement").unwrap(), opts, &meta),
             Some(HarnessRole::ImplementHigh)
         );
@@ -17992,9 +18049,10 @@ mod tests {
         use crate::artifacts::PlanClassification;
         let (_temp, target) = temp_git_repo();
         let classification = || {
-            FakeAction::json(json!({
-                "difficulty":"medium","reason":"Preserving the plan requires persistence. Test restart."
-            }))
+            FakeAction::json(difficulty_response(
+                "medium",
+                "Preserving the plan requires persistence. Test restart.",
+            ))
         };
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -18120,9 +18178,10 @@ mod tests {
                     .prompt
                     .contains("The previous response failed validation")
                 {
-                    scripted_json_response(json!({
-                        "difficulty":"low","reason":"Change one key. Verify the cache."
-                    }))?
+                    scripted_json_response(difficulty_response(
+                        "low",
+                        "Change one key. Verify the cache.",
+                    ))?
                 } else {
                     scripted_user_question_response("Need details?")
                 };
@@ -18238,7 +18297,7 @@ mod tests {
         ]}}}))
         .unwrap();
         crate::harness_catalog::save_tui_model_catalog(&target, &catalog).unwrap();
-        crate::harness_config::update_role_profile(&target, HarnessRole::ReviewLow, |p| {
+        crate::harness_config::update_role_profile(&target, HarnessRole::ReviewXHigh, |p| {
             p.model = Some("limited".into());
         })
         .unwrap();
@@ -18249,10 +18308,10 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("review_low: Codex model 'limited'")
+                .contains("review_xhigh: Codex model 'limited'")
         );
         assert!(fake.calls().is_empty());
-        crate::harness_config::update_role_profile(&target, HarnessRole::ReviewLow, |p| {
+        crate::harness_config::update_role_profile(&target, HarnessRole::ReviewXHigh, |p| {
             p.model = Some("vision".into());
         })
         .unwrap();
@@ -18309,6 +18368,13 @@ mod tests {
     async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
         use HarnessRole::*;
         for (rating, implement, review, model, effort) in [
+            (
+                "xhigh",
+                ImplementXHigh,
+                ReviewXHigh,
+                "gpt-6.3-astra",
+                "high",
+            ),
             ("high", ImplementHigh, ReviewHigh, "gpt-6.3-astra", "high"),
             (
                 "medium",
@@ -18324,9 +18390,10 @@ mod tests {
                 ("plan".into(), vec![FakeAction::text("Edit file".into())]),
                 (
                     "plan_difficulty".into(),
-                    vec![FakeAction::json(
-                        json!({"difficulty":rating,"reason":"Edit a file. Verify it."}),
-                    )],
+                    vec![FakeAction::json(difficulty_response(
+                        rating,
+                        "Edit a file. Verify it.",
+                    ))],
                 ),
                 (
                     "implement".into(),
@@ -18419,8 +18486,13 @@ mod tests {
                         "roles":{"implement_medium":"custom"}}"#,
                 )
                 .unwrap();
-                let profiles =
-                    possible_step_profiles(step, &legacy, &config, &HarnessCatalog::default());
+                let profiles = possible_step_profiles(
+                    None,
+                    step,
+                    &legacy,
+                    &config,
+                    &HarnessCatalog::default(),
+                );
                 assert_eq!(profiles.len(), 1);
                 assert_eq!(profiles[0].1.model.as_deref(), Some("custom-model"));
                 assert_eq!(profiles[0].1.effort.as_deref(), Some("low"));
@@ -18463,9 +18535,10 @@ mod tests {
                 ("plan".into(), vec![FakeAction::text("Edit file".into())]),
                 (
                     "plan_difficulty".into(),
-                    vec![FakeAction::json(
-                        json!({"difficulty":"low","reason":"Edit a file. Verify it."}),
-                    )],
+                    vec![FakeAction::json(difficulty_response(
+                        "low",
+                        "Edit a file. Verify it.",
+                    ))],
                 ),
                 (
                     "implement".into(),
@@ -18581,9 +18654,7 @@ mod tests {
             (
                 "plan_difficulty".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "difficulty":"medium","reason":"Incomplete."
-                    })),
+                    FakeAction::json(difficulty_response("medium", "Incomplete.")),
                     FakeAction::invalid_json("still not json".into()),
                 ],
             ),
@@ -18619,8 +18690,27 @@ mod tests {
         );
         assert_eq!(
             fake.requests()[3].harness_role,
-            Some(HarnessRole::ImplementHigh)
+            Some(HarnessRole::ImplementXHigh)
         );
+        let graph = metadata.graph.as_ref().unwrap();
+        let mixed = TaskOptions::with_step_harness_overrides([(
+            "review".into(),
+            StepHarnessOverride {
+                role_selection: Some(crate::task_options::RoleSelection::Manual),
+                ..Default::default()
+            },
+        )]);
+        let forecast = execution_forecast(
+            &metadata,
+            graph,
+            &mixed,
+            &ForgraConfig::default(),
+            &HarnessCatalog::default(),
+        );
+        assert_eq!(forecast[0].role, Some(HarnessRole::ImplementXHigh));
+        assert_eq!(forecast[1].role, Some(HarnessRole::ReviewHigh));
+        assert!(forecast[1].manual && !forecast[0].manual);
+        assert!(forecast.iter().all(|s| s.difficulty.is_none()));
         let warning = match metadata.step_executions[0].difficulty.as_ref() {
             Some(crate::artifacts::PlanClassification::Skipped { warning }) => warning,
             other => panic!("expected skipped classification, got {other:?}"),
@@ -18678,7 +18768,7 @@ mod tests {
                         "reason":{"type":"string","minLength":1}
                     },
                     "required":["difficulty","reason"],
-                    "difficulty":"high",
+                    "difficulty":7,"architectural_interactions":2,"implementation_complexity":2,"defect_risk":1,"verification_difficulty":1,"material_risks":[],
                     "reason":"The echo includes metadata. Verify the strict fields."
                 }))],
             ),
@@ -18702,10 +18792,12 @@ mod tests {
         assert!(metadata.step("plan").unwrap().warnings.is_empty());
         assert!(matches!(
             metadata.step_executions[0].difficulty,
-            Some(crate::artifacts::PlanClassification::Classified {
-                difficulty: crate::artifacts::Difficulty::High,
-                ..
-            })
+            Some(crate::artifacts::PlanClassification::Scored(
+                crate::artifacts::Assessment {
+                    tier: crate::artifacts::Difficulty::High,
+                    ..
+                }
+            ))
         ));
         assert_eq!(metadata.step_executions[0].transcripts.len(), 1);
         assert_eq!(
@@ -18814,6 +18906,10 @@ mod tests {
                 request: legacy,
                 status: TranscriptStatus::Running,
             });
+        let templates = &mut stopped.prompt_snapshot.as_mut().unwrap().templates;
+        let mut legacy_prompt = templates.remove(crate::artifacts::NUMERIC_PROMPT).unwrap();
+        legacy_prompt.template = "Original categorical prompt {{plan}}".into();
+        templates.insert(crate::artifacts::LEGACY_PROMPT.into(), legacy_prompt);
         store.replace_metadata(&stopped).unwrap();
 
         let resumed = runner.resume(&target, task.task_id).await.unwrap();
@@ -18856,12 +18952,11 @@ mod tests {
             (
                 "plan_difficulty".into(),
                 vec![
-                    FakeAction::json(json!({
-                        "difficulty":"low","reason":"Incomplete."
-                    })),
-                    FakeAction::json(json!({
-                        "difficulty":"medium","reason":"The change is bounded. Verify the output."
-                    })),
+                    FakeAction::json(difficulty_response("low", "Incomplete.")),
+                    FakeAction::json(difficulty_response(
+                        "medium",
+                        "The change is bounded. Verify the output.",
+                    )),
                 ],
             ),
         ]));
@@ -18912,17 +19007,19 @@ mod tests {
         assert!(
             repair
                 .prompt
-                .contains("Return only one JSON object containing `difficulty` and `reason`")
+                .contains("Include only integer fields `difficulty`")
         );
         let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
         let metadata = store.read_metadata().unwrap();
         assert!(metadata.step("plan").unwrap().warnings.is_empty());
         assert!(matches!(
             metadata.step_executions[0].difficulty,
-            Some(crate::artifacts::PlanClassification::Classified {
-                difficulty: crate::artifacts::Difficulty::Medium,
-                ..
-            })
+            Some(crate::artifacts::PlanClassification::Scored(
+                crate::artifacts::Assessment {
+                    tier: crate::artifacts::Difficulty::Medium,
+                    ..
+                }
+            ))
         ));
         let audits = store.read_harness_invocations("plan").unwrap();
         assert_eq!(audits.len(), 3);
@@ -18962,9 +19059,7 @@ mod tests {
                 (
                     "plan_difficulty".into(),
                     vec![
-                        FakeAction::json(json!({
-                            "difficulty":"low","reason":"Incomplete."
-                        })),
+                        FakeAction::json(difficulty_response("low", "Incomplete.")),
                         if timed_out {
                             FakeAction::timeout()
                         } else {
@@ -19086,9 +19181,10 @@ mod tests {
                 "plan_difficulty".into(),
                 vec![
                     FakeAction::invalid_json(rejected.clone()),
-                    FakeAction::json(json!({
-                        "difficulty":"low","reason":"The change is local. Verify the output."
-                    })),
+                    FakeAction::json(difficulty_response(
+                        "low",
+                        "The change is local. Verify the output.",
+                    )),
                 ],
             ),
         ]));
@@ -19146,17 +19242,16 @@ mod tests {
                             if cancel_first_attempt {
                                 request.execution.control.cancellation_token.cancel();
                             }
-                            scripted_json_response(json!({
-                                "difficulty":"low","reason":"Incomplete."
-                            }))
+                            scripted_json_response(difficulty_response("low", "Incomplete."))
                         }),
                         scripted_action(move |request| {
                             if !cancel_first_attempt {
                                 request.execution.control.cancellation_token.cancel();
                             }
-                            scripted_json_response(json!({
-                                "difficulty":"low","reason":"One part. Two parts."
-                            }))
+                            scripted_json_response(difficulty_response(
+                                "low",
+                                "One part. Two parts.",
+                            ))
                         }),
                         scripted_action(|_| {
                             panic!("cancellation must not launch another repair attempt")
@@ -19213,9 +19308,7 @@ mod tests {
                 "plan_difficulty".into(),
                 vec![
                     scripted_action(|_| {
-                        scripted_json_response(json!({
-                            "difficulty":"low","reason":"Incomplete."
-                        }))
+                        scripted_json_response(difficulty_response("low", "Incomplete."))
                     }),
                     scripted_action(move |_| {
                         let (target, task_id) = driver
@@ -19230,9 +19323,7 @@ mod tests {
                             .and_then(|step| step.worktree.clone())
                             .expect("Plan worktree");
                         fs::write(worktree.join("README.md"), "mutated by classifier\n")?;
-                        scripted_json_response(json!({
-                            "difficulty":"low","reason":"One part. Two parts."
-                        }))
+                        scripted_json_response(difficulty_response("low", "One part. Two parts."))
                     }),
                     scripted_action(|_| {
                         panic!("safety violation must not launch another repair attempt")

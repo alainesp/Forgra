@@ -76,10 +76,14 @@ pub(super) fn prompt_with_schema(prompt: &str, schema: &Value) -> Result<String>
 
 pub(super) const PLAN_DIFFICULTY_OUTPUT_CONTRACT: &str = "Return exactly one JSON object with no Markdown fences or surrounding prose. Include only `difficulty` and `reason`. `difficulty` is one of `high`, `medium`, or `low`; `reason` is a non-empty string containing two or three complete sentences grounded in specific details of this plan. Do not include extra keys or schema metadata such as `title`, `type`, `properties`, or `additionalProperties`.";
 
-pub(super) fn prompt_with_plan_difficulty_contract(prompt: &str) -> String {
+pub(super) fn prompt_with_plan_difficulty_contract(prompt: &str, numeric: bool) -> String {
     format!(
         "{prompt}\n\n## Output Contract\n{}",
-        PLAN_DIFFICULTY_OUTPUT_CONTRACT
+        if numeric {
+            crate::artifacts::NUMERIC_CONTRACT
+        } else {
+            PLAN_DIFFICULTY_OUTPUT_CONTRACT
+        }
     )
 }
 

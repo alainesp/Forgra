@@ -17,13 +17,25 @@ fn click_title(app: &mut TuiApp, area: Rect, label: &str) {
 
 #[test]
 fn plan_preview_difficulty_title_and_copy_without_io() {
-    for rating in [Difficulty::High, Difficulty::Medium, Difficulty::Low] {
+    for rating in [
+        Difficulty::XHigh,
+        Difficulty::High,
+        Difficulty::Medium,
+        Difficulty::Low,
+    ] {
         for archived in [false, true] {
             let (_temp, root) = temp_root();
             let (mut app, tx, logs) = test_app_with_channels(root.clone());
             let (mut run, _) =
                 single_artifact_recent_task(&root, "plan", "plan.md", "## My plan\n\nDo work.");
-            run.metadata.step_executions[0].difficulty = Some(classification(rating));
+            run.metadata.step_executions[0].difficulty = Some(if rating == Difficulty::XHigh {
+                crate::artifacts::Assessment::parse(&serde_json::json!({
+                    "difficulty":9,"architectural_interactions":3,"implementation_complexity":2,"defect_risk":2,"verification_difficulty":1,
+                    "material_risks":["durable_execution_recovery"],"reason":"Several subsystems. Test recovery carefully."
+                })).unwrap()
+            } else {
+                classification(rating)
+            });
             let execution = &mut run.metadata.step_executions[0];
             execution.requests.push(recorded_request());
             let mut selection = recorded_request().selection;
@@ -36,7 +48,7 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
             app.palette.warning = Color::Rgb(213, 3, 4);
             app.palette.success = Color::Rgb(214, 5, 6);
             let expected = match rating {
-                Difficulty::High => app.palette.error,
+                Difficulty::High | Difficulty::XHigh => app.palette.error,
                 Difficulty::Medium => app.palette.warning,
                 Difficulty::Low => app.palette.success,
             };
@@ -62,7 +74,14 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                     (false, true) => "▾",
                     (false, false) => "▸",
                 };
-                let label = format!("{arrow} Difficulty: {rating:?}");
+                let label = if rating == Difficulty::XHigh {
+                    format!(
+                        "{arrow} Difficulty: 9/10 {} XHigh",
+                        if archived { "-" } else { "·" }
+                    )
+                } else {
+                    format!("{arrow} Difficulty: {rating:?}")
+                };
                 for _ in 0..2 {
                     let buffer = render_to_buffer(&mut app, 140, 44);
                     let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
@@ -112,6 +131,13 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                             copy.contains("| Implement | Codex | Astra 6.3 | High | Medium |"),
                             "{copy}"
                         );
+                        if rating == Difficulty::XHigh {
+                            assert!(
+                                copy.contains("Architectural interactions 3/3")
+                                    && copy.contains("durable execution recovery"),
+                                "{copy}"
+                            );
+                        }
                         assert!(!copy.contains("Hidden explanation") && !copy.contains("My plan"));
                     }
                     app.handle_key(
@@ -837,6 +863,7 @@ fn archived_ask_preview_consumes_only_matching_notification_and_restores_draft()
     app.open_core_tab(MainView::ArchivedTasks);
     app.enqueue_completion_result_dialog_for_task(other);
     app.enqueue_completion_result_dialog_for_task(id);
+    app.set_shared_composer_expanded(true);
     let stale = seed_modal_dismissal_composer_draft(&mut app, "draft");
     let card = TaskCardSelection::Recent(id);
     click_step(&mut app, TaskDetailHitScope::ArchivedTasks, card);
@@ -1046,9 +1073,10 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             TaskDetailHitScope::Dashboard
         };
         app.recent_tasks = vec![run];
+        app.set_shared_composer_expanded(true);
         let stale = seed_modal_dismissal_composer_draft(&mut app, "keep draft");
         let color = match rating {
-            Difficulty::High => app.palette.error,
+            Difficulty::High | Difficulty::XHigh => app.palette.error,
             Difficulty::Medium => app.palette.warning,
             Difficulty::Low => app.palette.success,
         };
@@ -1111,6 +1139,93 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
         }
         assert_composer_focus_restored_after_modal_dismissal(&app, "keep draft", stale);
         assert!(!app.modal_dialogs_visible());
+    }
+}
+
+#[test]
+fn difficulty_scored_badge_and_historical_execution_use_cached_plan() {
+    for archived in [false, true] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Edit");
+        let plan = &mut run.metadata.step_executions[0];
+        plan.difficulty=Some(crate::artifacts::Assessment::parse(&serde_json::json!({
+            "difficulty":5,"architectural_interactions":1,"implementation_complexity":1,
+            "defect_risk":2,"verification_difficulty":0,"material_risks":["security_permissions"],
+            "reason":"Changes permission checks. Test unauthorized access."
+        })).unwrap());
+        let mut selection = recorded_request().selection;
+        selection.role = Some(HarnessRole::ImplementHigh);
+        selection.difficulty = Some(Difficulty::High);
+        selection.step = "implement".into();
+        selection.plan = Some(plan.sequence);
+        plan.forecast.push(selection.clone());
+        let mut manual = selection.clone();
+        manual.step = "review".into();
+        manual.manual = true;
+        plan.forecast.push(manual);
+        if archived {
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            run.metadata.updated_at -= time::Duration::hours(24);
+            app.open_core_tab(MainView::ArchivedTasks);
+            app.icon_mode = IconMode::Ascii;
+        } else {
+            app.icon_mode = IconMode::Unicode;
+        }
+        app.recent_tasks = vec![run];
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let frame = render_to_text(&mut app, 160, 44);
+            assert!(
+                frame.contains(if archived {
+                    "Difficulty: 7/10 - High"
+                } else {
+                    "Difficulty: 7/10 · High"
+                }),
+                "{frame}"
+            );
+        }
+        let scope = if archived {
+            TaskDetailHitScope::ArchivedTasks
+        } else {
+            TaskDetailHitScope::Dashboard
+        };
+        let hit = main_hit_with_scope(&app, scope, |kind| {
+            matches!(kind, MainContentHitKind::Difficulty(..))
+        });
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+        let text = render_to_text(&mut app, 160, 55);
+        assert!(
+            text.contains(if archived {
+                "Raw score 5/10 -> 7/10 minimum"
+            } else {
+                "Raw score 5/10 → 7/10 minimum"
+            }),
+            "{text}"
+        );
+        let meta = &mut app.recent_tasks[0].metadata;
+        meta.record_step_execution_start("implement", 1, OffsetDateTime::now_utc());
+        let mut request = recorded_request();
+        request.owner = meta.step_executions[1].sequence;
+        request.selection = selection;
+        meta.step_executions[1].requests.push(request);
+        meta.record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+        meta.step_executions[2].difficulty = Some(classification(Difficulty::Low));
+        let details = model_execution::selection_details(meta, &meta.step_executions[1]);
+        for expected in [
+            "7/10 · High",
+            "security permissions",
+            "Original forecast",
+            "Manual",
+        ] {
+            assert!(details.contains(expected), "{details}");
+        }
+        assert!(!details.contains("Several subsystems"));
     }
 }
 

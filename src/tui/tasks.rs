@@ -671,6 +671,12 @@ impl TuiApp {
                 let Some(index) = current.checked_add_signed(jump) else {
                     return true;
                 };
+                // End must select the final attempt even when several fit in the last viewport.
+                let index = if scroll == Some(usize::MAX) {
+                    doc.attempts.len().saturating_sub(1)
+                } else {
+                    index
+                };
                 let Some(next) = doc.attempts.get(index) else {
                     return true;
                 };

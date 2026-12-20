@@ -923,9 +923,16 @@ impl TuiApp {
                 .borders(Borders::ALL)
                 .border_style(border_style);
             let badge = run_ref.and_then(|run| {
-                let (rating, _) = current_difficulty(run)?;
+                let assessment = current_difficulty(run)?;
+                let rating = assessment.tier();
                 let (area, label) = if let Some(rating) = rating {
-                    difficulty_badge(card_area, rating, self.palette)?
+                    difficulty_badge(
+                        card_area,
+                        rating,
+                        assessment.score(),
+                        self.icon_mode == IconMode::Ascii,
+                        self.palette,
+                    )?
                 } else {
                     let name = ["Difficulty unavailable", "Unavailable", "?"]
                         .into_iter()
@@ -3956,7 +3963,7 @@ fn dashboard_action_segment(action: DashboardCardAction, mode: IconMode) -> Stri
 
 pub(super) fn current_difficulty(
     run: &RecentTask,
-) -> Option<(Option<crate::artifacts::Difficulty>, &str)> {
+) -> Option<&crate::artifacts::PlanClassification> {
     use crate::artifacts::StepStatus;
     let plan = run.metadata.step("plan")?;
     if !matches!(
@@ -3966,19 +3973,14 @@ pub(super) fn current_difficulty(
         return None;
     }
     let execution = run.metadata.latest_step_execution("plan")?;
-    match execution.difficulty.as_ref()? {
-        crate::artifacts::PlanClassification::Classified { difficulty, reason }
-            if execution.attempt == plan.attempts =>
-        {
-            Some((Some(*difficulty), reason))
-        }
-        crate::artifacts::PlanClassification::Skipped { warning }
-            if execution.attempt == plan.attempts =>
-        {
-            Some((None, warning))
-        }
-        _ => None,
-    }
+    let result = execution.difficulty.as_ref()?;
+    (execution.attempt == plan.attempts
+        && !matches!(
+            result,
+            crate::artifacts::PlanClassification::Pending
+                | crate::artifacts::PlanClassification::Submitted
+        ))
+    .then_some(result)
 }
 
 pub(super) fn difficulty_style(
@@ -3987,6 +3989,11 @@ pub(super) fn difficulty_style(
 ) -> Style {
     use crate::artifacts::Difficulty;
     let color = match rating {
+        Difficulty::XHigh => {
+            return Style::default()
+                .fg(palette.error)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        }
         Difficulty::High => palette.error,
         Difficulty::Medium => palette.warning,
         Difficulty::Low => palette.success,
@@ -3997,16 +4004,13 @@ pub(super) fn difficulty_style(
 fn difficulty_badge(
     card: Rect,
     rating: crate::artifacts::Difficulty,
+    score: Option<u8>,
+    ascii: bool,
     palette: ThemePalette,
 ) -> Option<(Rect, Line<'static>)> {
-    use crate::artifacts::Difficulty;
-    let name = match rating {
-        Difficulty::High => "High",
-        Difficulty::Medium => "Medium",
-        Difficulty::Low => "Low",
-    };
     let available = card.width.saturating_sub(2) as usize;
-    if card.height < 2 || name.len() > available {
+    let name = rating.compact(score, available, ascii);
+    if card.height < 2 || name.chars().count() > available {
         return None;
     }
     let prefix = Span::styled("Difficulty: ", palette.text_style());
@@ -5784,10 +5788,11 @@ mod tests {
                 for width in 0..100 {
                     let area = Rect::new(1, 0, width, 10);
                     if usize::from(width) < compact.width() + 2 {
-                        assert!(difficulty_badge(area, rating, palette).is_none());
+                        assert!(difficulty_badge(area, rating, None, false, palette).is_none());
                         continue;
                     }
-                    let (badge, label) = difficulty_badge(area, rating, palette).unwrap();
+                    let (badge, label) =
+                        difficulty_badge(area, rating, None, false, palette).unwrap();
                     let expected = if usize::from(width) >= full.width() + 2 {
                         &full
                     } else {

@@ -571,9 +571,11 @@ fn run_fake_codex_app_server(mode: &str) {
                 continue;
             }
             if mode == "async-workflow" && line.contains("Assess the difficulty") {
-                let output = json_string(
-                    r#"{"difficulty":"medium","reason":"The change affects greeting output. Verify the punctuation."}"#,
-                );
+                let output = json_string(if line.contains("architectural_interactions") {
+                    r#"{"difficulty":4,"architectural_interactions":1,"implementation_complexity":1,"defect_risk":1,"verification_difficulty":0,"material_risks":[],"reason":"The change affects greeting output. Verify the punctuation."}"#
+                } else {
+                    r#"{"difficulty":"medium","reason":"The change affects greeting output. Verify the punctuation."}"#
+                });
                 println!(
                     r#"{{"method":"turn/completed","params":{{"threadId":"thread_fake","turn":{{"id":{turn_id_json},"status":"completed","model":"gpt-6.3-astra","items":[{{"type":"agentMessage","text":{output}}}]}}}}}}"#
                 );

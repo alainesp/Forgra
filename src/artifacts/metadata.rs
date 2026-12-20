@@ -857,28 +857,6 @@ pub struct StepExecutionRecord {
     pub completed_at: Option<OffsetDateTime>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PlanClassification {
-    Pending,
-    Submitted,
-    Classified {
-        difficulty: Difficulty,
-        reason: String,
-    },
-    Skipped {
-        warning: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Difficulty {
-    High,
-    Medium,
-    Low,
-}
-
 impl StepExecutionRecord {
     pub(super) fn same_identity(&self, other: &Self) -> bool {
         self.sequence == other.sequence

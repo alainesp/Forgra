@@ -92,9 +92,13 @@ pub enum HarnessRole {
     WorkflowImplement,
     #[serde(rename = "review")]
     WorkflowReview,
+    #[serde(rename = "implement_xhigh")]
+    ImplementXHigh,
     ImplementHigh,
     ImplementMedium,
     ImplementLow,
+    #[serde(rename = "review_xhigh")]
+    ReviewXHigh,
     ReviewHigh,
     ReviewMedium,
     ReviewLow,

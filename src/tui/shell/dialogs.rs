@@ -997,7 +997,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let tests = match &dialog.result {
         CompletionResult::Tests(result) => Some(TestsSizing::new(
             &result.text(palette),
-            completion_result_title_line(dialog, palette, icon_mode).width(),
+            completion_result_title_line(dialog, palette, icon_mode, usize::MAX).width(),
             row_width,
             2 + 2 * padding,
         )),
@@ -1024,7 +1024,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
                     compact,
                 )
                 .height,
-                title: completion_result_title_line(dialog, palette, icon_mode).width(),
+                title: completion_result_title_line(dialog, palette, icon_mode, usize::MAX).width(),
                 model: (body, stacked),
                 progress: |(body, _), n| body_progress(body, n),
             };
@@ -1798,15 +1798,21 @@ fn completion_result_title_line(
     dialog: &CompletionResultDialog,
     palette: ThemePalette,
     icon_mode: IconMode,
+    width: usize,
 ) -> Line<'static> {
     match dialog.difficulty {
-        Some(rating) => Line::from(vec![
-            Span::raw("Difficulty: "),
-            Span::styled(
-                format!("{rating:?}"),
+        Some((rating, score)) => {
+            let name = rating.compact(score, width, icon_mode == IconMode::Ascii);
+            let value = Span::styled(
+                name,
                 crate::tui::dashboard::difficulty_style(rating, palette),
-            ),
-        ]),
+            );
+            if "Difficulty: ".len() + value.width() <= width {
+                Line::from(vec![Span::raw("Difficulty: "), value])
+            } else {
+                Line::from(value)
+            }
+        }
         None => match &dialog.result {
             CompletionResult::Review(review, minimum) => {
                 review_verdict_title_line(review, *minimum, palette, icon_mode, false)
@@ -1845,7 +1851,7 @@ fn completion_result_dialog_title_line(
             review_verdict_title_line(review, *minimum, palette, icon_mode, true)
         }
     } else {
-        completion_result_title_line(dialog, palette, icon_mode)
+        completion_result_title_line(dialog, palette, icon_mode, available_width)
     };
     if let Some(scroll) = scroll {
         let counter_width = UnicodeWidthStr::width(scroll.as_str());

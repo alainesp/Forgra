@@ -1,5 +1,7 @@
 use super::*;
-use crate::artifacts::{Difficulty, PlanClassification as Progress};
+use crate::artifacts::{
+    Assessment, Difficulty, MaterialRisk, PlanClassification as Progress, valid_reason,
+};
 
 use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
 
@@ -184,6 +186,7 @@ fn finish_transcript(
     let request = record.request;
     capture.flush_auxiliary(store, execution, request)?;
     let text = match result {
+        Some(a @ Progress::Scored(_)) => format!("\n{}\n", a.details(false).unwrap_or_default()),
         Some(Progress::Classified { difficulty, reason }) => {
             format!("\n{difficulty:?} difficulty\n\n{reason}\n")
         }
@@ -200,7 +203,6 @@ fn finish_transcript(
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
-const PROMPT: &str = "workflow.plan_implement_review.difficulty";
 pub(super) use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as INVOCATION;
 
 pub(super) fn current(metadata: &TaskMetadata) -> Option<Difficulty> {
@@ -209,22 +211,14 @@ pub(super) fn current(metadata: &TaskMetadata) -> Option<Difficulty> {
     if execution.attempt != plan.attempts || plan.status != StepStatus::Completed {
         return None;
     }
-    match execution.difficulty.as_ref()? {
-        Progress::Classified { difficulty, reason } if valid_reason(reason.trim()) => {
-            Some(*difficulty)
-        }
-        _ => None,
-    }
+    metadata.routing_tier(execution.difficulty.as_ref()?)
 }
 
 pub(super) fn enabled(metadata: &TaskMetadata, step: &Step) -> bool {
     metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
         && step.id == "plan"
         && step.harness_role == Some(HarnessRole::WorkflowPlan)
-        && metadata
-            .prompt_snapshot
-            .as_ref()
-            .is_some_and(|s| s.templates.contains_key(PROMPT))
+        && metadata.difficulty_prompt().is_some()
 }
 
 pub(super) fn recoverable(
@@ -302,6 +296,21 @@ pub(super) fn save(
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
+fn numeric_schema() -> serde_json::Value {
+    let component = serde_json::json!({"type":"integer","minimum":0,"maximum":2});
+    serde_json::json!({
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "difficulty":{"type":"integer","minimum":1,"maximum":10},
+            "architectural_interactions":{"type":"integer","minimum":0,"maximum":3},
+            "implementation_complexity":component,"defect_risk":component,"verification_difficulty":component,
+            "material_risks":{"type":"array","items":{"type":"string","enum":MaterialRisk::ALL}},
+            "reason":{"type":"string","minLength":1}
+        },
+        "required":["difficulty","architectural_interactions","implementation_complexity","defect_risk","verification_difficulty","material_risks","reason"]
+    })
+}
+
 fn schema() -> serde_json::Value {
     serde_json::json!({
         "type":"object","additionalProperties":false,
@@ -344,21 +353,6 @@ fn parse(value: &serde_json::Value) -> std::result::Result<Progress, &'static st
     })
 }
 
-fn valid_reason(reason: &str) -> bool {
-    let sentences = reason
-        .split_whitespace()
-        .filter(|word| {
-            word.trim_end_matches(['"', ')', '”'])
-                .ends_with(['.', '!', '?'])
-                && word.chars().any(char::is_alphanumeric)
-        })
-        .count();
-    (2..=3).contains(&sentences)
-        && reason
-            .trim_end_matches(['"', ')', '”'])
-            .ends_with(['.', '!', '?'])
-}
-
 // Only provider failures are advisory. Keep errors from the audit, transcript
 // and metadata stores on the normal failure path.
 #[derive(Debug, thiserror::Error)]
@@ -397,7 +391,10 @@ fn response_text(response: &HarnessResponse) -> Option<String> {
     }
 }
 
-fn classify_response(response: HarnessResponse) -> Result<Progress, ClassificationFailure> {
+fn classify_response(
+    numeric: bool,
+    response: HarnessResponse,
+) -> Result<Progress, ClassificationFailure> {
     if response.user_question.is_some() {
         return Err(ClassificationFailure {
             cause: "unexpected question",
@@ -430,7 +427,12 @@ fn classify_response(response: HarnessResponse) -> Result<Progress, Classificati
             });
         }
     };
-    parse(&value).map_err(|cause| ClassificationFailure {
+    (if numeric {
+        Assessment::parse(&value)
+    } else {
+        parse(&value)
+    })
+    .map_err(|cause| ClassificationFailure {
         cause,
         rejected_output,
     })
@@ -449,7 +451,14 @@ fn repair_prompt(
             .with("prompt", original_prompt)
             .with("validation_error", cause)
             .with("previous_output", rejected_output)
-            .with("repair_instruction", REPAIR_INSTRUCTION),
+            .with(
+                "repair_instruction",
+                if metadata.numeric_difficulty() {
+                    crate::artifacts::NUMERIC_CONTRACT
+                } else {
+                    REPAIR_INSTRUCTION
+                },
+            ),
     )
 }
 
@@ -484,10 +493,12 @@ impl TaskRunner {
             return Ok(Cancelled);
         }
         match response {
-            Ok(value) => Ok(match classify_response(value) {
-                Ok(result) => Success(result),
-                Err(invalid) => Invalid(invalid),
-            }),
+            Ok(value) => Ok(
+                match classify_response(metadata.numeric_difficulty(), value) {
+                    Ok(result) => Success(result),
+                    Err(invalid) => Invalid(invalid),
+                },
+            ),
             Err(error) => {
                 if let Some(provider) = error.downcast_ref::<ProviderError>()
                     && !is_user_abort_error(&error.to_string())
@@ -536,7 +547,9 @@ impl TaskRunner {
             .replace('\\', "/");
         let progress = execution.difficulty.clone().unwrap_or(Progress::Pending);
         let result = match progress {
-            Progress::Classified { .. } | Progress::Skipped { .. } => progress,
+            Progress::Scored(_) | Progress::Classified { .. } | Progress::Skipped { .. } => {
+                progress
+            }
             Progress::Submitted => {
                 finish_transcript(
                     store,
@@ -554,7 +567,9 @@ impl TaskRunner {
                     bail!("cancelled before difficulty classification");
                 }
                 let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
-                    PROMPT,
+                    metadata
+                        .difficulty_prompt()
+                        .context("missing frozen classifier")?,
                     metadata.prompt_snapshot.as_deref(),
                     &PromptValues::new().with("plan", &plan),
                 )?;
@@ -590,7 +605,11 @@ impl TaskRunner {
                     image_attachments: Vec::new(),
                     prompt: prompt.clone(),
                     cwd: cwd.to_owned(),
-                    output_schema: schema(),
+                    output_schema: if metadata.numeric_difficulty() {
+                        numeric_schema()
+                    } else {
+                        schema()
+                    },
                     output_format: StepArtifactFormat::Json,
                     timeout: step.timeout(),
                     mode: StepMode::ReadOnly,
@@ -746,6 +765,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn difficulty_numeric_schema_is_strict_and_title_free() {
+        let schema = numeric_schema();
+        assert!(schema.get("title").is_none());
+        assert_eq!(schema["additionalProperties"], false);
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), 7);
+        assert_eq!(
+            schema["properties"].as_object().unwrap().len(),
+            required.len()
+        );
+        for field in required {
+            assert!(schema["properties"].get(field.as_str().unwrap()).is_some());
+        }
+        assert_eq!(
+            schema["properties"]["material_risks"]["items"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+
+    #[test]
     fn difficulty_schema_and_sentence_count() {
         let schema = schema();
         assert!(schema.get("title").is_none());
@@ -873,27 +915,34 @@ mod tests {
 
     #[test]
     fn classify_response_distinguishes_failure_causes() {
-        let missing = classify_response(response_with(None, "", false)).unwrap_err();
+        let missing = classify_response(false, response_with(None, "", false)).unwrap_err();
         assert_eq!(missing.cause, "missing output");
         assert_eq!(missing.rejected_evidence(), "<no output returned>");
 
-        let non_json = classify_response(response_with(None, "not json", false)).unwrap_err();
+        let non_json =
+            classify_response(false, response_with(None, "not json", false)).unwrap_err();
         assert_eq!(non_json.cause, "non-JSON output");
         assert_eq!(non_json.rejected_evidence(), "not json");
 
-        let shape = classify_response(response_with(
-            Some(HarnessOutput::Json(serde_json::json!({"difficulty":"low"}))),
-            "",
+        let shape = classify_response(
             false,
-        ))
+            response_with(
+                Some(HarnessOutput::Json(serde_json::json!({"difficulty":"low"}))),
+                "",
+                false,
+            ),
+        )
         .unwrap_err();
         assert_eq!(shape.cause, CAUSE_REASON);
 
-        let question = classify_response(response_with(
-            Some(HarnessOutput::Json(serde_json::json!({"secret":"value"}))),
-            "secret question payload",
-            true,
-        ))
+        let question = classify_response(
+            false,
+            response_with(
+                Some(HarnessOutput::Json(serde_json::json!({"secret":"value"}))),
+                "secret question payload",
+                true,
+            ),
+        )
         .unwrap_err();
         assert_eq!(question.cause, "unexpected question");
         assert_eq!(
@@ -910,7 +959,7 @@ mod tests {
             false,
         );
         response.usage.tool_calls = 1;
-        let tool = classify_response(response).unwrap_err();
+        let tool = classify_response(false, response).unwrap_err();
         assert_eq!(tool.cause, "unexpected tool use");
         assert!(tool.rejected_evidence().contains("\"difficulty\""));
     }

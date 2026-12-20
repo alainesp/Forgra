@@ -1,0 +1,413 @@
+use super::TaskMetadata;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlanClassification {
+    Pending,
+    Submitted,
+    Scored(Assessment),
+    Classified {
+        difficulty: Difficulty,
+        reason: String,
+    },
+    Skipped {
+        warning: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Difficulty {
+    XHigh,
+    High,
+    Medium,
+    Low,
+}
+
+pub(crate) const NUMERIC_PROMPT: &str = "workflow.plan_implement_review.difficulty_numeric";
+pub(crate) const LEGACY_PROMPT: &str = "workflow.plan_implement_review.difficulty";
+
+impl TaskMetadata {
+    pub(crate) fn difficulty_prompt(&self) -> Option<&'static str> {
+        let templates = &self.prompt_snapshot.as_ref()?.templates;
+        [NUMERIC_PROMPT, LEGACY_PROMPT]
+            .into_iter()
+            .find(|key| templates.contains_key(*key))
+    }
+
+    pub(crate) fn numeric_difficulty(&self) -> bool {
+        self.difficulty_prompt() == Some(NUMERIC_PROMPT)
+    }
+
+    pub(crate) fn routing_tier(&self, classification: &PlanClassification) -> Option<Difficulty> {
+        match (self.difficulty_prompt(), classification) {
+            (Some(NUMERIC_PROMPT), PlanClassification::Scored(_)) => classification.tier(),
+            (Some(LEGACY_PROMPT), PlanClassification::Classified { reason, .. })
+                if valid_reason(reason.trim()) =>
+            {
+                classification.tier()
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialRisk {
+    SecurityPermissions,
+    SensitiveInformation,
+    DataIntegrity,
+    DurableExecutionRecovery,
+    GitIsolationDelivery,
+}
+
+impl MaterialRisk {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::SecurityPermissions,
+        Self::SensitiveInformation,
+        Self::DataIntegrity,
+        Self::DurableExecutionRecovery,
+        Self::GitIsolationDelivery,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SecurityPermissions => "security permissions",
+            Self::SensitiveInformation => "sensitive information",
+            Self::DataIntegrity => "data integrity",
+            Self::DurableExecutionRecovery => "durable execution recovery",
+            Self::GitIsolationDelivery => "Git isolation and delivery",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assessment {
+    pub difficulty: u8,
+    pub raw_difficulty: u8,
+    pub tier: Difficulty,
+    pub architectural_interactions: u8,
+    pub implementation_complexity: u8,
+    pub defect_risk: u8,
+    pub verification_difficulty: u8,
+    pub material_risks: Vec<MaterialRisk>,
+    pub reason: String,
+}
+
+impl Assessment {
+    fn calculate(&self) -> Result<(u8, Difficulty), &'static str> {
+        if self.architectural_interactions > 3
+            || self.implementation_complexity > 2
+            || self.defect_risk > 2
+            || self.verification_difficulty > 2
+        {
+            return Err("difficulty component outside its range");
+        }
+        let raw = 1
+            + self.architectural_interactions
+            + self.implementation_complexity
+            + self.defect_risk
+            + self.verification_difficulty;
+        if raw != self.raw_difficulty {
+            return Err("difficulty must equal one plus the four components");
+        }
+        if self
+            .material_risks
+            .iter()
+            .enumerate()
+            .any(|(i, r)| self.material_risks[..i].contains(r))
+        {
+            return Err("material_risks must be distinct");
+        }
+        if self.reason.trim().is_empty() {
+            return Err("reason must be a non-empty string");
+        }
+        if !valid_reason(self.reason.trim()) {
+            return Err("reason must contain two or three complete sentences");
+        }
+        let score = if self.material_risks.is_empty() {
+            raw
+        } else {
+            raw.max(7)
+        };
+        Ok((
+            score,
+            match score {
+                1..=3 => Difficulty::Low,
+                4..=6 => Difficulty::Medium,
+                7..=8 => Difficulty::High,
+                _ => Difficulty::XHigh,
+            },
+        ))
+    }
+
+    pub(crate) fn parse(value: &serde_json::Value) -> Result<PlanClassification, &'static str> {
+        let object = value.as_object().ok_or("expected a JSON object")?;
+        let integer = |key: &str| {
+            object
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or("difficulty and all four components must be nonnegative integers")
+        };
+        let risks = value["material_risks"]
+            .as_array()
+            .filter(|risks| {
+                risks.len() <= MaterialRisk::ALL.len()
+                    && risks.iter().all(serde_json::Value::is_string)
+            })
+            .ok_or("material_risks must be an array of distinct risk names")?;
+        let mut assessment = Self {
+            raw_difficulty: integer("difficulty")?,
+            architectural_interactions: integer("architectural_interactions")?,
+            implementation_complexity: integer("implementation_complexity")?,
+            defect_risk: integer("defect_risk")?,
+            verification_difficulty: integer("verification_difficulty")?,
+            material_risks: risks
+                .iter()
+                .map(MaterialRisk::deserialize)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "material_risks must be an array of known risks")?,
+            reason: value["reason"]
+                .as_str()
+                .ok_or("reason must be a non-empty string")?
+                .trim()
+                .to_owned(),
+            difficulty: 0,
+            tier: Difficulty::Low,
+        };
+        (assessment.difficulty, assessment.tier) = assessment.calculate()?;
+        Ok(PlanClassification::Scored(assessment))
+    }
+}
+
+impl Difficulty {
+    pub(crate) const DESCENDING: [Self; 4] = [Self::XHigh, Self::High, Self::Medium, Self::Low];
+    pub fn range(self) -> &'static str {
+        match self {
+            Self::XHigh => "9-10",
+            Self::High => "7-8",
+            Self::Medium => "4-6",
+            Self::Low => "1-3",
+        }
+    }
+
+    pub fn compact(self, score: Option<u8>, width: usize, ascii: bool) -> String {
+        let name = self.name();
+        let Some(score) = score else {
+            return name.into();
+        };
+        let full = format!("{score}/10 {} {name}", if ascii { "-" } else { "·" });
+        if full.chars().count() + "Difficulty: ".len() <= width {
+            return full;
+        }
+        let short = format!("{score}/10 {name}");
+        if short.len() <= width {
+            short
+        } else {
+            format!("{score}/10")
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::XHigh => "XHigh",
+            Self::High => "High",
+            Self::Medium => "Medium",
+            Self::Low => "Low",
+        }
+    }
+}
+
+impl PlanClassification {
+    pub fn tier(&self) -> Option<Difficulty> {
+        match self {
+            Self::Scored(a) if a.calculate() == Ok((a.difficulty, a.tier)) => Some(a.tier),
+            Self::Classified { difficulty, reason }
+                if *difficulty != Difficulty::XHigh && !reason.trim().is_empty() =>
+            {
+                Some(*difficulty)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn score(&self) -> Option<u8> {
+        if let Self::Scored(a) = self {
+            self.tier().map(|_| a.difficulty)
+        } else {
+            None
+        }
+    }
+
+    pub fn details(&self, ascii: bool) -> Option<String> {
+        match self {
+            Self::Pending | Self::Submitted => None,
+            Self::Skipped { warning } => Some(warning.clone()),
+            Self::Classified { reason, .. } => Some(reason.clone()),
+            Self::Scored(a) if self.tier().is_some() => {
+                let risks = if a.material_risks.is_empty() {
+                    "none".into()
+                } else {
+                    a.material_risks
+                        .iter()
+                        .map(|r| r.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let adjustment = if a.raw_difficulty != a.difficulty {
+                    format!(
+                        "Raw score {}/10 {} 7/10 minimum\n\n",
+                        a.raw_difficulty,
+                        if ascii { "->" } else { "→" }
+                    )
+                } else {
+                    String::new()
+                };
+                Some(format!(
+                    "{} difficulty: {}/10\n\n{adjustment}Architectural interactions {}/3, implementation complexity {}/2, defect risk {}/2, verification difficulty {}/2\n\nMaterial risks: {risks}\n\n{}",
+                    a.tier.name(),
+                    a.difficulty,
+                    a.architectural_interactions,
+                    a.implementation_complexity,
+                    a.defect_risk,
+                    a.verification_difficulty,
+                    a.reason
+                ))
+            }
+            Self::Scored(_) => {
+                Some("Difficulty unavailable because the saved assessment is inconsistent.".into())
+            }
+        }
+    }
+}
+
+pub(crate) fn valid_reason(reason: &str) -> bool {
+    let sentences = reason
+        .split_whitespace()
+        .filter(|word| {
+            word.trim_end_matches(['"', ')', '”'])
+                .ends_with(['.', '!', '?'])
+                && word.chars().any(char::is_alphanumeric)
+        })
+        .count();
+    (2..=3).contains(&sentences)
+        && reason
+            .trim_end_matches(['"', ')', '”'])
+            .ends_with(['.', '!', '?'])
+}
+
+pub(crate) const NUMERIC_CONTRACT: &str = "Return exactly one JSON object with no Markdown fences or surrounding prose. Include only integer fields `difficulty` (1-10), `architectural_interactions` (0-3), `implementation_complexity` (0-2), `defect_risk` (0-2), `verification_difficulty` (0-2), the array `material_risks` and the string `reason`. Report raw difficulty = 1 + architectural_interactions + implementation_complexity + defect_risk + verification_difficulty. Do not apply a minimum. List distinct applicable risks (security_permissions, sensitive_information, data_integrity, durable_execution_recovery, git_isolation_delivery), or []. Give two or three complete sentences grounded in the plan, explaining any material risks. Do not include extra keys or schema metadata.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn difficulty_compact_labels_preserve_score_at_narrow_widths() {
+        let tier = Difficulty::High;
+        assert_eq!(tier.compact(Some(8), 40, false), "8/10 · High");
+        assert_eq!(tier.compact(Some(8), 40, true), "8/10 - High");
+        assert_eq!(tier.compact(Some(8), 9, true), "8/10 High");
+        assert_eq!(tier.compact(Some(8), 4, false), "8/10");
+        assert_eq!(tier.compact(None, 40, false), "High");
+    }
+
+    #[test]
+    fn difficulty_all_components_risks_and_roundtrips() {
+        use Difficulty::*;
+        let expected = [
+            Low, Low, Low, Medium, Medium, Medium, High, High, XHigh, XHigh,
+        ];
+        let mut count = 0;
+        for a in 0..=3 {
+            for b in 0..=2 {
+                for c in 0..=2 {
+                    for d in 0..=2 {
+                        count += 1;
+                        let raw: u8 = 1 + a + b + c + d;
+                        for risk in std::iter::once(None).chain(MaterialRisk::ALL.map(Some)) {
+                            let result = Assessment::parse(&json!({
+                                "difficulty":raw,"architectural_interactions":a,
+                                "implementation_complexity":b,"defect_risk":c,"verification_difficulty":d,
+                                "material_risks":risk.into_iter().collect::<Vec<_>>(),
+                                "reason":"One check changes. Validate the permission boundary."
+                            })).unwrap();
+                            let score = if risk.is_some() { raw.max(7) } else { raw };
+                            assert_eq!(result.score(), Some(score));
+                            assert_eq!(result.tier(), Some(expected[usize::from(score - 1)]));
+                            let saved = serde_json::to_value(&result).unwrap();
+                            assert_eq!(saved["raw_difficulty"], raw);
+                            assert_eq!(saved["status"], "scored");
+                            assert_eq!(
+                                serde_json::from_value::<PlanClassification>(saved).unwrap(),
+                                result
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 108);
+    }
+
+    #[test]
+    fn difficulty_validates_raw_before_floor_and_rechecks_saved_evidence() {
+        let response = json!({"difficulty":5,"architectural_interactions":1,"implementation_complexity":1,
+            "defect_risk":2,"verification_difficulty":0,"material_risks":["security_permissions"],
+            "reason":"Change a permission. Test access."});
+        for field in response.as_object().unwrap().keys() {
+            let mut incomplete = response.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(Assessment::parse(&incomplete).is_err());
+            for v in [json!(1.5), json!(-1), json!(11), json!(null)] {
+                incomplete[field] = v;
+                assert!(Assessment::parse(&incomplete).is_err());
+            }
+        }
+        for (key, bad) in [
+            ("difficulty", json!(7)),
+            ("reason", json!("One.")),
+            ("reason", json!("A. B. C. D.")),
+            ("material_risks", json!("data_integrity")),
+            ("material_risks", json!(["unknown"])),
+            ("material_risks", json!([{"data_integrity":null}])),
+            (
+                "material_risks",
+                json!(["data_integrity", "data_integrity"]),
+            ),
+        ] {
+            let mut value = response.clone();
+            value[key] = bad;
+            assert!(Assessment::parse(&value).is_err());
+        }
+        let result = Assessment::parse(&response).unwrap();
+        assert!(
+            result
+                .details(false)
+                .unwrap()
+                .contains("Raw score 5/10 → 7/10 minimum")
+        );
+        let saved = serde_json::to_value(result).unwrap();
+        for (key, bad) in [
+            ("difficulty", json!(5)),
+            ("raw_difficulty", json!(7)),
+            ("tier", json!("xhigh")),
+            ("defect_risk", json!(3)),
+            ("material_risks", json!([])),
+        ] {
+            let mut value = saved.clone();
+            value[key] = bad;
+            let unusable: PlanClassification = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(unusable.tier(), None);
+            assert_eq!(serde_json::to_value(unusable).unwrap(), value);
+        }
+        let mut unsupported = saved;
+        unsupported["future"] = json!(true);
+        assert!(serde_json::from_value::<PlanClassification>(unsupported).is_err());
+    }
+}

@@ -156,10 +156,17 @@ pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: Icon
 }
 fn profile_label(s: &ModelSelection) -> &'static str {
     use HarnessRole::*;
+    if s.manual {
+        return "Manual";
+    }
+    if let Some(tier) = s.role.and_then(crate::harness_config::role_difficulty) {
+        return match (tier, s.difficulty) {
+            (crate::artifacts::Difficulty::XHigh, None) => "XHigh fallback",
+            (crate::artifacts::Difficulty::High, None) => "High fallback",
+            _ => tier.name(),
+        };
+    }
     match s.role {
-        Some(ImplementHigh | ReviewHigh) => "High",
-        Some(ImplementMedium | ReviewMedium) => "Medium",
-        Some(ImplementLow | ReviewLow) => "Low",
         Some(ConflictResolution) => "Conflict resolution",
         Some(Git) => "Git",
         Some(WorkflowAsk) => "Ask",
@@ -382,6 +389,7 @@ pub(super) fn ascii(text: &str, icons: IconMode) -> String {
     if icons == IconMode::Ascii {
         text.replace('⚠', "!")
             .replace('·', "-")
+            .replace('→', "->")
             .replace('↑', "up")
             .replace('↓', "down")
     } else {
@@ -630,9 +638,18 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
             lines.push(format!("Plan execution {plan}"));
         }
         if let Some(d) = s.difficulty {
-            lines.push(format!("Difficulty: {d:?}"));
+            let score = s
+                .plan
+                .and_then(|seq| meta.execution(seq))
+                .and_then(|plan| plan.difficulty.as_ref())
+                .filter(|a| a.tier() == Some(d))
+                .and_then(|a| a.score());
+            lines.push(format!(
+                "Difficulty: {}",
+                d.compact(score, usize::MAX, false)
+            ));
         } else if s.plan.is_some() && !s.manual {
-            lines.push("Difficulty unavailable".into());
+            lines.push(format!("Difficulty unavailable ({})", profile_label(s)));
         }
         for reason in fallbacks(r) {
             let line = format!("Fallback: {reason}");
@@ -653,6 +670,32 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
         .enumerate()
         .map(|(i, selection)| format!("Selection {}\n{selection}", i + 1))
         .collect();
+    let mut seen_plans = std::collections::BTreeSet::new();
+    for seq in (e.step_id == "plan")
+        .then_some(e.sequence)
+        .into_iter()
+        .chain(requests(meta, e).filter_map(|r| r.selection.plan))
+    {
+        if seen_plans.insert(seq)
+            && let Some(plan) = meta.execution(seq).filter(|p| p.step_id == "plan")
+        {
+            if let Some(details) = plan.difficulty.as_ref().and_then(|a| a.details(false)) {
+                blocks.push(format!("Plan execution {seq}\n{details}"));
+            }
+            let forecast = Forecast::new(Some(plan));
+            if !forecast.rows().is_empty() {
+                blocks.push(format!(
+                    "Original forecast\n{}",
+                    forecast
+                        .rows()
+                        .iter()
+                        .map(|row| row.join(" / "))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+        }
+    }
     let classifications = e
         .transcripts
         .iter()

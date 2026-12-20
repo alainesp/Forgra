@@ -1222,7 +1222,7 @@ mod tests {
     fn operator_prepares_provider_neutral_tracker_launch() {
         let (_temp, root) = crate::test_support::temp_git_repo();
         let operator = AutomationOperator::new(root.clone());
-        let rule = schedule_rule(
+        let mut rule = schedule_rule(
             AutomationTriggerConfig::TrackerIssue {
                 connector_id: "tracker-main".to_owned(),
                 labels_any: Vec::new(),
@@ -1231,6 +1231,7 @@ mod tests {
             },
             "{{issue.title}}",
         );
+        rule.action.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.into();
         let candidate = AutomationCandidate::TrackerIssue {
             source: TrackerItemSource {
                 connector_id: Some("tracker-main".to_owned()),
@@ -1256,6 +1257,16 @@ mod tests {
         let tasks = load_task_metadata(&root).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].metadata.id, launch.task_id);
+        assert!(tasks[0].metadata.numeric_difficulty());
+        let approvals = &tasks[0]
+            .metadata
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .profile_approvals;
+        for (_, family) in crate::harness_config::DIFFICULTY_ROLES {
+            assert!(family.iter().all(|role| approvals.contains_key(role)));
+        }
         let tracker_source = tasks[0].metadata.tracker_source.as_ref().unwrap();
         assert_eq!(tracker_source.provider, TrackerProvider::Linear);
         assert_eq!(tracker_source.connector_id.as_deref(), Some("tracker-main"));

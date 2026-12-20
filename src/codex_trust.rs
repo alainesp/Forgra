@@ -884,6 +884,23 @@ mod tests {
     }
 
     #[test]
+    fn difficulty_high_trust_does_not_grant_expanded_xhigh() {
+        let (_temp, root) = temp_git_repo();
+        let path = crate::harness_config::config_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path,r#"{"roles":{"review_high":"original"},"harness_profiles":{"original":{"harness":"codex","approval_policy":"full_access"}}}"#).unwrap();
+        let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+        trust_codex_profile(&root, &config, "original").unwrap();
+        let (gated, trust) = gate_repo_codex_config(&root, config).unwrap();
+        assert!(!trust.affects_role(HarnessRole::ReviewHigh));
+        assert!(trust.affects_role(HarnessRole::ReviewXHigh));
+        assert_eq!(
+            gated.harness_profiles["review_xhigh"].approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
+    }
+
+    #[test]
     fn profile_trust_does_not_cover_unrelated_dangerous_profile() {
         let (_temp, repo_root) = temp_git_repo();
         let mut config = dangerous_config();

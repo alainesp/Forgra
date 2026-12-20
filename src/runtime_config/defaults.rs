@@ -249,7 +249,7 @@ mod tests {
         let tui = tui_document::tui_config_path(&base);
         write_atomic_text(&config, r#"{
             "harnesses":{"enabled":[]},
-            "roles":{"ask":"a"},
+            "roles":{"ask":"a","implement_xhigh":"a","review_xhigh":"b"},
             "harness_profiles":{
                 "a":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access"},
                 "b":{"harness":"opencode","opencode_agent":"private","approval_policy":"auto"},
@@ -268,7 +268,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&original).unwrap();
         assert_eq!(
             saved["config"],
-            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a"},"harness_profiles":{
+            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","implement_xhigh":"a","review_xhigh":"b"},"harness_profiles":{
                 "a":{"harness":"codex","approval_policy":"ask_user"},
                 "b":{"harness":"opencode","approval_policy":"auto"},
                 "c":{"harness":"codex","codex_sandbox":"workspace_write"}

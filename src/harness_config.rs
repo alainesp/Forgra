@@ -26,7 +26,7 @@ const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
 pub const DEFAULT_OPENCODE_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 10] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 12] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -48,6 +48,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 10] = [
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
+        role: HarnessRole::ImplementXHigh,
+        id: "implement_xhigh",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
         role: HarnessRole::ImplementHigh,
         id: "implement_high",
         default_harness: DEFAULT_ROLE_HARNESS,
@@ -60,6 +65,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 10] = [
     HarnessRoleInfo {
         role: HarnessRole::ImplementLow,
         id: "implement_low",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::ReviewXHigh,
+        id: "review_xhigh",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
@@ -397,20 +407,28 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
     // profile, including when explicit mappings share a profile with another role.
     for (legacy, family) in DIFFICULTY_ROLES {
         let inherited = roles.remove(&legacy);
-        for role in family {
+        let [xhigh, high, medium, low] = family;
+        for role in [high, medium, low, xhigh] {
             let explicit = roles.get(&role);
-            let Some(source) = explicit.or(inherited.as_ref()) else {
-                continue;
+            let source = if role == xhigh {
+                roles.get(&high)
+            } else {
+                inherited.as_ref()
             };
-            if explicit.is_some()
-                && !roles
+            if explicit.is_some_and(|source| {
+                !roles
                     .iter()
                     .any(|(other, name)| *other != role && name == source)
-            {
+            }) {
                 continue;
             }
+            let profile = match explicit.or(source) {
+                Some(name) => harness_profiles[name].clone(),
+                None if role == xhigh => default_profile_for_role(high),
+                None => continue,
+            };
             let name = unused_profile_name(&harness_profiles, role);
-            harness_profiles.insert(name.clone(), harness_profiles[source].clone());
+            harness_profiles.insert(name.clone(), profile);
             roles.insert(role, name);
         }
     }
@@ -597,16 +615,28 @@ pub(crate) fn update_review_minimum(
     write_config_root(&path, &root)
 }
 
-pub(crate) const DIFFICULTY_ROLES: [(HarnessRole, [HarnessRole; 3]); 2] = {
+pub(crate) const DIFFICULTY_ROLES: [(HarnessRole, [HarnessRole; 4]); 2] = {
     use HarnessRole::*;
     [
         (
             WorkflowImplement,
-            [ImplementHigh, ImplementMedium, ImplementLow],
+            [ImplementXHigh, ImplementHigh, ImplementMedium, ImplementLow],
         ),
-        (WorkflowReview, [ReviewHigh, ReviewMedium, ReviewLow]),
+        (
+            WorkflowReview,
+            [ReviewXHigh, ReviewHigh, ReviewMedium, ReviewLow],
+        ),
     ]
 };
+
+pub(crate) fn role_difficulty(role: HarnessRole) -> Option<crate::artifacts::Difficulty> {
+    DIFFICULTY_ROLES.into_iter().find_map(|(_, family)| {
+        family
+            .into_iter()
+            .zip(crate::artifacts::Difficulty::DESCENDING)
+            .find_map(|(candidate, d)| (candidate == role).then_some(d))
+    })
+}
 
 fn unused_profile_name(profiles: &BTreeMap<String, HarnessProfile>, role: HarnessRole) -> String {
     let mut name = role_id(role).to_owned();
@@ -762,21 +792,46 @@ pub(crate) fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static s
         HarnessRole::ConflictResolution | HarnessRole::WorkflowAsk | HarnessRole::WorkflowPlan => {
             Some("max")
         }
-        HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
+        HarnessRole::ImplementXHigh
+        | HarnessRole::ReviewXHigh
+        | HarnessRole::ImplementHigh
+        | HarnessRole::ReviewHigh => Some("max"),
         HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
         HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
         _ => None,
     }
 }
 
+pub(crate) fn onboarding_role_profile(
+    config: &ForgraConfig,
+    role: HarnessRole,
+    primary_harness: HarnessKind,
+) -> HarnessProfile {
+    let mut profile = profile_for_role_or_default(config, role);
+    if profile.harness != primary_harness {
+        profile.model = None;
+        profile.effort = None;
+    }
+    profile.harness = primary_harness;
+    if primary_harness == HarnessKind::OpenCode {
+        OpenCodeSelection::defaults(role).apply(&mut profile);
+    } else if primary_harness == HarnessKind::Antigravity
+        && let Some((model, effort)) = antigravity_onboarding_preset(role)
+    {
+        profile.model = Some(model.to_owned());
+        profile.effort = Some(effort.to_owned());
+    }
+    profile
+}
+
 fn antigravity_onboarding_preset(role: HarnessRole) -> Option<(&'static str, &'static str)> {
     use HarnessRole::*;
     match role {
         Git => Some(("Gemini Helium", "Medium")),
-        ConflictResolution | WorkflowAsk | WorkflowPlan | ReviewHigh => {
+        ConflictResolution | WorkflowAsk | WorkflowPlan | ReviewXHigh | ReviewHigh => {
             Some(("Gemini Neon", "XHigh"))
         }
-        ImplementHigh | ReviewMedium => Some(("Gemini Neon", "High")),
+        ImplementXHigh | ImplementHigh | ReviewMedium => Some(("Gemini Neon", "High")),
         ImplementMedium | ReviewLow => Some(("Gemini Helium", "XHigh")),
         ImplementLow => Some(("Gemini Helium", "High")),
         WorkflowImplement | WorkflowReview | Fast => None,
@@ -889,24 +944,7 @@ pub(crate) fn apply_onboarding_config(
             } else {
                 source_profile_name.clone()
             };
-        let mut profile = config
-            .harness_profiles
-            .get(&source_profile_name)
-            .cloned()
-            .unwrap_or_else(|| default_profile_for_role(info.role));
-        if profile.harness != primary_harness {
-            profile.model = None;
-            profile.effort = None;
-        }
-        profile.harness = primary_harness;
-        if primary_harness == HarnessKind::OpenCode {
-            OpenCodeSelection::defaults(info.role).apply(&mut profile);
-        } else if primary_harness == HarnessKind::Antigravity
-            && let Some((model, effort)) = antigravity_onboarding_preset(info.role)
-        {
-            profile.model = Some(model.to_owned());
-            profile.effort = Some(effort.to_owned());
-        }
+        let mut profile = onboarding_role_profile(&config, info.role, primary_harness);
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
         assigned_profile_names.insert(profile_name.clone());
@@ -993,7 +1031,7 @@ fn read_mutable_config_root(path: &Utf8Path) -> Result<(serde_json::Value, Forgr
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok((serde_json::json!({}), ForgraConfig::default()));
+            return Ok((serde_json::json!({}), parse_forgra_config("{}")?));
         }
         Err(error) => return Err(error).with_context(|| format!("reading {path}")),
     };
@@ -1780,7 +1818,10 @@ mod tests {
                 HarnessRole::ConflictResolution
                 | HarnessRole::WorkflowAsk
                 | HarnessRole::WorkflowPlan => Some("max"),
-                HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
+                HarnessRole::ImplementXHigh
+                | HarnessRole::ReviewXHigh
+                | HarnessRole::ImplementHigh
+                | HarnessRole::ReviewHigh => Some("max"),
                 HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
                 HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
                 _ => None,
@@ -2196,9 +2237,11 @@ mod tests {
                 "git_conflict_resolution",
                 "ask",
                 "plan",
+                "implement_xhigh",
                 "implement_high",
                 "implement_medium",
                 "implement_low",
+                "review_xhigh",
                 "review_high",
                 "review_medium",
                 "review_low",
@@ -2212,6 +2255,82 @@ mod tests {
                 info.default_harness
             );
         }
+    }
+
+    #[test]
+    fn difficulty_preserves_implicit_high_defaults_on_first_role_save() {
+        let plan_only = r#"{
+            "roles":{"plan":"plan"},
+            "harness_profiles":{"plan":{"harness":"codex","effort":"low"}}
+        }"#;
+        for (_, [xhigh, high, ..]) in DIFFICULTY_ROLES {
+            for existing in [Some(plan_only), None] {
+                let (_temp, root) = temp_utf8_dir();
+                let path = config_path(&root);
+                if let Some(raw) = existing {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, raw).unwrap();
+                }
+                let before = load_validated_forgra_config(&root).unwrap();
+                let original = profile_for_role_or_default(&before, high);
+                if let Some(raw) = existing {
+                    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+                    assert_eq!(profile_for_role(&before, xhigh), Some(&original));
+                }
+                update_role_profile(&root, high, |p| p.effort = Some("low".into())).unwrap();
+                let after = load_validated_forgra_config(&root).unwrap();
+                assert_eq!(profile_for_role(&after, xhigh), Some(&original));
+                assert_eq!(
+                    profile_for_role(&after, high).unwrap().effort.as_deref(),
+                    Some("low")
+                );
+                let saved: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+                assert_eq!(saved["roles"][role_id(xhigh)], after.roles[&xhigh]);
+            }
+        }
+    }
+
+    #[test]
+    fn difficulty_expands_resolved_high_before_edit_without_name_collisions() {
+        use HarnessRole::*;
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = r#"{
+            "roles":{"implement":"generic","implement_high":"picked","review_high":"generic","review_xhigh":"custom"},
+            "harness_profiles":{
+                "generic":{"harness":"codex"},
+                "picked":{"harness":"opencode","model":"provider/model","effort":"max","opencode_agent":"agent"},
+                "implement_xhigh":{"harness":"codex","model":"untouched"},
+                "custom":{"harness":"antigravity","model":"custom"}
+            },
+            "remembered_opencode":{"review_high":{"model":"provider/saved","effort":"low"}}
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let before = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        assert_eq!(before.roles[&ImplementXHigh], "implement_xhigh_1");
+        assert_eq!(before.roles[&ReviewXHigh], "custom");
+        update_role_profile(&root, ImplementHigh, |p| p.effort = Some("low".into())).unwrap();
+        let after = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            profile_for_role(&before, ImplementHigh),
+            profile_for_role(&after, ImplementXHigh)
+        );
+        assert_eq!(
+            after.harness_profiles["implement_xhigh"].model.as_deref(),
+            Some("untouched")
+        );
+        assert_eq!(
+            after.remembered_opencode[&ReviewHigh].model,
+            "provider/saved"
+        );
+        assert_eq!(
+            serde_json::to_value(ImplementXHigh).unwrap(),
+            "implement_xhigh"
+        );
+        assert_eq!(serde_json::to_value(ReviewXHigh).unwrap(), "review_xhigh");
     }
 
     #[test]
@@ -2260,7 +2379,7 @@ mod tests {
         fs::write(&path, raw).unwrap();
         let before = load_validated_forgra_config(&root).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
-        assert_eq!(before.roles.len(), 6);
+        assert_eq!(before.roles.len(), 8);
         assert_eq!(
             profile_for_role(&before, ImplementLow).unwrap().harness,
             HarnessKind::Antigravity

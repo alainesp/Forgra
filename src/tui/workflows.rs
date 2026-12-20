@@ -49,10 +49,16 @@ impl WorkflowPreviewProfiles<'_> {
     }
 
     pub(super) fn candidates(&self, step: &Step) -> Vec<HarnessProfile> {
-        crate::task_runner::possible_step_profiles(step, &self.options, &self.config, &self.catalog)
-            .into_iter()
-            .map(|(_, p)| p.for_display(&self.catalog))
-            .collect()
+        crate::task_runner::possible_step_profiles(
+            None,
+            step,
+            &self.options,
+            &self.config,
+            &self.catalog,
+        )
+        .into_iter()
+        .map(|(_, p)| p.for_display(&self.catalog))
+        .collect()
     }
 
     pub(super) fn inherited_model(&self, step: &Step) -> Option<String> {

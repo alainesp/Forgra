@@ -125,6 +125,7 @@ struct ComposerGraph {
 }
 
 fn workflow_models(
+    metadata: &TaskMetadata,
     graph: &WorkflowGraph,
     options: &TaskOptions,
     config: &crate::harness_config::ForgraConfig,
@@ -135,7 +136,7 @@ fn workflow_models(
         .iter()
         .filter(|step| composer_workflow_step_has_profile(step))
         .flat_map(|step| {
-            possible_step_profiles(step, options, config, catalog)
+            possible_step_profiles(Some(metadata), step, options, config, catalog)
                 .into_iter()
                 .filter_map(move |(role, profile)| {
                     let profile = profile.for_display(catalog);
@@ -154,6 +155,7 @@ fn target_run_models(base: &Utf8Path, metadata: &TaskMetadata) -> Option<Vec<Ste
     let (config, catalog) =
         super::super::scheduler::load_limit_forecast_harness_settings(base, metadata).ok()?;
     Some(workflow_models(
+        metadata,
         graph,
         metadata
             .runtime_options
@@ -275,6 +277,7 @@ impl TuiApp {
         graph: &WorkflowGraph,
     ) -> Vec<StepQuota> {
         workflow_models(
+            metadata,
             graph,
             metadata
                 .runtime_options

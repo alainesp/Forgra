@@ -21,7 +21,7 @@ pub(super) fn preference_column(width: u16) -> u16 {
 }
 
 const FIRST_IMPLEMENT: usize = 4;
-const FIRST_REVIEW: usize = 7;
+const FIRST_REVIEW: usize = 8;
 
 fn role_row(index: usize) -> usize {
     index + 2 * usize::from(index >= FIRST_IMPLEMENT) + usize::from(index >= FIRST_REVIEW)
@@ -138,7 +138,10 @@ impl TuiApp {
                 let selected =
                     pane_focused && self.settings.selection == SettingsSelection::Role(index);
                 Row::new(vec![
-                    Cell::from(info.id.to_owned()),
+                    Cell::from(match crate::harness_config::role_difficulty(info.role) {
+                        Some(d) if chunks[0].width >= 112 => format!("{} ({})", info.id, d.range()),
+                        _ => info.id.to_owned(),
+                    }),
                     settings_cell(
                         profile.harness.display_name().to_owned(),
                         selected && self.settings.selected_column == SettingsColumn::Harness,

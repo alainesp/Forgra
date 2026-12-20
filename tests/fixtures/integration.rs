@@ -38,6 +38,11 @@ fn is_plan_difficulty_prompt(prompt: &str) -> bool {
 
 fn fixture_schema_title(prompt: &str) -> Option<String> {
     schema_title(prompt)
+        .or_else(|| {
+            (prompt.contains("Include only integer fields `difficulty`")
+                && prompt.contains("`material_risks`"))
+            .then(|| "NumericDifficulty".to_owned())
+        })
         .or_else(|| is_plan_difficulty_prompt(prompt).then(|| "PlanDifficulty".to_owned()))
 }
 
@@ -623,6 +628,9 @@ fn request_planning_commands(
 
 fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
     match schema_title {
+        Some("NumericDifficulty") => {
+            json!({"difficulty":2,"architectural_interactions":1,"implementation_complexity":0,"defect_risk":0,"verification_difficulty":0,"material_risks":[],"reason":"The plan describes a local edit. Its output can be checked directly."})
+        }
         Some("PlanDifficulty") => json!({
             "difficulty": "low",
             "reason": "The plan describes a local edit. Its output can be checked directly."

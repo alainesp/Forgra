@@ -1,5 +1,5 @@
 use super::*;
-use crate::artifacts::{Difficulty, PlanClassification, StepExecutionRecord};
+use crate::artifacts::{Difficulty, StepExecutionRecord};
 use crate::tui::dashboard::difficulty_style;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,6 +8,7 @@ pub(in crate::tui) struct PlanDocument {
     forecast: model_execution::Forecast,
     unavailable: Option<String>,
     classification: Option<(Difficulty, String)>,
+    score: Option<u8>,
 }
 
 impl UserQuestionDialog {
@@ -41,21 +42,15 @@ impl CheckpointBody {
 
 impl PlanDocument {
     pub(super) fn new(markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
-        let classification = execution.and_then(|e| match &e.difficulty {
-            Some(PlanClassification::Classified { difficulty, reason })
-                if e.step_id == "plan" && !reason.trim().is_empty() =>
-            {
-                Some((*difficulty, reason.clone()))
-            }
-            _ => None,
-        });
-        let unavailable = execution.and_then(|e| match &e.difficulty {
-            Some(PlanClassification::Skipped { warning }) if !warning.trim().is_empty() => {
-                Some(warning.clone())
-            }
-            _ => None,
-        });
+        let assessment = execution
+            .filter(|e| e.step_id == "plan")
+            .and_then(|e| e.difficulty.as_ref());
+        let classification = assessment.and_then(|a| Some((a.tier()?, a.details(false)?)));
+        let unavailable = assessment
+            .filter(|a| a.tier().is_none())
+            .and_then(|a| a.details(false));
         Self {
+            score: assessment.and_then(|a| a.score()),
             forecast: model_execution::Forecast::new(execution),
             unavailable,
             markdown,
@@ -89,7 +84,7 @@ impl PlanDocument {
     ) -> SelectableDialogBody {
         difficulty_body(
             false,
-            self.reason().unwrap_or_default(),
+            &model_execution::ascii(self.reason().unwrap_or_default(), icons),
             &self.forecast,
             width,
             palette,
@@ -251,20 +246,30 @@ impl PlanDocument {
             (false, true) => "▾",
         };
         let rating = self.classification.as_ref().map(|(d, _)| *d);
-        let name = rating.map_or_else(|| "unavailable".to_owned(), |d| format!("{d:?}"));
         let available = inner.saturating_sub(left.width() + 1);
+        let name = rating.map_or_else(
+            || "unavailable".to_owned(),
+            |d| {
+                d.compact(
+                    self.score,
+                    available.saturating_sub(if expanded { 2 } else { 0 }),
+                    icons == IconMode::Ascii,
+                )
+            },
+        );
+        let name_width = name.chars().count();
         let prefix = if rating.is_some() {
             "Difficulty: "
         } else {
             "Difficulty "
         };
-        let (label, show_rating) = if available >= 2 + prefix.len() + name.len() {
+        let (label, show_rating) = if available >= 2 + prefix.len() + name_width {
             (format!("{arrow} {prefix}"), true)
-        } else if !expanded && available >= prefix.len() + name.len() {
+        } else if !expanded && available >= prefix.len() + name_width {
             (prefix.to_owned(), true)
-        } else if expanded && available >= 2 + name.len() {
+        } else if expanded && available >= 2 + name_width {
             (format!("{arrow} "), true)
-        } else if !expanded && available >= name.len() {
+        } else if !expanded && available >= name_width {
             (String::new(), true)
         } else if inner > 0 {
             // Plan titles have a single name span and an optional counter.
@@ -468,6 +473,7 @@ mod tests {
             unavailable: None,
             forecast: Default::default(),
             markdown: "# Plan".into(),
+            score: None,
             classification: Some((Difficulty::High, "reason".into())),
         };
         for (width, expanded, expected) in [

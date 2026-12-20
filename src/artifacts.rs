@@ -16,6 +16,8 @@ use crate::workflows::types::{
     WorkflowGraph, WorkflowInput,
 };
 
+mod difficulty;
+pub use difficulty::*;
 mod json;
 mod metadata;
 mod paths;

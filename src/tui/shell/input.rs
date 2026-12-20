@@ -2141,24 +2141,35 @@ impl TuiApp {
             },
             MainContentHitKind::Difficulty(selection, id) => {
                 if let Some(run) = self.recent_task(id)
-                    && let Some((rating, reason)) = crate::tui::dashboard::current_difficulty(run)
+                    && let Some(assessment) = crate::tui::dashboard::current_difficulty(run)
+                    && let Some(reason) = assessment.details(self.icon_mode == IconMode::Ascii)
                 {
+                    let rating = assessment.tier();
                     self.show_step_preview(CompletionResultDialog {
                         history: None,
                         task_id: id,
                         step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),
                         title: rating.map_or_else(
                             || "Difficulty unavailable".into(),
-                            |r| format!("Difficulty: {r:?}"),
+                            |r| {
+                                format!(
+                                    "Difficulty: {}",
+                                    r.compact(
+                                        assessment.score(),
+                                        usize::MAX,
+                                        self.icon_mode == IconMode::Ascii
+                                    )
+                                )
+                            },
                         ),
-                        difficulty: rating,
+                        difficulty: rating.map(|r| (r, assessment.score())),
                         execution: None,
                         origin: Some(TaskCardDialogOwner {
                             scope: hit.scope,
                             selection,
                         }),
                         result: CompletionResult::Difficulty(
-                            reason.to_owned(),
+                            reason,
                             model_execution::Forecast::new(
                                 run.metadata.latest_step_execution("plan"),
                             ),

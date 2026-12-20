@@ -34362,12 +34362,12 @@ fn onboarding_antigravity_warning_tracks_primary_without_io() {
                 "{text}"
             );
             if primary == HarnessKind::Antigravity {
-                assert!(text.contains("10 roles."), "{text}");
+                assert!(text.contains("12 roles."), "{text}");
                 assert!(
                     !text
                         .lines()
                         .any(|line| line.contains("Applying onboarding")
-                            && line.contains("10 roles."))
+                            && line.contains("12 roles."))
                 );
             }
         }
@@ -34397,9 +34397,11 @@ async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog(
         (HarnessRole::ConflictResolution, "Gemini Neon", "XHigh"),
         (HarnessRole::WorkflowAsk, "Gemini Neon", "XHigh"),
         (HarnessRole::WorkflowPlan, "Gemini Neon", "XHigh"),
+        (HarnessRole::ImplementXHigh, "Gemini Neon", "High"),
         (HarnessRole::ImplementHigh, "Gemini Neon", "High"),
         (HarnessRole::ImplementMedium, "Gemini Helium", "XHigh"),
         (HarnessRole::ImplementLow, "Gemini Helium", "High"),
+        (HarnessRole::ReviewXHigh, "Gemini Neon", "XHigh"),
         (HarnessRole::ReviewHigh, "Gemini Neon", "XHigh"),
         (HarnessRole::ReviewMedium, "Gemini Neon", "High"),
         (HarnessRole::ReviewLow, "Gemini Helium", "XHigh"),
@@ -35977,7 +35979,10 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
             HarnessRole::ConflictResolution
             | HarnessRole::WorkflowAsk
             | HarnessRole::WorkflowPlan => Some("max"),
-            HarnessRole::ImplementHigh | HarnessRole::ReviewHigh => Some("max"),
+            HarnessRole::ImplementXHigh
+            | HarnessRole::ReviewXHigh
+            | HarnessRole::ImplementHigh
+            | HarnessRole::ReviewHigh => Some("max"),
             HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
             HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
             _ => None,
@@ -43010,7 +43015,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     app.open_core_tab(MainView::Settings);
 
     let text = render_to_text(&mut app, 120, 24);
-    assert_eq!(settings_roles().len(), 10);
+    assert_eq!(settings_roles().len(), 12);
     assert_eq!(settings_roles()[0].role, HarnessRole::Git);
     assert_eq!(settings_roles()[0].id, "git");
     let rendered_role_rows = text
@@ -43025,7 +43030,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(!text.contains("implement_high"), "{text}");
     app.settings.selection = SettingsSelection::Role(4);
     let scrolled = render_to_text(&mut app, 120, 24);
-    assert!(scrolled.contains("implement_high"), "{scrolled}");
+    assert!(scrolled.contains("implement_xhigh"), "{scrolled}");
     app.settings.selection = SettingsSelection::Role(0);
     assert!(text.contains("Harness"));
     assert!(text.contains("Model"));
@@ -46551,7 +46556,7 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     assert!(!app.handle_key(enter, &app_tx, &log_tx).unwrap());
     let message = app.error_message.as_deref().unwrap();
-    for role in ["review_high", "review_medium", "review_low"] {
+    for role in ["review_xhigh", "review_high", "review_medium", "review_low"] {
         assert!(
             message.contains(&format!(
                 "{role}: Codex model 'provider/text' is advertised as text-only"
@@ -46624,7 +46629,7 @@ fn composer_workflow_image_submit_blocks_known_text_only_antigravity_model_befor
     .unwrap();
 
     let message = app.error_message.as_deref().unwrap();
-    for role in ["review_high", "review_medium", "review_low"] {
+    for role in ["review_xhigh", "review_high", "review_medium", "review_low"] {
         assert!(
             message.contains(&format!("{role}: Antigravity model 'text-only'")),
             "{message}"
@@ -55645,13 +55650,19 @@ fn terminal_width_for_composer_workflow_preview_content(
 fn difficulty_composer_modes_restore_selections_and_render_without_io() {
     use crate::task_options::RoleSelection;
     let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     {
         let _guard = super::guarded_fs::forbid_io();
         for _ in 0..2 {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
             render_to_text(&mut app, 240, 30);
             let hit = composer_workflow_field_hit(&app, "implement", ComposerWorkflowField::Effort);
             app.handle_mouse_event(mouse(
@@ -55742,6 +55753,35 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
 }
 
 #[test]
+fn difficulty_composer_summarizes_approval_and_codex_speed_independently_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.forgra_config = crate::harness_config::parse_forgra_config(
+        r#"{
+            "roles":{"implement_xhigh":"custom","review_xhigh":"other","review":"fast"},
+            "harness_profiles":{
+                "custom":{"harness":"codex","approval_policy":"full_access","codex_service_tier":"fast"},
+                "other":{"harness":"antigravity","approval_policy":"auto"},
+                "fast":{"harness":"codex","codex_service_tier":"fast"}
+            }
+        }"#,
+    )
+    .unwrap();
+    let _guard = super::guarded_fs::forbid_io();
+    for (step, speed) in [("implement", "Multiple"), ("review", "Fast")] {
+        app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+            step_id: step.into(),
+            selected: 0,
+        });
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 240, 35);
+            assert!(text.contains("Approval: Multiple"), "{text}");
+            assert!(text.contains(&format!("Speed: {speed}")), "{text}");
+        }
+    }
+}
+
+#[test]
 fn difficulty_composer_pickers_follow_displayed_policy_and_preserve_inheritance() {
     use crate::harness_adapters::CodexServiceTier;
     use crate::task_options::RoleSelection;
@@ -55779,12 +55819,12 @@ fn difficulty_composer_pickers_follow_displayed_policy_and_preserve_inheritance(
         });
         app.handle_composer_popover_key(enter);
     };
-    open(&mut app, "Approval: Ask the User");
+    open(&mut app, "Approval: Multiple");
     assert!(matches!(
         app.composer.popover,
         Some(ComposerPopover::WorkflowApproval { selected: 0, .. })
     ));
-    open(&mut app, "Speed: Standard");
+    open(&mut app, "Speed: Multiple");
     assert!(matches!(
         app.composer.popover,
         Some(ComposerPopover::WorkflowSpeed { selected: 0, .. })
@@ -55832,10 +55872,12 @@ fn difficulty_settings_groups_and_navigation_without_io() {
         "plan",
         "",
         "Plan difficulty",
+        "implement_xhigh",
         "implement_high",
         "implement_medium",
         "implement_low",
         "",
+        "review_xhigh",
         "review_high",
         "review_medium",
         "review_low",
@@ -55858,7 +55900,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
         }
     }
 
-    for before in [3, 6] {
+    for before in [3, 7] {
         app.settings.selection = SettingsSelection::Role(before);
         for (key, index) in [(KeyCode::Down, before + 1), (KeyCode::Up, before)] {
             app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &app_tx, &log_tx)
@@ -55897,7 +55939,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Role(9);
+    app.settings.selection = SettingsSelection::Role(11);
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let text = render_to_text(&mut app, 120, 24);
@@ -55905,7 +55947,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
             matches!(
                 kind,
                 MainContentHitKind::SettingsCell {
-                    role_index: 9,
+                    role_index: 11,
                     column: SettingsColumn::Harness
                 }
             )

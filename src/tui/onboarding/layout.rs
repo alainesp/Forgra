@@ -338,8 +338,11 @@ impl Body {
             }
             self.rows.push(row);
         }
-        if w.primary_harness == Some(HarnessKind::Antigravity) {
-            self.warning("Applying onboarding resets model and effort settings for all 10 roles.");
+        if matches!(
+            w.primary_harness,
+            Some(HarnessKind::Antigravity | HarnessKind::OpenCode)
+        ) {
+            self.warning("Applying onboarding resets model and effort settings for all 12 roles.");
         }
         self.heading("Task & review settings");
         let count = w.active_count();
@@ -433,6 +436,37 @@ impl Body {
             self.wrap(4, description, p.muted_style());
             if focused {
                 self.focus = start..self.rows.len()
+            }
+        }
+        if let Some(primary) = w.primary_harness {
+            self.heading("Plan difficulty profiles");
+            for info in HARNESS_ROLE_INFOS {
+                let Some(d) = crate::harness_config::role_difficulty(info.role) else {
+                    continue;
+                };
+                let mut profile = crate::harness_config::onboarding_role_profile(
+                    &app.forgra_config,
+                    info.role,
+                    primary,
+                );
+                if primary == HarnessKind::Codex {
+                    profile = crate::harness_config::effective_profile_from_base(
+                        &app.model_catalog,
+                        Some(info.role),
+                        profile,
+                    );
+                }
+                let model = profile.model.as_deref().unwrap_or("Automatic");
+                let settings = format!(
+                    "{} / {}",
+                    model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
+                    profile.effort.as_deref().unwrap_or("Automatic")
+                );
+                self.wrap(
+                    2,
+                    &format!("{} ({})  {settings}", info.id, d.range()),
+                    p.text_style(),
+                );
             }
         }
     }

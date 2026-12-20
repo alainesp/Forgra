@@ -65,6 +65,7 @@ impl TaskCostForecastInput {
             })
         {
             return crate::task_runner::possible_step_profiles(
+                Some(&self.metadata),
                 graph_step,
                 &self.run_options,
                 &self.harness_config,
@@ -1960,6 +1961,27 @@ mod tests {
         let risk = assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now)
             .expect("Low implementation may use Codex");
         assert_eq!(risk.harness, HarnessKind::Codex);
+        // With only XHigh on Codex, a historical snapshot must never count it.
+        let agy = candidate
+            .run_options
+            .role_override(HarnessRole::WorkflowPlan)
+            .unwrap()
+            .clone();
+        candidate.run_options = TaskOptions::with_role_overrides([
+            (HarnessRole::WorkflowPlan, agy.clone()),
+            (HarnessRole::ImplementLow, agy.clone()),
+            (HarnessRole::ImplementMedium, agy.clone()),
+            (HarnessRole::ImplementHigh, agy),
+        ]);
+        assert!(assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now).is_none());
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        candidate.metadata.prompt_snapshot = Some(Box::new(
+            crate::prompt_catalog::PromptCatalog::load_from_owner(&root)
+                .unwrap()
+                .snapshot_for_workflow(&candidate.metadata.workflow_id),
+        ));
+        assert!(assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now).is_some());
+        candidate.metadata.prompt_snapshot = None;
         candidate.metadata.steps[0].status = StepStatus::Completed;
         assert!(assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now).is_none());
     }

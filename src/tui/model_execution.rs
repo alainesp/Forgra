@@ -170,6 +170,7 @@ fn profile_label(s: &ModelSelection) -> &'static str {
         Some(ConflictResolution) => "Conflict resolution",
         Some(Git) => "Git",
         Some(WorkflowAsk) => "Ask",
+        Some(Explain) => "Explain",
         Some(WorkflowPlan) => "Plan",
         _ => "Workflow",
     }

@@ -1376,6 +1376,54 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
 }
 
 #[test]
+fn explain_continuation_preserves_recorded_selection_and_restores_explain_speed() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"explain":"quick"},"harness_profiles":{"quick":{"harness":"codex","codex_service_tier":"fast"}}}"#,
+    );
+    let (id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut source = TaskMetadata::new("failed", root.clone(), None, TaskKind::Workflow, 1);
+    source.status = TaskStatus::Failed;
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.runtime_options = Some(TaskOptions::for_diagnostic(
+        crate::diagnostic::Origin::workflow(&source).unwrap(),
+    ));
+    let mut invocation = dashboard_harness_invocation_audit(
+        "ask",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        Default::default(),
+    );
+    invocation.role = Some(HarnessRole::Explain);
+    invocation.actual.as_mut().unwrap().service_tier = Some("standard".into());
+    metadata.steps[0].latest_harness_invocation =
+        Some(StepHarnessInvocationSummary::from(&invocation));
+    store.replace_metadata(&metadata).unwrap();
+    for restart in [false, true] {
+        let mut app = test_app(root.clone());
+        app.continue_ask(id);
+        assert!(app.focused_ask().is_some(), "{:?}", app.error_message);
+        if !restart {
+            assert_eq!(
+                app.composer.active_target_config().codex_service_tier,
+                Some(CodexServiceTierOverride::Standard)
+            );
+            assert_eq!(app.composer_role_speed(), CodexServiceTierOverride::Fast);
+            app.composer.popover = Some(ComposerPopover::Speed { selected: 1 });
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        let options =
+            app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Plan);
+        assert_eq!(options.codex_speed(), CodexServiceTierOverride::Fast);
+        assert_eq!(options.model.as_deref(), Some("gpt-5.3-codex"));
+        assert!(!options.full_access_requested());
+    }
+}
+
+#[test]
 fn ask_inherits_successful_invocation_and_resumes_usage_and_local_settings() {
     let (_temp, root) = temp_root();
     let (id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");

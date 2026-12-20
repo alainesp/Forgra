@@ -79,6 +79,8 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 pub struct TaskOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<crate::diagnostic::Origin>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) explain_diagnostic: bool,
     #[serde(default)]
     pub(crate) review_rework_effort: crate::harness_config::ReviewReworkEffort,
     #[serde(default = "legacy_review_minimum")]
@@ -120,6 +122,19 @@ pub(crate) fn review_minimum(metadata: &TaskMetadata) -> crate::workflows::types
 }
 
 impl TaskOptions {
+    pub(crate) fn for_diagnostic(origin: crate::diagnostic::Origin) -> Self {
+        Self {
+            diagnostic: Some(origin),
+            explain_diagnostic: true,
+            automation: TaskAutomationMode::Automatic,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn uses_explain(&self) -> bool {
+        self.diagnostic.is_some() && self.explain_diagnostic
+    }
+
     pub fn serial() -> Self {
         Self::default().with_serial(true)
     }

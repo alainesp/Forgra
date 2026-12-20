@@ -594,12 +594,12 @@ fn known_interactive_cost_in_limit_window(
 ) -> f64 {
     sessions
         .iter()
-        .filter(|session| session.harness.harness_kind() == harness.real_kind())
         .flat_map(|session| {
             session.turns.iter().map(move |turn| {
                 let window = window_start..=window_end;
                 let mut cost = 0.0;
-                if !turn.status.is_pending()
+                if session.harness.harness_kind() == harness.real_kind()
+                    && !turn.status.is_pending()
                     && window.contains(&interactive_turn_cost_timestamp(session, turn))
                 {
                     cost = main_turn_cost(session, turn, period)
@@ -607,7 +607,9 @@ fn known_interactive_cost_in_limit_window(
                         .unwrap_or_default();
                 }
                 for record in &turn.explanation_usage {
-                    if window.contains(&record.updated_at) {
+                    if record.harness.real_kind() == harness.real_kind()
+                        && window.contains(&record.updated_at)
+                    {
                         cost += explanation_cost(record, period)
                             .and_then(|result| result.spend_amount())
                             .unwrap_or_default();
@@ -1031,7 +1033,17 @@ mod tests {
             at - time::Duration::hours(2),
         );
         first.publish(&mut turn.explanation_usage);
-        let session = interactive_session(InteractiveHarness::Codex, at, vec![turn]);
+        let session = interactive_session(InteractiveHarness::Antigravity, at, vec![turn]);
+        assert_close(
+            known_interactive_cost_in_limit_window(
+                std::slice::from_ref(&session),
+                HarnessKind::Antigravity,
+                at,
+                at,
+                PricingPeriod::Verified,
+            ),
+            0.0,
+        );
         assert_close(
             known_interactive_cost_in_limit_window(
                 &[session],

@@ -374,6 +374,12 @@ impl AskKey {
         base: &Utf8Path,
     ) -> Result<Option<crate::opencode_trust::ask::Scope>> {
         let (_, metadata) = self.validated_task(base)?;
+        Self::approval_scope(&metadata)
+    }
+
+    fn approval_scope(
+        metadata: &TaskMetadata,
+    ) -> Result<Option<crate::opencode_trust::ask::Scope>> {
         if metadata
             .runtime_options
             .as_ref()
@@ -391,9 +397,15 @@ impl AskKey {
         options: &mut HarnessOptions,
     ) -> Result<()> {
         restrict_ask(options);
-        if harness == InteractiveHarness::OpenCode
-            && let Some(scope) = self.full_access_scope(base)?
-        {
+        if harness == InteractiveHarness::OpenCode {
+            let (_, metadata) = self.validated_task(base)?;
+            if crate::diagnostic::origin(&metadata).is_some() {
+                options.opencode_agent = None;
+                return Ok(());
+            }
+            let Some(scope) = Self::approval_scope(&metadata)? else {
+                return Ok(());
+            };
             let instructions = crate::opencode_trust::ask::INSTRUCTIONS;
             anyhow::ensure!(scope.trusted(true).context(instructions)?, "{instructions}");
             options.approval_policy = Some(ApprovalPolicy::FullAccess);
@@ -836,6 +848,7 @@ fn replay_replies(
 }
 
 fn initial_settings(
+    role: HarnessRole,
     harness: InteractiveHarness,
     summary: Option<&StepHarnessInvocationSummary>,
 ) -> HarnessOptions {
@@ -883,11 +896,7 @@ fn initial_settings(
         options.effort = Some(effort);
     }
     if harness == InteractiveHarness::Codex && options.effort.is_none() {
-        options.effort = Some(
-            options
-                .codex_effort_for_role(Some(HarnessRole::WorkflowAsk))
-                .to_owned(),
-        );
+        options.effort = Some(options.codex_effort_for_role(Some(role)).to_owned());
     }
     restrict_ask(&mut options);
     options
@@ -1030,6 +1039,11 @@ impl TuiApp {
                 None,
             )?
         };
+        let role = if crate::diagnostic::origin(&metadata).is_some() {
+            HarnessRole::Explain
+        } else {
+            HarnessRole::WorkflowAsk
+        };
         let saved = key.load(base)?;
         let summary = key.invocation(&store, &metadata)?;
         let harness = match summary
@@ -1066,7 +1080,7 @@ impl TuiApp {
             );
             r.ask = Some(AskSession {
                 key,
-                settings: initial_settings(harness, summary.as_ref()),
+                settings: initial_settings(role, harness, summary.as_ref()),
                 thread_id: summary.and_then(|s| s.actual_thread_id),
                 first_turn: 0,
                 launches: BTreeMap::new(),
@@ -1112,6 +1126,7 @@ impl TuiApp {
             None,
         );
         tab.ask = Some(key);
+        tab.ask_role = role;
         tab.saved_ask_turns = record.turns.len();
         tab.thread_id = record.ask.as_ref().and_then(|a| a.thread_id.clone());
         if harness.is_acp() {

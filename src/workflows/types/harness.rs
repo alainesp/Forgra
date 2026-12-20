@@ -86,6 +86,7 @@ pub enum HarnessRole {
     ConflictResolution,
     #[serde(rename = "ask")]
     WorkflowAsk,
+    Explain,
     #[serde(rename = "plan")]
     WorkflowPlan,
     #[serde(rename = "implement")]

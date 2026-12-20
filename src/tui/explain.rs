@@ -198,18 +198,6 @@ impl TuiApp {
                     tab.turn_body_bytes,
                     &q.question,
                 );
-                let mut options = opts.harness_options.clone();
-                if tab.harness == InteractiveHarness::Codex {
-                    if let Some((_, resolved)) = q.explain.as_ref().and_then(|e| e.origin.as_ref())
-                    {
-                        options.clone_from(resolved);
-                    }
-                    options.effort = Some(codex_session::codex_session_effort(opts).to_owned());
-                } else if let Some(settings) = &tab.acp_settings {
-                    let (model, effort) = settings.current_model_selection();
-                    options.model = model.or(options.model);
-                    options.effort = effort.or(options.effort);
-                }
                 session = Some(tab.session_id);
                 Some(Source {
                     index: match tab.active_turn_index.or_else(|| {
@@ -226,8 +214,7 @@ impl TuiApp {
                         None => return,
                     },
                     cwd: tab.cwd.clone(),
-                    harness: tab.harness.harness_kind(),
-                    options,
+                    config_root: self.state_dir.clone(),
                     mode: format!("{:?}", opts.preset),
                     prompt: opts
                         .display_prompt
@@ -402,8 +389,7 @@ fn recent(
 struct Source {
     index: u32,
     cwd: Utf8PathBuf,
-    harness: HarnessKind,
-    options: HarnessOptions,
+    config_root: Utf8PathBuf,
     mode: String,
     prompt: String,
 }
@@ -414,7 +400,7 @@ fn workflow(
     identity: &ExplainIdentity,
     assistant: &mut String,
 ) -> Result<Source> {
-    let (cwd, options) = identity.origin.clone().context("missing origin")?;
+    let (cwd, _) = identity.origin.clone().context("missing origin")?;
     let store = ArtifactStore::open(base, q.task_id)?;
     let metadata = store.read_metadata()?;
     let step = metadata.step(&q.step_id).context("missing question step")?;
@@ -455,27 +441,12 @@ fn workflow(
     {
         *assistant = recent(None, &source.events, usize::MAX, &q.question);
     }
-    let harness = if q
-        .question_kind
-        .is_some_and(HarnessQuestionKind::is_acp_question)
-    {
-        step.latest_harness_invocation
-            .as_ref()
-            .map(|invocation| invocation.harness)
-            .or(step.harness)
-            .map(HarnessKind::real_kind)
-            .filter(|harness| harness.is_acp())
-            .unwrap_or(HarnessKind::Antigravity)
-    } else {
-        HarnessKind::Codex
-    };
     Ok(Source {
         index: step.attempts,
         cwd,
-        options,
+        config_root: repo.root,
         mode: q.step_id.clone(),
         prompt: metadata.prompt,
-        harness,
     })
 }
 
@@ -516,8 +487,7 @@ fn prepare(
     let Source {
         index,
         cwd,
-        harness,
-        mut options,
+        config_root,
         mode,
         prompt,
     } = match chat {
@@ -580,15 +550,19 @@ fn prepare(
         None,
         &crate::prompt_catalog::PromptValues::new().with("question_context", context.to_string()),
     )?;
+    let config = crate::harness_config::load_validated_forgra_config(&config_root)?;
+    let (catalog, _) = crate::harness_catalog::load_tui_model_catalog(&config_root);
+    let profile = effective_profile_for_role(&config, &catalog, HarnessRole::Explain);
+    let harness = profile.harness;
+    let mut options = profile.harness_options();
     if defaults {
         options.model = None;
         options.effort = None;
     }
     options.force_codex_read_only_without_full_access();
     options.approval_policy = None;
-    let config = crate::harness_config::load_validated_forgra_config(base)?;
     let env =
-        crate::project_environment::resolve_project_environment(base, &config.project_environment)
+        crate::project_environment::resolve_project_environment(&cwd, &config.project_environment)
             .environment;
     let owner = if harness == HarnessKind::Codex {
         Some(
@@ -599,7 +573,7 @@ fn prepare(
         None
     };
     let mut workspace = HarnessExecutionWorkspace::new(owner, None, env);
-    workspace.catalog_root = Some(base.to_owned());
+    workspace.catalog_root = Some(config_root);
     workspace.explanation = true;
     workspace.provider_defaults = defaults;
     let mut execution = HarnessExecution::new(
@@ -611,7 +585,7 @@ fn prepare(
     Ok((
         HarnessRequest {
             harness,
-            harness_role: None,
+            harness_role: Some(HarnessRole::Explain),
             step_id: "tui_question_explain".into(),
             skill: None,
             skill_source: None,
@@ -1222,10 +1196,9 @@ mod tests {
             let source = Source {
                 index: 1,
                 cwd: base.into(),
-                harness: HarnessKind::Codex,
+                config_root: base.into(),
                 mode: "chat".into(),
                 prompt: "user".into(),
-                options: HarnessOptions::default(),
             };
             let (request, labels, _) = prepare(
                 base,
@@ -1242,10 +1215,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_one_attempt_is_isolated_for_both_providers() {
+    async fn explain_one_attempt_is_isolated_across_providers() {
         let dir = tempfile::tempdir().unwrap();
         let base = Utf8Path::from_path(dir.path()).unwrap();
-        for harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
+        for &harness in HarnessKind::REAL_HARNESSES {
+            crate::harness_config::update_role_profile(base, HarnessRole::WorkflowAsk, |p| {
+                p.harness = harness;
+                p.model = Some(
+                    match harness {
+                        HarnessKind::Codex => "gpt-6.3-astra",
+                        HarnessKind::OpenCode => "opencode-go/deepseek-v4.1-flash",
+                        _ => "gemini-3.1-pro-high",
+                    }
+                    .into(),
+                );
+                p.effort = Some("high".into());
+                p.approval_policy = Some(ApprovalPolicy::FullAccess);
+            })
+            .unwrap();
             let success = || {
                 FakeAction::json(
                     json!({"overview":"Storage","options":[{"label":"SQL","explanation":"Tables"},{"label":"Other","explanation":"Specify another store"}]}),
@@ -1282,19 +1269,9 @@ mod tests {
                 let source = Source {
                     index: 1,
                     cwd: base.into(),
-                    harness,
+                    config_root: base.into(),
                     mode: "Plan".into(),
                     prompt: "user".into(),
-                    options: HarnessOptions {
-                        model: Some(if harness == HarnessKind::Codex {
-                            "gpt-6.3-astra".into()
-                        } else {
-                            "gemini-3.1-pro-high".into()
-                        }),
-                        effort: Some("high".into()),
-                        approval_policy: Some(ApprovalPolicy::FullAccess),
-                        ..Default::default()
-                    },
                 };
                 let prepared = prepare(
                     base,
@@ -1306,6 +1283,8 @@ mod tests {
                 )
                 .unwrap();
                 let request = &prepared.0;
+                assert_eq!(request.harness, harness);
+                assert_eq!(request.harness_role, Some(HarnessRole::Explain));
                 assert_eq!(request.execution.workspace.provider_defaults, attempt == 4);
                 assert_eq!(request.options.model.is_none(), attempt == 4);
                 assert_eq!(request.options.effort.is_none(), attempt == 4);
@@ -1360,7 +1339,7 @@ mod tests {
                     panic!("expected successful explanation");
                 };
                 assert!(text.starts_with("Storage"));
-                if attempt != 4 {
+                if attempt != 4 && harness != HarnessKind::OpenCode {
                     let expected = task_cost::explanation_cost(
                         &records[before],
                         task_cost::PricingPeriod::current(),
@@ -1625,6 +1604,28 @@ mod tests {
             let result = workflow(&root, &q, &identity, &mut String::new());
             if cwd == &worktree {
                 assert_eq!(result.unwrap().cwd, worktree);
+                for &provider in HarnessKind::REAL_HARNESSES {
+                    crate::harness_config::update_role_profile(
+                        &root,
+                        HarnessRole::Explain,
+                        |profile| {
+                            profile.harness = provider;
+                        },
+                    )
+                    .unwrap();
+                    let (request, _, _) = prepare(
+                        &root,
+                        q.clone(),
+                        None,
+                        String::new(),
+                        false,
+                        CancellationToken::new(),
+                    )
+                    .unwrap();
+                    assert_eq!(request.harness, provider);
+                    assert_eq!(request.cwd, worktree);
+                    assert_eq!(request.permission, PermissionPosture::ReadOnly);
+                }
                 value["explain"] = json!(ExplainIdentity::new(false));
                 crate::artifacts::write_json(&path, &value).unwrap();
                 assert!(workflow(&root, &q, &identity, &mut String::new()).is_err());

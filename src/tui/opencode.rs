@@ -332,7 +332,6 @@ pub(super) enum AskAction {
     Audit(String),
     Batch(Box<ForEachResolvedBatch>),
     AuditBatch(Box<AuditCodebaseBatch>),
-    Why(crate::diagnostic::Origin),
     Workflow {
         input: Box<WorkflowInput>,
         tab_id: Option<u64>,
@@ -492,10 +491,10 @@ impl View {
             Self::AskTrust(t) => {
                 let block = Block::default()
                     .borders(Borders::ALL)
-                    .title("OpenCode Full Access · Ask, Why and Continue");
+                    .title("OpenCode Full Access · Ask and Continue");
                 let inner = block.inner(area);
                 let body = Text::from(format!(
-                    "{}  Cancel\n{}  Trust Full Access\n\nContinue runs in the actual checkout, including Plan replies.\nShell commands can modify files despite the forgra-readonly agent.\nAsk and Why run in isolated worktrees.\n\nAsk profile {} · configured agent {}\n{}",
+                    "{}  Cancel\n{}  Trust Full Access\n\nContinue runs in the actual checkout, including Plan replies.\nShell commands can modify files despite the forgra-readonly agent.\nAsk runs in an isolated worktree.\n\nAsk profile {} · configured agent {}\n{}",
                     if t.confirm { " " } else { "›" },
                     if t.confirm { "›" } else { " " },
                     t.scope.profile,
@@ -571,12 +570,6 @@ impl View {
     }
 }
 impl TuiApp {
-    pub(super) fn why_trust_pending(&self) -> bool {
-        // Keep the source failure queued underneath its own trust prompt.
-        matches!(&self.opencode_view, Some(View::AskTrust(t))
-            if matches!(t.action, AskAction::Why(origin) if self.popup_why() == Some(origin)))
-    }
-
     pub(super) fn refresh_ask_trust(&mut self) {
         self.invalidate_pending_project_refresh();
         self.opencode_ask_trusted =
@@ -687,6 +680,9 @@ impl TuiApp {
         });
     }
     pub(super) fn pick_agent(&mut self, role: Option<HarnessRole>) {
+        if role == Some(HarnessRole::Explain) {
+            return;
+        }
         if role.is_some_and(|r| {
             self.effective_role_profile(r).harness.real_kind() != HarnessKind::OpenCode
         }) {
@@ -890,7 +886,7 @@ impl TuiApp {
                     }
                     self.refresh_ask_trust();
                     self.status_message =
-                        Some("Trusted OpenCode Full Access for Ask, Why and Continue".into());
+                        Some("Trusted OpenCode Full Access for Ask and Continue".into());
                     match action {
                         AskAction::Manage => {}
                         AskAction::Backlog(id) => self.queue_backlog_item_by_id(id, tx),
@@ -899,12 +895,6 @@ impl TuiApp {
                         AskAction::Batch(batch) => self.start_for_each_batch(*batch, Some(tx))?,
                         AskAction::AuditBatch(batch) => {
                             self.start_audit_codebase_batch(*batch, Some(tx))?
-                        }
-                        AskAction::Why(origin) => {
-                            if self.launch_why(Some(origin), tx) && self.popup_why() == Some(origin)
-                            {
-                                self.dismiss_step_failure_dialog();
-                            }
                         }
                         AskAction::Workflow {
                             input,

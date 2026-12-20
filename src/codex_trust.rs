@@ -369,7 +369,9 @@ fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodex
     }
 
     for (role, profile_name) in &config.roles {
-        if let Some(profile) = profiles.get_mut(profile_name) {
+        if *role != HarnessRole::Explain
+            && let Some(profile) = profiles.get_mut(profile_name)
+        {
             profile.roles.push(*role);
         }
     }

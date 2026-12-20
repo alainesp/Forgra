@@ -2976,8 +2976,7 @@ fn trust_onboarding_profiles(
     config: &ForgraConfig,
     sync: impl Fn(&str) -> Result<bool>,
 ) -> Result<()> {
-    let profile_names = HARNESS_ROLE_INFOS
-        .iter()
+    let profile_names = crate::harness_config::onboarding_roles()
         .map(|info| profile_name_for_role_or_default(config, info.role))
         .collect::<BTreeSet<_>>();
     for profile_name in profile_names {

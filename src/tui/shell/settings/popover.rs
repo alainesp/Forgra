@@ -54,7 +54,7 @@ impl TuiApp {
                 let profile = self.effective_role_profile(self.selected_settings_role());
                 let entries = self.harness_picker_entries(profile.harness);
                 let full = profile.approval_policy == Some(ApprovalPolicy::FullAccess);
-                let labels = entries
+                let mut labels = entries
                     .iter()
                     .map(|harness| {
                         let name = harness.display_name();
@@ -65,6 +65,9 @@ impl TuiApp {
                         }
                     })
                     .collect::<Vec<_>>();
+                if self.selected_settings_role() == HarnessRole::Explain {
+                    labels.push("Follow Ask".into());
+                }
                 let title = if full && entries.contains(&HarnessKind::OpenCode) {
                     "Harness · OpenCode trusts repository config and plugins"
                 } else {
@@ -354,6 +357,11 @@ impl TuiApp {
                     .iter()
                     .position(|harness| *harness == profile.harness)
                     .unwrap_or(0);
+                let selected = if self.follows_ask(role) {
+                    entries.len()
+                } else {
+                    selected
+                };
                 Some(SettingsPopover::Harness { selected })
             }
             SettingsColumn::Model => {
@@ -386,6 +394,7 @@ impl TuiApp {
                     Some(SettingsPopover::Speed { selected })
                 }
             }
+            SettingsColumn::Approval if role == HarnessRole::Explain => None,
             SettingsColumn::Approval => {
                 let selected = settings_approval_entries()
                     .iter()

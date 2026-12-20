@@ -6,6 +6,7 @@ fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
 }
 
 struct ChatHost<'a> {
+    ask_role: HarnessRole,
     compact: bool,
     fallback: Option<Uuid>,
     context: CodexSessionTurnContext<'a>,
@@ -32,7 +33,7 @@ impl Host for ChatHost<'_> {
     }
     fn role(&self) -> Option<HarnessRole> {
         if self.context.ask.is_some() {
-            return Some(HarnessRole::WorkflowAsk);
+            return Some(self.ask_role);
         }
         Some(composer::interactive_preset_role(
             self.context.options.preset,
@@ -221,6 +222,7 @@ pub(super) async fn run_acp_chat(
         .as_ref()
         .map(|registration| registration.handle.clone());
     let mut host = ChatHost {
+        ask_role: launch.ask_role,
         compact: launch.options.compact,
         fallback: launch.fallback,
         context,

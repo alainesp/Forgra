@@ -35,7 +35,14 @@ impl TuiApp {
         effective_profile_for_role(&self.forgra_config, &self.model_catalog, role)
     }
 
+    pub(super) fn follows_ask(&self, role: HarnessRole) -> bool {
+        role == HarnessRole::Explain && !self.forgra_config.roles.contains_key(&role)
+    }
+
     pub(super) fn settings_edit_profile(&self, role: HarnessRole) -> HarnessProfile {
+        if self.follows_ask(role) {
+            return self.effective_role_profile(role);
+        }
         profile_for_role_or_default(&self.forgra_config, role)
     }
 
@@ -101,6 +108,9 @@ impl TuiApp {
                         anyhow::bail!(
                             "Saved profile changed or is still shared. Reselect the provider."
                         );
+                    }
+                    if role == HarnessRole::Explain {
+                        return Ok(());
                     }
                     let full = saved.approval_policy == Some(ApprovalPolicy::FullAccess);
                     let codex = full && saved.harness == HarnessKind::Codex;

@@ -302,7 +302,7 @@ impl TuiApp {
                 let role = self.selected_settings_role();
                 let profile = self.effective_role_profile(role);
                 let entries = self.harness_picker_entries(profile.harness);
-                let count = entries.len();
+                let count = entries.len() + usize::from(role == HarnessRole::Explain);
                 match key.code {
                     KeyCode::Esc => self.settings.rendered_full_access = None,
                     KeyCode::Down | KeyCode::Tab => {
@@ -316,6 +316,18 @@ impl TuiApp {
                     KeyCode::Enter => {
                         if !self.ensure_workspace_owner("update settings profile") {
                             self.settings.popover = Some(SettingsPopover::Harness { selected });
+                            return;
+                        }
+                        if role == HarnessRole::Explain && selected == entries.len() {
+                            match crate::harness_config::follow_ask(&self.state_dir) {
+                                Ok(()) => {
+                                    self.invalidate_pending_project_refresh();
+                                    (self.forgra_config, self.error_message) =
+                                        load_forgra_config(&self.state_dir);
+                                    self.status_message = Some("Explain follows Ask".into());
+                                }
+                                Err(error) => self.error_message = Some(format!("{error:#}")),
+                            }
                             return;
                         }
                         if let Some(harness) = entries.get(selected).copied() {
@@ -344,7 +356,9 @@ impl TuiApp {
                                 profile.codex_sandbox = None;
                                 profile.codex_service_tier = None;
                             }
-                            if harness == HarnessKind::OpenCode {
+                            if harness == HarnessKind::OpenCode
+                                && (harness_changed || role != HarnessRole::Explain)
+                            {
                                 self.forgra_config
                                     .opencode_selection(role, &profile)
                                     .apply(&mut profile);
@@ -425,7 +439,7 @@ impl TuiApp {
                         );
                         if let Some(speed) = self.model_catalog.speed_downgrade(
                             resolved.model.as_deref(),
-                            resolved.codex_service_tier.unwrap_or_default(),
+                            profile.codex_service_tier.unwrap_or_default(),
                         ) {
                             profile.codex_service_tier = Some(speed);
                         }
@@ -493,7 +507,10 @@ impl TuiApp {
                             .unwrap_or(value);
                         let mut profile = self.settings_edit_profile(role);
                         let harness = profile.harness;
-                        if harness == HarnessKind::OpenCode && profile.model.is_none() {
+                        if harness == HarnessKind::OpenCode
+                            && profile.model.is_none()
+                            && role != HarnessRole::Explain
+                        {
                             crate::harness_config::OpenCodeSelection::defaults(role)
                                 .apply(&mut profile);
                         }
@@ -541,6 +558,9 @@ impl TuiApp {
                 }
             }
             SettingsPopover::Approval { mut selected } => {
+                if self.selected_settings_role() == HarnessRole::Explain {
+                    return;
+                }
                 let entries = settings_approval_entries();
                 match key.code {
                     KeyCode::Esc => {}

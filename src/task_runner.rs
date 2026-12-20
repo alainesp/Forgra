@@ -425,6 +425,9 @@ fn role_for_rating(
     rating: Option<crate::artifacts::Difficulty>,
 ) -> Option<HarnessRole> {
     use crate::artifacts::Difficulty;
+    if options.uses_explain() && step.harness_role == Some(HarnessRole::WorkflowAsk) {
+        return Some(HarnessRole::Explain);
+    }
     if meta.workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
         return step.harness_role;
     }
@@ -470,6 +473,9 @@ pub(crate) fn possible_step_profiles(
             resolved_step_harness_profile(step, role, options, config, catalog),
         )
     };
+    if options.uses_explain() {
+        return vec![resolve(Some(HarnessRole::Explain))];
+    }
     match automatic_roles(step, options) {
         Some(roles) => candidate_roles(roles, task)
             .map(|role| resolve(Some(role)))
@@ -507,6 +513,15 @@ fn explained_profile(
     catalog: &HarnessCatalog,
 ) -> (HarnessProfile, crate::artifacts::ModelSelection) {
     use crate::harness_adapters::ApprovalPolicy;
+
+    if run_options.uses_explain() || profile_role == Some(HarnessRole::Explain) {
+        let role = Some(HarnessRole::Explain);
+        let base = crate::harness_config::profile_for_role_or_default(config, HarnessRole::Explain);
+        let mut profile = effective_profile_from_base(catalog, role, base.clone());
+        profile.approval_policy = Some(ApprovalPolicy::Auto);
+        let selection = explain_base(&step.id, role, &TaskOptions::default(), &base, &profile);
+        return (profile, selection);
+    }
 
     let difficulty_step = matches!(
         step.harness_role,
@@ -611,7 +626,8 @@ fn explained_profile(
     {
         use crate::harness_adapters::CodexSandboxMode;
         profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
-        if !opencode_ask && profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
+        if run_options.diagnostic.is_some() {
+            profile.opencode_agent = None;
             profile.approval_policy = Some(ApprovalPolicy::Auto);
         }
     }
@@ -753,6 +769,9 @@ fn resolved_role_profile(
 }
 
 fn resolved_step_skill(step: &Step, run_options: &TaskOptions) -> Option<String> {
+    if run_options.uses_explain() {
+        return None;
+    }
     let mut skill = step.skill.clone();
     if let Some(explicit) = run_options.harness_override_for_step(&step.id)
         && let Some(skill_override) = &explicit.skill
@@ -931,6 +950,10 @@ impl GraphExecutionSettings {
             && matches!(metadata.kind, TaskKind::Workflow)
             && crate::opencode_trust::ask::uses_opencode(&options, self.ask_profile.harness);
         for step in graph.steps() {
+            if options.uses_explain() {
+                // Diagnostics never snapshot the Ask role's permission policy.
+                continue;
+            }
             let Some(role) = step.harness_role else {
                 continue;
             };
@@ -2865,6 +2888,10 @@ impl TaskRunner {
             .map(|o| o.review_rework_effort)
             .unwrap_or_default();
         run_options.diagnostic = crate::diagnostic::origin(&metadata);
+        run_options.explain_diagnostic = metadata
+            .runtime_options
+            .as_ref()
+            .is_some_and(TaskOptions::uses_explain);
         if metadata.status == TaskStatus::Blocked {
             return run_outcome_from_base(base, &metadata);
         }
@@ -3067,6 +3094,10 @@ impl TaskRunner {
             .map(|o| o.review_rework_effort)
             .unwrap_or_default();
         run_options.diagnostic = crate::diagnostic::origin(&metadata);
+        run_options.explain_diagnostic = metadata
+            .runtime_options
+            .as_ref()
+            .is_some_and(TaskOptions::uses_explain);
         let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
@@ -17212,6 +17243,83 @@ mod tests {
         assert!(error.is::<std::io::Error>());
         assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
         assert!(!crate::checkout_gate::owns(&root, &metadata).unwrap());
+    }
+
+    #[tokio::test]
+    async fn why_explain_resolves_current_profile_on_resume_and_retry() {
+        let (_temp, root) = temp_git_repo();
+        let mut source = TaskMetadata::new("failed", root.clone(), None, TaskKind::Workflow, 1);
+        source.status = TaskStatus::Failed;
+        ArtifactStore::create(&root, &source).unwrap();
+        let options =
+            TaskOptions::for_diagnostic(crate::diagnostic::Origin::workflow(&source).unwrap());
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "ask".into(),
+            vec![
+                FakeAction::fail("failed".into()),
+                FakeAction::fail("failed again".into()),
+                FakeAction::text("resumed".into()),
+                FakeAction::text("retried".into()),
+            ],
+        )]));
+        let runner = fake_builtin_runner(fake.clone());
+        let configure = |role, model: &str| {
+            crate::harness_config::update_role_profile(&root, role, |p| {
+                p.model = Some(model.into());
+                p.approval_policy = Some(ApprovalPolicy::FullAccess);
+                p.codex_sandbox = Some(CodexSandboxMode::DangerFullAccess);
+            })
+            .unwrap();
+        };
+        configure(HarnessRole::WorkflowAsk, "inherited");
+        let task = runner
+            .start_controlled_with_options(
+                "ask",
+                workflow_input(&root, "Why?"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::WaitingForUser);
+        let id = task.task_id;
+        reject_plan_approval(&root, id, "ask", "try again").unwrap();
+        configure(HarnessRole::Explain, "independent");
+        assert_eq!(
+            runner.resume(&root, id).await.unwrap().status,
+            TaskStatus::Completed
+        );
+        configure(HarnessRole::Explain, "latest");
+        assert_eq!(
+            runner.retry_step(&root, id, "ask").await.unwrap().status,
+            TaskStatus::Completed
+        );
+        let store = ArtifactStore::open(&root, id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        assert!(metadata.runtime_options.as_ref().unwrap().uses_explain());
+        crate::diagnostic::validate_graph(&metadata).unwrap();
+        let calls = fake.requests();
+        assert_eq!(calls.len(), 4);
+        for (call, model) in calls
+            .iter()
+            .zip(["inherited", "inherited", "independent", "latest"])
+        {
+            assert_eq!(call.harness_role, Some(HarnessRole::Explain));
+            assert_eq!(call.options.model.as_deref(), Some(model));
+            assert_eq!(call.options.codex_sandbox, Some(CodexSandboxMode::ReadOnly));
+            assert!(!call.options.full_access_requested());
+            assert!(call.diagnostic);
+        }
+        assert_eq!(
+            store
+                .read_harness_invocations("ask")
+                .unwrap()
+                .last()
+                .unwrap()
+                .role,
+            Some(HarnessRole::Explain)
+        );
     }
 
     #[tokio::test]

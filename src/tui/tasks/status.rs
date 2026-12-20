@@ -318,9 +318,10 @@ mod tests {
     }
 
     fn reported_tokens_segment() -> LiveSegment {
+        // A final zero for OpenCode Go still displays the catalog estimate.
         LiveSegment {
             model: Some("GPT-6 Luna".into()),
-            model_id: Some("opencode-go/gpt-6-luna".into()),
+            model_id: Some("openai/gpt-6-luna".into()),
             input_tokens: Some(10),
             output_tokens: Some(4),
             ..Default::default()

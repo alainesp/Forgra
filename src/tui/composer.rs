@@ -4326,7 +4326,7 @@ impl TuiApp {
                         Ok(()) => {
                             self.refresh_ask_trust();
                             self.status_message =
-                                Some("Revoked OpenCode Ask, Why and Continue Full Access".into())
+                                Some("Revoked OpenCode Ask and Continue Full Access".into())
                         }
                         Err(e) => self.error_message = Some(format!("{e:#}")),
                     },
@@ -8030,7 +8030,7 @@ impl TuiApp {
             return Ok(None);
         }
         let harness_options =
-            self.interactive_harness_options_with(composer, harness, preset, false);
+            self.interactive_harness_options_with(composer, harness, preset, None);
         if harness == InteractiveHarness::OpenCode
             && preset == InteractivePreset::Default
             && harness_options.full_access_requested()
@@ -8500,7 +8500,7 @@ impl TuiApp {
             &self.composer,
             harness,
             preset,
-            self.focused_ask().is_some(),
+            self.focused_ask_role(),
         )
     }
 
@@ -8509,12 +8509,12 @@ impl TuiApp {
         composer: &ComposerState,
         harness: InteractiveHarness,
         preset: InteractivePreset,
-        ask: bool,
+        ask: Option<HarnessRole>,
     ) -> HarnessOptions {
-        if ask {
+        if let Some(role) = ask {
             let mut options = composer.active_target_config().harness_options();
             if harness == InteractiveHarness::Codex && options.codex_service_tier.is_none() {
-                options.codex_service_tier = Some(self.composer_role_speed_for(true, preset));
+                options.codex_service_tier = Some(self.composer_role_speed_for(role));
             }
             restrict_ask(&mut options);
             return options;
@@ -8587,23 +8587,25 @@ impl TuiApp {
         )
     }
 
-    pub(super) fn composer_role_speed(&self) -> CodexServiceTier {
-        self.composer_role_speed_for(
-            self.focused_ask().is_some(),
-            self.composer.interactive_preset,
-        )
+    fn focused_ask_role(&self) -> Option<HarnessRole> {
+        self.focused_chat()
+            .and_then(|tab| tab.ask.map(|_| tab.ask_role))
     }
 
-    pub(super) fn composer_role_speed_for(
-        &self,
-        ask: bool,
-        preset: InteractivePreset,
-    ) -> CodexServiceTier {
-        let role = if ask {
-            HarnessRole::WorkflowAsk
-        } else {
-            interactive_preset_role(preset)
-        };
+    pub(super) fn composer_role_speed(&self) -> CodexServiceTier {
+        let role = self
+            .focused_ask_role()
+            .unwrap_or_else(|| interactive_preset_role(self.composer.interactive_preset));
+        self.composer_role_speed_for(role)
+    }
+
+    pub(super) fn composer_role_speed_for(&self, role: HarnessRole) -> CodexServiceTier {
+        if role == HarnessRole::Explain {
+            return self
+                .effective_role_profile(role)
+                .codex_service_tier
+                .unwrap_or_default();
+        }
         profile_for_role_or_default(&self.forgra_config, role)
             .codex_service_tier
             .unwrap_or_default()

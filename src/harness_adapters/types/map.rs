@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
 use crate::harness_adapters::routing::{AntigravityAdapter, CodexAdapter, OpenCodeAdapter};
-use crate::workflows::types::HarnessKind;
+use crate::workflows::types::{HarnessKind, HarnessRole, PermissionPosture, StepMode};
 
 #[async_trait]
 pub trait HarnessAdapter: Send + Sync {
@@ -36,6 +36,19 @@ impl HarnessAdapterMap {
     }
 
     pub async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+        let workspace = &request.execution.workspace;
+        if request.harness_role == Some(HarnessRole::Explain)
+            || workspace.diagnostic
+            || workspace.explanation
+        {
+            anyhow::ensure!(
+                request.mode == StepMode::ReadOnly
+                    && request.permission == PermissionPosture::ReadOnly
+                    && request.codex_sandbox_mode() == super::CodexSandboxMode::ReadOnly
+                    && request.options.opencode_agent.is_none(),
+                "Explain requires read-only execution without Full Access or a custom agent"
+            );
+        }
         let kind = request.harness;
         let adapter = self
             .adapters
@@ -57,7 +70,7 @@ mod tests {
     use crate::artifacts::StepUsageMetrics;
     use crate::harness_adapters::HarnessOutput;
     use crate::harness_adapters::{HarnessExecution, HarnessOptions};
-    use crate::workflows::types::{PermissionPosture, StepArtifactFormat, StepMode};
+    use crate::workflows::types::StepArtifactFormat;
 
     struct RecordingAdapter {
         label: &'static str,
@@ -108,6 +121,26 @@ mod tests {
             permission: PermissionPosture::ReadOnly,
             options: HarnessOptions::default(),
             execution: HarnessExecution::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_rejects_elevated_requests_before_dispatch() {
+        for &kind in HarnessKind::REAL_HARNESSES {
+            let mut map = HarnessAdapterMap::new();
+            let (calls, adapter) = recording_adapter("explain");
+            map.insert(kind, adapter);
+            let mut req = request(kind);
+            req.harness_role = Some(HarnessRole::Explain);
+            req.options.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+            assert!(map.execute(req.clone()).await.is_err());
+            req.options.approval_policy = None;
+            req.options.opencode_agent = Some("custom".into());
+            assert!(map.execute(req.clone()).await.is_err());
+            req.options.opencode_agent = None;
+            req.permission = PermissionPosture::WorkspaceWrite;
+            assert!(map.execute(req).await.is_err());
+            assert!(calls.lock().unwrap().is_empty());
         }
     }
 

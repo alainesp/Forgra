@@ -9580,9 +9580,6 @@ impl TuiApp {
         if self.protected_user_question_dialog().is_some() {
             return Some(VisibleModalDialog::ProtectedUserQuestion);
         }
-        if self.why_trust_pending() {
-            return None;
-        }
         if self.protected_user_question_key.is_some() {
             self.protected_user_question_key = None;
         }
@@ -9656,9 +9653,6 @@ impl TuiApp {
         let confirmation_visible = self.confirmation_host_visible(dashboard_visible);
         if self.protected_user_question_dialog().is_some() {
             return Some(VisibleModalDialog::ProtectedUserQuestion);
-        }
-        if self.why_trust_pending() {
-            return None;
         }
         if self.visible_step_preview().is_some() {
             return Some(VisibleModalDialog::CompletionResult);

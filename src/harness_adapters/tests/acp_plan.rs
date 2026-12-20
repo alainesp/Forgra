@@ -144,7 +144,12 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
                 continue;
             };
             let q = batch.first;
-            assert_eq!(pending(&store)?.question, q.question);
+            let saved = pending(&store)?;
+            assert_eq!(saved.question, q.question);
+            assert_eq!(saved.explain, q.explain);
+            let origin = q.explain.as_ref().and_then(|e| e.origin.as_ref()).unwrap();
+            assert_ne!(origin.0, target);
+            assert!(origin.0.is_dir());
             let snapshots = live.snapshots();
             let (key, snapshot) = snapshots.first_key_value().unwrap();
             assert_eq!(key.task, store.task_id());

@@ -342,7 +342,7 @@ impl Body {
             w.primary_harness,
             Some(HarnessKind::Antigravity | HarnessKind::OpenCode)
         ) {
-            self.warning("Applying onboarding resets model and effort settings for all 12 roles.");
+            self.warning("Applying onboarding resets model and effort for 12 roles. Customized Explain settings stay unchanged.");
         }
         self.heading("Task & review settings");
         let count = w.active_count();
@@ -440,7 +440,7 @@ impl Body {
         }
         if let Some(primary) = w.primary_harness {
             self.heading("Plan difficulty profiles");
-            for info in HARNESS_ROLE_INFOS {
+            for info in crate::harness_config::onboarding_roles() {
                 let Some(d) = crate::harness_config::role_difficulty(info.role) else {
                     continue;
                 };

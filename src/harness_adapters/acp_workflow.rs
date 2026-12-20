@@ -792,6 +792,18 @@ impl Host for WorkflowHost<'_> {
             }
             anyhow::bail!("explanation cannot request user input");
         }
+        // Do not replay a permission grant from an older diagnostic or offer
+        // an escalation beyond the current read-only inspection policy.
+        if self.request.execution.workspace.diagnostic
+            && dialog.question.kind == HarnessQuestionKind::AcpPermission
+        {
+            return Ok(Some(
+                dialog
+                    .automatic
+                    .clone()
+                    .unwrap_or_else(|| json!({"outcome":{"outcome":"cancelled"}})),
+            ));
+        }
         if self.request.step_id == PLAN_DIFFICULTY_INVOCATION {
             bail!("unexpected question during Plan classification");
         }
@@ -1128,7 +1140,10 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     let mut options = request.options.clone();
     let approval = workflow_approval(&request, prior.as_ref());
     approval.apply(&mut options);
-    if resume && request.harness.real_kind() != HarnessKind::OpenCode {
+    if resume
+        && request.harness.real_kind() != HarnessKind::OpenCode
+        && request.harness_role != Some(crate::workflows::types::HarnessRole::Explain)
+    {
         options.model = None;
         options.effort = None;
     }
@@ -1736,6 +1751,40 @@ mod tests {
             workflow_approval(&request, Some(&resumed.prior.unwrap().lock().unwrap())).effective,
             policy
         );
+    }
+
+    #[tokio::test]
+    async fn why_opencode_declines_shell_escalation_without_a_pause() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let mut request = extraction_request(cwd.clone());
+        request.harness = HarnessKind::OpenCode;
+        request.execution.workspace.diagnostic = true;
+        request.options.approval_policy = Some(ApprovalPolicy::Auto);
+        let mut host = WorkflowHost {
+            request: &request,
+            session: None,
+            prior: None,
+            clarification_sent: false,
+        };
+        for (command, allowed) in [("git status --short", true), ("cargo test", false)] {
+            let dialog = AcpDialog::new_for(
+                crate::acp::provider::Provider::OpenCode,
+                &json!({
+                    "id": 1,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "s",
+                        "toolCall": {"kind":"execute","name":"shell","rawInput":{"command":command}},
+                        "options": [{"kind":"allow_once","optionId":"once","name":"Allow once"}]
+                    }
+                }),
+                &request.options,
+                true,
+                &cwd,
+            ).unwrap().unwrap();
+            let reply = host.immediate_answer(&dialog).unwrap().unwrap();
+            assert_eq!(reply["outcome"]["optionId"] == "once", allowed);
+        }
     }
 
     #[tokio::test]

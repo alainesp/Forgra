@@ -20,8 +20,8 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .min(width.saturating_sub(5))
 }
 
-const FIRST_IMPLEMENT: usize = 4;
-const FIRST_REVIEW: usize = 8;
+const FIRST_IMPLEMENT: usize = 5;
+const FIRST_REVIEW: usize = 9;
 
 fn role_row(index: usize) -> usize {
     index + 2 * usize::from(index >= FIRST_IMPLEMENT) + usize::from(index >= FIRST_REVIEW)
@@ -41,6 +41,9 @@ impl TuiApp {
         role: HarnessRole,
         profile: &HarnessProfile,
     ) -> String {
+        if role == HarnessRole::Explain {
+            return "Read-only".into();
+        }
         let label = settings_approval_label(profile);
         let ignored = match profile.harness.real_kind() {
             HarnessKind::Codex => self
@@ -141,6 +144,7 @@ impl TuiApp {
                 Row::new(vec![
                     Cell::from(match crate::harness_config::role_difficulty(info.role) {
                         Some(d) if chunks[0].width >= 112 => format!("{} ({})", info.id, d.range()),
+                        _ if self.follows_ask(info.role) => "explain (Follow Ask)".into(),
                         _ => info.id.to_owned(),
                     }),
                     settings_cell(
@@ -170,7 +174,9 @@ impl TuiApp {
                                 .map(CodexServiceTier::display_label)
                                 .unwrap_or("Standard")
                                 .to_owned()
-                        } else if profile.harness.real_kind() == HarnessKind::OpenCode {
+                        } else if profile.harness.real_kind() == HarnessKind::OpenCode
+                            && info.role != HarnessRole::Explain
+                        {
                             profile
                                 .opencode_agent
                                 .clone()
@@ -236,9 +242,14 @@ impl TuiApp {
             &catalog_status,
             &footer_fields,
         );
-        lines.push(Line::from(
-            "OpenCode · A agent · F7 copy opencode auth login · F6 Check again",
-        ));
+        let agent_hint = if self.selected_settings_role() == HarnessRole::Explain {
+            ""
+        } else {
+            "A agent · "
+        };
+        lines.push(Line::from(format!(
+            "OpenCode · {agent_hint}F7 copy opencode auth login · F6 Check again"
+        )));
         frame.render_widget(
             Paragraph::new(lines)
                 .block(panel_block("Files & Status", self.palette))

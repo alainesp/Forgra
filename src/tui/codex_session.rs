@@ -58,6 +58,7 @@ pub(super) struct CodexSessionTab {
     pub(super) detached_by_clear: bool,
     pub(super) pending_first_send: Option<Box<PendingFirstSend>>,
     pub(super) ask: Option<AskKey>,
+    pub(super) ask_role: HarnessRole,
     pub(super) ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     pub(super) harness: InteractiveHarness,
     pub(super) project_environment: crate::project_environment::ProjectCommandEnvironment,
@@ -131,6 +132,7 @@ impl CodexSessionTab {
             detached_by_clear: false,
             pending_first_send: None,
             ask: None,
+            ask_role: HarnessRole::WorkflowAsk,
             ask_lock: None,
             harness,
             project_environment,
@@ -1223,6 +1225,16 @@ impl TuiApp {
         } else {
             None
         };
+        // Freeze missing defaults before persisting a queued or recovered reply.
+        if tab.ask_role == HarnessRole::Explain && harness == InteractiveHarness::Codex {
+            let settings = &mut options.harness_options;
+            settings
+                .codex_service_tier
+                .get_or_insert_with(|| self.composer_role_speed_for(tab.ask_role));
+            settings.effort.get_or_insert_with(|| {
+                crate::harness_config::codex_default_effort_for_role(tab.ask_role).to_owned()
+            });
+        }
         key.apply_approval(&self.state_dir, harness, &mut options.harness_options)?;
         options.submitted = Some(false);
         let replay = options.clone();
@@ -3265,6 +3277,7 @@ fn begin_codex_session_turn(
             .unwrap_or_default(),
         fallback: None,
         ask: tab.ask,
+        ask_role: tab.ask_role,
         _ask_lock: tab.ask_lock.clone(),
         harness: tab.harness,
         project_environment: tab.project_environment.clone(),
@@ -3294,6 +3307,7 @@ pub(super) struct CodexSessionTurnLaunch {
     dispatch_claimed: Arc<AtomicBool>,
     fallback: Option<Uuid>,
     ask: Option<AskKey>,
+    ask_role: HarnessRole,
     _ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     harness: InteractiveHarness,
     project_environment: crate::project_environment::ProjectCommandEnvironment,

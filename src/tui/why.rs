@@ -43,8 +43,7 @@ impl TuiApp {
         let result = self.prepare_why(origin, tx);
         self.selected_task_card = selection;
         match result {
-            Ok(None) => false,
-            Ok(Some((id, pending))) => {
+            Ok((id, pending)) => {
                 let status = if pending { "Already pending" } else { "Queued" };
                 self.status_message = Some(format!("{status} Why Ask {id}"));
                 true
@@ -63,7 +62,7 @@ impl TuiApp {
         &mut self,
         origin: Origin,
         tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) -> Result<Option<(Uuid, bool)>> {
+    ) -> Result<(Uuid, bool)> {
         let target = self
             .recent_task(origin.source)
             .ok_or_else(|| anyhow!("Source task unavailable"))?
@@ -72,14 +71,9 @@ impl TuiApp {
             .clone();
         let (m, item) = origin.validate(&self.state_dir, &target)?;
         if let Some(id) = origin.pending(&self.state_dir)? {
-            return Ok(Some((id, true)));
+            return Ok((id, true));
         }
-        let mut options = self.workflow_options("ask");
-        options.diagnostic = Some(origin);
-        if let Some(scope) = self.ask_launch_consent(&target, &options)? {
-            self.confirm_ask_trust(scope, opencode::AskAction::Why(origin));
-            return Ok(None);
-        }
+        let options = TaskOptions::for_diagnostic(origin);
         let snapshot = evidence(&self.state_dir, &m, item.as_ref());
         let body = PromptCatalog::load_from_owner(&self.state_dir)?.render(
             "tui.task.why",
@@ -117,6 +111,6 @@ impl TuiApp {
             &manifest,
             tx,
         )?;
-        Ok(Some((id, false)))
+        Ok((id, false))
     }
 }

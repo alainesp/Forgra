@@ -926,8 +926,7 @@ impl TuiApp {
             .find(|record| record.id == origin.session_id)
             .and_then(|record| record.composer_settings.as_ref()?.1.effort.clone());
         if harness == InteractiveHarness::Codex && target.codex_service_tier.is_none() {
-            target.codex_service_tier =
-                Some(self.composer_role_speed_for(true, origin_composer.interactive_preset));
+            target.codex_service_tier = Some(self.composer_role_speed_for(tab.ask_role));
         }
         let mut context = if include_context {
             match ask_key.implementation_context(
@@ -1086,8 +1085,9 @@ impl TuiApp {
         if harness == InteractiveHarness::Codex {
             target.effort = origin_composer.active_target_config().effort;
             if target.codex_service_tier.is_none() {
-                target.codex_service_tier =
-                    Some(self.composer_role_speed_for(false, origin_composer.interactive_preset));
+                target.codex_service_tier = Some(self.composer_role_speed_for(
+                    composer::interactive_preset_role(origin_composer.interactive_preset),
+                ));
             }
         }
         if foreground {

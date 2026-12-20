@@ -8270,6 +8270,42 @@ fn clearing_model_checks_speed_against_inherited_and_catalog_models() {
 }
 
 #[test]
+fn explain_settings_model_edits_persist_speed_downgrade() {
+    use crate::harness_adapters::CodexServiceTier;
+    use crate::harness_config::{load_validated_forgra_config, profile_for_role};
+
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "roles":{"ask":"ask"},
+            "harness_profiles":{"ask":{"harness":"codex","model":"full","codex_service_tier":"ultrafast"}}
+        }"#,
+    );
+    let mut app = test_app(root.clone());
+    app.model_catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"full","efforts":[],"codex_fast":"supported","codex_ultrafast":"supported"},
+        {"value":"limited","efforts":[],"codex_fast":"supported","codex_ultrafast":"unsupported"}
+    ]}}}))
+    .unwrap();
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(3);
+    for model in ["limited", "full"] {
+        app.settings.popover = Some(SettingsPopover::Model {
+            value: model.into(),
+            selected_entry: None,
+        });
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let saved = load_validated_forgra_config(&root).unwrap();
+        let explain = profile_for_role(&saved, HarnessRole::Explain).unwrap();
+        assert_eq!(explain.model.as_deref(), Some(model));
+        assert_eq!(explain.codex_service_tier, Some(CodexServiceTier::Fast));
+        let ask = profile_for_role(&saved, HarnessRole::WorkflowAsk).unwrap();
+        assert_eq!(ask.codex_service_tier, Some(CodexServiceTier::UltraFast));
+    }
+}
+
+#[test]
 fn settings_speed_picker_gates_fast_persists_standard_and_clears_for_non_codex() {
     let (_temp, root) = temp_root();
     write_forgra_config(
@@ -35940,7 +35976,7 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
     assert!(forgra_config["roles"].get("triage").is_none());
     assert_eq!(forgra_config["roles"]["ask"], "ask");
     assert_eq!(forgra_config["roles"]["plan"], "plan");
-    for info in crate::harness_config::HARNESS_ROLE_INFOS {
+    for info in crate::harness_config::onboarding_roles() {
         let profile_name = info.id;
         assert_eq!(forgra_config["roles"][profile_name], profile_name);
         assert_eq!(
@@ -36042,7 +36078,7 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
     assert!(app.onboarding.is_none(), "{:?}", app.error_message);
     let (config, warning) = crate::harness_config::load_forgra_config(&root);
     assert_eq!(warning, None);
-    for info in crate::harness_config::HARNESS_ROLE_INFOS {
+    for info in crate::harness_config::onboarding_roles() {
         let profile = crate::harness_config::profile_for_role(&config, info.role).unwrap();
         assert_eq!(profile.harness, HarnessKind::OpenCode);
         assert_eq!(
@@ -37039,11 +37075,15 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
         .lines()
         .filter(|line| line.contains("Codex") && line.contains("Full Access"))
         .count();
-    assert_eq!(full_access_rows, settings_roles().len(), "{text}");
+    assert_eq!(full_access_rows, settings_roles().len() - 1, "{text}");
     assert!(!text.contains("(ignored)"), "{text}");
 
     app.settings.selected_column = SettingsColumn::Approval;
     for (row, info) in settings_roles().iter().enumerate() {
+        if info.role == HarnessRole::Explain {
+            assert!(trust["profiles"][info.id].is_null());
+            continue;
+        }
         assert!(
             trust["profiles"][info.id].is_string(),
             "missing profile trust for {}: {trust}",
@@ -42742,13 +42782,75 @@ fn refresh_key_reloads_tui_config() {
 }
 
 #[test]
+fn explain_settings_edit_reset_and_repaint_without_io() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"shared"},"harness_profiles":{"shared":{"harness":"codex","model":"gpt-6.3-astra","effort":"low","approval_policy":"full_access"}}}"#,
+    );
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(3);
+    assert_eq!(app.selected_settings_role(), HarnessRole::Explain);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 180, 50);
+            let row = text
+                .lines()
+                .find(|line| line.contains("Follow Ask"))
+                .unwrap();
+            for label in ["explain", "Codex", "low", "Read-only"] {
+                assert!(row.contains(label), "{row}");
+            }
+            app.settings.selected_column = SettingsColumn::Approval;
+            app.open_settings_popover_for_column();
+            assert!(app.settings.popover.is_none());
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            assert!(app.opencode_view.is_none());
+        }
+    }
+    app.settings.selected_column = SettingsColumn::Harness;
+    app.open_settings_popover_for_column();
+    assert!(render_to_text(&mut app, 180, 50).contains("Follow Ask"));
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for _ in app.harness_picker_entries(HarnessKind::Codex) {
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    }
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    let profile = crate::harness_config::profile_for_role(&saved, HarnessRole::Explain).unwrap();
+    assert_eq!(profile.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(profile.effort.as_deref(), Some("low"));
+    assert_eq!(profile.approval_policy, None);
+    app.open_settings_popover_for_column();
+    for _ in app.harness_picker_entries(HarnessKind::Codex) {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    }
+    app.handle_key(enter, &tx, &logs).unwrap();
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert!(!saved.roles.contains_key(&HarnessRole::Explain));
+    assert_eq!(
+        saved.harness_profiles["shared"].approval_policy,
+        Some(ApprovalPolicy::FullAccess)
+    );
+}
+
+#[test]
 fn settings_table_renders_roles_and_edits_durable_role_profile() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
     app.open_core_tab(MainView::Settings);
 
     let text = render_to_text(&mut app, 120, 24);
-    assert_eq!(settings_roles().len(), 12);
+    assert_eq!(settings_roles().len(), 13);
     assert_eq!(settings_roles()[0].role, HarnessRole::Git);
     assert_eq!(settings_roles()[0].id, "git");
     let rendered_role_rows = text
@@ -42761,7 +42863,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(text.contains("git_conflict_resolution"), "{text}");
     assert!(text.contains("ask"), "{text}");
     assert!(!text.contains("implement_high"), "{text}");
-    app.settings.selection = SettingsSelection::Role(4);
+    app.settings.selection = SettingsSelection::Role(5);
     let scrolled = render_to_text(&mut app, 120, 24);
     assert!(scrolled.contains("implement_xhigh"), "{scrolled}");
     app.settings.selection = SettingsSelection::Role(0);
@@ -55881,6 +55983,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
         "git",
         "git_conflict_resolution",
         "ask",
+        "explain",
         "plan",
         "",
         "Plan difficulty",
@@ -55912,7 +56015,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
         }
     }
 
-    for before in [3, 7] {
+    for before in [4, 8] {
         app.settings.selection = SettingsSelection::Role(before);
         for (key, index) in [(KeyCode::Down, before + 1), (KeyCode::Up, before)] {
             app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &app_tx, &log_tx)
@@ -55951,7 +56054,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Role(11);
+    app.settings.selection = SettingsSelection::Role(12);
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let text = render_to_text(&mut app, 120, 24);
@@ -55959,7 +56062,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
             matches!(
                 kind,
                 MainContentHitKind::SettingsCell {
-                    role_index: 11,
+                    role_index: 12,
                     column: SettingsColumn::Harness
                 }
             )
@@ -71158,6 +71261,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         detached_by_clear: false,
         pending_first_send: None,
         ask: None,
+        ask_role: HarnessRole::WorkflowAsk,
         ask_lock: None,
         harness: InteractiveHarness::Codex,
         project_environment: Default::default(),

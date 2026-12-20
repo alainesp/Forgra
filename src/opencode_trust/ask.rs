@@ -29,6 +29,9 @@ pub(crate) struct Scope {
 }
 
 pub(crate) fn saved_full_access(options: &TaskOptions) -> bool {
+    if options.diagnostic.is_some() {
+        return false;
+    }
     options
         .harness_override_for_step("ask")
         .and_then(|step| step.approval_policy)
@@ -57,6 +60,9 @@ impl Scope {
     }
 
     pub fn for_launch(target: &Utf8Path, options: &TaskOptions) -> Result<Option<Self>> {
+        if options.diagnostic.is_some() {
+            return Ok(None);
+        }
         let repo = crate::git::GitRepo::require(target)?;
         let config = load_validated_forgra_config(&repo.root)?;
         let profile = options
@@ -88,7 +94,7 @@ impl Scope {
         let roles: Vec<_> = config
             .roles
             .iter()
-            .filter(|(_, name)| **name == profile)
+            .filter(|(role, name)| **role != HarnessRole::Explain && **name == profile)
             .collect();
         let path = trust_path(&repo.root, HarnessKind::OpenCode)?;
         let legacy = full_access_profiles(config)
@@ -306,6 +312,37 @@ mod tests {
             assert!(current.set(true).is_err());
             assert!(revoke_existing(&root).is_err());
             assert_eq!(fs::read_to_string(&current.path)?, invalid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_ask_revocation_survives_shared_explain_edits_and_reset() -> Result<()> {
+        for follow_ask in [false, true] {
+            let (_temp, root) = temp_git_repo();
+            write_json(
+                crate::harness_config::config_path(&root),
+                &serde_json::json!({
+                    "roles": {"ask": "shared", "explain": "shared"},
+                    "harness_profiles": {"shared": {
+                        "harness": "opencode", "approval_policy": "full_access"
+                    }}
+                }),
+            )?;
+            trust_opencode_config(&root, &load_validated_forgra_config(&root)?)?;
+            require(&root, false)?;
+            let scope = Scope::load(&root)?;
+            scope.set(false)?;
+            if follow_ask {
+                crate::harness_config::follow_ask(&root)?;
+            } else {
+                update_role_profile(&root, HarnessRole::Explain, |p| {
+                    p.model = Some("opencode/alt".into());
+                })?;
+            }
+            assert!(require(&root, false).is_err());
+            scope.set(true)?;
+            require(&root, true)?;
         }
         Ok(())
     }

@@ -4179,8 +4179,32 @@ impl QueueExecutor {
 
         let allowlist = paths.iter().cloned().collect::<BTreeSet<_>>();
         self.set_phase(item, QueuePhase::Staging)?;
-        self.require_selected_staged_paths(item, &repo, &allowlist, false)?;
-        self.stage_paths_with_index_lock_retries(item, &repo, &paths)?;
+        let staged = self.require_selected_staged_paths(item, &repo, &allowlist, false)?;
+        let mut to_stage = paths.clone();
+        if !staged.is_empty() {
+            // Git add rejects paths already removed from the index and worktree.
+            // Keep them in the allowlist, including the old side of a rename.
+            let removed = run_git_at(
+                &repo.root,
+                [
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--diff-filter=D",
+                    "--name-only",
+                    "-z",
+                ],
+            )?;
+            let removed: BTreeSet<_> = removed.split_terminator('\0').collect();
+            to_stage.retain(|path| {
+                !removed.contains(path.as_str())
+                    || !fs::symlink_metadata(repo.root.join(path))
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            });
+        }
+        if !to_stage.is_empty() {
+            self.stage_paths_with_index_lock_retries(item, &repo, &to_stage)?;
+        }
         self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let config = load_validated_forgra_config(&repo.root)?;
         self.run_queue_tests(item, &repo, &config).await?;
@@ -10171,6 +10195,47 @@ mod tests {
         .unwrap();
         assert!(changed.contains("README.md"), "{changed}");
         assert!(changed.contains("README-renamed.md"), "{changed}");
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn selected_paths_commit_handles_staged_removals_and_rename_edits() {
+        for rename in [false, true] {
+            let (_temp, root) = temp_git_repo();
+            let mut paths = vec!["README.md".to_owned()];
+            if rename {
+                run_git_at(&root, ["mv", "README.md", "new.md"]).unwrap();
+                fs::write(root.join("new.md"), "whole file\n").unwrap();
+                paths.push("new.md".to_owned());
+            } else {
+                run_git_at(&root, ["rm", "README.md"]).unwrap();
+            }
+            enqueue_selected_paths_commit(&root, paths).unwrap();
+            let report = QueueExecutor::new(
+                root.clone(),
+                selected_path_commit_adapters("Remove original readme"),
+            )
+            .drain()
+            .await
+            .unwrap();
+            assert!(report.blocked.is_none(), "{report:?}");
+            assert!(
+                run_git_at(&root, ["status", "--porcelain"])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                run_git_at(&root, ["ls-tree", "HEAD", "README.md"])
+                    .unwrap()
+                    .is_empty()
+            );
+            if rename {
+                assert_eq!(
+                    run_git_at(&root, ["show", "HEAD:new.md"]).unwrap(),
+                    "whole file\n"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

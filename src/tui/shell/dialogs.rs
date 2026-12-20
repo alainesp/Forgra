@@ -10185,6 +10185,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn clear_transient_overlays(&mut self) {
+        self.git_view.menu = None;
         self.progress_dialog = None;
         self.command_palette = None;
         self.review_picker = None;

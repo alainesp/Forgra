@@ -16,13 +16,38 @@ pub(in crate::tui) fn parse_git_status_porcelain_z(output: &[u8]) -> GitStatusSn
     {
         if let Some(branch) = field.strip_prefix(b"## ") {
             snapshot.branch = parse_git_branch(&String::from_utf8_lossy(branch));
-            continue;
+            break;
         }
     }
     for entry in crate::git::parse_git_status_porcelain_z(output) {
         push_git_status_entry(&mut snapshot.groups, &entry);
     }
+    snapshot.groups.parent_depths = distinguishing_parents(&snapshot.groups);
     snapshot
+}
+
+// Sort a separate index from the basename outward. Only adjacent names can
+// have the longest shared suffix. Keep the group vectors in Git order.
+fn distinguishing_parents(groups: &GitStatusGroups) -> BTreeMap<String, usize> {
+    let mut paths: Vec<_> = groups.changes.keys().collect();
+    fn parts(path: &str) -> impl Iterator<Item = &str> {
+        path.trim_end_matches('/').rsplit('/')
+    }
+    paths.sort_unstable_by(|a, b| parts(a).cmp(parts(b)));
+    let mut depths = BTreeMap::new();
+    for pair in paths.windows(2) {
+        let shared = parts(pair[0])
+            .zip(parts(pair[1]))
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared > 0 {
+            for &path in pair {
+                let depth = depths.entry(path.clone()).or_insert(0);
+                *depth = shared.max(*depth);
+            }
+        }
+    }
+    depths
 }
 
 fn push_git_status_entry(groups: &mut GitStatusGroups, entry: &crate::git::GitStatusEntry) {
@@ -40,29 +65,20 @@ fn push_git_status_entry(groups: &mut GitStatusGroups, entry: &crate::git::GitSt
 
     if index == '?' && worktree == '?' {
         groups
+            .changes
+            .entry(path.clone())
+            .or_insert([index, worktree]);
+        groups
             .untracked
             .push(git_change_entry(GitFileStatus::Untracked, path, old_path));
         return;
     }
+    groups.changes.insert(path.clone(), [index, worktree]);
     if is_conflict_status(index, worktree) {
         groups
             .conflicts
             .push(git_change_entry(GitFileStatus::Conflict, path, old_path));
         return;
-    }
-    if index == 'R' || worktree == 'R' {
-        groups.renamed.push(git_change_entry(
-            GitFileStatus::Renamed,
-            path.clone(),
-            old_path.clone(),
-        ));
-    }
-    if index == 'D' || worktree == 'D' {
-        groups.deleted.push(git_change_entry(
-            GitFileStatus::Deleted,
-            path.clone(),
-            old_path.clone(),
-        ));
     }
     if is_changed_status(index) {
         groups.staged.push(git_change_entry(
@@ -90,7 +106,7 @@ fn git_change_entry(
 }
 
 fn load_git_stashes(base: &Utf8Path) -> Result<Vec<GitStashEntry>> {
-    let output = run_tui_git_at(base, ["stash", "list", "--format=%gd%x1f%gs"])?;
+    let output = run_tui_git_at(base, ["stash", "list", "--format=%H%x1f%gd%x1f%gs"])?;
     Ok(parse_git_stash_list(&output))
 }
 
@@ -98,9 +114,11 @@ pub(in crate::tui) fn parse_git_stash_list(output: &str) -> Vec<GitStashEntry> {
     output
         .lines()
         .filter_map(|line| {
-            let (reference, subject) = line.split_once('\x1f')?;
+            let (oid, rest) = line.split_once('\x1f')?;
+            let (reference, subject) = rest.split_once('\x1f')?;
             let index = parse_stash_index(reference)?;
             Some(GitStashEntry {
+                oid: oid.to_owned(),
                 reference: reference.to_owned(),
                 index,
                 subject: subject.trim().to_owned(),
@@ -168,21 +186,18 @@ pub(in crate::tui) fn git_status_paths(
     snapshot: &GitStatusSnapshot,
 ) -> Vec<(String, GitFileStatus)> {
     let mut paths = Vec::new();
-    for (_, entries, status) in snapshot.groups.groups() {
-        push_status_paths(&mut paths, entries, status);
-    }
-    paths
-}
-
-pub(in crate::tui) fn push_status_paths(
-    paths: &mut Vec<(String, GitFileStatus)>,
-    entries: &[GitChangeEntry],
-    status: GitFileStatus,
-) {
-    for entry in entries {
-        paths.push((entry.path.replace('\\', "/"), status));
-        if let Some(old_path) = &entry.old_path {
-            paths.push((old_path.replace('\\', "/"), status));
+    for (status, entries) in snapshot.groups.groups() {
+        for entry in entries {
+            let decoration = match snapshot.groups.change(entry).0 {
+                'R' => GitFileStatus::Renamed,
+                'D' => GitFileStatus::Deleted,
+                _ => status,
+            };
+            paths.push((entry.path.replace('\\', "/"), decoration));
+            if let Some(old_path) = &entry.old_path {
+                paths.push((old_path.replace('\\', "/"), decoration));
+            }
         }
     }
+    paths
 }

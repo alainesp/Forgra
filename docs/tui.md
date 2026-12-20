@@ -660,7 +660,44 @@ Explorer uses the indexed row and its project-relative path. Directory name and 
 
 **Updating the [compiled catalog](../src/tui/explorer/icons/catalog.rs).** The MIT notice in the source covers 499 extension and 222 filename entries from [nvim-web-devicons at a4ae0b8](https://github.com/nvim-tree/nvim-web-devicons/tree/a4ae0b8c865d28e45eb364168ec0548cc54ab82b). To refresh it, compare `icons_by_file_extension.lua` and `icons_by_filename.lua` under both `lua/nvim-web-devicons/default/` and `light/` at the new revision. Join by exact key, retain Forgra additions and Unicode labels, and sort by ASCII lowercase key then original spelling. Keep language colors for test and story icons. Check every glyph against [glyphnames.json for 3.3](https://github.com/ryanoasis/nerd-fonts/blob/v3.3.0/glyphnames.json). CSS uses CSS3 (U+E749) and WGSL uses GLSL (U+E855). Update the pin, license, counts and tests, then run `cargo nextest run --features tui-harness-tests --lib explorer` and `cargo test-tui`.
 
-**Git History.** Press `Ctrl+G` to focus Git. Use `Tab` or `Shift+Tab` to switch between Git status and History. Each section remembers its selection. Drag the History title border to resize the split. When the terminal is too short for both sections, only status is available. `Esc` returns to the main pane and `Ctrl+Tab` switches tabs.
+### Git status and History
+
+Press `Ctrl+G` to focus Git. Use `Tab` or `Shift+Tab` to switch between Git status and History. Each section remembers its selection. Drag the History title border to resize the split. When the terminal is too short for both sections, only status is available. `Esc` returns to the main pane and `Ctrl+Tab` switches tabs.
+
+The Git status header pins the branch, unique changed-path count and **Commit** menu above the list. The workspace footer counts the same paths and shows `clean`, `1 change` or `N changes`. A clean tree can still have saved stashes.
+
+Nonempty groups appear in order of Conflicts, Staged, Unstaged, Untracked and Stashes. Each heading shows its count. Click the disclosure arrow or press `Enter` on the heading to fold or expand it for this session. Files stay in Git order within each group. A muted directory helps distinguish matching filenames.
+
+| Marker | Change |
+| --- | --- |
+| `M` | Modified |
+| `A` | Added |
+| `R` | Renamed |
+| `D` | Deleted |
+| `C` | Copied |
+| `T` | Type changed |
+| `?` | Untracked |
+| `!` | Conflict |
+| `*` suffix | Partially staged. The file appears on both sides with each side’s change letter and counts once in the header. |
+
+Click once to select a row. Double-click a file or press `Enter` to open its read-only diff. Conflicts offer details only. The bottom bar follows the selection. Click **More** or press `.` for the escaped path, original rename path, change details and available commands. In menus, use the arrow keys and `Enter` or click a command. Scroll with the wheel or `Page Up` and `Page Down`. Press `Esc` or click outside to dismiss. With two usable rows the header hides. With one, use `.` for actions.
+
+Shortcuts for the selected file, group or stash work only in Git status.
+
+| Status shortcut | Effect |
+| --- | --- |
+| `s` | Stage the selection, or unstage a staged selection. After moving a file, selection follows the next file in the source group, then the previous file, then the moved file. |
+| `x` | Unstage staged paths or immediately discard unstaged edits. This never deletes untracked files. |
+| `d` | Delete untracked paths after confirming the listed paths. |
+| `z` | Stash the selected group’s paths. |
+| `a` / `-` | Apply the selected stash with its index or drop it immediately. |
+| `c` | **Queue whole-file commit** for the selected path, including unstaged edits on a partially staged file. |
+
+Group commands affect every member even when folded. **More** lists the affected paths. Staging, unstaging, discarding edits, deleting untracked paths and stash commands act directly on the target. If a refresh fails, **Refresh failed** marks the last good snapshot. Inspection remains available while changes are disabled. Click **Retry** or press `r` in Status to request a background refresh.
+
+**Commit** offers **Generate Commit** (`m`) for staged changes. When conflicts exist, generation uses the index including unmerged paths and excludes unstaged edits and untracked files. Resolve conflicts before committing. With neither staged changes nor conflicts, generation includes all changes, including untracked files. With staged changes, **Amend** (`e`) queues an amendment to the previous commit without changing its message. Both shortcuts work in History too.
+
+Choose **Generate Commit** or press `m` to focus the dashboard composer. A spinner and **Cancel** replace the prompt while generation runs. Click **Cancel** or press `Esc` with the composer focused to stop. Cancellation and failure leave the draft and attachments intact. Success replaces them with an editable `/git commit` command. Review it and press `Enter` to submit it to the queue. You can switch to chats, Ask sessions, or terminals while you wait. Their input stays available, and completion leaves focus where you moved it.
 
 History shows up to 50 commits from HEAD and its configured upstream. An `↑` (`^` in ASCII mode) marks commits reachable from HEAD alone when the upstream resolves. A collapsed subject shows complete branch and tag labels when space allows. Expand one commit to read its full subject, all refs, short hash, file count and changed paths. The letters `A`, `M`, `D` and `R` mean added, modified, deleted and renamed. Select a path to see it in full, including both names for a rename.
 
@@ -672,9 +709,7 @@ History shows up to 50 commits from HEAD and its configured upstream. An `↑` (
 | `Enter` | Toggle a commit, retry a failed file load, or open the selected file’s read-only diff. |
 | Click | Toggle a commit or select a file. Double-click a file to open its diff. |
 
-Git mutation and commit shortcuts work only in **Git status**. Click **Generate Commit** or press `m` there to focus the dashboard composer. A spinner and **Cancel** replace the prompt while generation runs. Click **Cancel** or press `Esc` with the composer focused to stop. Cancellation and failure leave the draft and attachments intact. Success replaces them with an editable `/git commit` command. Review it and press `Enter` to submit it to the queue. You can switch to chats, Ask sessions, or terminals while you wait. Their input stays available, and completion leaves focus where you moved it.
-
-The Git panel groups staged, unstaged, untracked, renamed, deleted, and conflict state. Staging, unstaging, stash operations, and untracked deletion act directly on the current target; destructive untracked deletion uses `d` and requires a confirmation listing affected paths, while `x` never deletes untracked files. Conflicts remain visible but unsupported for diff action. Commit/amend/selected-path operations go through the queue.
+### Git diffs
 
 Diff baselines are context-aware:
 

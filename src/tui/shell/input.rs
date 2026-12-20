@@ -99,6 +99,24 @@ impl TuiApp {
             self.progress_key(key.code);
             return Ok(false);
         }
+        let shortcut_context = if self.active_terminal_tab_is_running() {
+            ShellShortcutContext::RunningTerminal
+        } else {
+            ShellShortcutContext::Normal
+        };
+        if self.git_view.menu.is_some() {
+            if key.kind == KeyEventKind::Press
+                && key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && self.handle_shell_shortcut_key(key, app_tx, shortcut_context)
+            {
+                self.git_view.menu = None;
+            } else {
+                self.handle_git_panel_key(key, app_tx);
+            }
+            return Ok(false);
+        }
         if self.command_palette.is_some() {
             self.handle_command_palette_key(key, app_tx);
             return Ok(false);
@@ -158,11 +176,6 @@ impl TuiApp {
             self.handle_git_diff_tab_key(key);
             return Ok(false);
         }
-        let shortcut_context = if self.active_terminal_tab_is_running() {
-            ShellShortcutContext::RunningTerminal
-        } else {
-            ShellShortcutContext::Normal
-        };
         if self.handle_shell_shortcut_key(key, app_tx, shortcut_context) {
             return Ok(false);
         }
@@ -256,7 +269,7 @@ impl TuiApp {
             self.handle_task_label_editor_paste(text);
             return Ok(());
         }
-        if self.progress_dialog.is_some() {
+        if self.progress_dialog.is_some() || self.git_view.menu.is_some() {
             return Ok(());
         }
         if self.command_palette.is_some() {
@@ -468,6 +481,14 @@ impl TuiApp {
                     FocusPane::Main | FocusPane::Composer => FocusPane::Side,
                 };
             }
+            return true;
+        }
+        if self.focus_pane == FocusPane::Side
+            && self.active_side_panel == SidePanel::Git
+            && !self.git_mutations_allowed()
+            && key.code == KeyCode::Char('r')
+        {
+            self.handle_git_panel_key(key, app_tx);
             return true;
         }
         if normal
@@ -724,6 +745,10 @@ impl TuiApp {
                     log_tx,
                 );
             }
+            return Ok(false);
+        }
+        if self.git_view.menu.is_some() && self.select_visible_modal_dialog().is_none() {
+            self.git_menu_mouse(mouse, app_tx);
             return Ok(false);
         }
         if self.plan_mouse(mouse, app_tx)? {
@@ -1746,8 +1771,7 @@ impl TuiApp {
                         self.move_git_history_selection(delta);
                     } else {
                         self.git_panel_focus = GitPanelFocus::Status;
-                        let count = git_panel_row_count(&self.git_status);
-                        self.git_selected_line = move_index(self.git_selected_line, count, delta);
+                        self.move_git_selection(delta);
                     }
                 }
                 SidePanel::Backlog => self.move_backlog_selection(delta),
@@ -2412,8 +2436,10 @@ impl TuiApp {
         else {
             return;
         };
-        let line_count = git_panel_row_count(&self.git_status);
-        self.git_selected_line = row_hit.index.min(line_count.saturating_sub(1));
+        if !self.git_view.loaded {
+            return;
+        }
+        self.git_selected_line = row_hit.index;
         self.git_panel_focus = GitPanelFocus::Status;
         if self.record_click(ClickTarget::GitRow(self.git_selected_line)) {
             self.activate_selected_git_row();

@@ -167,7 +167,7 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
             .map(|row| path_for_state(&row.path, &app.state_dir)),
         explorer_selected_row: Some(app.explorer.selected),
         git_panel_focus: Some(git_panel_focus_id(app.git_panel_focus).to_owned()),
-        git_selected_line: Some(app.git_selected_line),
+        git_selected_line: app.saved_git_line(),
         git_history_selected_line: Some(app.git_history_selected_line),
         history_selection: app
             .history_restore

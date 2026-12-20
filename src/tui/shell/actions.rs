@@ -196,7 +196,20 @@ impl TuiApp {
             }
             ConfirmAction::ReplaceGlobalDefaults => self.save_global_defaults(true),
             ConfirmAction::DeleteUntrackedPaths { paths } => {
-                self.delete_untracked_paths(paths);
+                if self.git_mutations_allowed()
+                    && paths.iter().all(|path| {
+                        self.git_status
+                            .groups
+                            .untracked
+                            .iter()
+                            .any(|entry| entry.path == *path)
+                    })
+                {
+                    self.delete_untracked_paths(paths);
+                } else {
+                    self.error_message =
+                        Some("Git status changed. Review untracked paths again.".into());
+                }
             }
             ConfirmAction::PruneIdleWorktrees => {
                 self.worktree_prune_confirmation_anchor = None;
@@ -256,7 +269,7 @@ impl TuiApp {
             return;
         }
         let git_base = self.git_base_dir().to_path_buf();
-        let mut args = vec!["clean", "-f", "-d", "--"];
+        let mut args = vec!["--literal-pathspecs", "clean", "-f", "-d", "--"];
         args.extend(paths.iter().map(String::as_str));
         match crate::git::run_git_checked_at(&git_base, &args) {
             Ok(_) => {
@@ -719,6 +732,7 @@ impl TuiApp {
         match result {
             Ok(snapshot) => self.apply_project_refresh_snapshot(snapshot),
             Err(error) => {
+                self.fail_git_status(error.clone());
                 self.project_warning = Some(format!("Project refresh failed: {error}"));
             }
         }
@@ -735,12 +749,10 @@ impl TuiApp {
                 if self.git_status.branch.is_some() && self.git_status.branch != status.branch {
                     self.invalidate_worktree_diffs();
                 }
-                self.git_status = status;
+                self.publish_git_status(status);
             }
             Err(error) => {
-                if self.git_status == GitStatusSnapshot::default() {
-                    self.git_status = GitStatusSnapshot::unavailable(error.clone());
-                }
+                self.fail_git_status(error.clone());
                 warnings.push(format!("Git status refresh failed: {error}"));
             }
         }
@@ -800,14 +812,6 @@ impl TuiApp {
         } else {
             Some(warnings.join("; "))
         };
-        self.clamp_git_refresh_selection();
-    }
-
-    fn clamp_git_refresh_selection(&mut self) {
-        let line_count = git_panel_row_count(&self.git_status);
-        if self.git_selected_line >= line_count {
-            self.git_selected_line = line_count.saturating_sub(1);
-        }
     }
 
     pub(in crate::tui) fn persist_tui_state(&mut self) {

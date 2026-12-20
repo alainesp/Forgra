@@ -20,10 +20,7 @@ fn fixture(root: Utf8PathBuf) -> TuiApp {
     let mut app = test_app(root);
     app.reveal_side_panel(SidePanel::Git);
     app.git_panel_focus = GitPanelFocus::History;
-    app.git_status
-        .groups
-        .unstaged
-        .push(GitChangeEntry::new(GitFileStatus::Unstaged, "tracked.txt"));
+    app.publish_git_status(parse_git_status_porcelain_z(b"## main\0 M tracked.txt\0"));
     let commit = GitHistoryCommit {
         sha: "a".repeat(40),
         short_sha: "aaaaaaa".into(),
@@ -113,8 +110,12 @@ fn git_history_widths_styles_and_hints_without_io() {
                 }));
                 assert_eq!(buffer[(3, first + 1)].fg, palette.text);
                 assert_eq!(buffer[(1, first)].bg, palette.selection_bg);
-                assert_ne!(buffer[(1, 1)].bg, palette.selection_bg);
-                assert_eq!(buffer[(0, 1)].symbol(), if ascii { ">" } else { "▏" });
+                let status_y = row_containing(&buffer, "tracked.txt").unwrap();
+                assert_ne!(buffer[(1, status_y)].bg, palette.selection_bg);
+                assert_eq!(
+                    buffer[(0, status_y)].symbol(),
+                    if ascii { ">" } else { "▏" }
+                );
                 key(&mut app, KeyCode::Right);
                 let buffer = panel(&mut app, width, 49);
                 let text = buffer_to_text(&buffer);
@@ -148,7 +149,7 @@ fn git_history_widths_styles_and_hints_without_io() {
                 }
                 key(&mut app, KeyCode::BackTab);
                 let inactive = panel(&mut app, width, 49);
-                assert_eq!(inactive[(1, 1)].bg, palette.selection_bg);
+                assert_eq!(inactive[(1, status_y)].bg, palette.selection_bg);
                 assert_ne!(inactive[(1, first)].bg, palette.selection_bg);
                 assert!(buffer_to_text(&inactive).contains("Tab History"));
                 key(&mut app, KeyCode::Tab);
@@ -215,7 +216,7 @@ fn git_history_keyboard_diff_and_mutation_guard_cold_and_warm() {
     commit_all(&root, "head");
     fs::write(root.join("tracked.txt"), "dirty").unwrap();
     let (mut app, tx, log) = test_app_with_channels(root);
-    app.git_selected_line = git_panel_row_count(&app.git_status) - 1;
+    app.git_selected_line = app.git_rows().len() - 1;
     let status = app.git_selected_line;
     {
         let _guard = crate::tui::guarded_fs::forbid_io();
@@ -228,7 +229,7 @@ fn git_history_keyboard_diff_and_mutation_guard_cold_and_warm() {
         render_to_buffer(&mut app, 120, 32);
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.git_panel_focus, GitPanelFocus::History);
-        for ch in "csxdza-me".chars() {
+        for ch in "csxdza-".chars() {
             key(&mut app, KeyCode::Char(ch));
             assert!(app.error_message.is_none());
             assert_eq!(app.focus_pane, FocusPane::Side);

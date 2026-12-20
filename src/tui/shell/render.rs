@@ -604,6 +604,10 @@ impl TuiApp {
         }
 
         self.render_progress_dialog(frame, root);
+        if self.git_view.menu.is_some() {
+            self.set_cursor_target(None);
+            self.render_git_menu(frame, root);
+        }
         if self.command_palette.is_some() {
             self.set_cursor_target(None);
             self.render_command_palette(frame, root);
@@ -660,6 +664,7 @@ impl TuiApp {
 
     pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
         self.progress_dialog.is_some()
+            || self.git_view.menu.is_some()
             || self.command_palette.is_some()
             || self.task_label_editor.is_some()
             || self.review_picker.is_some()
@@ -2254,11 +2259,18 @@ impl TuiApp {
             FooterField::GitStatus => {
                 if self.git_status.error.is_some() {
                     Some(("unavailable".to_owned(), FooterTone::Error))
+                } else if !self.git_view.loaded {
+                    Some(("loading".into(), FooterTone::Muted))
+                } else if self.git_view.stale {
+                    Some(("Refresh failed".into(), FooterTone::Error))
                 } else if self.git_status.is_clean() {
                     Some(("clean".to_owned(), FooterTone::Success))
                 } else {
                     Some((
-                        format!("dirty {}", self.git_status.groups.changed_count()),
+                        match self.git_status.groups.changed_count() {
+                            1 => "1 change".into(),
+                            n => format!("{n} changes"),
+                        },
                         FooterTone::Warning,
                     ))
                 }

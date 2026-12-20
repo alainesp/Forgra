@@ -2,6 +2,7 @@ mod antigravity;
 mod antigravity_limits;
 mod ask_chat;
 mod banked_reset;
+mod git_status;
 mod opencode;
 mod opencode_limits;
 mod project_picker;
@@ -40424,28 +40425,21 @@ fn git_porcelain_is_grouped_for_display() {
         [GitChangeEntry::new(GitFileStatus::Untracked, "new.rs")]
     );
     assert_eq!(
-        status.groups.renamed,
-        [GitChangeEntry::renamed(
-            GitFileStatus::Renamed,
-            "new.rs",
-            "old.rs"
-        )]
-    );
-    assert_eq!(
-        status.groups.deleted,
-        [GitChangeEntry::new(GitFileStatus::Deleted, "deleted.rs")]
-    );
-    assert_eq!(
         status.groups.conflicts,
         [GitChangeEntry::new(GitFileStatus::Conflict, "conflict.rs")]
     );
 
-    let lines = git_panel_lines(&status).join("\n");
+    let lines = git_panel_rows(&status)
+        .iter()
+        .map(GitPanelRow::text)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(lines.contains("Staged"));
     assert!(lines.contains("Unstaged"));
     assert!(lines.contains("Untracked"));
-    assert!(lines.contains("Renamed"));
-    assert!(lines.contains("Deleted"));
+    assert!(!lines.contains("Renamed"));
+    assert!(!lines.contains("Deleted"));
+    assert_eq!(status.groups.changed_count(), 5);
     assert!(lines.contains("Conflicts"));
 }
 
@@ -40470,12 +40464,16 @@ fn git_porcelain_z_preserves_special_paths_and_escapes_labels_only() {
             .iter()
             .any(|entry| { entry.path == "literal -> marker.txt" && entry.old_path.is_none() })
     );
-    assert!(status.groups.renamed.iter().any(|entry| {
+    assert!(status.groups.staged.iter().any(|entry| {
         entry.path == "new name with space.txt"
             && entry.old_path.as_deref() == Some("old name with space.txt")
     }));
 
-    let lines = git_panel_lines(&status).join("\n");
+    let lines = git_panel_rows(&status)
+        .iter()
+        .map(GitPanelRow::text)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(lines.contains("file with space.txt"));
     assert!(lines.contains("old name with space.txt -> new name with space.txt"));
     assert!(lines.contains("literal -> marker.txt"));
@@ -40513,12 +40511,12 @@ fn git_panel_rows_include_change_metadata_for_opening() {
     assert!(entries.contains(&GitChangeEntry {
         path: "new.rs".to_owned(),
         old_path: Some("old.rs".to_owned()),
-        status: GitFileStatus::Renamed,
+        status: GitFileStatus::Staged,
     }));
     assert!(entries.contains(&GitChangeEntry {
         path: "deleted.rs".to_owned(),
         old_path: None,
-        status: GitFileStatus::Deleted,
+        status: GitFileStatus::Unstaged,
     }));
     assert!(entries.contains(&GitChangeEntry {
         path: "conflict.rs".to_owned(),
@@ -40532,11 +40530,10 @@ fn git_panel_rows_expose_actions_and_stashes() {
     let mut status = parse_git_status_porcelain_z(
         b"## main\0M  staged.rs\0 M unstaged.rs\0?? new.rs\0UU conflict.rs\0",
     );
-    status.stashes = parse_git_stash_list("stash@{0}\x1fWIP on main: subject\n");
+    status.stashes = parse_git_stash_list("abc\x1fstash@{0}\x1fWIP on main: subject\n");
 
     let rows = git_panel_rows(&status);
-    assert!(rows.iter().any(|row| row.is_branch_toolbar()
-        && row.actions() == [GitPanelAction::GenerateCommit, GitPanelAction::AmendNoEdit,]));
+
     assert!(
         rows.iter()
             .any(|row| row.is_changed_group_header(GitFileStatus::Unstaged)
@@ -40579,158 +40576,27 @@ fn git_panel_rows_expose_actions_and_stashes() {
         matches!(&row.kind, GitPanelRowKind::Stash(stash) if stash.reference == "stash@{0}")
             && row.actions() == [GitPanelAction::ApplyStash, GitPanelAction::DropStash]
     }));
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::StageToggle, IconMode::Ascii),
-        "s"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::Revert, IconMode::Ascii),
-        "x"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::DeleteUntracked, IconMode::Ascii),
-        "d"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::DeleteUntracked, IconMode::Unicode),
-        "⌫"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::DeleteUntracked, IconMode::Nerd),
-        ""
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::Stash, IconMode::Ascii),
-        "z"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::ApplyStash, IconMode::Ascii),
-        "a"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::DropStash, IconMode::Ascii),
-        "-"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::GenerateCommit, IconMode::Ascii),
-        "m"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::AmendNoEdit, IconMode::Ascii),
-        "e"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::AmendNoEdit, IconMode::Unicode),
-        "✓"
-    );
-    assert_eq!(
-        git_panel_action_icon(GitPanelAction::AmendNoEdit, IconMode::Nerd),
-        "✓"
-    );
-}
-
-#[test]
-fn git_panel_action_rows_reserve_right_gutter_outside_hits() {
-    let mut status = parse_git_status_porcelain_z(b"## main\0M  staged.rs\0 M unstaged.rs\0");
-    status.stashes = parse_git_stash_list("stash@{0}\x1fWIP on main: subject\n");
-
-    for row in git_panel_rows(&status)
-        .into_iter()
-        .filter(|row| !row.actions().is_empty())
-    {
-        let rendered = git_panel_row_render(&row, IconMode::Ascii, 24);
-
-        assert!(
-            rendered.display.ends_with(' '),
-            "expected action gutter in {:?}: {:?}",
-            row.kind,
-            rendered.display
-        );
-        assert!(
-            rendered.action_hits.iter().all(|hit| hit.x_end < 23),
-            "expected right gutter outside hits in {:?}: {:?}",
-            row.kind,
-            rendered.action_hits
-        );
-    }
-}
-
-#[test]
-fn git_panel_staged_rows_render_stage_toggle_as_unstage() {
-    let status = parse_git_status_porcelain_z(b"## main\0M  staged.rs\0");
-    let rows = git_panel_rows(&status);
-    let staged_header = rows
-        .iter()
-        .find(|row| row.is_changed_group_header(GitFileStatus::Staged))
-        .unwrap();
-    let staged_file = rows
-        .iter()
-        .find(|row| row.entry().is_some_and(|entry| entry.path == "staged.rs"))
-        .unwrap();
-
-    for (mode, unstage_icon) in [
-        (IconMode::Ascii, "u"),
-        (IconMode::Unicode, "-"),
-        (IconMode::Nerd, ""),
-    ] {
-        let header_suffix = format!(
-            "{} {} {} ",
-            unstage_icon,
-            git_panel_action_icon(GitPanelAction::Revert, mode),
-            git_panel_action_icon(GitPanelAction::Stash, mode)
-        );
-        let file_suffix = format!(
-            "{} {} ",
-            unstage_icon,
-            git_panel_action_icon(GitPanelAction::Revert, mode)
-        );
-        let header = git_panel_row_display(staged_header, mode, 30);
-        let file = git_panel_row_display(staged_file, mode, 30);
-
-        assert!(
-            header.ends_with(&header_suffix),
-            "expected {header_suffix:?} suffix in {header:?}"
-        );
-        assert!(
-            file.ends_with(&file_suffix),
-            "expected {file_suffix:?} suffix in {file:?}"
-        );
-    }
-}
-
-#[test]
-fn git_panel_branch_amend_action_requires_staged_changes() {
-    let unstaged = parse_git_status_porcelain_z(b"## main\0 M unstaged.rs\0");
-    let rows = git_panel_rows(&unstaged);
-    assert!(
-        rows.iter()
-            .any(|row| row.is_branch_toolbar()
-                && row.actions() == [GitPanelAction::GenerateCommit])
-    );
-
-    let staged = parse_git_status_porcelain_z(b"## main\0M  staged.rs\0");
-    let rows = git_panel_rows(&staged);
-    assert!(rows.iter().any(|row| row.is_branch_toolbar()
-        && row.actions() == [GitPanelAction::GenerateCommit, GitPanelAction::AmendNoEdit,]));
 }
 
 #[test]
 fn git_stash_list_parses_refs_and_subjects() {
     let stashes = parse_git_stash_list(concat!(
-        "stash@{0}\x1fWIP on main: first\n",
-        "stash@{12}\x1fon feature: second\n",
-        "not-a-stash\x1fignored\n",
+        "abc\x1fstash@{0}\x1fWIP on main: first\n",
+        "def\x1fstash@{12}\x1fon feature: second\n",
+        "abc\x1fnot-a-stash\x1fignored\n",
     ));
 
     assert_eq!(
         stashes,
         vec![
             GitStashEntry {
+                oid: "abc".to_owned(),
                 reference: "stash@{0}".to_owned(),
                 index: 0,
                 subject: "WIP on main: first".to_owned(),
             },
             GitStashEntry {
+                oid: "def".to_owned(),
                 reference: "stash@{12}".to_owned(),
                 index: 12,
                 subject: "on feature: second".to_owned(),
@@ -41791,19 +41657,21 @@ fn git_diff_tab_labels_add_parent_components_to_disambiguate_basenames() {
 }
 
 #[test]
-fn clean_git_panel_has_empty_body() {
+fn git_panel_clean_has_explicit_message() {
     let status = parse_git_status_porcelain_z(b"## main...origin/main\0");
-
-    assert!(git_panel_rows(&status).is_empty());
-    assert!(git_panel_lines(&status).is_empty());
+    assert_eq!(git_panel_rows(&status)[0].text(), "Working tree clean");
 }
 
 #[test]
 fn dirty_git_panel_still_shows_state_and_files() {
     let status = parse_git_status_porcelain_z(b"## main\0 M src/main.rs\0");
-    let lines = git_panel_lines(&status).join("\n");
+    let lines = git_panel_rows(&status)
+        .iter()
+        .map(GitPanelRow::text)
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    assert!(lines.contains("branch: main"));
+    assert_eq!(status.branch.as_deref(), Some("main"));
     assert!(!lines.contains("state: dirty"));
     assert!(lines.contains("src/main.rs"));
 }
@@ -41811,9 +41679,13 @@ fn dirty_git_panel_still_shows_state_and_files() {
 #[test]
 fn unavailable_git_panel_still_shows_error() {
     let status = GitStatusSnapshot::unavailable("git failed".to_owned());
-    let lines = git_panel_lines(&status).join("\n");
+    let lines = git_panel_rows(&status)
+        .iter()
+        .map(GitPanelRow::text)
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    assert!(lines.contains("state: unavailable"));
+    assert!(lines.contains("Git unavailable"));
     assert!(lines.contains("git failed"));
 }
 
@@ -42712,11 +42584,9 @@ fn explorer_and_git_side_panels_render() {
     app.active_side_panel = SidePanel::Git;
     let git = render_to_text(&mut app, 100, 20);
     assert!(git.contains("Git"));
-    assert!(git.contains("state: unavailable"));
-    let git_lines = git.lines().collect::<Vec<_>>();
-    let git_selected = git_lines[app.layout.side_panel.unwrap().y.saturating_add(1) as usize];
-    assert!(git_selected.contains("branch:"));
-    assert!(!git_selected.contains("> branch:"));
+    assert!(git.contains("Git unavailable"));
+    assert!(git.contains("r Retry"));
+    assert!(!git.contains("Working tree clean"));
 }
 
 #[test]
@@ -63399,7 +63269,7 @@ fn git_panel_renamed_paths_keep_old_and_new_pathspecs_for_actions_and_queue() {
 
     app.git_selected_line = git_row_index(&app, |row| {
         row.entry().is_some_and(|entry| {
-            entry.status == GitFileStatus::Renamed
+            entry.status == GitFileStatus::Staged
                 && entry.path == new_path
                 && entry.old_path.as_deref() == Some(old_path)
         })
@@ -63521,7 +63391,7 @@ async fn git_panel_mouse_generate_commit_clears_stale_error_and_applies_prefill(
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (log_tx, _) = mpsc::unbounded_channel();
     render_to_text(&mut app, 100, 20);
-    let hit = git_branch_action_hit(&app, GitPanelAction::GenerateCommit);
+    let hit = git_branch_action_hit(&mut app, GitPanelAction::GenerateCommit);
 
     app.handle_mouse_event_with_channels(
         mouse(MouseEventKind::Down(MouseButton::Left), hit.x_start, hit.y),
@@ -63631,10 +63501,9 @@ async fn git_panel_mouse_generate_commit_ignores_duplicate_click_while_pending()
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (log_tx, _) = mpsc::unbounded_channel();
     render_to_text(&mut app, 100, 20);
-    let hit = git_branch_action_hit(&app, GitPanelAction::GenerateCommit);
-
     app.set_shared_composer_expanded(false);
     for _ in 0..2 {
+        let hit = git_branch_action_hit(&mut app, GitPanelAction::GenerateCommit);
         app.handle_mouse_event_with_channels(
             mouse(MouseEventKind::Down(MouseButton::Left), hit.x_start, hit.y),
             &app_tx,
@@ -63958,29 +63827,15 @@ fn git_panel_long_rows_truncate_before_right_pinned_actions() {
         .find(|hit| hit.row_index == row_index && hit.action == GitPanelAction::StageToggle)
         .copied()
         .unwrap();
-    let delete_hit = app
-        .layout
-        .git_action_hits
-        .iter()
-        .find(|hit| hit.row_index == row_index && hit.action == GitPanelAction::DeleteUntracked)
-        .copied()
-        .unwrap();
-
     assert!(row_text.contains('…'));
-    let gutter_x = content_x + content_width - 1;
-    assert!(row_text.ends_with("s d "));
-    assert_eq!(delete_hit.x_end, gutter_x - 1);
+    assert!(stage_hit.y > row_hit.y);
     assert_eq!(buffer[(stage_hit.x_start, stage_hit.y)].symbol(), "s");
-    assert_eq!(buffer[(delete_hit.x_start, delete_hit.y)].symbol(), "d");
-    assert_eq!(buffer[(gutter_x, row_hit.y)].symbol(), " ");
     assert!(
         app.layout
             .git_action_hits
             .iter()
-            .filter(|hit| hit.row_index == row_index)
-            .all(|hit| hit.x_end < gutter_x)
+            .all(|hit| hit.y != row_hit.y)
     );
-    assert!((content_x..stage_hit.x_start).any(|x| buffer[(x, row_hit.y)].symbol() == "…"));
 }
 
 #[test]
@@ -63995,6 +63850,7 @@ fn git_panel_keyboard_amend_no_edit_queues_staged_command() {
         row.entry().is_some_and(|entry| entry.path == "tracked.txt")
     });
 
+    app.git_panel_focus = GitPanelFocus::History;
     app.handle_git_panel_key(
         KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
         &app_tx,
@@ -64048,14 +63904,7 @@ fn git_panel_mouse_amend_action_queues_staged_command() {
     app.reveal_side_panel(SidePanel::Git);
     app.icon_mode = IconMode::Ascii;
     render_to_text(&mut app, 100, 20);
-    let branch_index = git_row_index(&app, |row| row.is_branch_toolbar());
-    let hit = app
-        .layout
-        .git_action_hits
-        .iter()
-        .find(|hit| hit.row_index == branch_index && hit.action == GitPanelAction::AmendNoEdit)
-        .copied()
-        .unwrap();
+    let hit = git_branch_action_hit(&mut app, GitPanelAction::AmendNoEdit);
 
     app.handle_mouse_event_with_channels(
         mouse(MouseEventKind::Down(MouseButton::Left), hit.x_start, hit.y),
@@ -73926,7 +73775,6 @@ pub(super) fn test_app(root: Utf8PathBuf) -> TuiApp {
     apply_explorer_selection_workspace_state(&mut app.explorer, &ui_state, &app.state_dir);
     app.backlog_selected_line = ui_state.backlog_selected_line.unwrap_or(0);
     app.backlog_scroll = ui_state.backlog_scroll.unwrap_or(0);
-    app.git_selected_line = ui_state.git_selected_line.unwrap_or(0);
     app.git_history_selected_line = ui_state.git_history_selected_line.unwrap_or(0);
     app.git_history_scroll = ui_state.git_history_scroll.unwrap_or(0);
     app.onboarding = None;
@@ -75342,14 +75190,36 @@ fn cached_git_paths(root: &Utf8Path) -> Vec<String> {
     crate::git::parse_nul_terminated_paths(&bytes)
 }
 
-fn git_branch_action_hit(app: &TuiApp, action: GitPanelAction) -> GitActionHit {
-    let branch_index = git_row_index(app, |row| row.is_branch_toolbar());
-    app.layout
+fn git_branch_action_hit(app: &mut TuiApp, action: GitPanelAction) -> GitActionHit {
+    render_to_text(app, 100, 20);
+    let hit = *app
+        .layout
         .git_action_hits
         .iter()
-        .find(|hit| hit.row_index == branch_index && hit.action == action)
-        .copied()
-        .expect("git branch action hit")
+        .find(|hit| hit.action == GitPanelAction::CommitMenu)
+        .unwrap();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.x_start,
+        hit.y,
+    ));
+    render_to_text(app, 100, 20);
+    let (rect, _) = app
+        .git_view
+        .menu
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .find(|(_, a)| *a == action)
+        .unwrap();
+    GitActionHit {
+        action,
+        x_start: rect.x,
+        x_end: rect.right() - 1,
+        y: rect.y,
+        row_index: 0,
+    }
 }
 
 fn diff_content_areas(app: &TuiApp) -> (Rect, Rect) {

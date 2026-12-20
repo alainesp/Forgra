@@ -19,7 +19,7 @@ impl GitStatusSnapshot {
     }
 
     pub(in crate::tui) fn is_clean(&self) -> bool {
-        self.error.is_none() && self.groups.changed_count() == 0 && self.stashes.is_empty()
+        self.error.is_none() && self.groups.changed_count() == 0
     }
 }
 
@@ -28,37 +28,45 @@ pub(in crate::tui) struct GitStatusGroups {
     pub(in crate::tui) staged: Vec<GitChangeEntry>,
     pub(in crate::tui) unstaged: Vec<GitChangeEntry>,
     pub(in crate::tui) untracked: Vec<GitChangeEntry>,
-    pub(in crate::tui) renamed: Vec<GitChangeEntry>,
-    pub(in crate::tui) deleted: Vec<GitChangeEntry>,
+    // Keep porcelain XY separate from the persisted diff target and its baseline.
+    pub(super) changes: BTreeMap<String, [char; 2]>,
+    pub(super) parent_depths: BTreeMap<String, usize>,
     pub(in crate::tui) conflicts: Vec<GitChangeEntry>,
 }
 
 impl GitStatusGroups {
     pub(in crate::tui) fn changed_count(&self) -> usize {
-        self.groups().map(|(_, files, _)| files.len()).sum()
+        self.changes.len()
     }
 
-    pub(in crate::tui) fn groups(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, &[GitChangeEntry], GitFileStatus)> {
-        GIT_FILE_STATUS_INFOS.iter().map(|info| {
-            (
-                info.status.group_title(),
-                self.files_for(info.status),
-                info.status,
-            )
-        })
+    pub(super) fn change(&self, entry: &GitChangeEntry) -> (char, bool) {
+        let [index, worktree] = self.changes[&entry.path];
+        let marker = match entry.status {
+            GitFileStatus::Conflict => return ('!', false),
+            GitFileStatus::Untracked => return ('?', false),
+            GitFileStatus::Staged => index,
+            _ => worktree,
+        };
+        (
+            marker,
+            is_changed_status(index) && is_changed_status(worktree),
+        )
     }
 
-    fn files_for(&self, status: GitFileStatus) -> &[GitChangeEntry] {
-        match status {
-            GitFileStatus::Staged => &self.staged,
-            GitFileStatus::Unstaged => &self.unstaged,
-            GitFileStatus::Untracked => &self.untracked,
-            GitFileStatus::Renamed => &self.renamed,
-            GitFileStatus::Deleted => &self.deleted,
-            GitFileStatus::Conflict => &self.conflicts,
-        }
+    pub(super) fn group_for_path(&self, path: &str) -> Option<GitFileStatus> {
+        self.groups()
+            .into_iter()
+            .find_map(|(status, entries)| entries.iter().any(|e| e.path == path).then_some(status))
+    }
+
+    pub(super) fn groups(&self) -> [(GitFileStatus, &[GitChangeEntry]); 4] {
+        use GitFileStatus::*;
+        [
+            (Conflict, &self.conflicts),
+            (Staged, &self.staged),
+            (Unstaged, &self.unstaged),
+            (Untracked, &self.untracked),
+        ]
     }
 }
 
@@ -247,6 +255,7 @@ pub(in crate::tui) fn git_path_label(path: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct GitStashEntry {
+    pub(in crate::tui) oid: String,
     pub(in crate::tui) reference: String,
     pub(in crate::tui) index: usize,
     pub(in crate::tui) subject: String,
@@ -344,6 +353,12 @@ impl GitCommitFileStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum GitPanelAction {
+    More,
+    CommitMenu,
+    Retry,
+    Diff,
+    Fold,
+    CommitPath,
     StageToggle,
     Revert,
     DeleteUntracked,
@@ -356,11 +371,6 @@ pub(in crate::tui) enum GitPanelAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum GitPanelRowKind {
-    BranchToolbar {
-        branch: Option<String>,
-        changed_count: usize,
-        has_staged: bool,
-    },
     ChangedGroupHeader {
         status: GitFileStatus,
         entries: Vec<GitChangeEntry>,
@@ -377,9 +387,6 @@ pub(in crate::tui) struct GitPanelRow {
 }
 
 const NO_GIT_PANEL_ACTIONS: &[GitPanelAction] = &[];
-const BRANCH_GENERATE_ACTIONS: &[GitPanelAction] = &[GitPanelAction::GenerateCommit];
-const BRANCH_GENERATE_AMEND_ACTIONS: &[GitPanelAction] =
-    &[GitPanelAction::GenerateCommit, GitPanelAction::AmendNoEdit];
 const CHANGED_GROUP_ACTIONS: &[GitPanelAction] = &[
     GitPanelAction::StageToggle,
     GitPanelAction::Revert,
@@ -400,16 +407,6 @@ impl GitPanelRow {
     pub(in crate::tui) fn plain(text: impl Into<String>) -> Self {
         Self {
             kind: GitPanelRowKind::Message(text.into()),
-        }
-    }
-
-    fn branch(snapshot: &GitStatusSnapshot) -> Self {
-        Self {
-            kind: GitPanelRowKind::BranchToolbar {
-                branch: snapshot.branch.clone(),
-                changed_count: snapshot.groups.changed_count(),
-                has_staged: !snapshot.groups.staged.is_empty(),
-            },
         }
     }
 
@@ -442,9 +439,6 @@ impl GitPanelRow {
 
     pub(in crate::tui) fn text(&self) -> String {
         match &self.kind {
-            GitPanelRowKind::BranchToolbar { branch, .. } => {
-                format!("branch: {}", branch.as_deref().unwrap_or("-"))
-            }
             GitPanelRowKind::ChangedGroupHeader { status, .. } => status.group_title().to_owned(),
             GitPanelRowKind::ChangedFile(entry) => format!("  {}", entry.display_path()),
             GitPanelRowKind::StashesHeader => "Stashes".to_owned(),
@@ -470,14 +464,6 @@ impl GitPanelRow {
 
     pub(in crate::tui) fn actions(&self) -> &'static [GitPanelAction] {
         match &self.kind {
-            GitPanelRowKind::BranchToolbar {
-                changed_count,
-                has_staged,
-                ..
-            } if *changed_count > 0 && *has_staged => BRANCH_GENERATE_AMEND_ACTIONS,
-            GitPanelRowKind::BranchToolbar { changed_count, .. } if *changed_count > 0 => {
-                BRANCH_GENERATE_ACTIONS
-            }
             GitPanelRowKind::ChangedGroupHeader { status, .. }
             | GitPanelRowKind::ChangedFile(GitChangeEntry { status, .. })
                 if *status != GitFileStatus::Conflict =>
@@ -499,11 +485,11 @@ impl GitPanelRow {
         }
     }
 
-    pub(in crate::tui) fn pathspecs(&self) -> Vec<String> {
+    pub(super) fn entries(&self) -> &[GitChangeEntry] {
         match &self.kind {
-            GitPanelRowKind::ChangedGroupHeader { entries, .. } => pathspecs_for_entries(entries),
-            GitPanelRowKind::ChangedFile(entry) => entry.pathspecs(),
-            _ => Vec::new(),
+            GitPanelRowKind::ChangedGroupHeader { entries, .. } => entries,
+            GitPanelRowKind::ChangedFile(entry) => std::slice::from_ref(entry),
+            _ => &[],
         }
     }
 
@@ -516,11 +502,6 @@ impl GitPanelRow {
             GitPanelRowKind::Stash(stash) => Some(stash),
             _ => None,
         }
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn is_branch_toolbar(&self) -> bool {
-        matches!(&self.kind, GitPanelRowKind::BranchToolbar { .. })
     }
 
     #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -549,67 +530,162 @@ pub(in crate::tui) struct GeneratedGitCommitPrefill {
     pub(in crate::tui) command: String,
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn git_panel_lines(snapshot: &GitStatusSnapshot) -> Vec<String> {
-    git_panel_rows(snapshot)
-        .into_iter()
-        .map(|row| row.text())
-        .collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum GitGroup {
+    Files(GitFileStatus),
+    Stashes,
 }
 
-pub(in crate::tui) fn git_panel_row_count(snapshot: &GitStatusSnapshot) -> usize {
-    git_panel_rows(snapshot).len()
+#[derive(Debug, Default)]
+pub(in crate::tui) struct GitStatusView {
+    saved_line: Option<usize>,
+    rows: Arc<[GitPanelRow]>,
+    pub(in crate::tui) loaded: bool,
+    pub(in crate::tui) stale: bool,
+    pub(super) collapsed: BTreeSet<GitGroup>,
+    pub(super) scroll: usize,
+    pub(in crate::tui) menu: Option<GitMenu>,
+}
+
+impl GitPanelRow {
+    pub(super) fn header_group(&self) -> Option<GitGroup> {
+        match self.kind {
+            GitPanelRowKind::ChangedGroupHeader { status, .. } => Some(GitGroup::Files(status)),
+            GitPanelRowKind::StashesHeader => Some(GitGroup::Stashes),
+            _ => None,
+        }
+    }
+
+    fn same_item(&self, other: &Self) -> bool {
+        match (&self.kind, &other.kind) {
+            (GitPanelRowKind::ChangedFile(a), GitPanelRowKind::ChangedFile(b)) => {
+                a.status == b.status && a.path == b.path
+            }
+            (GitPanelRowKind::Stash(a), GitPanelRowKind::Stash(b)) => a.oid == b.oid,
+            _ => self.header_group().is_some() && self.header_group() == other.header_group(),
+        }
+    }
+}
+
+impl GitStatusView {
+    pub(in crate::tui) fn new(saved_line: Option<usize>) -> Self {
+        Self {
+            saved_line,
+            rows: Arc::from([GitPanelRow::plain("Loading Git status…")]),
+            ..Self::default()
+        }
+    }
+}
+
+impl TuiApp {
+    pub(in crate::tui) fn git_rows(&self) -> Arc<[GitPanelRow]> {
+        self.git_view.rows.clone()
+    }
+
+    pub(super) fn rebuild_git_rows(&mut self) {
+        self.git_view.rows = visible_rows(&self.git_status, &self.git_view.collapsed).into();
+        self.layout.git_row_hits.clear();
+        self.layout.git_action_hits.clear();
+    }
+
+    pub(in crate::tui) fn saved_git_line(&self) -> Option<usize> {
+        if !self.git_view.loaded {
+            return self.git_view.saved_line;
+        }
+        // Folds are session-only. Persist the equivalent index in the expanded list.
+        let row = self.git_view.rows.get(self.git_selected_line)?;
+        if matches!(row.kind, GitPanelRowKind::Message(_)) {
+            return None;
+        }
+        let hidden = self.git_view.rows[..self.git_selected_line]
+            .iter()
+            .map(|row| match &row.kind {
+                GitPanelRowKind::ChangedGroupHeader { status, entries }
+                    if self.git_view.collapsed.contains(&GitGroup::Files(*status)) =>
+                {
+                    entries.len()
+                }
+                _ => 0,
+            })
+            .sum::<usize>();
+        Some(self.git_selected_line + hidden)
+    }
+
+    pub(in crate::tui) fn publish_git_status(&mut self, status: GitStatusSnapshot) {
+        if self.git_view.loaded && !self.git_view.stale && self.git_status == status {
+            return;
+        }
+        let previous = self
+            .selected_git_status_row()
+            .filter(|_| self.git_view.loaded);
+        self.git_view.menu = None;
+        self.git_status = status;
+        self.git_view.stale = false;
+        self.git_view.loaded = true;
+        self.rebuild_git_rows();
+        let rows = self.git_rows();
+        let saved = match previous {
+            Some(row) => rows.iter().position(|r| r.same_item(&row)),
+            None => self
+                .git_view
+                .saved_line
+                .take()
+                .filter(|&line| line < rows.len()),
+        };
+        self.git_selected_line = saved
+            .or_else(|| rows.iter().position(|r| r.entry().is_some()))
+            .or_else(|| rows.iter().position(|r| r.header_group().is_some()))
+            .unwrap_or(0);
+    }
+
+    pub(in crate::tui) fn fail_git_status(&mut self, error: String) {
+        if self.git_view.stale || self.git_status.error.as_ref() == Some(&error) {
+            return;
+        }
+        self.git_view.menu = None;
+        self.layout.git_action_hits.clear();
+        if self.git_view.loaded {
+            self.git_view.stale = true;
+        } else {
+            self.git_status = GitStatusSnapshot::unavailable(error);
+            self.rebuild_git_rows();
+        }
+    }
+
+    pub(in crate::tui) fn git_mutations_allowed(&self) -> bool {
+        self.git_view.loaded && !self.git_view.stale
+    }
 }
 
 pub(in crate::tui) fn git_panel_rows(snapshot: &GitStatusSnapshot) -> Vec<GitPanelRow> {
-    let mut lines = Vec::new();
+    visible_rows(snapshot, &BTreeSet::new())
+}
+
+fn visible_rows(snapshot: &GitStatusSnapshot, collapsed: &BTreeSet<GitGroup>) -> Vec<GitPanelRow> {
+    let mut rows = Vec::new();
     if let Some(error) = &snapshot.error {
-        lines.push(branch_line(snapshot));
-        lines.push(GitPanelRow::plain("state: unavailable"));
-        lines.push(GitPanelRow::plain(error.clone()));
-        return lines;
+        rows.push(GitPanelRow::plain("Git unavailable"));
+        rows.push(GitPanelRow::plain(git_path_label(error)));
+        return rows;
     }
     if snapshot.is_clean() {
-        return lines;
+        rows.push(GitPanelRow::plain("Working tree clean"));
     }
-    lines.push(branch_line(snapshot));
-    for (title, files, status) in snapshot.groups.groups() {
-        push_git_group(&mut lines, title, files, status);
+    for (status, entries) in snapshot.groups.groups() {
+        if !entries.is_empty() {
+            rows.push(GitPanelRow::header(status, entries));
+            if !collapsed.contains(&GitGroup::Files(status)) {
+                rows.extend(entries.iter().cloned().map(GitPanelRow::change));
+            }
+        }
     }
-    push_stash_group(&mut lines, &snapshot.stashes);
-    lines
-}
-
-pub(in crate::tui) fn push_git_group(
-    lines: &mut Vec<GitPanelRow>,
-    title: &str,
-    entries: &[GitChangeEntry],
-    status: GitFileStatus,
-) {
-    if entries.is_empty() {
-        return;
+    if !snapshot.stashes.is_empty() {
+        rows.push(GitPanelRow::stashes_header());
+        if !collapsed.contains(&GitGroup::Stashes) {
+            rows.extend(snapshot.stashes.iter().cloned().map(GitPanelRow::stash));
+        }
     }
-    let _ = title;
-    lines.push(GitPanelRow::plain(String::new()));
-    lines.push(GitPanelRow::header(status, entries));
-    lines.extend(entries.iter().cloned().map(GitPanelRow::change));
-}
-
-fn push_stash_group(lines: &mut Vec<GitPanelRow>, stashes: &[GitStashEntry]) {
-    if stashes.is_empty() {
-        return;
-    }
-    lines.push(GitPanelRow::plain(String::new()));
-    lines.push(GitPanelRow::stashes_header());
-    lines.extend(stashes.iter().cloned().map(GitPanelRow::stash));
-}
-
-fn branch_line(snapshot: &GitStatusSnapshot) -> GitPanelRow {
-    GitPanelRow::branch(snapshot)
-}
-
-fn pathspecs_for_entries(entries: &[GitChangeEntry]) -> Vec<String> {
-    dedupe_paths(entries.iter().flat_map(GitChangeEntry::pathspecs).collect())
+    rows
 }
 
 pub(in crate::tui) fn dedupe_paths(paths: Vec<String>) -> Vec<String> {

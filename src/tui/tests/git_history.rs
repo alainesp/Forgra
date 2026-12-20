@@ -71,17 +71,163 @@ fn fixture(root: Utf8PathBuf) -> TuiApp {
     app
 }
 
+fn assert_panel_left_border(buffer: &Buffer, area: Rect, color: Color) {
+    for y in area.y + 1..area.bottom().saturating_sub(1) {
+        let cell = &buffer[(area.x, y)];
+        assert_eq!(cell.symbol(), "│", "left border glyph at row {y}");
+        assert_eq!(cell.fg, color, "left border color at row {y}");
+    }
+}
+
+#[test]
+fn git_history_inactive_left_border_continuous_selection_memory_and_wrapped_items() {
+    let (_temp, root) = temp_root();
+    let mut app = fixture(root);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let height = 41;
+    for theme in THEME_INFOS {
+        let palette = (theme.palette)();
+        app.palette = palette;
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            app.icon_mode = mode;
+            for width in [20, 32, 56] {
+                app.focus_pane = FocusPane::Main;
+                app.git_panel_focus = GitPanelFocus::History;
+                app.git_selected_line = 0;
+                app.git_history_expanded_commit = None;
+                app.select_history(0);
+                app.mouse.last_click = None;
+
+                panel(&mut app, width, height);
+                let status_index = app
+                    .git_rows()
+                    .iter()
+                    .position(|row| row.entry().is_some())
+                    .unwrap();
+                let status_y = app
+                    .layout
+                    .git_row_hits
+                    .iter()
+                    .find(|hit| hit.index == status_index)
+                    .unwrap()
+                    .y;
+                app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 5, status_y));
+                if app.focus_pane == FocusPane::Main {
+                    key(&mut app, KeyCode::F(6));
+                }
+                assert_eq!(app.focus_pane, FocusPane::Side);
+                assert_eq!(app.git_panel_focus, GitPanelFocus::Status);
+                assert_eq!(app.git_selected_line, status_index);
+
+                let focused = panel(&mut app, width, height);
+                let area = app.layout.side_panel.unwrap();
+                let (status_area, _, history_area) =
+                    git_panel_split_areas(area, app.git_history_height_percent);
+                assert_panel_left_border(&focused, status_area, palette.accent);
+                assert_eq!(focused[(1, status_y)].bg, palette.selection_bg);
+
+                key(&mut app, KeyCode::Esc);
+                assert_eq!(app.focus_pane, FocusPane::Main);
+                assert_eq!(app.git_selected_line, status_index);
+                let inactive = panel(&mut app, width, height);
+                assert_panel_left_border(&inactive, status_area, palette.border);
+                assert_ne!(inactive[(1, status_y)].bg, palette.selection_bg);
+
+                key(&mut app, KeyCode::F(6));
+                assert_eq!(app.focus_pane, FocusPane::Side);
+                assert_eq!(app.git_panel_focus, GitPanelFocus::Status);
+                assert_eq!(app.git_selected_line, status_index);
+                let restored = panel(&mut app, width, height);
+                assert_panel_left_border(&restored, status_area, palette.accent);
+                assert_eq!(restored[(1, status_y)].bg, palette.selection_bg);
+
+                key(&mut app, KeyCode::Tab);
+                assert_eq!(app.git_panel_focus, GitPanelFocus::History);
+                let tabbed = panel(&mut app, width, height);
+                assert_panel_left_border(&tabbed, status_area, palette.border);
+                assert_panel_left_border(&tabbed, history_area, palette.accent);
+                assert_ne!(tabbed[(1, status_y)].bg, palette.selection_bg);
+
+                key(&mut app, KeyCode::BackTab);
+                assert_eq!(app.git_panel_focus, GitPanelFocus::Status);
+                let untabbed = panel(&mut app, width, height);
+                assert_panel_left_border(&untabbed, status_area, palette.accent);
+                assert_panel_left_border(&untabbed, history_area, palette.border);
+                assert_eq!(untabbed[(1, status_y)].bg, palette.selection_bg);
+
+                key(&mut app, KeyCode::Tab);
+                assert_eq!(app.git_panel_focus, GitPanelFocus::History);
+                app.git_history_expanded_commit = None;
+                app.select_history(0);
+                app.mouse.last_click = None;
+                let first_history = app.layout.git_history_splitter_y.unwrap() + 1;
+                app.handle_mouse_event(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    first_history,
+                ));
+                assert_eq!(app.git_panel_focus, GitPanelFocus::History);
+                assert!(app.git_history_expanded_commit.is_some());
+                assert_eq!(app.git_history_selected_line, 0);
+                key(&mut app, KeyCode::Right);
+                assert_eq!(app.git_history_selected_line, 1);
+
+                let focused_history = panel(&mut app, width, height);
+                let area = app.layout.side_panel.unwrap();
+                let (_, _, history_area) =
+                    git_panel_split_areas(area, app.git_history_height_percent);
+                assert_panel_left_border(&focused_history, history_area, palette.accent);
+                let selected_rows = (history_area.y + 1..history_area.bottom().saturating_sub(1))
+                    .filter(|&y| focused_history[(1, y)].bg == palette.selection_bg)
+                    .count();
+                assert!(selected_rows >= 1);
+                if width == 20 {
+                    assert!(
+                        selected_rows > 1,
+                        "wrapped history selection is not highlighted"
+                    );
+                }
+
+                key(&mut app, KeyCode::Esc);
+                assert_eq!(app.focus_pane, FocusPane::Main);
+                assert_eq!(app.git_history_selected_line, 1);
+                let inactive_history = panel(&mut app, width, height);
+                let area = app.layout.side_panel.unwrap();
+                let (status_area, _, history_area) =
+                    git_panel_split_areas(area, app.git_history_height_percent);
+                assert_panel_left_border(&inactive_history, status_area, palette.border);
+                assert_panel_left_border(&inactive_history, history_area, palette.border);
+                for y in history_area.y + 1..history_area.bottom().saturating_sub(1) {
+                    for x in 1..history_area.right().saturating_sub(1) {
+                        assert_ne!(inactive_history[(x, y)].bg, palette.selection_bg);
+                    }
+                }
+
+                key(&mut app, KeyCode::F(6));
+                assert_eq!(app.focus_pane, FocusPane::Side);
+                assert_eq!(app.git_panel_focus, GitPanelFocus::History);
+                assert_eq!(app.git_history_selected_line, 1);
+                let restored_history = panel(&mut app, width, height);
+                let area = app.layout.side_panel.unwrap();
+                let (_, _, history_area) =
+                    git_panel_split_areas(area, app.git_history_height_percent);
+                assert_panel_left_border(&restored_history, history_area, palette.accent);
+                let remembered_rows = (history_area.y + 1..history_area.bottom().saturating_sub(1))
+                    .filter(|&y| restored_history[(1, y)].bg == palette.selection_bg)
+                    .count();
+                assert_eq!(remembered_rows, selected_rows);
+            }
+        }
+    }
+}
+
 #[test]
 fn git_history_widths_styles_and_hints_without_io() {
     let (_temp, root) = temp_root();
     let mut app = fixture(root);
     let _guard = crate::tui::guarded_fs::forbid_io();
-    for palette in [
-        ThemePalette::default(),
-        ThemePalette::light(),
-        ThemePalette::dark(),
-        ThemePalette::high_contrast(),
-    ] {
+    for theme in THEME_INFOS {
+        let palette = (theme.palette)();
         app.palette = palette;
         for mode in [IconMode::Ascii, IconMode::Nerd, IconMode::Unicode] {
             app.icon_mode = mode;
@@ -112,9 +258,14 @@ fn git_history_widths_styles_and_hints_without_io() {
                 assert_eq!(buffer[(1, first)].bg, palette.selection_bg);
                 let status_y = row_containing(&buffer, "tracked.txt").unwrap();
                 assert_ne!(buffer[(1, status_y)].bg, palette.selection_bg);
+                assert_eq!(buffer[(0, status_y)].symbol(), "│");
+                assert_eq!(buffer[(0, status_y)].fg, palette.border);
                 assert_eq!(
-                    buffer[(0, status_y)].symbol(),
-                    if ascii { ">" } else { "▏" }
+                    (buffer[(0, status_y)].symbol(), buffer[(0, status_y)].fg),
+                    (
+                        buffer[(0, status_y - 1)].symbol(),
+                        buffer[(0, status_y - 1)].fg
+                    )
                 );
                 key(&mut app, KeyCode::Right);
                 let buffer = panel(&mut app, width, 49);
@@ -142,8 +293,11 @@ fn git_history_widths_styles_and_hints_without_io() {
                 ] {
                     let y = lines
                         .iter()
-                        .position(|line| line.starts_with(&format!("│  {letter} ")))
-                        .unwrap() as u16;
+                        .enumerate()
+                        .skip(first as usize)
+                        .find(|(_, line)| line.starts_with(&format!("│  {letter} ")))
+                        .unwrap()
+                        .0 as u16;
                     assert_eq!(buffer[(3, y)].fg, color);
                     assert_eq!(buffer[(5, y)].fg, palette.text);
                 }

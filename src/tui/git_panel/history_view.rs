@@ -383,7 +383,6 @@ impl TuiApp {
             return;
         }
         let mut hits = Vec::new();
-        let mut marked = false;
         let extra = view.start(count) - count;
         for index in scroll.saturating_sub(extra)..count {
             let start = view.start(index);
@@ -426,10 +425,6 @@ impl TuiApp {
                             .buffer_mut()
                             .set_style(rect, self.palette.selection_style());
                     }
-                }
-                if !focused && index == view.selected && !marked {
-                    self.mark_git_selection(frame, area.x, y);
-                    marked = true;
                 }
             }
         }

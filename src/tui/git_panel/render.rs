@@ -147,8 +147,6 @@ impl TuiApp {
                 frame
                     .buffer_mut()
                     .set_style(rect, palette.selection_style());
-            } else if is_selected {
-                self.mark_git_selection(frame, area.x, y);
             }
         }
     }
@@ -321,17 +319,6 @@ impl TuiApp {
                 " ".repeat(space.saturating_sub(display_width(&dir)))
             ),
         )
-    }
-
-    pub(super) fn mark_git_selection(&self, frame: &mut Frame<'_>, x: u16, y: u16) {
-        let marker = if self.icon_mode == IconMode::Ascii {
-            ">"
-        } else {
-            "▏"
-        };
-        frame.buffer_mut()[(x, y)]
-            .set_symbol(marker)
-            .set_style(self.palette.muted_style());
     }
 }
 

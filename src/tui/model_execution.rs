@@ -492,8 +492,12 @@ pub(super) enum HistoryColumn {
     Step,
     Status,
     Cost,
-    Tokens,
+    In,
+    Out,
+    Cached,
+    Provider,
     Model,
+    Effort,
     Confirmed,
     Notes,
 }
@@ -504,11 +508,19 @@ impl HistoryColumn {
             Self::Step => "Step",
             Self::Status => "Status",
             Self::Cost => "Cost",
-            Self::Tokens => "Tokens in/out/cached",
-            Self::Model => "Provider/Model/Effort",
+            Self::In => "In",
+            Self::Out => "Out",
+            Self::Cached => "Cached",
+            Self::Provider => "Provider",
+            Self::Model => "Model",
+            Self::Effort => "Effort",
             Self::Confirmed => "Confirmed",
             Self::Notes => "Notes",
         }
+    }
+
+    pub(super) const fn right_aligned(self) -> bool {
+        matches!(self, Self::Cost | Self::In | Self::Out | Self::Cached)
     }
 }
 
@@ -516,8 +528,12 @@ impl HistoryColumn {
 pub(super) struct HistoryCells {
     pub step: String,
     pub cost: String,
-    pub tokens: String,
+    pub tokens_in: String,
+    pub tokens_out: String,
+    pub cached: String,
+    pub provider: String,
     pub model: String,
+    pub effort: String,
     pub confirmed: String,
     pub notes: String,
 }
@@ -528,19 +544,27 @@ impl HistoryCells {
             HistoryColumn::Step => &self.step,
             HistoryColumn::Status => "",
             HistoryColumn::Cost => &self.cost,
-            HistoryColumn::Tokens => &self.tokens,
+            HistoryColumn::In => &self.tokens_in,
+            HistoryColumn::Out => &self.tokens_out,
+            HistoryColumn::Cached => &self.cached,
+            HistoryColumn::Provider => &self.provider,
             HistoryColumn::Model => &self.model,
+            HistoryColumn::Effort => &self.effort,
             HistoryColumn::Confirmed => &self.confirmed,
             HistoryColumn::Notes => &self.notes,
         }
     }
 
-    pub(super) fn values_mut(&mut self) -> [&mut String; 6] {
+    pub(super) fn values_mut(&mut self) -> [&mut String; 10] {
         [
             &mut self.step,
             &mut self.cost,
-            &mut self.tokens,
+            &mut self.tokens_in,
+            &mut self.tokens_out,
+            &mut self.cached,
+            &mut self.provider,
             &mut self.model,
+            &mut self.effort,
             &mut self.confirmed,
             &mut self.notes,
         ]
@@ -572,8 +596,12 @@ pub(super) fn history_columns(rows: &[HistoryRow]) -> Vec<HistoryColumn> {
     }
     columns.extend([
         HistoryColumn::Cost,
-        HistoryColumn::Tokens,
+        HistoryColumn::In,
+        HistoryColumn::Out,
+        HistoryColumn::Cached,
+        HistoryColumn::Provider,
         HistoryColumn::Model,
+        HistoryColumn::Effort,
         HistoryColumn::Confirmed,
     ]);
     if rows
@@ -852,12 +880,9 @@ fn history_rows(
                     "No"
                 };
                 let cells = HistoryCells {
-                    model: [
-                        transition(provider, actual_provider.as_deref()),
-                        model,
-                        effort,
-                    ]
-                    .join(" / "),
+                    provider: transition(provider, actual_provider.as_deref()),
+                    model,
+                    effort,
                     confirmed: confirmation.into(),
                     ..Default::default()
                 };
@@ -909,7 +934,9 @@ fn history_rows(
                 status(meta, e, r)
             } else {
                 settings.push(HistoryCells {
+                    provider: "—".into(),
                     model: "—".into(),
+                    effort: "—".into(),
                     confirmed: "—".into(),
                     ..Default::default()
                 });
@@ -926,24 +953,25 @@ fn history_rows(
             } else {
                 name
             };
-            let (cost, tokens) = match usage.get(&e.sequence) {
+            let (cost, tokens_in, tokens_out, cached) = match usage.get(&e.sequence) {
                 Some(usage) => (
                     usage.cost_text(),
-                    format!(
-                        "{} / {} / {}",
-                        usage.tokens_in_compact(),
-                        usage.tokens_out_compact(),
-                        usage.cached_compact()
-                    ),
+                    usage.tokens_in_compact(),
+                    usage.tokens_out_compact(),
+                    usage.cached_compact(),
                 ),
-                None => ("—".into(), "— / — / —".into()),
+                None => ("—".into(), "—".into(), "—".into(), "—".into()),
             };
             first.cost = cost;
-            first.tokens = if main_request.is_some() {
-                tokens
+            if main_request.is_some() {
+                first.tokens_in = tokens_in;
+                first.tokens_out = tokens_out;
+                first.cached = cached;
             } else {
-                "—".into()
-            };
+                first.tokens_in = "—".into();
+                first.tokens_out = "—".into();
+                first.cached = "—".into();
+            }
             let target = &mut settings[final_index];
             for note in notes {
                 if !target.notes.is_empty() {
@@ -988,7 +1016,17 @@ fn format_history(rows: Vec<HistoryRow>) -> String {
         .iter()
         .map(|column| column.header())
         .collect::<Vec<_>>();
-    let separator = vec!["---"; columns.len()].join(" | ");
+    let separator = columns
+        .iter()
+        .map(|column| {
+            if column.right_aligned() {
+                "---:"
+            } else {
+                "---"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
     let mut result = format!("| {} |\n| {separator} |", headers.join(" | "));
     for row in rows {
         let cells = columns

@@ -1892,7 +1892,7 @@ fn execution_history_dialog_right_click_copies_scrolled_selection() {
     let copied = take_test_clipboard_text().expect("copied execution history");
     assert!(
         copied.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+            "| Step | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
         ),
         "{copied}"
     );
@@ -1924,10 +1924,20 @@ fn step_history_handles_missing_results_and_attempts() {
             let copied = take_test_clipboard_text().unwrap();
             if recorded {
                 assert!(copied.starts_with(
-                    "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+                    "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
                 ));
+                assert_eq!(
+                    copied.lines().nth(1).unwrap(),
+                    "| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- |"
+                );
                 let row = copied.lines().nth(2).unwrap();
-                assert!(row.ends_with(" | — | — | — | — | — |"), "{copied}");
+                let cells = row
+                    .trim_matches('|')
+                    .split(" | ")
+                    .map(str::trim)
+                    .collect::<Vec<_>>();
+                assert_eq!(cells.len(), 10, "{copied}");
+                assert!(cells[1..].iter().all(|cell| *cell == "—"), "{copied}");
                 assert!(copied.contains(" |\n\nResult unavailable."));
             } else {
                 assert!(copied.starts_with("Result unavailable."));
@@ -2061,7 +2071,12 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 app.handle_mouse_event(mouse(kind, column, y));
             }
             let frame = render_to_text(&mut app, 32, 18);
-            assert!(frame.contains("Provider/Model/Effort:"), "{frame}");
+            assert!(
+                frame.contains("Provider:")
+                    && frame.contains("Model:")
+                    && frame.contains("Effort:"),
+                "{frame}"
+            );
             app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
             assert_eq!(take_test_clipboard_text().unwrap(), "Codex");
             app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
@@ -2070,16 +2085,19 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
             let copied = take_test_clipboard_text().unwrap();
             let (table, body) = copied.split_once("\n\n").unwrap();
             assert!(table.starts_with(
-                "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+                "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed | Notes |"
             ));
             assert_eq!(table.lines().count(), 5);
             for (i, row) in table.lines().skip(2).enumerate() {
                 assert!(row.starts_with(&format!("| {title} #{} |", i + 1)), "{row}");
             }
             assert!(
-                table.contains("High") && table.contains("<br>Codex / gpt-6.3-astra / Low (req)"),
+                table.contains("High")
+                    && table.contains("gpt-6.3-astra")
+                    && table.contains("Low (req)"),
                 "{table}"
             );
+            assert!(table.contains("<br>"), "{table}");
             if step == "implement" {
                 assert!(table.contains("Review repair (repeated High finding)"));
             }
@@ -2188,7 +2206,7 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
             let wide = render_to_text(&mut app, 140, 48);
             let header = wide
                 .lines()
-                .find(|line| line.contains("Tokens in/out/cached"))
+                .find(|line| line.contains("Cached") && line.contains("Provider"))
                 .expect("history header");
             assert!(!header.contains("Notes"), "{wide}");
             assert!(!wide.contains("(execution "), "{wide}");
@@ -2199,7 +2217,7 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
             assert_eq!(table, markdown);
             assert!(!table.contains("| Notes |"), "{table}");
 
-            let narrow = render_to_text(&mut app, 32, 18);
+            let narrow = render_to_text(&mut app, 32, 32);
             assert!(!narrow.contains("Notes:"), "{narrow}");
             assert!(!narrow.contains("(execution "), "{narrow}");
             app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
@@ -2298,7 +2316,7 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
         let wide = render_to_text(&mut app, 300, 48);
         let header = wide
             .lines()
-            .find(|line| line.contains("Tokens in/out/cached"))
+            .find(|line| line.contains("Cached") && line.contains("Provider"))
             .expect("history header");
         assert!(header.contains("Notes"), "{wide}");
         assert!(
@@ -2311,7 +2329,7 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
         let copied = take_test_clipboard_text().unwrap();
         assert_eq!(copied.split_once("\n\n").unwrap().0, markdown);
 
-        let narrow = render_to_text(&mut app, 32, 18);
+        let narrow = render_to_text(&mut app, 32, 32);
         assert!(narrow.contains("Notes:"), "{narrow}");
         assert!(
             narrow.contains("repair (repeated High finding)") && narrow.contains("Fallback"),
@@ -2323,6 +2341,104 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
         let narrow_copy = take_test_clipboard_text().unwrap();
         assert_eq!(narrow_copy.split_once("\n\n").unwrap().0, markdown);
     }
+}
+
+#[test]
+fn history_dialog_expands_to_smallest_useful_width_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let (mut run, _) = single_artifact_recent_task(
+        &root,
+        "implement",
+        "output.json",
+        &json!({
+            "summary": "Current result",
+            "validation_summary": "Checked",
+            "changed_files": ["src/lib.rs"]
+        })
+        .to_string(),
+    );
+    let mut request = recorded_request();
+    request.selection.step = "implement".into();
+    request.selection.role = Some(HarnessRole::WorkflowImplement);
+    run.metadata.step_executions[0].requests.push(request);
+    let execution = run.metadata.step_executions[0].clone();
+    let owner = TaskCardDialogOwner {
+        scope: TaskDetailHitScope::Dashboard,
+        selection: TaskCardSelection::Recent(run.metadata.id),
+    };
+    let mut expanded =
+        CompletionResultDialog::for_step(&run, "implement", Some(&execution), Some(owner.clone()));
+    let row = model_execution::HistoryRow {
+        sequence: 1,
+        status: "WaitingForUser".into(),
+        settings: vec![model_execution::HistoryCells {
+            step: "Implement #12".into(),
+            cost: "≈$0.12+".into(),
+            tokens_in: "≈500.0k+".into(),
+            tokens_out: "≈500.0k+".into(),
+            cached: "≈500.0k+".into(),
+            provider: "OpenCode".into(),
+            model: "long-model-identif".into(),
+            effort: "long-effort-13".into(),
+            confirmed: "Pending".into(),
+            notes: "wrapped notes".into(),
+        }],
+    };
+    expanded.history = Some(std::sync::Arc::new(model_execution::StepHistory {
+        rows: vec![row],
+        markdown: "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed | Notes |"
+            .into(),
+    }));
+    app.show_step_preview(expanded);
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for width in [220, 220] {
+            let buffer = render_to_buffer(&mut app, width, 40);
+            let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+            assert_eq!(hit.dialog_area.width, 131);
+            let text = buffer_area_text(&buffer, hit.text_area);
+            assert!(text.starts_with("Step"), "{text}");
+            for header in [
+                "Status",
+                "Cost",
+                "In",
+                "Out",
+                "Cached",
+                "Provider",
+                "Model",
+                "Effort",
+                "Confirmed",
+                "Notes",
+            ] {
+                assert!(text.contains(header), "missing {header}: {text}");
+            }
+            assert!(!text.contains("Provider/Model/Effort:"), "{text}");
+            let lines = text.lines().collect::<Vec<_>>();
+            let summary = lines
+                .iter()
+                .position(|line| line.trim() == "Summary")
+                .expect("result after history");
+            assert!(summary >= 2, "{text}");
+            assert!(lines[summary - 1].trim().is_empty(), "{text}");
+            assert!(!lines[summary - 2].trim().is_empty(), "{text}");
+            assert_eq!(lines[summary + 1].trim(), "Current result");
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let copied = take_test_clipboard_text().unwrap();
+            assert!(copied.starts_with("| Step | Status | Cost |"), "{copied}");
+            assert!(copied.contains("Current result"), "{copied}");
+        }
+    }
+    let regular = CompletionResultDialog::for_step(&run, "implement", Some(&execution), None);
+    app.show_step_preview(regular);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 220, 40);
+    let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+    assert_eq!(hit.dialog_area.width, 116);
+    let body = buffer_area_text(&buffer, hit.text_area);
+    assert!(!body.starts_with("Step"), "{body}");
+    assert!(body.contains("Current result"), "{body}");
 }
 
 #[test]
@@ -2457,7 +2573,7 @@ fn history_attempt_navigation_preserves_execution_on_retry() {
         assert!(copied.contains("gpt-6.3-astra"));
         assert!(copied.contains("\n| Plan #2"));
         assert!(copied.starts_with(
-            "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+            "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
         ));
         assert!(!copied.contains("Inherited from profile"));
         assert!(!copied.contains("Backend") && !copied.contains("Thread default"));
@@ -2828,7 +2944,9 @@ fn interactive_proposal_history_uses_classifier_model_and_tokens_without_io() {
         let cells = &rows[0].settings[0];
         assert!(cells.model.contains("Astra"));
         assert_eq!(cells.confirmed, "Yes");
-        assert_eq!(cells.tokens, "42 / 8 / 0");
+        assert_eq!(cells.tokens_in, "42");
+        assert_eq!(cells.tokens_out, "8");
+        assert_eq!(cells.cached, "0");
     }
 }
 
@@ -3289,15 +3407,42 @@ fn history_attempt_settings_evidence_and_markdown() {
     let rows = model_execution::history(&run.metadata, false);
     let settings = &rows[0].settings;
     assert_eq!(settings.len(), 4);
-    assert_eq!(settings[0].model, "Codex / Astra 6.3 / High → Medium");
+    assert_eq!(settings[0].provider, "Codex");
+    assert_eq!(settings[0].model, "Astra 6.3");
+    assert_eq!(settings[0].effort, "High → Medium");
     assert_eq!(settings[0].confirmed, "No");
+    assert_eq!(settings[1].provider, "Codex");
+    assert_eq!(settings[1].model, "Astra 6.3");
+    assert_eq!(settings[1].effort, "High → Medium");
     assert_eq!(settings[1].confirmed, "Yes");
-    assert_eq!(settings[2].model, "Codex / Astra 6.3 → 5 / Managed");
+    assert_eq!(settings[2].provider, "Codex");
+    assert_eq!(settings[2].model, "Astra 6.3 → 5");
+    assert_eq!(settings[2].effort, "Managed");
     assert_eq!(settings[2].confirmed, "Yes");
-    assert_eq!(settings[3].model, "Codex / Astra 6.3 / High (req)");
+    assert_eq!(settings[3].provider, "Codex");
+    assert_eq!(settings[3].model, "Astra 6.3");
+    assert_eq!(settings[3].effort, "High (req)");
     assert_eq!(settings[3].confirmed, "Pending");
     let md = model_execution::history_markdown(&run.metadata);
     assert_eq!(md.lines().count(), 3);
+    let lines = md.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines[0],
+        "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed | Notes |"
+    );
+    assert_eq!(
+        lines[1],
+        "| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- | --- |"
+    );
+    assert!(md.contains("| Codex<br>Codex<br>Codex<br>Codex |"), "{md}");
+    assert!(
+        md.contains("| gpt-6.3-astra<br>gpt-6.3-astra<br>gpt-6.3-astra → gpt-5<br>gpt-6.3-astra |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| High → Medium<br>High → Medium<br>Managed<br>High (req) |"),
+        "{md}"
+    );
     assert!(md.contains("No<br>Yes<br>Yes<br>Pending"));
     assert!(md.contains("<br>Fallback"));
     assert!(!md.contains("&lt;c&gt;"));
@@ -3325,12 +3470,13 @@ fn opencode_go_models_shorten_in_summaries_and_history_while_markdown_keeps_full
     );
     run.metadata.step_executions[0].requests.push(request);
     let rows = model_execution::history(&run.metadata, false);
-    assert_eq!(rows[0].settings[0].model, "OpenCode / gpt-6-luna / High");
+    assert_eq!(rows[0].settings[0].provider, "OpenCode");
+    assert_eq!(rows[0].settings[0].model, "gpt-6-luna");
+    assert_eq!(rows[0].settings[0].effort, "High");
     let full = model_execution::history(&run.metadata, true);
-    assert_eq!(
-        full[0].settings[0].model,
-        "OpenCode / opencode-go/gpt-6-luna / High"
-    );
+    assert_eq!(full[0].settings[0].provider, "OpenCode");
+    assert_eq!(full[0].settings[0].model, "opencode-go/gpt-6-luna");
+    assert_eq!(full[0].settings[0].effort, "High");
     let md = model_execution::history_markdown(&run.metadata);
     assert!(md.contains("opencode-go/gpt-6-luna"), "{md}");
 }
@@ -3460,9 +3606,13 @@ fn history_attempt_usage_reconciles_and_keeps_numbering_and_markdown() {
         model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].settings[0].step, "Plan #1");
-    assert_eq!(rows[0].settings[0].tokens, "1.2M / 25.1k / 60");
+    assert_eq!(rows[0].settings[0].tokens_in, "1.2M");
+    assert_eq!(rows[0].settings[0].tokens_out, "25.1k");
+    assert_eq!(rows[0].settings[0].cached, "60");
     assert_eq!(rows[1].settings[0].step, "Plan #2");
-    assert_eq!(rows[1].settings[0].tokens, "500.0k / 50 / 5");
+    assert_eq!(rows[1].settings[0].tokens_in, "500.0k");
+    assert_eq!(rows[1].settings[0].tokens_out, "50");
+    assert_eq!(rows[1].settings[0].cached, "5");
     let history = model_execution::StepHistory::capture_with_usage(
         &run.metadata,
         "plan",
@@ -3471,11 +3621,9 @@ fn history_attempt_usage_reconciles_and_keeps_numbering_and_markdown() {
     .unwrap();
     assert_eq!(history.rows[0].settings[0].step, "Plan #1");
     assert_eq!(history.rows[1].settings[0].step, "Plan #2");
-    assert!(
-        history.markdown.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
-        )
-    );
+    assert!(history.markdown.starts_with(
+        "| Step | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
+    ));
     assert!(history.markdown.contains("| Plan #1 |"));
     assert!(history.markdown.contains("1.2M"));
     app.open_task_tab(id);
@@ -3485,19 +3633,21 @@ fn history_attempt_usage_reconciles_and_keeps_numbering_and_markdown() {
     for header in [
         "Step",
         "Cost",
-        "Tokens in/out/cached",
-        "Provider/Model/Effort",
+        "In",
+        "Out",
+        "Cached",
+        "Provider",
+        "Model",
+        "Effort",
         "Confirmed",
     ] {
         assert!(frame.contains(header), "missing {header}: {frame}");
     }
     app.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
-    assert!(
-        copied.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
-        )
-    );
+    assert!(copied.starts_with(
+        "| Step | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
+    ));
     assert!(copied.contains("| Plan #1 |"));
     assert!(copied.contains("1.2M"));
     let first = first_execution_folder(&mut app, tab);
@@ -3626,9 +3776,11 @@ fn routed_conflict_resolution_usage_belongs_to_its_displayed_attempt() {
         model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].settings[0].step, "Review");
-    assert!(rows[0].settings[0].tokens.starts_with("1.0M / "));
+    assert_eq!(rows[0].settings[0].tokens_in, "1.0M");
     assert_eq!(rows[1].settings[0].step, "Conflict resolution");
-    assert_eq!(rows[1].settings[0].tokens, "2.0M / 25.0k / 0");
+    assert_eq!(rows[1].settings[0].tokens_in, "2.0M");
+    assert_eq!(rows[1].settings[0].tokens_out, "25.0k");
+    assert_eq!(rows[1].settings[0].cached, "0");
 }
 
 #[test]
@@ -3676,9 +3828,12 @@ fn running_attempt_uses_live_usage_then_authoritative_audit() {
     let rows =
         model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
     assert!(
-        rows[0].settings[0].tokens.starts_with("≈40.0k / ≈10.0k / "),
-        "{}",
-        rows[0].settings[0].tokens
+        rows[0].settings[0].tokens_in.starts_with("≈40.0k")
+            && rows[0].settings[0].tokens_out.starts_with("≈10.0k"),
+        "{} / {} / {}",
+        rows[0].settings[0].tokens_in,
+        rows[0].settings[0].tokens_out,
+        rows[0].settings[0].cached
     );
     {
         let _guard = crate::tui::guarded_fs::forbid_io();
@@ -3783,7 +3938,9 @@ fn missing_or_corrupt_attempt_audits_and_single_attempt_fallback() {
         model_execution::history_with_usage(&run.metadata, false, &app.execution_usage_map(id));
     assert_ne!(rows[0].settings[0].cost, "—");
     assert_eq!(rows[1].settings[0].cost, "—");
-    assert_eq!(rows[1].settings[0].tokens, "— / — / —");
+    assert_eq!(rows[1].settings[0].tokens_in, "—");
+    assert_eq!(rows[1].settings[0].tokens_out, "—");
+    assert_eq!(rows[1].settings[0].cached, "—");
 
     let (_fallback_temp, fallback_root) = temp_root();
     let (mut fallback, _) =
@@ -3848,12 +4005,14 @@ fn opencode_go_label_collisions_keep_requested_confirmed_history_accurate() {
     );
     run.metadata.step_executions[0].requests.push(request);
     let rows = model_execution::history(&run.metadata, false);
-    assert_eq!(
-        rows[0].settings[0].model,
-        "OpenCode / glm-5.4 → opencode-go/glm-5.4 / High"
-    );
+    assert_eq!(rows[0].settings[0].provider, "OpenCode");
+    assert_eq!(rows[0].settings[0].model, "glm-5.4 → opencode-go/glm-5.4");
+    assert_eq!(rows[0].settings[0].effort, "High");
     let md = model_execution::history_markdown(&run.metadata);
-    assert!(md.contains("glm-5.4 → opencode-go/glm-5.4"), "{md}");
+    assert!(
+        md.contains("| OpenCode | glm-5.4 → opencode-go/glm-5.4 | High |"),
+        "{md}"
+    );
 }
 
 #[test]
@@ -3886,19 +4045,21 @@ fn completed_history_omits_status_and_profile_while_keeping_context() {
         let frame = render_to_text(&mut app, 180, 50);
         let header = frame
             .lines()
-            .find(|line| line.contains("Tokens in/out/cached"))
+            .find(|line| {
+                line.contains("Provider") && line.contains("Model") && line.contains("Effort")
+            })
             .unwrap();
         assert!(
             !header.contains("Status") && !header.contains("Profile"),
             "{frame}"
         );
-        assert!(header.contains("Provider/Model/Effort"), "{frame}");
+        assert!(header.contains("Cached"), "{frame}");
         app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
         app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
         let copied = take_test_clipboard_text().unwrap();
         let (table, _) = copied.split_once("\n\n").unwrap();
         assert!(table.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+            "| Step | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed | Notes |"
         ));
         assert!(!table.contains("High profile") && !table.contains("| Profile |"));
         assert!(!table.contains("Manually selected"), "{table}");
@@ -3910,14 +4071,11 @@ fn completed_history_omits_status_and_profile_while_keeping_context() {
         );
         assert!(!table.contains("Plan execution 2"), "{table}");
         let narrow = render_to_text(&mut app, 32, 18);
-        for label in [
-            "Provider/Model/Effort:",
-            "Tokens in/out/cached:",
-            "Confirmed:",
-            "Notes:",
-        ] {
+        for label in ["Provider:", "Model:", "Effort:", "Confirmed:", "Notes:"] {
             assert!(narrow.contains(label), "missing {label}: {narrow}");
         }
+        assert!(!narrow.contains("Provider/Model/Effort:"), "{narrow}");
+        assert!(!narrow.contains("Tokens in/out/cached:"), "{narrow}");
         assert!(!narrow.contains("Profile:"), "{narrow}");
         assert!(!narrow.contains("High profile"), "{narrow}");
     }
@@ -3936,7 +4094,9 @@ fn completed_history_omits_status_and_profile_while_keeping_context() {
         let frame = render_to_text(&mut artifacts, 180, 50);
         let header = frame
             .lines()
-            .find(|line| line.contains("Tokens in/out/cached"))
+            .find(|line| {
+                line.contains("Provider") && line.contains("Model") && line.contains("Effort")
+            })
             .unwrap();
         assert!(
             !header.contains("Status") && !header.contains("Profile"),
@@ -3945,7 +4105,7 @@ fn completed_history_omits_status_and_profile_while_keeping_context() {
         artifacts.copy_selected_artifact_file(tab);
         let copied = take_test_clipboard_text().unwrap();
         assert!(copied.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed | Notes |"
+            "| Step | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed | Notes |"
         ));
         assert!(!copied.contains("Manually selected"), "{copied}");
     }
@@ -3975,7 +4135,7 @@ fn history_status_column_follows_attempt_outcomes_per_step_and_artifacts() {
     assert_eq!(history.rows[0].status, "Failed");
     assert_eq!(history.rows[1].status, "Completed");
     assert!(history.markdown.starts_with(
-        "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+        "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
     ));
     let id = run.metadata.id;
     let mut artifacts = test_app(root.clone());
@@ -3986,7 +4146,7 @@ fn history_status_column_follows_attempt_outcomes_per_step_and_artifacts() {
     artifacts.copy_selected_artifact_file(tab);
     let copied = take_test_clipboard_text().unwrap();
     assert!(copied.starts_with(
-        "| Step | Status | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
+        "| Step | Status | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
     ));
     assert!(copied.contains("| Failed |"), "{copied}");
     assert!(copied.contains("| Completed |"), "{copied}");
@@ -4001,11 +4161,9 @@ fn history_status_column_follows_attempt_outcomes_per_step_and_artifacts() {
     review.metadata.step_executions[0].requests.push(request);
     let history = model_execution::StepHistory::capture(&review.metadata, "review").unwrap();
     assert_eq!(history.rows[0].status, "Completed");
-    assert!(
-        history.markdown.starts_with(
-            "| Step | Cost | Tokens in/out/cached | Provider/Model/Effort | Confirmed |"
-        )
-    );
+    assert!(history.markdown.starts_with(
+        "| Step | Cost | In | Out | Cached | Provider | Model | Effort | Confirmed |"
+    ));
 }
 
 #[test]
@@ -4091,23 +4249,45 @@ fn history_token_cells_cover_normal_zero_incomplete_and_unavailable_attempts() {
         },
     );
     let rows = model_execution::history_with_usage(&run.metadata, false, &usage);
-    assert_eq!(rows[0].settings[0].tokens, "1.2M / 25.1k / 60");
+    assert_eq!(rows[0].settings[0].tokens_in, "1.2M");
+    assert_eq!(rows[0].settings[0].tokens_out, "25.1k");
+    assert_eq!(rows[0].settings[0].cached, "60");
+    assert_eq!(rows[0].settings[0].provider, "Codex → AGY");
     assert!(
-        rows[0].settings[0].model.starts_with("Codex → AGY / ")
-            && rows[0].settings[0].model.ends_with(" / High → Medium"),
-        "{}",
-        rows[0].settings[0].model
+        rows[0].settings[0]
+            .model
+            .to_ascii_lowercase()
+            .contains("astra")
     );
-    assert_eq!(rows[1].settings[0].tokens, "0 / 0 / 0");
-    assert_eq!(rows[2].settings[0].tokens, "1.0M+ / 500+ / —");
-    assert_eq!(rows[3].settings[0].tokens, "— / — / —");
+    assert_eq!(rows[0].settings[0].effort, "High → Medium");
+    assert_eq!(rows[1].settings[0].tokens_in, "0");
+    assert_eq!(rows[1].settings[0].tokens_out, "0");
+    assert_eq!(rows[1].settings[0].cached, "0");
+    assert_eq!(rows[2].settings[0].tokens_in, "1.0M+");
+    assert_eq!(rows[2].settings[0].tokens_out, "500+");
+    assert_eq!(rows[2].settings[0].cached, "—");
+    assert_eq!(rows[3].settings[0].tokens_in, "—");
+    assert_eq!(rows[3].settings[0].tokens_out, "—");
+    assert_eq!(rows[3].settings[0].cached, "—");
     assert_eq!(rows[3].settings[0].cost, "—");
     assert_eq!(rows.len(), 4);
     let history =
         model_execution::StepHistory::capture_with_usage(&run.metadata, "plan", &usage).unwrap();
-    assert!(history.markdown.contains("1.2M / 25.1k / 60"));
-    assert!(history.markdown.contains("1.0M+ / 500+ / —"));
-    assert!(history.markdown.contains("— / — / —"));
+    assert!(
+        history.markdown.contains("| 1.2M | 25.1k | 60 |"),
+        "{}",
+        history.markdown
+    );
+    assert!(
+        history.markdown.contains("| 1.0M+ | 500+ | — |"),
+        "{}",
+        history.markdown
+    );
+    assert!(
+        history.markdown.contains("| — | — | — |"),
+        "{}",
+        history.markdown
+    );
 }
 
 fn tests_preview(root: &Utf8Path, result: serde_json::Value) -> CompletionResultDialog {

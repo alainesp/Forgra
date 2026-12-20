@@ -1026,6 +1026,18 @@ pub(in crate::tui) fn render_completion_result_dialog(
     let row_width =
         labels.iter().map(|s| s.len() as u16).sum::<u16>() + gap * (labels.len() - 1) as u16;
     let padding = if width < row_width + 6 { 0 } else { 2 };
+    let width = if let Some(history) = &dialog.history {
+        let max_width = width.max((u32::from(area.width) * 9 / 10) as u16);
+        crate::tui::tasks::history_dialog_width(
+            history,
+            icon_mode,
+            width,
+            max_width,
+            |dialog_width| dialog_width.saturating_sub(2 + 2 * padding).max(1),
+        )
+    } else {
+        width
+    };
     let tests = match &dialog.result {
         CompletionResult::Tests(result) => Some(TestsSizing::new(
             &result.text(palette),

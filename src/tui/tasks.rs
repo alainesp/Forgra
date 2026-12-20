@@ -3638,27 +3638,32 @@ impl TuiApp {
         task_id: Uuid,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        self.launch_resume_with_reason(task_id, ResumeReason::Recovery, app_tx)
+    }
+
+    pub(super) fn launch_resume_with_reason(
+        &mut self,
+        task_id: Uuid,
+        reason: ResumeReason,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
         if !self.ensure_workspace_owner("resume tasks") {
             bail!("passive TUI cannot resume tasks");
         }
         let store = ArtifactStore::find_from(&self.state_dir, task_id)?;
         let lock = store.acquire_execution_lock()?;
-        let existing_active = self
-            .active_tasks
-            .iter()
-            .find_map(|(task_key, active)| (active.task_id == Some(task_id)).then_some(*task_key));
+        let existing_active = self.active_task_key_for_task_id(task_id);
         let active_context_tab_id = self.active_pane_tab_id().filter(|tab_id| {
             self.tab_by_id(*tab_id)
                 .is_some_and(|tab| tab_displays_task(tab, task_id))
         });
-        if let Some(task_key) = existing_active {
+        if existing_active.is_some() {
             let can_resume_existing = self
                 .recent_task(task_id)
                 .is_some_and(|run| self.dashboard_task_card_resume_action_available(run));
             if !can_resume_existing {
                 bail!("task {task_id} is already active");
             }
-            self.active_tasks.remove(&task_key);
         }
         let recent = self.recent_task(task_id);
         let workflow_id = recent.map_or_else(
@@ -3672,10 +3677,16 @@ impl TuiApp {
                 .map(|input| input.user_prompt.clone())
         });
         let mut metadata = store.read_metadata()?;
+        if matches!(metadata.status, TaskStatus::Queued | TaskStatus::Running) {
+            bail!("task {task_id} is already active");
+        }
         if matches!(metadata.kind, TaskKind::SubtaskGroup { .. }) {
             bail!("resume a stopped aggregate delivery with forgra task resume {task_id}");
         }
         if recoverable_graphless_workflow_task(&metadata) {
+            if let Some(key) = existing_active {
+                self.active_tasks.remove(&key);
+            }
             let workflow_id = metadata.workflow_id.clone();
             let input = metadata
                 .input
@@ -3732,7 +3743,11 @@ impl TuiApp {
             if let Some(problem) = evaluation.problem_message() {
                 metadata.dependency_blocker = Some(problem.clone());
                 metadata.worktree_recovery_error = None;
-                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                self.block_scheduled_task(&store, &mut metadata)?;
+                if let Some(key) = existing_active {
+                    self.detach_scheduled_task(key, task_id);
+                }
+                self.refresh_tasks();
                 self.status_message = Some(format!("task {task_id} blocked: {problem}"));
                 return Ok(());
             }
@@ -3743,23 +3758,48 @@ impl TuiApp {
             }
         };
 
-        store.set_task_status(&mut metadata, next_status)?;
-        let outcome = TaskOutcome::from_store(&store, &metadata);
-        let manifest = if tui_launch_manifest_path(store.root()).exists() {
+        let mut manifest = if tui_launch_manifest_path(store.root()).try_exists()? {
             read_tui_launch_manifest(store.root())?
         } else {
             TuiLaunchManifest::resume_workflow(options)
         };
+        manifest.answer_order = match reason {
+            ResumeReason::Answer { .. } => Some(self.allocate_answer_order()?),
+            ResumeReason::Recovery if metadata.status == TaskStatus::WaitingForDependencies => {
+                manifest.answer_order
+            }
+            ResumeReason::Recovery => None,
+        };
+        // Publish the launch before making it runnable. A failed write leaves
+        // the saved answer stopped and recoverable, never queued as ordinary work.
+        let manifest = manifest.with_prepared_minimum(&self.state_dir, task_id)?;
+        write_tui_launch_manifest(store.root(), &manifest)?;
+        store.set_task_status(&mut metadata, next_status)?;
+        if let Some(key) = existing_active {
+            if matches!(reason, ResumeReason::Answer { reserved: true })
+                && next_status == TaskStatus::Queued
+            {
+                // Keep the slot through a failed refresh and reject snapshots
+                // already in flight when the answer was persisted.
+                self.task_dashboard_projection.invalidate();
+                let generation = self.task_dashboard_projection.published_generation();
+                let active = self.active_tasks.get_mut(&key).unwrap();
+                active.worker_exited = true;
+                active.phase = ActiveTaskPhase::Queued;
+                active.reservation = Some(SlotReservation::Handoff(generation));
+            } else {
+                self.active_tasks.remove(&key);
+            }
+        }
         let source_tab_id = active_context_tab_id;
         let should_open_output = source_tab_id.is_some();
-        self.enqueue_prepared_task_pending(
-            outcome,
+        self.hydrate_prepared_task(
+            task_id,
             workflow_id,
             prompt,
             source_tab_id,
             should_open_output,
             !should_open_output,
-            &manifest,
         )?;
         drop(lock);
         self.try_start_queued_tasks(app_tx);
@@ -3787,6 +3827,7 @@ impl TuiApp {
             TaskEvent::Started { task_id, task_dir } => {
                 let tab_id = if let Some(active) = self.active_tasks.get_mut(&task_key) {
                     active.phase = ActiveTaskPhase::Running;
+                    active.answer_order = None;
                     active.task_id = Some(task_id);
                     active.task_dir = Some(task_dir);
                     active.progress = Default::default();

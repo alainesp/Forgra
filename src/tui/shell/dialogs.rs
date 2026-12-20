@@ -10705,6 +10705,7 @@ impl TuiApp {
                     .as_ref()
                     .map(|feedback| feedback.edit.trimmed_text())
                     .unwrap_or_default();
+                let reason = self.answer_resume_reason(question.task_id);
                 if let Some(state) = self.user_question_state.as_mut()
                     && let Some(draft) = state.draft.review.as_mut()
                 {
@@ -10764,7 +10765,7 @@ impl TuiApp {
                 self.user_question_state = None;
                 self.saved_user_question_drafts.remove(&key_id);
                 self.refresh_tasks();
-                self.launch_resume_task(question.task_id, app_tx)?;
+                self.launch_resume_with_reason(question.task_id, reason, app_tx)?;
             }
             return Ok(());
         }
@@ -11457,6 +11458,7 @@ impl TuiApp {
         let key_id = user_question_key(question);
         match button {
             ApprovalButton::Continue => {
+                let reason = self.answer_resume_reason(question.task_id);
                 let blocking_override = review_checklist(question)
                     .is_some_and(|review| review.artifact.is_blocking(review.minimum));
                 let result = if blocking_override {
@@ -11485,7 +11487,7 @@ impl TuiApp {
                 self.user_question_state = None;
                 self.saved_user_question_drafts.remove(&key_id);
                 self.refresh_tasks();
-                self.launch_resume_task(question.task_id, app_tx)?;
+                self.launch_resume_with_reason(question.task_id, reason, app_tx)?;
                 if blocking_override {
                     self.status_message = Some(
                         "blocking review override persisted; workflow queued to continue"
@@ -11559,7 +11561,7 @@ impl TuiApp {
                     self.layout.displayed_conflict_review,
                 )?;
                 if let Some(key) = self.active_task_key_for_task_id(question.task_id) {
-                    self.detach_blocked_task(key, question.task_id);
+                    self.detach_scheduled_task(key, question.task_id);
                 }
                 self.dismissed_user_questions.remove(&key_id);
                 self.restored_blocked_questions.remove(&key_id);
@@ -11768,6 +11770,7 @@ impl TuiApp {
         if !self.saved_question_is_current(question)? {
             return Ok(());
         }
+        let reason = self.answer_resume_reason(question.task_id);
         let Some(outcome) = answer_user_step_if_current(
             &self.state_dir,
             question.task_id,
@@ -11791,7 +11794,7 @@ impl TuiApp {
         self.saved_user_question_drafts.remove(&key_id);
         self.refresh_tasks();
         if outcome.status != TaskStatus::WaitingForUser {
-            self.launch_resume_task(question.task_id, app_tx)?;
+            self.launch_resume_with_reason(question.task_id, reason, app_tx)?;
         }
         self.sync_modal_dialog_reveal_override();
         Ok(())

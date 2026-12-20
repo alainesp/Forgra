@@ -1,9 +1,20 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum SlotReservation {
+    Until(tokio::time::Instant),
+    // Ignore the pre-answer dashboard generation until the launch is visible.
+    Handoff(u64),
+    // A serial prompt or an answered continuation awaiting admission.
+    Reserved,
+}
+
 pub(super) struct ActiveTask {
     pub(super) progress: crate::agent_progress::Progress,
     pub(super) phase: ActiveTaskPhase,
     pub(super) worker_exited: bool,
+    pub(super) reservation: Option<SlotReservation>,
+    pub(super) answer_order: Option<u64>,
     pub(super) stop_requested: bool,
     pub(super) cancellation_token: CancellationToken,
     pub(super) tab_id: Option<u64>,
@@ -319,6 +330,23 @@ impl ActiveTaskSemanticTranscriptState {
 }
 
 impl ActiveTask {
+    pub(super) fn slot_reserved(&self) -> bool {
+        match self.reservation {
+            Some(SlotReservation::Until(deadline)) => tokio::time::Instant::now() < deadline,
+            Some(SlotReservation::Handoff(_) | SlotReservation::Reserved) => true,
+            None => false,
+        }
+    }
+
+    pub(super) fn has_worker(&self) -> bool {
+        !self.worker_exited
+            && (self.phase == ActiveTaskPhase::Running || self.live_answer_sender.is_some())
+    }
+
+    pub(super) fn occupies_slot(&self) -> bool {
+        self.slot_reserved() || self.has_worker()
+    }
+
     pub(super) fn is_starting(&self, run: Option<&RecentTask>) -> bool {
         self.live_answer_sender.is_some()
             && !self.worker_exited
@@ -339,6 +367,8 @@ impl ActiveTask {
         Self {
             phase: ActiveTaskPhase::Queued,
             worker_exited: false,
+            reservation: None,
+            answer_order: None,
             stop_requested: false,
             cancellation_token: CancellationToken::new(),
             tab_id,

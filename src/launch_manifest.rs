@@ -57,6 +57,8 @@ pub struct TuiLaunchManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     serial_predecessors: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answer_order: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) audit_codebase: Option<serde_json::Value>,
     #[serde(flatten)]
     pub(crate) operation: TuiLaunchOperation,
@@ -91,6 +93,7 @@ impl TuiLaunchManifest {
             version: TUI_LAUNCH_MANIFEST_VERSION,
             acp_backed: false,
             serial_predecessors: Vec::new(),
+            answer_order: None,
             audit_codebase: None,
             operation,
         };
@@ -308,6 +311,27 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
     if metadata.status == TaskStatus::Blocked {
         return Ok(TaskOutcome::from_store(&store, &metadata));
     }
+    // A prerequisite can change while a continuation awaits capacity or
+    // confirmation. Return it to the scheduler instead of polling in a worker.
+    if control.tui_owned && manifest.answer_order.is_some() && !metadata.depends_on.is_empty() {
+        let evaluation = crate::task_dependencies::evaluate_task_dependencies(&base, &metadata);
+        if !evaluation.is_satisfied() && evaluation.problem_message().is_none() {
+            let mut metadata = metadata;
+            let cancelled = control.cancellation_token.is_cancelled();
+            let status = if cancelled {
+                TaskStatus::Stopped
+            } else {
+                TaskStatus::WaitingForDependencies
+            };
+            store
+                .set_task_status(&mut metadata, status)
+                .context(LaunchStorageError)?;
+            if cancelled {
+                remove_tui_launch_manifest(store.root()).context(LaunchStorageError)?;
+            }
+            return Ok(TaskOutcome::from_store(&store, &metadata));
+        }
+    }
     let prerequisites = EffectivePrerequisites::from_metadata(
         &metadata,
         serial_predecessors
@@ -377,13 +401,14 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
 
 fn tui_launch_manifest_after_run(
     outcome: &TaskOutcome,
-    manifest: TuiLaunchManifest,
+    mut manifest: TuiLaunchManifest,
 ) -> Result<Option<TuiLaunchManifest>> {
     Ok(match outcome.status {
         TaskStatus::WaitingForUser => Some(manifest.recovered_running_manifest()),
         TaskStatus::Blocked | TaskStatus::Stopped
             if launch_was_dependency_blocked_before_execution(outcome)? =>
         {
+            manifest.answer_order = None;
             Some(manifest)
         }
         _ => None,
@@ -542,6 +567,13 @@ mod tests {
         assert!(!object.contains_key("serial_predecessors"));
         assert!(!object.contains_key("subtask_planner"));
         assert!(!object.contains_key("audit_codebase"));
+        assert!(!object.contains_key("answer_order"));
+        assert_eq!(
+            serde_json::from_value::<TuiLaunchManifest>(value)
+                .unwrap()
+                .answer_order,
+            None
+        );
     }
 
     #[test]
@@ -568,6 +600,7 @@ mod tests {
         );
         let audit_codebase = serde_json::json!({"focus": "queue apply"});
         manifest.audit_codebase = Some(audit_codebase.clone());
+        manifest.answer_order = Some(7);
         let predecessor = Uuid::new_v4();
         manifest = manifest.with_serial_predecessors([predecessor]);
         let outcome = TaskOutcome {
@@ -581,6 +614,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(retained.serial_predecessors(), [predecessor]);
+        assert_eq!(retained.answer_order, None);
         assert_eq!(retained.audit_codebase, Some(audit_codebase));
         let TuiLaunchOperation::Resume { options } = retained.operation else {
             panic!("expected resume manifest");

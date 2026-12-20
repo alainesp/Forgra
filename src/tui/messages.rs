@@ -496,24 +496,46 @@ impl TuiApp {
         message: TuiTaskMessage,
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
+        let task_key = match &message {
+            TuiTaskMessage::Finished { task_key, .. }
+            | TuiTaskMessage::Deferred { task_key, .. }
+            | TuiTaskMessage::Event { task_key, .. }
+            | TuiTaskMessage::Events { task_key, .. } => task_key,
+        };
+        // A replacement launch always has a fresh key. Late events must not
+        // resurrect its predecessor or reset an existing prompt deadline.
+        let Some(active) = self
+            .active_tasks
+            .get_mut(task_key)
+            .filter(|a| !a.worker_exited)
+        else {
+            return;
+        };
         let finished = matches!(message, TuiTaskMessage::Finished { .. });
         self.dashboard_frame_cache.clear();
         match message {
-            TuiTaskMessage::Deferred { task_key, reason } => {
-                if let Some(active) = self.active_tasks.get_mut(&task_key)
-                    && active.stop_requested
-                {
-                    let id = active.task_id;
-                    active.live_answer_sender = None;
-                    active.phase = ActiveTaskPhase::Queued;
-                    if let Err(error) = self.stop_queued_run(task_key) {
-                        self.error_message = Some(format!("{error:#}"));
-                    } else if let Some(id) = id {
-                        self.replace_active_task_tab(task_key, id);
-                    }
-                    self.request_workflow_refresh(true);
-                    return;
+            // A stop can arrive after admission deferred but before we received its result.
+            TuiTaskMessage::Deferred { task_key, .. }
+            | TuiTaskMessage::Finished {
+                task_key,
+                result:
+                    Ok(TaskOutcome {
+                        status: TaskStatus::WaitingForDependencies,
+                        ..
+                    }),
+            } if active.stop_requested => {
+                let id = active.task_id;
+                active.live_answer_sender = None;
+                active.phase = ActiveTaskPhase::Queued;
+                if let Err(error) = self.stop_queued_run(task_key) {
+                    self.error_message = Some(format!("{error:#}"));
+                } else if let Some(id) = id {
+                    self.replace_active_task_tab(task_key, id);
                 }
+                self.request_workflow_refresh(true);
+                return;
+            }
+            TuiTaskMessage::Deferred { task_key, reason } => {
                 if let Some(active) = self.active_tasks.remove(&task_key)
                     && let Some(id) = active.task_id
                 {
@@ -549,8 +571,17 @@ impl TuiApp {
                 }
                 let diagnostic = self.is_active_diagnostic(task_key);
                 if outcome.status == TaskStatus::WaitingForUser {
+                    let serial = self.active_task_is_serial(task_key);
                     if let Some(active) = self.active_tasks.get_mut(&task_key) {
                         active.worker_exited = true;
+                        active.answer_order = None;
+                        active.reservation = Some(if serial {
+                            SlotReservation::Reserved
+                        } else {
+                            SlotReservation::Until(
+                                tokio::time::Instant::now() + Duration::from_secs(120),
+                            )
+                        });
                         active.rate_limit_started_at = None;
                         active.task_id = Some(outcome.task_id);
                         active.task_dir = Some(outcome.task_dir.clone());
@@ -654,6 +685,10 @@ impl TuiApp {
             suppress_step_failure_dialog,
         } in std::mem::take(&mut self.pending_finishes)
         {
+            if status == Some(TaskStatus::WaitingForDependencies) {
+                // Admission deferred. Keep any extractor for the eventual run.
+                continue;
+            }
             if let Some(status) = status {
                 let handled_feature_suggestions =
                     match self.handle_feature_suggestions_terminal_run(task_id, status) {

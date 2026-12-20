@@ -32,11 +32,27 @@ struct QueuedRunSnapshot {
     serial_predecessors: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct QueuedTaskOrder {
-    created_at: OffsetDateTime,
-    task_id: Uuid,
-    task_key: TaskKey,
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ResumeReason {
+    Recovery,
+    Answer { reserved: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LaunchPriority {
+    Reserved(u64),
+    Answer(u64),
+    Ordinary,
+}
+
+impl LaunchPriority {
+    fn new(order: Option<u64>, reserved: bool) -> Self {
+        match order {
+            Some(order) if reserved => Self::Reserved(order),
+            Some(order) => Self::Answer(order),
+            None => Self::Ordinary,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +63,7 @@ enum QueuedTaskHydrationMode {
 
 #[derive(Debug, Clone)]
 struct QueuedTaskRegistration<'a> {
+    reserved: bool,
     task_key: TaskKey,
     task_id: Uuid,
     task_dir: Utf8PathBuf,
@@ -70,52 +87,90 @@ struct QueuedTaskHydrationOverrides {
 }
 
 impl TuiApp {
+    pub(super) fn answer_resume_reason(&self, task_id: Uuid) -> ResumeReason {
+        let reserved = self
+            .active_task_key_for_task_id(task_id)
+            .is_some_and(|key| self.active_tasks[&key].occupies_slot());
+        ResumeReason::Answer { reserved }
+    }
+
+    fn projected_answer_order(&self, id: Uuid) -> Option<u64> {
+        self.dashboard_task_projections
+            .get(&id)?
+            .manifest
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .answer_order
+    }
+
+    pub(super) fn allocate_answer_order(&mut self) -> Result<u64> {
+        // Include durable launches outside the hydration window on restart.
+        let last = self
+            .dashboard_task_projections
+            .values()
+            .filter_map(|p| p.manifest.as_ref()?.as_ref().ok()?.answer_order)
+            .fold(self.last_answer_order, u64::max);
+        self.last_answer_order = last.checked_add(1).context("answer order exhausted")?;
+        Ok(self.last_answer_order)
+    }
+
     fn projected_manifest_present(&self, task: &RecentTask) -> bool {
         self.dashboard_task_projections
             .get(&task.metadata.id)
             .is_some_and(|projection| projection.manifest.is_some())
     }
 
+    // Called under the task's execution lock. Blocking withdraws the queued
+    // reply but keeps the operation, options and prerequisites for recovery.
+    pub(super) fn block_scheduled_task(
+        &self,
+        store: &ArtifactStore,
+        metadata: &mut TaskMetadata,
+    ) -> Result<()> {
+        store.set_task_status(metadata, TaskStatus::Blocked)?;
+        if self.projected_answer_order(metadata.id).is_some() {
+            let mut manifest = read_tui_launch_manifest(store.root())?;
+            manifest.answer_order = None;
+            write_tui_launch_manifest(store.root(), &manifest)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn try_start_queued_tasks(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
         if !self.ensure_workspace_owner("start queued tasks") {
             return;
         }
-        let blocked = self
+        // Only retire idle rows. Admission and execution both own a worker
+        // even when a projection already shows its next status.
+        let inactive = self
             .active_tasks
             .iter()
             .filter_map(|(&key, active)| {
                 let id = active.task_id?;
-                ((active.worker_exited
-                    || (active.phase == ActiveTaskPhase::Queued
-                        && active.live_answer_sender.is_none()))
-                    && self
-                        .recent_task(id)
-                        .is_some_and(|task| task.metadata.status == TaskStatus::Blocked))
-                .then_some((key, id))
+                if active.has_worker()
+                    || matches!(active.reservation, Some(SlotReservation::Handoff(generation))
+                        if generation == self.task_dashboard_projection.published_generation())
+                {
+                    return None;
+                }
+                let Some(task) = self.recent_task(id) else {
+                    return active.worker_exited.then_some((key, id));
+                };
+                let terminal = matches!(
+                    task.metadata.status,
+                    TaskStatus::Blocked
+                        | TaskStatus::Stopped
+                        | TaskStatus::Failed
+                        | TaskStatus::Completed
+                        | TaskStatus::CompletedPendingDelivery
+                );
+                (terminal || (active.phase == ActiveTaskPhase::Queued && self.launch_waiting(task)))
+                    .then_some((key, id))
             })
             .collect::<Vec<_>>();
-        for (key, id) in blocked {
-            self.detach_blocked_task(key, id);
-        }
-        // A changed projection can make an already hydrated row ineligible.
-        // Return it to the durable FIFO so recovery can use the bounded window.
-        let waiting = self
-            .active_tasks
-            .iter()
-            .filter_map(|(&key, active)| {
-                let id = active.task_id?;
-                (active.phase == ActiveTaskPhase::Queued
-                    && active.live_answer_sender.is_none()
-                    && self
-                        .dashboard_task_projections
-                        .get(&id)
-                        .is_some_and(|p| p.git_wait.is_some()))
-                .then_some((key, id))
-            })
-            .collect::<Vec<_>>();
-        for (key, id) in waiting {
-            self.replace_active_task_tab(key, id);
-            self.active_tasks.remove(&key);
+        for (key, id) in inactive {
+            self.detach_scheduled_task(key, id);
         }
         if !self.dependency_snapshot_ready() {
             return;
@@ -131,19 +186,18 @@ impl TuiApp {
         if self.display_unavailable() {
             return;
         }
-        loop {
-            let used_slots = self.active_task_slot_count();
-            if used_slots >= self.max_active_tasks {
-                break;
-            }
-            if self.has_running_serial_run() {
-                break;
-            }
-            let Some(task_key) = self.next_queued_task_key() else {
-                break;
-            };
+        while let Some(task_key) = self.next_queued_task_key() {
             let queued_is_serial = self.active_task_is_serial(task_key);
-            if queued_is_serial && used_slots > 0 {
+            // A reserved continuation replaces its own slot, including when
+            // that slot is the sole exclusive serial owner.
+            let reserved = self.active_tasks[&task_key].slot_reserved();
+            let others = self
+                .active_task_slot_count()
+                .saturating_sub(usize::from(reserved));
+            if others >= self.max_active_tasks
+                || (queued_is_serial && others > 0)
+                || (!queued_is_serial && self.has_running_serial_run())
+            {
                 break;
             }
             if queued_is_serial
@@ -245,15 +299,37 @@ impl TuiApp {
             .clone()
             .with_prepared_minimum(&self.state_dir, task_id)?;
         write_tui_launch_manifest(&outcome.task_dir, &manifest)?;
-        self.refresh_tasks();
-        self.hydrate_queued_task_window_with_overrides(QueuedTaskHydrationOverrides {
+        self.hydrate_prepared_task(
             task_id,
             workflow_id,
             prompt,
             source_tab_id,
             should_open_output,
             detached,
-        })?;
+        )
+    }
+
+    pub(super) fn hydrate_prepared_task(
+        &mut self,
+        task_id: Uuid,
+        workflow_id: String,
+        prompt: Option<String>,
+        source_tab_id: Option<u64>,
+        should_open_output: bool,
+        detached: bool,
+    ) -> Result<Option<TaskKey>> {
+        self.refresh_tasks();
+        self.hydrate_queued_task_window_inner(
+            QueuedTaskHydrationMode::Live,
+            Some(QueuedTaskHydrationOverrides {
+                task_id,
+                workflow_id,
+                prompt,
+                source_tab_id,
+                should_open_output,
+                detached,
+            }),
+        )?;
         let task_key = self.active_task_key_for_task_id(task_id);
         self.selected_task_card = Some(task_key.map_or(
             TaskCardSelection::Recent(task_id),
@@ -270,13 +346,6 @@ impl TuiApp {
         self.hydrate_queued_task_window_inner(QueuedTaskHydrationMode::StartupRestore, None)
     }
 
-    fn hydrate_queued_task_window_with_overrides(
-        &mut self,
-        overrides: QueuedTaskHydrationOverrides,
-    ) -> Result<usize> {
-        self.hydrate_queued_task_window_inner(QueuedTaskHydrationMode::Live, Some(overrides))
-    }
-
     fn hydrate_queued_task_window_inner(
         &mut self,
         mode: QueuedTaskHydrationMode,
@@ -285,22 +354,32 @@ impl TuiApp {
         let limit = self.active_task_window_limit();
         let tasks = self.durable_queued_launch_tasks_by_order(mode);
         let mut hydrated = 0;
-        'hydrate: for task in tasks {
-            while self
-                .active_tasks
-                .values()
-                .filter(|a| !a.worker_exited)
-                .count()
-                >= limit
+        'hydrate: for (priority, task, replacing) in tasks {
+            if self.launch_waiting(&task) {
+                if task.metadata.serial
+                    && let Some(Ok(manifest)) = self.dashboard_task_projections[&task.metadata.id]
+                        .manifest
+                        .as_ref()
+                {
+                    self.block_on_unsupported_serial_predecessor(&task, manifest)?;
+                }
+                continue;
+            }
+            // A handoff already occupies one entry in the window.
+            while replacing.is_none()
+                && self
+                    .active_tasks
+                    .values()
+                    .filter(|a| !a.worker_exited || a.slot_reserved())
+                    .count()
+                    >= limit
             {
                 if task.metadata.status != TaskStatus::Queued
-                    || !self.evict_dependency_waiting_task_for_hydration()?
+                    || !(self.evict_dependency_waiting_task_for_hydration()?
+                        || self.evict_lower_priority_task(priority))
                 {
                     break 'hydrate;
                 }
-            }
-            if self.active_task_key_for_task_id(task.metadata.id).is_some() {
-                continue;
             }
             let Some(manifest) = self
                 .dashboard_task_projections
@@ -327,6 +406,18 @@ impl TuiApp {
             if manifest.serial_predecessors() != serial_predecessors.as_slice() {
                 manifest = manifest.with_serial_predecessors(serial_predecessors.clone());
                 write_tui_launch_manifest(&task.task_dir, &manifest)?;
+                // A restored batch can have earlier items outside the window.
+                // Keep their place available until the new gate is satisfied.
+                if manifest.answer_order.is_some() {
+                    let mut gate = task.metadata.clone();
+                    gate.depends_on.clone_from(&serial_predecessors);
+                    if !evaluate_task_dependencies(&self.state_dir, &gate).is_satisfied() {
+                        if let Some(key) = replacing {
+                            self.detach_scheduled_task(key, task.metadata.id);
+                        }
+                        continue;
+                    }
+                }
             }
             let task_overrides = overrides
                 .as_ref()
@@ -350,7 +441,11 @@ impl TuiApp {
             let detached = task_overrides
                 .map(|overrides| overrides.detached)
                 .unwrap_or(true);
+            if let Some(key) = replacing {
+                self.active_tasks.remove(&key);
+            }
             self.register_queued_task(QueuedTaskRegistration {
+                reserved: replacing.is_some(),
                 task_key,
                 task_id: task.metadata.id,
                 task_dir: task.task_dir.clone(),
@@ -392,6 +487,8 @@ impl TuiApp {
             .workflow_options()
             .is_some_and(|options| options.diagnostic.is_some());
         active.serial_predecessors = registration.serial_predecessors;
+        active.answer_order = registration.manifest.answer_order;
+        active.reservation = registration.reserved.then_some(SlotReservation::Reserved);
         self.active_tasks.insert(registration.task_key, active);
         self.register_pending_launch_requests(
             registration.task_id,
@@ -414,10 +511,20 @@ impl TuiApp {
             .find_map(|(task_key, active)| (active.task_id == Some(task_id)).then_some(*task_key))
     }
 
+    fn launch_waiting(&self, task: &RecentTask) -> bool {
+        let id = task.metadata.id;
+        self.dashboard_task_projections.get(&id).is_some_and(|p| {
+            p.git_wait.is_some()
+                || (self.projected_answer_order(id).is_some()
+                    && (task.metadata.status == TaskStatus::WaitingForDependencies
+                        || (task.metadata.serial && !p.serial_ready)))
+        })
+    }
+
     fn durable_queued_launch_tasks_by_order(
         &self,
         mode: QueuedTaskHydrationMode,
-    ) -> Vec<RecentTask> {
+    ) -> Vec<(LaunchPriority, RecentTask, Option<TaskKey>)> {
         let mut tasks = self
             .recent_tasks
             .iter()
@@ -431,13 +538,26 @@ impl TuiApp {
                     && self.dashboard_task_projections.get(&task.metadata.id).is_none_or(|p| p.git_wait.is_none())
                     // A worker can exit before its last queued snapshot is replaced.
                     && !self.pending_finishes.iter().any(|finish| finish.task_id == task.metadata.id)
-                    && self.active_task_key_for_task_id(task.metadata.id).is_none()
             })
-            .cloned()
+            .filter_map(|task| {
+                let id = task.metadata.id;
+                let replacing = self.active_task_key_for_task_id(id);
+                if let Some(key) = replacing {
+                    let Some(SlotReservation::Handoff(generation)) = self.active_tasks[&key].reservation else {
+                        return None;
+                    };
+                    if generation == self.task_dashboard_projection.published_generation() {
+                        return None;
+                    }
+                }
+                let priority = LaunchPriority::new(self.projected_answer_order(id), replacing.is_some());
+                Some((priority, task.clone(), replacing))
+            })
             .collect::<Vec<_>>();
-        tasks.sort_by_key(|task| {
+        tasks.sort_by_key(|(priority, task, _)| {
             (
                 durable_launch_status_priority(task.metadata.status),
+                *priority,
                 task.metadata.created_at,
                 task.metadata.id,
             )
@@ -445,10 +565,30 @@ impl TuiApp {
         tasks
     }
 
+    fn evict_lower_priority_task(&mut self, priority: LaunchPriority) -> bool {
+        if priority == LaunchPriority::Ordinary {
+            return false;
+        }
+        let candidate = self
+            .queued_task_keys_by_order()
+            .into_iter()
+            .rev()
+            .find(|key| {
+                let active = &self.active_tasks[key];
+                !active.occupies_slot()
+                    && active.pending_limit_risk_confirmation.is_none()
+                    && LaunchPriority::new(active.answer_order, false) > priority
+            });
+        let Some(key) = candidate else { return false };
+        let id = self.active_tasks[&key].task_id.expect("queued task has id");
+        self.detach_scheduled_task(key, id);
+        true
+    }
+
     fn evict_dependency_waiting_task_for_hydration(&mut self) -> Result<bool> {
         let mut candidates = Vec::new();
         for (task_key, active) in &self.active_tasks {
-            if active.phase != ActiveTaskPhase::Queued {
+            if active.phase != ActiveTaskPhase::Queued || active.occupies_slot() {
                 continue;
             }
             let Some(task_id) = active.task_id else {
@@ -487,8 +627,8 @@ impl TuiApp {
             let evaluation = evaluate_task_dependencies(&run.base, &metadata);
             if let Some(problem) = evaluation.problem_message() {
                 metadata.dependency_blocker = Some(problem);
-                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
-                self.detach_blocked_task(task_key, task_id);
+                self.block_scheduled_task(&store, &mut metadata)?;
+                self.detach_scheduled_task(task_key, task_id);
                 self.refresh_tasks();
                 return Ok(true);
             }
@@ -574,19 +714,13 @@ impl TuiApp {
     pub(super) fn active_task_slot_count(&self) -> usize {
         self.active_tasks
             .values()
-            .filter(|active| {
-                !active.worker_exited
-                    && (active.phase != ActiveTaskPhase::Queued
-                        || active.live_answer_sender.is_some())
-            })
+            .filter(|active| active.occupies_slot())
             .count()
     }
 
     pub(super) fn has_running_serial_run(&self) -> bool {
         self.active_tasks.iter().any(|(task_key, active)| {
-            !active.worker_exited
-                && (active.phase != ActiveTaskPhase::Queued || active.live_answer_sender.is_some())
-                && self.active_task_is_serial(*task_key)
+            active.occupies_slot() && self.active_task_is_serial(*task_key)
         })
     }
 
@@ -615,27 +749,30 @@ impl TuiApp {
             .map(|run| &run.metadata)
     }
 
-    fn queued_task_order(&self, task_key: TaskKey, active: &ActiveTask) -> Option<QueuedTaskOrder> {
-        if active.phase != ActiveTaskPhase::Queued {
+    fn queued_task_order(
+        &self,
+        active: &ActiveTask,
+    ) -> Option<(LaunchPriority, OffsetDateTime, Uuid)> {
+        if active.phase != ActiveTaskPhase::Queued || active.worker_exited {
             return None;
         }
         let task_id = active.task_id?;
         let run = self.recent_task(task_id)?;
-        (run.metadata.status == TaskStatus::Queued).then_some(QueuedTaskOrder {
-            created_at: run.metadata.created_at,
+        (run.metadata.status == TaskStatus::Queued).then_some((
+            LaunchPriority::new(active.answer_order, active.slot_reserved()),
+            run.metadata.created_at,
             task_id,
-            task_key,
-        })
+        ))
     }
 
     fn queued_task_keys_by_order(&self) -> Vec<TaskKey> {
         let mut ordered = self
             .active_tasks
             .iter()
-            .filter_map(|(task_key, active)| self.queued_task_order(*task_key, active))
+            .filter_map(|(task_key, active)| Some((self.queued_task_order(active)?, *task_key)))
             .collect::<Vec<_>>();
-        ordered.sort_by_key(|order| (order.created_at, order.task_id));
-        ordered.into_iter().map(|order| order.task_key).collect()
+        ordered.sort_unstable();
+        ordered.into_iter().map(|(_, key)| key).collect()
     }
 
     fn queued_run_snapshot(&self, task_key: TaskKey) -> Result<QueuedRunSnapshot> {
@@ -748,7 +885,7 @@ impl TuiApp {
                 ) {
                     metadata.dependency_blocker =
                         Some(format!("serial predecessor {id} requires an {error}"));
-                    store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                    self.block_scheduled_task(&store, &mut metadata)?;
                 }
             }
             return Ok(true);
@@ -768,24 +905,28 @@ impl TuiApp {
         let new_order = (new_metadata.created_at, new_metadata.id);
         let new_for_each_batch_id = serial_for_each_batch_id(new_metadata);
         let mut predecessors = Vec::new();
-        for active in self.active_tasks.values() {
-            let Some(active_task_id) = active.task_id else {
-                continue;
-            };
-            if active_task_id == new_metadata.id {
-                continue;
-            }
-            let Some(active_metadata) = active_task_metadata(active)? else {
-                continue;
-            };
-            let active_order = (active_metadata.created_at, active_task_id);
-            let is_ahead = active.phase == ActiveTaskPhase::Running
-                || (matches!(
-                    active_metadata.status,
-                    TaskStatus::Queued | TaskStatus::WaitingForDependencies
-                ) && active_order < new_order);
-            if is_ahead {
-                predecessors.push((active_order, active_task_id));
+        // A continuation was already admitted once. Keep its saved and batch
+        // prerequisites without making unrelated queued launches predecessors.
+        if manifest.answer_order.is_none() {
+            for active in self.active_tasks.values() {
+                let Some(active_task_id) = active.task_id else {
+                    continue;
+                };
+                if active_task_id == new_metadata.id || active.worker_exited {
+                    continue;
+                }
+                let Some(active_metadata) = active_task_metadata(active)? else {
+                    continue;
+                };
+                let active_order = (active_metadata.created_at, active_task_id);
+                let is_ahead = active.phase == ActiveTaskPhase::Running
+                    || (matches!(
+                        active_metadata.status,
+                        TaskStatus::Queued | TaskStatus::WaitingForDependencies
+                    ) && active_order < new_order);
+                if is_ahead {
+                    predecessors.push((active_order, active_task_id));
+                }
             }
         }
         if let Some(batch_id) = new_for_each_batch_id {
@@ -845,6 +986,7 @@ impl TuiApp {
         let (live_answer_sender, live_answer_receiver) = mpsc::unbounded_channel();
         if let Some(active) = self.active_tasks.get_mut(&task_key) {
             active.cancellation_token = token.clone();
+            active.reservation = None;
             active.live_answer_sender = Some(live_answer_sender);
         }
         let control = TaskControl {
@@ -1009,7 +1151,7 @@ impl TuiApp {
         self.refresh_tasks();
     }
 
-    pub(super) fn detach_blocked_task(&mut self, task_key: TaskKey, task_id: Uuid) {
+    pub(super) fn detach_scheduled_task(&mut self, task_key: TaskKey, task_id: Uuid) {
         self.replace_active_task_tab(task_key, task_id);
         if self.selected_task_card == Some(TaskCardSelection::Active(task_key)) {
             self.selected_task_card = Some(TaskCardSelection::Recent(task_id));
@@ -1073,9 +1215,9 @@ impl TuiApp {
             let evaluation = evaluate_task_dependencies(&base, &metadata);
             if let Some(problem) = evaluation.problem_message() {
                 metadata.dependency_blocker = Some(problem);
-                store.set_task_status(&mut metadata, TaskStatus::Blocked)?;
+                self.block_scheduled_task(&store, &mut metadata)?;
                 if let Some(task_key) = task_key {
-                    self.detach_blocked_task(task_key, task_id);
+                    self.detach_scheduled_task(task_key, task_id);
                 }
                 changed = true;
             } else if evaluation.is_satisfied() {

@@ -7,6 +7,7 @@ mod opencode;
 mod opencode_limits;
 mod project_picker;
 mod question_dialogs;
+mod scheduler_slots;
 mod settings_trust;
 mod step_preview;
 

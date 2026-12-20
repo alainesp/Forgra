@@ -1,4 +1,4 @@
-use super::super::diff_view::color_rgb;
+use super::super::diff_view::{blend_colors, color_rgb};
 use super::*;
 use unicode_width::UnicodeWidthChar;
 
@@ -44,37 +44,37 @@ impl WordmarkTier {
     fn rows(self) -> &'static [&'static str] {
         match self {
             Self::ExtraLarge => &[
-                " ▄█████████████   ▄███████████▄   █████████████▄    ▄████████████▄  █████████████▄    ▄███████████▄ ",
+                " ▄████████████▀   ▄███████████▄   ▄████████████▄    ▄████████████▄  ▄████████████▄    ▄███████████▄ ",
                 "█████            █████     █████  █████     █████  █████        ▀▀  █████     █████  █████     █████",
                 "█████            █████     █████  █████     █████  █████            █████     █████  █████     █████",
                 "█████            █████     █████  █████     █████  █████            █████     █████  █████     █████",
                 "█████            █████     █████  █████     █████  █████            █████     █████  █████     █████",
-                "█████████████    █████     █████  █████████████▀   █████   ███████  █████████████▀   ███████████████",
+                "████████████▀    █████     █████  █████████████▀   █████   ███████  █████████████▀   ███████████████",
                 "█████            █████     █████  █████ ▀████▄     █████      ████  █████ ▀████▄     █████     █████",
                 "█████            █████     █████  █████  ▀████▄    █████      ████  █████  ▀████▄    █████     █████",
                 "█████            █████     █████  █████   ▀████▄   █████      ████  █████   ▀████▄   █████     █████",
                 "█████            █████     █████  █████    ▀████▄  █████      ████  █████    ▀████▄  █████     █████",
-                "█████             ▀███████████▀   █████     ▀████   ▀████████████▀  █████     ▀████  █████     █████",
+                "▀████             ▀███████████▀   ▀████     ▀████   ▀████████████▀  ▀████     ▀████  ▀████     █████",
             ],
             Self::Large => &[
-                " ▄██████████   ▄████████▄   ██████████▄    ▄█████████▄  ██████████▄    ▄████████▄ ",
+                " ▄█████████▀   ▄████████▄   ▄█████████▄    ▄█████████▄  ▄█████████▄    ▄████████▄ ",
                 "████          ████    ████  ████    ████  ████      ▀▀  ████    ████  ████    ████",
                 "████          ████    ████  ████    ████  ████          ████    ████  ████    ████",
                 "████          ████    ████  ████    ████  ████          ████    ████  ████    ████",
-                "██████████    ████    ████  ██████████▀   ████  ██████  ██████████▀   ████████████",
+                "█████████▀    ████    ████  ██████████▀   ████  ██████  ██████████▀   ████████████",
                 "████          ████    ████  ████ ▀███▄    ████     ███  ████ ▀███▄    ████    ████",
                 "████          ████    ████  ████  ▀███▄   ████     ███  ████  ▀███▄   ████    ████",
                 "████          ████    ████  ████   ▀███▄  ████     ███  ████   ▀███▄  ████    ████",
-                "████           ▀████████▀   ████    ▀███   ▀█████████▀  ████    ▀███  ████    ████",
+                "▀███           ▀████████▀   ▀███    ▀███   ▀█████████▀  ▀███    ▀███  ▀███    ████",
             ],
             Self::Standard => &[
-                " ▄███████   ▄█████▄   ███████▄    ▄██████▄  ███████▄    ▄█████▄ ",
+                " ▄██████▀   ▄█████▄   ▄██████▄    ▄██████▄  ▄██████▄    ▄█████▄ ",
                 "███        ███   ███  ███   ███  ███    ▀▀  ███   ███  ███   ███",
                 "███        ███   ███  ███   ███  ███        ███   ███  ███   ███",
-                "███████    ███   ███  ███████▀   ███  ████  ███████▀   █████████",
+                "██████▀    ███   ███  ███████▀   ███  ████  ███████▀   █████████",
                 "███        ███   ███  ███ ▀██▄   ███    ██  ███ ▀██▄   ███   ███",
                 "███        ███   ███  ███  ▀██▄  ███    ██  ███  ▀██▄  ███   ███",
-                "███         ▀█████▀   ███   ▀██   ▀██████▀  ███   ▀██  ███   ███",
+                "▀██         ▀█████▀   ▀██   ▀██   ▀██████▀  ▀██   ▀██  ▀██   ███",
             ],
             Self::Medium => &[
                 " ▄█████  ▄███▄  ██████▄  ▄███▄  ██████▄  ▄███▄ ",
@@ -119,6 +119,7 @@ impl EmptyDashboardStack {
     }
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn wordmark_rows(tier: WordmarkTier, icon_mode: IconMode) -> Vec<String> {
     tier.rows()
         .iter()
@@ -133,7 +134,7 @@ pub(in crate::tui) fn wordmark_rows(tier: WordmarkTier, icon_mode: IconMode) -> 
 }
 
 pub(in crate::tui) fn version_label() -> String {
-    format!("v{}", env!("CARGO_PKG_VERSION"))
+    format!("v{} beta", env!("CARGO_PKG_VERSION"))
 }
 
 fn glyph_cell_width(ch: char) -> usize {
@@ -173,8 +174,148 @@ fn blank_line() -> Line<'static> {
     Line::from("")
 }
 
-fn styled_version_line(palette: ThemePalette) -> Line<'static> {
-    Line::from(Span::styled(version_label(), palette.muted_style()))
+// The top two rows of each silhouette are reserved even between strikes.
+const FULL_ANVIL: [&str; 7] = [
+    "                     ",
+    "                     ",
+    "▀████████████████████",
+    "  ▀███████████████▀  ",
+    "      ▀████████▀     ",
+    "       ▄██████▄      ",
+    "    ▄████████████▄   ",
+];
+const COMPACT_ANVIL: [&str; 5] = [
+    "               ",
+    "               ",
+    "▀██████████████",
+    "    ▀█████▀    ",
+    "  ▄██████████▄ ",
+];
+
+// Horizontal offsets from the strike and row within the reserved space.
+const SPARKS: [[(i16, usize); 3]; 6] = [
+    [(-1, 1), (0, 1), (1, 1)],
+    [(-2, 1), (0, 0), (2, 1)],
+    [(-3, 0), (1, 0), (3, 0)],
+    [(-4, 0), (2, 0), (5, 0)],
+    [(-5, 1), (2, 0), (6, 1)],
+    [(-7, 1), (3, 1), (7, 1)],
+];
+
+fn spark(mode: IconMode, palette: ThemePalette, step: usize) -> Span<'static> {
+    let glyph = if mode == IconMode::Ascii {
+        ["*", "+", "."]
+    } else {
+        ["✦", "✧", "·"]
+    }[step / 2];
+    let light = matches!(color_rgb(palette.composer_bg), Some((_, g, _)) if g > 128);
+    let gold = if light {
+        Color::Rgb(160, 91, 0)
+    } else {
+        Color::Rgb(255, 204, 74)
+    };
+    let color = blend_colors(palette.composer_bg, gold, step as u16, 8).unwrap_or(gold);
+    Span::styled(glyph, Style::default().fg(color))
+}
+
+fn styled_version_line(
+    width: u16,
+    decorate: bool,
+    mode: IconMode,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let mut label = version_label();
+    if label.len() > usize::from(width) {
+        label.truncate(
+            concat!("v", env!("CARGO_PKG_VERSION"))
+                .len()
+                .min(width.into()),
+        );
+    }
+    let flank = decorate && label.len() + 4 <= usize::from(width) && label.ends_with(" beta");
+    let version = Span::styled(label, palette.muted_style());
+    if flank {
+        let star = spark(mode, palette, 0);
+        Line::from(vec![
+            star.clone(),
+            Span::raw(" "),
+            version,
+            Span::raw(" "),
+            star,
+        ])
+    } else {
+        Line::from(version)
+    }
+}
+
+fn anvil_lines(
+    rows: &[&str],
+    mode: IconMode,
+    palette: ThemePalette,
+    elapsed: Duration,
+) -> Vec<Line<'static>> {
+    let step = usize::from(pulse_step(elapsed));
+    rows.iter()
+        .enumerate()
+        .map(|(y, row)| {
+            if y < 2 {
+                let width = row.len();
+                let mut spans = Vec::new();
+                let mut cursor = 0;
+                if let Some(frame) = SPARKS.get(step) {
+                    for &(dx, sy) in frame {
+                        if sy == y {
+                            let x = (width as i16 / 2 + dx) as usize;
+                            spans.push(Span::raw(" ".repeat(x - cursor)));
+                            spans.push(spark(mode, palette, step));
+                            cursor = x + 1;
+                        }
+                    }
+                }
+                spans.push(Span::raw(" ".repeat(width - cursor)));
+                Line::from(spans)
+            } else {
+                let color = row_color(palette.accent, elapsed, y - 2, rows.len() - 2);
+                let text = if mode == IconMode::Ascii {
+                    row.replace(['█', '▀', '▄'], "#")
+                } else {
+                    row.to_string()
+                };
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ))
+            }
+        })
+        .collect()
+}
+
+fn lettering_line(row: &str, mode: IconMode, color: Color, chiseled: bool) -> Line<'static> {
+    let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let edge = style.fg(blend_colors(Color::White, color, 1, 8).unwrap_or(color));
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut push = |text: &str, style| {
+        let text = if mode == IconMode::Ascii {
+            text.replace(['█', '▀', '▄'], "#")
+        } else {
+            text.to_owned()
+        };
+        spans.push(Span::styled(text, style));
+    };
+    if chiseled {
+        for (index, ch) in row.match_indices(['▀', '▄']) {
+            if index > start {
+                push(&row[start..index], style);
+            }
+            push(ch, edge);
+            start = index + ch.len();
+        }
+    }
+    if start < row.len() {
+        push(&row[start..], style);
+    }
+    Line::from(spans)
 }
 
 fn wrapped_message_lines(
@@ -259,54 +400,43 @@ pub(in crate::tui) fn build_empty_dashboard_stack(
         }
     }
 
-    let version_line = centered_line(area.width, styled_version_line(palette));
+    let mut slack = area
+        .height
+        .saturating_sub(1 + message_height + selected_tier.map_or(0, WordmarkTier::height));
     let mut lines = Vec::new();
-
+    let anvil = [FULL_ANVIL.as_slice(), COMPACT_ANVIL.as_slice()]
+        .into_iter()
+        .find(|rows| rows[0].len() <= usize::from(area.width) && rows.len() < usize::from(slack));
+    if let Some(rows) = anvil {
+        lines.extend(anvil_lines(rows, icon_mode, palette, elapsed));
+        lines.push(blank_line());
+        slack -= rows.len() as u16 + 1;
+    }
     if let Some(tier) = selected_tier {
-        let rows = wordmark_rows(tier, icon_mode);
-        let height = rows.len();
-        for (index, row) in rows.into_iter().enumerate() {
-            let wordmark_style = Style::default()
-                .fg(row_color(palette.accent, elapsed, index, height))
-                .add_modifier(Modifier::BOLD);
-            lines.push(centered_line(
-                area.width,
-                Line::from(Span::styled(row, wordmark_style)),
-            ));
+        let rows = tier.rows();
+        for (index, row) in rows.iter().enumerate() {
+            let color = row_color(palette.accent, elapsed, index, rows.len());
+            lines.push(lettering_line(row, icon_mode, color, rows.len() >= 7));
         }
-        let minimum_height = tier
-            .height()
-            .saturating_add(1)
-            .saturating_add(message_height);
-        let slack = area.height.saturating_sub(minimum_height);
-        if slack >= 1 {
+        if slack > 0 {
             lines.push(blank_line());
-        }
-        lines.push(version_line);
-        if message.is_some() && slack >= 2 {
-            lines.push(blank_line());
-        }
-        for line in message_lines {
-            lines.push(centered_line(area.width, line));
-        }
-    } else {
-        lines.push(version_line);
-        if message.is_some() {
-            let spacer_fits = 1_u16.saturating_add(1).saturating_add(message_height) <= area.height;
-            if spacer_fits {
-                lines.push(blank_line());
-                for line in message_lines {
-                    lines.push(centered_line(area.width, line));
-                }
-            } else {
-                let visible_message_lines =
-                    usize::from(area.height.saturating_sub(1)).min(message_lines.len());
-                for line in message_lines.into_iter().take(visible_message_lines) {
-                    lines.push(centered_line(area.width, line));
-                }
-            }
+            slack -= 1;
         }
     }
+    lines.push(styled_version_line(
+        area.width,
+        anvil.is_none(),
+        icon_mode,
+        palette,
+    ));
+    if message.is_some() && slack > 0 {
+        lines.push(blank_line());
+    }
+    lines.extend(message_lines.into_iter().take(usize::from(area.height - 1)));
+    let lines: Vec<_> = lines
+        .into_iter()
+        .map(|line| centered_line(area.width, line))
+        .collect();
 
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let top_offset = area.height.saturating_sub(height) / 2;
@@ -452,8 +582,122 @@ mod tests {
     }
 
     #[test]
+    fn anvil_frames_keep_geometry_and_fade_across_themes_and_modes() {
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            for mode in [IconMode::Unicode, IconMode::Nerd, IconMode::Ascii] {
+                for (width, height, art) in [
+                    (21, 10, FULL_ANVIL.as_slice()),
+                    (15, 8, COMPACT_ANVIL.as_slice()),
+                ] {
+                    let layout = |step| {
+                        build_empty_dashboard_stack(
+                            area(width, height),
+                            None,
+                            mode,
+                            palette,
+                            ms(step * 240_u64),
+                        )
+                    };
+                    let peak = layout(0);
+                    assert_eq!(peak.lines, layout(10).lines);
+                    assert_eq!(peak.height, height);
+                    assert_eq!(peak.tier, Some(WordmarkTier::SingleLine));
+                    assert_eq!(trimmed_texts(&peak).last(), Some(&version_label()));
+                    let mut previous = None;
+                    for step in 0..10 {
+                        let stack = layout(step);
+                        assert_eq!(stack.top_offset, 0);
+                        assert_eq!(stack.height, height);
+                        assert_eq!(line_texts(&stack)[2..], line_texts(&peak)[2..]);
+                        assert_eq!(stack.lines.last(), peak.lines.last());
+                        assert!(
+                            stack.lines[..art.len()]
+                                .iter()
+                                .all(|line| line.width() == usize::from(width))
+                        );
+                        if mode == IconMode::Ascii {
+                            assert!(line_texts(&stack).iter().all(|row| row.is_ascii()));
+                        }
+                        let sky = &stack.lines[..2];
+                        let particles: Vec<_> = sky
+                            .iter()
+                            .flat_map(|line| &line.spans)
+                            .filter(|span| !span.content.trim().is_empty())
+                            .collect();
+                        if step >= 6 {
+                            assert!(particles.is_empty());
+                            continue;
+                        }
+                        assert_eq!(particles.len(), 3);
+                        let color = particles[0].style.fg.unwrap();
+                        assert!(particles.iter().all(|span| span.style.fg == Some(color)));
+                        let (r, g, b) = color_rgb(color).unwrap();
+                        assert!(r > g && g > b);
+                        let (_, bg, _) = color_rgb(palette.composer_bg).unwrap();
+                        let contrast = g.abs_diff(bg);
+                        assert!(previous.is_none_or(|last| contrast < last));
+                        previous = Some(contrast);
+                        for (dx, y) in SPARKS[step as usize] {
+                            let x = (width as i16 / 2 + dx) as usize;
+                            assert_ne!(sky[y].to_string().chars().nth(x), Some(' '));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoration_yields_to_lettering_and_complete_version() {
+        let layout = |width, height| {
+            build_empty_dashboard_stack(
+                area(width, height),
+                None,
+                IconMode::Ascii,
+                ThemePalette::dark(),
+                ms(0),
+            )
+        };
+        for (height, rows) in [(16, 7), (15, 5), (14, 5), (13, 0)] {
+            let stack = layout(64, height);
+            assert_eq!(stack.tier, Some(WordmarkTier::Standard));
+            let text = trimmed_texts(&stack);
+            if rows == 0 {
+                assert_eq!(text.last(), Some(&format!("* {} *", version_label())));
+            } else {
+                assert!(text[rows].is_empty());
+                assert_eq!(
+                    text[rows + 1],
+                    wordmark_rows(WordmarkTier::Standard, IconMode::Ascii)[0].trim()
+                );
+            }
+        }
+        let label = version_label();
+        let numeric = label.strip_suffix(" beta").unwrap();
+        for width in 1..label.len() + 4 {
+            let text = trimmed_texts(&layout(width as u16, 1));
+            assert_eq!(
+                text[0],
+                if width >= label.len() {
+                    &label
+                } else {
+                    &numeric[..width.min(numeric.len())]
+                }
+            );
+        }
+    }
+
+    #[test]
     fn version_line_uses_compile_time_package_version() {
-        assert_eq!(version_label(), format!("v{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            version_label(),
+            format!("v{} beta", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]
@@ -627,7 +871,7 @@ mod tests {
         assert_eq!(version_and_message.tier, None);
         assert_eq!(
             trimmed_texts(&version_and_message),
-            vec![version_label(), message.to_owned()]
+            vec![format!("✦ {} ✦", version_label()), message.to_owned()]
         );
 
         let version_only = build_empty_dashboard_stack(
@@ -638,7 +882,10 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(version_only.tier, None);
-        assert_eq!(trimmed_texts(&version_only), vec![version_label()]);
+        assert_eq!(
+            trimmed_texts(&version_only),
+            vec![format!("✦ {} ✦", version_label())]
+        );
 
         let narrow = build_empty_dashboard_stack(
             area(5, 20),
@@ -649,7 +896,7 @@ mod tests {
         );
         assert_eq!(narrow.tier, None);
         let narrow_texts = trimmed_texts(&narrow);
-        assert_eq!(narrow_texts[0], version_label());
+        assert_eq!(narrow_texts[0], &version_label()[..5]);
         assert!(narrow_texts[1].is_empty());
         assert!(
             narrow_texts
@@ -671,7 +918,7 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(narrow_empty.tier, None);
-        assert_eq!(trimmed_texts(&narrow_empty), vec![version_label()]);
+        assert_eq!(trimmed_texts(&narrow_empty), vec![&version_label()[..5]]);
     }
 
     #[test]
@@ -690,7 +937,7 @@ mod tests {
         assert_eq!(centered_without_message.top_offset, 1);
         let texts = line_texts(&centered_without_message);
         assert_eq!(texts[0].chars().take_while(|ch| *ch == ' ').count(), 3);
-        assert_eq!(texts[6].chars().take_while(|ch| *ch == ' ').count(), 17);
+        assert_eq!(texts[6].chars().take_while(|ch| *ch == ' ').count(), 13);
 
         let centered_with_message = build_empty_dashboard_stack(
             area(41, 9),
@@ -721,7 +968,7 @@ mod tests {
         assert_eq!(wrapped.top_offset, 0);
         let wrapped_texts = trimmed_texts(&wrapped);
         assert_eq!(wrapped_texts[0], "Forgra");
-        assert_eq!(wrapped_texts[1], version_label());
+        assert_eq!(wrapped_texts[1], format!("✦ {} ✦", version_label()));
         assert_eq!(wrapped_texts[2..].join(" "), message);
         assert!(
             line_texts(&wrapped)

@@ -2201,7 +2201,7 @@ fn dashboard_empty_state_distinguishes_filtered_history() {
 fn dashboard_empty_state_shows_wordmark_version_and_filtered_messages() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let version = format!("v{} beta", env!("CARGO_PKG_VERSION"));
     app.palette.accent = Color::Rgb(200, 100, 50);
     app.palette.muted = Color::Rgb(11, 22, 33);
 
@@ -2289,7 +2289,7 @@ fn dashboard_height_shortcut_keeps_title_only_and_clears_wordmark_animation() {
         .unwrap();
     let text = buffer_to_text(terminal.backend().buffer());
     assert!(text.contains("Tasks"), "{text}");
-    assert!(!text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(!text.contains(&format!("v{} beta", env!("CARGO_PKG_VERSION"))));
     assert!(!text.contains('█'));
     assert!(!app.dashboard_empty_wordmark_animating);
     assert_eq!(app.next_animation_redraw_at(now), None);
@@ -2317,10 +2317,14 @@ fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
         for row in wordmark_rows(tier, IconMode::Unicode) {
             assert!(cold.contains(&row));
         }
-        assert_eq!(cold, render_to_text(&mut app, width, height));
+        let stationary = |text: String| text.replace(['✦', '✧', '·'], " ");
+        assert_eq!(
+            stationary(cold),
+            stationary(render_to_text(&mut app, width, height))
+        );
     }
     let text = render_to_text(&mut app, 120, 28);
-    assert!(text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(text.contains(&format!("v{} beta", env!("CARGO_PKG_VERSION"))));
     assert!(app.dashboard_empty_wordmark_animating);
     assert_eq!(
         app.next_animation_redraw_at(now),
@@ -2332,7 +2336,7 @@ fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
     let _split_guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let split = render_to_text(&mut app, 120, 24);
-        assert!(split.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(split.contains(&format!("v{} beta", env!("CARGO_PKG_VERSION"))));
         assert!(split.contains(&wordmark_rows(WordmarkTier::Small, IconMode::Unicode)[0]));
     }
 
@@ -2361,7 +2365,7 @@ fn dashboard_empty_state_layout_and_deadlines_perform_no_io() {
     );
     assert_eq!(
         super::dashboard::empty_state::version_label(),
-        format!("v{}", env!("CARGO_PKG_VERSION"))
+        format!("v{} beta", env!("CARGO_PKG_VERSION"))
     );
 }
 

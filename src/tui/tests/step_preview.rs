@@ -5173,6 +5173,43 @@ fn implement_row_preview_wrapping_and_return() {
 }
 
 #[test]
+fn numbered_rework_preserves_numbered_implement_folder_names() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.record_step_execution_start("implement", 1, now);
+    metadata.record_step_execution_start("implement", 2, now);
+    metadata.record_step_execution_start("rework-1", 1, now);
+    let mut rework = StepTaskMetadata::pending(&workflow_render_test_graph().steps()[0]);
+    rework.id = "rework-1".into();
+    rework.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+        execution: 2,
+        trigger: crate::artifacts::ReworkTrigger::Review,
+    });
+    metadata.steps.push(rework);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    for execution in &metadata.step_executions {
+        let dir = store.root().join(&execution.execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prompt.md"), "prompt").unwrap();
+    }
+    let run = RecentTask {
+        metadata,
+        task_dir: store.root().to_owned(),
+    };
+    assert_eq!(run.metadata.active_implementation(), "rework-1");
+    assert_eq!(
+        task_output_folder_labels(&task_output_entries(&run, &BTreeSet::new())),
+        [
+            "Execution history",
+            "01-implement",
+            "02-implement",
+            "Rework #1 · attempt 1",
+        ]
+    );
+}
+
+#[test]
 fn numbered_rework_keeps_conflict_resolution_in_its_own_artifact_folder() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();

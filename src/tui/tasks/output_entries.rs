@@ -241,14 +241,6 @@ pub(in crate::tui) fn task_output_entries(
             key,
             label: if let Some(n) = crate::artifacts::rework_number(&execution.step_id) {
                 format!("Rework #{n} · attempt {}", execution.attempt)
-            } else if execution.step_id == "implement"
-                && run.metadata.active_implementation() != "implement"
-            {
-                if execution.attempt == 1 {
-                    "Implement".into()
-                } else {
-                    format!("Implement · attempt {}", execution.attempt)
-                }
             } else {
                 execution.execution_dir.clone()
             },

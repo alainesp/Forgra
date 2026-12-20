@@ -508,7 +508,9 @@ impl TuiApp {
             self.refresh_project_state();
 
             for tab in &mut self.tabs {
-                if let MainTabKind::File(file) = &mut tab.kind {
+                if let MainTabKind::File(file) = &mut tab.kind
+                    && file.link_task.is_none()
+                {
                     file.content = load_file_content(&file.path);
                     file.markdown_preview_cache = None;
                 }
@@ -542,7 +544,10 @@ impl TuiApp {
             .tabs
             .iter()
             .filter_map(|tab| match &tab.kind {
-                MainTabKind::File(file) => Some((tab.id, file.path.clone())),
+                // Task links are snapshots. The worktree may have a new owner by now.
+                MainTabKind::File(file) if file.link_task.is_none() => {
+                    Some((tab.id, file.path.clone()))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

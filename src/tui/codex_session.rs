@@ -2684,7 +2684,7 @@ impl TuiApp {
         }
     }
 
-    fn codex_session_transcript_model_for_tab(
+    pub(in crate::tui) fn codex_session_transcript_model_for_tab(
         &self,
         tab_id: u64,
     ) -> Option<(Arc<SelectableTextBody>, Rect, usize, usize)> {
@@ -2858,7 +2858,7 @@ impl TuiApp {
         }
     }
 
-    fn codex_session_transcript_body_hit_at(
+    pub(in crate::tui) fn codex_session_transcript_body_hit_at(
         &self,
         column: u16,
         row: u16,
@@ -5747,6 +5747,7 @@ fn codex_session_transcript_text(
 ) -> SemanticTranscriptRender {
     if tab.is_draft {
         return SemanticTranscriptRender {
+            documents: vec![],
             messages: Vec::new(),
             text: Text::from(format!("Target: {}", tab.cwd)),
             call_lines: Vec::new(),
@@ -5759,6 +5760,7 @@ fn codex_session_transcript_text(
         && (tab.history_request.is_some() || tab.history_error.is_some())
     {
         return SemanticTranscriptRender {
+            documents: vec![],
             messages: Vec::new(),
             text: Text::from(
                 tab.history_error
@@ -5772,6 +5774,7 @@ fn codex_session_transcript_text(
     }
     if tab.semantic_transcript.is_empty() && tab.history.is_none() {
         return SemanticTranscriptRender {
+            documents: vec![],
             messages: Vec::new(),
             text: Text::from(
                 tab.transcript
@@ -5808,6 +5811,7 @@ fn codex_session_transcript_text(
         palette,
         SemanticTranscriptRenderOptions {
             viewport_width: markdown_options.max_width,
+            copy_markdown: false,
             agent_markdown: Some(markdown_options),
             icon_mode,
             animation_frame,

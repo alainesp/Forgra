@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span, Text};
 
 use super::reference::LinkCapture;
 use super::table::TableState;
+use super::{MarkdownLink, Run, RunKind, SharedLink, wrap};
 use super::{
     MarkdownPreviewOptions, MarkdownPreviewText, MarkdownSourceLineSpan, merge_optional_source_span,
 };
@@ -16,20 +17,27 @@ use crate::tui::diff_view::highlight_code_lines;
 #[derive(Debug)]
 pub(super) struct MarkdownRenderer {
     palette: ThemePalette,
+    pub(super) forecast: bool,
     options: MarkdownPreviewOptions,
     lines: Vec<Line<'static>>,
     line_source_spans: Vec<Option<MarkdownSourceLineSpan>>,
-    current: Vec<Span<'static>>,
+    current: Vec<Run>,
+    layout: Vec<Vec<Run>>,
+    range: Range<usize>,
+    link: Option<SharedLink>,
+    alert: Vec<Option<ratatui::style::Color>>,
+
     current_source_span: Option<MarkdownSourceLineSpan>,
     event_source_span: Option<MarkdownSourceLineSpan>,
     source_line_starts: Vec<usize>,
+    source_lines: Vec<String>,
     emphasis: usize,
     strong: usize,
     strikethrough: usize,
     heading: Option<HeadingLevel>,
     quote_depth: usize,
     lists: Vec<ListState>,
-    pending_item_prefix: Option<String>,
+    pending_item_prefix: Option<(String, usize)>,
     image_alt: Option<ImageAltCapture>,
     active_block: Option<ActiveBlock>,
 }
@@ -37,6 +45,7 @@ pub(super) struct MarkdownRenderer {
 #[derive(Debug)]
 struct ListState {
     next_ordered: Option<u64>,
+    indent: usize,
 }
 
 #[derive(Debug)]
@@ -51,7 +60,7 @@ impl ActiveBlock {
             Self::Code(block) => {
                 block.source_span = merge_optional_source_span(block.source_span, span);
             }
-            Self::Table(table) => table.merge_source_span(span),
+            Self::Table(_) => {}
         }
     }
 }
@@ -81,7 +90,12 @@ impl ImageAltCapture {
 impl MarkdownRenderer {
     pub(super) fn new(palette: ThemePalette, options: MarkdownPreviewOptions) -> Self {
         Self {
-            palette,
+            forecast: false,
+            palette: palette.document(),
+            layout: vec![],
+            range: 0..0,
+            link: None,
+            alert: vec![],
             options,
             lines: Vec::new(),
             line_source_spans: Vec::new(),
@@ -89,6 +103,7 @@ impl MarkdownRenderer {
             current_source_span: None,
             event_source_span: None,
             source_line_starts: Vec::new(),
+            source_lines: Vec::new(),
             emphasis: 0,
             strong: 0,
             strikethrough: 0,
@@ -101,40 +116,96 @@ impl MarkdownRenderer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn render(self, source: &str) -> Text<'static> {
         self.render_with_source_spans(source).text
     }
 
-    pub(super) fn render_assistant(self, source: &str) -> Text<'static> {
-        self.render_source(source, true).text
-    }
-
-    pub(super) fn render_with_source_spans(self, source: &str) -> MarkdownPreviewText {
-        self.render_source(source, false)
-    }
-
-    fn render_source(mut self, source: &str, assistant: bool) -> MarkdownPreviewText {
+    pub(super) fn render_with_source_spans(mut self, source: &str) -> MarkdownPreviewText {
         let mut link = None;
         self.source_line_starts = source_line_starts(source);
-        let source_lines = source.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        self.source_lines = source.split('\n').map(str::to_owned).collect();
         let mut parser = Parser::new_ext(source, markdown_options()).into_offset_iter();
-        while let Some((event, range)) = parser.next() {
+        let mut pending = None;
+        while let Some((event, range)) = pending.take().or_else(|| parser.next()) {
             let markup = &source[range.clone()];
-            self.event_source_span = source_line_span_for_range(&self.source_line_starts, range);
-            if assistant
-                && self.image_alt.is_none()
+            self.range = range.clone();
+            self.event_source_span =
+                source_line_span_for_range(&self.source_line_starts, range.clone());
+            if self.image_alt.is_none()
                 && let Some(suffix) = LinkCapture::observe(&mut link, &event, markup, |id| {
                     let definition = parser.reference_definitions().get(id)?;
                     Some(&source[definition.span.clone()])
                 })
             {
-                if let Some(table) = self.active_table_mut() {
-                    table.append_reference(suffix);
-                } else {
-                    self.append_styled_text(&suffix, self.palette.muted_style());
-                }
+                let mut hint = Run::decoration(suffix, self.palette.muted_style());
+                hint.link = self.link.clone();
+
+                self.append_run(hint);
             }
-            if self.active_block.is_some() {
+            if let Some(capture) = &link
+                && let Event::Start(Tag::Link { id, .. }) = &event
+            {
+                self.link = Some(SharedLink::new(MarkdownLink {
+                    range: range.clone(),
+                    destination: capture.destination.clone(),
+                    definition: parser
+                        .reference_definitions()
+                        .get(id)
+                        .map(|d| d.span.clone()),
+                }));
+            }
+            if matches!(event, Event::End(TagEnd::Link)) {
+                self.link = None;
+            }
+            if let Event::Text(text) = &event
+                && text.contains("://")
+                && self.link.is_none()
+                && self.image_alt.is_none()
+                && !matches!(self.active_block, Some(ActiveBlock::Code(_)))
+            {
+                // Keep entity boundaries and literal emphasis delimiters within a URL.
+                let mut prose = text.to_string();
+                let mut pieces = vec![(0, range)];
+                let mut delimiters = Vec::new();
+                for (event, r) in parser.by_ref() {
+                    let (part, bytes) = match event {
+                        Event::Text(t) => (t, r),
+                        Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+                            if (!delimiters.is_empty()
+                                || prose.rsplit(char::is_whitespace).next().is_some_and(
+                                    |tail| URL.find(tail).is_some_and(|m| m.end() == tail.len()),
+                                ))
+                                && !source[r.clone()].contains(char::is_whitespace)
+                                && !source[r.clone()].contains(['`', '<', '>', '[']) =>
+                        {
+                            let n = if matches!(event, Event::Start(Tag::Strong))
+                                || source[r.clone()].starts_with("~~")
+                            {
+                                2
+                            } else {
+                                1
+                            };
+                            delimiters.push(r.end - n..r.end);
+                            let opening = r.start..r.start + n;
+                            (source[opening.clone()].into(), opening)
+                        }
+                        Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough)
+                            if !delimiters.is_empty() =>
+                        {
+                            let closing = delimiters.pop().unwrap();
+                            (source[closing.clone()].into(), closing)
+                        }
+                        _ => {
+                            pending = Some((event, r));
+                            break;
+                        }
+                    };
+                    pieces.push((prose.len(), bytes));
+                    prose.push_str(&part);
+                }
+                self.append_prose(&prose, &pieces);
+            } else if self.active_block.is_some() {
                 self.handle_active_block_event(event);
             } else {
                 self.handle_event(event);
@@ -143,8 +214,9 @@ impl MarkdownRenderer {
         self.event_source_span = None;
         self.flush_current_line();
         MarkdownPreviewText {
+            layout: self.layout,
             text: Text::from(self.lines),
-            source_lines,
+            source_lines: self.source_lines,
             line_source_spans: self.line_source_spans,
         }
     }
@@ -168,14 +240,38 @@ impl MarkdownRenderer {
             Event::Rule => {
                 self.push_blank_line();
                 self.push_mapped_line(
-                    Line::from(Span::styled("---", self.palette.muted_style())),
+                    Line::from(Span::styled(
+                        if self.options.ascii { "-" } else { "─" }
+                            .repeat(self.options.max_width.unwrap_or(40).max(1)),
+                        self.palette.muted_style(),
+                    )),
                     self.event_source_span,
                 );
                 self.push_blank_line();
             }
             Event::TaskListMarker(checked) => {
-                let marker = if checked { "[x] " } else { "[ ] " };
-                self.append_styled_text(marker, self.palette.muted_style());
+                self.pending_item_prefix = Some((String::new(), self.range.start));
+                let marker = match (self.options.ascii, checked) {
+                    (true, true) => "[x] ",
+                    (true, false) => "[ ] ",
+                    (false, true) => "☑ ",
+                    _ => "☐ ",
+                };
+                if let Some(list) = self.lists.last_mut() {
+                    list.indent = marker.chars().count();
+                }
+                self.ensure_line_started();
+                let mut marker = Run::decoration(
+                    marker,
+                    if checked {
+                        self.palette.text_style().fg(self.palette.success)
+                    } else {
+                        self.palette.muted_style()
+                    },
+                );
+                marker.kind = RunKind::ListMarker;
+                marker.source = Some(self.range.clone());
+                self.current.push(marker);
             }
         }
     }
@@ -185,14 +281,39 @@ impl MarkdownRenderer {
             Tag::Heading { level, .. } => {
                 self.push_blank_line();
                 self.heading = Some(level);
-                self.append_styled_text(
-                    &format!("{} ", "#".repeat(heading_depth(level))),
-                    self.heading_style(),
-                );
+                self.current_source_span = self.event_source_span;
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.flush_current_line();
-                self.quote_depth = self.quote_depth.saturating_add(1);
+                self.quote_depth += 1;
+                use pulldown_cmark::BlockQuoteKind::*;
+                let alert = kind.map(|k| match k {
+                    Note => ("Note", self.palette.sky()),
+                    Tip => ("Tip", self.palette.success),
+                    Important => ("Important", self.palette.renamed),
+                    Warning => ("Warning", self.palette.warning),
+                    Caution => ("Caution", self.palette.error),
+                });
+                self.alert.push(alert.map(|a| a.1));
+                if let Some((label, color)) = alert {
+                    // The block quote event spans the entire alert. Only its first
+                    // line supplies the label, with the same letters in the marker.
+                    let row = source_line_for_offset(&self.source_line_starts, self.range.start);
+                    let line = &self.source_lines[row];
+                    if let Some(index) = line.find("[!") {
+                        let start = self.source_line_starts[row] + index + 2;
+                        self.range = start..start + label.len();
+                    }
+                    self.event_source_span = Some(MarkdownSourceLineSpan {
+                        start: row,
+                        end: row,
+                    });
+                    self.append_styled_text(
+                        label,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    );
+                    self.flush_current_line();
+                }
             }
             Tag::CodeBlock(kind) => {
                 self.flush_current_line();
@@ -206,11 +327,16 @@ impl MarkdownRenderer {
                 self.flush_current_line();
                 self.lists.push(ListState {
                     next_ordered: first,
+                    indent: 2,
                 });
             }
             Tag::Item => {
                 self.flush_current_line();
-                self.pending_item_prefix = Some(self.next_list_marker());
+                let marker = self.next_list_marker();
+                if let Some(list) = self.lists.last_mut() {
+                    list.indent = marker.chars().count();
+                }
+                self.pending_item_prefix = Some((marker, self.range.start));
             }
             Tag::Table(alignments) => {
                 self.flush_current_line();
@@ -253,11 +379,11 @@ impl MarkdownRenderer {
             TagEnd::Heading(_) => {
                 self.flush_current_line();
                 self.heading = None;
-                self.push_blank_line();
             }
             TagEnd::BlockQuote(_) => {
                 self.flush_current_line();
                 self.quote_depth = self.quote_depth.saturating_sub(1);
+                self.alert.pop();
                 if self.quote_depth == 0 && self.lists.is_empty() {
                     self.push_blank_line();
                 }
@@ -346,19 +472,28 @@ impl MarkdownRenderer {
             Event::Start(Tag::TableHead | Tag::TableRow) => {
                 self.with_active_table(TableState::start_row)
             }
-            Event::End(TagEnd::TableRow) => self.with_active_table(TableState::end_row),
+
             Event::Start(Tag::TableCell) => self.with_active_table(TableState::start_cell),
-            Event::End(TagEnd::TableCell) => self.with_active_table(TableState::end_cell),
-            Event::End(TagEnd::TableHead) => self.with_active_table(TableState::end_head),
+            Event::End(TagEnd::TableCell) => {
+                let range = self.range.clone();
+                self.with_active_table(|table| table.finish_cell(range));
+            }
+
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 self.append_table_text(&text);
             }
             Event::Code(code) | Event::InlineMath(code) | Event::DisplayMath(code) => {
-                self.append_table_text(&format!("`{code}`"));
+                self.append_inline_code(&code);
             }
             Event::SoftBreak | Event::HardBreak => self.append_table_text(" "),
             Event::TaskListMarker(checked) => {
                 self.append_table_text(if checked { "[x] " } else { "[ ] " });
+            }
+            Event::Start(tag @ (Tag::Emphasis | Tag::Strong | Tag::Strikethrough)) => {
+                self.start_tag(tag)
+            }
+            Event::End(tag @ (TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough)) => {
+                self.end_tag(tag)
             }
             Event::End(TagEnd::Image) => self.append_image_label_to_table(),
             Event::Start(Tag::Image { .. }) => self.start_image_alt(),
@@ -393,13 +528,70 @@ impl MarkdownRenderer {
         self.append_styled_text(text, self.inline_style());
     }
 
+    fn append_prose(&mut self, text: &str, pieces: &[(usize, Range<usize>)]) {
+        let offset = |i: usize| {
+            let (start, range) = &pieces[pieces.partition_point(|(p, _)| *p <= i) - 1];
+            if i == text.len() {
+                range.end
+            } else {
+                range.start + i - start
+            }
+        };
+        // Do not merge a decoded entity with its neighbours. Each piece can then
+        // be wrapped and remapped independently using its own source bytes.
+        let append = |renderer: &mut Self, mut from: usize, end: usize| {
+            let mut next = pieces.partition_point(|(p, _)| *p <= from);
+            while from < end {
+                let to = pieces.get(next).map_or(end, |(p, _)| end.min(*p));
+                renderer.range = offset(from)..offset(to);
+                renderer.append_styled_text(&text[from..to], renderer.inline_style());
+                from = to;
+                next += 1;
+            }
+        };
+        let mut pos = 0;
+        for m in URL.find_iter(text) {
+            let punctuation = ['.', ',', ';', '!', '?', '"', '\'', '”', '’'];
+            let mut url = m.as_str().trim_end_matches(punctuation);
+            let mut balance = 0isize;
+            let mut brackets = 0isize;
+            for b in url.bytes() {
+                match b {
+                    b'(' => balance += 1,
+                    b')' => balance -= 1,
+                    b'[' => brackets += 1,
+                    b']' => brackets -= 1,
+                    _ => {}
+                }
+            }
+            loop {
+                match url.as_bytes().last() {
+                    Some(b')') if balance < 0 => balance += 1,
+                    Some(b']') if brackets < 0 => brackets += 1,
+                    _ => break,
+                }
+                url = url[..url.len() - 1].trim_end_matches(punctuation);
+            }
+            append(self, pos, m.start());
+            pos = m.start() + url.len();
+            self.link = Some(SharedLink::new(MarkdownLink {
+                range: offset(m.start())..offset(pos),
+                destination: url.to_owned(),
+                definition: None,
+            }));
+            append(self, m.start(), pos);
+            self.link = None;
+        }
+        append(self, pos, text.len());
+    }
+
     fn append_text_preserving_lines(&mut self, text: &str) {
         for (index, part) in text.split('\n').enumerate() {
             if index > 0 {
                 self.flush_current_line();
             }
             if !part.is_empty() {
-                self.append_text(part);
+                self.append_styled_text(part, self.inline_style());
             }
         }
     }
@@ -408,29 +600,44 @@ impl MarkdownRenderer {
         if self.append_image_alt(code) {
             return;
         }
-        self.append_styled_text(
-            &format!("`{code}`"),
-            Style::default()
-                .fg(self.palette.accent)
-                .add_modifier(Modifier::BOLD),
-        );
+        let mut style = self.inline_style().fg(self.palette.warning);
+        if !self.options.color {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        let mut run = Run::decoration(code, style);
+        // Whole headings and table rows retain their enclosing Markdown.
+        run.kind = RunKind::InlineCode {
+            standalone: self.heading.is_none() && self.active_block.is_none(),
+        };
+        run.link = self.link.clone();
+        let start = self.range.start + self.range.len().saturating_sub(code.len()) / 2;
+        run.source = Some(start..start + code.len());
+        self.append_run(run);
     }
 
     fn append_styled_text(&mut self, text: &str, style: Style) {
         if text.is_empty() {
             return;
         }
+        let mut run = Run::decoration(text, style);
+        run.source = Some(self.range.clone());
+        run.link = self.link.clone();
+        self.append_run(run);
+    }
+
+    fn append_run(&mut self, run: Run) {
+        if let Some(table) = self.active_table_mut() {
+            table.append(run);
+            return;
+        }
         self.ensure_line_started();
         self.current_source_span =
             merge_optional_source_span(self.current_source_span, self.event_source_span);
-        self.current.push(Span::styled(text.to_owned(), style));
+        self.current.push(run);
     }
 
     fn append_table_text(&mut self, text: &str) {
-        if self.append_image_alt(text) {
-            return;
-        }
-        self.with_active_table(|table| table.append_text(text));
+        self.append_text(text);
     }
 
     fn start_image_alt(&mut self) {
@@ -466,29 +673,93 @@ impl MarkdownRenderer {
         if !self.current.is_empty() {
             return;
         }
-        let mut prefix = String::new();
-        for _ in 0..self.quote_depth {
-            prefix.push_str("> ");
-        }
-        if !self.lists.is_empty() {
-            for _ in 0..self.lists.len().saturating_sub(1) {
-                prefix.push_str("  ");
-            }
-            prefix.push_str(self.pending_item_prefix.take().as_deref().unwrap_or("  "));
-        }
-        if !prefix.is_empty() {
-            self.current
-                .push(Span::styled(prefix, self.palette.muted_style()));
-        }
+        self.current = self.line_prefix();
     }
 
+    fn line_prefix(&mut self) -> Vec<Run> {
+        let mut prefix = self.borders();
+        if let Some((item, parents)) = self.lists.split_last() {
+            let (marker, marker_source) = match self.pending_item_prefix.take() {
+                Some((marker, start)) => {
+                    let source = (!marker.is_empty()).then_some(start..start);
+                    (marker, source)
+                }
+                None => (" ".repeat(item.indent), None),
+            };
+            let mut marker = Run::decoration(
+                format!(
+                    "{}{marker}",
+                    " ".repeat(parents.iter().map(|p| p.indent).sum())
+                ),
+                self.palette.text_style().fg(self.palette.accent),
+            );
+            marker.kind = RunKind::ListMarker;
+            marker.source = marker_source;
+            prefix.push(marker);
+        }
+        prefix
+    }
+    fn width(&self) -> usize {
+        self.options.max_width.unwrap_or(usize::MAX).max(1)
+    }
+    fn borders(&self) -> Vec<Run> {
+        self.alert
+            .iter()
+            .map(|c| {
+                Run::decoration(
+                    if self.options.ascii { "| " } else { "│ " },
+                    Style::default().fg(c.unwrap_or(self.palette.muted)),
+                )
+            })
+            .collect()
+    }
     fn flush_current_line(&mut self) {
         if self.current.is_empty() {
             return;
         }
-        let line = Line::from(std::mem::take(&mut self.current));
-        let source_span = self.current_source_span.take();
-        self.push_mapped_line(line, source_span);
+        let mut runs = std::mem::take(&mut self.current);
+        let span = self.current_source_span.take();
+        let count = runs
+            .iter()
+            .take_while(|r| r.source.is_none() || r.kind == RunKind::ListMarker)
+            .count();
+        let mut prefix = runs.drain(..count).collect::<Vec<_>>();
+        let indent = prefix.iter().map(Run::width).sum::<usize>();
+        let width = self.width().saturating_sub(indent).max(1);
+        for row in wrap(runs, width) {
+            let mut line = prefix.clone();
+            line.extend(row);
+            self.push_runs(line, span);
+            for r in prefix.iter_mut().skip(self.quote_depth) {
+                r.span.content = " ".repeat(r.width()).into();
+                r.source = None;
+            }
+        }
+    }
+    fn push_runs(&mut self, mut runs: Vec<Run>, span: Option<MarkdownSourceLineSpan>) {
+        if !self.options.color {
+            for r in &mut runs {
+                r.span.style.fg = None;
+                r.span.style.bg = None;
+            }
+        }
+        // Prefixes can consume the entire viewport before the first content cell.
+        let width = self.width();
+        if runs.iter().map(Run::width).sum::<usize>() > width {
+            for part in wrap(runs, width) {
+                self.push_layout_row(part, span);
+            }
+        } else {
+            self.push_layout_row(runs, span);
+        }
+    }
+
+    fn push_layout_row(&mut self, runs: Vec<Run>, span: Option<MarkdownSourceLineSpan>) {
+        self.lines.push(Line::from(
+            runs.iter().map(|r| r.span.clone()).collect::<Vec<_>>(),
+        ));
+        self.layout.push(runs);
+        self.line_source_spans.push(span);
     }
 
     fn push_blank_line(&mut self) {
@@ -510,8 +781,25 @@ impl MarkdownRenderer {
         line: Line<'static>,
         source_span: Option<MarkdownSourceLineSpan>,
     ) {
-        self.lines.push(line);
-        self.line_source_spans.push(source_span);
+        let mut line = line;
+        if !self.options.color {
+            for span in &mut line.spans {
+                span.style.fg = None;
+                span.style.bg = None;
+            }
+        }
+        if line.width() > self.width() {
+            let rows = super::soft_wrap_line(&line, self.width().min(u16::MAX as usize) as u16);
+            for row in rows {
+                self.layout.push(vec![]);
+                self.lines.push(row);
+                self.line_source_spans.push(source_span);
+            }
+        } else {
+            self.layout.push(vec![]);
+            self.lines.push(line);
+            self.line_source_spans.push(source_span);
+        }
     }
 
     fn next_list_marker(&mut self) -> String {
@@ -524,7 +812,7 @@ impl MarkdownRenderer {
                 *next = next.saturating_add(1);
                 marker
             }
-            None => "- ".to_owned(),
+            None => if self.options.ascii { "- " } else { "• " }.to_owned(),
         }
     }
 
@@ -543,13 +831,26 @@ impl MarkdownRenderer {
         if self.strikethrough > 0 {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
+        if self.link.is_some() {
+            style = style
+                .fg(self.palette.sky())
+                .add_modifier(Modifier::UNDERLINED);
+        }
         style
     }
 
     fn heading_style(&self) -> Style {
-        Style::default()
-            .fg(self.palette.accent)
-            .add_modifier(Modifier::BOLD)
+        let style = self.palette.text_style().add_modifier(Modifier::BOLD);
+        match self.heading.map(heading_depth) {
+            Some(1) => style
+                .fg(self.palette.accent)
+                .add_modifier(Modifier::UNDERLINED),
+            Some(2) => style.fg(self.palette.renamed),
+            Some(3) => style.fg(self.palette.sky()),
+            Some(4) => style,
+            Some(5) => style.fg(self.palette.muted),
+            _ => style.fg(self.palette.muted).add_modifier(Modifier::DIM),
+        }
     }
 
     fn render_code_block(&mut self, block: CodeBlockState) {
@@ -571,10 +872,56 @@ impl MarkdownRenderer {
         source_span: Option<MarkdownSourceLineSpan>,
     ) {
         self.push_blank_line();
-        for spans in highlight_code_lines(language, lines, self.palette) {
-            let mut line = vec![Span::styled("    ", self.palette.muted_style())];
-            line.extend(spans);
-            self.push_mapped_line(Line::from(line), source_span);
+        for (i, mut spans) in highlight_code_lines(language, lines, self.palette)
+            .into_iter()
+            .enumerate()
+        {
+            let mut prefix = self.line_prefix();
+            prefix.push(Run::decoration(
+                if self.options.ascii { "| " } else { "│ " },
+                Style::default().fg(self.palette.accent),
+            ));
+            let mut offset = source_span
+                .and_then(|s| {
+                    let row = s.start + i + usize::from(s.end - s.start >= lines.len());
+                    let start = self.source_line_starts.get(row)?;
+                    // The parser already removed quote, list and fence indentation.
+                    let indent = self.source_lines[row]
+                        .trim_end_matches('\r')
+                        .strip_suffix(&lines[i])
+                        .map_or(0, str::len);
+                    Some(start + indent)
+                })
+                .unwrap_or_default();
+            // Syntax highlighting can emit no spans for a blank code line.
+            if spans.is_empty() {
+                spans.push(Span::raw(""));
+            }
+            let runs = spans
+                .into_iter()
+                .map(|span| {
+                    let end = offset + span.content.len();
+                    let r = Run {
+                        span,
+                        source: Some(offset..end),
+                        link: None,
+                        kind: RunKind::Code,
+                    };
+                    offset = end;
+                    r
+                })
+                .collect();
+            let indent = prefix.iter().map(Run::width).sum::<usize>();
+            for part in wrap(runs, self.width().saturating_sub(indent).max(1)) {
+                let mut line = prefix.clone();
+                line.extend(part);
+                self.push_runs(line, source_span);
+                if !self.lists.is_empty() {
+                    let marker = &mut prefix[self.quote_depth];
+                    marker.span.content = " ".repeat(marker.width()).into();
+                    marker.source = None;
+                }
+            }
         }
         self.push_blank_line();
     }
@@ -584,7 +931,14 @@ impl MarkdownRenderer {
         match render_mermaid_lines(source, self.palette, self.options) {
             Ok(lines) => {
                 for line in lines {
-                    self.push_mapped_line(line, source_span);
+                    let mut runs = self.line_prefix();
+                    for span in line.spans {
+                        let mut run = Run::decoration(span.content, span.style);
+                        run.source = Some(self.range.clone());
+                        run.kind = RunKind::Diagram;
+                        runs.push(run);
+                    }
+                    self.push_runs(runs, source_span);
                 }
             }
             Err(error) => {
@@ -609,13 +963,28 @@ impl MarkdownRenderer {
 
     fn render_table(&mut self, table: TableState) {
         self.push_blank_line();
-        let source_span = table.source_span();
-        for line in table.render_lines(self.palette) {
-            self.push_mapped_line(line, source_span);
+        let mut prefix = self.line_prefix();
+        let indent = prefix.iter().map(Run::width).sum::<usize>();
+        for (i, line) in table.render_lines(
+            self.palette,
+            self.width().saturating_sub(indent).max(1),
+            self.options.ascii,
+            // Tables in the quoted rating explanation are ordinary Markdown.
+            self.forecast && self.quote_depth == 0,
+        ) {
+            let start = table.start + i + usize::from(i > 0);
+            self.push_runs(
+                prefix.iter().cloned().chain(line).collect(),
+                Some(MarkdownSourceLineSpan { start, end: start }),
+            );
+            prefix = self.line_prefix();
         }
         self.push_blank_line();
     }
 }
+
+static URL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bhttps?://[^\s<>]+").unwrap());
 
 fn markdown_options() -> Options {
     Options::ENABLE_TABLES

@@ -1,5 +1,5 @@
 use super::diff_view::highlighted_file_text_without_line_numbers;
-use super::markdown::markdown_preview_text;
+
 use super::task_labels::active_task_display_name;
 use super::*;
 #[cfg(test)]
@@ -1166,12 +1166,14 @@ impl TuiApp {
                 &render.messages,
                 area.width,
                 &mut render.calls,
+                &mut render.links,
             );
             let line_count = text.lines.len();
             self.task_artifact_preview_cache.insert(
                 tab_id,
                 TaskArtifactPreviewCache {
                     answer_part: render.answer_part,
+                    links: render.links,
                     call_rows: render.calls,
                     key,
                     text,
@@ -1278,6 +1280,7 @@ impl TuiApp {
                 self.palette,
                 SemanticTranscriptRenderOptions {
                     viewport_width: Some(usize::from(viewport_width)),
+                    copy_markdown: false,
                     agent_markdown: Some(markdown_options),
                     icon_mode: self.icon_mode,
                     animation_frame,
@@ -1299,17 +1302,20 @@ impl TuiApp {
                 animation_frame: rendered.has_running_commands.then_some(animation_frame),
                 ..key
             };
+            let mut links = document_links(&rendered.documents);
             let (text, header_lines) = wrap_calls(
                 &rendered.text,
                 &rendered.header_lines,
                 &rendered.messages,
                 viewport_width,
                 &mut rendered.call_lines,
+                &mut links,
             );
             let rebuild_count = active.semantic_transcript.next_render_cache_rebuild_count();
             active
                 .semantic_transcript
                 .update_render_cache(LiveSemanticTranscriptRenderCache {
+                    links,
                     call_rows: rendered.call_lines,
                     key,
                     line_count: text.lines.len().max(1),
@@ -1786,7 +1792,7 @@ impl TuiApp {
                     inner,
                 );
             }
-            (TaskOutputEntry::LiveTranscript { .. }, Some(task_key)) => {
+            (TaskOutputEntry::LiveTranscript { step_id, .. }, Some(task_key)) => {
                 if let Some(part) = self
                     .active_tasks
                     .get(&task_key)
@@ -1802,6 +1808,7 @@ impl TuiApp {
                     task_key,
                     transcript_scroll,
                     follow_tail,
+                    step_id,
                 );
             }
             (TaskOutputEntry::File { .. } | TaskOutputEntry::LiveTranscript { .. }, _) => {
@@ -1901,6 +1908,16 @@ impl TuiApp {
                 }
                 let mut text =
                     artifact_preview_viewport_text(&preview.text, content_scroll, inner.height);
+                if let Some(run) = run
+                    && let TaskOutputEntry::File { step_id, .. }
+                    | TaskOutputEntry::LiveTranscript { step_id, .. } = entry
+                {
+                    self.layout
+                        .task_link_hits
+                        .extend(preview.links.iter().filter_map(|link| {
+                            link.hit(inner, content_scroll, tab_id, run.metadata.id, step_id)
+                        }));
+                }
                 let headers = &preview.semantic_header_lines;
                 let start = headers.partition_point(|(row, _)| *row < content_scroll);
                 let end = headers.partition_point(|(row, _)| {
@@ -1952,6 +1969,7 @@ impl TuiApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_active_task_transcript(
         &mut self,
         frame: &mut Frame<'_>,
@@ -1960,6 +1978,7 @@ impl TuiApp {
         task_key: TaskKey,
         transcript_scroll: usize,
         follow_tail: bool,
+        step_id: &str,
     ) {
         let Some(active) = self.active_tasks.get(&task_key) else {
             return;
@@ -1983,6 +2002,17 @@ impl TuiApp {
             area.height,
             area.width,
         ) {
+            if let Some(active) = self.active_tasks.get(&task_key)
+                && let Some(id) = active.task_id
+                && let Some(cache) = active.semantic_transcript.render_cache()
+            {
+                self.layout.task_link_hits.extend(
+                    cache
+                        .links
+                        .iter()
+                        .filter_map(|link| link.hit(area, viewport.scroll, tab_id, id, step_id)),
+                );
+            }
             frame.render_widget(Paragraph::new(viewport.text), area);
             if viewport.new_output {
                 self.paint_new_output(frame, area, tab_id, NewOutputTarget::Live);
@@ -3538,14 +3568,18 @@ impl TuiApp {
         if direction == 0 {
             self.toggle_transcript_fold(tab_id, id);
         } else if top != scroll {
-            if path.is_some() {
-                self.set_task_output_content_scroll_by_id(tab_id, top);
-            } else {
-                let max = self.task_transcript_max_scroll_by_id(tab_id);
-                self.set_task_transcript_scroll_by_id(tab_id, max.saturating_sub(top), false);
-            }
+            self.scroll_to_document_row(tab_id, top);
         }
         true
+    }
+
+    pub(super) fn scroll_to_document_row(&mut self, tab_id: u64, top: usize) {
+        if self.fold_artifact_path(tab_id).is_some() {
+            self.set_task_output_content_scroll_by_id(tab_id, top);
+        } else {
+            let max = self.task_transcript_max_scroll_by_id(tab_id);
+            self.set_task_transcript_scroll_by_id(tab_id, max.saturating_sub(top), false);
+        }
     }
 
     fn visible_transcript_header_lines_for_tab(

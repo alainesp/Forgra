@@ -381,6 +381,7 @@ fn render_new_output(
 }
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
+    pub(super) documents: Vec<(usize, MarkdownPreviewText)>,
     pub(super) call_lines: Vec<std::ops::Range<usize>>,
     pub(super) messages: Vec<UserMessage>,
     pub(super) text: Text<'static>,
@@ -425,6 +426,9 @@ impl SemanticTranscriptRender {
         }
         builder.push_block(lines, None);
         let mut body = builder.finish();
+        for (line, preview) in self.documents {
+            body.attach_markdown(line, preview);
+        }
         for range in self.call_lines {
             if let Some(&start) = body.rows_for_exact_line(range.start).first()
                 && let Some(&end) = body.rows_for_exact_line(range.end - 1).last()
@@ -440,6 +444,7 @@ impl SemanticTranscriptRender {
 pub(super) struct SemanticTranscriptRenderOptions {
     pub(super) viewport_width: Option<usize>,
     pub(super) agent_markdown: Option<MarkdownPreviewOptions>,
+    pub(super) copy_markdown: bool,
     pub(super) icon_mode: IconMode,
     pub(super) animation_frame: usize,
 }
@@ -611,6 +616,7 @@ fn render_blocks(
     let mut header_lines = Vec::new();
     let mut call_lines = Vec::new();
     let mut messages = Vec::new();
+    let mut documents = Vec::new();
     let mut has_running_commands = false;
     // Export retains every raw event, including intermediate lifecycle records.
     let blocks = match offset {
@@ -834,6 +840,7 @@ fn render_blocks(
         if let Some(body) = structured_stdout_body(event) {
             let start = lines.len();
             push_agent_body_lines_with_options(
+                &mut documents,
                 &mut lines,
                 &body,
                 Style::default().fg(palette.text),
@@ -890,6 +897,7 @@ fn render_blocks(
             TranscriptEvent::Agent { body } => {
                 let start = lines.len();
                 push_human_body_lines_with_options(
+                    &mut documents,
                     &mut lines,
                     body,
                     Style::default().fg(palette.text),
@@ -913,6 +921,7 @@ fn render_blocks(
         lines.push(Line::raw(""));
     }
     SemanticTranscriptRender {
+        documents,
         call_lines,
         text: Text::from(lines),
         messages,
@@ -1423,49 +1432,59 @@ fn push_human_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Styl
 }
 
 fn push_human_body_lines_with_options(
+    documents: &mut Vec<(usize, MarkdownPreviewText)>,
     lines: &mut Vec<Line<'static>>,
     body: &str,
     style: Style,
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
 ) {
-    if options.agent_markdown.is_none() {
+    if options.agent_markdown.is_none() && !options.copy_markdown {
         push_human_body_lines(lines, body, style);
         return;
     }
     match structured_transcript_body(body) {
         Some(StructuredTranscriptBody::Known(body)) => {
-            push_agent_body_lines_with_options(lines, &body, style, palette, options);
+            push_agent_body_lines_with_options(documents, lines, &body, style, palette, options);
         }
         Some(StructuredTranscriptBody::UnknownJson) => push_body_lines(lines, body, style),
-        None => push_agent_body_lines_with_options(lines, body, style, palette, options),
+        None => push_agent_body_lines_with_options(documents, lines, body, style, palette, options),
     }
 }
 
 fn push_agent_body_lines_with_options(
+    documents: &mut Vec<(usize, MarkdownPreviewText)>,
     lines: &mut Vec<Line<'static>>,
     body: &str,
     style: Style,
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
 ) {
-    let body = normalize_codex_shell_wrapper_lines(body);
+    if options.copy_markdown {
+        // Background transcript export preserves source without rendering large documents.
+        lines.extend(body.split('\n').map(|s| Line::raw(s.to_owned())));
+        return;
+    }
     let Some(markdown_options) = options.agent_markdown else {
-        push_agent_body_lines(lines, &body, style);
+        push_agent_body_lines(lines, &normalize_codex_shell_wrapper_lines(body), style);
         return;
     };
-    let mut rendered = assistant_markdown_text(&body, palette, markdown_options);
-    trim_empty_edge_lines(&mut rendered.lines);
-    lines.extend(rendered.lines);
-}
-
-fn trim_empty_edge_lines(lines: &mut Vec<Line<'static>>) {
-    while lines.first().is_some_and(line_is_empty) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(line_is_empty) {
-        lines.pop();
-    }
+    let mut preview = assistant_preview(body, palette, markdown_options);
+    let start = preview
+        .text
+        .lines
+        .iter()
+        .take_while(|l| line_is_empty(l))
+        .count();
+    let Some(last) = preview.text.lines.iter().rposition(|l| !line_is_empty(l)) else {
+        return;
+    };
+    preview.layout = preview.layout.drain(start..=last).collect();
+    preview.line_source_spans = preview.line_source_spans.drain(start..=last).collect();
+    let base = lines.len();
+    lines.extend(preview.text.lines.drain(start..=last));
+    preview.text = Text::default();
+    documents.push((base, preview));
 }
 
 fn line_is_empty(line: &Line<'static>) -> bool {
@@ -2170,10 +2189,10 @@ mod tests {
         );
         let plain = line_strings(&render.text).join("\n");
 
-        assert!(plain.contains("# Heading"));
-        assert!(plain.contains("- bold item"));
+        assert!(plain.contains("Heading"));
+        assert!(plain.contains("• bold item"));
         assert!(!plain.contains("**bold**"));
-        assert!(plain.contains("| A"));
+        assert!(plain.contains("A    │ B"));
         assert!(plain.contains("fn main() {}"));
         assert!(plain.contains("Build"));
         assert!(plain.contains("Test"));
@@ -2202,7 +2221,7 @@ mod tests {
             },
         );
 
-        assert_eq!(line_strings(&render.text), vec!["before", "", "# Heading"]);
+        assert_eq!(line_strings(&render.text), vec!["before", "", "Heading"]);
     }
 
     #[test]
@@ -2305,8 +2324,10 @@ mod tests {
                             ..Default::default()
                         },
                     );
-                    assert_eq!(&line_strings(&render.text)[1..], &["", SENTENCE]);
-                    let body = SelectableTextBody::from_exact_text(render.text, width);
+                    let lines = line_strings(&render.text);
+                    assert_eq!(lines[1], "");
+                    assert_eq!(lines[2..].concat(), SENTENCE);
+                    let body = render.selectable_body(width);
                     assert_eq!(body.rows.len(), if width == 73 { 4 } else { 3 });
                     let (anchor, focus) = body.select_all_positions().unwrap();
                     let copied = body

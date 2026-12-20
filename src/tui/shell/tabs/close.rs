@@ -70,6 +70,10 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn remove_tab_by_index(&mut self, index: usize) {
+        let origin = self.tabs.get(index).and_then(|tab| match &tab.kind {
+            MainTabKind::File(f) if self.active_tab_id() == Some(tab.id) => f.link_origin,
+            _ => None,
+        });
         let removed_tab_id = self.tabs.get(index).map(|tab| tab.id);
         if let Some(tab_id) = removed_tab_id {
             self.cleanup_removed_tab(tab_id, index);
@@ -77,6 +81,11 @@ impl TuiApp {
         self.tabs.remove(index);
         if let Some(removed_tab_id) = removed_tab_id {
             self.remove_tab_from_panes(removed_tab_id);
+            if let Some(id) = origin
+                && self.tab_by_id(id).is_some()
+            {
+                self.activate_tab_by_id(id);
+            }
         }
         self.refresh_git_diff_tab_titles();
         self.ensure_active_pane_valid();

@@ -1,191 +1,150 @@
-use pulldown_cmark::Alignment as MarkdownAlignment;
-use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
-
-use super::{MarkdownSourceLineSpan, merge_optional_source_span};
-use crate::tui::config::ThemePalette;
-
-#[derive(Debug, Default)]
-struct Cell {
-    text: String,
-    references: Vec<std::ops::Range<usize>>,
-}
+use super::{MarkdownSourceLineSpan, Run, ThemePalette, wrap};
+use pulldown_cmark::Alignment;
+use ratatui::style::Modifier;
 
 #[derive(Debug)]
 pub(super) struct TableState {
-    alignments: Vec<MarkdownAlignment>,
-    rows: Vec<Vec<Cell>>,
-    current_row: Vec<Cell>,
-    current_cell: Cell,
-    in_cell: bool,
-    header_rows: usize,
-    source_span: Option<MarkdownSourceLineSpan>,
+    align: Vec<Alignment>,
+    rows: Vec<Vec<Vec<Run>>>,
+    pub start: usize,
 }
-
 impl TableState {
-    pub(super) fn new(
-        alignments: Vec<MarkdownAlignment>,
-        source_span: Option<MarkdownSourceLineSpan>,
-    ) -> Self {
+    pub fn new(align: Vec<Alignment>, span: Option<MarkdownSourceLineSpan>) -> Self {
         Self {
-            alignments,
-            rows: Vec::new(),
-            current_row: Vec::new(),
-            current_cell: Cell::default(),
-            in_cell: false,
-            header_rows: 0,
-            source_span,
+            align,
+            rows: vec![],
+            start: span.map_or(0, |s| s.start),
         }
     }
-
-    pub(super) fn merge_source_span(&mut self, span: Option<MarkdownSourceLineSpan>) {
-        self.source_span = merge_optional_source_span(self.source_span, span);
+    pub fn start_row(&mut self) {
+        self.rows.push(vec![]);
     }
-
-    pub(super) fn source_span(&self) -> Option<MarkdownSourceLineSpan> {
-        self.source_span
+    pub fn start_cell(&mut self) {
+        self.rows.last_mut().unwrap().push(vec![]);
     }
-
-    pub(super) fn start_row(&mut self) {
-        self.current_row.clear();
-    }
-
-    pub(super) fn end_row(&mut self) {
-        if !self.current_row.is_empty() {
-            self.rows.push(std::mem::take(&mut self.current_row));
+    pub fn finish_cell(&mut self, source: std::ops::Range<usize>) {
+        let cell = self.rows.last_mut().unwrap().last_mut().unwrap();
+        if cell.is_empty() {
+            // Anchor the empty field itself, independently of alignment padding
+            // or a stacked label. It still counts towards a complete row.
+            let mut empty = Run::decoration("", Default::default());
+            empty.source = Some(source);
+            cell.push(empty);
         }
     }
-
-    pub(super) fn start_cell(&mut self) {
-        self.current_cell = Cell::default();
-        self.in_cell = true;
+    pub fn append(&mut self, r: Run) {
+        self.rows.last_mut().unwrap().last_mut().unwrap().push(r);
     }
-
-    pub(super) fn end_cell(&mut self) {
-        self.current_row
-            .push(std::mem::take(&mut self.current_cell));
-        self.in_cell = false;
-    }
-
-    pub(super) fn end_head(&mut self) {
-        self.end_row();
-        self.header_rows = self.rows.len();
-    }
-
-    pub(super) fn append_text(&mut self, text: &str) {
-        if self.in_cell {
-            self.current_cell.text.push_str(text);
-        }
-    }
-
-    pub(super) fn append_reference(&mut self, suffix: String) {
-        let cell = &mut self.current_cell;
-        let start = cell.text.len();
-        cell.text.push_str(&suffix);
-        cell.references.push(start..cell.text.len());
-    }
-
-    pub(super) fn render_lines(&self, palette: ThemePalette) -> Vec<Line<'static>> {
-        let widths = self.widths();
-        let mut lines = Vec::new();
-        for (index, row) in self.rows.iter().enumerate() {
-            lines.push(self.row(row, &widths, palette));
-            if index + 1 == self.header_rows {
-                lines.push(Line::from(Span::styled(
-                    self.separator(&widths),
-                    palette.muted_style(),
-                )));
+    pub fn render_lines(
+        &self,
+        p: ThemePalette,
+        width: usize,
+        ascii: bool,
+        forecast: bool,
+    ) -> Vec<(usize, Vec<Run>)> {
+        let mut sizes = vec![1usize; self.align.len()];
+        for row in &self.rows {
+            for (size, cell) in sizes.iter_mut().zip(row) {
+                *size = (*size).max(cell.iter().map(Run::width).sum());
             }
         }
-        lines
-    }
-
-    fn widths(&self) -> Vec<usize> {
-        let column_count = self
-            .rows
+        // Forecasts keep their borderless columns at natural width or stack as fields.
+        let separator = if forecast {
+            "  "
+        } else if ascii {
+            " | "
+        } else {
+            " │ "
+        };
+        let gap = sizes.len().saturating_sub(1) * separator.chars().count();
+        let available = width.saturating_sub(gap);
+        let header = p
+            .text_style()
+            .fg(if forecast { p.text } else { p.accent })
+            .add_modifier(Modifier::BOLD);
+        let minimum = sizes
             .iter()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0)
-            .max(self.alignments.len());
-        (0..column_count)
-            .map(|column| {
-                self.rows
-                    .iter()
-                    .filter_map(|row| row.get(column))
-                    .map(|cell| UnicodeWidthStr::width(cell.text.trim()))
-                    .max()
-                    .unwrap_or(0)
-                    .max(3)
-            })
-            .collect()
-    }
-
-    fn row(&self, row: &[Cell], widths: &[usize], palette: ThemePalette) -> Line<'static> {
-        let mut spans = Vec::new();
-        let mut text = String::from("|");
-        for (column, &width) in widths.iter().enumerate() {
-            let cell = row.get(column);
-            let raw = cell.map_or("", |cell| cell.text.as_str());
-            let trimmed = raw.trim();
-            let padding = width.saturating_sub(UnicodeWidthStr::width(trimmed));
-            let left = match self.alignment(column) {
-                MarkdownAlignment::Right => padding,
-                MarkdownAlignment::Center => padding / 2,
-                _ => 0,
-            };
-            text.push_str(&" ".repeat(left + 1));
-            let mut pos = raw.len() - raw.trim_start().len();
-            let end = pos + trimmed.len();
-            if let Some(cell) = cell {
-                for range in &cell.references {
-                    text.push_str(&raw[pos..range.start.max(pos)]);
-                    spans.push(Span::styled(
-                        std::mem::take(&mut text),
-                        palette.text_style(),
-                    ));
-                    spans.push(Span::styled(
-                        raw[range.start.max(pos)..range.end].to_owned(),
-                        palette.muted_style(),
-                    ));
-                    pos = range.end;
+            .map(|&size| if forecast { size } else { size.min(8) })
+            .sum::<usize>();
+        let mut out = Vec::new();
+        if minimum > available {
+            let header_only = self.rows.len() == 1;
+            for (i, row) in self.rows.iter().enumerate().skip(usize::from(!header_only)) {
+                if i > 1 {
+                    out.push((i, vec![]));
                 }
-            }
-            text.push_str(&raw[pos..end]);
-            text.push_str(&" ".repeat(padding - left + 1));
-            text.push('|');
-        }
-        spans.push(Span::styled(text, palette.text_style()));
-        Line::from(spans)
-    }
-
-    fn separator(&self, widths: &[usize]) -> String {
-        let cells = widths
-            .iter()
-            .enumerate()
-            .map(|(column, width)| {
-                let width = (*width).max(3);
-                match self.alignment(column) {
-                    MarkdownAlignment::Left => format!(":{}", "-".repeat(width - 1)),
-                    MarkdownAlignment::Center => {
-                        if width <= 2 {
-                            ":-:".to_owned()
-                        } else {
-                            format!(":{}:", "-".repeat(width - 2))
+                for (label, cell) in self.rows[0].iter().zip(row) {
+                    let mut field = label.clone();
+                    for run in &mut field {
+                        run.span.style = run.span.style.patch(header);
+                        if !header_only {
+                            // Repeated labels remain actionable but aren't part of the data row.
+                            run.source = None;
                         }
                     }
-                    MarkdownAlignment::Right => format!("{}:", "-".repeat(width - 1)),
-                    MarkdownAlignment::None => "-".repeat(width),
+                    if !header_only {
+                        field.push(Run::decoration(": ", header));
+                        field.extend(cell.clone());
+                    }
+                    out.extend(wrap(field, width).into_iter().map(|line| (i, line)));
                 }
-            })
-            .collect::<Vec<_>>();
-        format!("| {} |", cells.join(" | "))
-    }
-
-    fn alignment(&self, column: usize) -> MarkdownAlignment {
-        self.alignments
-            .get(column)
-            .copied()
-            .unwrap_or(MarkdownAlignment::None)
+            }
+            return out;
+        }
+        let mut excess = sizes.iter().sum::<usize>().saturating_sub(available);
+        while excess > 0 {
+            let n = sizes.iter().filter(|w| **w > 8).count();
+            let cut = excess.div_ceil(n);
+            for w in &mut sizes {
+                let delta = cut.min(excess).min(w.saturating_sub(8));
+                *w -= delta;
+                excess -= delta;
+            }
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            let cells = row
+                .iter()
+                .zip(&sizes)
+                .map(|(cell, w)| wrap(cell.clone(), *w))
+                .collect::<Vec<_>>();
+            for y in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
+                let mut line = Vec::new();
+                for (j, cell) in cells.iter().enumerate() {
+                    if j > 0 {
+                        line.push(Run::decoration(separator, p.muted_style()));
+                    }
+                    let mut part = cell.get(y).cloned().unwrap_or_default();
+                    if i == 0 {
+                        for r in &mut part {
+                            r.span.style = r.span.style.patch(header);
+                        }
+                    }
+                    let pad = sizes[j].saturating_sub(part.iter().map(Run::width).sum());
+                    let left = match self.align[j] {
+                        Alignment::Right => pad,
+                        Alignment::Center => pad / 2,
+                        _ => 0,
+                    };
+                    if left > 0 {
+                        line.push(Run::decoration(" ".repeat(left), p.text_style()));
+                    }
+                    line.extend(part);
+                    if pad > left && (!forecast || j + 1 < sizes.len()) {
+                        line.push(Run::decoration(" ".repeat(pad - left), p.text_style()));
+                    }
+                }
+                out.push((i, line));
+            }
+            if i == 0 && !forecast {
+                out.push((
+                    0,
+                    vec![Run::decoration(
+                        if ascii { "-" } else { "─" }.repeat(sizes.iter().sum::<usize>() + gap),
+                        p.muted_style(),
+                    )],
+                ));
+            }
+        }
+        out
     }
 }

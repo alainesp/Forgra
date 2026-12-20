@@ -296,7 +296,7 @@ impl TuiApp {
             }
         };
         if let Some(tab_id) = self.find_tab_in_active_pane(
-            |tab| matches!(&tab.kind, MainTabKind::File(file) if file.path == path),
+            |tab| matches!(&tab.kind, MainTabKind::File(file) if file.link_origin.is_none() && file.path == path),
         ) {
             self.activate_tab_by_id(tab_id);
             return;
@@ -506,6 +506,8 @@ pub(super) fn read_only_file_tab(
         path,
         scroll,
         horizontal_scroll,
+        link_origin: None,
+        link_task: None,
         markdown_preview_cache: None,
     }
 }
@@ -562,6 +564,20 @@ fn wrap_file_tab_text(render: &FileTabRenderText, width: u16) -> Text<'static> {
     }
 }
 
+pub(super) fn source_scroll_for_line(
+    file: &mut FileTab,
+    n: usize,
+    width: u16,
+    palette: ThemePalette,
+) -> usize {
+    let mut render = file_tab_render_text(file, palette, MarkdownPreviewOptions::default());
+    if n <= 1 {
+        return 0;
+    }
+    render.text.lines.truncate(n - 1);
+    wrap_file_tab_text(&render, width).lines.len()
+}
+
 fn file_line_number_gutter_width(lines: &[String]) -> usize {
     lines.len().max(1).to_string().len().saturating_add(1)
 }
@@ -581,7 +597,7 @@ fn cached_markdown_preview_text(
     palette: ThemePalette,
     options: MarkdownPreviewOptions,
 ) -> Text<'static> {
-    let (key, text) = {
+    let (key, preview) = {
         let Some(lines) = file_tab_preview_lines(file) else {
             return Text::from("");
         };
@@ -589,14 +605,15 @@ fn cached_markdown_preview_text(
         if let Some(cache) = &file.markdown_preview_cache
             && cache.key == key
         {
-            return cache.text.clone();
+            return cache.preview.text.clone();
         }
-        let text = markdown_preview_text(lines, palette, options);
-        (key, text)
+        let preview = markdown_preview_text_with_source_map(lines, palette, options);
+        (key, preview)
     };
+    let text = preview.text.clone();
     file.markdown_preview_cache = Some(MarkdownPreviewCache {
+        preview: preview.into(),
         key,
-        text: text.clone(),
     });
     text
 }

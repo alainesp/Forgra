@@ -15557,8 +15557,10 @@ fn step_failure_dialog_drag_copy_uses_exact_text_range() {
 fn completion_result_dialog_ctrl_a_copies_source_markdown() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
-    let answer = "# Result\n\n- markdown bullet\n- second";
+    let answer = "# Result\r\n\r\n- markdown bullet\r\n- second\r\n";
     let (task_id, task_dir) = write_completed_ask_task(&root, "ask", "Question", answer);
+    // The artifact writer trims trailing whitespace. Exercise the exact bytes on disk.
+    fs::write(task_dir.join("01-ask/output.md"), answer).unwrap();
     let task_key = seed_active_task_for_finished_task(&mut app, task_id, task_dir.clone());
     finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
     show_dashboard_for_modal(&mut app);
@@ -15569,10 +15571,7 @@ fn completion_result_dialog_ctrl_a_copies_source_markdown() {
     render_to_text(&mut app, 42, 16);
     render_to_text(&mut app, 200, 60);
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
-    assert_eq!(
-        take_test_clipboard_text().as_deref(),
-        Some("# Result\n- markdown bullet\n- second")
-    );
+    assert_eq!(take_test_clipboard_text().as_deref(), Some(answer));
 }
 
 #[test]
@@ -15655,7 +15654,10 @@ fn generic_checkpoint_approval_loads_markdown_artifact_from_step_metadata() {
     );
     let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
     store
-        .write_markdown_artifact("ask", "## Answer\n\nManual ask checkpoint answer.")
+        .write_markdown_artifact(
+            "ask",
+            "## Answer\n\nManual ask checkpoint answer.\n\n- [x] Done",
+        )
         .unwrap();
     run.metadata = store.read_metadata().unwrap();
 
@@ -15664,6 +15666,8 @@ fn generic_checkpoint_approval_loads_markdown_artifact_from_step_metadata() {
     let text = render_to_text(&mut app, 100, 24);
 
     assert!(text.contains("Manual ask checkpoint answer."), "{text}");
+    app.icon_mode = IconMode::Ascii;
+    assert!(render_to_text(&mut app, 100, 24).contains("[x] Done"));
     assert!(
         !text.contains("Checkpoint artifact could not be loaded."),
         "{text}"
@@ -22091,16 +22095,16 @@ fn artifacts_live_and_completed_codex_transcripts_share_semantic_styles() {
     assert!(app.toggle_first_visible_transcript_fold(tab_id));
     let live = render_to_buffer(&mut app, 140, 36);
     let live_text = buffer_to_text(&live);
-    assert!(live_text.contains("# Semantic heading"), "{live_text}");
+    assert!(live_text.contains("Semantic heading"), "{live_text}");
     assert!(
-        live_text.contains("Rendered bold text with `inline code`."),
+        live_text.contains("Rendered bold text with inline code."),
         "{live_text}"
     );
     assert!(!live_text.contains("**bold text**"), "{live_text}");
     assert!(!live_text.contains("```rust"), "{live_text}");
     assert!(live_text.contains("bench.py:717"), "{live_text}");
     let live_markdown_styles = semantic_markdown_fixture_styles(&live);
-    assert_eq!(live_markdown_styles[0].0, app.palette.accent);
+    assert_eq!(live_markdown_styles[0].0, app.palette.document().accent);
     assert!(live_markdown_styles[0].1.contains(Modifier::BOLD));
     assert!(live_markdown_styles[1].1.contains(Modifier::BOLD));
     assert_ne!(live_markdown_styles[2].0, app.palette.text);
@@ -22238,8 +22242,9 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
     app.handle_task_output_key(tab_id, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     let live = render_to_buffer(&mut app, 160, 36);
     let live_styles = styles(&live);
-    assert_eq!(live_styles[0].0, app.palette.accent);
+    assert_eq!(live_styles[0].0, app.palette.document().accent);
     assert!(live_styles[0].1.contains(Modifier::BOLD));
+    assert!(live_styles[0].1.contains(Modifier::UNDERLINED));
     assert!(live_styles[1].1.contains(Modifier::BOLD));
     assert_ne!(live_styles[2].0, app.palette.text);
     assert_eq!(live_styles[3].0, app.palette.accent);
@@ -22307,9 +22312,10 @@ fn dashboard_running_transcript_replays_raw_terminal_controls() {
     app.recent_tasks = vec![run];
     app.open_dashboard_task_step_output_tab(task_id, "plan");
     let markdown = render_to_buffer(&mut app, 140, 30);
-    let (color, modifier) = buffer_fragment_style(&markdown, "# Progress", "#");
-    assert_eq!(color, app.palette.accent);
-    assert!(modifier.contains(Modifier::BOLD));
+    assert!(!buffer_to_text(&markdown).contains("# Progress"));
+    let (color, modifier) = buffer_fragment_style(&markdown, "Progress", "Progress");
+    assert_eq!(color, app.palette.document().accent);
+    assert!(modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
 
     write_test_execution_transcript(
         &store,
@@ -22512,10 +22518,10 @@ fn codex_session_uses_semantic_transcript_renderer_and_fold_state() {
 
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("> submitted **prompt**"), "{text}");
-    assert!(text.contains("# Answer"));
-    assert!(text.contains("- item") || text.contains("- bold item"));
+    assert!(text.contains("Answer"));
+    assert!(text.contains("• item") || text.contains("• bold item"));
     assert!(!text.contains("**item**"));
-    assert!(text.find("> submitted **prompt**").unwrap() < text.find("# Answer").unwrap());
+    assert!(text.find("> submitted **prompt**").unwrap() < text.find("Answer").unwrap());
     assert!(text.contains("Context compacted"));
     assert!(!text.contains("+ context_compaction output"));
     assert!(text.contains("1 other tool"));
@@ -62547,7 +62553,8 @@ fn explorer_enter_opens_markdown_file_tab_in_preview_mode() {
         Some(MainTabKind::File(tab)) if tab.path == file && tab.view_mode == FileViewMode::Preview
     ));
     let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("# Alpha"));
+    assert!(text.contains("Alpha"));
+    assert!(!text.contains("# Alpha"));
     assert!(text.contains("Beta"));
     assert!(!text.contains("1 # Alpha"));
 }
@@ -62632,7 +62639,7 @@ fn explorer_allows_symlink_to_file_inside_git_root_and_stores_canonical_target()
 fn transcript_markdown_file_tab_opens_top_aligned() {
     let (_temp, root) = temp_root();
     let file = root.join("transcript.md");
-    let lines = (0..40)
+    let lines = (0..80)
         .map(|index| format!("static transcript line {index}"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -62644,7 +62651,7 @@ fn transcript_markdown_file_tab_opens_top_aligned() {
 
     assert_eq!(file_tab_scroll(&app, &file), Some(0));
     assert!(text.contains("static transcript line 0"), "{text}");
-    assert!(!text.contains("static transcript line 39"), "{text}");
+    assert!(!text.contains("static transcript line 79"), "{text}");
 }
 
 #[test]
@@ -62702,7 +62709,8 @@ fn file_tab_v_toggles_markdown_preview_per_tab_without_persisting_state() {
         Some(FileViewMode::Preview)
     );
     let text = render_to_text(&mut app, 100, 20);
-    assert!(text.contains("# Second"));
+    assert!(text.contains("Second"));
+    assert!(!text.contains("# Second"));
     assert!(!text.contains("1 # Second"));
     assert!(!tui_state_path(&root).exists());
 }
@@ -64785,7 +64793,7 @@ fn codex_session_folded_output_keeps_agent_text_on_resize_and_copy() {
         let copied = take_test_clipboard_text().unwrap();
         assert!(
             copied.ends_with(
-                "The first 119 cases passed. The run has reached the Kerberos sample cases. Notes (README.md:319)"
+                "The first 119 cases passed. The run has reached the Kerberos sample cases. [Notes](src/README.md#L319)"
             ),
             "{copied}"
         );
@@ -74484,12 +74492,8 @@ fn semantic_transcript_fixture_styles(buffer: &Buffer) -> Vec<(Color, Modifier)>
 
 fn semantic_markdown_fixture_styles(buffer: &Buffer) -> Vec<(Color, Modifier)> {
     vec![
-        buffer_fragment_style(buffer, "# Semantic heading", "#"),
-        buffer_fragment_style(
-            buffer,
-            "Rendered bold text with `inline code`.",
-            "bold text",
-        ),
+        buffer_fragment_style(buffer, "Semantic heading", "Semantic"),
+        buffer_fragment_style(buffer, "Rendered bold text with inline code.", "bold text"),
         buffer_fragment_style(buffer, "fn semantic_probe() -> bool { true }", "fn"),
     ]
 }
@@ -74953,10 +74957,14 @@ fn file_tab_view_mode(app: &TuiApp, path: &Utf8Path) -> Option<FileViewMode> {
 
 fn file_tab_markdown_cache_info(app: &TuiApp, path: &Utf8Path) -> Option<(usize, usize)> {
     app.tabs.iter().find_map(|tab| match &tab.kind {
-        MainTabKind::File(file) if file.path == path => file
-            .markdown_preview_cache
-            .as_ref()
-            .map(|cache| (cache.key.max_width.unwrap_or(0), cache.text.lines.len())),
+        MainTabKind::File(file) if file.path == path => {
+            file.markdown_preview_cache.as_ref().map(|cache| {
+                (
+                    cache.key.max_width.unwrap_or(0),
+                    cache.preview.text.lines.len(),
+                )
+            })
+        }
         _ => None,
     })
 }
@@ -79299,4 +79307,368 @@ async fn plan_number_background_destination_import_preserves_selection_and_dialo
             .iter()
             .any(|run| run.metadata.id == task_id)
     );
+}
+
+#[test]
+fn markdown_ctrl_click_file_restores_source_and_blocks_escape() {
+    let (_temp, root) = temp_root();
+    let (_other, outside) = temp_root();
+    let file = root.join("read.md");
+    let target = root.join("next.md");
+    let escaped = outside.join("outside.md");
+    fs::write(&target, "Intro\n\n## Next section\n\ntext").unwrap();
+    fs::write(&escaped, "secret").unwrap();
+    fs::write(&file,format!("[local](next.md#next-section) [outside](<{}>) [line](next.md#L3) [bad](next.md#absent)",escaped.as_str().replace('\\',"/"))).unwrap();
+    let mut app = test_app(root);
+    app.open_file_tab(file);
+    let id = app.active_tab_id();
+    let click = |app: &mut TuiApp, label: &str, mods| {
+        let buffer = {
+            let _guard = super::guarded_fs::forbid_io();
+            render_to_buffer(app, 90, 20)
+        };
+        let (x, y) = text_position(&buffer, label).unwrap();
+        let mut event = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+        event.modifiers = mods;
+        app.handle_mouse_event(event);
+    };
+    click(&mut app, "local", KeyModifiers::NONE);
+    assert_eq!(app.active_tab_id(), id);
+    let (x, y) = text_position(&render_to_buffer(&mut app, 90, 20), "local").unwrap();
+    app.command_palette = Some(CommandPalette {
+        query: String::new(),
+        selected: 0,
+    });
+    let buffer = render_to_buffer(&mut app, 90, 20);
+    assert!(text_position(&buffer, "local").is_none());
+    let mut event = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    event.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse_event(event);
+    assert_eq!(app.active_tab_id(), id);
+    assert!(app.command_palette.is_none());
+    for label in ["outside", "bad"] {
+        click(&mut app, label, KeyModifiers::CONTROL);
+        assert_eq!(app.active_tab_id(), id);
+        assert!(app.error_message.take().is_some());
+    }
+    for (label, mode) in [
+        ("local", FileViewMode::Preview),
+        ("next.md", FileViewMode::Preview),
+        ("line", FileViewMode::Source),
+    ] {
+        click(&mut app, label, KeyModifiers::CONTROL);
+        let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+            panic!()
+        };
+        assert_eq!(tab.link_origin, id, "{:?}", app.error_message);
+        assert_eq!(tab.view_mode, mode);
+        assert_eq!(tab.scroll, 2);
+        app.close_active_tab();
+        assert_eq!(app.active_tab_id(), id);
+    }
+    click(&mut app, "local", KeyModifiers::CONTROL);
+    let temporary = app.active_tab_id();
+    app.open_file_tab(target.clone());
+    let persistent = app.active_tab_id();
+    assert_ne!(temporary, persistent);
+    assert!(matches!(active_tab_kind(&app), Some(MainTabKind::File(f)) if f.link_origin.is_none()));
+    app.open_file_tab(target);
+    assert_eq!(app.active_tab_id(), persistent);
+}
+
+#[test]
+fn markdown_source_fragments_validate_columns_and_ranges() {
+    let (_temp, root) = temp_root();
+    let file = root.join("read.md");
+    fs::write(root.join("main.rs"), "one\ntwo\nthree").unwrap();
+    fs::write(
+        &file,
+        "[lower](main.rs#l2) [column](main.rs#L2:3) [range](main.rs#L2C1-L3C2)\n\n[broken](main.rs#L2-invalid) [bogus](main.rs#L2Cwrong)",
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    app.open_file_tab(file);
+    let id = app.active_tab_id();
+    for label in ["lower", "column", "range", "broken", "bogus"] {
+        let buffer = render_to_buffer(&mut app, 120, 24);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        assert!(app.activate_document_link(x, y));
+        if matches!(label, "broken" | "bogus") {
+            assert_eq!(app.active_tab_id(), id);
+            assert!(app.error_message.take().is_some());
+        } else {
+            assert_ne!(app.active_tab_id(), id, "{:?}", app.error_message);
+            assert!(matches!(active_tab_kind(&app), Some(MainTabKind::File(f)) if f.scroll == 1));
+            app.close_active_tab();
+        }
+    }
+}
+
+#[test]
+fn markdown_task_link_requires_worktree_until_completed_from_subdirectory() {
+    let (_temp, root) = temp_git_root();
+    let subdir = root.join("nested");
+    fs::create_dir(&subdir).unwrap();
+    let (id, task_dir) =
+        write_completed_ask_task(&root, "ask", "Question", "[tracked](tracked.txt)");
+    let mut app = test_app(subdir);
+    let key = seed_active_task_for_finished_task(&mut app, id, task_dir.clone());
+    finish_task_ok(&mut app, key, id, task_dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    let origin = app.active_tab_id();
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "tracked").unwrap();
+    let store = ArtifactStore::find_from(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    store
+        .set_task_status(&mut metadata, TaskStatus::Blocked)
+        .unwrap();
+    assert!(app.activate_document_link(x, y));
+    assert_eq!(app.active_tab_id(), origin);
+    assert!(
+        app.error_message
+            .take()
+            .unwrap()
+            .contains("worktree unavailable")
+    );
+    store
+        .set_task_status(&mut metadata, TaskStatus::Completed)
+        .unwrap();
+    assert!(app.activate_document_link(x, y));
+    let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+        panic!("{:?}", app.error_message)
+    };
+    assert!(tab.title.contains("current checkout"));
+    assert_same_path(&tab.path, &root.join("tracked.txt"));
+}
+
+#[test]
+fn markdown_reused_task_worktree_opens_current_checkout() {
+    let (_temp, root) = temp_git_root();
+    let (id, task_dir) =
+        write_completed_ask_task(&root, "ask", "Question", "[tracked](tracked.txt)");
+    let repo = GitRepo::require(&root).unwrap();
+    let tree = repo.acquire_pooled_worktree(id, "run").unwrap();
+    let mut metadata = ArtifactStore::find_from(&root, id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    metadata.steps[0].worktree = Some(tree.clone());
+    write_json(task_metadata_path(&task_dir), &metadata).unwrap();
+    crate::git::run_git_status_at(&root, ["branch", "feature"]).unwrap();
+    fs::write(tree.join("tracked.txt"), "original task").unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let key = seed_active_task_for_finished_task(&mut app, id, task_dir.clone());
+    finish_task_ok(&mut app, key, id, task_dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "tracked").unwrap();
+    assert!(app.activate_document_link(x, y));
+    repo.release_pooled_worktree(&tree, id, "run").unwrap();
+    let reused = repo
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "run")
+        .unwrap();
+    assert_same_path(&tree, &reused);
+    fs::write(reused.join("tracked.txt"), "other task").unwrap();
+    app.open_branch_picker(branch_picker_test_anchor());
+    for code in "feature".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    }
+    assert_eq!(current_git_branch(&root), "feature");
+    let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+        panic!("{:?}", app.error_message)
+    };
+    assert!(matches!(&tab.content, FileContent::Text(lines) if lines == &["original task"]));
+    app.close_active_tab();
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "tracked").unwrap();
+    let mut event = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    event.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse_event(event);
+    let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+        panic!("{:?}", app.error_message)
+    };
+    assert!(tab.title.contains("current checkout"));
+    assert!(
+        matches!(&tab.content,FileContent::Text(lines) if lines.first().is_some_and(|l|l=="base"))
+    );
+    app.close_active_tab();
+    assert!(render_to_text(&mut app, 100, 24).contains("tracked"));
+}
+
+#[test]
+fn markdown_preview_terminal_palette_and_invalidation() {
+    let (_temp, root) = temp_root();
+    let file = root.join("doc.md");
+    fs::write(&file,"# Chapter\n\n- [x] Done\n\n> [!NOTE]\n> **Unicode** 界\n\n```unknown-forgra-lang\n  literal\n```").unwrap();
+    let mut app = test_app(root);
+    app.open_file_tab(file);
+    let _guard = super::guarded_fs::forbid_io();
+    for palette in [
+        ThemePalette::default(),
+        ThemePalette::dark(),
+        ThemePalette::light(),
+        ThemePalette::high_contrast(),
+    ] {
+        app.palette = palette;
+        for icons in [IconMode::Unicode, IconMode::Ascii] {
+            app.icon_mode = icons;
+            for width in [92, 92, 56] {
+                let buf = render_to_buffer(&mut app, width, 24);
+                let (fg, mods) = buffer_fragment_style(&buf, "Chapter", "Chapter");
+                assert_eq!(fg, palette.document().accent);
+                assert!(mods.contains(Modifier::BOLD | Modifier::UNDERLINED));
+                assert!(buffer_to_text(&buf).contains(if icons == IconMode::Ascii {
+                    "[x] Done"
+                } else {
+                    "☑ Done"
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn markdown_reopened_transcript_links_and_heading_scroll() {
+    let (_temp, root) = temp_root();
+    let directory = root.join("notes");
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("transcript.md");
+    let source = format!(
+        "[jump](#details) [local](guide.md)\n\n{}## Details\n\nDone",
+        "more\n\n".repeat(30)
+    );
+    fs::write(&path, encoded_transcript(&TranscriptEvent::agent(source))).unwrap();
+    fs::write(root.join("guide.md"), "Other").unwrap();
+    let guide = directory.join("guide.md");
+    fs::write(&guide, "Guide").unwrap();
+    let mut app = test_app(root);
+    app.open_file_tab(path);
+    let id = app.active_tab_id();
+    for label in ["local", "guide.md", "jump"] {
+        let buffer = render_to_buffer(&mut app, 100, 20);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        assert!(app.activate_document_link(x, y));
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        if label != "jump" {
+            assert_ne!(app.active_tab_id(), id);
+            let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+                panic!()
+            };
+            assert_same_path(&tab.path, &guide);
+            app.close_active_tab();
+        }
+    }
+    assert_eq!(app.active_tab_id(), id);
+    assert!(render_to_text(&mut app, 100, 20).contains("Details"));
+}
+
+#[test]
+fn markdown_running_nested_repository_links_use_target_worktree() {
+    let (_temp, root) = temp_git_root();
+    let nested = root.join("nested");
+    let target = nested.join("src");
+    fs::create_dir_all(&target).unwrap();
+    init_git_repo(&nested);
+    fs::write(target.join("doc.md"), "checkout").unwrap();
+    commit_all(&nested, "initial");
+    let (id, task_dir) = write_completed_ask_task(&root, "ask", "Question", "[nestedpage](doc.md)");
+    let repo = GitRepo::require(&target).unwrap();
+    let tree = repo.acquire_pooled_worktree(id, "run").unwrap();
+    let page = tree.join("src/doc.md");
+    fs::write(&page, "running").unwrap();
+    let store = ArtifactStore::find_from(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.target = target;
+    metadata.steps[0].worktree = Some(tree);
+    write_json(task_metadata_path(&task_dir), &metadata).unwrap();
+    let mut app = test_app(root);
+    let key = seed_active_task_for_finished_task(&mut app, id, task_dir.clone());
+    finish_task_ok(&mut app, key, id, task_dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "nestedpage").unwrap();
+    store
+        .set_task_status(&mut metadata, TaskStatus::Running)
+        .unwrap();
+    assert!(app.activate_document_link(x, y));
+    let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+        panic!("{:?}", app.error_message)
+    };
+    assert_same_path(&tab.path, &page);
+}
+
+#[test]
+fn markdown_task_worktree_chained_links_keep_document_directory() {
+    let (_temp, root) = temp_git_root();
+    let (id, task_dir) =
+        write_completed_ask_task(&root, "ask", "Question", "[openpage](docs/read.md)");
+    let repo = GitRepo::require(&root).unwrap();
+    let tree = repo.acquire_pooled_worktree(id, "run").unwrap();
+    let mut metadata = ArtifactStore::find_from(&root, id)
+        .unwrap()
+        .read_metadata()
+        .unwrap();
+    metadata.steps[0].worktree = Some(tree.clone());
+    write_json(task_metadata_path(&task_dir), &metadata).unwrap();
+    fs::create_dir_all(tree.join("docs")).unwrap();
+    fs::write(
+        tree.join("docs/read.md"),
+        "[sibling](other.md) [section](#details) [history](transcript.md)\n\n## Details",
+    )
+    .unwrap();
+    fs::write(tree.join("docs/other.md"), "Worktree").unwrap();
+    fs::write(
+        tree.join("docs/transcript.md"),
+        encoded_transcript(&TranscriptEvent::agent("Snapshot")),
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    let key = seed_active_task_for_finished_task(&mut app, id, task_dir.clone());
+    finish_task_ok(&mut app, key, id, task_dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    for label in ["openpage", "section", "history", "sibling"] {
+        let buffer = render_to_buffer(&mut app, 100, 24);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        let origin = app.active_tab_id();
+        assert!(app.activate_document_link(x, y));
+        assert_ne!(app.active_tab_id(), origin, "{:?}", app.error_message);
+        if label == "history" {
+            let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+                panic!()
+            };
+            assert!(tab.transcript_max_scroll.is_none());
+            assert!(matches!(&tab.content, FileContent::Text(lines) if !lines.is_empty()));
+        }
+        if matches!(label, "section" | "history") {
+            app.close_active_tab();
+        }
+    }
+    assert!(render_to_text(&mut app, 100, 24).contains("Worktree"));
+}
+
+#[test]
+fn markdown_result_fragment_scrolls_inside_dialog() {
+    let (_temp, root) = temp_root();
+    let answer = format!(
+        "[jump](#details) [broken](#missing)\n\n{}## Details\n\nDone",
+        "more\n\n".repeat(30)
+    );
+    let (id, task_dir) = write_completed_ask_task(&root, "ask", "Question", &answer);
+    let mut app = test_app(root);
+    let key = seed_active_task_for_finished_task(&mut app, id, task_dir.clone());
+    finish_task_ok(&mut app, key, id, task_dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    let origin = app.active_tab_id();
+    for label in ["broken", "jump"] {
+        let buffer = render_to_buffer(&mut app, 100, 24);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        let mut event = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+        event.modifiers = KeyModifiers::CONTROL;
+        app.handle_mouse_event(event);
+        assert_eq!(app.active_tab_id(), origin);
+        assert_eq!(app.error_message.take().is_some(), label == "broken");
+    }
+    assert!(render_to_text(&mut app, 100, 24).contains("Details"));
 }

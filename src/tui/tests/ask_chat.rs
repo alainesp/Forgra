@@ -267,7 +267,8 @@ fn indexed_transcript_continue_keeps_three_streamed_tables_and_follows_tail() {
     for (word, _, _) in fixtures {
         assert_eq!(all.matches(word).count(), 1, "{word}");
     }
-    assert_eq!(all.matches("| a      | 42    |").count(), 3);
+    assert_eq!(all.matches("Column │ Value").count(), 3);
+    assert_eq!(all.matches("a      │ 42").count(), 3);
     assert!(!all.contains("Answer part"));
     assert!(codex_session_tab_ref(&app, tab).history_request.is_none());
 }

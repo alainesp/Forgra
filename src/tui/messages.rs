@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum TuiMessage {
     CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
     CatalogError(String),
+    LinkError(String),
     Efforts(
         String,
         Box<Result<crate::harness_catalog::HarnessCatalogEntry>>,
@@ -224,6 +225,7 @@ impl TuiMessage {
         match self {
             Self::Efforts(..)
             | Self::CatalogError(_)
+            | Self::LinkError(_)
             | Self::CatalogPartial(..)
             | Self::OpenCode(..) => TuiMessageEffects::redraw(),
             Self::QueueFinished { result: Ok(report) } if report.busy.is_some() => {
@@ -365,6 +367,7 @@ impl TuiApp {
                     }
                 }
             }
+            TuiMessage::LinkError(error) => self.error_message = Some(error),
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
             TuiMessage::CatalogPartial(catalog, fresh) => {
                 self.publish_catalog(catalog);

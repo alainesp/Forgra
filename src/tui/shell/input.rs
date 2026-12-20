@@ -834,7 +834,7 @@ impl TuiApp {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse.file_press = None;
                 self.error_message = None;
-                self.handle_mouse_down(mouse.column, mouse.row, app_tx, log_tx)
+                self.handle_mouse_down(mouse, app_tx, log_tx)
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let was_resizing =
@@ -986,11 +986,11 @@ impl TuiApp {
 
     fn handle_mouse_down(
         &mut self,
-        column: u16,
-        row: u16,
+        mouse: MouseEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        let (column, row) = (mouse.column, mouse.row);
         if self.pending_quit.is_some() {
             return Ok(false);
         }
@@ -1002,10 +1002,15 @@ impl TuiApp {
             self.reveal_pending_modal_dialogs();
             return Ok(false);
         }
-        if let Some(should_quit) =
-            self.handle_visible_modal_mouse_down(column, row, app_tx, log_tx)?
-        {
+        if let Some(should_quit) = self.handle_visible_modal_mouse_down(mouse, app_tx, log_tx)? {
             return Ok(should_quit);
+        }
+        if mouse.modifiers.contains(KeyModifiers::CONTROL)
+            && !self.non_footer_transient_overlay_open()
+            && self.harness_limits_overlay.is_none()
+            && self.activate_document_link(column, row)
+        {
+            return Ok(false);
         }
         self.clear_codex_session_transcript_selection_on_outside_mouse_down(column, row);
         self.clear_dashboard_card_text_selection_on_outside_mouse_down(column, row);
@@ -1108,14 +1113,15 @@ impl TuiApp {
 
     fn handle_visible_modal_mouse_down(
         &mut self,
-        column: u16,
-        row: u16,
+        mouse: MouseEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<Option<bool>> {
         let Some(visible_modal_dialog) = self.select_visible_modal_dialog() else {
             return Ok(None);
         };
+        let (column, row) = (mouse.column, mouse.row);
+        let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 self.clear_transient_overlays();
@@ -1137,6 +1143,7 @@ impl TuiApp {
                     return Ok(Some(false));
                 }
                 if self.plan_dialog_mouse(false, column, row, None)
+                    || (ctrl && self.activate_document_link(column, row))
                     || self.handle_review_checkbox_mouse_down(column, row)
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
@@ -1160,7 +1167,9 @@ impl TuiApp {
             }
             VisibleModalDialog::StepFailure => {
                 self.clear_transient_overlays();
-                if self.handle_dialog_body_selection_mouse_down(column, row) {
+                if (ctrl && self.activate_document_link(column, row))
+                    || self.handle_dialog_body_selection_mouse_down(column, row)
+                {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }
@@ -1179,6 +1188,7 @@ impl TuiApp {
             VisibleModalDialog::CompletionResult => {
                 self.clear_transient_overlays();
                 if self.plan_dialog_mouse(true, column, row, None)
+                    || (ctrl && self.activate_document_link(column, row))
                     || self.handle_dialog_body_selection_mouse_down(column, row)
                 {
                     self.sync_modal_dialog_reveal_override();

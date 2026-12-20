@@ -818,7 +818,10 @@ pub(in crate::tui) fn copy_history(
         &projected,
         folds,
         ThemePalette::default(),
-        SemanticTranscriptRenderOptions::default(),
+        SemanticTranscriptRenderOptions {
+            copy_markdown: true,
+            ..Default::default()
+        },
         |i| source.event_offsets[i],
     );
     rendered.omit_waiting_cues();
@@ -2246,8 +2249,8 @@ mod tests {
         assert_eq!(joined, answer);
         assert_eq!(position, answer.len() + 1 + 6 * 4 + 1);
         let copy = copy_folded_transcript(&path, &folds).unwrap();
-        // Copy normalizes soft line breaks in prose.
-        assert_eq!(copy.matches(&answer.replace('\n', " ")).count(), 1);
+        // Copy preserves the original Markdown across page and event boundaries.
+        assert_eq!(copy.matches(&answer).count(), 1);
         assert!(!copy.contains("Answer part"));
     }
 
@@ -2350,6 +2353,22 @@ mod tests {
                 .contains("edit")
             );
         }
+    }
+
+    #[test]
+    fn indexed_transcript_copy_preserves_markdown_breaks() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let body = "# Result\n\nfirst\nsecond [link](./notes.md)\n\n```sh\n  echo ok\n```";
+        fs::write(
+            &path,
+            encode_transcript_event(&TranscriptEvent::agent(body)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            indexed_copy(&path, &TranscriptFoldState::default()).unwrap(),
+            body
+        );
     }
 
     #[test]

@@ -885,6 +885,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) git_history_row_hits: Vec<(u16, HistorySelection)>,
     pub(in crate::tui) git_history_splitter_y: Option<u16>,
     pub(in crate::tui) git_action_hits: Vec<GitActionHit>,
+    pub(in crate::tui) task_link_hits: Vec<TaskLinkHit>,
     pub(in crate::tui) task_output_action_hits: Vec<TaskOutputActionHit>,
     pub(in crate::tui) role_panels: Vec<Rect>,
     pub(in crate::tui) preference_panels: Vec<Rect>,

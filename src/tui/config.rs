@@ -350,6 +350,11 @@ pub(super) enum DiffTint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ThemePalette {
+    pub(super) markdown_accent: Color,
+    pub(super) markdown_renamed: Color,
+    pub(super) markdown_warning: Color,
+    pub(super) markdown_link: Color,
+    pub(super) markdown_light_syntax: bool,
     pub(super) diff_add_tint: DiffTint,
     pub(super) diff_delete_tint: DiffTint,
     pub(super) text: Color,
@@ -397,6 +402,11 @@ impl ThemePalette {
 
     pub(super) fn default_theme() -> Self {
         Self {
+            markdown_accent: Color::Rgb(71, 210, 193),
+            markdown_renamed: Color::Rgb(192, 166, 255),
+            markdown_warning: Color::Rgb(245, 199, 95),
+            markdown_link: Color::Rgb(108, 197, 255),
+            markdown_light_syntax: false,
             text: Color::Reset,
             muted: Color::Gray,
             activity_summary: Color::DarkGray,
@@ -453,6 +463,11 @@ impl ThemePalette {
 
     pub(super) fn light() -> Self {
         Self {
+            markdown_accent: Color::Rgb(0, 106, 108),
+            markdown_renamed: Color::Rgb(102, 65, 165),
+            markdown_warning: Color::Rgb(143, 85, 0),
+            markdown_link: Color::Rgb(0, 89, 170),
+            markdown_light_syntax: true,
             text: Color::Black,
             muted: Color::DarkGray,
             activity_summary: Color::DarkGray,
@@ -482,6 +497,10 @@ impl ThemePalette {
 
     pub(super) fn high_contrast() -> Self {
         Self {
+            markdown_accent: Color::LightCyan,
+            markdown_renamed: Color::LightMagenta,
+            markdown_warning: Color::LightYellow,
+            markdown_link: Color::Rgb(108, 197, 255),
             text: Color::White,
             muted: Color::White,
             activity_summary: Color::White,
@@ -1048,16 +1067,25 @@ fn apply_color_override(theme: &mut ThemePalette, token: ColorToken, color: Colo
         }
         ColorToken::Border => theme.border = color,
         ColorToken::Separator => theme.separator = color,
-        ColorToken::Accent => theme.accent = color,
+        ColorToken::Accent => {
+            theme.accent = color;
+            theme.markdown_accent = color;
+        }
         ColorToken::ComposerBg => theme.composer_bg = color,
         ColorToken::ComposerHint => theme.composer_hint = color,
         ColorToken::FooterBg => theme.footer_bg = color,
         ColorToken::SelectionFg => theme.selection_fg = color,
         ColorToken::SelectionBg => theme.selection_bg = color,
         ColorToken::Success => theme.success = color,
-        ColorToken::Warning => theme.warning = color,
+        ColorToken::Warning => {
+            theme.warning = color;
+            theme.markdown_warning = color;
+        }
         ColorToken::Error => theme.error = color,
-        ColorToken::Renamed => theme.renamed = color,
+        ColorToken::Renamed => {
+            theme.renamed = color;
+            theme.markdown_renamed = color;
+        }
         ColorToken::Skipped => theme.skipped = color,
         ColorToken::DiffAddBg => {
             theme.diff_add_tint = DiffTint::Token;
@@ -1431,6 +1459,40 @@ mod strict_config_tests {
         let before = fs::read_to_string(&path).unwrap();
         assert!(save_tui_onboarding_marker_config(&root, true, "2026-01-01T00:00:00Z").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[test]
+    fn markdown_light_syntax_survives_diff_background_override() {
+        let syntax = |theme| {
+            crate::tui::diff_view::highlight_code_lines(
+                Some("rust"),
+                &["fn main() {}".into()],
+                theme,
+            )
+        };
+        let mut light = ThemePalette::light();
+        let expected = syntax(light);
+        assert_ne!(expected, syntax(ThemePalette::dark()));
+        apply_color_override(&mut light, ColorToken::DiffAddBg, Color::Green);
+        assert_eq!(syntax(light), expected);
+    }
+
+    #[test]
+    fn markdown_theme_overrides_preserve_explicit_named_colors() {
+        let mut high = ThemePalette::high_contrast();
+        apply_color_override(&mut high, ColorToken::Border, Color::Red);
+        assert_eq!(high.document().accent, Color::LightCyan);
+        for color in [Color::Cyan, Color::LightCyan] {
+            let mut theme = ThemePalette::dark();
+            apply_color_override(&mut theme, ColorToken::Accent, color);
+            apply_color_override(&mut theme, ColorToken::Renamed, Color::Magenta);
+            apply_color_override(&mut theme, ColorToken::Warning, Color::Yellow);
+            let p = theme.document();
+            assert_eq!(
+                (p.accent, p.renamed, p.warning),
+                (color, Color::Magenta, Color::Yellow)
+            );
+        }
     }
 
     #[test]

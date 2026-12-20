@@ -1948,11 +1948,9 @@ fn difficulty_body(
         source.push('\n');
     }
     source.push('\n');
-    let headers = model_execution::Forecast::HEADERS;
-    let mut table_start = None;
     if !forecast.rows().is_empty() {
         source.push_str("## Original forecast\n\n");
-        table_start = Some(source.lines().count());
+        let headers = model_execution::Forecast::HEADERS;
         source.push_str(&format!(
             "| {} |\n|---|---|---|---|---|\n",
             headers.join(" | ")
@@ -1967,75 +1965,18 @@ fn difficulty_body(
         }
         source.push('\n');
     }
-    let mut preview = completion_markdown_preview(&source, width, palette, icons);
-    // Keep the renderer's table source span for selection in either layout.
-    if let Some(start) = table_start
-        && let Some(index) = preview
-            .line_source_spans
-            .iter()
-            .position(|span| span.is_some_and(|s| s.start == start))
-    {
-        let span = preview.line_source_spans[index];
-        let count = preview.line_source_spans[index..]
-            .iter()
-            .take_while(|s| **s == span)
-            .count();
-        let lines = forecast_lines(forecast, width.into(), palette);
-        preview
-            .line_source_spans
-            .splice(index..index + count, std::iter::repeat_n(span, lines.len()));
-        preview.text.lines.splice(index..index + count, lines);
-    }
+    let preview = forecast_preview(
+        source.trim_end(),
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(width.max(1).into()),
+            ascii: icons == IconMode::Ascii,
+            color: true,
+        },
+    );
     let mut body = SelectableDialogBody::from_markdown_preview(preview, width.into());
     body.preserve_markdown_on_select_all();
     body
-}
-
-fn forecast_lines(
-    forecast: &model_execution::Forecast,
-    width: usize,
-    palette: ThemePalette,
-) -> Vec<Line<'static>> {
-    let headers = model_execution::Forecast::HEADERS;
-    let regular = palette.text_style();
-    let bold = regular.add_modifier(Modifier::BOLD);
-    let mut widths = headers.map(UnicodeWidthStr::width);
-    for row in forecast.rows() {
-        for (column, value) in widths.iter_mut().zip(row) {
-            *column = (*column).max(value.width());
-        }
-    }
-
-    let mut lines = Vec::new();
-    if widths.iter().sum::<usize>() + 2 * (headers.len() - 1) <= width {
-        let aligned = |cells: [&str; 5], style| {
-            let mut text = String::new();
-            for (i, cell) in cells.into_iter().enumerate() {
-                text.push_str(cell);
-                if i + 1 < widths.len() {
-                    text.push_str(&" ".repeat(widths[i] - cell.width() + 2));
-                }
-            }
-            Line::from(Span::styled(text, style))
-        };
-        lines.push(aligned(headers, bold));
-        for row in forecast.rows() {
-            lines.push(aligned(row.each_ref().map(String::as_str), regular));
-        }
-    } else {
-        for row in forecast.rows() {
-            if !lines.is_empty() {
-                lines.push(Line::default());
-            }
-            for (label, value) in headers.into_iter().zip(row) {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{label}:"), bold),
-                    Span::styled(format!(" {value}"), regular),
-                ]));
-            }
-        }
-    }
-    lines
 }
 
 fn completion_markdown_preview(
@@ -2044,7 +1985,7 @@ fn completion_markdown_preview(
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> crate::tui::markdown::MarkdownPreviewText {
-    let lines = markdown.lines().map(str::to_owned).collect::<Vec<_>>();
+    let lines = markdown.split('\n').map(str::to_owned).collect::<Vec<_>>();
     markdown_preview_text_with_source_map(
         &lines,
         palette,
@@ -3389,10 +3330,10 @@ mod tests {
         let wide = body(100);
         reflow_reading(&mut reading, 100, &wide, body, &mut 0, Some(&mut selection));
         assert_eq!(selection.anchor.column, 2);
-        assert_eq!(selection.focus.column, body(16).rows[0].display_width + 3);
+        assert_eq!(selection.focus.column, body(16).rows[0].display_width + 2);
         assert_eq!(
             wide.selected_text(selection.range()).as_deref(),
-            Some(source)
+            Some(&source[2..selection.focus.column])
         );
     }
 
@@ -3631,7 +3572,10 @@ mod tests {
             markdown_preview_text_with_source_map(
                 &source,
                 ThemePalette::default(),
-                MarkdownPreviewOptions::default(),
+                MarkdownPreviewOptions {
+                    max_width: Some(12),
+                    ..Default::default()
+                },
             ),
             12,
         );
@@ -3686,7 +3630,7 @@ mod tests {
         };
         assert_eq!(
             body.selected_text(wrapped_selection.range()).as_deref(),
-            Some("- first bullet wraps here")
+            Some("wraps here")
         );
     }
 
@@ -6405,18 +6349,7 @@ fn approval_dialog_body(
             ) {
                 SelectableDialogBody::from_exact_text(Text::from(body.clone()), body_width as usize)
             } else {
-                let lines = body.lines().map(str::to_owned).collect::<Vec<_>>();
-                SelectableDialogBody::from_markdown_preview(
-                    markdown_preview_text_with_source_map(
-                        &lines,
-                        palette,
-                        MarkdownPreviewOptions {
-                            max_width: Some(body_width.saturating_sub(2) as usize),
-                            ..Default::default()
-                        },
-                    ),
-                    body_width as usize,
-                )
+                completion_markdown_body(body, body_width, palette, icon_mode)
             }
         }
         Some(CheckpointBody::Plan { document: None, .. }) | None => {
@@ -7551,7 +7484,25 @@ impl TuiApp {
         }
     }
 
-    fn active_dialog_body_model(
+    pub(in crate::tui) fn scroll_to_dialog_heading(&mut self, row: usize) {
+        match self.current_visible_modal_dialog() {
+            Some(VisibleModalDialog::CompletionResult) => {
+                if !self.scroll_to_rating_heading(true, row) {
+                    self.set_completion_result_dialog_scroll(row);
+                }
+            }
+            Some(VisibleModalDialog::StepFailure) => self.set_step_failure_dialog_scroll(row),
+            _ => {
+                if !self.scroll_to_rating_heading(false, row)
+                    && let Some(question) = self.pending_user_question_dialog()
+                {
+                    self.set_approval_body_scroll(&question, row);
+                }
+            }
+        }
+    }
+
+    pub(in crate::tui) fn active_dialog_body_model(
         &self,
     ) -> Option<(
         DialogBodySelectionTarget,
@@ -9838,6 +9789,13 @@ impl TuiApp {
     pub(in crate::tui) fn modal_dialogs_visible(&self) -> bool {
         if self.immediate_confirmation() {
             return true;
+        }
+        if self
+            .active_tab_id()
+            .and_then(|id| self.tab_by_id(id))
+            .is_some_and(|t| matches!(&t.kind,MainTabKind::File(f) if f.link_origin.is_some()))
+        {
+            return false;
         }
         if self.visible_step_preview().is_some() && self.protected_user_question_dialog().is_none()
         {

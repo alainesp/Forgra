@@ -632,12 +632,13 @@ fn backlog_detail_tab_text(
     if let Some(cache) = &tab.markdown_preview_cache
         && cache.key == key
     {
-        return cache.text.clone();
+        return cache.preview.text.clone();
     }
-    let text = markdown_preview_text(&lines, palette, options);
+    let preview = markdown_preview_text_with_source_map(&lines, palette, options);
+    let text = preview.text.clone();
     tab.markdown_preview_cache = Some(MarkdownPreviewCache {
+        preview: preview.into(),
         key,
-        text: text.clone(),
     });
     text
 }

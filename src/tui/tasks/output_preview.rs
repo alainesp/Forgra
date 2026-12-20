@@ -100,6 +100,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct TaskArtifactPreviewCache {
+    pub(in crate::tui) links: Vec<DocumentLink>,
     pub(in crate::tui) answer_part: Option<AnswerPart>,
     pub(in crate::tui) call_rows: Vec<std::ops::Range<usize>>,
     pub(in crate::tui) key: TaskArtifactPreviewCacheKey,
@@ -111,6 +112,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
+    pub(super) links: Vec<DocumentLink>,
     pub(super) answer_part: Option<AnswerPart>,
     pub(super) calls: Vec<std::ops::Range<usize>>,
     pub(super) messages: Vec<UserMessage>,
@@ -206,6 +208,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
 ) -> ArtifactPreviewRender {
     fn plain(text: Text<'static>) -> ArtifactPreviewRender {
         ArtifactPreviewRender {
+            links: vec![],
             answer_part: None,
             text,
             calls: Vec::new(),
@@ -244,6 +247,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 palette,
                 SemanticTranscriptRenderOptions {
                     viewport_width: Some(usize::from(key.preview_width)),
+                    copy_markdown: false,
                     agent_markdown: Some(markdown_options),
                     icon_mode: key.icon_mode,
                     animation_frame,
@@ -251,6 +255,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {
+                links: document_links(&rendered.documents),
                 answer_part: semantic.answer_part,
                 calls: rendered.call_lines,
                 messages: rendered.messages,
@@ -268,10 +273,15 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 plain(transcript_artifact_preview_text(&source, palette))
             } else {
                 let source_text = sanitize_plain_text(&source);
+                let mut links = vec![];
                 let text = if path.extension() == Some("md") || path.extension() == Some("markdown")
                 {
                     let lines = source_text.lines().map(str::to_owned).collect::<Vec<_>>();
-                    markdown_preview_text(&lines, palette, markdown_options)
+                    let mut doc =
+                        markdown_preview_text_with_source_map(&lines, palette, markdown_options);
+                    let text = std::mem::take(&mut doc.text);
+                    links = document_links(&[(0, doc)]);
+                    text
                 } else {
                     let rendered = if path.extension() == Some("json") {
                         serde_json::from_str::<serde_json::Value>(&source_text)
@@ -283,7 +293,9 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                     let lines = rendered.lines().map(str::to_owned).collect::<Vec<_>>();
                     highlighted_file_text_without_line_numbers(path, &lines, palette)
                 };
-                plain(text)
+                let mut result = plain(text);
+                result.links = links;
+                result
             };
             preview.terminal_stream = artifact_name_is_transcript(path.as_str())
                 && ((!marked
@@ -432,6 +444,12 @@ fn prepend_artifact_preview_banner(
         0,
         Line::from(Span::styled(banner, Style::default().fg(color))),
     );
+    for link in &mut render.links {
+        link.row += 1;
+        if let Some(row) = &mut link.anchor_row {
+            *row += 1;
+        }
+    }
     for call in &mut render.calls {
         call.start += 1;
         call.end += 1;
@@ -454,7 +472,7 @@ pub(in crate::tui) fn wrap_artifact_preview(
     messages: &[UserMessage],
     width: u16,
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
-    wrap_calls(text, headers, messages, width, &mut [])
+    wrap_calls(text, headers, messages, width, &mut [], &mut [])
 }
 
 pub(in crate::tui) fn wrap_calls(
@@ -463,7 +481,10 @@ pub(in crate::tui) fn wrap_calls(
     messages: &[UserMessage],
     width: u16,
     calls: &mut [std::ops::Range<usize>],
+    links: &mut [DocumentLink],
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
+    let mut row_map = Vec::new();
+    let map_links = !links.is_empty();
     let mut calls = calls.iter_mut().peekable();
     let mut inside = false;
     let mut lines = Vec::new();
@@ -472,6 +493,9 @@ pub(in crate::tui) fn wrap_calls(
     let mut messages = messages.iter().peekable();
     let mut visual_line = 0_usize;
     for (source_line, line) in text.lines.iter().enumerate() {
+        if map_links {
+            row_map.push(visual_line);
+        }
         let wrapped =
             if let Some(message) = messages.peek().filter(|m| m.lines.contains(&source_line)) {
                 let rows = if let Some(edge) = &message.edge {
@@ -515,6 +539,10 @@ pub(in crate::tui) fn wrap_calls(
             inside = false;
         }
         lines.extend(wrapped);
+    }
+    for link in links {
+        link.row = row_map[link.row];
+        link.anchor_row = link.anchor_row.and_then(|r| row_map.get(r).copied());
     }
     if lines.is_empty() {
         (Text::from(""), header_lines)

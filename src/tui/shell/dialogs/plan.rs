@@ -100,6 +100,10 @@ impl PlanDocument {
         theme: (ThemePalette, IconMode),
         mut layout: Reading<T>,
     ) -> Reading<T> {
+        // Keep enough room to expand a rating even for a one-line plan.
+        if self.reason().is_some() && area.height >= 12 {
+            layout.baseline = layout.baseline.max(11);
+        }
         if reading.expanded && self.reason().is_some() {
             let body = self.rating_body(width.saturating_sub(4).max(1), theme.0, theme.1);
             let limit = usize::from(area.height) * 9 / 10;
@@ -121,6 +125,11 @@ impl PlanDocument {
     ) -> Option<Rect> {
         let (popup, minimum) = layout;
         let (palette, icons) = theme;
+        if let Some(h) = &reading.hit
+            && h.max_scroll > 0
+        {
+            reading.at_end = h.max_scroll == reading.scroll;
+        }
         reading.hit = None;
         reading.button = None;
         let cap =
@@ -165,7 +174,11 @@ impl PlanDocument {
             selected.as_deref_mut(),
         );
         let max_scroll = body.max_scroll(text_area.height);
-        reading.scroll = reading.scroll.min(max_scroll);
+        reading.scroll = if reading.at_end {
+            max_scroll
+        } else {
+            reading.scroll.min(max_scroll)
+        };
         reading.rating.rendered = reading.scroll;
         reading.hit = Some(DialogBodyHit {
             dialog_area: upper,
@@ -317,6 +330,7 @@ pub(in crate::tui) struct PlanReading {
     pub(super) expanded: bool,
     pub(in crate::tui) focus_rating: bool,
     compact: bool,
+    at_end: bool,
     pub(in crate::tui) hit: Option<DialogBodyHit>,
     pub(super) button: Option<Rect>,
 }
@@ -371,6 +385,17 @@ impl TuiApp {
         } else {
             Some(&mut self.user_question_state.as_mut()?.plan_reading)
         }
+    }
+
+    pub(super) fn scroll_to_rating_heading(&mut self, preview: bool, row: usize) -> bool {
+        if let Some(reading) = self.plan_state_mut(preview)
+            && reading.focus_rating
+            && let Some(hit) = &reading.hit
+        {
+            reading.scroll = row.min(hit.max_scroll);
+            return true;
+        }
+        false
     }
 
     pub(in crate::tui) fn plan_dialog_mouse(

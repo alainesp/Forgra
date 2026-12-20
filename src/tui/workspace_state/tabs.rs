@@ -14,6 +14,7 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
         MainTabKind::Core(view) => WorkspaceTabKindState::Core {
             view: main_view_id(*view).to_owned(),
         },
+        MainTabKind::File(file) if file.link_origin.is_some() => return None,
         MainTabKind::File(file) => WorkspaceTabKindState::File {
             path: path_for_state(&file.path, &app.state_dir),
             view_mode: Some(file_view_mode_id(file.view_mode).to_owned()),

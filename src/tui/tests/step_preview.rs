@@ -425,8 +425,8 @@ fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
         let area = hit(&app);
         for (kind, offset) in [
             (MouseEventKind::Down(MouseButton::Left), 0),
-            (MouseEventKind::Drag(MouseButton::Left), 18),
-            (MouseEventKind::Up(MouseButton::Left), 18),
+            (MouseEventKind::Drag(MouseButton::Left), 20),
+            (MouseEventKind::Up(MouseButton::Left), 20),
         ] {
             app.handle_mouse_event(mouse(kind, area.x + offset, area.y));
         }
@@ -490,6 +490,53 @@ fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
             .feedback,
         "x"
     );
+}
+
+#[test]
+fn markdown_plan_links_use_clicked_section_and_task_target() {
+    let (_temp, root) = temp_git_root();
+    let (mut run, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", "[PlanFile](tracked.txt)");
+    run.metadata.step_executions[0].difficulty = Some(PlanClassification::Skipped {
+        warning: format!(
+            "[RatingFile](tracked.txt) [Jump](#details)\n\n{}## Details",
+            "more\n\n".repeat(15)
+        ),
+    });
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "plan",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    render_to_buffer(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    for label in ["RatingFile", "PlanFile", "Jump"] {
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        let mut event = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+        event.modifiers = KeyModifiers::CONTROL;
+        app.handle_mouse_event(event);
+        if label == "Jump" {
+            let text = render_to_text(&mut app, 100, 30);
+            assert!(
+                text.contains("Details") && text.contains("PlanFile"),
+                "{text}"
+            );
+            continue;
+        }
+        let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+            panic!("{label} {:?}", app.error_message)
+        };
+        assert_eq!(tab.link_task.as_ref().unwrap().0, run.metadata.id);
+        app.close_active_tab();
+    }
 }
 
 #[test]
@@ -2015,6 +2062,8 @@ fn history_attempt_compact_scroll_and_restart() {
     let mut app = test_app(root.clone());
     app.recent_tasks = vec![run];
     app.open_task_tab(id);
+    // Keep the history viewport compact even when the task tab defaults to collapsed.
+    app.set_shared_composer_expanded(true);
     let tab = app.active_tab_id().unwrap();
     let press = |app: &mut TuiApp, key| {
         app.handle_task_output_key(tab, KeyEvent::new(key, KeyModifiers::NONE))

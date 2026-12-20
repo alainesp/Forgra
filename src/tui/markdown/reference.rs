@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use url::Url;
 
 pub(super) struct LinkCapture {
-    destination: String,
+    pub(super) destination: String,
     label: String,
 }
 
@@ -103,11 +103,15 @@ fn suffix(label: &str, destination: &str) -> Option<String> {
     {
         return None;
     }
-    let line = fragment
-        .strip_prefix(['L', 'l'])
-        .and_then(|value| number(value.split(['-', ':', 'C']).next()?))
-        .or(line);
+    let line = source_line(fragment).or(line);
     annotation(label, &file, line)
+}
+
+pub(super) fn source_line(fragment: &str) -> Option<&str> {
+    static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[Ll]([0-9]+)(?:[C:][0-9]+)?(?:-[Ll]?[0-9]+(?:[C:][0-9]+)?)?$").unwrap()
+    });
+    SOURCE.captures(fragment)?.get(1).map(|line| line.as_str())
 }
 
 fn number(value: &str) -> Option<&str> {

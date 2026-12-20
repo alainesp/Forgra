@@ -4293,7 +4293,7 @@ fn highlight_lines_with_backgrounds(
             })
             .collect();
     };
-    let mut highlighter = HighlightLines::new(syntax, syntax_theme());
+    let mut highlighter = HighlightLines::new(syntax, syntax_theme(false));
     lines
         .iter()
         .zip(backgrounds)
@@ -4339,7 +4339,7 @@ pub(super) fn highlight_code_lines(
             .map(|line| vec![Span::styled(line.clone(), palette.text_style())])
             .collect();
     };
-    let mut highlighter = HighlightLines::new(syntax, syntax_theme());
+    let mut highlighter = HighlightLines::new(syntax, syntax_theme(palette.markdown_light_syntax));
     lines
         .iter()
         .zip(backgrounds)
@@ -4365,12 +4365,16 @@ fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-fn syntax_theme() -> &'static Theme {
+fn syntax_theme(light: bool) -> &'static Theme {
     static THEME_SET: std::sync::OnceLock<ThemeSet> = std::sync::OnceLock::new();
     let themes = THEME_SET.get_or_init(ThemeSet::load_defaults);
     themes
         .themes
-        .get("base16-ocean.dark")
+        .get(if light {
+            "InspiredGitHub"
+        } else {
+            "base16-ocean.dark"
+        })
         .or_else(|| themes.themes.values().next())
         .expect("syntect default themes are available")
 }
@@ -4389,13 +4393,7 @@ fn syntax_for_language(
     if token.is_empty() {
         return None;
     }
-    syntax_set().find_syntax_by_token(token).or_else(|| {
-        let filename = format!("code.{token}");
-        syntax_set()
-            .find_syntax_for_file(std::path::Path::new(&filename))
-            .ok()
-            .flatten()
-    })
+    syntax_set().find_syntax_by_token(token)
 }
 
 #[cfg(test)]

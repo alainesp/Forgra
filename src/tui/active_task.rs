@@ -52,6 +52,7 @@ pub(super) struct LiveSemanticTranscriptRenderCacheKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveSemanticTranscriptRenderCache {
+    pub(super) links: Vec<DocumentLink>,
     pub(super) call_rows: Vec<std::ops::Range<usize>>,
     pub(super) key: LiveSemanticTranscriptRenderCacheKey,
     pub(super) text: Text<'static>,

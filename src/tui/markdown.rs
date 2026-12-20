@@ -4,6 +4,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 mod ansi;
+mod layout;
+mod navigation;
+pub(super) use layout::*;
 mod mermaid;
 mod reference;
 mod renderer;
@@ -41,12 +44,13 @@ pub(super) struct MarkdownPreviewCacheKey {
 #[derive(Debug, Clone)]
 pub(super) struct MarkdownPreviewCache {
     pub(super) key: MarkdownPreviewCacheKey,
-    pub(super) text: Text<'static>,
+    pub(super) preview: std::sync::Arc<MarkdownPreviewText>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct MarkdownPreviewText {
     pub(super) text: Text<'static>,
+    pub(super) layout: Vec<Vec<Run>>,
     pub(super) source_lines: Vec<String>,
     pub(super) line_source_spans: Vec<Option<MarkdownSourceLineSpan>>,
 }
@@ -66,14 +70,24 @@ impl MarkdownSourceLineSpan {
     }
 }
 
+pub(super) fn assistant_preview(
+    source: &str,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> MarkdownPreviewText {
+    renderer::MarkdownRenderer::new(palette, options).render_with_source_spans(source)
+}
+
+#[cfg(test)]
 pub(super) fn assistant_markdown_text(
     source: &str,
     palette: ThemePalette,
     options: MarkdownPreviewOptions,
 ) -> Text<'static> {
-    renderer::MarkdownRenderer::new(palette, options).render_assistant(source)
+    assistant_preview(source, palette, options).text
 }
 
+#[cfg(test)]
 pub(super) fn markdown_preview_text(
     lines: &[String],
     palette: ThemePalette,
@@ -81,6 +95,16 @@ pub(super) fn markdown_preview_text(
 ) -> Text<'static> {
     let source = markdown_source(lines);
     renderer::MarkdownRenderer::new(palette, options).render(&source)
+}
+
+pub(super) fn forecast_preview(
+    source: &str,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+) -> MarkdownPreviewText {
+    let mut renderer = renderer::MarkdownRenderer::new(palette, options);
+    renderer.forecast = true;
+    renderer.render_with_source_spans(source)
 }
 
 pub(super) fn markdown_preview_text_with_source_map(

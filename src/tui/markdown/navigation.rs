@@ -241,6 +241,7 @@ impl TuiApp {
             } else if let Some(tab) = self.tab_mut_by_id(hit.id) {
                 match &mut tab.kind {
                     MainTabKind::CodexSession(t) => {
+                        t.pending_fold_reveal = None;
                         t.follow_tail = false;
                         t.scroll = row;
                     }

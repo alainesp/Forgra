@@ -10,6 +10,7 @@ pub(in crate::tui) struct SelectableTextBody {
     cue_lines: Vec<usize>,
     table: Option<Box<TablePrefix>>,
     pub(in crate::tui) call_rows: Vec<Range<usize>>,
+    pub(super) fold_rows: Vec<(FoldId, Range<usize>)>,
     pub(in crate::tui) focus: Option<(Range<usize>, Style)>,
 }
 
@@ -147,6 +148,7 @@ impl ExactTextBuilder {
             copy_source: SelectableTextCopySource::Exact(self.source_lines),
             cue_lines: self.cue_lines,
             call_rows: Vec::new(),
+            fold_rows: Vec::new(),
             focus: None,
         }
     }
@@ -345,6 +347,7 @@ impl SelectableTextBody {
             .call_rows
             .iter_mut()
             .chain(self.focus.iter_mut().map(|(range, _)| range))
+            .chain(self.fold_rows.iter_mut().map(|(_, range)| range))
         {
             range.start += prefix.rows.len();
             range.end += prefix.rows.len();
@@ -582,6 +585,13 @@ impl SelectableTextBody {
             .get(i)
             .filter(|range| range.start < top)
             .map(|range| range.start)
+    }
+
+    pub(super) fn fold_row_range(&self, id: FoldId) -> Option<Range<usize>> {
+        self.fold_rows
+            .iter()
+            .find(|(fold, _)| *fold == id)
+            .map(|(_, range)| range.clone())
     }
 
     fn selected_exact_text(

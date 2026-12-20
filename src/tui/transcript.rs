@@ -219,18 +219,42 @@ impl TranscriptFoldState {
     }
 
     pub(super) fn retain_from(&mut self, start: usize, previous: &[(usize, FoldId)]) {
+        self.retain_from_with_pending(start, previous, None);
+    }
+
+    pub(super) fn retain_from_with_pending(
+        &mut self,
+        start: usize,
+        previous: &[(usize, FoldId)],
+        pending: Option<FoldId>,
+    ) -> Option<FoldId> {
         // If the old group header left the buffer, its first surviving
         // child now owns the group. The call itself keeps its identity.
         if start == 0 {
-            return;
+            return pending;
         }
-        if let Some((_, FoldId::Call(offset))) =
-            previous.iter().find(|(_, id)| id.offset() >= start)
-        {
-            self.expanded.insert(FoldId::Group(*offset));
+        let surviving_group = previous
+            .iter()
+            .find(|(_, id)| id.offset() >= start)
+            .and_then(|(_, id)| match id {
+                FoldId::Call(offset) => Some(FoldId::Group(*offset)),
+                _ => None,
+            });
+        if let Some(group) = surviving_group {
+            self.expanded.insert(group);
         }
         self.expanded.retain(|id| id.offset() >= start);
         self.selected = self.selected.filter(|id| id.offset() >= start);
+        pending.and_then(|id| {
+            if id.offset() >= start {
+                Some(id)
+            } else {
+                match id {
+                    FoldId::Group(_) => surviving_group,
+                    FoldId::Call(_) => None,
+                }
+            }
+        })
     }
 
     pub(super) fn navigate(
@@ -383,6 +407,7 @@ fn render_new_output(
 pub(super) struct SemanticTranscriptRender {
     pub(super) documents: Vec<(usize, MarkdownPreviewText)>,
     pub(super) call_lines: Vec<std::ops::Range<usize>>,
+    pub(super) fold_lines: Vec<(FoldId, std::ops::Range<usize>)>,
     pub(super) messages: Vec<UserMessage>,
     pub(super) text: Text<'static>,
     pub(super) header_lines: Vec<(usize, FoldId)>,
@@ -434,6 +459,16 @@ impl SemanticTranscriptRender {
                 && let Some(&end) = body.rows_for_exact_line(range.end - 1).last()
             {
                 body.call_rows.push(start..end + 1);
+            }
+        }
+        for (id, range) in self.fold_lines {
+            if range.is_empty() {
+                continue;
+            }
+            if let Some(&start) = body.rows_for_exact_line(range.start).first()
+                && let Some(&end) = body.rows_for_exact_line(range.end - 1).last()
+            {
+                body.fold_rows.push((id, start..end + 1));
             }
         }
         body
@@ -618,6 +653,7 @@ fn render_blocks(
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
     let mut call_lines = Vec::new();
+    let mut fold_lines = Vec::new();
     let mut messages = Vec::new();
     let mut documents = Vec::new();
     let mut has_running_commands = false;
@@ -642,6 +678,7 @@ fn render_blocks(
                 has_running_commands |= render_activity(
                     &mut lines,
                     &mut header_lines,
+                    &mut fold_lines,
                     &calls,
                     connected,
                     fold_state,
@@ -926,6 +963,7 @@ fn render_blocks(
     SemanticTranscriptRender {
         documents,
         call_lines,
+        fold_lines,
         text: Text::from(lines),
         messages,
         header_lines,
@@ -2794,6 +2832,70 @@ mod tests {
         assert!(!state.is_expanded(FoldId::Call(4)));
         assert!(state.is_expanded(FoldId::Group(8)));
         assert_eq!(state.selected, Some(FoldId::Call(8)));
+
+        let mut state = TranscriptFoldState::default();
+        state.toggle(FoldId::Group(4));
+        state.toggle(FoldId::Call(4));
+        assert_eq!(
+            state.retain_from_with_pending(7, &rows, Some(FoldId::Group(4))),
+            Some(FoldId::Group(8))
+        );
+        let mut state = TranscriptFoldState::default();
+        assert_eq!(
+            state.retain_from_with_pending(7, &rows, Some(FoldId::Call(8))),
+            Some(FoldId::Call(8))
+        );
+        assert_eq!(
+            state.retain_from_with_pending(7, &rows, Some(FoldId::Call(4))),
+            None
+        );
+        assert_eq!(
+            state.retain_from_with_pending(0, &rows, Some(FoldId::Group(4))),
+            Some(FoldId::Group(4))
+        );
+    }
+
+    #[test]
+    fn saved_translation_remaps_pending_fold_with_expanded_state() {
+        let events = [TranscriptEvent::tool_output(
+            Some("search".into()),
+            None,
+            "result",
+        )];
+        let mut state = TranscriptFoldState::default();
+        state.toggle(FoldId::Group(0));
+        state.toggle(FoldId::Call(0));
+        let (saved, pending) =
+            state.into_saved_with_pending(&events, 0, &events, &[100], Some(FoldId::Call(0)));
+        assert_eq!(pending, Some(FoldId::Call(100)));
+        assert!(saved.is_expanded(FoldId::Group(100)));
+        assert!(saved.is_expanded(FoldId::Call(100)));
+        assert_eq!(saved.selected, Some(FoldId::Call(100)));
+
+        let mut state = TranscriptFoldState::default();
+        state.toggle(FoldId::Group(0));
+        let (_, pending) =
+            state.into_saved_with_pending(&events, 0, &events, &[100], Some(FoldId::Group(0)));
+        assert_eq!(pending, Some(FoldId::Group(100)));
+
+        let (_, pending) = TranscriptFoldState::default().into_saved_with_pending(
+            &events,
+            0,
+            &[TranscriptEvent::agent("no calls")],
+            &[0],
+            Some(FoldId::Call(0)),
+        );
+        assert_eq!(pending, None);
+
+        let retained = [TranscriptEvent::agent("earlier"), events[0].clone()];
+        let (_, pending) = TranscriptFoldState::default().into_saved_with_pending(
+            &retained,
+            2,
+            &events,
+            &[100],
+            Some(FoldId::Group(0)),
+        );
+        assert_eq!(pending, Some(FoldId::Group(0)));
     }
 
     #[test]

@@ -103,6 +103,14 @@ pub(super) struct CodexSessionTab {
     pub(super) queued_turns: CodexQueuedTurns,
     pub(super) scroll: usize,
     pub(super) follow_tail: bool,
+    pub(super) pending_fold_reveal: Option<PendingFoldReveal>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingFoldReveal {
+    pub(super) fold: FoldId,
+    pub(super) needs_apply: bool,
+    pub(super) history_request: Option<Uuid>,
 }
 
 impl CodexSessionTab {
@@ -178,6 +186,7 @@ impl CodexSessionTab {
             queued_turns: CodexQueuedTurns::new(),
             scroll: 0,
             follow_tail: true,
+            pending_fold_reveal: None,
         }
     }
 }
@@ -835,6 +844,7 @@ impl TuiApp {
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index)
                 .input = Some(input);
+            tab.pending_fold_reveal = None;
             tab.follow_tail = true;
             self.status_message = Some(format!(
                 "queued {} prompt ({})",
@@ -1001,6 +1011,7 @@ impl TuiApp {
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index)
                 .input = Some(input);
+            tab.pending_fold_reveal = None;
             tab.follow_tail = true;
             self.status_message = Some(format!(
                 "queued {} prompt ({})",
@@ -2106,8 +2117,23 @@ impl TuiApp {
                 .as_ref()
                 .map(|cache| cache.header_lines.clone())
                 .unwrap_or_default();
+            let pending = tab.pending_fold_reveal.as_ref().map(|pending| pending.fold);
+            let mut remapped_pending = pending;
             if let Some(state) = self.transcript_fold_states.get_mut(&tab_id) {
-                state.retain_from(start, &previous);
+                remapped_pending = state.retain_from_with_pending(start, &previous, pending);
+            }
+            if let Some(old) = pending
+                && remapped_pending != Some(old)
+                && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+            {
+                match remapped_pending {
+                    Some(fold) => {
+                        if let Some(pending) = tab.pending_fold_reveal.as_mut() {
+                            pending.fold = fold;
+                        }
+                    }
+                    None => tab.pending_fold_reveal = None,
+                }
             }
         }
         if let Some(MainTabKind::CodexSession(tab)) = self.tab_by_id(tab_id).map(|tab| &tab.kind) {
@@ -2192,6 +2218,22 @@ impl TuiApp {
                     tab.follow_tail = true;
                 } else {
                     tab.scroll = tab.scroll.min(max_scroll);
+                }
+                let mut consume_reveal = false;
+                if let Some(pending) = tab.pending_fold_reveal.as_mut()
+                    && pending.needs_apply
+                {
+                    if let Some(range) = transcript_body.body.fold_row_range(pending.fold) {
+                        let target =
+                            reveal_scroll(tab.scroll, range, usize::from(inner.height).max(1));
+                        tab.scroll = target.min(max_scroll);
+                        tab.follow_tail = false;
+                    }
+                    pending.needs_apply = false;
+                    consume_reveal = pending.history_request.is_none();
+                }
+                if consume_reveal {
+                    tab.pending_fold_reveal = None;
                 }
                 let scroll = tab.scroll;
                 let row_count = transcript_body.body.row_count();
@@ -2401,6 +2443,7 @@ impl TuiApp {
     }
 
     pub(super) fn scroll_codex_session_by_id(&mut self, tab_id: u64, delta: isize) {
+        self.cancel_chat_fold_reveal(tab_id);
         if delta == isize::MIN {
             let state = self.transcript_fold_states.entry(tab_id).or_default();
             state.section = Some(0);
@@ -2469,6 +2512,9 @@ impl TuiApp {
     }
 
     fn navigate_chat_fold(&mut self, tab_id: u64, direction: i8) -> bool {
+        if direction != 0 {
+            self.cancel_chat_fold_reveal(tab_id);
+        }
         let Some(hit) = self
             .layout
             .codex_session_transcript_body_hits
@@ -2524,6 +2570,7 @@ impl TuiApp {
         }
         match key.code {
             KeyCode::Esc => {
+                self.cancel_chat_fold_reveal(tab_id);
                 self.clear_codex_session_transcript_selection_for_tab(tab_id);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -2543,6 +2590,7 @@ impl TuiApp {
     }
 
     pub(super) fn follow_chat_tail(&mut self, tab_id: u64) {
+        self.cancel_chat_fold_reveal(tab_id);
         if let Some(state) = self.transcript_fold_states.get_mut(&tab_id)
             && state.section.take().is_some()
         {
@@ -2555,6 +2603,7 @@ impl TuiApp {
     }
 
     fn select_all_codex_session_transcript(&mut self, tab_id: u64) {
+        self.cancel_chat_fold_reveal(tab_id);
         if self
             .codex_session_tab_mut_by_id(tab_id)
             .is_some_and(|tab| tab.history_request.is_some() || tab.history_error.is_some())
@@ -2735,6 +2784,32 @@ impl TuiApp {
         Some((body, hit.area, hit.scroll, row_count))
     }
 
+    pub(super) fn start_chat_fold_reveal(&mut self, tab_id: u64, fold: FoldId) {
+        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+            tab.pending_fold_reveal = Some(PendingFoldReveal {
+                fold,
+                needs_apply: true,
+                history_request: None,
+            });
+        }
+    }
+
+    pub(super) fn cancel_chat_fold_reveal(&mut self, tab_id: u64) {
+        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+            tab.pending_fold_reveal = None;
+        }
+    }
+
+    pub(super) fn bind_chat_fold_reveal_history_request(&mut self, tab_id: u64) {
+        if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+            && let Some(pending) = tab.pending_fold_reveal.as_mut()
+            && pending.needs_apply
+            && pending.history_request.is_none()
+        {
+            pending.history_request = tab.history_request.map(|(request, _)| request);
+        }
+    }
+
     pub(in crate::tui) fn clear_codex_session_transcript_selection_for_tab(&mut self, tab_id: u64) {
         if self
             .codex_session_transcript_selection
@@ -2779,6 +2854,7 @@ impl TuiApp {
         let Some(hit) = self.codex_session_transcript_body_hit_at(column, row) else {
             return false;
         };
+        self.cancel_chat_fold_reveal(hit.tab_id);
         self.activate_tab_by_id(hit.tab_id);
         self.focus_pane = FocusPane::Main;
         let Some((body, body_area, scroll, row_count)) =
@@ -2813,14 +2889,17 @@ impl TuiApp {
         column: u16,
         row: u16,
     ) -> bool {
-        let Some(selection) = self.codex_session_transcript_selection.as_ref() else {
+        let Some((tab_id, dragging, anchor)) = self
+            .codex_session_transcript_selection
+            .as_ref()
+            .map(|selection| (selection.tab_id, selection.dragging, selection.anchor))
+        else {
             return false;
         };
-        if !selection.dragging {
+        if !dragging {
             return false;
         }
-        let tab_id = selection.tab_id;
-        let anchor = selection.anchor;
+        self.cancel_chat_fold_reveal(tab_id);
         let Some((body, body_area, scroll, row_count)) =
             self.codex_session_transcript_model_for_tab(tab_id)
         else {
@@ -2868,6 +2947,7 @@ impl TuiApp {
         }
         if let Some((tab_id, at_bottom)) = collapsed_selection_tab {
             self.clear_codex_session_transcript_selection_for_tab(tab_id);
+            self.cancel_chat_fold_reveal(tab_id);
             if at_bottom && let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
                 tab.follow_tail = true;
             }
@@ -3204,6 +3284,7 @@ impl TuiApp {
         } else {
             stop_active_codex_session_turn(tab);
         }
+        tab.pending_fold_reveal = None;
         tab.follow_tail = true;
         let stopping = tab.harness.is_acp() || tab.ask.is_some();
         if let Some(key) = key {
@@ -3250,6 +3331,7 @@ fn begin_codex_session_turn(
     tab.turn_body_bytes = 0;
     tab.status = CodexSessionStatus::Running;
     tab.pending_question = None;
+    tab.pending_fold_reveal = None;
     tab.follow_tail = true;
     tab.cancellation_token = CancellationToken::new();
     if let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
@@ -5320,6 +5402,32 @@ struct CodexSessionTranscriptBody {
     has_running_commands: bool,
 }
 
+pub(super) fn reveal_scroll(
+    current: usize,
+    range: std::ops::Range<usize>,
+    viewport_height: usize,
+) -> usize {
+    let height = viewport_height.max(1);
+    if range.is_empty() {
+        return current;
+    }
+    let extent = range.end.saturating_sub(range.start);
+    if extent > height {
+        return range.start;
+    }
+    let viewport_end = current.saturating_add(height);
+    if range.start >= current && range.end <= viewport_end {
+        return current;
+    }
+    if range.end > viewport_end {
+        return range.end.saturating_sub(height);
+    }
+    if range.start < current {
+        return range.start;
+    }
+    current
+}
+
 fn codex_session_stop_button_area(prompt_area: Rect, width: u16) -> Option<Rect> {
     if prompt_area.width == 0 || prompt_area.height == 0 || width == 0 {
         return None;
@@ -5691,6 +5799,7 @@ fn codex_session_transcript_text(
             messages: Vec::new(),
             text: Text::from(format!("Target: {}", tab.cwd)),
             call_lines: Vec::new(),
+            fold_lines: Vec::new(),
             header_lines: Vec::new(),
             has_running_commands: false,
         };
@@ -5708,6 +5817,7 @@ fn codex_session_transcript_text(
                     .unwrap_or_else(|| "Loading transcript...".into()),
             ),
             call_lines: Vec::new(),
+            fold_lines: Vec::new(),
             header_lines: Vec::new(),
             has_running_commands: false,
         };
@@ -5723,6 +5833,7 @@ fn codex_session_transcript_text(
                     .collect::<Vec<_>>(),
             ),
             call_lines: Vec::new(),
+            fold_lines: Vec::new(),
             header_lines: Vec::new(),
             has_running_commands: false,
         };

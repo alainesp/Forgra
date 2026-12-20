@@ -1083,6 +1083,7 @@ impl TuiApp {
             }
             self.activate_tab_by_id(tab_id);
             if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                tab.pending_fold_reveal = None;
                 tab.follow_tail = true;
             }
             return Ok(());

@@ -235,6 +235,7 @@ impl TuiApp {
         update.persistence?;
         let tab = self.codex_session_tab_mut_by_id(tab_id).unwrap();
         append_codex_session_semantic_event(tab, item.event());
+        tab.pending_fold_reveal = None;
         tab.follow_tail = true;
         // A closed receiver leaves Pending for the terminal event to resolve.
         let _ = sender.send(request);

@@ -23990,11 +23990,21 @@ fn chat_transcript_pauses_on_expand_and_follows_after_end() {
     render_to_text(&mut app, 100, 24);
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Char(' '));
-    let expanded = render_to_text(&mut app, 80, 20);
+    let expanded_buffer = render_to_buffer(&mut app, 80, 20);
+    let expanded = buffer_to_text(&expanded_buffer);
+    let body_area = app
+        .layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == tab_id)
+        .unwrap()
+        .area;
     assert!(
-        expanded.contains("Inspecting the files") && expanded.contains("content"),
+        buffer_row_text(&expanded_buffer, body_area.y, body_area.x, body_area.width)
+            .contains("read_file"),
         "{expanded}"
     );
+    assert!(expanded.contains("content"), "{expanded}");
     assert!(!expanded.contains("New output"));
     let session = app.codex_session_tab_mut_by_id(tab_id).unwrap();
     session
@@ -24042,6 +24052,861 @@ fn chat_transcript_pauses_on_expand_and_follows_after_end() {
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::End);
     assert!(codex_session_tab_ref(&app, tab_id).follow_tail);
+}
+
+fn chat_fold_agent_lines(prefix: &str, count: usize) -> String {
+    let mut text = String::from("```\n");
+    for index in 1..=count {
+        text.push_str(&format!("{prefix} {index:02}\n"));
+    }
+    text.push_str("```\n");
+    text
+}
+
+fn chat_fold_tool_event(id: &str, name: &str, body: &str) -> TranscriptEvent {
+    TranscriptEvent::tool_output(Some("acp/tool".into()), Some(name.into()), body.to_owned())
+        .with_item_id(Some(id.into()))
+        .with_status(Some("completed".into()))
+}
+
+fn chat_fold_command_event(id: &str, command: &str, body: &str) -> TranscriptEvent {
+    TranscriptEvent::tool_output(
+        Some("item/completed".into()),
+        Some("command".into()),
+        body.to_owned(),
+    )
+    .with_item_id(Some(id.into()))
+    .with_command(Some(command.into()))
+    .with_status(Some("exit 0".into()))
+}
+
+fn push_chat_fold_session(app: &mut TuiApp, mut session: CodexSessionTab) -> u64 {
+    session.status = CodexSessionStatus::Idle;
+    session.active_turn_generation = None;
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+    app.activate_tab_by_id(id);
+    app.focus_pane = FocusPane::Main;
+    id
+}
+
+fn chat_fold_body_area(app: &TuiApp, tab_id: u64) -> Rect {
+    app.layout
+        .codex_session_transcript_body_hits
+        .iter()
+        .find(|hit| hit.tab_id == tab_id)
+        .map(|hit| hit.area)
+        .expect("chat transcript body hit")
+}
+
+fn chat_fold_range(app: &TuiApp, tab_id: u64, fold: FoldId) -> std::ops::Range<usize> {
+    codex_session_tab_ref(app, tab_id)
+        .render_cache
+        .as_ref()
+        .expect("chat render cache")
+        .body
+        .fold_row_range(fold)
+        .expect("rendered fold range")
+}
+
+fn click_chat_fold(app: &mut TuiApp, tab_id: u64, fold: FoldId) {
+    let hit = app
+        .layout
+        .main_content_hits
+        .iter()
+        .find(|hit| {
+            hit.tab_id == tab_id
+                && matches!(hit.kind, MainContentHitKind::TranscriptFold(id) if id == fold)
+        })
+        .cloned()
+        .expect("visible chat fold hit");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+}
+
+#[test]
+fn chat_fold_mouse_expansion_reveals_last_visible_row() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("padding line", 24)),
+        chat_fold_tool_event("read", "read_file", "detail one\ndetail two"),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 90, 22);
+    let area = chat_fold_body_area(&app, id);
+    assert!(area.height >= 3, "{area:?}");
+    let before_scroll = codex_session_tab_ref(&app, id).scroll;
+    let group_hit = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::TranscriptFold(FoldId::Group(1)))
+    });
+    assert_eq!(group_hit.area.y, area.bottom().saturating_sub(1));
+
+    click_chat_fold(&mut app, id, FoldId::Group(1));
+    let buffer = render_to_buffer(&mut app, 90, 22);
+    let range = chat_fold_range(&app, id, FoldId::Group(1));
+    let scroll = codex_session_tab_ref(&app, id).scroll;
+    assert_eq!(scroll, before_scroll + 1);
+    assert_eq!(range.end, scroll + usize::from(area.height));
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("read_file"), "{text}");
+    assert!(text.contains("padding line"), "{text}");
+}
+
+#[test]
+fn chat_fold_keyboard_expansion_scrolls_just_enough_for_partial_overflow() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut events = vec![TranscriptEvent::agent(chat_fold_agent_lines(
+        "padding line",
+        40,
+    ))];
+    events.extend(
+        (1..=4).map(|index| chat_fold_tool_event(&format!("read-{index}"), "read_file", "")),
+    );
+    events.push(TranscriptEvent::agent(chat_fold_agent_lines(
+        "after group",
+        6,
+    )));
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = events;
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    render_to_buffer(&mut app, 100, 34);
+    let area = chat_fold_body_area(&app, id);
+    let height = usize::from(area.height);
+    assert!(height >= 6, "{area:?}");
+    let group_row = chat_fold_range(&app, id, FoldId::Group(1)).start;
+    let before = group_row.saturating_sub(height.saturating_sub(4));
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.follow_tail = false;
+    tab.scroll = before;
+    render_to_buffer(&mut app, 100, 34);
+
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 100, 34);
+    let area = chat_fold_body_area(&app, id);
+    let height = usize::from(area.height);
+    let range = chat_fold_range(&app, id, FoldId::Group(1));
+    assert!(
+        range.len() >= 5 && range.len() <= height,
+        "{range:?} {height}"
+    );
+    let scroll = codex_session_tab_ref(&app, id).scroll;
+    assert_eq!(scroll, range.end - height);
+    assert!(scroll > before);
+    assert!(range.start >= scroll && range.end <= scroll + height);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("read_file"), "{text}");
+    assert!(text.contains("4 reads"), "{text}");
+}
+
+#[test]
+fn chat_fold_mouse_and_keyboard_expansions_preserve_scroll_when_visible() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent("intro line"),
+        chat_fold_tool_event("read", "read_file", "detail\n"),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    render_to_buffer(&mut app, 100, 28);
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, 0);
+
+    click_chat_fold(&mut app, id, FoldId::Group(1));
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let height = usize::from(chat_fold_body_area(&app, id).height);
+    let group = chat_fold_range(&app, id, FoldId::Group(1));
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, 0);
+    assert!(group.end <= height);
+    assert!(buffer_to_text(&buffer).contains("read_file"));
+
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let height = usize::from(chat_fold_body_area(&app, id).height);
+    let call = chat_fold_range(&app, id, FoldId::Call(1));
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, 0);
+    assert!(call.end <= height);
+    assert!(buffer_to_text(&buffer).contains("detail"));
+}
+
+#[test]
+fn chat_fold_oversized_group_positions_header_at_top_and_excludes_later_messages() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut events = vec![TranscriptEvent::agent(chat_fold_agent_lines(
+        "earlier line",
+        5,
+    ))];
+    events.extend(
+        (1..=32).map(|index| chat_fold_tool_event(&format!("read-{index}"), "read_file", "")),
+    );
+    events.push(TranscriptEvent::agent("later conversation message"));
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = events;
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 100, 24);
+
+    click_chat_fold(&mut app, id, FoldId::Group(1));
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let area = chat_fold_body_area(&app, id);
+    let height = usize::from(area.height);
+    let range = chat_fold_range(&app, id, FoldId::Group(1));
+    assert!(range.len() > height, "{range:?} {height}");
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, range.start);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("later conversation message"), "{text}");
+    let top = buffer_row_text(&buffer, area.y, area.x, area.width);
+    assert!(top.contains("32 reads"), "{top}");
+    let second = buffer_row_text(&buffer, area.y + 1, area.x, area.width);
+    assert!(second.contains("read_file"), "{second}");
+}
+
+#[test]
+fn chat_fold_long_wrapped_command_output_positions_header_at_top() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut body = String::from("start-marker ");
+    for _ in 0..40 {
+        body.push_str("wrapword ");
+    }
+    body.push('\n');
+    for index in 0..12 {
+        body.push_str(&format!("output line {index}\n"));
+    }
+    body.push_str("end-marker\n");
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent("before"),
+        chat_fold_command_event("cmd", "long-command --flag", &body),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 50, 20);
+
+    click_chat_fold(&mut app, id, FoldId::Group(1));
+    render_to_buffer(&mut app, 50, 20);
+    click_chat_fold(&mut app, id, FoldId::Call(1));
+    let buffer = render_to_buffer(&mut app, 50, 20);
+    let area = chat_fold_body_area(&app, id);
+    let height = usize::from(area.height);
+    let range = chat_fold_range(&app, id, FoldId::Call(1));
+    assert!(
+        range.len() > height && range.len() > 20,
+        "{range:?} {height}"
+    );
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, range.start);
+    let text = buffer_to_text(&buffer);
+    let top = buffer_row_text(&buffer, area.y, area.x, area.width);
+    assert!(top.contains("long-command"), "{top}");
+    assert!(text.contains("start-marker"), "{text}");
+    assert!(!text.contains("end-marker"), "{text}");
+}
+
+#[test]
+fn chat_fold_nested_expansions_reveal_selected_extent_and_prior_details() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("before", 12)),
+        chat_fold_tool_event(
+            "first",
+            "first_tool",
+            "nested detail alpha\nnested detail beta\n",
+        ),
+        chat_fold_tool_event("second", "second_tool", &"second detail\n".repeat(30)),
+        TranscriptEvent::agent("after\n"),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    render_to_buffer(&mut app, 100, 28);
+
+    app.toggle_transcript_fold(id, FoldId::Group(1));
+    render_to_buffer(&mut app, 100, 28);
+    app.toggle_transcript_fold(id, FoldId::Call(1));
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    assert!(buffer_to_text(&buffer).contains("nested detail alpha"));
+
+    app.toggle_transcript_fold(id, FoldId::Group(1));
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    assert!(!buffer_to_text(&buffer).contains("nested detail alpha"));
+    let group_row = chat_fold_range(&app, id, FoldId::Group(1)).start;
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.follow_tail = false;
+    tab.scroll = group_row.saturating_sub(3);
+    render_to_buffer(&mut app, 100, 28);
+
+    app.toggle_transcript_fold(id, FoldId::Group(1));
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let group_range = chat_fold_range(&app, id, FoldId::Group(1));
+    assert!(group_range.len() >= 6, "{group_range:?}");
+    assert!(buffer_to_text(&buffer).contains("nested detail alpha"));
+
+    app.toggle_transcript_fold(id, FoldId::Call(2));
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let area = chat_fold_body_area(&app, id);
+    let height = usize::from(area.height);
+    let call_range = chat_fold_range(&app, id, FoldId::Call(2));
+    assert!(call_range.len() > height, "{call_range:?} {height}");
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, call_range.start);
+    assert!(call_range.start > group_range.start);
+    let top = buffer_row_text(&buffer, area.y, area.x, area.width);
+    assert!(top.contains("second_tool"), "{top}");
+}
+
+#[test]
+fn chat_fold_reveal_handles_single_transcript_row() {
+    assert_eq!(super::codex_session::reveal_scroll(10, 12..20, 1), 12);
+    assert_eq!(super::codex_session::reveal_scroll(10, 10..11, 1), 10);
+    assert_eq!(super::codex_session::reveal_scroll(0, 0..1, 0), 0);
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("padding line", 12)),
+        chat_fold_tool_event("read", "read_file", &"detail line\n".repeat(8)),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    render_to_buffer(&mut app, 80, 11);
+    let area = chat_fold_body_area(&app, id);
+    assert_eq!(area.height, 1, "{area:?}");
+    app.toggle_transcript_fold(id, FoldId::Group(1));
+    render_to_buffer(&mut app, 80, 11);
+    assert_eq!(
+        codex_session_tab_ref(&app, id).scroll,
+        chat_fold_range(&app, id, FoldId::Group(1)).start
+    );
+    app.toggle_transcript_fold(id, FoldId::Call(1));
+    let buffer = render_to_buffer(&mut app, 80, 11);
+    let call = chat_fold_range(&app, id, FoldId::Call(1));
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, call.start);
+    let top = buffer_row_text(&buffer, area.y, area.x, area.width);
+    assert!(top.contains("read_file"), "{top}");
+}
+
+#[test]
+fn chat_fold_reveal_while_reading_earlier_messages_and_collapse_preserves_position() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("earlier line", 30)),
+        chat_fold_tool_event("read", "read_file", &"detail line\n".repeat(6)),
+        TranscriptEvent::agent(chat_fold_agent_lines("later line", 20)),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    render_to_buffer(&mut app, 100, 26);
+    let area = chat_fold_body_area(&app, id);
+    let height = usize::from(area.height);
+    assert!(height >= 9, "{area:?}");
+    let group_row = chat_fold_range(&app, id, FoldId::Group(1)).start;
+    let desired = group_row.saturating_sub(height / 2);
+    let current = codex_session_tab_ref(&app, id).scroll;
+    app.scroll_codex_session_by_id(id, -(current.saturating_sub(desired) as isize));
+    render_to_buffer(&mut app, 100, 26);
+    let reading_scroll = codex_session_tab_ref(&app, id).scroll;
+    assert_eq!(reading_scroll, desired);
+
+    click_chat_fold(&mut app, id, FoldId::Group(1));
+    render_to_buffer(&mut app, 100, 26);
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, reading_scroll);
+
+    click_chat_fold(&mut app, id, FoldId::Call(1));
+    let buffer = render_to_buffer(&mut app, 100, 26);
+    let range = chat_fold_range(&app, id, FoldId::Call(1));
+    assert!(range.len() <= height, "{range:?} {height}");
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, range.end - height);
+    assert!(codex_session_tab_ref(&app, id).scroll > reading_scroll);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("detail line"), "{text}");
+    assert!(text.contains("earlier line"), "{text}");
+    assert!(!text.contains("later line"), "{text}");
+
+    let before_collapse = codex_session_tab_ref(&app, id).scroll;
+    click_chat_fold(&mut app, id, FoldId::Call(1));
+    let buffer = render_to_buffer(&mut app, 100, 26);
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, before_collapse);
+    assert!(!buffer_to_text(&buffer).contains("detail line"));
+}
+
+fn reopened_chat_delay_setup(
+    root: Utf8PathBuf,
+    title: &str,
+) -> (TuiApp, u64, uuid::Uuid, Vec<TranscriptEvent>) {
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let tool = |body: &str| {
+        TranscriptEvent::tool_output(
+            Some("acp/tool".into()),
+            Some("read_file".into()),
+            body.to_owned(),
+        )
+        .with_item_id(Some("read".into()))
+        .with_status(Some("completed".into()))
+    };
+    let padding = chat_fold_agent_lines("saved line", 30);
+    let mut session = codex_session_stub(title);
+    session.history = Some((
+        1,
+        SemanticTranscriptSource::from_replay(vec![
+            TranscriptEvent::agent(padding.clone()),
+            tool(""),
+        ]),
+    ));
+    let request = uuid::Uuid::new_v4();
+    session.history_request = Some((request, session.semantic_transcript_version));
+    let id = push_chat_fold_session(&mut app, session);
+    let mut folds = TranscriptFoldState::default();
+    folds.toggle(FoldId::Group(1));
+    app.transcript_fold_states.insert(id, folds);
+    (
+        app,
+        id,
+        request,
+        vec![
+            TranscriptEvent::agent(padding),
+            tool(&"loaded detail line\n".repeat(30)),
+        ],
+    )
+}
+
+#[test]
+fn reopened_chat_reveals_details_when_delayed_history_arrives() {
+    let (_temp, root) = temp_root();
+    let (mut app, id, request, expanded) = reopened_chat_delay_setup(root, "Reopened chat");
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 90, 24);
+    app.toggle_transcript_fold(id, FoldId::Call(1));
+    render_to_buffer(&mut app, 90, 24);
+    let pending = codex_session_tab_ref(&app, id)
+        .pending_fold_reveal
+        .as_ref()
+        .expect("pending delayed reveal");
+    assert!(!pending.needs_apply);
+    assert_eq!(pending.history_request, Some(request));
+    let initial_scroll = codex_session_tab_ref(&app, id).scroll;
+    let initial_range = chat_fold_range(&app, id, FoldId::Call(1));
+    let height = usize::from(chat_fold_body_area(&app, id).height);
+    assert!(initial_range.start >= initial_scroll);
+    assert!(initial_range.end <= initial_scroll + height);
+
+    app.publish_chat_history(
+        request,
+        id,
+        Ok((1, SemanticTranscriptSource::from_replay(expanded))),
+    );
+    let buffer = render_to_buffer(&mut app, 90, 24);
+    let height = usize::from(chat_fold_body_area(&app, id).height);
+    let range = chat_fold_range(&app, id, FoldId::Call(1));
+    assert!(range.len() > height, "{range:?} {height}");
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, range.start);
+    assert!(
+        codex_session_tab_ref(&app, id)
+            .pending_fold_reveal
+            .is_none()
+    );
+    let area = chat_fold_body_area(&app, id);
+    let top = buffer_row_text(&buffer, area.y, area.x, area.width);
+    assert!(top.contains("read_file"), "{top}");
+}
+
+#[test]
+fn reopened_chat_cancels_delayed_reveal_after_manual_scroll() {
+    let (_temp, root) = temp_root();
+    let (mut app, id, request, expanded) = reopened_chat_delay_setup(root, "Reopened chat");
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 90, 24);
+    app.toggle_transcript_fold(id, FoldId::Call(1));
+    render_to_buffer(&mut app, 90, 24);
+    assert!(
+        codex_session_tab_ref(&app, id)
+            .pending_fold_reveal
+            .is_some()
+    );
+
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    let paused_scroll = codex_session_tab_ref(&app, id).scroll;
+    assert!(
+        codex_session_tab_ref(&app, id)
+            .pending_fold_reveal
+            .is_none()
+    );
+    app.publish_chat_history(
+        request,
+        id,
+        Ok((1, SemanticTranscriptSource::from_replay(expanded))),
+    );
+    let buffer = render_to_buffer(&mut app, 90, 24);
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, paused_scroll);
+    let range = chat_fold_range(&app, id, FoldId::Call(1));
+    assert_ne!(paused_scroll, range.start);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("loaded detail line"), "{text}");
+    assert!(
+        text.contains("saved line") || text.contains("read_file"),
+        "{text}"
+    );
+}
+
+#[test]
+fn chat_fold_pending_reveal_remaps_across_persisted_history_translation() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let padding = TranscriptEvent::agent(chat_fold_agent_lines("saved line", 20));
+    let tool = chat_fold_tool_event("read", "read_file", "");
+    let request = uuid::Uuid::new_v4();
+    let mut session = codex_session_stub("Chat");
+    session.history = Some((0, SemanticTranscriptSource::from_replay(Vec::new())));
+    session.semantic_transcript = vec![padding.clone(), tool];
+    session.semantic_transcript_version = 1;
+    session.pending_history = Some((1, session.semantic_transcript_version));
+    session.history_request = Some((request, session.semantic_transcript_version));
+    let id = push_chat_fold_session(&mut app, session);
+    let mut folds = TranscriptFoldState::default();
+    folds.toggle(FoldId::Group(1));
+    app.transcript_fold_states.insert(id, folds);
+    render_to_buffer(&mut app, 90, 24);
+    app.toggle_transcript_fold(id, FoldId::Call(1));
+    render_to_buffer(&mut app, 90, 24);
+    let pending = codex_session_tab_ref(&app, id)
+        .pending_fold_reveal
+        .as_ref()
+        .expect("pending live reveal");
+    assert_eq!(pending.fold, FoldId::Call(1));
+    assert!(!pending.needs_apply);
+    assert_eq!(pending.history_request, Some(request));
+
+    let mut saved = SemanticTranscriptSource::from_replay(vec![
+        padding,
+        chat_fold_tool_event("read", "read_file", &"loaded detail line\n".repeat(30)),
+    ]);
+    saved.event_offsets = vec![50, 100];
+    app.publish_chat_history(request, id, Ok((1, saved)));
+    let pending = codex_session_tab_ref(&app, id)
+        .pending_fold_reveal
+        .as_ref()
+        .expect("remapped pending reveal");
+    assert_eq!(pending.fold, FoldId::Call(100));
+    let buffer = render_to_buffer(&mut app, 90, 24);
+    let height = usize::from(chat_fold_body_area(&app, id).height);
+    let range = chat_fold_range(&app, id, FoldId::Call(100));
+    assert!(range.len() > height, "{range:?} {height}");
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, range.start);
+    assert!(
+        codex_session_tab_ref(&app, id)
+            .pending_fold_reveal
+            .is_none()
+    );
+    let area = chat_fold_body_area(&app, id);
+    let top = buffer_row_text(&buffer, area.y, area.x, area.width);
+    assert!(top.contains("read_file"), "{top}");
+}
+
+#[test]
+fn chat_fold_pending_reveal_remaps_across_live_overflow_retention() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let commands = (0..30)
+        .map(|index| {
+            chat_fold_command_event(&format!("cmd-{index}"), &format!("command-{index}"), "")
+        })
+        .collect::<Vec<_>>();
+    let request = uuid::Uuid::new_v4();
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = commands.clone();
+    session.semantic_transcript_version = 1;
+    session.pending_history = Some((1, session.semantic_transcript_version));
+    session.history_request = Some((request, session.semantic_transcript_version));
+    let id = push_chat_fold_session(&mut app, session);
+    render_to_buffer(&mut app, 90, 20);
+    app.toggle_transcript_fold(id, FoldId::Group(0));
+    render_to_buffer(&mut app, 90, 20);
+    let pending = codex_session_tab_ref(&app, id)
+        .pending_fold_reveal
+        .as_ref()
+        .expect("pending live reveal");
+    assert_eq!(pending.fold, FoldId::Group(0));
+    assert_eq!(pending.history_request, Some(request));
+    assert!(app.transcript_fold_states[&id].is_expanded(FoldId::Group(0)));
+
+    let overflow = SemanticOverflowStats {
+        dropped_events: 5,
+        dropped_bytes: 5,
+    };
+    let mut retained = vec![semantic_overflow_marker_event(overflow, "transcript.md")];
+    retained.extend(commands.into_iter().skip(5));
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.semantic_transcript = retained;
+    tab.semantic_overflow = overflow;
+    tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
+    tab.pending_fold_reveal.as_mut().unwrap().needs_apply = true;
+    render_to_buffer(&mut app, 90, 20);
+    assert!(app.transcript_fold_states[&id].is_expanded(FoldId::Group(5)));
+    let pending = codex_session_tab_ref(&app, id)
+        .pending_fold_reveal
+        .as_ref()
+        .expect("remapped pending reveal");
+    assert_eq!(pending.fold, FoldId::Group(5));
+    assert!(!pending.needs_apply);
+}
+
+#[test]
+fn chat_fold_reveal_preserves_streaming_position_and_resumes_on_end_or_new_output() {
+    for resume_end in [true, false] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        clear_startup_tab(&mut app);
+        app.set_side_panel_visible(false);
+        let mut session = codex_session_stub("Chat");
+        session.semantic_transcript = vec![
+            TranscriptEvent::agent(chat_fold_agent_lines("padding line", 20)),
+            chat_fold_tool_event("read", "read_file", &"expanded body line\n".repeat(24)),
+        ];
+        session.semantic_transcript_version = 1;
+        let id = push_chat_fold_session(&mut app, session);
+        render_to_buffer(&mut app, 90, 24);
+        app.toggle_transcript_fold(id, FoldId::Group(1));
+        render_to_buffer(&mut app, 90, 24);
+        app.toggle_transcript_fold(id, FoldId::Call(1));
+        render_to_buffer(&mut app, 90, 24);
+        let range = chat_fold_range(&app, id, FoldId::Call(1));
+        let height = usize::from(chat_fold_body_area(&app, id).height);
+        assert!(range.len() > height);
+        let reading_scroll = codex_session_tab_ref(&app, id).scroll;
+        assert_eq!(reading_scroll, range.start);
+
+        let session = app.codex_session_tab_mut_by_id(id).unwrap();
+        session
+            .semantic_transcript
+            .push(TranscriptEvent::agent("\nnew live tail line"));
+        session.semantic_transcript_version = session.semantic_transcript_version.wrapping_add(1);
+        let buffer = render_to_buffer(&mut app, 90, 24);
+        let text = buffer_to_text(&buffer);
+        assert_eq!(codex_session_tab_ref(&app, id).scroll, reading_scroll);
+        assert!(text.contains("New output"), "{text}");
+        assert!(!text.contains("new live tail line"), "{text}");
+
+        if resume_end {
+            app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        } else {
+            let (label, target, _) = app.layout.new_output_hits[0];
+            assert_eq!(target, id);
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                label.x,
+                label.y,
+            ));
+            app.finish_codex_session_transcript_selection_drag();
+        }
+        let tail = render_to_buffer(&mut app, 90, 24);
+        let text = buffer_to_text(&tail);
+        assert!(codex_session_tab_ref(&app, id).follow_tail);
+        assert!(text.contains("new live tail line"), "{text}");
+        assert!(!text.contains("New output"), "{text}");
+    }
+}
+
+#[test]
+fn chat_fold_reveal_respects_split_panes_and_updates_mouse_targets() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut left = codex_session_stub("Left chat");
+    left.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("left padding", 40)),
+        chat_fold_tool_event("left", "left_tool", "left detail\n"),
+    ];
+    left.semantic_transcript_version = 1;
+    let left_id = app.push_tab(MainTabKind::CodexSession(Box::new(left)));
+    app.activate_tab_by_id(left_id);
+    let mut right = codex_session_stub("Right chat");
+    right.harness = InteractiveHarness::OpenCode;
+    right.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("right padding", 20)),
+        chat_fold_tool_event("right", "right_tool", &"right detail\n".repeat(30)),
+    ];
+    right.semantic_transcript_version = 1;
+    let right_id = push_chat_fold_session(&mut app, right);
+    render_to_text(&mut app, 180, 38);
+    app.split_active_pane_right();
+    render_to_text(&mut app, 180, 38);
+    let tab = app.codex_session_tab_mut_by_id(left_id).unwrap();
+    tab.follow_tail = false;
+    tab.scroll = 2;
+    render_to_buffer(&mut app, 180, 38);
+    assert_eq!(codex_session_tab_ref(&app, left_id).scroll, 2);
+
+    click_chat_fold(&mut app, right_id, FoldId::Group(1));
+    render_to_buffer(&mut app, 180, 38);
+    click_chat_fold(&mut app, right_id, FoldId::Call(1));
+    render_to_buffer(&mut app, 180, 38);
+    let right_area = chat_fold_body_area(&app, right_id);
+    let call = chat_fold_range(&app, right_id, FoldId::Call(1));
+    assert_eq!(codex_session_tab_ref(&app, right_id).scroll, call.start);
+    assert_eq!(codex_session_tab_ref(&app, left_id).scroll, 2);
+    let call_hit = app
+        .layout
+        .main_content_hits
+        .iter()
+        .find(|hit| {
+            hit.tab_id == right_id
+                && matches!(
+                    hit.kind,
+                    MainContentHitKind::TranscriptFold(FoldId::Call(1))
+                )
+        })
+        .cloned()
+        .expect("scrolled call header hit");
+    assert_eq!(call_hit.area.y, right_area.y);
+    assert_eq!(call_hit.area.x, right_area.x);
+
+    click_chat_fold(&mut app, right_id, FoldId::Call(1));
+    render_to_buffer(&mut app, 180, 38);
+    assert!(!app.transcript_fold_states[&right_id].is_expanded(FoldId::Call(1)));
+    assert_eq!(codex_session_tab_ref(&app, left_id).scroll, 2);
+    let height = usize::from(chat_fold_body_area(&app, right_id).height);
+    let max_scroll = codex_session_tab_ref(&app, right_id)
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .body
+        .max_scroll(height as u16);
+    assert!(codex_session_tab_ref(&app, right_id).scroll <= max_scroll);
+}
+
+#[test]
+fn chat_fold_reveal_applies_across_interactive_harnesses() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        clear_startup_tab(&mut app);
+        app.set_side_panel_visible(false);
+        let mut session = codex_session_stub("Chat");
+        session.harness = harness;
+        session.semantic_transcript = vec![
+            TranscriptEvent::agent(chat_fold_agent_lines("before", 20)),
+            chat_fold_tool_event("read", "read_file", &"harness detail\n".repeat(24)),
+        ];
+        session.semantic_transcript_version = 1;
+        let id = push_chat_fold_session(&mut app, session);
+        render_to_buffer(&mut app, 90, 24);
+        app.toggle_transcript_fold(id, FoldId::Group(1));
+        render_to_buffer(&mut app, 90, 24);
+        app.toggle_transcript_fold(id, FoldId::Call(1));
+        let buffer = render_to_buffer(&mut app, 90, 24);
+        let height = usize::from(chat_fold_body_area(&app, id).height);
+        let range = chat_fold_range(&app, id, FoldId::Call(1));
+        assert!(range.len() > height, "{harness:?} {range:?} {height}");
+        assert_eq!(
+            codex_session_tab_ref(&app, id).scroll,
+            range.start,
+            "{harness:?}"
+        );
+        assert!(buffer_to_text(&buffer).contains("harness detail"));
+    }
+}
+
+#[test]
+fn chat_fold_reveal_cold_and_warm_rendering_stays_disk_free() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let mut session = codex_session_stub("Chat");
+    session.semantic_transcript = vec![
+        TranscriptEvent::agent(chat_fold_agent_lines("before", 20)),
+        chat_fold_tool_event("read", "read_file", &"disk free detail\n".repeat(24)),
+    ];
+    session.semantic_transcript_version = 1;
+    let id = push_chat_fold_session(&mut app, session);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 90, 24);
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let cold = render_to_buffer(&mut app, 90, 24);
+    let cold_scroll = codex_session_tab_ref(&app, id).scroll;
+    let rebuilds = codex_session_tab_ref(&app, id)
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .rebuild_count;
+    let warm = render_to_buffer(&mut app, 90, 24);
+    assert_eq!(buffer_to_text(&cold), buffer_to_text(&warm));
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, cold_scroll);
+    assert_eq!(
+        codex_session_tab_ref(&app, id)
+            .render_cache
+            .as_ref()
+            .unwrap()
+            .rebuild_count,
+        rebuilds
+    );
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_codex_session_tab_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let cold = render_to_buffer(&mut app, 90, 24);
+    let cold_scroll = codex_session_tab_ref(&app, id).scroll;
+    let rebuilds = codex_session_tab_ref(&app, id)
+        .render_cache
+        .as_ref()
+        .unwrap()
+        .rebuild_count;
+    let warm = render_to_buffer(&mut app, 90, 24);
+    assert_eq!(buffer_to_text(&cold), buffer_to_text(&warm));
+    assert_eq!(codex_session_tab_ref(&app, id).scroll, cold_scroll);
+    assert_eq!(
+        codex_session_tab_ref(&app, id)
+            .render_cache
+            .as_ref()
+            .unwrap()
+            .rebuild_count,
+        rebuilds
+    );
+    let text = buffer_to_text(&cold);
+    assert!(
+        text.contains("read_file") && text.contains("disk free detail"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -74558,6 +75423,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         queued_turns: CodexQueuedTurns::new(),
         scroll: 0,
         follow_tail: true,
+        pending_fold_reveal: None,
     }
 }
 

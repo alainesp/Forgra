@@ -3485,8 +3485,17 @@ impl TuiApp {
             }
             self.pin_chat_section(tab_id);
             let state = self.transcript_fold_states.entry(tab_id).or_default();
+            let opening = !state.is_expanded(event_index);
             state.toggle(event_index);
+            if opening {
+                self.start_chat_fold_reveal(tab_id, event_index);
+            } else {
+                self.cancel_chat_fold_reveal(tab_id);
+            }
             self.request_chat_history(tab_id, false);
+            if opening {
+                self.bind_chat_fold_reveal_history_request(tab_id);
+            }
         } else if let Some(path) = self.fold_artifact_path(tab_id) {
             let mut top = self.task_output_content_scroll_for_tab(tab_id);
             if let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)

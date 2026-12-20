@@ -611,10 +611,22 @@ impl TuiApp {
             return;
         }
         tab.history_request = None;
+        let mut matching_reveal = false;
+        if let Some(pending) = tab.pending_fold_reveal.as_mut()
+            && pending.history_request == Some(request)
+        {
+            pending.needs_apply = true;
+            pending.history_request = None;
+            matching_reveal = true;
+        }
         let mut translated = None;
+        let mut translated_pending = None;
         if let Some((end, version)) = tab.pending_history {
             if tab.ask.is_some() && version != requested_version {
                 self.request_chat_history(id, false);
+                if matching_reveal {
+                    self.bind_chat_fold_reveal_history_request(id);
+                }
                 return;
             }
             if version != tab.semantic_transcript_version {
@@ -626,6 +638,9 @@ impl TuiApp {
                     tab.saved_ask_turns = end as usize;
                 } else if *boundary != end {
                     self.request_chat_history(id, false);
+                    if matching_reveal {
+                        self.bind_chat_fold_reveal_history_request(id);
+                    }
                     return;
                 }
                 let base = tab.history.as_ref().map_or(0, |(size, _)| *size as usize);
@@ -633,14 +648,17 @@ impl TuiApp {
                     && !tab.semantic_transcript.is_empty()
                 {
                     let before = state.signature();
-                    let saved = state.into_saved(
+                    let pending = tab.pending_fold_reveal.as_ref().map(|pending| pending.fold);
+                    let (saved, remapped_pending) = state.into_saved_with_pending(
                         &tab.semantic_transcript,
                         base + tab.semantic_overflow.dropped_events,
                         &source.events,
                         &source.event_offsets,
+                        pending,
                     );
                     if saved.signature() != before {
                         translated = Some(saved);
+                        translated_pending = Some(remapped_pending);
                     }
                 }
                 tab.semantic_transcript.clear();
@@ -665,7 +683,22 @@ impl TuiApp {
         }
         if let Some(state) = translated {
             self.transcript_fold_states.insert(id, state);
+            if let Some(remapped_pending) = translated_pending {
+                match remapped_pending {
+                    Some(fold) => {
+                        if let Some(tab) = self.codex_session_tab_mut_by_id(id)
+                            && let Some(pending) = tab.pending_fold_reveal.as_mut()
+                        {
+                            pending.fold = fold;
+                        }
+                    }
+                    None => self.cancel_chat_fold_reveal(id),
+                }
+            }
             self.request_chat_history(id, false);
+            if matching_reveal {
+                self.bind_chat_fold_reveal_history_request(id);
+            }
         }
     }
 

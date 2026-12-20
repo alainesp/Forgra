@@ -476,6 +476,18 @@ impl TranscriptFoldState {
         saved: &[TranscriptEvent],
         offsets: &[usize],
     ) -> Self {
+        self.into_saved_with_pending(live, dropped, saved, offsets, None)
+            .0
+    }
+
+    pub(in crate::tui) fn into_saved_with_pending(
+        self,
+        live: &[TranscriptEvent],
+        dropped: usize,
+        saved: &[TranscriptEvent],
+        offsets: &[usize],
+        pending: Option<FoldId>,
+    ) -> (Self, Option<FoldId>) {
         fn calls<'a>(
             events: &'a [TranscriptEvent],
             offset: impl Fn(usize) -> usize,
@@ -510,11 +522,15 @@ impl TranscriptFoldState {
         );
         let saved = calls(saved, |i| offsets[i], &mut saved_reviews);
         let mut state = self.clone();
+        let mut remapped_pending = pending.filter(|id| id.offset() < dropped);
         state.expanded.retain(|id| id.offset() < dropped);
         state.selected = state.selected.filter(|id| id.offset() < dropped);
         state.pages.retain(|&id, _| id < dropped);
         for (key, old) in live_reviews {
             if let Some(&new) = saved_reviews.get(key) {
+                if pending == Some(FoldId::Call(old)) {
+                    remapped_pending = Some(FoldId::Call(new));
+                }
                 if self.is_expanded(FoldId::Call(old)) {
                     state.expanded.insert(FoldId::Call(new));
                 }
@@ -539,6 +555,9 @@ impl TranscriptFoldState {
                 {
                     state.pages.insert(new.offset(), *page);
                 }
+                if pending == Some(old) {
+                    remapped_pending = Some(new);
+                }
                 if self.is_expanded(old) {
                     state.expanded.insert(new);
                 }
@@ -547,7 +566,7 @@ impl TranscriptFoldState {
                 }
             }
         }
-        state
+        (state, remapped_pending)
     }
 }
 
@@ -856,9 +875,11 @@ fn summary_spans(
     spans
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_activity(
     lines: &mut Vec<Line<'static>>,
     headers: &mut Vec<(usize, FoldId)>,
+    fold_lines: &mut Vec<(FoldId, std::ops::Range<usize>)>,
     calls: &[Call],
     connected: bool,
     state: &TranscriptFoldState,
@@ -899,10 +920,12 @@ pub(super) fn render_activity(
         }
         lines.push(line);
     };
+    let group_start = lines.len();
     header(lines, group, spans);
     if open {
         for call in calls {
             let id = FoldId::Call(call.offset);
+            let call_start = lines.len();
             let expanded = state.is_expanded(id);
             let (icon, color) = match call.lifecycle() {
                 CommandLifecycle::Running => (spinner, palette.accent),
@@ -946,7 +969,9 @@ pub(super) fn render_activity(
             if expanded {
                 call.push_details(lines, palette);
             }
+            fold_lines.push((id, call_start..lines.len()));
         }
     }
+    fold_lines.push((group, group_start..lines.len()));
     !running.is_empty()
 }

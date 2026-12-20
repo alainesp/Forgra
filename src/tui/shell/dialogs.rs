@@ -1974,25 +1974,13 @@ fn difficulty_body(
             .line_source_spans
             .iter()
             .position(|span| span.is_some_and(|s| s.start == start))
-        && preview.text.lines[index].width() > usize::from(width)
     {
         let span = preview.line_source_spans[index];
         let count = preview.line_source_spans[index..]
             .iter()
             .take_while(|s| **s == span)
             .count();
-        let mut lines = Vec::new();
-        for row in forecast.rows() {
-            if !lines.is_empty() {
-                lines.push(Line::default());
-            }
-            for (label, value) in headers.into_iter().zip(row) {
-                lines.push(Line::styled(
-                    format!("{label}: {value}"),
-                    palette.text_style(),
-                ));
-            }
-        }
+        let lines = forecast_lines(forecast, width.into(), palette);
         preview
             .line_source_spans
             .splice(index..index + count, std::iter::repeat_n(span, lines.len()));
@@ -2001,6 +1989,53 @@ fn difficulty_body(
     let mut body = SelectableDialogBody::from_markdown_preview(preview, width.into());
     body.preserve_markdown_on_select_all();
     body
+}
+
+fn forecast_lines(
+    forecast: &model_execution::Forecast,
+    width: usize,
+    palette: ThemePalette,
+) -> Vec<Line<'static>> {
+    let headers = model_execution::Forecast::HEADERS;
+    let regular = palette.text_style();
+    let bold = regular.add_modifier(Modifier::BOLD);
+    let mut widths = headers.map(UnicodeWidthStr::width);
+    for row in forecast.rows() {
+        for (column, value) in widths.iter_mut().zip(row) {
+            *column = (*column).max(value.width());
+        }
+    }
+
+    let mut lines = Vec::new();
+    if widths.iter().sum::<usize>() + 2 * (headers.len() - 1) <= width {
+        let aligned = |cells: [&str; 5], style| {
+            let mut text = String::new();
+            for (i, cell) in cells.into_iter().enumerate() {
+                text.push_str(cell);
+                if i + 1 < widths.len() {
+                    text.push_str(&" ".repeat(widths[i] - cell.width() + 2));
+                }
+            }
+            Line::from(Span::styled(text, style))
+        };
+        lines.push(aligned(headers, bold));
+        for row in forecast.rows() {
+            lines.push(aligned(row.each_ref().map(String::as_str), regular));
+        }
+    } else {
+        for row in forecast.rows() {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            for (label, value) in headers.into_iter().zip(row) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{label}:"), bold),
+                    Span::styled(format!(" {value}"), regular),
+                ]));
+            }
+        }
+    }
+    lines
 }
 
 fn completion_markdown_preview(

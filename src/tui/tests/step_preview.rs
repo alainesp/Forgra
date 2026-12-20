@@ -15,6 +15,43 @@ fn click_title(app: &mut TuiApp, area: Rect, label: &str) {
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, area.y));
 }
 
+const FORECAST_MARKDOWN: &str = "| Step | Provider | Model | Effort | Profile |\n|---|---|---|---|---|\n| Implement | Codex | Astra 6.3 | High | Medium |";
+
+fn assert_forecast(buffer: &Buffer, color: Color, stacked: bool) {
+    let header = "Step       Provider  Model      Effort  Profile";
+    let row = "Implement  Codex     Astra 6.3  High    Medium";
+    let first = if stacked { "Step: Implement" } else { header };
+    let (x, y) =
+        text_position(buffer, first).unwrap_or_else(|| panic!("{}", buffer_to_text(buffer)));
+    let check = |y, text: &str, bold: usize| {
+        assert_eq!(buffer_row_text(buffer, y, x, text.len() as u16), text);
+        for (i, c) in text.char_indices() {
+            if c != ' ' {
+                let cell = &buffer[(x + i as u16, y)];
+                assert_eq!(cell.fg, color);
+                assert_eq!(cell.modifier.contains(Modifier::BOLD), i < bold, "{text}");
+            }
+        }
+    };
+    if stacked {
+        for (i, field) in [
+            "Step: Implement",
+            "Provider: Codex",
+            "Model: Astra 6.3",
+            "Effort: High",
+            "Profile: Medium",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check(y + i as u16, field, field.find(':').unwrap() + 1);
+        }
+    } else {
+        check(y, header, header.len());
+        check(y + 1, row, 0);
+    }
+}
+
 #[test]
 fn plan_preview_difficulty_title_and_copy_without_io() {
     for rating in [
@@ -115,22 +152,13 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                         render_to_text(&mut app, width, 44);
                         app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &logs)
                             .unwrap();
-                        let frame = render_to_text(&mut app, width, 44);
-                        assert!(
-                            frame.contains(if width == 48 {
-                                "Step: Implement"
-                            } else {
-                                "| Provider "
-                            }),
-                            "{frame}"
-                        );
+                        let buffer = render_to_buffer(&mut app, width, 44);
+                        assert_forecast(&buffer, app.palette.text, width == 48);
                         app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
                         app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
                         let copy = take_test_clipboard_text().unwrap();
-                        assert!(
-                            copy.contains("| Implement | Codex | Astra 6.3 | High | Medium |"),
-                            "{copy}"
-                        );
+                        app.clear_dialog_body_selection();
+                        assert!(copy.contains(FORECAST_MARKDOWN), "{copy}");
                         if rating == Difficulty::XHigh {
                             assert!(
                                 copy.contains("Architectural interactions 3/3")
@@ -1056,8 +1084,8 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             reason: "Verify the cache. Exercise restart.\n\n".repeat(60),
         });
         let mut saved = recorded_request().selection;
-        saved.step = "review".into();
-        saved.role = Some(HarnessRole::ReviewHigh);
+        saved.step = "implement".into();
+        saved.role = Some(HarnessRole::ImplementMedium);
         run.metadata.step_executions[0].forecast.push(saved);
         app.palette.success = Color::Rgb(1, 2, 3);
         app.palette.warning = Color::Rgb(4, 5, 6);
@@ -1125,6 +1153,23 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             let title = format!("{expected} {}-", scroll + 1);
             let (x, _) = text_position_in_row(&buffer, &title, y).unwrap();
             assert_label(&buffer, x, y, app.palette.border);
+        }
+        for width in [160, 48, 160] {
+            render_to_buffer(&mut app, width, 44);
+            app.handle_completion_result_dialog_key(KeyEvent::new(
+                KeyCode::End,
+                KeyModifiers::NONE,
+            ));
+            let buffer = render_to_buffer(&mut app, width, 44);
+            assert_forecast(&buffer, app.palette.text, width == 48);
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            assert!(
+                take_test_clipboard_text()
+                    .unwrap()
+                    .contains(FORECAST_MARKDOWN)
+            );
+            app.clear_dialog_body_selection();
         }
         if archived {
             let close = app.layout.completion_result_button_hits[0].area;
@@ -2632,10 +2677,17 @@ fn saved_forecast_across_difficulty_views() {
             app.selected_task_card = Some(TaskCardSelection::Recent(approval.metadata.id));
             app.recent_tasks = vec![approval];
             project_fixture_tasks(&mut app);
-            let check = |app: &mut TuiApp| {
+            let check = |app: &mut TuiApp, standalone: bool| {
                 let _guard = crate::tui::guarded_fs::forbid_io();
                 for _ in 0..2 {
-                    let frame = render_to_text(app, 120, 44);
+                    let buffer = render_to_buffer(app, 120, 44);
+                    let frame = buffer_to_text(&buffer);
+                    if saved && standalone {
+                        let (x, y) = text_position(&buffer, "Model:").unwrap();
+                        assert!(buffer[(x + 5, y)].modifier.contains(Modifier::BOLD));
+                        let pos = text_position(&buffer, "long-model-name").unwrap();
+                        assert!(!buffer[pos].modifier.contains(Modifier::BOLD));
+                    }
                     assert!(frame.contains("Why this rating?"), "{frame}");
                     assert_eq!(frame.contains("Original forecast"), saved, "{frame}");
                     assert_eq!(frame.contains("Step: Implement"), saved, "{frame}");
@@ -2643,7 +2695,7 @@ fn saved_forecast_across_difficulty_views() {
                 }
             };
 
-            check(&mut app);
+            check(&mut app, false);
             for standalone in [false, true] {
                 let mut app = test_app(root.clone());
                 app.open_core_tab(MainView::Dashboard);
@@ -2674,7 +2726,7 @@ fn saved_forecast_across_difficulty_views() {
                         .dialog_area;
                     click_title(&mut app, area, &label);
                 }
-                check(&mut app);
+                check(&mut app, standalone);
             }
         }
     }

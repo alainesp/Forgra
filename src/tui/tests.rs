@@ -35015,6 +35015,286 @@ fn onboarding_setup_page_renders_versions_and_states() {
     assert!(!antigravity_row.contains("available"), "{antigravity_row}");
 }
 
+fn onboarding_setup_body_lines(app: &mut TuiApp, width: u16, height: u16) -> Vec<String> {
+    let buffer = render_to_buffer(app, width, height);
+    let body = onboarding_body_hit(app).body_area;
+    buffer_area_text(&buffer, body)
+        .lines()
+        .map(|line| line.trim_end().to_owned())
+        .collect()
+}
+
+#[test]
+fn onboarding_plan_difficulty_profiles_render_aligned_read_only_table_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Antigravity,
+        true,
+    )));
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().primary_harness,
+        Some(HarnessKind::Antigravity)
+    );
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let lines = onboarding_setup_body_lines(&mut app, 120, 90);
+        let heading = lines
+            .iter()
+            .position(|line| line.trim() == "Plan difficulty profiles")
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let expected = [
+            "  Difficulty    Implement       Review",
+            "  XHigh (9-10)  Neon   / High   Neon   / XHigh",
+            "  High (7-8)    Neon   / High   Neon   / XHigh",
+            "  Medium (4-6)  Helium / XHigh  Neon   / High",
+            "  Low (1-3)     Helium / High   Helium / XHigh",
+        ];
+        assert_eq!(&lines[heading + 1..heading + 6], expected, "{lines:#?}");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("implement_xhigh") || line.contains("review_xhigh")),
+            "{lines:#?}"
+        );
+        let body = onboarding_body_hit(&app).body_area;
+        let table_top = body.y + heading as u16 + 1;
+        let table_bottom = table_top + expected.len() as u16;
+        assert!(
+            !app.layout
+                .onboarding_actions
+                .iter()
+                .any(|(rect, _)| { rect.y >= table_top && rect.y < table_bottom })
+        );
+    }
+}
+
+#[test]
+fn onboarding_plan_difficulty_profiles_follow_primary_and_hide_without_primary_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.model_catalog = onboarding_setup_test_catalog(HarnessKind::Codex);
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    let _guard = super::guarded_fs::forbid_io();
+    let mut table_text = |primary: Option<HarnessKind>| {
+        app.onboarding.as_mut().unwrap().primary_harness = primary;
+        onboarding_setup_body_lines(&mut app, 120, 90).join("\n")
+    };
+
+    let codex = table_text(Some(HarnessKind::Codex));
+    assert!(codex.contains("Plan difficulty profiles"), "{codex}");
+    assert!(codex.contains("Astra 6.3"), "{codex}");
+    assert!(codex.contains("Astra 6.3 / high"), "{codex}");
+    assert!(codex.contains("Astra 6.3 / medium"), "{codex}");
+
+    let antigravity = table_text(Some(HarnessKind::Antigravity));
+    assert!(
+        antigravity.contains("Plan difficulty profiles"),
+        "{antigravity}"
+    );
+    assert!(antigravity.contains("Helium / XHigh"), "{antigravity}");
+    assert!(!antigravity.contains("Astra 6.3"), "{antigravity}");
+
+    let opencode = table_text(Some(HarnessKind::OpenCode));
+    assert!(opencode.contains("Plan difficulty profiles"), "{opencode}");
+    assert!(opencode.contains("deepseek-v4.1-flash"), "{opencode}");
+    assert!(opencode.contains("deepseek-v4.1-flash / max"), "{opencode}");
+    assert!(opencode.contains("deepseek-v4.1-flash / low"), "{opencode}");
+
+    let missing = table_text(None);
+    assert!(!missing.contains("Plan difficulty profiles"), "{missing}");
+    assert!(!missing.contains("XHigh (9-10)"), "{missing}");
+
+    let restored = table_text(Some(HarnessKind::Antigravity));
+    assert!(restored.contains("Plan difficulty profiles"), "{restored}");
+}
+
+#[test]
+fn onboarding_plan_difficulty_profiles_wrap_long_models_within_columns_without_io() {
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        &json!({
+            "harnesses": { "enabled": ["codex"] },
+            "harness_profiles": {
+                "long_impl": {
+                    "harness": "codex",
+                    "model": "Alpha Beta Gamma Delta Epsilon Zeta",
+                    "effort": "high"
+                },
+                "long_review": {
+                    "harness": "codex",
+                    "model": "Theta Iota Kappa Lambda Mu Nu",
+                    "effort": "xhigh"
+                }
+            },
+            "roles": {
+                "implement_xhigh": "long_impl",
+                "review_xhigh": "long_review"
+            }
+        })
+        .to_string(),
+    );
+    let mut app = TuiApp::new(root).unwrap();
+    app.model_catalog = onboarding_setup_test_catalog(HarnessKind::Codex);
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    let _guard = super::guarded_fs::forbid_io();
+    for width in [40, 120] {
+        let lines = onboarding_setup_body_lines(&mut app, width, 160);
+        let header = lines
+            .iter()
+            .find(|line| {
+                line.contains("Difficulty") && line.contains("Implement") && line.contains("Review")
+            })
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let implement_col = header.find("Implement").unwrap();
+        let review_col = header.find("Review").unwrap();
+        let start = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with("XHigh (9-10)"))
+            .unwrap();
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| line.trim_start().starts_with("High (7-8)"))
+            .map(|offset| start + 1 + offset)
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let block = &lines[start..end];
+        assert!(block.len() > 1, "{block:#?}");
+        assert!(block.iter().all(|line| !line.contains(" / ")), "{block:#?}");
+        let normalize = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let implement = normalize(
+            block
+                .iter()
+                .map(|line| {
+                    line.get(implement_col..review_col)
+                        .unwrap_or_else(|| panic!("{line:?}\n{lines:#?}"))
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let review = normalize(
+            block
+                .iter()
+                .map(|line| {
+                    line.get(review_col..)
+                        .unwrap_or_else(|| panic!("{line:?}\n{lines:#?}"))
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        assert_eq!(
+            implement, "Alpha Beta Gamma Delta Epsilon Zeta high",
+            "{block:#?}"
+        );
+        assert_eq!(review, "Theta Iota Kappa Lambda Mu Nu xhigh", "{block:#?}");
+    }
+}
+
+#[test]
+fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Antigravity,
+        true,
+    )));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _guard = super::guarded_fs::forbid_io();
+
+    let wide = onboarding_setup_body_lines(&mut app, 120, 90).join("\n");
+    assert!(
+        wide.lines().any(|line| line.contains("Difficulty")
+            && line.contains("Implement")
+            && line.contains("Review")),
+        "{wide}"
+    );
+    assert!(wide.contains("Neon   / High"), "{wide}");
+
+    let narrow = onboarding_setup_body_lines(&mut app, 40, 140).join("\n");
+    let narrow_header = narrow
+        .lines()
+        .find(|line| {
+            line.contains("Difficulty") && line.contains("Implement") && line.contains("Review")
+        })
+        .unwrap_or_else(|| panic!("{narrow}"));
+    assert!(narrow_header.find("Implement").unwrap() < narrow_header.find("Review").unwrap());
+    assert!(narrow.contains("  XHigh (9-10)"), "{narrow}");
+    assert!(!narrow.contains(" / "), "{narrow}");
+    let narrow_lines = narrow.lines().collect::<Vec<_>>();
+    let narrow_xhigh = narrow_lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("XHigh (9-10)"))
+        .unwrap();
+    let narrow_block = &narrow_lines[narrow_xhigh..narrow_xhigh + 2];
+    assert!(
+        narrow_block.iter().any(|line| line.contains("Neon"))
+            && narrow_block.iter().any(|line| line.contains("High")),
+        "{narrow_block:#?}\n{narrow}"
+    );
+
+    let small = onboarding_setup_body_lines(&mut app, 24, 32);
+    let hit = onboarding_body_hit(&app);
+    assert!(hit.max_scroll > 0);
+    let small_lines = small.join("\n");
+    if small_lines.contains("Plan difficulty profiles") {
+        assert!(!small_lines.lines().any(|line| {
+            line.contains("Difficulty") && line.contains("Implement") && line.contains("Review")
+        }));
+    }
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(onboarding_body_scroll(&app), hit.max_scroll);
+    let scrolled = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
+    assert!(
+        scrolled.contains("Low (1-3)")
+            && scrolled.contains("Implement")
+            && scrolled.contains("Review"),
+        "{scrolled}"
+    );
+    assert!(onboarding_body_scroll(&app) > 0);
+
+    let resized = onboarding_setup_body_lines(&mut app, 120, 90).join("\n");
+    assert!(resized.contains("Plan difficulty profiles"), "{resized}");
+    assert!(resized.contains("Neon   / High"), "{resized}");
+}
+
+#[test]
+fn onboarding_plan_difficulty_profiles_cold_and_warm_render_without_io() {
+    for mode in [IconMode::Ascii, IconMode::Unicode] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.icon_mode = mode;
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+            HarnessKind::Antigravity,
+            true,
+        )));
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let wide = onboarding_setup_body_lines(&mut app, 120, 90).join("\n");
+            assert!(wide.contains("Plan difficulty profiles"), "{wide}");
+            assert!(
+                wide.contains("Difficulty    Implement       Review"),
+                "{wide}"
+            );
+            assert!(wide.contains("Helium / XHigh"), "{wide}");
+            let narrow = onboarding_setup_body_lines(&mut app, 40, 140).join("\n");
+            assert!(narrow.contains("Plan difficulty profiles"), "{narrow}");
+            assert!(
+                narrow.contains("Difficulty") && narrow.contains("Review"),
+                "{narrow}"
+            );
+            let small = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
+            assert!(!small.trim().is_empty(), "{small}");
+        }
+    }
+}
+
 #[test]
 fn onboarding_setup_keys_focus_harnesses_disable_primary_and_advance() {
     let (_temp, root) = temp_root();

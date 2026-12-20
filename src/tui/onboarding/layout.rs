@@ -124,6 +124,130 @@ impl Row {
     }
 }
 
+const PROFILE_INDENT: usize = 2;
+const PROFILE_GAP: usize = 2;
+
+struct ProfileCell {
+    model: String,
+    effort: String,
+}
+
+struct DifficultyProfileRow {
+    difficulty: String,
+    cells: [ProfileCell; 2],
+}
+
+fn difficulty_role_headers() -> [String; 2] {
+    crate::harness_config::DIFFICULTY_ROLES.map(|(role, _)| {
+        let id = crate::harness_config::role_id(role);
+        let mut chars = id.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        }
+    })
+}
+
+fn difficulty_profile_rows(app: &TuiApp, primary: HarnessKind) -> Vec<DifficultyProfileRow> {
+    use crate::artifacts::Difficulty;
+    use crate::harness_config::DIFFICULTY_ROLES;
+    Difficulty::DESCENDING
+        .into_iter()
+        .map(|difficulty| {
+            let roles = DIFFICULTY_ROLES.map(|(_, family)| {
+                family
+                    .into_iter()
+                    .zip(Difficulty::DESCENDING)
+                    .find_map(|(role, tier)| (tier == difficulty).then_some(role))
+                    .expect("every difficulty tier has implement and review roles")
+            });
+            let cells = roles.map(|role| {
+                let mut profile = crate::harness_config::onboarding_role_profile(
+                    &app.forgra_config,
+                    role,
+                    primary,
+                );
+                if primary == HarnessKind::Codex {
+                    profile = crate::harness_config::effective_profile_from_base(
+                        &app.model_catalog,
+                        Some(role),
+                        profile,
+                    );
+                }
+                let model = profile.model.as_deref().unwrap_or("Automatic");
+                ProfileCell {
+                    model: model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
+                    effort: profile.effort.as_deref().unwrap_or("Automatic").to_owned(),
+                }
+            });
+            DifficultyProfileRow {
+                difficulty: format!("{} ({})", difficulty.name(), difficulty.range()),
+                cells,
+            }
+        })
+        .collect()
+}
+
+fn wrapped_profile_cell_lines(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let lines = wrap_display_columns(text, width);
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    }
+}
+
+fn profile_cell_lines(cell: &ProfileCell, width: usize, inline: bool) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if inline {
+        let combined = format!("{} / {}", cell.model, cell.effort);
+        if display_width(&combined) <= width {
+            return vec![combined];
+        }
+    }
+    let mut lines = wrapped_profile_cell_lines(&cell.model, width);
+    lines.extend(wrapped_profile_cell_lines(&cell.effort, width));
+    lines
+}
+
+fn fit_profile_widths(desired: [usize; 2], minimums: [usize; 2], available: usize) -> [usize; 2] {
+    if desired[0] + desired[1] <= available {
+        return desired;
+    }
+    let minimum_total = minimums[0] + minimums[1];
+    if available <= minimum_total {
+        return minimums;
+    }
+    let extra = available - minimum_total;
+    let deficits = [
+        desired[0].saturating_sub(minimums[0]),
+        desired[1].saturating_sub(minimums[1]),
+    ];
+    let total_deficit = deficits[0] + deficits[1];
+    if total_deficit == 0 {
+        return minimums;
+    }
+    let mut widths = minimums;
+    let mut assigned = 0;
+    for (width, deficit) in widths.iter_mut().zip(deficits) {
+        let share = extra.saturating_mul(deficit) / total_deficit;
+        *width += share;
+        assigned += share;
+    }
+    let mut leftover = extra - assigned;
+    for (width, desired) in widths.iter_mut().zip(desired) {
+        let add = leftover.min(desired.saturating_sub(*width));
+        *width += add;
+        leftover -= add;
+    }
+    widths
+}
+
 struct Body {
     width: usize,
     ascii: bool,
@@ -439,34 +563,199 @@ impl Body {
             }
         }
         if let Some(primary) = w.primary_harness {
-            self.heading("Plan difficulty profiles");
-            for info in crate::harness_config::onboarding_roles() {
-                let Some(d) = crate::harness_config::role_difficulty(info.role) else {
-                    continue;
-                };
-                let mut profile = crate::harness_config::onboarding_role_profile(
-                    &app.forgra_config,
-                    info.role,
-                    primary,
-                );
-                if primary == HarnessKind::Codex {
-                    profile = crate::harness_config::effective_profile_from_base(
-                        &app.model_catalog,
-                        Some(info.role),
-                        profile,
-                    );
-                }
-                let model = profile.model.as_deref().unwrap_or("Automatic");
-                let settings = format!(
-                    "{} / {}",
-                    model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
-                    profile.effort.as_deref().unwrap_or("Automatic")
-                );
-                self.wrap(
-                    2,
-                    &format!("{} ({})  {settings}", info.id, d.range()),
+            self.difficulty_profiles(app, primary);
+        }
+    }
+
+    fn difficulty_profiles(&mut self, app: &TuiApp, primary: HarnessKind) {
+        let p = self.p;
+        self.heading("Plan difficulty profiles");
+        let rows = difficulty_profile_rows(app, primary);
+        let headers = difficulty_role_headers();
+        let indent = if self.width > 2 { PROFILE_INDENT } else { 0 };
+        let available = self.width.saturating_sub(indent);
+        let header_widths = headers.each_ref().map(|header| display_width(header));
+        let minimums = [
+            display_width("Difficulty"),
+            header_widths[0],
+            header_widths[1],
+        ];
+        let minimum_total = minimums[0] + minimums[1] + minimums[2] + 2 * PROFILE_GAP;
+        if available < minimum_total {
+            self.difficulty_profiles_stacked(&rows, &headers, indent, p);
+            return;
+        }
+
+        let difficulty_desired = minimums[0].max(
+            rows.iter()
+                .map(|row| display_width(&row.difficulty))
+                .max()
+                .unwrap_or_default(),
+        );
+        let difficulty_width = difficulty_desired.min(available - minimum_total + minimums[0]);
+        let max_model: [usize; 2] = std::array::from_fn(|column| {
+            rows.iter()
+                .map(|row| display_width(&row.cells[column].model))
+                .max()
+                .unwrap_or_default()
+        });
+        let max_effort: [usize; 2] = std::array::from_fn(|column| {
+            rows.iter()
+                .map(|row| display_width(&row.cells[column].effort))
+                .max()
+                .unwrap_or_default()
+        });
+        let inline_widths: [usize; 2] = std::array::from_fn(|column| {
+            header_widths[column].max(max_model[column] + 3 + max_effort[column])
+        });
+        let inline_total =
+            difficulty_desired + 2 * PROFILE_GAP + inline_widths[0] + inline_widths[1];
+        let impl_x = indent + difficulty_width + PROFILE_GAP;
+        let mut header = Row::default();
+        header.pad(indent);
+        header.push("Difficulty", p.muted_style());
+
+        if inline_total <= available {
+            header.pad(impl_x);
+            header.push(headers[0].clone(), p.muted_style());
+            let review_x = impl_x + inline_widths[0] + PROFILE_GAP;
+            header.pad(review_x);
+            header.push(headers[1].clone(), p.muted_style());
+            self.rows.push(header);
+            for row in &rows {
+                let mut line = Row::default();
+                line.pad(indent);
+                line.push(row.difficulty.clone(), p.text_style());
+                line.pad(impl_x);
+                line.push(
+                    format!(
+                        "{} / {}",
+                        pad_display_width(&row.cells[0].model, max_model[0]),
+                        row.cells[0].effort
+                    ),
                     p.text_style(),
                 );
+                line.pad(review_x);
+                line.push(
+                    format!(
+                        "{} / {}",
+                        pad_display_width(&row.cells[1].model, max_model[1]),
+                        row.cells[1].effort
+                    ),
+                    p.text_style(),
+                );
+                self.rows.push(line);
+            }
+            return;
+        }
+
+        let desired_widths: [usize; 2] = std::array::from_fn(|column| {
+            header_widths[column]
+                .max(max_model[column])
+                .max(max_effort[column])
+        });
+        let role_available = available - difficulty_width - 2 * PROFILE_GAP;
+        let role_widths = fit_profile_widths(
+            desired_widths,
+            [header_widths[0], header_widths[1]],
+            role_available,
+        );
+        let review_x = impl_x + role_widths[0] + PROFILE_GAP;
+        header.pad(impl_x);
+        header.push(headers[0].clone(), p.muted_style());
+        header.pad(review_x);
+        header.push(headers[1].clone(), p.muted_style());
+        self.rows.push(header);
+        for row in &rows {
+            let difficulty_lines = wrapped_profile_cell_lines(&row.difficulty, difficulty_width);
+            let role_lines = [
+                profile_cell_lines(&row.cells[0], role_widths[0], false),
+                profile_cell_lines(&row.cells[1], role_widths[1], false),
+            ];
+            let height = difficulty_lines
+                .len()
+                .max(role_lines[0].len())
+                .max(role_lines[1].len())
+                .max(1);
+            for line_index in 0..height {
+                let mut line = Row::default();
+                line.pad(indent);
+                if let Some(part) = difficulty_lines.get(line_index) {
+                    line.push(part.clone(), p.text_style());
+                }
+                line.pad(impl_x);
+                if let Some(part) = role_lines[0].get(line_index) {
+                    line.push(part.clone(), p.text_style());
+                }
+                line.pad(review_x);
+                if let Some(part) = role_lines[1].get(line_index) {
+                    line.push(part.clone(), p.text_style());
+                }
+                self.rows.push(line);
+            }
+        }
+    }
+
+    fn difficulty_profiles_stacked(
+        &mut self,
+        rows: &[DifficultyProfileRow],
+        headers: &[String; 2],
+        indent: usize,
+        p: ThemePalette,
+    ) {
+        let width = self.width;
+        let label_width = headers
+            .iter()
+            .map(|header| display_width(header))
+            .max()
+            .unwrap_or_default();
+        for row in rows {
+            let difficulty_width = width.saturating_sub(indent).max(1);
+            for part in wrapped_profile_cell_lines(&row.difficulty, difficulty_width) {
+                let mut line = Row::default();
+                line.pad(indent);
+                line.push(part, p.text_style());
+                self.rows.push(line);
+            }
+            let role_indent = (indent + 2).min(width.saturating_sub(1));
+            let value_indent = role_indent + label_width + PROFILE_GAP;
+            let same_line = width > value_indent;
+            for (header, cell) in headers.iter().zip(&row.cells) {
+                if same_line {
+                    let value_width = width - value_indent;
+                    for (line_index, part) in profile_cell_lines(cell, value_width, true)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut line = Row::default();
+                        line.pad(role_indent);
+                        if line_index == 0 {
+                            line.push(header.clone(), p.muted_style());
+                            line.pad(value_indent);
+                        } else {
+                            line.pad(value_indent);
+                        }
+                        line.push(part, p.text_style());
+                        self.rows.push(line);
+                    }
+                } else {
+                    let label_indent = role_indent;
+                    let label_width = width.saturating_sub(label_indent).max(1);
+                    for part in wrapped_profile_cell_lines(header, label_width) {
+                        let mut line = Row::default();
+                        line.pad(label_indent);
+                        line.push(part, p.muted_style());
+                        self.rows.push(line);
+                    }
+                    let value_indent = (label_indent + 2).min(width.saturating_sub(1));
+                    let value_width = width.saturating_sub(value_indent).max(1);
+                    for part in profile_cell_lines(cell, value_width, true) {
+                        let mut line = Row::default();
+                        line.pad(value_indent);
+                        line.push(part, p.text_style());
+                        self.rows.push(line);
+                    }
+                }
             }
         }
     }

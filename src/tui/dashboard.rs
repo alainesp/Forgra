@@ -4963,7 +4963,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
         IconMode::Ascii => match action {
             DashboardCardAction::Favorite(false) => "f",
             DashboardCardAction::Favorite(true) => "*",
-            DashboardCardAction::MoveToFront(_) => "^",
+            DashboardCardAction::MoveToFront(_) => "<",
             DashboardCardAction::Abort => "a",
             DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "r",
@@ -4974,7 +4974,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
         IconMode::Unicode => match action {
             DashboardCardAction::Favorite(false) => "☆",
             DashboardCardAction::Favorite(true) => "★",
-            DashboardCardAction::MoveToFront(_) => "↑",
+            DashboardCardAction::MoveToFront(_) => "←",
             DashboardCardAction::Abort => "✕",
             DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "↻",
@@ -4985,7 +4985,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
         IconMode::Nerd => match action {
             DashboardCardAction::Favorite(false) => "",
             DashboardCardAction::Favorite(true) => "",
-            DashboardCardAction::MoveToFront(_) => "",
+            DashboardCardAction::MoveToFront(_) => "",
             DashboardCardAction::Abort => "󰜺",
             DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "",

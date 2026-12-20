@@ -72,9 +72,9 @@ fn mouse_icons_narrow_cards_selection_and_disk_free_repaints() {
     let mut app = paused(&root, 0);
     show_dashboard_for_modal(&mut app);
     for (mode, icon, width) in [
-        (IconMode::Ascii, "^", 130),
-        (IconMode::Unicode, "↑", 52),
-        (IconMode::Nerd, "", 90),
+        (IconMode::Ascii, "<", 130),
+        (IconMode::Unicode, "←", 52),
+        (IconMode::Nerd, "", 90),
     ] {
         app.icon_mode = mode;
         let _guard = crate::tui::guarded_fs::forbid_io();

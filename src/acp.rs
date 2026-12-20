@@ -502,6 +502,7 @@ pub(crate) trait Host {
         Ok(())
     }
 
+    fn live_tool(&mut self, _update: &Value) {}
     fn progress(&mut self, _update: crate::agent_progress::Update) {}
 
     fn live_usage(&self) -> Option<live_usage::LiveUsageHandle> {
@@ -2383,6 +2384,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         client.unsupported(&msg["id"]).await?;
                     }
                     continue;
+                }
+                let params = &msg["params"];
+                let update = &params["update"];
+                if msg["method"] == "session/update"
+                    && msg.get("id").is_none()
+                    && params["sessionId"] == session.session_id
+                    && matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("tool_call" | "tool_call_update")
+                    )
+                    && current_prompt_update(params, &outstanding_prompts)
+                    && current_prompt_update(update, &outstanding_prompts)
+                {
+                    host.live_tool(update);
                 }
                 if open_code && msg["method"] == "session/update" {
                     if msg["params"]["sessionId"] != session.session_id {

@@ -11,6 +11,57 @@ pub(super) use self::prompt::*;
 pub(super) use self::slash::*;
 pub(super) use self::workflow_profiles::*;
 
+impl CodexSessionTab {
+    pub(super) fn live_status(
+        &self,
+        icons: IconMode,
+        frame: usize,
+        palette: ThemePalette,
+        width: usize,
+    ) -> Option<Line<'static>> {
+        if !self.status.is_running() || width == 0 {
+            return None;
+        }
+        let running = tui_running_status_icon(icons, frame);
+        let (icon, label, count) = if self.cancellation_token.is_cancelled() {
+            (running, " Stopping", 0)
+        } else if self.pending_question.is_some() {
+            ("?", " Waiting for input", 0)
+        } else if self.active_options.as_ref().is_some_and(|o| o.compact) {
+            (running, " Compacting", 0)
+        } else {
+            (running, " Working", self.active_tools)
+        };
+        let accent = Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let base = Style::default().fg(palette.text);
+        let mut line = Line::from(Span::styled(icon, accent));
+        let available = width.checked_sub(line.width())?;
+        if count == 0 {
+            if label.len() <= available {
+                line.push_span(Span::styled(label, base));
+            }
+        } else {
+            let number = count.to_string();
+            let unit = if count == 1 { " tool" } else { " tools" };
+            let prefix = " Working · ";
+            let full = display_width(prefix) + number.len();
+            if full <= available {
+                line.push_span(Span::styled(prefix, base));
+                line.push_span(Span::styled(number, accent));
+                if full + unit.len() <= available {
+                    line.push_span(Span::styled(unit, base));
+                }
+            } else if number.len() < available {
+                line.push_span(Span::styled(" ", base));
+                line.push_span(Span::styled(number, accent));
+            }
+        }
+        Some(line)
+    }
+}
+
 pub(super) const COMPOSER_HEADER_ROWS: u16 = 1;
 pub(super) const COMPOSER_HEIGHT: u16 = COMPOSER_HEADER_ROWS + COMPOSER_PROMPT_ROWS;
 pub(super) const COMPOSER_PROMPT_ROWS: u16 = 3;
@@ -1841,13 +1892,28 @@ impl TuiApp {
         self.layout
             .composer_control_hits
             .retain(|hit| hit.y != y || hit.x_end < area.x.saturating_add(left_width));
-        if right_width > 0 {
-            let gap = area
-                .width
-                .saturating_sub(left_width.saturating_add(right_width));
-            if gap > 0 {
-                spans.push(Span::raw(" ".repeat(usize::from(gap))));
-            }
+        let mut gap = area.width.saturating_sub(left_width + right_width);
+        if self.composer.mode == ComposerMode::Interactive
+            && let Some(id) = self.active_pane_tab_id()
+            && let Some(status) = self.focused_chat().and_then(|tab| {
+                tab.live_status(
+                    self.icon_mode,
+                    tui_running_status_frame(),
+                    self.palette,
+                    gap.saturating_sub(2).into(),
+                )
+            })
+        {
+            let width = status.width() as u16;
+            let pad = (gap - width) / 2;
+            let rect = Rect::new(area.x + left_width + pad, y, width, 1);
+            self.layout.progress_hits.push((rect, id));
+            spans.push(Span::raw(" ".repeat(pad.into())));
+            spans.extend(status.spans);
+            gap -= pad + width;
+        }
+        if right_width > 0 && gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap.into())));
         }
         if let Some(notice) = notice_spans.take() {
             let notice_x = area

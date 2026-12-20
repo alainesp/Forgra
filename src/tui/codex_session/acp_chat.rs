@@ -6,6 +6,7 @@ fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
 }
 
 struct ChatHost<'a> {
+    tools: LiveTools,
     ask_role: HarnessRole,
     compact: bool,
     fallback: Option<Uuid>,
@@ -108,6 +109,7 @@ impl Host for ChatHost<'_> {
         Ok(())
     }
     async fn prompt_sent(&mut self) -> Result<()> {
+        self.tools = LiveTools::default();
         self.context
             .app_tx
             .send(codex_session_event_message(
@@ -123,6 +125,12 @@ impl Host for ChatHost<'_> {
             persist_ask_opened(&self.context.app_tx, self.context.identity, id, notice).await?;
         }
         Ok(())
+    }
+
+    fn live_tool(&mut self, update: &serde_json::Value) {
+        if let Some(count) = self.tools.acp(update) {
+            self.context.publish_tools(count);
+        }
     }
 
     fn progress(&mut self, update: crate::agent_progress::Update) {
@@ -222,6 +230,7 @@ pub(super) async fn run_acp_chat(
         .as_ref()
         .map(|registration| registration.handle.clone());
     let mut host = ChatHost {
+        tools: LiveTools::default(),
         ask_role: launch.ask_role,
         compact: launch.options.compact,
         fallback: launch.fallback,

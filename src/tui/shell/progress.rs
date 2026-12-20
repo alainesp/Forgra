@@ -121,9 +121,6 @@ impl Progress {
                 )));
             }
         }
-        if lines.is_empty() {
-            lines.push(Line::from("No progress reported"));
-        }
         lines
     }
 }
@@ -232,7 +229,19 @@ impl TuiApp {
             self.progress_dialog = None;
             return;
         };
-        let details = progress.details(self.icon_mode, self.palette);
+        let mut details = progress.details(self.icon_mode, self.palette);
+        if let Some(status) = self.codex_session_tab_ref_by_id(id).and_then(|tab| {
+            tab.live_status(
+                self.icon_mode,
+                tui_running_status_frame(),
+                self.palette,
+                usize::MAX,
+            )
+        }) {
+            details.insert(0, status);
+        } else if details.is_empty() {
+            details.push(Line::from("No progress reported"));
+        }
         let (area, (lines, starts)) = fit_reading(root, 76, 0, None, |w| {
             let mut starts = Vec::new();
             let model = details

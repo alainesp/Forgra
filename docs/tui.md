@@ -335,6 +335,12 @@ OpenCode discovery runs `opencode models --standalone` with project configuratio
 
 ### Agent Progress
 
+In Codex, Antigravity and OpenCode chats, including Default, Plan, Review and Ask follow-ups, the composer header shows **Working** as soon as a turn starts. The animated icon follows your icon setting. The count includes active commands and tools, including individually reported OpenCode child calls. Scrolling through older pages or folding output does not change it. A subagent alone adds nothing to the count.
+
+While Forgra waits for an answer or approval, the header shows **? Waiting for input**. Cancellation shows **Stopping** and dedicated context compaction shows **Compacting**. These states hide the count. The status disappears when the turn ends.
+
+Click the status to open **Agent Progress**. The header centers it between the controls and the right-side labels. As space shrinks, `◐ Working · 3 tools` becomes `◐ Working · 3`, then `◐ 3`, then just the icon, then disappears. Other labels shorten to their icon. The dialog always includes the full live status above the details, even when opened from the command palette.
+
 Running Dashboard cards, including chats, show checklist progress and context usage on the bottom-right border, for example `List 2/5 · ctx 16%`. A grouped card follows the displayed child. The border stays outside copied card text. Selected card text copies with `Ctrl+C`; a plain right-click inside the card body that owns a retained selection uses the same copy action without moving focus or clearing the selection. When space permits, the workflow status row keeps the completed compaction count (`Compactions 2` or `Cmp 2` on narrow cards).
 
 Narrow cards reserve space for context first, then the checklist. The card skips any reading that is missing or too wide. If neither reading fits, the border stays plain. Readings never truncate or resize the card.

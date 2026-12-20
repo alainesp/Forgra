@@ -33,6 +33,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         first_model: None,
         continuation: None,
         progress: Default::default(),
+        live_tools: vec![],
         snapshots: vec![],
         counts: vec![],
         usage_receipts: None,
@@ -74,6 +75,7 @@ struct TestHost {
     provider_defaults: bool,
     continuation: Option<String>,
     progress: crate::agent_progress::Progress,
+    live_tools: Vec<Value>,
     live: Option<live_usage::LiveUsageHandle>,
     idle_timeout: Option<Duration>,
     opened: bool,
@@ -104,6 +106,10 @@ impl Host for TestHost {
             .map_or(PromptAction::Complete, |input| {
                 PromptAction::Continue(input, crate::agent_progress::Update::Reset)
             }))
+    }
+
+    fn live_tool(&mut self, update: &Value) {
+        self.live_tools.push(update.clone());
     }
 
     fn progress(&mut self, update: crate::agent_progress::Update) {
@@ -289,6 +295,13 @@ async fn agent_progress_resets_on_primary_continuation() {
         finish(&mut server, &primary, json!({"inputTokens":7})).await;
         let next = server.read().await.unwrap();
         assert_eq!(next["params"]["prompt"][0]["text"], "answer");
+        for prompt in [&primary, &next] {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call","promptId":prompt["id"],"toolCallId":"a"}),
+            )
+            .await;
+        }
         finish(&mut server, &next, json!({"inputTokens":3})).await;
     };
     let (result, ()) = tokio::join!(
@@ -296,6 +309,7 @@ async fn agent_progress_resets_on_primary_continuation() {
         script
     );
     assert_eq!(result.unwrap().usage.tokens_read, 10);
+    assert_eq!(host.live_tools.len(), 1);
     assert_eq!(host.progress, Default::default());
 }
 
@@ -4764,6 +4778,8 @@ async fn opencode_child_output_retry_and_unsupported_steer_are_isolated() {
     );
     assert_eq!(result.unwrap().text, "parent answer");
     assert_eq!(host.progress.agents[0].name, "Nested");
+    assert_eq!(host.live_tools.len(), 1);
+    assert_eq!(host.live_tools[0]["toolCallId"], "c:1");
     assert!(host.progress.notice.is_none());
     assert_eq!(*deliveries.lock().unwrap(), [(id, Delivery::Queued)]);
 }

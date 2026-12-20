@@ -16,9 +16,11 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod acp_chat;
+mod live_tools;
 pub(super) mod steering;
 use crate::acp::{Delivery, Steer};
 use acp_chat::run_acp_chat;
+use live_tools::LiveTools;
 
 const CODEX_SESSION_METHOD_TIMEOUT: Duration = Duration::from_secs(20);
 const CODEX_SESSION_STOP_BUTTON_ROWS: u16 = 3;
@@ -95,6 +97,7 @@ pub(super) struct CodexSessionTab {
     pub(super) status: CodexSessionStatus,
     pub(super) proposal: Option<super::shell::PlanProposal>,
     pub(super) turn_generation: u64,
+    pub(super) active_tools: usize,
     pub(super) active_turn_generation: Option<u64>,
     pub(super) active_turn_index: Option<u32>,
     pub(super) cancellation_token: CancellationToken,
@@ -178,6 +181,7 @@ impl CodexSessionTab {
             progress: Default::default(),
             proposal: None,
             turn_generation: 0,
+            active_tools: 0,
             active_turn_generation: None,
             active_turn_index: None,
             cancellation_token: CancellationToken::new(),
@@ -300,6 +304,7 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 
 #[derive(Debug)]
 pub(super) enum CodexSessionEvent {
+    ActiveTools(usize),
     Approval(crate::harness_adapters::approval::Resolution),
     Delivery {
         session: Uuid,
@@ -1368,8 +1373,12 @@ impl TuiApp {
             } => {
                 let _ = saved.send(self.record_delivery(tab_id, session, id, status));
             }
+            CodexSessionEvent::ActiveTools(count) => tab.active_tools = count,
             CodexSessionEvent::Progress(update) => {
                 let reset = matches!(update, crate::agent_progress::Update::Reset);
+                if reset || matches!(update, crate::agent_progress::Update::AnswerContinuation) {
+                    tab.active_tools = 0;
+                }
                 tab.progress.apply(update);
                 if reset
                     && tab.harness == InteractiveHarness::OpenCode
@@ -3319,6 +3328,7 @@ fn begin_codex_session_turn(
     tab.progress = Default::default();
     tab.proposal = None;
     tab.turn_generation = tab.turn_generation.saturating_add(1);
+    tab.active_tools = 0;
     tab.active_turn_generation = Some(tab.turn_generation);
     tab.active_turn_index = turn_index;
     let requested = options.harness_options.model.as_deref();
@@ -3446,6 +3456,7 @@ fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.pending_question = None;
     tab.steer = None;
     tab.active_options = None;
+    tab.active_tools = 0;
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     tab.status = CodexSessionStatus::Idle;
@@ -3477,6 +3488,7 @@ fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.pending_question = None;
     tab.steer = None;
     tab.active_options = None;
+    tab.active_tools = 0;
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     tab.status = CodexSessionStatus::Idle;
@@ -3487,6 +3499,7 @@ fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
     tab.pending_question = None;
     tab.steer = None;
     tab.active_options = None;
+    tab.active_tools = 0;
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     append_codex_session_failure(tab, error);
@@ -3988,6 +4001,13 @@ struct CodexSessionTurnContext<'a> {
 }
 
 impl<'a> CodexSessionTurnContext<'a> {
+    fn publish_tools(&self, count: usize) {
+        let _ = self.app_tx.send(codex_session_event_message(
+            self.identity,
+            CodexSessionEvent::ActiveTools(count),
+        ));
+    }
+
     fn approval_context(&self) -> CodexSessionApprovalContext<'a> {
         CodexSessionApprovalContext {
             identity: self.identity,
@@ -4176,6 +4196,7 @@ async fn wait_for_codex_session_turn(
             CodexProviderEnd::Questions(batch) => *batch,
         };
 
+        context.publish_tools(0);
         // An async notification has no RPC to answer. Continue on the same thread
         // only after the previous provider turn has definitively ended.
         let mut answers = Vec::new();
@@ -4257,6 +4278,7 @@ async fn read_codex_provider_turn(
         ));
     };
     let mut reviews = crate::codex_semantic::ReviewDecisions::default();
+    let mut tools = LiveTools::default();
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
     let mut messages = crate::codex_semantic::AssistantMessages::default();
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
@@ -4354,6 +4376,9 @@ async fn read_codex_provider_turn(
                     continue;
                 }
                 if !turn_complete {
+                    if let Some(count) = tools.codex(&method, &params, thread_id, turn_id) {
+                        context.publish_tools(count);
+                    }
                     questions.observe(&method, &params, |_| {})?;
                 }
                 if !turn_complete

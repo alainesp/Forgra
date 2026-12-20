@@ -55197,6 +55197,119 @@ fn chat_modes_skill_completion_preserves_prefix() {
 }
 
 #[test]
+fn live_chat_status_variants() {
+    let mut tab = codex_session_stub("Chat");
+    let palette = ThemePalette::default();
+    let label = |tab: &CodexSessionTab, width| {
+        tab.live_status(IconMode::Unicode, 0, palette, width)
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(label(&tab, 80), "◐ Working");
+    tab.active_tools = 1;
+    assert_eq!(label(&tab, 80), "◐ Working · 1 tool");
+    tab.active_tools = 3;
+    for (width, expected) in [
+        (19, "◐ Working · 3 tools"),
+        (18, "◐ Working · 3"),
+        (12, "◐ 3"),
+        (2, "◐"),
+        (0, ""),
+    ] {
+        assert_eq!(label(&tab, width), expected);
+    }
+    for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+        for frame in 0..4 {
+            let line = tab.live_status(mode, frame, palette, 80).unwrap();
+            assert_eq!(
+                line.spans[0].content,
+                super::tui_running_status_icon(mode, frame)
+            );
+            for index in [0, 2] {
+                let style = line.spans[index].style;
+                assert_eq!(style.fg, Some(palette.accent));
+                assert!(style.add_modifier.contains(Modifier::BOLD));
+            }
+            assert_eq!(line.spans[1].style.fg, Some(palette.text));
+        }
+    }
+    let mut options = codex_launch_options("");
+    options.compact = true;
+    tab.active_options = Some(options);
+    assert_eq!(label(&tab, 80), "◐ Compacting");
+    tab.pending_question = Some(codex_session_pending_question_stub());
+    assert_eq!(label(&tab, 80), "? Waiting for input");
+    assert_eq!(label(&tab, 10), "?");
+    tab.cancellation_token.cancel();
+    assert_eq!(label(&tab, 80), "◐ Stopping");
+    tab.status = CodexSessionStatus::Idle;
+    assert_eq!(label(&tab, 80), "");
+    tab.status = CodexSessionStatus::Failed("failed".into());
+    assert_eq!(label(&tab, 80), "");
+}
+
+#[test]
+fn live_chat_status_click_and_repaint() {
+    let (_temp, root) = temp_root();
+    let path = root.join("older.md");
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let mut tab = codex_session_stub("Chat");
+    fs::write(
+        &path,
+        encoded_transcript(&TranscriptEvent::agent("x".repeat(131_072) + "tail")),
+    )
+    .unwrap();
+    let mut folds = TranscriptFoldState::default();
+    folds.section = Some(0);
+    let older = super::tasks::indexed_history(&path, &folds, false, None)
+        .unwrap()
+        .unwrap();
+    tab.history = Some((1, older));
+    tab.follow_tail = false;
+    tab.ask = Some(super::ask_chat::AskKey {
+        task: uuid::Uuid::new_v4(),
+        sequence: 1,
+    });
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    app.transcript_fold_states.insert(id, folds);
+    app.handle_codex_session_event(id, CodexSessionEvent::ActiveTools(3));
+    app.handle_codex_session_event_with_sender(id, 0, CodexSessionEvent::ActiveTools(8), None);
+    let _guard = super::guarded_fs::forbid_io();
+    for width in [130, 130, 120, 140] {
+        assert!(app.next_animation_redraw_at(Instant::now()).is_some());
+        let buffer = render_to_buffer(&mut app, width, 32);
+        let content = buffer_area_text(&buffer, app.layout.main_content.unwrap());
+        assert!(content.contains("Answer part 1 of 3"), "{content}");
+        let (hit, owner) = app.layout.progress_hits[0];
+        assert_eq!(owner, id);
+        assert!(buffer_row_text(&buffer, hit.y, hit.x, hit.width).ends_with(" Working · 3 tools"));
+        let area = app.layout.composer.unwrap();
+        let left = buffer_row_text(&buffer, hit.y, area.x, hit.x - area.x);
+        let start = area.x + super::display_width(left.trim_end()) as u16;
+        assert_eq!(hit.x, start + (area.right() - start - hit.width) / 2);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    let (hit, _) = app.layout.progress_hits[0];
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.x,
+        row: hit.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_codex_session_event(id, CodexSessionEvent::ActiveTools(1));
+    let buffer = render_to_buffer(&mut app, 140, 40);
+    let text = buffer_area_text(&buffer, Rect::new(0, 0, 140, 32));
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(text.contains("Working · 1 tool"), "{text}");
+    assert!(!text.contains("No progress reported"));
+}
+
+#[test]
 fn chat_header_context_fits_after_controls_and_before_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
@@ -55228,6 +55341,8 @@ fn chat_header_context_fits_after_controls_and_before_mode() {
                 &logs,
             )
             .unwrap();
+            let startup = render_to_text(&mut app, 120, 28);
+            assert!(startup.contains("Working"), "{startup}");
             app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
             assert_eq!(app.focused_chat().unwrap().title, harness.label());
             let tab = app.codex_session_tab_mut_by_id(id).unwrap();
@@ -55244,10 +55359,13 @@ fn chat_header_context_fits_after_controls_and_before_mode() {
                 InteractivePreset::Review => "Ctx 95% · Review",
             };
             assert!(header.ends_with(suffix), "{header}");
-            let [(hit, owner)] = app.layout.progress_hits.as_slice() else {
-                panic!("expected one context hit")
+            let [(hit, owner), (status, _)] = app.layout.progress_hits.as_slice() else {
+                panic!("expected context and status hits")
             };
             assert_eq!(*owner, id);
+            assert!(
+                buffer_row_text(&buffer, status.y, status.x, status.width).ends_with(" Working")
+            );
             assert_eq!(buffer_row_text(&buffer, hit.y, hit.x, hit.width), "Ctx 95%");
             assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.error);
             if preset != InteractivePreset::Default {
@@ -71092,8 +71210,10 @@ fn codex_queued_turns_start_fifo_after_success_and_clear_on_failure_or_stop() {
         let MainTabKind::CodexSession(session) = active_tab_kind_mut(&mut app).unwrap() else {
             panic!("expected Codex session tab");
         };
+        session.active_tools = 4;
         prepare_next_queued_codex_session_turn(tab_id, session).expect("queued turn")
     };
+    assert_eq!(codex_session_tab_ref(&app, tab_id).active_tools, 0);
     assert_eq!(turn.options.prompt, "first");
     let session = codex_session_tab_ref(&app, tab_id);
     assert!(session.proposal.is_none());
@@ -75415,6 +75535,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         jsonl_log_path,
         status: CodexSessionStatus::Running,
         turn_generation: 1,
+        active_tools: 0,
         active_turn_generation: Some(1),
         active_turn_index: None,
         cancellation_token: CancellationToken::new(),

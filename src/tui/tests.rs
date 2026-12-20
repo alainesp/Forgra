@@ -63969,6 +63969,554 @@ fn dashboard_queue_warning_leads_other_warnings_and_keeps_doctor_hit_aligned() {
     );
 }
 
+fn clear_panel_warnings(app: &mut TuiApp) {
+    app.git_warning = None;
+    app.config_warning = None;
+    app.ui_state_warning = None;
+    app.notifications.warning = None;
+    app.workspace_owner_warning = None;
+    app.model_catalog_warning = None;
+    app.harness_limits_warning = None;
+    app.codex_limits_warning = None;
+    app.task_recovery_warning = None;
+    app.projection_warning = None;
+    app.project_warning = None;
+    app.project_registry_warning = None;
+    app.queue_warning = None;
+    app.backlog_warning = None;
+    app.interactive_session_warning = None;
+    app.crash_warning = None;
+    app.worktree_warning = None;
+}
+
+#[test]
+fn warnings_panel_close_dismisses_single_warning_and_reclaims_space() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.git_warning = Some("Git unavailable".to_owned());
+
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Warnings"), "{text}");
+    assert!(text.contains("Git unavailable"), "{text}");
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    assert_eq!(buffer_area_text(&buffer, close.area), "[ Close ]");
+    assert_eq!(close.area.y, row_containing(&buffer, "Warnings").unwrap());
+    assert_eq!(buffer[(close.area.x, close.area.y)].fg, app.palette.accent);
+    let tasks_row = row_containing(&buffer, "Tasks").unwrap();
+    assert_eq!(app.layout.warning_close_hits.len(), 1);
+    assert_eq!(app.layout.warning_close_hits[0].warnings.len(), 1);
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Warnings"), "{text}");
+    assert_eq!(row_containing(&buffer, "Tasks").unwrap(), tasks_row - 3);
+    assert!(app.layout.warning_close_hits.is_empty());
+    assert_eq!(app.git_warning.as_deref(), Some("Git unavailable"));
+}
+
+#[test]
+fn warnings_panel_overflow_counts_and_successive_dismissals() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.queue_warning = Some("Queue blocked at a1b2c3d4".to_owned());
+    app.git_warning = Some("Git unavailable".to_owned());
+    app.config_warning = Some("Config unavailable".to_owned());
+    app.backlog_warning = Some("Backlog unavailable".to_owned());
+    app.crash_warning = Some("Recent crash reports".to_owned());
+    app.worktree_warning = Some("Worktree unavailable".to_owned());
+
+    let buffer = render_to_buffer(&mut app, 160, 34);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Warnings (4 of 6)"), "{text}");
+    let top = row_containing(&buffer, "Warnings (4 of 6)").unwrap();
+    assert_eq!(row_containing(&buffer, "Queue blocked"), Some(top + 1));
+    assert_eq!(row_containing(&buffer, "Git unavailable"), Some(top + 2));
+    assert_eq!(row_containing(&buffer, "Config unavailable"), Some(top + 3));
+    assert_eq!(
+        row_containing(&buffer, "Backlog unavailable"),
+        Some(top + 4)
+    );
+    assert!(!text.contains("Recent crash reports"), "{text}");
+    assert!(!text.contains("Worktree unavailable"), "{text}");
+    let tasks_row = row_containing(&buffer, "Tasks").unwrap();
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    let visible = app.layout.warning_close_hits[0].warnings.clone();
+    assert_eq!(visible.len(), 4);
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    let buffer = render_to_buffer(&mut app, 160, 34);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Warnings ("), "{text}");
+    assert!(text.contains("Warnings"), "{text}");
+    let top = row_containing(&buffer, "Warnings").unwrap();
+    assert_eq!(
+        row_containing(&buffer, "Recent crash reports"),
+        Some(top + 1)
+    );
+    assert_eq!(
+        row_containing(&buffer, "Worktree unavailable"),
+        Some(top + 2)
+    );
+    for dismissed in [
+        "Queue blocked",
+        "Git unavailable",
+        "Config unavailable",
+        "Backlog unavailable",
+    ] {
+        assert!(
+            row_containing(&buffer, dismissed).is_none_or(|row| row < top || row > top + 2),
+            "{dismissed}: {text}"
+        );
+    }
+    assert_eq!(row_containing(&buffer, "Tasks").unwrap(), tasks_row - 2);
+
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    let buffer = render_to_buffer(&mut app, 160, 34);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Warnings"), "{text}");
+    assert!(!text.contains("Recent crash reports"), "{text}");
+    assert!(!text.contains("Worktree unavailable"), "{text}");
+    assert_eq!(row_containing(&buffer, "Tasks").unwrap(), tasks_row - 6);
+    assert!(app.layout.warning_close_hits.is_empty());
+    assert!(app.crash_warning.is_some());
+    assert!(app.worktree_warning.is_some());
+}
+
+#[test]
+fn warnings_panel_shared_dismissal_across_views_and_split_panes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.queue_warning = Some("Queue blocked at a1b2c3d4".to_owned());
+    app.git_warning = Some("Git unavailable".to_owned());
+    app.config_warning = Some("Config unavailable".to_owned());
+    app.ui_state_warning = Some("State unavailable".to_owned());
+    app.notifications.warning = Some("Notifications unavailable".to_owned());
+    app.project_warning = Some("Project unavailable".to_owned());
+
+    app.open_core_tab(MainView::Dashboard);
+    app.open_core_tab(MainView::ArchivedTasks);
+    render_to_text(&mut app, 180, 34);
+    app.split_active_pane_right();
+    let _ = render_to_buffer(&mut app, 180, 34);
+    assert_eq!(app.layout.warning_close_hits.len(), 2);
+    let dashboard_hit = app
+        .layout
+        .warning_close_hits
+        .iter()
+        .find(|hit| hit.pane_id != app.active_pane_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        dashboard_hit
+            .warnings
+            .iter()
+            .map(|warning| warning.source)
+            .collect::<Vec<_>>(),
+        vec![
+            WarningSource::Queue,
+            WarningSource::Git,
+            WarningSource::Config,
+            WarningSource::UiState,
+        ]
+    );
+    let active_pane = app.active_pane_id;
+    let active_tab = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        dashboard_hit.area.x,
+        dashboard_hit.area.y,
+    ));
+    assert_eq!(app.active_pane_id, active_pane);
+    assert_eq!(app.active_pane_tab_id(), active_tab);
+    assert_eq!(app.focus_pane, focus);
+
+    let buffer = render_to_buffer(&mut app, 180, 34);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Queue blocked"), "{text}");
+    assert!(!text.contains("Git unavailable"), "{text}");
+    assert_eq!(text.matches("Config unavailable").count(), 1, "{text}");
+    assert!(!text.contains("State unavailable"), "{text}");
+    assert_eq!(
+        text.matches("Notifications unavailable").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(text.matches("Project unavailable").count(), 2, "{text}");
+
+    app.open_core_tab(MainView::Charts);
+    for view in [
+        MainView::Dashboard,
+        MainView::ArchivedTasks,
+        MainView::Charts,
+        MainView::Queue,
+        MainView::Doctor,
+        MainView::Settings,
+    ] {
+        app.open_core_tab(view);
+        let text = render_to_text(&mut app, 180, 34);
+        assert!(
+            text.contains("Notifications unavailable"),
+            "{view:?}: {text}"
+        );
+        assert!(text.contains("Project unavailable"), "{view:?}: {text}");
+        for hit in &app.layout.warning_close_hits {
+            for warning in &hit.warnings {
+                assert!(
+                    matches!(
+                        warning.source,
+                        WarningSource::Notifications | WarningSource::Project
+                    ),
+                    "{view:?}: {:?}",
+                    warning.source
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn warnings_panel_background_refreshes_changes_clears_and_fresh_sessions() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    clear_panel_warnings(&mut app);
+    app.model_catalog_warning = Some("Catalog old".to_owned());
+    render_to_text(&mut app, 120, 28);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    assert!(!render_to_text(&mut app, 120, 28).contains("Warnings"));
+    assert!(app.layout.warning_close_hits.is_empty());
+
+    let refresh = |app: &mut TuiApp, warnings: Vec<String>| {
+        let catalog = app.model_catalog.clone();
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+            CatalogRefresh {
+                fresh: Vec::new(),
+                catalog,
+                warnings,
+            },
+        )));
+    };
+    refresh(&mut app, vec!["Catalog old".to_owned()]);
+    assert_eq!(
+        app.dismissed_warnings
+            .get(&WarningSource::ModelCatalog)
+            .map(String::as_str),
+        Some("Catalog old")
+    );
+    let text = render_to_text(&mut app, 120, 28);
+    assert!(!text.contains("Warnings"), "{text}");
+    assert!(app.layout.warning_close_hits.is_empty());
+
+    refresh(&mut app, vec!["Catalog new".to_owned()]);
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::ModelCatalog)
+    );
+    let text = render_to_text(&mut app, 120, 28);
+    assert!(text.contains("Warnings"), "{text}");
+    assert!(text.contains("Catalog new"), "{text}");
+    assert_eq!(
+        app.layout.warning_close_hits[0].warnings[0].message,
+        "Catalog new"
+    );
+
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    let text = render_to_text(&mut app, 120, 28);
+    assert!(!text.contains("Warnings"), "{text}");
+    assert!(app.layout.warning_close_hits.is_empty());
+    refresh(&mut app, Vec::new());
+    assert!(
+        !app.dismissed_warnings
+            .contains_key(&WarningSource::ModelCatalog)
+    );
+    refresh(&mut app, vec!["Catalog old".to_owned()]);
+    let text = render_to_text(&mut app, 120, 28);
+    assert!(text.contains("Warnings"), "{text}");
+    assert!(text.contains("Catalog old"), "{text}");
+
+    let mut fresh = test_app(root);
+    clear_panel_warnings(&mut fresh);
+    fresh.model_catalog_warning = Some("Catalog old".to_owned());
+    let text = render_to_text(&mut fresh, 120, 28);
+    assert!(text.contains("Warnings"), "{text}");
+    assert!(text.contains("Catalog old"), "{text}");
+}
+
+#[test]
+fn warnings_panel_narrow_layouts_button_boundaries_and_stale_clicks() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.git_warning = Some("Git unavailable".to_owned());
+
+    let render_panel = |app: &mut TuiApp, width: u16| -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width + 4, 20)).unwrap();
+        app.layout = UiLayout::default();
+        terminal
+            .draw(|frame| {
+                app.render_dashboard_for_view(
+                    frame,
+                    Rect::new(2, 2, width, 14),
+                    1,
+                    1,
+                    MainView::Dashboard,
+                    true,
+                );
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    };
+
+    let buffer = render_panel(&mut app, 19);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    assert_eq!(buffer_area_text(&buffer, close.area), "[ Close ]");
+
+    let buffer = render_panel(&mut app, 18);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    assert_eq!(buffer_area_text(&buffer, close.area), "[x]");
+    assert!(!buffer_to_text(&buffer).contains("[ Close ]"));
+
+    let buffer = render_panel(&mut app, 12);
+    assert!(!buffer_to_text(&buffer).contains("[x]"));
+    assert!(buffer_to_text(&buffer).contains("Warnings"));
+    assert!(app.layout.warning_close_hits.is_empty());
+    assert!(
+        !app.layout
+            .main_content_hits
+            .iter()
+            .any(|hit| matches!(hit.kind, MainContentHitKind::WarningClose))
+    );
+
+    clear_panel_warnings(&mut app);
+    app.queue_warning = Some("Queue blocked at a1b2c3d4".to_owned());
+    app.git_warning = Some("Git unavailable".to_owned());
+    app.config_warning = Some("Config unavailable".to_owned());
+    app.backlog_warning = Some("Backlog unavailable".to_owned());
+    app.crash_warning = Some("Recent crash reports".to_owned());
+    app.worktree_warning = Some("Worktree unavailable".to_owned());
+    let buffer = render_panel(&mut app, 24);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    assert_eq!(buffer_area_text(&buffer, close.area), "[x]");
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Warnings (4 of 6)"), "{text}");
+    let buffer = render_panel(&mut app, 16);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Warnings"), "{text}");
+    assert!(!text.contains("Warnings ("), "{text}");
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    assert_eq!(buffer_area_text(&buffer, close.area), "[x]");
+
+    clear_panel_warnings(&mut app);
+    app.git_warning = Some("Git unavailable".to_owned());
+    let _ = render_to_buffer(&mut app, 100, 24);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    for (column, row) in [
+        (close.area.x - 1, close.area.y),
+        (close.area.right(), close.area.y),
+        (close.area.x, close.area.y - 1),
+    ] {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
+        assert!(app.dismissed_warnings.is_empty());
+    }
+    app.git_warning = Some("Git new".to_owned());
+    app.backlog_warning = Some("Backlog new".to_owned());
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(text.contains("Git new"), "{text}");
+    assert!(text.contains("Backlog new"), "{text}");
+    assert!(app.dismissed_warnings.is_empty());
+}
+
+#[test]
+fn warnings_panel_close_preserves_focus_draft_shortcuts_and_status_warnings() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_panel_warnings(&mut app);
+    app.git_warning = Some("Git unavailable".to_owned());
+    app.open_core_tab(MainView::Dashboard);
+    render_to_text(&mut app, 120, 28);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dismissed_warnings.is_empty());
+    assert!(render_to_text(&mut app, 120, 28).contains("Git unavailable"));
+
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.prompt = "keep this draft".to_owned();
+    let active_pane = app.active_pane_id;
+    let active_tab = app.active_tab_id();
+    let _ = render_to_buffer(&mut app, 120, 28);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert_eq!(app.composer.prompt, "keep this draft");
+    assert_eq!(app.active_pane_id, active_pane);
+    assert_eq!(app.active_tab_id(), active_tab);
+    assert_eq!(app.pane_tree.leaf_count(), 1);
+    assert!(
+        app.footer_message()
+            .is_some_and(|(message, _)| message == "Git unavailable")
+    );
+    assert_eq!(app.git_warning.as_deref(), Some("Git unavailable"));
+    assert!(!render_to_text(&mut app, 120, 28).contains("Warnings"));
+}
+
+#[test]
+fn warnings_panel_close_preserves_queue_and_doctor_actions() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.queue_warning = Some("⚠ Queue blocked at a1b2c3d4".to_owned());
+    app.crash_warning = Some("Recent crash reports: 1 in the last 7 days".to_owned());
+    render_to_text(&mut app, 160, 34);
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    let queue = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningOpenQueue)
+    });
+    let doctor = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningOpenDoctor)
+    });
+    assert_ne!(close.area.y, queue.area.y);
+    assert_ne!(close.area.y, doctor.area.y);
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        doctor.area.x,
+        doctor.area.y,
+    ));
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Core(MainView::Doctor))
+    ));
+    assert!(app.crash_warning.is_some());
+    assert!(app.dismissed_warnings.is_empty());
+
+    app.open_core_tab(MainView::Dashboard);
+    render_to_text(&mut app, 160, 34);
+    let queue = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningOpenQueue)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        queue.area.x,
+        queue.area.y,
+    ));
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Core(MainView::Queue))
+    ));
+    assert!(app.queue_warning.is_some());
+    assert!(app.dismissed_warnings.is_empty());
+}
+
+#[test]
+fn warnings_panel_close_renders_without_io_cold_and_warm() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_panel_warnings(&mut app);
+    app.queue_warning = Some("Queue blocked at a1b2c3d4".to_owned());
+    app.git_warning = Some("Git unavailable".to_owned());
+    app.config_warning = Some("Config unavailable".to_owned());
+    app.backlog_warning = Some("Backlog unavailable".to_owned());
+    app.crash_warning = Some("Recent crash reports".to_owned());
+    app.worktree_warning = Some("Worktree unavailable".to_owned());
+
+    let guard = super::guarded_fs::forbid_io();
+    let cold = render_to_buffer(&mut app, 140, 34);
+    let cold_text = buffer_to_text(&cold);
+    assert!(cold_text.contains("Warnings (4 of 6)"), "{cold_text}");
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    assert_eq!(buffer_area_text(&cold, close.area), "[ Close ]");
+
+    let warm = render_to_buffer(&mut app, 140, 34);
+    let warm_text = buffer_to_text(&warm);
+    assert!(warm_text.contains("Warnings (4 of 6)"), "{warm_text}");
+    let close = main_hit(&app, |kind| {
+        matches!(kind, MainContentHitKind::WarningClose)
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.area.x,
+        close.area.y,
+    ));
+    let dismissed = render_to_buffer(&mut app, 140, 34);
+    let dismissed_text = buffer_to_text(&dismissed);
+    assert!(!dismissed_text.contains("Warnings ("), "{dismissed_text}");
+    assert!(dismissed_text.contains("Recent crash reports"));
+    assert!(dismissed_text.contains("Worktree unavailable"));
+    drop(guard);
+}
+
 #[test]
 fn dashboard_without_queue_warning_hides_open_queue_button() {
     let (_temp, root) = temp_root();

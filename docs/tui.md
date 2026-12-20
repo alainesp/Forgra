@@ -159,6 +159,12 @@ Each open tab remembers expansion separately for each artifact. Reopening starts
 
 Crash reports are redacted Markdown under `.forgra/crashes/`; process logs are under `.forgra/logs/`. Reports from the last seven days produce a non-blocking startup warning and appear in Doctor with explicit deletion actions. Ordinary startup, task cleanup, and owner replacement do not hide or delete them.
 
+### Warnings panel
+
+The shared Warnings panel appears above Dashboard, Archived Tasks, Charts, Queue, Doctor and Settings. Its border shows a clickable **Close** button (`[x]` in narrow panes) when it fits without overlapping the title or borders. Up to four warning rows fit; when more exist, the title shows the visible and total counts such as `Warnings (4 of 6)` when space permits.
+
+Clicking **Close** immediately dismisses all currently visible warning rows for the rest of the TUI session. Hidden warnings move up in their existing order, and the panel disappears and returns its space when no undismissed warnings remain. The same dismissal applies across all six views and split panes, even when warning order differs. Keeping an unchanged warning does not restore it, but a warning that clears and later returns, or whose message changes, is shown again. Restarting Forgra clears all dismissals. Closing warnings is display-only: it preserves focus, pane selection, composer drafts, keyboard shortcuts, underlying diagnostics, status bar warnings, Queue and Doctor actions, crash reports, passive-mode restrictions and the separate Dashboard notification banner.
+
 ### Disk-free repainting and typing
 
 TUI repainting and ordinary typing must never perform synchronous filesystem or disk I/O on the UI thread. Render exclusively from in-memory state. Both paths may enqueue nonblocking background work and must never wait for disk-backed results.

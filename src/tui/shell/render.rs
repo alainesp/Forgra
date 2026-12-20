@@ -1,13 +1,43 @@
 use super::*;
 
 const OPEN_DOCTOR_BUTTON: &str = "[ Open Doctor ]";
+const WARNING_CLOSE_BUTTON: &str = "[ Close ]";
+const WARNING_CLOSE_COMPACT_BUTTON: &str = "[x]";
 const DOCTOR_CRASH_DELETE_BUTTON: &str = "[ Delete ]";
 const FOOTER_IDLE_RECLAIMABLE_BYTES_THRESHOLD: u64 = 50 * 1024 * 1024 * 1024;
 
-enum PanelWarning<'a> {
-    Plain(&'a str),
-    Queue(&'a str),
-    Crash(&'a str),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelWarningKind {
+    Plain,
+    Queue,
+    Crash,
+}
+
+struct PanelWarning<'a> {
+    source: WarningSource,
+    message: &'a str,
+    kind: PanelWarningKind,
+}
+
+impl PanelWarning<'_> {
+    fn identity(&self) -> WarningIdentity {
+        WarningIdentity {
+            source: self.source,
+            message: self.message.to_owned(),
+        }
+    }
+}
+
+fn panel_warning<'a>(
+    source: WarningSource,
+    message: Option<&'a str>,
+    kind: PanelWarningKind,
+) -> Option<PanelWarning<'a>> {
+    message.map(|message| PanelWarning {
+        source,
+        message,
+        kind,
+    })
 }
 
 fn queue_warning_parts(warning: &str) -> (&str, String, &str) {
@@ -1397,6 +1427,15 @@ impl TuiApp {
         view: MainView,
         pane_focused: bool,
     ) {
+        self.layout
+            .warning_close_hits
+            .retain(|hit| hit.pane_id != pane_id || hit.tab_id != tab_id);
+        self.layout.main_content_hits.retain(|hit| {
+            !(matches!(hit.kind, MainContentHitKind::WarningClose)
+                && hit.pane_id == pane_id
+                && hit.tab_id == tab_id)
+        });
+        self.reconcile_dismissed_warnings();
         let warnings = self.warning_messages(view);
         let warning_height = if warnings.is_empty() {
             0
@@ -1409,55 +1448,127 @@ impl TuiApp {
             .split(area);
 
         if !warnings.is_empty() {
-            let inner = inner_panel_rect(chunks[0]);
+            let panel_area = chunks[0];
+            let inner = inner_panel_rect(panel_area);
+            let visible_count = warnings.len().min(usize::from(inner.height));
+            let remaining = warnings.len().saturating_sub(visible_count);
+            let title = (remaining > 0)
+                .then(|| format!("Warnings ({visible_count} of {})", warnings.len()))
+                .filter(|title| display_width(title) + 2 <= usize::from(panel_area.width))
+                .unwrap_or_else(|| "Warnings".to_owned());
+            let title_width = display_width(title.as_str());
+            let close_label = if panel_area.height >= 2 {
+                if title_width + 2 + display_width(WARNING_CLOSE_BUTTON)
+                    <= usize::from(panel_area.width)
+                {
+                    Some(WARNING_CLOSE_BUTTON)
+                } else if title_width + 2 + display_width(WARNING_CLOSE_COMPACT_BUTTON)
+                    <= usize::from(panel_area.width)
+                {
+                    Some(WARNING_CLOSE_COMPACT_BUTTON)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut block = panel_block(title, self.palette);
+            let close_area = if let Some(label) = close_label {
+                let width = display_width(label) as u16;
+                let area = Rect::new(
+                    panel_area.right().saturating_sub(1).saturating_sub(width),
+                    panel_area.y,
+                    width,
+                    1,
+                );
+                block = block.title_top(
+                    Line::from(Span::styled(
+                        label,
+                        Style::default().fg(self.palette.accent),
+                    ))
+                    .right_aligned(),
+                );
+                Some(area)
+            } else {
+                None
+            };
             let mut lines = Vec::with_capacity(warnings.len());
             let mut hits = Vec::new();
+            let mut visible_warnings = Vec::with_capacity(visible_count);
             for (row, warning) in warnings.into_iter().enumerate() {
-                let (prefix, button, rest, kind) = match warning {
-                    PanelWarning::Plain(message) => {
-                        lines.push(Line::from(message));
-                        continue;
+                let identity = warning.identity();
+                match warning.kind {
+                    PanelWarningKind::Plain => lines.push(Line::from(warning.message)),
+                    PanelWarningKind::Queue => {
+                        let (prefix, button, rest) = queue_warning_parts(warning.message);
+                        let prefix = Span::raw(prefix);
+                        let button =
+                            Span::raw(button).style(Style::default().fg(self.palette.accent));
+                        let offset = prefix.width();
+                        if row < usize::from(inner.height) && offset < usize::from(inner.width) {
+                            let width = button.width().min(usize::from(inner.width) - offset);
+                            hits.push(MainContentHit {
+                                pane_id,
+                                tab_id,
+                                scope: TaskDetailHitScope::Dashboard,
+                                area: Rect::new(
+                                    inner.x + offset as u16,
+                                    inner.y + row as u16,
+                                    width as u16,
+                                    1,
+                                ),
+                                kind: MainContentHitKind::WarningOpenQueue,
+                            });
+                        }
+                        lines.push(Line::from(vec![prefix, button, Span::raw(rest)]));
                     }
-                    PanelWarning::Queue(message) => {
-                        let (prefix, button, rest) = queue_warning_parts(message);
-                        (
-                            Span::raw(prefix),
-                            Span::raw(button),
-                            rest,
-                            MainContentHitKind::WarningOpenQueue,
-                        )
+                    PanelWarningKind::Crash => {
+                        let prefix = Span::raw(format!("{} ", warning.message));
+                        let button = Span::raw(OPEN_DOCTOR_BUTTON)
+                            .style(Style::default().fg(self.palette.accent));
+                        let offset = prefix.width();
+                        if row < usize::from(inner.height) && offset < usize::from(inner.width) {
+                            let width = button.width().min(usize::from(inner.width) - offset);
+                            hits.push(MainContentHit {
+                                pane_id,
+                                tab_id,
+                                scope: TaskDetailHitScope::Dashboard,
+                                area: Rect::new(
+                                    inner.x + offset as u16,
+                                    inner.y + row as u16,
+                                    width as u16,
+                                    1,
+                                ),
+                                kind: MainContentHitKind::WarningOpenDoctor,
+                            });
+                        }
+                        lines.push(Line::from(vec![prefix, button]));
                     }
-                    PanelWarning::Crash(message) => (
-                        Span::raw(format!("{message} ")),
-                        Span::raw(OPEN_DOCTOR_BUTTON),
-                        "",
-                        MainContentHitKind::WarningOpenDoctor,
-                    ),
-                };
-                let button = button.style(Style::default().fg(self.palette.accent));
-                let offset = prefix.width();
-                if row < usize::from(inner.height) && offset < usize::from(inner.width) {
-                    let width = button.width().min(usize::from(inner.width) - offset);
-                    hits.push(MainContentHit {
-                        pane_id,
-                        tab_id,
-                        scope: TaskDetailHitScope::Dashboard,
-                        area: Rect::new(
-                            inner.x + offset as u16,
-                            inner.y + row as u16,
-                            width as u16,
-                            1,
-                        ),
-                        kind,
-                    });
                 }
-                lines.push(Line::from(vec![prefix, button, Span::raw(rest)]));
+                if row < visible_count {
+                    visible_warnings.push(identity);
+                }
             }
             let paragraph = Paragraph::new(lines)
                 .style(Style::default().fg(self.palette.warning))
-                .block(panel_block("Warnings", self.palette));
-            frame.render_widget(paragraph, chunks[0]);
+                .block(block);
+            frame.render_widget(paragraph, panel_area);
             self.layout.main_content_hits.extend(hits);
+            if let Some(close_area) = close_area {
+                self.layout.main_content_hits.push(MainContentHit {
+                    pane_id,
+                    tab_id,
+                    scope: TaskDetailHitScope::Dashboard,
+                    area: close_area,
+                    kind: MainContentHitKind::WarningClose,
+                });
+                self.layout.warning_close_hits.push(WarningCloseHit {
+                    pane_id,
+                    tab_id,
+                    area: close_area,
+                    warnings: visible_warnings,
+                });
+            }
         }
 
         match view {
@@ -1915,36 +2026,86 @@ impl TuiApp {
     }
 
     fn warning_messages(&self, view: MainView) -> Vec<PanelWarning<'_>> {
-        use PanelWarning::{Crash, Plain, Queue};
+        use PanelWarningKind::{Crash, Plain, Queue};
+        use WarningSource as Source;
 
-        let queue = self.queue_warning.as_deref();
-        let crash = if view == MainView::Doctor {
-            self.crash_warning.as_deref().map(Plain)
+        let queue_kind = if view == MainView::Dashboard {
+            Queue
         } else {
-            self.crash_warning.as_deref().map(Crash)
+            Plain
+        };
+        let crash_kind = if view == MainView::Doctor {
+            Plain
+        } else {
+            Crash
         };
         [
-            queue.filter(|_| view == MainView::Dashboard).map(Queue),
-            self.git_warning.as_deref().map(Plain),
-            self.config_warning.as_deref().map(Plain),
-            self.ui_state_warning.as_deref().map(Plain),
-            self.notifications.warning.as_deref().map(Plain),
-            self.workspace_owner_warning.as_deref().map(Plain),
-            self.model_catalog_warning.as_deref().map(Plain),
-            self.harness_limits_warning.as_deref().map(Plain),
-            self.codex_limits_warning.as_deref().map(Plain),
-            self.task_recovery_warning.as_deref().map(Plain),
-            self.projection_warning.as_deref().map(Plain),
-            self.project_warning.as_deref().map(Plain),
-            self.project_registry_warning.as_deref().map(Plain),
-            queue.filter(|_| view != MainView::Dashboard).map(Plain),
-            self.backlog_warning.as_deref().map(Plain),
-            self.interactive_session_warning.as_deref().map(Plain),
-            crash,
-            self.worktree_warning.as_deref().map(Plain),
+            (view == MainView::Dashboard)
+                .then(|| panel_warning(Source::Queue, self.queue_warning.as_deref(), queue_kind))
+                .flatten(),
+            panel_warning(Source::Git, self.git_warning.as_deref(), Plain),
+            panel_warning(Source::Config, self.config_warning.as_deref(), Plain),
+            panel_warning(Source::UiState, self.ui_state_warning.as_deref(), Plain),
+            panel_warning(
+                Source::Notifications,
+                self.notifications.warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(
+                Source::WorkspaceOwner,
+                self.workspace_owner_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(
+                Source::ModelCatalog,
+                self.model_catalog_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(
+                Source::HarnessLimits,
+                self.harness_limits_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(
+                Source::CodexLimits,
+                self.codex_limits_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(
+                Source::TaskRecovery,
+                self.task_recovery_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(
+                Source::Projection,
+                self.projection_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(Source::Project, self.project_warning.as_deref(), Plain),
+            panel_warning(
+                Source::ProjectRegistry,
+                self.project_registry_warning.as_deref(),
+                Plain,
+            ),
+            (view != MainView::Dashboard)
+                .then(|| panel_warning(Source::Queue, self.queue_warning.as_deref(), Plain))
+                .flatten(),
+            panel_warning(Source::Backlog, self.backlog_warning.as_deref(), Plain),
+            panel_warning(
+                Source::InteractiveSession,
+                self.interactive_session_warning.as_deref(),
+                Plain,
+            ),
+            panel_warning(Source::Crash, self.crash_warning.as_deref(), crash_kind),
+            panel_warning(Source::Worktree, self.worktree_warning.as_deref(), Plain),
         ]
         .into_iter()
         .flatten()
+        .filter(|warning| {
+            self.dismissed_warnings
+                .get(&warning.source)
+                .is_none_or(|dismissed| dismissed != warning.message)
+        })
         .collect()
     }
 

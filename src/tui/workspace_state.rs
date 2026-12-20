@@ -479,6 +479,7 @@ impl TuiApp {
                 WriteAck::Limits(Ok(())) => {}
             }
         }
+        self.reconcile_dismissed_warnings();
     }
 
     pub(super) fn flush_workspace_writer(&mut self) -> Result<()> {

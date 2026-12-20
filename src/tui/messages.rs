@@ -504,6 +504,7 @@ impl TuiApp {
             }
             TuiMessage::Onboarding(message) => self.handle_onboarding_message(message),
         }
+        self.reconcile_dismissed_warnings();
     }
 
     fn handle_task_message(

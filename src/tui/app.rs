@@ -30,6 +30,7 @@ pub struct TuiApp {
     pub(super) state_dir: Utf8PathBuf,
     pub(super) git_dir: Option<Utf8PathBuf>,
     pub(super) git_warning: Option<String>,
+    pub(super) dismissed_warnings: BTreeMap<WarningSource, String>,
     pub(super) config_warning: Option<String>,
     pub(super) defaults_path: Option<std::path::PathBuf>,
     pub(super) tui_config_present: bool,
@@ -510,6 +511,7 @@ impl TuiApp {
             workflow_target_settings_cache,
             git_dir,
             git_warning,
+            dismissed_warnings: BTreeMap::new(),
             config_warning,
             defaults_path,
             tui_config_present,
@@ -782,6 +784,50 @@ impl TuiApp {
 
     pub(super) fn git_base_dir(&self) -> &Utf8Path {
         self.git_dir.as_deref().unwrap_or(self.base_dir.as_path())
+    }
+
+    fn warning_source_message(&self, source: WarningSource) -> Option<&str> {
+        match source {
+            WarningSource::Queue => self.queue_warning.as_deref(),
+            WarningSource::Git => self.git_warning.as_deref(),
+            WarningSource::Config => self.config_warning.as_deref(),
+            WarningSource::UiState => self.ui_state_warning.as_deref(),
+            WarningSource::Notifications => self.notifications.warning.as_deref(),
+            WarningSource::WorkspaceOwner => self.workspace_owner_warning.as_deref(),
+            WarningSource::ModelCatalog => self.model_catalog_warning.as_deref(),
+            WarningSource::HarnessLimits => self.harness_limits_warning.as_deref(),
+            WarningSource::CodexLimits => self.codex_limits_warning.as_deref(),
+            WarningSource::TaskRecovery => self.task_recovery_warning.as_deref(),
+            WarningSource::Projection => self.projection_warning.as_deref(),
+            WarningSource::Project => self.project_warning.as_deref(),
+            WarningSource::ProjectRegistry => self.project_registry_warning.as_deref(),
+            WarningSource::Backlog => self.backlog_warning.as_deref(),
+            WarningSource::InteractiveSession => self.interactive_session_warning.as_deref(),
+            WarningSource::Crash => self.crash_warning.as_deref(),
+            WarningSource::Worktree => self.worktree_warning.as_deref(),
+        }
+    }
+
+    pub(in crate::tui) fn reconcile_dismissed_warnings(&mut self) {
+        let stale: Vec<_> = self
+            .dismissed_warnings
+            .iter()
+            .filter_map(|(&source, message)| {
+                (self.warning_source_message(source) != Some(message.as_str())).then_some(source)
+            })
+            .collect();
+        for source in stale {
+            self.dismissed_warnings.remove(&source);
+        }
+    }
+
+    pub(in crate::tui) fn dismiss_warnings(&mut self, warnings: &[WarningIdentity]) {
+        for warning in warnings {
+            if self.warning_source_message(warning.source) == Some(warning.message.as_str()) {
+                self.dismissed_warnings
+                    .insert(warning.source, warning.message.clone());
+            }
+        }
     }
 
     pub(super) fn update_crash_contexts(&self) {

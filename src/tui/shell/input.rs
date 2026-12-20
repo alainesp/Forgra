@@ -1516,6 +1516,10 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if point_in_area(self.layout.main_content, column, row) {
+            if let Some(hit) = self.warning_close_hit_at(column, row) {
+                self.dismiss_warnings(&hit.warnings);
+                return Ok(false);
+            }
             if let Some(hit) = self.git_diff_control_hit_at(column, row) {
                 self.activate_tab_by_id(hit.tab_id);
                 if hit.enabled {
@@ -1937,6 +1941,15 @@ impl TuiApp {
             .cloned()
     }
 
+    fn warning_close_hit_at(&self, column: u16, row: u16) -> Option<WarningCloseHit> {
+        self.layout
+            .warning_close_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .cloned()
+    }
+
     fn prompt_hit_at(&self, column: u16, row: u16) -> Option<PromptHit> {
         self.layout
             .prompt_hits
@@ -2207,6 +2220,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         _log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if matches!(hit.kind, MainContentHitKind::WarningClose) {
+            return Ok(());
+        }
         self.activate_tab_by_id(hit.tab_id);
         let double_click = self.record_click(ClickTarget::MainContent {
             pane_id: hit.pane_id,
@@ -2217,6 +2233,7 @@ impl TuiApp {
             MainContentHitKind::WarningOpenQueue => {
                 self.open_queue_tab_for_first_blocker();
             }
+            MainContentHitKind::WarningClose => {}
             MainContentHitKind::WarningOpenDoctor => {
                 self.open_core_tab(MainView::Doctor);
             }

@@ -154,10 +154,46 @@ pub(in crate::tui) struct RowHit {
     pub(in crate::tui) y: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(in crate::tui) enum WarningSource {
+    Queue,
+    Git,
+    Config,
+    UiState,
+    Notifications,
+    WorkspaceOwner,
+    ModelCatalog,
+    HarnessLimits,
+    CodexLimits,
+    TaskRecovery,
+    Projection,
+    Project,
+    ProjectRegistry,
+    Backlog,
+    InteractiveSession,
+    Crash,
+    Worktree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct WarningIdentity {
+    pub(in crate::tui) source: WarningSource,
+    pub(in crate::tui) message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct WarningCloseHit {
+    pub(in crate::tui) pane_id: u64,
+    pub(in crate::tui) tab_id: u64,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) warnings: Vec<WarningIdentity>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum MainContentHitKind {
     WarningOpenQueue,
     WarningOpenDoctor,
+    WarningClose,
     QueueItem(usize),
     QueueAction(QueueAction),
     DashboardCard(TaskCardSelection),
@@ -904,6 +940,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) role_panels: Vec<Rect>,
     pub(in crate::tui) preference_panels: Vec<Rect>,
     pub(in crate::tui) main_content_hits: Vec<MainContentHit>,
+    pub(in crate::tui) warning_close_hits: Vec<WarningCloseHit>,
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,
     pub(in crate::tui) popover_hits: Vec<PopoverHit>,

@@ -161,7 +161,7 @@ fn profile_label(s: &ModelSelection) -> &'static str {
     }
     if let Some(tier) = s.role.and_then(crate::harness_config::role_difficulty) {
         return match (tier, s.difficulty) {
-            (crate::artifacts::Difficulty::XHigh, None) => "XHigh fallback",
+            (crate::artifacts::Difficulty::XHigh, None) => "xHigh fallback",
             (crate::artifacts::Difficulty::High, None) => "High fallback",
             _ => tier.name(),
         };

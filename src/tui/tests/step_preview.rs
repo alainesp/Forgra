@@ -14,7 +14,7 @@ fn xhigh_classification(score: u8) -> PlanClassification {
     let (implementation_complexity, verification_difficulty) = match score {
         9 => (1, 2),
         10 => (2, 2),
-        _ => panic!("expected an XHigh score"),
+        _ => panic!("expected an xHigh score"),
     };
     crate::artifacts::Assessment::parse(&serde_json::json!({
         "difficulty": score,
@@ -131,7 +131,7 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                 };
                 let label = if rating == Difficulty::XHigh {
                     format!(
-                        "{arrow} Difficulty: 9/10 {} XHigh",
+                        "{arrow} Difficulty: 9/10 {} xHigh",
                         if archived { "-" } else { "·" }
                     )
                 } else {
@@ -157,7 +157,7 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                         let value = i >= "▸ Difficulty: ".chars().count();
                         let is_x = rating == Difficulty::XHigh
                             && value
-                            && i == label.chars().count() - "XHigh".len();
+                            && i == label.chars().count() - "xHigh".len();
                         assert_eq!(cell.symbol(), ch.to_string());
                         assert_eq!(
                             cell.fg,
@@ -277,10 +277,10 @@ fn xhigh_difficulty_highlights_x_across_surfaces_themes_and_overrides_without_io
             app.palette = palette;
             app.recent_tasks = vec![run];
             let separator = if archived { "-" } else { "·" };
-            let expected_title = format!("Difficulty: {score}/10 {separator} XHigh");
+            let expected_title = format!("Difficulty: {score}/10 {separator} xHigh");
             let io_guard = crate::tui::guarded_fs::forbid_io();
             let assert_value_cell = |cell: &Cell, ch: char| {
-                let is_x = ch == 'X';
+                let is_x = ch == 'x';
                 assert_eq!(
                     cell.fg,
                     if is_x { palette.accent } else { palette.error },
@@ -356,11 +356,11 @@ fn xhigh_difficulty_highlights_x_across_surfaces_themes_and_overrides_without_io
             click_step(&mut app, scope, card);
             let _guard = crate::tui::guarded_fs::forbid_io();
             let collapsed = format!(
-                "{} Difficulty: {score}/10 {separator} XHigh",
+                "{} Difficulty: {score}/10 {separator} xHigh",
                 if archived { ">" } else { "▸" }
             );
             let expanded_label = format!(
-                "{} Difficulty: {score}/10 {separator} XHigh",
+                "{} Difficulty: {score}/10 {separator} xHigh",
                 if archived { "v" } else { "▾" }
             );
             for expanded in [false, true] {

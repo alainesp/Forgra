@@ -521,7 +521,7 @@ impl Body {
         }
         self.wrap(2, match w.model_preset {
             ModelPreset::Quality => "Prioritize correctness with more reasoning for difficult work. Uses more quota.",
-            ModelPreset::Balance => "Save time and quota. Keep top models for planning, conflicts and XHigh work.",
+            ModelPreset::Balance => "Save time and quota. Keep top models for planning, conflicts and xHigh work.",
         }, p.muted_style());
         if w.primary_harness.is_some() {
             self.warning("Applying onboarding resets model and effort for 12 roles. Customized Explain settings stay unchanged.");

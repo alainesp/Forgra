@@ -151,16 +151,16 @@ ACP appends a textual JSON contract and tolerates harmless echoed schema metadat
 
 A locally invalid classifier response (missing or non-JSON output, invalid shape or fields, wrong sentence count, or an unexpected returned tool use or question) gets one bounded repair attempt inside the active classification operation. The repair reuses the frozen `callsite.task.invalid_json_retry` template with a classifier-specific instruction, the same isolated read-only request profile, and a bounded redacted rejected-output block. Provider failures, timeouts, rate limits, cancellation and worktree safeguards do not trigger repair. A successful repair leaves no Plan warning. If the repair also fails validation or the repair request fails or times out, classification becomes skipped and the Plan warning states the fixed validation causes; the shared transcript records each attempt’s cause, bounded redacted rejected output and the final result or failure. Repair state is not durable across process interruption; an interrupted `Submitted` classification still becomes skipped with the applicable automatic fallback. Existing skipped, scored or classified task records are not reclassified or migrated.
 
-By default Implement and Review independently select profiles from the accepted Plan attempt. Each revision has its own assessment. Missing or invalid results leave the score absent. The frozen version 2 snapshot determines the contract and fallback. Numeric tasks use XHigh when classification is unavailable. Tasks with the original `workflow.plan_implement_review.difficulty` template retain the three categorical tiers and High fallback. Tasks with neither template skip classification and use High. Historical tasks exclude XHigh from automatic preflight checks. Retired project overrides remain visible as orphaned entries.
+By default Implement and Review independently select profiles from the accepted Plan attempt. Each revision has its own assessment. Missing or invalid results leave the score absent. The frozen version 2 snapshot determines the contract and fallback. Numeric tasks use xHigh when classification is unavailable. Tasks with the original `workflow.plan_implement_review.difficulty` template retain the three categorical tiers and High fallback. Tasks with neither template skip classification and use High. Historical tasks exclude xHigh from automatic preflight checks. Retired project overrides remain visible as orphaned entries.
 
 | Plan rating | Implement role | Codex default | Review role | Codex default |
 | --- | --- | --- | --- | --- |
-| XHigh (9–10) | `implement_xhigh` | Astra 6.3 High | `review_xhigh` | Astra 6.3 High |
+| xHigh (9–10) | `implement_xhigh` | Astra 6.3 High | `review_xhigh` | Astra 6.3 High |
 | High (7–8) | `implement_high` | Astra 6.3 High | `review_high` | Astra 6.3 High |
 | Medium (4–6) | `implement_medium` | Astra 6.3 Medium | `review_medium` | Astra 6.3 High |
 | Low (1–3) | `implement_low` | Sol 6.2 High | `review_low` | Astra 6.3 High |
 
-Difficulty and reasoning effort are independent. Manual steps inherit Implement Medium or Review High. An example `.forgra/config.json` fragment assigns separate XHigh profiles.
+Difficulty and reasoning effort are independent. Manual steps inherit Implement Medium or Review High. An example `.forgra/config.json` fragment assigns separate xHigh profiles.
 
 ```json
 {

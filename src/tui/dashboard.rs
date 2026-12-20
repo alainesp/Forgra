@@ -4196,7 +4196,7 @@ pub(super) fn difficulty_label_spans(
     use crate::artifacts::Difficulty;
     let style = difficulty_style(rating, palette);
     let prefix = if rating == Difficulty::XHigh {
-        label.strip_suffix("XHigh")
+        label.strip_suffix("xHigh")
     } else {
         None
     };
@@ -4207,7 +4207,7 @@ pub(super) fn difficulty_label_spans(
     if !prefix.is_empty() {
         spans.push(Span::styled(prefix.to_owned(), style));
     }
-    spans.push(Span::styled("X".to_owned(), style.fg(palette.accent)));
+    spans.push(Span::styled("x".to_owned(), style.fg(palette.accent)));
     spans.push(Span::styled("High".to_owned(), style));
     spans
 }
@@ -6153,15 +6153,15 @@ mod tests {
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             let x_style = base.fg(palette.accent);
             for (score, ascii, width, expected) in [
-                (Some(9), false, 40, "9/10 · XHigh"),
-                (Some(10), false, 40, "10/10 · XHigh"),
-                (Some(9), true, 40, "9/10 - XHigh"),
-                (Some(10), true, 40, "10/10 - XHigh"),
-                (Some(9), false, 10, "9/10 XHigh"),
-                (Some(10), true, 11, "10/10 XHigh"),
+                (Some(9), false, 40, "9/10 · xHigh"),
+                (Some(10), false, 40, "10/10 · xHigh"),
+                (Some(9), true, 40, "9/10 - xHigh"),
+                (Some(10), true, 40, "10/10 - xHigh"),
+                (Some(9), false, 10, "9/10 xHigh"),
+                (Some(10), true, 11, "10/10 xHigh"),
                 (Some(9), false, 4, "9/10"),
                 (Some(10), false, 5, "10/10"),
-                (None, false, 40, "XHigh"),
+                (None, false, 40, "xHigh"),
             ] {
                 let label = Difficulty::XHigh.compact(score, width, ascii);
                 assert_eq!(label, expected, "{theme}");
@@ -6171,11 +6171,11 @@ mod tests {
                     .map(|span| span.content.as_ref())
                     .collect::<String>();
                 assert_eq!(rendered, expected, "{theme}");
-                if let Some(prefix) = expected.strip_suffix("XHigh") {
+                if let Some(prefix) = expected.strip_suffix("xHigh") {
                     let expected_spans = if prefix.is_empty() {
-                        vec![("X", x_style), ("High", base)]
+                        vec![("x", x_style), ("High", base)]
                     } else {
-                        vec![(prefix, base), ("X", x_style), ("High", base)]
+                        vec![(prefix, base), ("x", x_style), ("High", base)]
                     };
                     assert_eq!(spans.len(), expected_spans.len(), "{theme} {expected}");
                     for (span, (content, style)) in spans.iter().zip(expected_spans) {
@@ -6274,7 +6274,7 @@ mod tests {
                         if index < prefix_width {
                             assert_eq!(style, palette.text_style());
                         } else {
-                            let is_x = ch == 'X';
+                            let is_x = ch == 'x';
                             assert_eq!(style, if is_x { x_style } else { base });
                         }
                     }

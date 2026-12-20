@@ -36011,7 +36011,7 @@ fn onboarding_plan_difficulty_profiles_render_aligned_read_only_table_without_io
             .unwrap_or_else(|| panic!("{lines:#?}"));
         let expected = [
             "  Difficulty     Implement        Review",
-            "  XHigh  (9-10)  Neon   / XHigh   Neon   / XHigh",
+            "  xHigh  (9-10)  Neon   / XHigh   Neon   / XHigh",
             "  High   (7-8)   Neon   / High    Neon   / High",
             "  Medium (4-6)   Neon   / Medium  Neon   / Medium",
             "  Low    (1-3)   Helium / Medium  Helium / Medium",
@@ -36046,7 +36046,7 @@ fn onboarding_plan_difficulty_profiles_align_ranges_across_inline_wrapped_and_st
     )));
     let _guard = super::guarded_fs::forbid_io();
     let tiers = [
-        ("XHigh", "(9-10)"),
+        ("xHigh", "(9-10)"),
         ("High", "(7-8)"),
         ("Medium", "(4-6)"),
         ("Low", "(1-3)"),
@@ -36103,7 +36103,7 @@ fn onboarding_plan_difficulty_profiles_switch_all_ranges_at_difficulty_width_bou
     )));
     let _guard = super::guarded_fs::forbid_io();
     let tiers = [
-        ("XHigh", "(9-10)"),
+        ("xHigh", "(9-10)"),
         ("High", "(7-8)"),
         ("Medium", "(4-6)"),
         ("Low", "(1-3)"),
@@ -36191,7 +36191,7 @@ fn onboarding_plan_difficulty_profiles_follow_primary_and_hide_without_primary_w
 
     let missing = table_text(None);
     assert!(!missing.contains("Plan difficulty profiles"), "{missing}");
-    assert!(!missing.contains("XHigh  (9-10)"), "{missing}");
+    assert!(!missing.contains("xHigh  (9-10)"), "{missing}");
 
     let restored = table_text(Some(HarnessKind::Antigravity));
     assert!(restored.contains("Plan difficulty profiles"), "{restored}");
@@ -36242,7 +36242,7 @@ fn onboarding_plan_difficulty_profiles_wrap_long_models_within_columns_without_i
         let review_col = header.find("Review").unwrap();
         let start = lines
             .iter()
-            .position(|line| line.trim_start().starts_with("XHigh  (9-10)"))
+            .position(|line| line.trim_start().starts_with("xHigh  (9-10)"))
             .unwrap();
         let end = lines[start + 1..]
             .iter()
@@ -36310,7 +36310,7 @@ fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io()
         })
         .unwrap_or_else(|| panic!("{narrow}"));
     assert!(narrow_header.find("Implement").unwrap() < narrow_header.find("Review").unwrap());
-    assert!(narrow.contains("  XHigh  (9-10)"), "{narrow}");
+    assert!(narrow.contains("  xHigh  (9-10)"), "{narrow}");
     assert!(
         !narrow
             .split_once("Plan difficulty profiles")
@@ -36322,7 +36322,7 @@ fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io()
     let narrow_lines = narrow.lines().collect::<Vec<_>>();
     let narrow_xhigh = narrow_lines
         .iter()
-        .position(|line| line.trim_start().starts_with("XHigh  (9-10)"))
+        .position(|line| line.trim_start().starts_with("xHigh  (9-10)"))
         .unwrap();
     let narrow_block = &narrow_lines[narrow_xhigh..narrow_xhigh + 2];
     assert!(
@@ -38871,7 +38871,7 @@ async fn assert_onboarding_ai_requests(
         );
     }
     for (tier, implement, review) in [
-        ("XHigh (9-10)", ImplementXHigh, ReviewXHigh),
+        ("xHigh (9-10)", ImplementXHigh, ReviewXHigh),
         ("High (7-8)", ImplementHigh, ReviewHigh),
         ("Medium (4-6)", ImplementMedium, ReviewMedium),
         ("Low (1-3)", ImplementLow, ReviewLow),
@@ -44303,7 +44303,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(!text.contains("implement_high"), "{text}");
     app.settings.selection = SettingsSelection::Role(5);
     let scrolled = render_to_text(&mut app, 120, 24);
-    assert!(scrolled.contains("XHigh"), "{scrolled}");
+    assert!(scrolled.contains("xHigh"), "{scrolled}");
     app.settings.selection = SettingsSelection::Role(0);
     assert!(text.contains("Harness"));
     assert!(text.contains("Model"));
@@ -57566,7 +57566,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
     assert!(header_fields.contains('\u{2502}'), "{header_fields}");
     let score_x = header_fields.find("Score").unwrap();
     for (offset, difficulty, range) in [
-        (2, "XHigh", "9-10"),
+        (2, "xHigh", "9-10"),
         (3, "High", "7-8"),
         (4, "Medium", "4-6"),
         (5, "Low", "1-3"),
@@ -57723,7 +57723,7 @@ fn difficulty_settings_compact_paired_layout_at_default_terminal_width() {
     assert!(header_fields.contains('\u{2502}'), "{header_fields}");
     let score_x = header_fields.find("Score").unwrap();
     for (offset, difficulty, range) in [
-        (2, "XHigh", "9-10"),
+        (2, "xHigh", "9-10"),
         (3, "High", "7-8"),
         (4, "Medium", "4-6"),
         (5, "Low", "1-3"),
@@ -57785,7 +57785,7 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
     assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
     let score_x = header_fields.find("Score").unwrap();
     for (offset, (difficulty, range)) in [
-        (2, ("XHigh", "9-10")),
+        (2, ("xHigh", "9-10")),
         (3, ("High", "7-8")),
         (4, ("Medium", "4-6")),
         (5, ("Low", "1-3")),
@@ -57849,7 +57849,7 @@ fn difficulty_settings_stacks_below_eighty_usable_columns() {
         }
         let score_x = fields.find("Score").unwrap();
         for (offset, difficulty, range) in [
-            (1, "XHigh", "9-10"),
+            (1, "xHigh", "9-10"),
             (3, "High", "7-8"),
             (5, "Medium", "4-6"),
             (7, "Low", "1-3"),
@@ -58343,7 +58343,7 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
                 }
             }
             for (rank, (difficulty, range)) in [
-                ("XHigh", "9-10"),
+                ("xHigh", "9-10"),
                 ("High", "7-8"),
                 ("Medium", "4-6"),
                 ("Low", "1-3"),
@@ -58371,7 +58371,7 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
                 let score_x = score_x.expect("Score header");
                 assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
                 for (rank, (difficulty, range)) in [
-                    ("XHigh", "9-10"),
+                    ("xHigh", "9-10"),
                     ("High", "7-8"),
                     ("Medium", "4-6"),
                     ("Low", "1-3"),
@@ -58394,7 +58394,7 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
                 }
             } else {
                 assert_eq!(score_x, None, "{header_fields}");
-                for (rank, difficulty) in ["XHigh", "High", "Medium", "Low"].into_iter().enumerate()
+                for (rank, difficulty) in ["xHigh", "High", "Medium", "Low"].into_iter().enumerate()
                 {
                     let implement = row(1 + rank * 2);
                     let review = row(2 + rank * 2);
@@ -83030,8 +83030,8 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
                 !text.contains("Plan difficulty selects one profile."),
                 "{text}"
             );
-            assert!(!text.contains("Missing score uses XHigh."), "{text}");
-            assert!(text.contains("XHigh  (9-10)"), "{text}");
+            assert!(!text.contains("Missing score uses xHigh."), "{text}");
+            assert!(text.contains("xHigh  (9-10)"), "{text}");
             assert!(text.contains("High   (7-8)"), "{text}");
             assert!(text.contains("Medium (4-6)"), "{text}");
             assert!(text.contains("Low    (1-3)"), "{text}");
@@ -83091,7 +83091,7 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
             "{text}"
         );
         assert!(!text.contains("[Close]"), "{text}");
-        assert!(text.contains("XHigh  (9-10)"), "{text}");
+        assert!(text.contains("xHigh  (9-10)"), "{text}");
         assert!(text.contains("Low    (1-3)"), "{text}");
         assert_eq!(
             app.layout.composer_workflow_profiles_dialog.unwrap().height,
@@ -83392,7 +83392,7 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
         assert!(text.contains("opencode-go/glm-5.4"), "{text}");
         assert!(text.contains("glm-5.4"), "{text}");
         for expected in [
-            "XHigh  (9-10)",
+            "xHigh  (9-10)",
             "High   (7-8)",
             "Medium (4-6)",
             "Low    (1-3)",
@@ -83458,7 +83458,7 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
         assert!(text.contains("Provider:"), "{text}");
         assert!(text.contains("Model:"), "{text}");
         assert!(text.contains("Effort:"), "{text}");
-        assert!(text.contains("XHigh (9-10)"), "{text}");
+        assert!(text.contains("xHigh (9-10)"), "{text}");
         assert!(!text.contains('…'), "{text}");
         let inner_text = buffer_area_text(&buffer, inset_rect(dialog, 1, 1));
         let compact: String = inner_text
@@ -83526,7 +83526,7 @@ fn difficulty_profile_dialog_shows_identical_rows_and_centers_on_small_terminal(
         assert_eq!(dialog.height, 7);
         let text = buffer_area_text(&buffer, dialog);
         assert!(text.matches("Sol 6.2").count() >= 4, "{text}");
-        assert!(text.contains("XHigh  (9-10)"), "{text}");
+        assert!(text.contains("xHigh  (9-10)"), "{text}");
         assert!(text.contains("Low    (1-3)"), "{text}");
         assert!(!text.contains("[Close]"), "{text}");
     }
@@ -83627,7 +83627,7 @@ fn difficulty_profile_dialog_adapts_column_gaps_wraps_stacks_and_resizes() {
         assert!(text.contains("Provider:"), "{text}");
         assert!(text.contains("Model:"), "{text}");
         assert!(text.contains("Effort:"), "{text}");
-        assert!(text.contains("XHigh (9-10)"), "{text}");
+        assert!(text.contains("xHigh (9-10)"), "{text}");
         assert!(!text.contains("[Close]"), "{text}");
         assert_eq!(app.composer.prompt, "adaptive draft");
 

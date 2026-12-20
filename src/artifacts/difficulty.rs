@@ -214,7 +214,7 @@ impl Difficulty {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::XHigh => "XHigh",
+            Self::XHigh => "xHigh",
             Self::High => "High",
             Self::Medium => "Medium",
             Self::Low => "Low",

@@ -111,6 +111,15 @@ impl TuiApp {
             self.handle_branch_picker_key(key, app_tx);
             return Ok(false);
         }
+        if self.charts.picker.is_some() {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.handle_charts_key(key);
+            }
+            return Ok(false);
+        }
         if self.project_picker.is_some() {
             self.handle_project_picker_key(key, app_tx);
             return Ok(false);
@@ -502,7 +511,11 @@ impl TuiApp {
     }
 
     fn refresh_key_allowed(&self) -> bool {
-        self.focus_pane != FocusPane::Composer
+        match self.focus_pane {
+            FocusPane::Composer => false,
+            FocusPane::Main => self.active_core_view() != Some(MainView::Charts),
+            FocusPane::Side => true,
+        }
     }
 
     pub(in crate::tui) fn reveal_side_panel(&mut self, panel: SidePanel) {
@@ -1655,6 +1668,10 @@ impl TuiApp {
             self.scroll_harness_limits_overlay_by_rows(delta.saturating_mul(3));
             return;
         }
+        if self.charts.picker.is_some() {
+            self.scroll_charts(delta);
+            return;
+        }
         if self.handle_branch_picker_scroll(delta) {
             return;
         }
@@ -2017,6 +2034,7 @@ impl TuiApp {
                 self.settings.popover = Some(SettingsPopover::Approval { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
+            PopoverHitKind::ChartPickerAction(action) => self.chart_picker_action(action),
             PopoverHitKind::ChartsPickerEntry(index) => {
                 self.toggle_chart_picker_row(index);
             }
@@ -2206,6 +2224,8 @@ impl TuiApp {
                     self.open_dashboard_step_output(selection, step_index);
                 }
             }
+            MainContentHitKind::ChartView(view) => self.switch_chart_view(view),
+            MainContentHitKind::ChartRow(index) => self.select_chart_row(index),
             MainContentHitKind::ChartsFilter(kind) => {
                 self.activate_charts_filter(kind);
             }
@@ -2339,12 +2359,7 @@ impl TuiApp {
                 MainView::ArchivedTasks => {
                     self.move_archived_tasks_selection(delta);
                 }
-                MainView::Charts => {
-                    if self.charts.focus == ChartsFocusRegion::TaskTable {
-                        self.charts.task_scroll =
-                            move_index(self.charts.task_scroll, self.recent_tasks.len(), delta);
-                    }
-                }
+                MainView::Charts => self.scroll_charts(delta),
                 MainView::Queue => {
                     self.move_queue_selection(delta);
                 }

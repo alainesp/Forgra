@@ -249,6 +249,40 @@ fn ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
 }
 
 #[tokio::test]
+async fn charts_waits_for_the_initial_dashboard_snapshot() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.open_core_tab(MainView::Charts);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let generation = app.task_dashboard_projection.begin_refresh().unwrap();
+    assert_eq!(generation, 0);
+    app.service_charts(&tx);
+    assert!(!app.chart_loading);
+    assert!(app.charts.cached_aggregation().is_none());
+
+    let task = dashboard_recent_task(&root, "restored", TaskStatus::Completed);
+    let id = task.metadata.id;
+    app.handle_projection_message(
+        TuiProjectionMessage::TaskDashboard {
+            generation,
+            result: Ok(Box::new(TaskDashboardSnapshot {
+                tasks: vec![task],
+                ..Default::default()
+            })),
+        },
+        None,
+    );
+    app.service_charts(&tx);
+    assert!(app.chart_loading);
+    app.handle_tui_message(rx.recv().await.unwrap());
+    assert_eq!(app.chart_generation, Some(0));
+    assert_eq!(
+        app.charts.cached_aggregation().unwrap().tasks[0].task_id,
+        id
+    );
+}
+
+#[tokio::test]
 async fn charts_worker_only_refreshes_visible_generations() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -36771,8 +36805,8 @@ fn opencode_go_charts_labels_select_and_filter_by_original_id() {
         let _guard = super::guarded_fs::forbid_io();
         for _ in 0..2 {
             let text = render_to_text(&mut app, 110, 40);
-            assert!(text.contains("[x] gpt-6-luna"), "{text}");
-            assert!(text.contains("[x] glm-5.4"), "{text}");
+            assert!(text.contains("[ ] gpt-6-luna"), "{text}");
+            assert!(text.contains("[ ] glm-5.4"), "{text}");
             assert!(!text.contains("opencode-go/"), "{text}");
         }
     }
@@ -36784,7 +36818,7 @@ fn opencode_go_charts_labels_select_and_filter_by_original_id() {
         gpt.area.x,
         gpt.area.y,
     ));
-    app.charts.picker = None;
+    app.chart_picker_action(ChartPickerAction::Apply);
     assert!(render_to_text(&mut app, 110, 40).contains("Model gpt-6-luna"));
     assert!(
         load_tui_state(&root)
@@ -44261,6 +44295,269 @@ fn command_palette_routes_core_views_without_interactive_picker() {
 }
 
 #[test]
+fn charts_cold_and_warm_navigation_filter_editing_and_resizing_are_disk_free() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.open_core_tab(MainView::Charts);
+    let mut task = dashboard_recent_task(
+        &root,
+        "workflow-with-a-very-long-name",
+        TaskStatus::Completed,
+    );
+    task.metadata.steps = (0..30)
+        .map(|i| {
+            dashboard_priced_step(
+                &format!("long-step-name-{i}"),
+                Some(HarnessKind::Codex),
+                "gpt-5.3-codex",
+                StepUsageMetrics {
+                    tokens_read: 20000,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    app.recent_tasks = vec![task];
+    for warm in [false, true] {
+        if warm {
+            app.refresh_chart_cache();
+        }
+        let _guard = super::guarded_fs::forbid_io();
+        for icons in [IconMode::Ascii, IconMode::Unicode] {
+            app.icon_mode = icons;
+            for (width, height) in [(140, 42), (80, 24), (34, 12), (20, 6)] {
+                for view in [
+                    ChartView::Trends,
+                    ChartView::Breakdown,
+                    ChartView::Tasks,
+                    ChartView::Code,
+                ] {
+                    app.switch_chart_view(view);
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    for key in [
+                        KeyCode::Home,
+                        KeyCode::PageDown,
+                        KeyCode::End,
+                        KeyCode::Right,
+                    ] {
+                        app.handle_charts_key(KeyEvent::new(key, KeyModifiers::NONE));
+                        terminal
+                            .draw(|frame| app.render_charts(frame, frame.area(), 0, 0, true))
+                            .unwrap();
+                    }
+                    let text = buffer_to_text(terminal.backend().buffer());
+                    if !warm {
+                        assert!(text.contains("Loading charts"), "{text}")
+                    }
+                    if icons == IconMode::Ascii {
+                        assert!(text.is_ascii(), "{text}")
+                    }
+                    if warm && width >= 80 && view == ChartView::Breakdown {
+                        assert!(text.contains("Codex 5h"), "{text}")
+                    }
+                }
+            }
+            for code in [
+                KeyCode::Char('f'),
+                KeyCode::Tab,
+                KeyCode::Char(' '),
+                KeyCode::Char('r'),
+                KeyCode::Esc,
+            ] {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+                    .unwrap();
+                render_to_buffer(&mut app, 80, 24);
+            }
+        }
+    }
+}
+
+#[test]
+fn charts_compact_views_keep_full_range_totals_reachable() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut first = dashboard_recent_task(&root, "first", TaskStatus::Completed);
+    let mut second = dashboard_recent_task(&root, "second", TaskStatus::Completed);
+    first.metadata.steps = vec![dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::Codex),
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 1_000_000,
+            tokens_written: 250_000,
+            tokens_cached: 500_000,
+            ..Default::default()
+        },
+    )];
+    first.metadata.steps[0].completed_at = Some(OffsetDateTime::now_utc() - time::Duration::DAY);
+    first.metadata.steps[0].accumulated_elapsed_ms = 1000;
+    second.metadata.steps = vec![dashboard_priced_step("tests", None, "", Default::default())];
+    second.metadata.steps[0].accumulated_elapsed_ms = 2000;
+    app.recent_tasks = vec![first, second];
+    app.refresh_chart_cache();
+    let _guard = super::guarded_fs::forbid_io();
+    for (width, height) in [(20, 6), (34, 8), (20, 14)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        for (view, key) in [
+            (ChartView::Trends, KeyCode::Down),
+            (ChartView::Breakdown, KeyCode::Right),
+            (ChartView::Tasks, KeyCode::Right),
+            (ChartView::Code, KeyCode::Down),
+        ] {
+            app.switch_chart_view(view);
+            let mut text = String::new();
+            for _ in 0..24 {
+                terminal
+                    .draw(|frame| app.render_charts(frame, frame.area(), 0, 0, true))
+                    .unwrap();
+                text.push_str(&buffer_to_text(terminal.backend().buffer()));
+                if text.contains("Step time 3s") {
+                    break;
+                }
+                app.handle_charts_key(KeyEvent::new(key, KeyModifiers::NONE));
+            }
+            for label in ["Cost ~$4.46", "Tokens 1.2M", "Tasks 2", "Step time 3s"] {
+                assert!(text.contains(label), "{view:?} {width}x{height} {label}");
+            }
+            if view == ChartView::Trends {
+                assert!(!text.contains('?'), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn charts_empty_history_filtered_results_and_clickable_recovery() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Charts);
+    app.refresh_chart_cache();
+    assert!(render_to_text(&mut app, 120, 36).contains("No workflow history"));
+    let mut run = dashboard_recent_task(&root, "model-activity", TaskStatus::Completed);
+    run.metadata.steps = vec![dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::Codex),
+        "unpriced-model",
+        StepUsageMetrics {
+            tokens_read: 666,
+            ..Default::default()
+        },
+    )];
+    app.recent_tasks = vec![run];
+    app.charts.filters.models.insert("missing-model".into());
+    app.refresh_chart_cache();
+    app.switch_chart_view(ChartView::Breakdown);
+    let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+    for (key, label) in [(KeyCode::Home, "No matching"), (KeyCode::End, "Codex 5h")] {
+        app.handle_charts_key(KeyEvent::new(key, KeyModifiers::NONE));
+        terminal
+            .draw(|frame| app.render_charts(frame, frame.area(), 0, 0, true))
+            .unwrap();
+        let text = buffer_to_text(terminal.backend().buffer());
+        assert!(text.contains(label), "{text}");
+    }
+    app.switch_chart_view(ChartView::Trends);
+    let buffer = render_to_buffer(&mut app, 120, 36);
+    assert!(buffer_to_text(&buffer).contains("No matching activity"));
+    let (x, y) = text_position(&buffer, "[F Filters]").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    for action in [
+        ChartPickerAction::Group(ChartsSetFilterKind::Model),
+        ChartPickerAction::Reset,
+        ChartPickerAction::Apply,
+    ] {
+        render_to_buffer(&mut app, 120, 36);
+        let hit = popover_hit(
+            &app,
+            |kind| matches!(kind,PopoverHitKind::ChartPickerAction(a) if *a==action),
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    }
+    let text = render_to_text(&mut app, 140, 36);
+    assert!(
+        text.contains("Cost ?") && text.contains("666 unpriced tokens"),
+        "{text}"
+    );
+}
+
+#[test]
+fn charts_mouse_drill_down_survives_refresh_and_opens_output() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut run = dashboard_recent_task(&root, "yesterday", TaskStatus::Completed);
+    run.metadata.steps[0].completed_at = Some(OffsetDateTime::now_utc() - time::Duration::DAY);
+    let id = run.metadata.id;
+    app.recent_tasks = vec![
+        run,
+        dashboard_recent_task(&root, "today", TaskStatus::Completed),
+    ];
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    let press =
+        |app: &mut TuiApp, code| app.handle_charts_key(KeyEvent::new(code, KeyModifiers::NONE));
+    render_to_buffer(&mut app, 130, 40);
+    let area = app
+        .layout
+        .main_content_hits
+        .iter()
+        .find(|hit| matches!(hit.kind, MainContentHitKind::ChartRow(5)))
+        .unwrap()
+        .area;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        area.y,
+    ));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, area.x, area.y));
+    assert!(render_to_text(&mut app, 130, 40).contains("so far"));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, area.x, area.y));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.charts.nav.view, ChartView::Tasks);
+    let before = app.charts.clone();
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Char(' '));
+    app.publish_charts(1, Ok(Box::new(before)));
+    assert!(app.charts.picker.is_some());
+    press(&mut app, KeyCode::Esc);
+    let text = render_to_text(&mut app, 130, 40);
+    assert!(
+        text.contains("yesterday") && !text.contains("today"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.charts.nav.view, ChartView::Trends);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(active_tab_kind(&app), Some(MainTabKind::Task(tab)) if tab.task_id==id));
+    app.open_core_tab(MainView::Charts);
+    press(&mut app, KeyCode::Char('3'));
+    let text = render_to_text(&mut app, 130, 40);
+    assert!(
+        text.contains("today") && text.contains("yesterday"),
+        "{text}"
+    );
+    app.publish_charts(2, Err("scan interrupted".into()));
+    let text = render_to_text(&mut app, 130, 40);
+    assert!(
+        text.contains("Refresh failed") && text.contains("yesterday"),
+        "{text}"
+    );
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::guarded_fs::forbid_io();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.chart_generation.is_none());
+}
+
+#[test]
 fn charts_tab_renders_filters_kpis_charts_and_task_table() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
@@ -44293,32 +44590,46 @@ fn charts_tab_renders_filters_kpis_charts_and_task_table() {
     let text = render_to_text(&mut app, 130, 56);
 
     assert!(text.contains("Charts"), "{text}");
-    assert!(text.contains("KPI Totals"), "{text}");
-    assert!(text.contains("Complexity & Quality Metrics"), "{text}");
-    assert!(
-        text.contains("Defect Density: 500.00 / 1K LOC  defects 1"),
-        "{text}"
-    );
-    assert!(text.contains("Code Churn Rate: 60000.00%"), "{text}");
-    assert!(text.contains("Task Cost Histogram"), "{text}");
-    assert!(text.contains("No known cost: 0"), "{text}");
-    assert!(text.contains("$4.00-$5.00"), "{text}");
-    assert!(text.contains("1 tasks"), "{text}");
-    assert!(text.contains("total   ~$4.46"), "{text}");
-    assert!(text.contains("Step Cost / Time"), "{text}");
-    assert!(text.contains("Token Mix By Step"), "{text}");
-    assert!(text.contains("Tasks"), "{text}");
-    assert!(text.contains("chart-work"), "{text}");
-    assert!(text.contains("Source LOC: 2"), "{text}");
-    assert!(text.contains("Cost / 1K LOC"), "{text}");
-    assert!(text.contains("Uncached Read"), "{text}");
-    assert!(!text.contains("Total LOC"), "{text}");
-    assert!(text.contains("1.2K"), "{text}");
-    let cached_index = text.find("Cached").unwrap();
-    let uncached_index = text.find("Uncached Read").unwrap();
-    let written_index = text.find("Written").unwrap();
-    assert!(cached_index < uncached_index, "{text}");
-    assert!(uncached_index < written_index, "{text}");
+    for (view, labels) in [
+        (
+            ChartView::Trends,
+            vec!["[1 Trends]", "Tokens", "1250000 tokens", "so far", "~$4.46"],
+        ),
+        (
+            ChartView::Breakdown,
+            vec![
+                "implement",
+                "Uncached input 500000",
+                "Cache writes",
+                "Cached input 500000",
+                "Output 250000",
+                "Task Cost Histogram",
+                "No known cost: 0",
+                "$4.00-$5.00",
+                "Account-wide",
+            ],
+        ),
+        (
+            ChartView::Tasks,
+            vec!["chart-work", "completed", "1.2K", "~$4.46"],
+        ),
+        (
+            ChartView::Code,
+            vec![
+                "500.00 / 1K LOC  defects 1",
+                "60000.00%",
+                "Project source lines   2",
+                "Per 1K changed lines",
+                "1200",
+            ],
+        ),
+    ] {
+        app.switch_chart_view(view);
+        let text = render_to_text(&mut app, 130, 56);
+        for label in labels {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -44349,12 +44660,13 @@ fn charts_quality_metrics_render_na_rates_when_source_loc_unavailable() {
     app.recent_tasks = vec![run];
     app.refresh_chart_cache();
     app.open_core_tab(MainView::Charts);
+    app.switch_chart_view(ChartView::Code);
 
     let text = render_to_text(&mut app, 130, 56);
 
-    assert!(text.contains("Complexity & Quality Metrics"), "{text}");
-    assert!(text.contains("Defect Density: n/a  defects 1"), "{text}");
-    assert!(text.contains("Code Churn Rate: n/a"), "{text}");
+    assert!(text.contains("Project-wide denominator"), "{text}");
+    assert!(text.contains("Defect density   n/a  defects 1"), "{text}");
+    assert!(text.contains("Code churn       n/a"), "{text}");
 }
 
 #[test]
@@ -44422,6 +44734,7 @@ fn charts_limit_estimates_are_global_dollar_only_kpis() {
     publish_zero_baseline(&mut app, &limits);
     app.refresh_chart_cache();
     app.open_core_tab(MainView::Charts);
+    app.switch_chart_view(ChartView::Breakdown);
     {
         let _guard = super::guarded_fs::forbid_io();
         for _ in 0..2 {
@@ -44458,6 +44771,7 @@ fn charts_limit_estimates_are_global_dollar_only_kpis() {
         .insert("filtered-out".to_owned());
     app.refresh_chart_cache();
     app.open_core_tab(MainView::Charts);
+    app.switch_chart_view(ChartView::Breakdown);
 
     let _guard = super::guarded_fs::forbid_io();
     let buffer = render_to_buffer(&mut app, 150, 56);
@@ -44495,7 +44809,7 @@ fn charts_model_labels_select_and_filter_by_original_id() {
     app.activate_charts_filter(ChartsFilterKind::Model);
     let text = render_to_text(&mut app, 110, 40);
     for label in ["GPT 5.5", "gpt-5.5", "Astra 6.3"] {
-        assert!(text.contains(&format!("[x] {label}")), "{text}");
+        assert!(text.contains(&format!("[ ] {label}")), "{text}");
     }
     assert!(!text.contains("gpt-6.3-astra"));
     let astra = popover_hit(&app, |kind| {
@@ -44506,7 +44820,10 @@ fn charts_model_labels_select_and_filter_by_original_id() {
         astra.area.x,
         astra.area.y,
     ));
-    app.charts.picker = None;
+    let text = render_to_text(&mut app, 110, 40);
+    assert!(text.contains("[x] Astra 6.3"), "{text}");
+    assert!(text.contains("[ ] gpt-5.5"), "{text}");
+    app.chart_picker_action(ChartPickerAction::Apply);
     assert!(render_to_text(&mut app, 110, 40).contains("Model Astra 6.3"));
     assert!(
         load_tui_state(&root)
@@ -44528,7 +44845,7 @@ fn charts_model_labels_select_and_filter_by_original_id() {
     app.activate_charts_filter(ChartsFilterKind::Model);
     app.toggle_chart_picker_row(2);
     app.toggle_chart_picker_row(1);
-    app.charts.picker = None;
+    app.chart_picker_action(ChartPickerAction::Apply);
     assert!(render_to_text(&mut app, 110, 40).contains("Model gpt-5.5"));
     assert_eq!(
         app.charts
@@ -44557,12 +44874,6 @@ fn charts_model_summary_clicks_follow_rendered_filter_widths() {
             ChartsSetFilterKind::Model
         );
     }
-    let (x, y) = text_position(&buffer, "Harness All").unwrap();
-    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x + 10, y));
-    assert_eq!(
-        app.charts.picker.unwrap().filter,
-        ChartsSetFilterKind::Harness
-    );
 }
 
 #[test]
@@ -44597,7 +44908,9 @@ fn charts_model_picker_includes_missing_saved_ids_only_for_collision_detection()
 
     app.handle_charts_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
     let text = render_to_text(&mut app, 110, 40);
-    assert!(text.contains("[x] 5.5"), "{text}");
+    assert!(text.contains("[ ] 5.5"), "{text}");
+    assert_eq!(usage(&app).tokens_read, 0);
+    app.chart_picker_action(ChartPickerAction::Apply);
     assert_eq!(usage(&app).tokens_read, 7);
 }
 
@@ -44626,10 +44939,46 @@ fn charts_model_picker_clicks_follow_keyboard_scrolling() {
     let buffer = render_to_buffer(&mut app, 70, 15);
     let (x, y) = text_position(&buffer, "Astra 7.28").unwrap();
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.chart_picker_action(ChartPickerAction::Apply);
     assert_eq!(
         app.charts.filters.models,
         BTreeSet::from(["gpt-7.28-astra".into()])
     );
+}
+
+#[test]
+fn charts_pickers_keep_keyboard_focus_and_reset_only_the_draft() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.recent_tasks = vec![dashboard_recent_task(&root, "wf", TaskStatus::Completed)];
+    app.charts.filters.workflows.insert("wf".into());
+    app.refresh_chart_cache();
+    app.open_core_tab(MainView::Charts);
+    let press = |app: &mut TuiApp, code, modifiers| {
+        app.handle_key(KeyEvent::new(code, modifiers), &app_tx, &log_tx)
+            .unwrap();
+    };
+    for picker in ['t', 'f'] {
+        press(&mut app, KeyCode::Char(picker), KeyModifiers::NONE);
+        for key in [KeyCode::Tab, KeyCode::BackTab] {
+            press(&mut app, key, KeyModifiers::CONTROL);
+            assert_eq!(app.active_core_view(), Some(MainView::Charts));
+            assert!(app.charts.picker.is_some());
+        }
+        if picker == 'f' {
+            assert!(render_to_text(&mut app, 100, 30).contains("[x] wf"));
+            press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+            assert!(render_to_text(&mut app, 100, 30).contains("[ ] wf"));
+            press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+            assert!(render_to_text(&mut app, 100, 30).contains("[x] wf"));
+            press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.charts.picker.is_none());
+        assert!(app.charts.filters.workflows.contains("wf"));
+    }
+    press(&mut app, KeyCode::Tab, KeyModifiers::CONTROL);
+    assert_ne!(app.active_core_view(), Some(MainView::Charts));
 }
 
 #[test]
@@ -44640,111 +44989,50 @@ fn charts_filters_support_keyboard_mouse_and_persisted_state() {
     app.refresh_chart_cache();
     app.open_core_tab(MainView::Charts);
 
-    app.handle_key(
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    };
+    for key in [
+        KeyCode::Char('t'),
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Char('f'),
+        KeyCode::Char(' '),
+    ] {
+        press(&mut app, key);
+    }
     assert_eq!(app.charts.filters.time, ChartsTimeFilter::Last30d);
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(matches!(
-        app.charts.picker,
-        Some(ChartsPickerState {
-            filter: ChartsSetFilterKind::Workflow,
-            ..
-        })
-    ));
-
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert!(app.charts.filters.workflows.contains("wf-a"));
-
-    app.charts.picker = None;
+    assert!(app.charts.filters.workflows.is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.charts.filters.workflows.is_empty());
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        app.charts.picker.as_ref().unwrap().filter,
+        ChartsSetFilterKind::Status
+    );
     render_to_text(&mut app, 130, 50);
-    let status_hit = app
-        .layout
-        .main_content_hits
-        .iter()
-        .find(|hit| {
-            matches!(
-                hit.kind,
-                MainContentHitKind::ChartsFilter(ChartsFilterKind::Status)
-            )
-        })
-        .unwrap()
-        .clone();
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ChartsPickerEntry(0))
+    });
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
-        status_hit.area.x,
-        status_hit.area.y,
+        hit.area.x,
+        hit.area.y,
     ));
-    assert!(matches!(
-        app.charts.picker,
-        Some(ChartsPickerState {
-            filter: ChartsSetFilterKind::Status,
-            ..
-        })
-    ));
-
-    render_to_text(&mut app, 130, 50);
-    let row_hit = app
-        .layout
-        .popover_hits
-        .iter()
-        .find(|hit| matches!(hit.kind, PopoverHitKind::ChartsPickerEntry(0)))
-        .unwrap()
-        .clone();
-    app.handle_mouse_event(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        row_hit.area.x,
-        row_hit.area.y,
-    ));
-    assert!(app.charts.filters.statuses.contains("completed"));
-
-    let (state, warning) = load_tui_state(&root);
-    assert!(warning.is_none());
-    assert_eq!(state.charts.time, ChartsTimeFilter::Last30d);
-    assert!(state.charts.workflows.contains("wf-a"));
-    assert!(state.charts.statuses.contains("completed"));
-
+    assert!(app.charts.filters.statuses.is_empty());
+    press(&mut app, KeyCode::Enter);
     let restored = test_app(root);
     assert_eq!(restored.charts.filters.time, ChartsTimeFilter::Last30d);
     assert!(restored.charts.filters.workflows.contains("wf-a"));
     assert!(restored.charts.filters.statuses.contains("completed"));
-
-    app.charts.picker = None;
-    app.charts.focus = ChartsFocusRegion::Model;
-    app.handle_key(
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(app.charts.focus, ChartsFocusRegion::CostHistogram);
-    app.handle_key(
-        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(app.charts.focus, ChartsFocusRegion::StepBars);
+    assert_eq!(restored.charts.nav.view, ChartView::Trends);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.charts.nav.view, ChartView::Breakdown);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.charts.nav.view, ChartView::Trends);
 }
 
 #[test]

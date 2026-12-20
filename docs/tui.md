@@ -348,7 +348,7 @@ Press **Ctrl+R** in the chat, use Up or Down to select a message (newest first),
 
 ### Provider quotas
 
-Forgra reads Codex limits through the [app-server account API](https://developers.openai.com/codex/app-server/) every five minutes for configured roles. Charts shows `Limits  Codex 5h collecting data wk collecting data` while both windows are learning. Each window starts with its own reported percentage (including zero), observation and reset times, and known workspace spending. Charts filters have no effect on these measurements. Launch warnings skip windows still collecting data.
+Forgra reads Codex limits through the [app-server account API](https://developers.openai.com/codex/app-server/) every five minutes for configured roles. Charts shows account-wide estimates in Breakdown as `Limits  Codex 5h collecting data wk collecting data` while both windows are learning. Each window starts with its own reported percentage (including zero), observation and reset times, and known workspace spending. Charts filters have no effect on these measurements. Launch warnings skip windows still collecting data.
 
 Once usage has increased by at least two percentage points and spending has increased, Forgra estimates the full [API-equivalent allowance](#api-equivalent-cost-estimates) as `(current spend − baseline spend) × 100 / (current percentage − baseline percentage)`. It uses the entire interval from the baseline. For example, a workspace with $41.13 recorded when the account reports 80% usage has no estimate yet. Another $10 while usage stays at 80% still leaves the window collecting data. At 82%, that $10 over two points implies a $500 allowance and $90 remaining.
 
@@ -714,9 +714,26 @@ Durable worktree and history tabs save `layout_mode`, `collapse_unchanged`, and 
 
 Opening Charts in any pane requests a background refresh. A cold view shows a loading message. Hiding all Charts panes keeps the cache and cancels the scan between files. An in-flight file operation or Git command can finish. A visible scan can publish its cache even if the Dashboard advanced during the scan. The next pass checks the newer snapshot. The next visible refresh compares task metadata, patch and artifact signatures once per task and reuses unchanged LOC entries. Filter changes and Ask replies can arrive during a scan and are reconciled against the latest in-memory state.
 
-Charts includes only workflow tasks. Ask replies count under their owning task and step. Standalone chats stay outside Charts. The default rolling window is seven days by `TaskMetadata.created_at`; available windows are 24h, 7d, 30d, 90d, and all. Workflow and status filters include/exclude entire tasks. Harness and model filters select step contributions inside those tasks, so a task row may remain with zero matching cost/time/tokens. Empty multi-select sets mean All. All filters persist in `.forgra/tui-state.json`.
+### Charts keyboard and mouse
 
-KPI totals include known cost, unknown-price usage, elapsed step time, token mix, changed LOC, cost per 1K changed LOC, project source LOC, unattributed cost, defect density, and code churn. Cached input and cache writes are categories within input; Token Mix splits ordinary input (`U`), written (`W`), and cached input (`C`), while the separate Cache writes KPI exposes write tokens without adding them to chart token totals. Provider limit dollar estimates are account/window scoped and deliberately ignore Charts filters.
+Charts opens on **1 Trends** with the newest period selected. Click a view, press **1** through **4**, or cycle with **Tab** and **Shift+Tab**. Use the wheel, arrows, **Home**, **End**, **Page Up** and **Page Down** to navigate. Click a row to select it. In short panes use **Up/Down** to scroll Trends and **Left/Right** to scroll selected row details.
+
+| View | How to explore it |
+| --- | --- |
+| **1 Trends** | Cost and tokens share a time axis and each starts at zero. Click a bar or use **Left/Right** to inspect the same period on both charts. **Enter** lists its contributing tasks. **Esc** in that list returns to the selected period. |
+| **2 Breakdown** | Select a step to inspect uncached input, cached input, cache writes and output. Scroll below the ranked steps for the task cost histogram, token totals and account-wide Codex allowance estimates. **End** jumps to the allowances, which ignore all filters. |
+| **3 Tasks** | Opening this view directly lists the full filtered range. Tasks rank by descending known cost. **Enter** opens the selected task's output tab. |
+| **4 Code** | Inspect whole-task line counts, filtered costs, project source lines, defect density and churn. |
+
+**T** opens the range picker. Select a range with the arrows and **Enter**, or click a range. **F** opens filters. Use **Tab**, **Shift+Tab**, **Left/Right** or the group buttons to move between workflow, status, harness and model. **Space** or a click toggles a value. **A All** clears the current group and **R Reset** clears all four groups. An empty group matches all values. **Enter** applies the draft and **Esc** discards it. Only the range and applied filters persist in `.forgra/tui-state.json`. Model filters store original identifiers. After a refresh error, the previous snapshot remains visible. Press **R** outside the picker to retry.
+
+### Periods and accounting
+
+The default **7d** and **30d** ranges include today and use local calendar days. **90d** groups the last 90 local dates into Monday-based weeks. **All time** uses calendar months. **24h** covers the trailing 24 elapsed hours, with partial hours at the edges and UTC offsets in the readout to distinguish repeated local hours. Partial periods are marked with `*` or identified in the selection details. Inactive periods stay visible. Narrow panes scroll across periods at the same resolution. A background worker resolves local boundaries and refreshes the time window even when tasks have not changed.
+
+Charts includes workflow tasks only. Each step contributes its cumulative usage once at completion, falling back to its start and then task creation. This includes retries and explanations. Ask replies use their own completion, start or session update time under the owning task. Workflow and status select tasks. Harness and model select contributions within them. A task needs matching activity and counts once in each applicable period and once across the range. The period task list shows only that period's usage and step time.
+
+Tokens equal input plus output. Cached input and cache writes are already part of input. Costs retain estimate markers. A trailing `+` indicates a partial amount, `?` means unknown, and a confirmed zero is `$0.00`. The period readout identifies unpriced tokens. Each matching task contributes its whole patch and defect labels once. Cost per 1K changed lines uses filtered cost from tasks with positive known line counts. Tasks with missing or zero counts contribute to unattributed cost. Defect density counts matching defect tasks per 1K project source lines. Churn divides added, modified and deleted lines by the same project-wide source count.
 
 ### API-equivalent cost estimates
 

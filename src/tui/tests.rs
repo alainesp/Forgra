@@ -57167,18 +57167,21 @@ fn difficulty_settings_groups_and_navigation_without_io() {
     app.open_core_tab(MainView::Settings);
     let _guard = super::guarded_fs::forbid_io();
     let buffer = render_to_buffer(&mut app, 180, 50);
-    let panel = app.layout.role_panels[0];
-    assert_eq!(panel.height, 14);
-    let inner_y = panel.y + 1;
-    let row_text = |offset: usize| {
-        buffer_row_text(
-            &buffer,
-            inner_y + offset as u16,
-            panel.x + 1,
-            panel.width - 2,
-        )
-    };
-    assert!(row_text(0).starts_with("Role"));
+    assert_eq!(app.layout.role_panels.len(), 2);
+    let general_panel = app.layout.role_panels[0];
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(general_panel.height, 8);
+    assert_eq!(difficulty_panel.height, 8);
+    assert_eq!(difficulty_panel.y, general_panel.y + general_panel.height);
+    let general_text =
+        |y: u16| buffer_row_text(&buffer, y, general_panel.x + 1, general_panel.width - 2);
+    let general_title = general_text(general_panel.y);
+    assert!(
+        general_title.contains("Settings · General"),
+        "{general_title}"
+    );
+    let inner_y = general_panel.y + 1;
+    assert!(general_text(inner_y).starts_with("Role"));
     for (offset, label) in [
         (1, "git"),
         (2, "git_conflict_resolution"),
@@ -57186,40 +57189,74 @@ fn difficulty_settings_groups_and_navigation_without_io() {
         (4, "explain"),
         (5, "plan"),
     ] {
-        assert_eq!(row_text(offset).split_whitespace().next(), Some(label));
-        let cell = settings_cell_hit(&app, offset - 1, SettingsColumn::Harness);
-        assert_eq!(cell.area.y, inner_y + offset as u16);
+        assert_eq!(
+            general_text(inner_y + offset).split_whitespace().next(),
+            Some(label)
+        );
+        let cell = settings_cell_hit(&app, usize::from(offset) - 1, SettingsColumn::Harness);
+        assert_eq!(cell.area.y, inner_y + offset);
     }
-    let header_top = row_text(6);
-    assert!(header_top.contains("Plan difficulty"), "{header_top}");
+
+    let difficulty_title = buffer_row_text(
+        &buffer,
+        difficulty_panel.y,
+        difficulty_panel.x + 1,
+        difficulty_panel.width - 2,
+    );
+    assert!(
+        difficulty_title.contains("Plan Difficulty"),
+        "{difficulty_title}"
+    );
+    let difficulty_inner_y = difficulty_panel.y + 1;
+    let difficulty_text = |offset: usize| {
+        buffer_row_text(
+            &buffer,
+            difficulty_inner_y + offset as u16,
+            difficulty_panel.x + 1,
+            difficulty_panel.width - 2,
+        )
+    };
+    let header_top = difficulty_text(0);
+    assert!(!header_top.contains("Plan difficulty"), "{header_top}");
     assert!(header_top.contains("Implement"), "{header_top}");
     assert!(header_top.contains('\u{2502}'), "{header_top}");
     assert!(header_top.contains("Review"), "{header_top}");
-    let header_fields = row_text(7);
-    assert_eq!(
-        header_fields.matches("Harness").count(),
-        2,
-        "{header_fields}"
+    assert!(
+        header_top.find("Implement").unwrap() < header_top.find('\u{2502}').unwrap()
+            && header_top.find('\u{2502}').unwrap() < header_top.find("Review").unwrap()
     );
-    for label in ["Model", "Effort", "Speed", "Approval"] {
+    let header_fields = difficulty_text(1);
+    assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+    assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
+    for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
         assert_eq!(
             header_fields.matches(label).count(),
             2,
             "{label}: {header_fields}"
         );
     }
-    assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
     assert!(header_fields.contains('\u{2502}'), "{header_fields}");
-    for (offset, difficulty) in [(8, "XHigh"), (9, "High"), (10, "Medium"), (11, "Low")] {
-        let row = row_text(offset);
-        assert!(row.starts_with(&format!("{difficulty} (")), "{row}");
+    let score_x = header_fields.find("Score").unwrap();
+    for (offset, difficulty, range) in [
+        (2, "XHigh", "9-10"),
+        (3, "High", "7-8"),
+        (4, "Medium", "4-6"),
+        (5, "Low", "1-3"),
+    ] {
+        let row = difficulty_text(offset);
+        assert!(row.starts_with(difficulty), "{row}");
+        assert_eq!(
+            row.get(score_x..score_x + range.len()),
+            Some(range),
+            "{row}"
+        );
         assert_eq!(row.matches(difficulty).count(), 1, "{row}");
         assert!(app.layout.main_content_hits.iter().any(|hit| {
-            hit.area.y == inner_y + offset as u16
+            hit.area.y == difficulty_inner_y + offset as u16
                 && matches!(hit.kind, MainContentHitKind::SettingsCell { .. })
         }));
     }
-    assert!(render_to_text(&mut app, 120, 50).contains("Plan difficulty"));
+    assert!(render_to_text(&mut app, 120, 50).contains("Plan Difficulty"));
 
     app.settings.selection = SettingsSelection::Role(4);
     app.handle_key(
@@ -57298,10 +57335,10 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
                 .contains("Low"),
             "{text}"
         );
-        assert!(text.contains("Plan difficulty"), "{text}");
+        assert!(text.contains("Plan Difficulty"), "{text}");
         assert!(text.contains("Implement"), "{text}");
         assert!(text.contains("Review"), "{text}");
-        assert!(render_to_text(&mut app, 120, 50).contains("Plan difficulty"));
+        assert!(render_to_text(&mut app, 120, 50).contains("Plan Difficulty"));
     }
 }
 #[test]
@@ -57313,18 +57350,29 @@ fn difficulty_settings_compact_paired_layout_at_default_terminal_width() {
     let cold = render_to_buffer(&mut app, 120, 44);
     let warm = render_to_buffer(&mut app, 120, 44);
     assert_eq!(buffer_to_text(&cold), buffer_to_text(&warm));
-    let panel = app.layout.role_panels[0];
     assert!(app.layout.side_panel.is_some());
+    assert_eq!(app.layout.role_panels.len(), 2);
     assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+    let general_panel = app.layout.role_panels[0];
+    let panel = app.layout.role_panels[1];
+    assert_eq!(general_panel.width - 2, 80);
     assert_eq!(panel.width - 2, 80);
-    assert_eq!(panel.height, 14);
+    assert_eq!(general_panel.height, 8);
+    assert_eq!(panel.height, 8);
+    let general_row = |offset: usize| {
+        buffer_row_text(
+            &cold,
+            general_panel.y + 1 + offset as u16,
+            general_panel.x + 1,
+            general_panel.width - 2,
+        )
+    };
+    assert!(general_row(0).starts_with("Role"));
     let inner_y = panel.y + 1;
     let row = |offset: usize| {
         buffer_row_text(&cold, inner_y + offset as u16, panel.x + 1, panel.width - 2)
     };
-    assert!(row(0).starts_with("Role"));
-    let header_top = row(6);
-    assert!(header_top.contains("Plan difficulty"), "{header_top}");
+    let header_top = row(0);
     assert!(header_top.contains("Implement"), "{header_top}");
     assert!(header_top.contains('\u{2502}'), "{header_top}");
     assert!(header_top.contains("Review"), "{header_top}");
@@ -57332,8 +57380,9 @@ fn difficulty_settings_compact_paired_layout_at_default_terminal_width() {
         header_top.find("Implement").unwrap() < header_top.find('\u{2502}').unwrap()
             && header_top.find('\u{2502}').unwrap() < header_top.find("Review").unwrap()
     );
-    let header_fields = row(7);
+    let header_fields = row(1);
     assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+    assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
     assert_eq!(header_fields.matches("Harn.").count(), 2, "{header_fields}");
     assert_eq!(header_fields.matches("Model").count(), 2, "{header_fields}");
     assert_eq!(
@@ -57344,19 +57393,30 @@ fn difficulty_settings_compact_paired_layout_at_default_terminal_width() {
     assert_eq!(header_fields.matches("Spd").count(), 2, "{header_fields}");
     assert_eq!(header_fields.matches("Appr.").count(), 2, "{header_fields}");
     assert!(header_fields.contains('\u{2502}'), "{header_fields}");
-    for (offset, difficulty) in [(8, "XHigh"), (9, "High"), (10, "Medium"), (11, "Low")] {
+    let score_x = header_fields.find("Score").unwrap();
+    for (offset, difficulty, range) in [
+        (2, "XHigh", "9-10"),
+        (3, "High", "7-8"),
+        (4, "Medium", "4-6"),
+        (5, "Low", "1-3"),
+    ] {
         let line = row(offset);
         assert!(line.starts_with(difficulty), "{line}");
+        assert_eq!(
+            line.get(score_x..score_x + range.len()),
+            Some(range),
+            "{line}"
+        );
         assert_eq!(line.matches(difficulty).count(), 1, "{line}");
         assert_eq!(line.matches("Codex").count(), 2, "{line}");
         assert_eq!(line.matches("Ask").count(), 2, "{line}");
         assert!(line.contains('\u{2502}'), "{line}");
         assert!(
-            !line.contains("("),
-            "compact row should omit ranges: {line}"
+            !line.contains('('),
+            "score ranges must not use parentheses: {line}"
         );
     }
-    assert!(!row(8).contains("Standard"));
+    assert!(!row(2).contains("Standard"));
 }
 
 #[test]
@@ -57373,8 +57433,9 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
         .area
         .width;
     let buffer = render_to_buffer(&mut app, 180, 50);
-    let panel = app.layout.role_panels[0];
+    let panel = app.layout.role_panels[1];
     assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+    assert_eq!(panel.height, 8);
     let inner_y = panel.y + 1;
     let row = |offset: usize| {
         buffer_row_text(
@@ -57384,7 +57445,7 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
             panel.width - 2,
         )
     };
-    let header_fields = row(7);
+    let header_fields = row(1);
     for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
         assert_eq!(
             header_fields.matches(label).count(),
@@ -57393,14 +57454,21 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
         );
     }
     assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
-    for (offset, label) in [
-        (8, "XHigh (9-10)"),
-        (9, "High (7-8)"),
-        (10, "Medium (4-6)"),
-        (11, "Low (1-3)"),
+    assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
+    let score_x = header_fields.find("Score").unwrap();
+    for (offset, (difficulty, range)) in [
+        (2, ("XHigh", "9-10")),
+        (3, ("High", "7-8")),
+        (4, ("Medium", "4-6")),
+        (5, ("Low", "1-3")),
     ] {
         let line = row(offset);
-        assert!(line.starts_with(label), "{line}");
+        assert!(line.starts_with(difficulty), "{line}");
+        assert_eq!(
+            line.get(score_x..score_x + range.len()),
+            Some(range),
+            "{line}"
+        );
     }
     let wide_model_width = settings_cell_hit(&app, implement_high, SettingsColumn::Model)
         .area
@@ -57422,11 +57490,14 @@ fn difficulty_settings_stacks_below_eighty_usable_columns() {
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let buffer = render_to_buffer(&mut app, 119, 44);
-        let panel = app.layout.role_panels[0];
         assert!(app.layout.side_panel.is_some());
+        assert_eq!(app.layout.role_panels.len(), 2);
         assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Stacked);
+        let general_panel = app.layout.role_panels[0];
+        let panel = app.layout.role_panels[1];
+        assert_eq!(general_panel.width - 2, 79);
         assert_eq!(panel.width - 2, 79);
-        assert_eq!(panel.height, 18);
+        assert_eq!(panel.height, 11);
         let inner_y = panel.y + 1;
         let row = |offset: usize| {
             buffer_row_text(
@@ -57436,38 +57507,49 @@ fn difficulty_settings_stacks_below_eighty_usable_columns() {
                 panel.width - 2,
             )
         };
-        assert!(row(0).starts_with("Role"));
-        assert_eq!(row(6).trim(), "Plan difficulty");
-        let fields = row(7);
+        assert_eq!(
+            row(0).trim(),
+            "Tier   Score Role      Harness     Model         Effort Speed     Approval",
+            "{}",
+            row(0)
+        );
+        let fields = row(0);
         for label in [
-            "Tier", "Role", "Harness", "Model", "Effort", "Speed", "Approval",
+            "Tier", "Score", "Role", "Harness", "Model", "Effort", "Speed", "Approval",
         ] {
             assert!(fields.contains(label), "{label}: {fields}");
         }
-        for (offset, label, difficulty) in [
-            (8, "XHigh (9-10)", "XHigh"),
-            (10, "High (7-8)", "High"),
-            (12, "Medium (4-6)", "Medium"),
-            (14, "Low (1-3)", "Low"),
+        let score_x = fields.find("Score").unwrap();
+        for (offset, difficulty, range) in [
+            (1, "XHigh", "9-10"),
+            (3, "High", "7-8"),
+            (5, "Medium", "4-6"),
+            (7, "Low", "1-3"),
         ] {
             let implement = row(offset);
             let review = row(offset + 1);
-            assert!(implement.starts_with(label), "{implement}");
+            assert!(implement.starts_with(difficulty), "{implement}");
+            assert_eq!(
+                implement.get(score_x..score_x + range.len()),
+                Some(range),
+                "{implement}"
+            );
             assert!(implement.contains("Implement"), "{implement}");
             assert!(implement.contains("Codex"), "{implement}");
             assert!(implement.contains("Ask the User"), "{implement}");
             assert!(implement.contains("Standard"), "{implement}");
             assert!(!review.trim_start().starts_with(difficulty), "{review}");
+            assert!(!review.contains(range), "{review}");
             assert!(review.contains("Review"), "{review}");
             assert!(review.contains("Codex"), "{review}");
             assert!(review.contains("Ask the User"), "{review}");
             assert!(review.contains("Standard"), "{review}");
-            assert!(review.contains("Codex"), "{review}");
         }
     }
     render_to_text(&mut app, 120, 44);
     assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
     assert_eq!(app.layout.role_panels[0].width - 2, 80);
+    assert_eq!(app.layout.role_panels[1].width - 2, 80);
 }
 
 #[test]
@@ -57480,7 +57562,7 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
     let mut chosen = None;
     for height in 14..=32 {
         let buffer = render_to_buffer(&mut app, 120, height);
-        let panel = app.layout.role_panels[0];
+        let panel = app.layout.role_panels[1];
         let has_selected = app.layout.main_content_hits.iter().any(|hit| {
             matches!(
                 hit.kind,
@@ -57490,21 +57572,24 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
                 }
             )
         });
-        if (8..=11).contains(&panel.height) && has_selected {
+        if panel.height <= 8 && has_selected {
             chosen = Some((buffer, panel));
             break;
         }
     }
     let (buffer, panel) = chosen.expect("short pane with selected row");
+    let title = buffer_row_text(&buffer, panel.y, panel.x + 1, panel.width - 2);
+    assert!(title.contains("Plan Difficulty"), "{title}");
     let inner_y = panel.y + 1;
     let panel_text = (inner_y..panel.y + panel.height - 1)
         .map(|y| buffer_row_text(&buffer, y, panel.x + 1, panel.width - 2))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(panel_text.contains("Plan difficulty"), "{panel_text}");
     assert!(panel_text.contains("Implement"), "{panel_text}");
     assert!(panel_text.contains("Review"), "{panel_text}");
     assert!(panel_text.contains("Tier"), "{panel_text}");
+    assert!(panel_text.contains("Score"), "{panel_text}");
+    assert!(!panel_text.contains("Plan difficulty"), "{panel_text}");
     let hit = main_hit(&app, |kind| {
         matches!(
             kind,
@@ -57761,8 +57846,9 @@ fn difficulty_settings_mouse_targets_picker_anchor_and_title_expansion() {
     app.settings.selection = SettingsSelection::Role(implement_high);
     app.settings.selected_column = SettingsColumn::Model;
     let text = render_to_text(&mut app, 120, 44);
-    let panel = app.layout.role_panels[0];
+    let panel = app.layout.role_panels[1];
     let title_line = text.lines().nth(panel.y as usize).unwrap();
+    assert!(title_line.contains("Plan Difficulty"), "{title_line}");
     assert!(title_line.contains("Implement"), "{title_line}");
     assert!(title_line.contains("High"), "{title_line}");
     assert!(title_line.contains("Model"), "{title_line}");
@@ -57845,6 +57931,342 @@ fn difficulty_settings_resize_preserves_selection_and_profiles_stay_independent(
         crate::harness_config::profile_for_role_or_default(&saved, HarnessRole::ReviewHigh);
     assert_eq!(saved_review.model.as_deref(), Some("review-custom"));
 }
+#[test]
+fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let implement_high = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::ImplementHigh)
+        .unwrap();
+    let review_high = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::ReviewHigh)
+        .unwrap();
+    let _guard = super::guarded_fs::forbid_io();
+    for target in [54u16, 55, 79, 80, 81, 120] {
+        let mut rendered = None;
+        let mut seen = Vec::new();
+        for terminal_width in 40..=200 {
+            let buffer = render_to_buffer(&mut app, terminal_width, 44);
+            let difficulty_panel = app.layout.role_panels[1];
+            let usable = difficulty_panel.width.saturating_sub(2);
+            if !seen.contains(&usable) {
+                seen.push(usable);
+            }
+            if usable == target {
+                rendered = Some((buffer, difficulty_panel));
+                break;
+            }
+        }
+        let (buffer, panel) =
+            rendered.unwrap_or_else(|| panic!("usable width {target}; seen {seen:?}"));
+        let general_panel = app.layout.role_panels[0];
+        assert!(general_panel.y < panel.y);
+        assert_eq!(general_panel.y + general_panel.height, panel.y);
+        assert_eq!(general_panel.width.saturating_sub(2), target);
+        assert_eq!(panel.width.saturating_sub(2), target);
+        let title = buffer_row_text(&buffer, panel.y, panel.x + 1, panel.width - 2);
+        assert!(title.contains("Plan Difficulty"), "{title}");
+        let inner_y = panel.y + 1;
+        let row = |offset: usize| {
+            buffer_row_text(
+                &buffer,
+                inner_y + offset as u16,
+                panel.x + 1,
+                panel.width - 2,
+            )
+        };
+        if target >= 80 {
+            assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+            assert_eq!(panel.height, 8);
+            let header_top = row(0);
+            assert!(header_top.contains("Implement"), "{header_top}");
+            assert!(header_top.contains('\u{2502}'), "{header_top}");
+            assert!(header_top.contains("Review"), "{header_top}");
+            let header_fields = row(1);
+            assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+            assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
+            let score_x = header_fields.find("Score").unwrap();
+            if target == 80 {
+                assert_eq!(score_x, 7, "{header_fields}");
+                assert!(
+                    header_fields.starts_with("Tier   Score "),
+                    "{header_fields}"
+                );
+                for (role_index, expected_widths) in [
+                    (implement_high, [5u16, 8, 6, 4, 5]),
+                    (review_high, [5u16, 8, 6, 4, 5]),
+                ] {
+                    for (column, expected_width) in [
+                        SettingsColumn::Harness,
+                        SettingsColumn::Model,
+                        SettingsColumn::Effort,
+                        SettingsColumn::Speed,
+                        SettingsColumn::Approval,
+                    ]
+                    .into_iter()
+                    .zip(expected_widths)
+                    {
+                        let hit = settings_cell_hit(&app, role_index, column);
+                        assert_eq!(hit.area.width, expected_width, "{column:?} at {target}");
+                    }
+                }
+            }
+            for (rank, (difficulty, range)) in [
+                ("XHigh", "9-10"),
+                ("High", "7-8"),
+                ("Medium", "4-6"),
+                ("Low", "1-3"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let line = row(2 + rank);
+                assert!(line.starts_with(difficulty), "{line}");
+                assert_eq!(
+                    line.get(score_x..score_x + range.len()),
+                    Some(range),
+                    "width {target}: {line}"
+                );
+                assert!(!line.contains(&format!("({range})")), "{line}");
+            }
+        } else {
+            assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Stacked);
+            assert_eq!(panel.height, 11);
+            let header_fields = row(0);
+            assert!(header_fields.contains("Tier"), "{header_fields}");
+            assert!(header_fields.contains("Role"), "{header_fields}");
+            let score_x = header_fields.find("Score");
+            if target >= 55 {
+                let score_x = score_x.expect("Score header");
+                assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
+                for (rank, (difficulty, range)) in [
+                    ("XHigh", "9-10"),
+                    ("High", "7-8"),
+                    ("Medium", "4-6"),
+                    ("Low", "1-3"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let implement = row(1 + rank * 2);
+                    let review = row(2 + rank * 2);
+                    assert!(implement.starts_with(difficulty), "{implement}");
+                    assert_eq!(
+                        implement.get(score_x..score_x + range.len()),
+                        Some(range),
+                        "width {target}: {implement}"
+                    );
+                    assert!(implement.contains("Implement"), "{implement}");
+                    assert!(!review.contains(difficulty), "{review}");
+                    assert!(!review.contains(range), "{review}");
+                    assert!(review.contains("Review"), "{review}");
+                }
+            } else {
+                assert_eq!(score_x, None, "{header_fields}");
+                for (rank, difficulty) in ["XHigh", "High", "Medium", "Low"].into_iter().enumerate()
+                {
+                    let implement = row(1 + rank * 2);
+                    let review = row(2 + rank * 2);
+                    assert!(implement.starts_with(difficulty), "{implement}");
+                    assert!(implement.contains("Implement"), "{implement}");
+                    for range in ["9-10", "7-8", "4-6", "1-3"] {
+                        assert!(!implement.contains(range), "{implement}");
+                        assert!(!review.contains(range), "{review}");
+                    }
+                    assert!(!review.contains(difficulty), "{review}");
+                    assert!(review.contains("Review"), "{review}");
+                }
+            }
+        }
+    }
+    render_to_text(&mut app, 120, 44);
+    let general_panel = app.layout.role_panels[0];
+    app.settings.selection = SettingsSelection::Role(0);
+    app.settings.selected_column = SettingsColumn::Model;
+    let text = render_to_text(&mut app, 120, 44);
+    let title_line = text.lines().nth(general_panel.y as usize).unwrap();
+    assert!(
+        title_line.contains("Settings · General · git · Model:"),
+        "{title_line}"
+    );
+    assert!(title_line.contains("Sol"), "{title_line}");
+}
+
+#[test]
+fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let _guard = super::guarded_fs::forbid_io();
+    for (selection, selected_role) in [
+        (SettingsSelection::Role(0), Some(0usize)),
+        (SettingsSelection::Role(12), Some(12usize)),
+        (
+            SettingsSelection::Action(SettingsAction::ReviewEffort),
+            None,
+        ),
+    ] {
+        app.settings.selection = selection;
+        for terminal_height in [20u16, 24, 28] {
+            let buffer = render_to_buffer(&mut app, 120, terminal_height);
+            let general_panel = app.layout.role_panels[0];
+            let difficulty_panel = app.layout.role_panels[1];
+            let preference_panel = app.layout.preference_panels[0];
+            assert!(general_panel.height > 0, "{terminal_height}");
+            assert!(difficulty_panel.height > 0, "{terminal_height}");
+            assert!(preference_panel.height > 0, "{terminal_height}");
+            assert_eq!(general_panel.y + general_panel.height, difficulty_panel.y);
+            assert_eq!(
+                difficulty_panel.y + difficulty_panel.height,
+                preference_panel.y
+            );
+            let selected_height =
+                if selected_role.is_some_and(|role| settings_general_role_index(role).is_some()) {
+                    general_panel.height
+                } else if selected_role.is_some() {
+                    difficulty_panel.height
+                } else {
+                    preference_panel.height
+                };
+            let neighbor_max =
+                if selected_role.is_some_and(|role| settings_general_role_index(role).is_some()) {
+                    difficulty_panel.height.max(preference_panel.height)
+                } else if selected_role.is_some() {
+                    general_panel.height.max(preference_panel.height)
+                } else {
+                    general_panel.height.max(difficulty_panel.height)
+                };
+            assert!(
+                selected_height >= neighbor_max,
+                "selected {selected_height} < neighbors {neighbor_max} at {terminal_height}"
+            );
+            for (panel, role_indices) in [
+                (&general_panel, settings_general_role_indices()),
+                (
+                    &difficulty_panel,
+                    settings_roles()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, _)| settings_role_position(index).map(|_| index))
+                        .collect::<Vec<_>>(),
+                ),
+            ] {
+                let has_data = app.layout.main_content_hits.iter().any(|hit| {
+                    hit.area.y > panel.y
+                        && hit.area.y < panel.y + panel.height - 1
+                        && matches!(
+                            hit.kind,
+                            MainContentHitKind::SettingsCell { role_index, .. }
+                                if role_indices.contains(&role_index)
+                        )
+                });
+                assert!(has_data, "neighbor panel missing data at {terminal_height}");
+            }
+            let has_preference = app.layout.main_content_hits.iter().any(|hit| {
+                hit.area.y > preference_panel.y
+                    && hit.area.y < preference_panel.y + preference_panel.height - 1
+                    && matches!(hit.kind, MainContentHitKind::SettingsAction(_))
+            });
+            assert!(
+                has_preference,
+                "preferences missing control at {terminal_height}"
+            );
+            if let Some(role) = selected_role {
+                assert!(app.layout.main_content_hits.iter().any(|hit| {
+                    matches!(
+                        hit.kind,
+                        MainContentHitKind::SettingsCell { role_index, .. } if role_index == role
+                    )
+                }));
+            }
+            let text = buffer_to_text(&buffer);
+            if terminal_height >= 28 || (terminal_height >= 24 && selected_role.is_some()) {
+                assert!(text.contains("Files & Status"), "{terminal_height}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn difficulty_settings_short_terminal_gives_remaining_height_to_files_status() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(0);
+    let _guard = super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 120, 28);
+    let general = app.layout.role_panels[0];
+    let difficulty = app.layout.role_panels[1];
+    let preferences = app.layout.preference_panels[0];
+    assert_eq!(general.height, 8);
+    assert_eq!(difficulty.height, 5);
+    assert_eq!(preferences.height, 4);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Files & Status"), "{text}");
+    assert!(text.contains("Config files"), "{text}");
+
+    render_to_buffer(&mut app, 120, 60);
+    assert_eq!(app.layout.role_panels[1].height, 8);
+    assert_eq!(app.layout.preference_panels[0].height, 12);
+}
+
+#[test]
+fn difficulty_settings_isolated_stacked_review_row_repeats_tier_and_score() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Role(12);
+    app.settings.selected_column = SettingsColumn::Harness;
+    let _guard = super::guarded_fs::forbid_io();
+    let mut found = false;
+    for terminal_height in 12..=36 {
+        let buffer = render_to_buffer(&mut app, 119, terminal_height);
+        assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Stacked);
+        let panel = app.layout.role_panels[1];
+        let inner_y = panel.y + 1;
+        let rows = inner_y..panel.y + panel.height.saturating_sub(1);
+        let Some(review_hit) = app.layout.main_content_hits.iter().find(|hit| {
+            matches!(
+                hit.kind,
+                MainContentHitKind::SettingsCell {
+                    role_index: 12,
+                    column: SettingsColumn::Harness
+                }
+            ) && rows.contains(&hit.area.y)
+        }) else {
+            continue;
+        };
+        let header = buffer_row_text(&buffer, inner_y, panel.x + 1, panel.width - 2);
+        let Some(score_x) = header.find("Score") else {
+            continue;
+        };
+        let implement_low_visible = (inner_y + 1..review_hit.area.y).any(|y| {
+            let line = buffer_row_text(&buffer, y, panel.x + 1, panel.width - 2);
+            line.starts_with("Low") && line.contains("Implement")
+        });
+        if implement_low_visible {
+            continue;
+        }
+        found = true;
+        let review_line = buffer_row_text(&buffer, review_hit.area.y, panel.x + 1, panel.width - 2);
+        assert!(review_line.starts_with("Low"), "{review_line}");
+        assert_eq!(
+            review_line.get(score_x..score_x + 3),
+            Some("1-3"),
+            "{review_line}"
+        );
+        assert!(review_line.contains("Review"), "{review_line}");
+        break;
+    }
+    assert!(
+        found,
+        "expected an isolated Review row in a short stacked panel"
+    );
+}
+
 #[test]
 fn workflow_composer_renders_mermaid_preview_with_compact_labels() {
     let (_temp, root) = temp_root();

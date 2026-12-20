@@ -113,15 +113,6 @@ fn settings_cell_kind(column: SettingsColumn) -> SettingsCellKind {
     }
 }
 
-fn difficulty_tier_text(difficulty: crate::artifacts::Difficulty, width: usize) -> String {
-    let full = format!("{} ({})", difficulty.name(), difficulty.range());
-    if display_width(&full) <= width {
-        full
-    } else {
-        truncate_display_width(difficulty.name(), width)
-    }
-}
-
 fn difficulty_header_label(column: SettingsColumn, width: usize) -> String {
     let label = match column {
         SettingsColumn::Harness => {
@@ -316,21 +307,24 @@ impl TuiApp {
             .collect()
     }
 
-    fn settings_panel_title(
+    fn settings_panel_titles(
         &self,
         layout: &SettingsTableFrame,
         displays: &[SettingsRoleDisplay],
-    ) -> String {
+    ) -> (String, String) {
+        const GENERAL: &str = "Settings · General";
+        const DIFFICULTY: &str = "Plan Difficulty";
+        let defaults = || (GENERAL.to_owned(), DIFFICULTY.to_owned());
         let SettingsSelection::Role(role_index) = self.settings.selection else {
-            return "Settings · General".into();
+            return defaults();
         };
         let Some(cell) = layout.cells.iter().find(|cell| {
             cell.role_index == role_index && cell.column == self.settings.selected_column
         }) else {
-            return "Settings · General".into();
+            return defaults();
         };
         let Some(display) = displays.get(role_index) else {
-            return "Settings · General".into();
+            return defaults();
         };
         let column = self.settings.selected_column;
         let full = display.value(column);
@@ -340,35 +334,39 @@ impl TuiApp {
             settings_column_kind(role_index, column),
         );
         if fitted == full {
-            return "Settings · General".into();
+            return defaults();
         }
         let field = column.label();
-        let Some(info) = settings_roles().get(role_index) else {
-            return "Settings · General".into();
-        };
         if let Some((difficulty, side)) = settings_role_position(role_index) {
-            format!(
-                "Settings · General · {} · {} · {field}: {full}",
-                side.label(),
-                difficulty.name()
+            (
+                GENERAL.to_owned(),
+                format!(
+                    "{DIFFICULTY} · {} · {} · {field}: {full}",
+                    side.label(),
+                    difficulty.name()
+                ),
+            )
+        } else if let Some(info) = settings_roles().get(role_index) {
+            (
+                format!("{GENERAL} · {} · {field}: {full}", info.id),
+                DIFFICULTY.to_owned(),
             )
         } else {
-            format!("Settings · General · {} · {field}: {full}", info.id)
+            defaults()
         }
     }
 
-    fn render_settings_table_lines(
+    fn render_settings_general_lines(
         &self,
         layout: &SettingsTableFrame,
         displays: &[SettingsRoleDisplay],
         pane_focused: bool,
     ) -> Vec<Line<'static>> {
-        let inner = layout.inner;
+        let inner = layout.general_inner;
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let divider_style = self.palette.muted_style();
         let selection_style = self.palette.selection_style();
         let mut lines = Vec::with_capacity(usize::from(inner.height));
-        for row in &layout.rows {
+        for row in &layout.general_rows {
             let mut builder = SettingsLineBuilder::new(inner.width);
             match *row {
                 SettingsTableRow::GeneralHeader => {
@@ -412,13 +410,32 @@ impl TuiApp {
                         }
                     }
                 }
+                _ => {}
+            }
+            lines.push(builder.finish());
+        }
+        lines
+    }
+
+    fn render_settings_difficulty_lines(
+        &self,
+        layout: &SettingsTableFrame,
+        displays: &[SettingsRoleDisplay],
+        pane_focused: bool,
+    ) -> Vec<Line<'static>> {
+        let inner = layout.difficulty_inner;
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let divider_style = self.palette.muted_style();
+        let selection_style = self.palette.selection_style();
+        let mut lines = Vec::with_capacity(usize::from(inner.height));
+        for row in &layout.difficulty_rows {
+            let mut builder = SettingsLineBuilder::new(inner.width);
+            match *row {
                 SettingsTableRow::DifficultyHeaderTop => {
                     let Some(paired) = layout.paired else {
-                        builder.push_text_at(0, "Plan difficulty", bold);
                         lines.push(builder.finish());
                         continue;
                     };
-                    builder.push_text_at(paired.tier.x, "Plan difficulty", bold);
                     let implement_block = side_block_rect(&paired.implement);
                     let implement_width = display_width("Implement") as u16;
                     builder.push_text_at(
@@ -443,6 +460,7 @@ impl TuiApp {
                     SettingsLayoutMode::Paired => {
                         if let Some(paired) = layout.paired {
                             builder.push_cell(paired.tier, "Tier", bold);
+                            builder.push_cell(paired.score, "Score", bold);
                             for index in 0..5 {
                                 let column = SettingsColumn::from_index(index);
                                 let implement_rect = paired.implement[index];
@@ -465,6 +483,9 @@ impl TuiApp {
                     SettingsLayoutMode::Stacked => {
                         if let Some(stacked) = layout.stacked {
                             builder.push_cell(stacked.tier, "Tier", bold);
+                            if stacked.score_visible {
+                                builder.push_cell(stacked.score, "Score", bold);
+                            }
                             builder.push_cell(stacked.role, "Role", bold);
                             for index in 0..5 {
                                 let column = SettingsColumn::from_index(index);
@@ -482,8 +503,8 @@ impl TuiApp {
                     review_index,
                 } => {
                     if let Some(paired) = layout.paired {
-                        let tier = difficulty_tier_text(difficulty, usize::from(paired.tier.width));
-                        builder.push_cell(paired.tier, &tier, Style::default());
+                        builder.push_cell(paired.tier, difficulty.name(), Style::default());
+                        builder.push_cell(paired.score, difficulty.range(), Style::default());
                         for (side_index, role_index) in
                             [implement_index, review_index].into_iter().enumerate()
                         {
@@ -529,18 +550,35 @@ impl TuiApp {
                     show_difficulty,
                 } => {
                     if let Some(stacked) = layout.stacked {
-                        let tier = if show_difficulty {
-                            difficulty_tier_text(difficulty, usize::from(stacked.tier.width))
+                        if show_difficulty {
+                            builder.push_cell(stacked.tier, difficulty.name(), Style::default());
+                            if stacked.score_visible {
+                                builder.push_cell(
+                                    stacked.score,
+                                    difficulty.range(),
+                                    Style::default(),
+                                );
+                            }
                         } else {
-                            String::new()
-                        };
-                        builder.push_cell(stacked.tier, &tier, Style::default());
+                            builder.push_cell(stacked.tier, "", Style::default());
+                            if stacked.score_visible {
+                                builder.push_cell(stacked.score, "", Style::default());
+                            }
+                        }
                         builder.push_cell(stacked.role, side.label(), Style::default());
                         if let Some(display) = displays.get(role_index) {
                             let selected_role = pane_focused
                                 && self.settings.selection == SettingsSelection::Role(role_index);
-                            for index in 0..5 {
-                                let column = SettingsColumn::from_index(index);
+                            for (index, column) in [
+                                SettingsColumn::Harness,
+                                SettingsColumn::Model,
+                                SettingsColumn::Effort,
+                                SettingsColumn::Speed,
+                                SettingsColumn::Approval,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
                                 let rect = stacked.fields[index];
                                 let fitted = fit_settings_cell(
                                     display.value(column),
@@ -562,6 +600,7 @@ impl TuiApp {
                         }
                     }
                 }
+                _ => {}
             }
             lines.push(builder.finish());
         }
@@ -601,46 +640,59 @@ impl TuiApp {
         let footer_fields =
             footer_fields_summary(&self.footer_config.fields, &self.footer_config.right_fields);
         let content = settings_chunks[1];
-        let usable_width = content.width.saturating_sub(2);
-        let layout_mode = settings_layout_mode(usable_width);
-        let table_full_height = settings_table_full_height(layout_mode);
-        // Keep Preferences reachable by mouse while the role table scrolls.
-        let preferences = (PREFERENCES.len() as u16 + 2).min(content.height.saturating_sub(9));
-        let reserved = if self.settings.selection.is_role() {
-            preferences
-        } else {
-            preferences.max(5)
-        };
-        let table_height = table_full_height.min(content.height.saturating_sub(reserved));
-        let action_height = (PREFERENCES.len() as u16 + 2).min(content.height - table_height);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(table_height),
-                Constraint::Length(action_height),
-                Constraint::Length(content.height.saturating_sub(table_height + action_height)),
-            ])
-            .split(content);
+        let layout_mode = settings_layout_mode(content.width.saturating_sub(2));
         self.settings.layout_mode = layout_mode;
         self.settings_sync_selected_side();
         let displays = self.settings_role_displays();
-        let inner = inner_panel_rect(chunks[0]);
         let layout = SettingsTableFrame::compute(
-            inner,
+            content,
             self.settings.selection,
             self.settings.selected_side,
         );
         self.settings.layout_mode = layout.mode;
-        let title = self.settings_panel_title(&layout, &displays);
-        frame.render_widget(
-            focused_panel_block(title, pane_focused, self.palette),
-            chunks[0],
+        let (general_title, difficulty_title) = self.settings_panel_titles(&layout, &displays);
+        let selected_is_general = matches!(
+            self.settings.selection,
+            SettingsSelection::Role(index) if settings_general_role_index(index).is_some()
         );
-        let lines = self.render_settings_table_lines(&layout, &displays, pane_focused);
-        if inner.width > 0 && inner.height > 0 {
-            frame.render_widget(Paragraph::new(lines), inner);
+        let selected_is_difficulty = matches!(
+            self.settings.selection,
+            SettingsSelection::Role(index) if settings_role_position(index).is_some()
+        );
+        let selected_is_preferences = !self.settings.selection.is_role();
+
+        if layout.general_area.width > 0 && layout.general_area.height > 0 {
+            frame.render_widget(
+                focused_panel_block(
+                    general_title,
+                    pane_focused && selected_is_general,
+                    self.palette,
+                ),
+                layout.general_area,
+            );
+            let lines = self.render_settings_general_lines(&layout, &displays, pane_focused);
+            if layout.general_inner.width > 0 && layout.general_inner.height > 0 {
+                frame.render_widget(Paragraph::new(lines), layout.general_inner);
+            }
         }
-        self.layout.role_panels.push(chunks[0]);
+        self.layout.role_panels.push(layout.general_area);
+
+        if layout.difficulty_area.width > 0 && layout.difficulty_area.height > 0 {
+            frame.render_widget(
+                focused_panel_block(
+                    difficulty_title,
+                    pane_focused && selected_is_difficulty,
+                    self.palette,
+                ),
+                layout.difficulty_area,
+            );
+            let lines = self.render_settings_difficulty_lines(&layout, &displays, pane_focused);
+            if layout.difficulty_inner.width > 0 && layout.difficulty_inner.height > 0 {
+                frame.render_widget(Paragraph::new(lines), layout.difficulty_inner);
+            }
+        }
+        self.layout.role_panels.push(layout.difficulty_area);
+
         for cell in &layout.cells {
             self.layout.main_content_hits.push(MainContentHit {
                 pane_id,
@@ -654,11 +706,17 @@ impl TuiApp {
             });
         }
 
-        let preference_area = chunks[1];
+        let preference_area = layout.preference_area;
         self.layout.preference_panels.push(preference_area);
-        let preference_block = panel_block("Preferences", self.palette);
+        let preference_block = focused_panel_block(
+            "Preferences",
+            pane_focused && selected_is_preferences,
+            self.palette,
+        );
         let preference_inner = preference_block.inner(preference_area);
-        frame.render_widget(preference_block, preference_area);
+        if preference_area.width > 0 && preference_area.height > 0 {
+            frame.render_widget(preference_block, preference_area);
+        }
         self.render_settings_action_panel(frame, preference_inner, pane_id, tab_id, pane_focused);
 
         let catalog_path = tui_model_catalog_path(&self.state_dir);
@@ -686,12 +744,14 @@ impl TuiApp {
         lines.push(Line::from(format!(
             "OpenCode · {agent_hint}F7 copy opencode auth login · F6 Check again"
         )));
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(panel_block("Files & Status", self.palette))
-                .wrap(Wrap { trim: false }),
-            chunks[2],
-        );
+        if layout.files_area.width > 0 && layout.files_area.height > 0 {
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(panel_block("Files & Status", self.palette))
+                    .wrap(Wrap { trim: false }),
+                layout.files_area,
+            );
+        }
         self.render_settings_navigation(frame, settings_chunks[0], pane_id, tab_id);
     }
 

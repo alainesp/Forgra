@@ -1186,6 +1186,7 @@ mod refresh_tests {
             let now = Instant::now();
             let generation = go.begin_refresh(now);
             let snapshot = Snapshot {
+                workspace_digest: None,
                 go: GoLimits {
                     rolling: Some(GoMeter {
                         used_percent: used,

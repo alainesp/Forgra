@@ -13,9 +13,11 @@ use crate::workflows::types::HarnessKind;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const USAGE_LIMITS_ROUTE: &str = "/api/experimental/usage/limits";
+pub(crate) const AUTH_FAILURE: &str = "OpenCode authentication failed. Check your login and retry.";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
+    pub(crate) workspace_digest: Option<[u8; 32]>,
     pub(crate) go: GoLimits,
     pub(crate) budgets: Vec<Budget>,
 }
@@ -357,7 +359,18 @@ pub(crate) fn parse_usage(input: &[u8]) -> LimitsOutcome {
         Some(_) => malformed = true,
     }
     budgets.sort_by(|left, right| left.id.cmp(&right.id));
-    let outcome = LimitsOutcome::from(Snapshot { go, budgets });
+    // Compare workspaces without retaining the provider's ID, name or URL.
+    use sha2::{Digest, Sha256};
+    let workspace_digest = data
+        .pointer("/workspace/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| Sha256::digest(id.as_bytes()).into());
+    let outcome = LimitsOutcome::from(Snapshot {
+        go,
+        budgets,
+        workspace_digest,
+    });
     if outcome == LimitsOutcome::NoLimits && malformed {
         LimitsOutcome::Unsupported
     } else {
@@ -440,7 +453,7 @@ async fn collect_until(
     .iter()
     .any(|message| diagnostic.contains(message))
     {
-        bail!("OpenCode authentication failed. Check your login and retry.");
+        bail!(AUTH_FAILURE);
     }
     if diagnostic.contains("http 404")
         || diagnostic.contains("http 405")

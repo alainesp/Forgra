@@ -305,6 +305,9 @@ impl OpenCodeLimits {
         generation
     }
 
+    pub(in crate::tui) fn accepts_notice(&self, generation: u64) -> bool {
+        self.generation == generation && self.in_flight_generation == Some(generation)
+    }
     pub(in crate::tui) fn finish(
         &mut self,
         generation: u64,
@@ -800,6 +803,14 @@ fn go_meter_rows(go: &GoLimits) -> Vec<(&'static str, &'static str, &GoMeter)> {
 impl TuiApp {
     pub(in crate::tui) fn sync_opencode_limits_context(&mut self) {
         let context = OpenCodeLimitsContext::from_app(self);
+        if self
+            .opencode_limits
+            .context
+            .as_ref()
+            .is_some_and(|old| *old != context)
+        {
+            self.forget_quota(HarnessKind::OpenCode);
+        }
         self.opencode_limits.observe_context(context);
     }
 
@@ -1321,6 +1332,7 @@ mod tests {
         );
         // The chosen one is not displayed by id; verify ordering through a snapshot with distinct remaining values.
         let snapshot = crate::opencode_limits::Snapshot {
+            workspace_digest: None,
             go: Default::default(),
             budgets: vec![
                 Budget {

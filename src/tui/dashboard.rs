@@ -731,6 +731,7 @@ impl TuiApp {
         tab_id: u64,
         pane_focused: bool,
     ) {
+        let area = self.render_notice(frame, area);
         self.render_task_card_grid(
             frame,
             area,

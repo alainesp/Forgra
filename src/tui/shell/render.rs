@@ -160,6 +160,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.notifications.pause(Instant::now());
         self.prune_explanations();
         self.finish_commit_generation_for_frame();
         self.reset_cursor_target();
@@ -178,6 +179,9 @@ impl TuiApp {
         self.sync_dashboard_card_text_selection_with_layout();
         self.render_footer(frame, chunks[1]);
         self.render_recovery_picker(frame, chunks[0]);
+        if !self.notice_obstructed() && self.render_notice_details(frame) {
+            return;
+        }
         if self.opencode_view.is_some()
             && self.select_visible_modal_dialog().is_none()
             && let Some(view) = &mut self.opencode_view
@@ -662,6 +666,15 @@ impl TuiApp {
         self.clear_dialog_body_selection();
     }
 
+    pub(in crate::tui) fn notice_obstructed(&self) -> bool {
+        self.non_footer_transient_overlay_open()
+            || self.harness_limits_overlay.is_some()
+            || self.onboarding.is_some()
+            || self.opencode_view.is_some()
+            || self.recovery_picker.is_some()
+            || self.current_visible_modal_dialog().is_some()
+            || self.pending_quit.is_some()
+    }
     pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
         self.progress_dialog.is_some()
             || self.git_view.menu.is_some()
@@ -1915,6 +1928,7 @@ impl TuiApp {
             self.git_warning.as_deref().map(Plain),
             self.config_warning.as_deref().map(Plain),
             self.ui_state_warning.as_deref().map(Plain),
+            self.notifications.warning.as_deref().map(Plain),
             self.workspace_owner_warning.as_deref().map(Plain),
             self.model_catalog_warning.as_deref().map(Plain),
             self.harness_limits_warning.as_deref().map(Plain),

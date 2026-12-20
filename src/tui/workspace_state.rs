@@ -362,11 +362,13 @@ fn next_available_tab_id(tabs: &[MainTab], preferred: Option<u64>) -> u64 {
 // One pending value per file. A wakeup already queued covers any newer value.
 #[derive(Default)]
 struct PendingWrites {
+    notifications: Option<notifications::State>,
     layout: Option<TuiState>,
     limits: Option<UsageLimitEstimateSnapshot>,
 }
 
 enum WriteAck {
+    Notifications(Result<(), String>),
     Layout(Result<Box<TuiState>, String>),
     Limits(Result<(), String>),
 }
@@ -388,6 +390,11 @@ impl WorkspaceWriter {
         let worker = std::thread::spawn(move || {
             while requests.recv().is_ok() {
                 let batch = std::mem::take(&mut *queue.lock().unwrap());
+                if let Some(state) = batch.notifications {
+                    let result = write_json(notifications::path(&base), &state)
+                        .map_err(|e| format!("Dashboard notification save failed: {e:#}"));
+                    let _ = tx.send(WriteAck::Notifications(result));
+                }
                 if let Some(layout) = batch.layout {
                     let result = save_tui_state(&base, layout.clone())
                         .map(|()| Box::new(layout))
@@ -423,6 +430,11 @@ impl WorkspaceWriter {
         let _ = self.wake.as_ref().unwrap().try_send(());
     }
 
+    pub(super) fn notifications(&self, state: notifications::State) {
+        self.pending.lock().unwrap().notifications = Some(state);
+        let _ = self.wake.as_ref().unwrap().try_send(());
+    }
+
     fn join(&mut self) -> Result<()> {
         self.wake.take();
         if let Some(worker) = self.worker.take() {
@@ -454,6 +466,7 @@ impl TuiApp {
         };
         for reply in writer.replies.try_iter() {
             match reply {
+                WriteAck::Notifications(result) => self.notifications.warning = result.err(),
                 WriteAck::Layout(Ok(layout)) => {
                     self.last_tui_state_snapshot = Some(*layout);
                     self.ui_state_warning = None;
@@ -473,6 +486,11 @@ impl TuiApp {
             writer.join()?;
             self.poll_workspace_writer();
             self.writer = None;
+            if let Some(error) = &self.notifications.warning
+                && error.starts_with("Dashboard notification save failed")
+            {
+                bail!("{error}");
+            }
             if let Some(error) = &self.ui_state_warning
                 && error.starts_with("TUI state save failed")
             {

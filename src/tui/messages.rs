@@ -372,12 +372,14 @@ impl TuiApp {
             TuiMessage::LinkError(error) => self.error_message = Some(error),
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
             TuiMessage::CatalogPartial(catalog, fresh) => {
+                self.observe_catalog(&catalog, &fresh);
                 self.publish_catalog(catalog);
                 self.fresh_catalogs = fresh;
             }
             TuiMessage::DoctorFinished(report) => {
-                self.doctor_report = Some(report);
                 self.doctor_pending = false;
+                self.finish_codex_auth(&report);
+                self.doctor_report = Some(report);
                 self.sync_provider_readiness();
             }
             TuiMessage::Task(message) => self.handle_task_message(message, app_tx),
@@ -925,6 +927,7 @@ impl TuiApp {
     fn handle_refresh_message(&mut self, message: TuiRefreshMessage) {
         match message {
             TuiRefreshMessage::ModelCatalog(refresh) => {
+                self.observe_catalog(&refresh.catalog, &refresh.fresh);
                 self.fresh_catalogs = refresh.fresh;
                 self.publish_catalog(refresh.catalog);
                 self.model_catalog_pending = false;
@@ -938,6 +941,38 @@ impl TuiApp {
                 }
             }
             TuiRefreshMessage::OpenCodeLimits(generation, result) => {
+                let at = OffsetDateTime::now_utc().unix_timestamp();
+                if self.opencode_limits.accepts_notice(generation)
+                    && let Ok(crate::opencode_limits::LimitsOutcome::Limits(snapshot)) = &result
+                {
+                    self.observe_workspace(snapshot.workspace_digest);
+                    self.observe_quota(
+                        HarnessKind::OpenCode,
+                        at,
+                        [
+                            ("Go weekly", &snapshot.go.weekly),
+                            ("Go monthly", &snapshot.go.monthly),
+                        ]
+                        .into_iter()
+                        .filter_map(|(name, m)| {
+                            let m = m.as_ref()?;
+                            Some((
+                                name.to_string(),
+                                100.0 - m.used_percent,
+                                m.resets_at_epoch_secs,
+                            ))
+                        }),
+                    );
+                }
+                if self.opencode_limits.accepts_notice(generation)
+                    && matches!(
+                        result.as_ref().map_err(String::as_str),
+                        Ok(crate::opencode_limits::LimitsOutcome::NoLimits)
+                            | Err(crate::opencode_limits::AUTH_FAILURE)
+                    )
+                {
+                    self.forget_quota(HarnessKind::OpenCode);
+                }
                 self.opencode_limits.finish(
                     generation,
                     result,
@@ -946,12 +981,31 @@ impl TuiApp {
                 );
             }
             TuiRefreshMessage::AntigravityLimits(result) => {
-                self.agy_limits
-                    .finish(result, OffsetDateTime::now_utc().unix_timestamp());
+                let at = OffsetDateTime::now_utc().unix_timestamp();
+                if let Ok(snapshot) = &result {
+                    self.observe_quota(
+                        HarnessKind::Antigravity,
+                        at,
+                        snapshot.quota.iter().filter_map(|(key, b)| {
+                            let window = key.rsplit('-').next()?;
+                            if b.disabled || !matches!(window, "weekly" | "monthly") {
+                                return None;
+                            }
+                            Some((key.clone(), b.remaining_fraction? * 100.0, b.resets_at(at)))
+                        }),
+                    );
+                }
+                if let Err(error) = &result
+                    && error.contains("sign-in")
+                {
+                    self.forget_quota(HarnessKind::Antigravity);
+                }
+                self.agy_limits.finish(result, at);
                 self.sync_provider_readiness();
             }
             TuiRefreshMessage::BankedResetOutcome { message, applied } => {
                 if applied {
+                    self.forget_quota(HarnessKind::Codex);
                     self.reset_codex_estimates();
                 }
                 self.banked_reset_message = Some(message)
@@ -973,6 +1027,17 @@ impl TuiApp {
                 }
                 self.codex_limits_warning = harness_limit_error_summary(&entries);
                 self.retain_failed_codex_sample(&mut entries);
+                for entry in &entries {
+                    if let HarnessLimitStatus::CodexUsage(details, at) = &entry.status
+                        && let Some(w) = details.codex_weekly_window()
+                    {
+                        self.observe_codex_weekly(
+                            *at,
+                            100.0 - w.used_percent,
+                            w.resets_at_epoch_secs,
+                        );
+                    }
+                }
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
                 self.harness_limits_warning = refresh.warning;

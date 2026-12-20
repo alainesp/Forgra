@@ -74904,7 +74904,7 @@ fn publish_usage_limits(app: &mut TuiApp, limits: Vec<HarnessLimitEntry>) {
     )));
 }
 
-fn codex_available_limit_entry(
+pub(super) fn codex_available_limit_entry(
     five_hour_used_percent: f64,
     weekly_used_percent: f64,
     five_hour_resets_at_epoch_secs: Option<i64>,
@@ -75871,7 +75871,7 @@ fn onboarding_harness_report(codex: bool, antigravity: bool) -> DoctorReport {
     report
 }
 
-fn onboarding_doctor_report(harness: HarnessKind, available: bool) -> DoctorReport {
+pub(super) fn onboarding_doctor_report(harness: HarnessKind, available: bool) -> DoctorReport {
     DoctorReport {
         tools: Vec::new(),
         harnesses: vec![HarnessCapability {
@@ -76221,7 +76221,7 @@ fn seed_live_harness_question(
     show_dashboard_for_modal(app);
 }
 
-fn clear_startup_tab(app: &mut TuiApp) {
+pub(super) fn clear_startup_tab(app: &mut TuiApp) {
     if matches!(
         active_tab_kind(app),
         Some(MainTabKind::Core(MainView::Dashboard))
@@ -76575,7 +76575,7 @@ fn render_to_backend_state(
     )
 }
 
-fn render_to_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+pub(super) fn render_to_text(app: &mut TuiApp, width: u16, height: u16) -> String {
     let buffer = render_to_buffer(app, width, height);
     buffer_to_text(&buffer)
 }
@@ -78048,7 +78048,7 @@ fn write_pool_slot(
     }
 }
 
-fn temp_git_root() -> (TempDir, Utf8PathBuf) {
+pub(super) fn temp_git_root() -> (TempDir, Utf8PathBuf) {
     let template = TUI_GIT_ROOT_TEMPLATE.get_or_init(|| {
         let (temp, root) = temp_root();
         init_git_repo(&root);

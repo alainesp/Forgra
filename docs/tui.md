@@ -386,6 +386,18 @@ If delivery is uncertain, including a provider acknowledgement timeout, the mess
 
 Press **Ctrl+R** in the chat, use Up or Down to select a message (newest first), then Enter to restore it without sending. Esc cancels. Empty the composer first. If an attachment is unavailable, Forgra reports it and leaves the draft untouched. Check whether the model already acted on an unconfirmed correction before resubmitting. In a closed standalone Codex transcript, the workspace owner can restore into a new draft with the original working directory and preset. The new chat has no previous conversation context. Passive views stay read-only.
 
+### Dashboard notifications
+
+The owning window shows one banner between Dashboard warnings and task cards. Click **Details** or press `n` with the Dashboard focused to see all changes and UTC observation and reset times. Scroll with the arrow keys, Page Up, Page Down or the mouse wheel. Esc returns to the banner. Click **Close** or press `x` with the Dashboard focused to advance immediately. Composer typing keeps its usual meaning.
+
+Each banner gets 30 seconds of visible time. Hiding the Dashboard or opening a dialog or popover pauses the clock. Waiting quota notices go first, followed by model changes, in detection order within each category. A new notification never interrupts the current one.
+
+Forgra checks Codex, Antigravity and OpenCode at startup, on manual refresh and hourly. A saved discovery supplies the initial comparison. Otherwise the first successful list establishes it silently. Only saved, nonempty lists count. Unseen additions and removals cancel each other per provider. Comparisons use Codex IDs, Antigravity model families and full OpenCode provider/model IDs. Session metadata, labels, defaults and effort changes do not trigger alerts.
+
+Existing quota refreshes compare consecutive valid readings for each group and window. A refill must reach at least 95% remaining, gain at least 10 percentage points and arrive more than five minutes before the previous expected reset. This covers Codex weekly, Antigravity weekly and monthly groups and OpenCode Go weekly and monthly allowances. Five-hour windows, disabled allowances, money budgets and unknown prior schedules are excluded. A confirmed Codex banked reset clears the weekly comparison. An undetected account switch can look like a refill.
+
+The owner saves comparison baselines and unseen notices in the versioned workspace file `.forgra/dashboard-notifications.json` through the background writer. A notice leaves the saved queue on first unobstructed display. Restarting restores only unseen notices, including their original times. There is no notification history.
+
 ### Provider quotas
 
 Forgra reads Codex limits through the [app-server account API](https://developers.openai.com/codex/app-server/) every five minutes for configured roles. Charts shows account-wide estimates in Breakdown as `Limits  Codex 5h collecting data wk collecting data` while both windows are learning. Each window starts with its own reported percentage (including zero), observation and reset times, and known workspace spending. Charts filters have no effect on these measurements. Launch warnings skip windows still collecting data.

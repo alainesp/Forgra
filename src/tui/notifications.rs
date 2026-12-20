@@ -1,0 +1,1020 @@
+use super::*;
+
+pub(super) const HOUR: Duration = Duration::from_secs(3600);
+const DISPLAY: Duration = Duration::from_secs(30);
+type Models = BTreeSet<String>;
+
+pub(super) fn path(base: &Utf8Path) -> Utf8PathBuf {
+    forgra_root(base).join("dashboard-notifications.json")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Reading {
+    at: i64,
+    remaining: f64,
+    reset: Option<i64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Refill {
+    window: String,
+    before: f64,
+    after: f64,
+    expected: i64,
+    reset: Option<i64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+enum Change {
+    Models { added: Models, removed: Models },
+    Quota(Vec<Refill>),
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Notice {
+    provider: HarnessKind,
+    at: i64,
+    change: Change,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct State {
+    version: u32,
+    #[serde(default)]
+    codex_auth: Option<String>,
+    #[serde(default)]
+    opencode_workspace: Option<[u8; 32]>,
+    models: BTreeMap<HarnessKind, Models>,
+    limits: BTreeMap<HarnessKind, BTreeMap<String, Reading>>,
+    pending: Vec<Notice>,
+}
+
+#[derive(Default)]
+pub(super) struct Notifications {
+    state: State,
+    persistence_blocked: bool,
+    deferred_codex: Vec<Reading>,
+    pub(super) warning: Option<String>,
+    pub(super) accepted: BTreeSet<HarnessKind>,
+    current: Option<Notice>,
+    remaining: Duration,
+    since: Option<Instant>,
+    details: Option<usize>,
+    hits: Option<(Rect, Rect)>,
+}
+
+fn identities(catalog: &HarnessCatalog, kind: HarnessKind) -> Models {
+    let Some(entry) = catalog.harnesses.get(&kind) else {
+        return Models::new();
+    };
+    // Older OpenCode caches have no way to distinguish session-only choices.
+    if kind == HarnessKind::OpenCode {
+        return entry.opencode_listed_models.clone();
+    }
+    entry
+        .models
+        .iter()
+        .filter_map(|m| {
+            let id = m.value.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(
+                match kind {
+                    HarnessKind::Antigravity => {
+                        crate::harness_catalog::antigravity::model_family(id)
+                            .map_or(id, |f| f.canonical_name)
+                    }
+                    _ => id,
+                }
+                .to_owned(),
+            )
+        })
+        .collect()
+}
+
+impl State {
+    fn models(&mut self, provider: HarnessKind, next: Models, at: i64) {
+        if next.is_empty() || self.models.get(&provider) == Some(&next) {
+            return;
+        }
+        let Some(mut before) = self.models.insert(provider, next.clone()) else {
+            return;
+        };
+        let index = self
+            .pending
+            .iter()
+            .position(|n| n.provider == provider && matches!(n.change, Change::Models { .. }))
+            .unwrap_or(self.pending.len());
+        if index < self.pending.len()
+            && let Change::Models { added, removed } = self.pending.remove(index).change
+        {
+            before.retain(|id| !added.contains(id));
+            before.extend(removed);
+        }
+        if before != next {
+            self.pending.insert(
+                index,
+                Notice {
+                    provider,
+                    at,
+                    change: Change::Models {
+                        added: next.difference(&before).cloned().collect(),
+                        removed: before.difference(&next).cloned().collect(),
+                    },
+                },
+            );
+        }
+    }
+
+    fn quota(
+        &mut self,
+        provider: HarnessKind,
+        at: i64,
+        values: impl IntoIterator<Item = (String, f64, Option<i64>)>,
+    ) {
+        let limits = self.limits.entry(provider).or_default();
+        let mut changes = Vec::new();
+        for (window, remaining, reset) in values {
+            if !(0.0..=100.0).contains(&remaining)
+                || reset.is_some_and(|t| t <= at)
+                || limits.get(&window).is_some_and(|r| r.at > at)
+            {
+                continue;
+            }
+            if let Some(old) = limits.insert(
+                window.clone(),
+                Reading {
+                    at,
+                    remaining,
+                    reset,
+                },
+            ) && let Some(expected) = old.reset
+                && expected > at.saturating_add(300)
+                && remaining >= 95.0
+                // Fraction-to-percent conversion can lose a unit in the last place.
+                && remaining - old.remaining >= 10.0 - 100.0 * f64::EPSILON
+            {
+                changes.push(Refill {
+                    window,
+                    before: old.remaining,
+                    after: remaining,
+                    expected,
+                    reset,
+                });
+            }
+        }
+        if !changes.is_empty() {
+            self.pending.push(Notice {
+                provider,
+                at,
+                change: Change::Quota(changes),
+            });
+        }
+    }
+}
+
+impl Notifications {
+    pub(super) fn load(base: &Utf8Path, catalog: &HarnessCatalog, owner: bool) -> Self {
+        if !owner {
+            return Self::default();
+        }
+        let mut this = Self::default();
+        match fs::read_to_string(path(base)) {
+            Ok(json) => match serde_json::from_str::<State>(&json) {
+                Ok(state) if state.version == 1 => this.state = state,
+                _ => {
+                    this.warning = Some(
+                        "Dashboard notification state ignored (invalid or unsupported version)"
+                            .into(),
+                    )
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => this.warning = Some(format!("Dashboard notification load failed: {e}")),
+        }
+        this.persistence_blocked = this.warning.is_some();
+        this.state.version = 1;
+        for (&kind, entry) in &catalog.harnesses {
+            if entry.generation.is_some() && !this.state.models.contains_key(&kind) {
+                this.state.models(kind, identities(catalog, kind), 0)
+            }
+        }
+        this
+    }
+
+    pub(super) fn opencode_ids(&self) -> Option<Models> {
+        self.state.models.get(&HarnessKind::OpenCode).cloned()
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.since.map(|start| start + self.remaining)
+    }
+
+    pub(super) fn pause(&mut self, now: Instant) {
+        self.hits = None;
+        if let Some(start) = self.since.take() {
+            self.remaining = self
+                .remaining
+                .saturating_sub(now.saturating_duration_since(start));
+            if self.remaining.is_zero() {
+                self.current = None;
+            }
+        }
+    }
+
+    fn present(&mut self, now: Instant) -> bool {
+        self.since = Some(now);
+        if self.current.is_some() {
+            return false;
+        }
+        let index = self
+            .state
+            .pending
+            .iter()
+            .position(|n| matches!(n.change, Change::Quota(_)))
+            .unwrap_or(0);
+        self.current = Some(self.state.pending.remove(index));
+        self.remaining = DISPLAY;
+        true
+    }
+
+    pub(super) fn action(&mut self, code: KeyCode) -> bool {
+        if self.hits.is_none() {
+            return false;
+        }
+        match code {
+            KeyCode::Char('n') => self.details = Some(0),
+            KeyCode::Char('x') => {
+                self.current = None;
+                self.hits = None;
+                self.since = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn details_open(&self) -> bool {
+        self.details.is_some()
+    }
+
+    pub(super) fn dialog_key(&mut self, code: KeyCode) -> bool {
+        let Some(scroll) = &mut self.details else {
+            return false;
+        };
+        match code {
+            KeyCode::Esc => self.details = None,
+            KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(8),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = usize::MAX,
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn mouse(&mut self, event: MouseEvent) -> bool {
+        if self.details.is_some() {
+            match event.kind {
+                MouseEventKind::ScrollUp => self.dialog_key(KeyCode::Up),
+                MouseEventKind::ScrollDown => self.dialog_key(KeyCode::Down),
+                _ => true,
+            }
+        } else if let Some((details, close)) = self.hits
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            if point_in_rect(event.column, event.row, details) {
+                self.action(KeyCode::Char('n'))
+            } else if point_in_rect(event.column, event.row, close) {
+                self.action(KeyCode::Char('x'))
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
+
+impl TuiApp {
+    pub(super) fn observe_codex_weekly(&mut self, at: i64, remaining: f64, reset: Option<i64>) {
+        if !self.owns_workspace() {
+            return;
+        }
+        if self.doctor_pending {
+            self.notifications.deferred_codex.push(Reading {
+                at,
+                remaining,
+                reset,
+            });
+        } else {
+            self.observe_quota(
+                HarnessKind::Codex,
+                at,
+                [("Weekly".into(), remaining, reset)],
+            );
+        }
+    }
+
+    pub(super) fn finish_codex_auth(&mut self, report: &DoctorReport) {
+        if let Some(h) = report.harnesses.iter().find(|h| h.name == "codex") {
+            self.observe_codex_auth(&h.auth);
+        }
+        for reading in std::mem::take(&mut self.notifications.deferred_codex) {
+            self.observe_codex_weekly(reading.at, reading.remaining, reading.reset);
+        }
+    }
+
+    // Doctor can distinguish authentication modes even when it omits identity.
+    fn observe_codex_auth(&mut self, auth: &str) {
+        if !self.owns_workspace() {
+            return;
+        }
+        if auth.contains("codex login") {
+            self.forget_quota(HarnessKind::Codex);
+            return;
+        }
+        let Some(mode) = ["ChatGPT", "API key", "GCP", "Bedrock"]
+            .into_iter()
+            .find(|label| auth.contains(label))
+        else {
+            return;
+        };
+        let state = &mut self.notifications.state;
+        if state.codex_auth.as_deref() == Some(mode) {
+            return;
+        }
+        if state.codex_auth.replace(mode.to_owned()).is_some() {
+            state.limits.remove(&HarnessKind::Codex);
+        }
+        self.save_notices();
+    }
+
+    pub(super) fn save_notices(&self) {
+        if self.owns_workspace()
+            && !self.notifications.persistence_blocked
+            && let Some(writer) = &self.writer
+        {
+            writer.notifications(self.notifications.state.clone());
+        }
+    }
+    pub(super) fn forget_quota(&mut self, kind: HarnessKind) {
+        if kind == HarnessKind::Codex {
+            self.notifications.deferred_codex.clear();
+        }
+        if self.owns_workspace() && self.notifications.state.limits.remove(&kind).is_some() {
+            self.save_notices()
+        }
+    }
+    pub(super) fn observe_workspace(&mut self, digest: Option<[u8; 32]>) {
+        if self.owns_workspace()
+            && let Some(id) = digest
+            && self
+                .notifications
+                .state
+                .opencode_workspace
+                .replace(id)
+                .is_some_and(|old| old != id)
+        {
+            self.forget_quota(HarnessKind::OpenCode);
+        }
+    }
+    pub(super) fn observe_catalog(&mut self, catalog: &HarnessCatalog, fresh: &[HarnessKind]) {
+        if !self.owns_workspace() || !self.model_catalog_pending {
+            return;
+        }
+        for &kind in fresh {
+            // The report accumulates successful providers across effort updates.
+            if self.notifications.accepted.contains(&kind)
+                || self
+                    .model_catalog
+                    .harnesses
+                    .get(&kind)
+                    .and_then(|e| e.generation)
+                    > catalog.harnesses.get(&kind).and_then(|e| e.generation)
+            {
+                continue;
+            }
+            let ids = identities(catalog, kind);
+            if !ids.is_empty() {
+                self.notifications.accepted.insert(kind);
+                self.notifications.state.models(
+                    kind,
+                    ids,
+                    OffsetDateTime::now_utc().unix_timestamp(),
+                );
+                self.save_notices();
+            }
+        }
+    }
+    pub(super) fn observe_quota(
+        &mut self,
+        kind: HarnessKind,
+        at: i64,
+        values: impl IntoIterator<Item = (String, f64, Option<i64>)>,
+    ) {
+        if self.owns_workspace() {
+            self.notifications.state.quota(kind, at, values);
+            self.save_notices();
+        }
+    }
+}
+
+fn timestamp(epoch: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(epoch).map_or_else(
+        |_| epoch.to_string(),
+        |t| {
+            format!(
+                "{} {:02}:{:02}:{:02} UTC",
+                t.date(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            )
+        },
+    )
+}
+impl Notice {
+    fn title(&self) -> String {
+        let name = match self.change {
+            Change::Models { .. } => "Model catalog",
+            Change::Quota(_) => "Unexpected quota reset",
+        };
+        format!("{name} - {}", self.provider.display_name())
+    }
+    fn lines(&self, palette: ThemePalette, preview: Option<usize>) -> Vec<Line<'static>> {
+        let details = preview.is_none();
+        let mut lines = vec![];
+        let observed = format!("Observed {}", timestamp(self.at));
+        if details {
+            lines.push(Line::from(observed.clone()));
+        }
+        match &self.change {
+            Change::Models { added, removed } => {
+                for (label, ids, color) in [
+                    ("Added", added, palette.success),
+                    ("Removed", removed, palette.error),
+                ] {
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    let style = Style::default().fg(color);
+                    if details {
+                        lines.extend(
+                            ids.iter()
+                                .map(|id| Line::styled(format!("{label}  {id}"), style)),
+                        );
+                    } else {
+                        lines.push(Line::styled(
+                            truncate_display_width_ascii(
+                                &format!(
+                                    "{label}  {}",
+                                    ids.iter()
+                                        .take(1 + preview.unwrap_or_default() / 3)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                                preview.unwrap_or_default(),
+                            ),
+                            style,
+                        ));
+                    }
+                }
+            }
+            Change::Quota(changes) => {
+                for change in changes {
+                    lines.push(Line::styled(
+                        if preview.is_some_and(|width| width < change.window.len() + 40) {
+                            format!(
+                                "{} {:.1}% -> {:.1}%",
+                                change.window, change.before, change.after
+                            )
+                        } else {
+                            format!(
+                                "{} allowance increased from {:.2}% to {:.2}%",
+                                change.window, change.before, change.after
+                            )
+                        },
+                        Style::default().fg(palette.success),
+                    ));
+                    if details {
+                        lines.push(Line::from(format!(
+                            "Expected reset {} / New reset {}",
+                            timestamp(change.expected),
+                            change.reset.map_or_else(|| "unknown".into(), timestamp)
+                        )));
+                    } else {
+                        let seconds = change.expected.saturating_sub(self.at);
+                        let observed = OffsetDateTime::from_unix_timestamp(self.at)
+                            .map_or(observed.clone(), |t| {
+                                format!("Observed {:02}:{:02} UTC", t.hour(), t.minute())
+                            });
+                        lines.push(Line::from(format!(
+                            "{observed} - Expected reset in {}d {}h {}m",
+                            seconds / 86400,
+                            seconds / 3600 % 24,
+                            seconds / 60 % 60
+                        )));
+                        break;
+                    }
+                }
+            }
+        }
+        lines
+    }
+}
+
+impl TuiApp {
+    pub(super) fn render_notice(&mut self, frame: &mut Frame<'_>, area: Rect) -> Rect {
+        if area.width < 10
+            || area.height < 6
+            || self.notice_obstructed()
+            || self.notifications.details.is_some()
+            || !self.owns_workspace()
+        {
+            return area;
+        }
+        if self.notifications.current.is_none() && self.notifications.state.pending.is_empty() {
+            return area;
+        }
+        if self.notifications.present(Instant::now()) {
+            self.save_notices();
+        }
+        let n = &mut self.notifications;
+        let notice = n.current.as_ref().unwrap();
+        let mut title = notice.title();
+        if title.len() + 2 > usize::from(area.width) {
+            title = format!(
+                "{} {}",
+                notice.provider.display_name(),
+                match notice.change {
+                    Change::Models { .. } => "models",
+                    Change::Quota(_) => "refill",
+                }
+            );
+        }
+        if !n.state.pending.is_empty() {
+            title.push_str(&format!(" - {} waiting", n.state.pending.len()));
+        }
+        let lines = notice.lines(self.palette, Some(usize::from(area.width - 2)));
+        let height = 2 + lines.len() as u16;
+        let banner = Rect { height, ..area };
+        frame.render_widget(
+            Paragraph::new(lines).block(panel_block(title, self.palette)),
+            banner,
+        );
+        let (left, right) = if area.width >= 24 {
+            ("[n Details]", "[x Close]")
+        } else {
+            ("[n]", "[x]")
+        };
+        let close = Rect::new(
+            area.right() - 1 - right.len() as u16,
+            banner.bottom() - 1,
+            right.len() as u16,
+            1,
+        );
+        let details = Rect::new(
+            close.x - 1 - left.len() as u16,
+            close.y,
+            left.len() as u16,
+            1,
+        );
+        frame.render_widget(Paragraph::new(left), details);
+        frame.render_widget(Paragraph::new(right), close);
+        n.hits = Some((details, close));
+        Rect {
+            y: area.y + height,
+            height: area.height - height,
+            ..area
+        }
+    }
+
+    pub(super) fn render_notice_details(&mut self, frame: &mut Frame<'_>) -> bool {
+        let n = &mut self.notifications;
+        let (Some(scroll), Some(notice)) = (&mut n.details, &n.current) else {
+            return false;
+        };
+        let root = frame.area();
+        let width = root.width.min(90);
+        let height = root.height.min(24);
+        let rect = Rect::new(
+            root.x + (root.width - width) / 2,
+            root.y + (root.height - height) / 2,
+            width,
+            height,
+        );
+        let rows: Vec<_> = notice
+            .lines(self.palette, None)
+            .iter()
+            .flat_map(|line| soft_wrap_line(line, width.saturating_sub(2).max(1)))
+            .collect();
+        *scroll = (*scroll).min(rows.len().saturating_sub(height.saturating_sub(2) as usize));
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(rows.into_iter().skip(*scroll).collect::<Vec<_>>()).block(panel_block(
+                format!("Esc Back - {}", notice.title()),
+                self.palette,
+            )),
+            rect,
+        );
+        true
+    }
+}
+
+pub(super) fn hourly_due(now: Instant, next: &mut Instant, owner: bool, pending: bool) -> bool {
+    if now < *next {
+        return false;
+    }
+    *next = now + HOUR;
+    owner && !pending
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+mod dashboard_notifications {
+    use super::*;
+    use crate::tui::tests::{
+        clear_startup_tab, codex_available_limit_entry, onboarding_doctor_report, render_to_text,
+        temp_git_root, test_app,
+    };
+    use HarnessKind::{Antigravity, Codex, OpenCode};
+    fn ids(values: &[&str]) -> Models {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn net_changes_priority_and_visible_time() {
+        let mut n = Notifications::default();
+        n.state.models(Codex, ids(&["one"]), 1);
+        n.state.models(Codex, Models::new(), 2);
+        assert!(n.state.pending.is_empty());
+        n.state.models(Codex, ids(&["two"]), 3);
+        n.state.models(Codex, ids(&["one"]), 4);
+        assert!(n.state.pending.is_empty());
+        n.state.models(Codex, ids(&["two"]), 5);
+        n.state.models(Codex, ids(&["three"]), 6);
+        n.state.models(Codex, ids(&["three"]), 7);
+        let Change::Models { added, removed } = &n.state.pending[0].change else {
+            panic!()
+        };
+        assert_eq!(added, &ids(&["three"]));
+        assert_eq!(removed, &ids(&["one"]));
+        for (at, r) in [(1, 85.), (2, 95.)] {
+            n.state.quota(
+                OpenCode,
+                at,
+                [
+                    ("weekly".into(), r, Some(900)),
+                    ("monthly".into(), r, Some(800)),
+                ],
+            );
+        }
+        let now = Instant::now();
+        assert!(n.present(now));
+        assert!(matches!(&n.current.as_ref().unwrap().change,Change::Quota(v) if v.len()==2));
+        n.pause(now + Duration::from_secs(9));
+        assert_eq!(n.deadline(), None);
+        assert!(!n.present(now + HOUR));
+        assert_eq!(n.deadline(), Some(now + HOUR + Duration::from_secs(21)));
+        n.pause(n.deadline().unwrap());
+        assert!(n.current.is_none());
+        assert!(n.present(now + HOUR + DISPLAY));
+        assert_eq!(n.current.unwrap().provider, Codex);
+    }
+
+    #[test]
+    fn exact_quota_boundaries_and_schedules() {
+        for (before, after, reset, expected) in [
+            (85., 95., Some(401), 1),
+            (0.852 * 100., 0.952 * 100., Some(401), 1),
+            (0.852001 * 100., 0.952 * 100., Some(401), 0),
+            (85.001, 95., Some(401), 0),
+            (20., 94.999, Some(401), 0),
+            (20., 100., Some(400), 0),
+            (20., 100., Some(99), 0),
+            (20., 100., None, 0),
+            (99., 99., Some(500), 0),
+        ] {
+            let mut state = State::default();
+            state.quota(Antigravity, 10, [("a-weekly".into(), before, reset)]);
+            state.quota(Antigravity, 9, [("a-weekly".into(), 100., Some(500))]);
+            state.quota(
+                Antigravity,
+                100,
+                [
+                    ("b-weekly".into(), 100., Some(600)),
+                    ("a-weekly".into(), after, Some(700)),
+                ],
+            );
+            assert_eq!(state.pending.len(), expected);
+        }
+    }
+
+    #[test]
+    fn saved_catalog_aliases_and_progressive_publications() {
+        let (_temp, root) = temp_git_root();
+        let mut app = test_app(root.clone());
+        let mut catalog = HarnessCatalog::with_static_fallbacks();
+        assert!(
+            Notifications::load(&root, &catalog, true)
+                .state
+                .models
+                .is_empty()
+        );
+        let entry = catalog.harnesses.get_mut(&Antigravity).unwrap();
+        entry.models.truncate(1);
+        entry.models[0].value = "Gemini 4 Neon".into();
+        entry.generation = Some(1);
+        app.notifications = Notifications::load(&root, &catalog, true);
+        assert_eq!(
+            app.notifications.state.models[&Antigravity],
+            ids(&["Gemini Neon"])
+        );
+        app.model_catalog_pending = true;
+        let m = &mut catalog.harnesses.get_mut(&Antigravity).unwrap().models[0];
+        m.value = "Gemini Neon".into();
+        m.display = Some("alias".into());
+        m.efforts.clear();
+        app.observe_catalog(&catalog, &[Antigravity]);
+        catalog.harnesses.get_mut(&Antigravity).unwrap().models[0].value = "new".into();
+        app.observe_catalog(&catalog, &[Antigravity]);
+        assert!(app.notifications.state.pending.is_empty());
+        app.notifications.accepted.clear();
+        app.observe_catalog(&catalog, &[]);
+        assert!(app.notifications.state.pending.is_empty());
+        app.observe_catalog(&catalog, &[Antigravity]);
+        assert_eq!(app.notifications.state.pending.len(), 1);
+    }
+
+    #[test]
+    fn opencode_saved_listing_excludes_session_models() {
+        use crate::harness_catalog::{parse_opencode_models, save_tui_model_catalog};
+
+        let (_temp, root) = temp_git_root();
+        let mut catalog = HarnessCatalog::with_static_fallbacks();
+        let mut entry = parse_opencode_models("p/kept\np/removed").unwrap();
+        entry.generation = Some(1);
+        catalog.harnesses.insert(OpenCode, entry);
+        let session = serde_json::from_value(serde_json::json!({
+            "provider": OpenCode, "session_id": "s", "cwd": root,
+            "config": [{"id":"model","currentValue":"p/session","options":[{"value":"p/session"}]}]
+        }))
+        .unwrap();
+        assert!(catalog.learn_opencode_session(&session));
+        save_tui_model_catalog(&root, &catalog).unwrap();
+        let (mut catalog, warning) = load_tui_model_catalog(&root);
+        assert!(warning.is_none());
+        assert_eq!(catalog.harnesses[&OpenCode].models.len(), 3);
+        let mut app = test_app(root.clone());
+        assert_eq!(
+            app.notifications.opencode_ids(),
+            Some(ids(&["p/kept", "p/removed"]))
+        );
+        catalog
+            .harnesses
+            .get_mut(&OpenCode)
+            .unwrap()
+            .opencode_listed_models
+            .clear();
+        assert_eq!(
+            Notifications::load(&root, &catalog, true).opencode_ids(),
+            None
+        );
+
+        let mut next = parse_opencode_models("p/kept\np/added").unwrap();
+        next.generation = Some(2);
+        catalog.harnesses.insert(OpenCode, next);
+        app.model_catalog_pending = true;
+        app.observe_catalog(&catalog, &[OpenCode]);
+        let Change::Models { added, removed } = &app.notifications.state.pending[0].change else {
+            panic!()
+        };
+        assert_eq!(added, &ids(&["p/added"]));
+        assert_eq!(removed, &ids(&["p/removed"]));
+    }
+
+    #[test]
+    fn provider_windows_exclude_stale_disabled_and_changed_workspaces() {
+        let (_temp, root) = temp_git_root();
+        let mut app = test_app(root);
+        let agy = |r: f64| {
+            TuiMessage::Refresh(TuiRefreshMessage::AntigravityLimits(Ok(
+                serde_json::from_value(serde_json::json!({"quota":{
+                "alpha-weekly":{"remaining_fraction":r,"reset_in_seconds":900},
+                "beta-monthly":{"remaining_fraction":r,"reset_in_seconds":900},
+                "beta-weekly":{"remaining_fraction":r,"disabled":true,"reset_in_seconds":900},
+                "alpha-5h":{"remaining_fraction":r,"reset_in_seconds":900}
+                }}))
+                .unwrap(),
+            )))
+        };
+        app.handle_tui_message(agy(0.3));
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::AntigravityLimits(
+            Err("offline".into()),
+        )));
+        app.handle_tui_message(agy(1.0));
+        assert!(
+            matches!(&app.notifications.state.pending[0].change,Change::Quota(v) if v.len()==2)
+        );
+        let go = |app: &mut TuiApp, workspace: Option<&str>, percent: i32, stale: bool| {
+            let generation = app.opencode_limits.begin_refresh(Instant::now());
+            let meter =
+                serde_json::json!({"percent":percent,"limited":false,"resetsAt":4102444800000_i64});
+            let data = serde_json::json!({"location":{},"data":{"workspace":{"id":workspace},"go":{"rolling":meter,"weekly":meter,"monthly":meter}}});
+            let outcome = crate::opencode_limits::parse_usage(&serde_json::to_vec(&data).unwrap());
+            if stale {
+                app.invalidate_opencode_limits();
+            }
+            app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::OpenCodeLimits(
+                generation,
+                Ok(outcome),
+            )));
+        };
+        go(&mut app, Some("first"), 80, false);
+        go(&mut app, Some("second"), 0, false);
+        go(&mut app, Some("second"), 50, false);
+        go(&mut app, Some("second"), 0, true);
+        assert_eq!(app.notifications.state.pending.len(), 1);
+        // A manual check refreshes the display and Doctor in the same workspace.
+        app.invalidate_opencode_limits();
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+            OpenCode, true,
+        )));
+        go(&mut app, Some("second"), 0, false);
+        assert!(
+            matches!(&app.notifications.state.pending[1].change,Change::Quota(v) if v.len()==2)
+        );
+        for (error, stale, refill) in [
+            ("offline", false, true),
+            (crate::opencode_limits::AUTH_FAILURE, true, true),
+            (crate::opencode_limits::AUTH_FAILURE, false, false),
+        ] {
+            let before = app.notifications.state.pending.len();
+            go(&mut app, Some("second"), 50, false);
+            let generation = app.opencode_limits.begin_refresh(Instant::now());
+            if stale {
+                app.invalidate_opencode_limits();
+            }
+            app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::OpenCodeLimits(
+                generation,
+                Err(error.into()),
+            )));
+            go(&mut app, None, 0, false);
+            assert_eq!(
+                app.notifications.state.pending.len(),
+                before + usize::from(refill)
+            );
+        }
+    }
+
+    #[test]
+    fn codex_startup_refill_waits_for_auth_in_either_order() {
+        let (_temp, root) = temp_git_root();
+        for limits_first in [true, false] {
+            for (mode, expected) in [("ChatGPT", 1), ("API key", 0)] {
+                let mut app = test_app(root.clone());
+                app.observe_codex_auth("ChatGPT");
+                let reset = Some(1_700_604_800);
+                app.observe_quota(Codex, 1_699_999_999, [("Weekly".into(), 20., reset)]);
+                let mut report = onboarding_doctor_report(Codex, true);
+                report.harnesses[0].auth = format!("signed in ({mode})");
+                let limits = TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+                    app.harness_limits_generation,
+                    HarnessLimitsRefresh {
+                        entries: Some(vec![codex_available_limit_entry(0., 0., None, reset)]),
+                        warning: None,
+                    },
+                ));
+                let doctor = TuiMessage::DoctorFinished(report);
+                let (first, second) = if limits_first {
+                    (limits, doctor)
+                } else {
+                    (doctor, limits)
+                };
+                app.handle_tui_message(first);
+                assert!(app.notifications.state.pending.is_empty());
+                app.handle_tui_message(second);
+                assert_eq!(app.notifications.state.pending.len(), expected);
+                assert_eq!(
+                    app.notifications.state.limits[&Codex]["Weekly"].remaining,
+                    100.
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_notification_state_is_preserved_after_observations_and_drain() {
+        let (_temp, root) = temp_git_root();
+        fs::create_dir_all(forgra_root(&root)).unwrap();
+        for original in [
+            "{invalid",
+            r#"{"version":2,"models":{},"limits":{},"pending":[],"future":true}"#,
+        ] {
+            fs::write(path(&root), original).unwrap();
+            let mut app = test_app(root.clone());
+            assert!(app.notifications.warning.is_some());
+            app.writer = Some(WorkspaceWriter::start(root.clone()));
+            app.observe_quota(Codex, 1, [("Weekly".into(), 20., Some(1000))]);
+            app.model_catalog_pending = true;
+            app.observe_catalog(&HarnessCatalog::with_static_fallbacks(), &[Codex]);
+            app.flush_workspace_writer().unwrap();
+            assert_eq!(fs::read_to_string(path(&root)).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn hourly_overlap_and_passive() {
+        let now = Instant::now();
+        let mut next = now + HOUR;
+        assert!(!hourly_due(now, &mut next, true, false));
+        assert!(hourly_due(now + HOUR, &mut next, true, false));
+        assert!(!hourly_due(next, &mut next, true, true));
+        assert!(!hourly_due(next, &mut next, false, false));
+    }
+
+    #[test]
+    fn writer_restart_banked_reset_and_failure() {
+        let (_temp, root) = temp_git_root();
+        let read = |app: &mut TuiApp, at, r| {
+            app.observe_quota(Codex, at, [("Weekly".into(), r, Some(1000))])
+        };
+        let mut app = test_app(root.clone());
+        app.writer = Some(WorkspaceWriter::start(root.clone()));
+        read(&mut app, 1, 15.);
+        read(&mut app, 2, 20.);
+        app.flush_workspace_writer().unwrap();
+        drop(app);
+        let mut app = test_app(root.clone());
+        app.writer = Some(WorkspaceWriter::start(root.clone()));
+        read(&mut app, 3, 100.);
+        assert_eq!(app.notifications.state.pending.len(), 1);
+        read(&mut app, 4, 20.);
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::BankedResetOutcome {
+            message: String::new(),
+            applied: true,
+        }));
+        read(&mut app, 5, 100.);
+        app.flush_workspace_writer().unwrap();
+        let loaded = Notifications::load(&root, &app.model_catalog, true);
+        assert_eq!(loaded.state.pending.len(), 1);
+        assert_eq!(loaded.state.pending[0].at, 3);
+        let invalid = root.join("invalid");
+        fs::write(&invalid, "file").unwrap();
+        app.writer = Some(WorkspaceWriter::start(invalid));
+        app.save_notices();
+        assert!(app.flush_workspace_writer().is_err());
+    }
+
+    #[test]
+    fn hidden_dashboard_details_dismiss_and_typing_without_io() {
+        let (_temp, root) = temp_git_root();
+        let mut app = test_app(root.clone());
+        app.writer = Some(WorkspaceWriter::start(root.clone()));
+        clear_startup_tab(&mut app);
+        app.side_panel_visible = false;
+        app.open_core_tab(MainView::Doctor);
+        app.notifications.state.models(Codex, ids(&["old"]), 1);
+        app.notifications
+            .state
+            .models(Codex, (0..100).map(|i| format!("model-{i}")).collect(), 2);
+        let (tx, _) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        let key = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        };
+        render_to_text(&mut app, 100, 30);
+        assert_eq!(app.notifications.deadline(), None);
+        app.open_core_tab(MainView::Dashboard);
+        app.focus_pane = FocusPane::Main;
+        {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                assert!(render_to_text(&mut app, 100, 30).contains("[n Details]"));
+            }
+            key(&mut app, KeyCode::Char('n'));
+            assert!(render_to_text(&mut app, 55, 24).contains("Esc Back"));
+            assert_eq!(app.notifications.deadline(), None);
+            key(&mut app, KeyCode::End);
+            assert!(render_to_text(&mut app, 55, 24).contains("Removed"));
+            key(&mut app, KeyCode::Esc);
+            assert!(render_to_text(&mut app, 42, 24).contains("Close"));
+            app.focus_pane = FocusPane::Composer;
+            for c in ['n', 'x'] {
+                key(&mut app, KeyCode::Char(c));
+            }
+            assert!(app.notifications.current.is_some());
+            app.focus_pane = FocusPane::Main;
+            key(&mut app, KeyCode::Char('x'));
+            assert!(app.notifications.current.is_none());
+        }
+        app.flush_workspace_writer().unwrap();
+        assert!(
+            Notifications::load(&root, &app.model_catalog, true)
+                .state
+                .pending
+                .is_empty()
+        );
+    }
+}

@@ -476,6 +476,13 @@ impl TuiApp {
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
+        self.refresh_catalog(app_tx, false);
+    }
+    pub(in crate::tui) fn refresh_catalog(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        hourly: bool,
+    ) {
         if !self.ensure_workspace_owner("refresh the model catalog") {
             return;
         }
@@ -483,6 +490,12 @@ impl TuiApp {
             return;
         }
         self.model_catalog_pending = true;
+        self.notifications.accepted.clear();
+        let unchanged = if hourly {
+            self.notifications.opencode_ids()
+        } else {
+            None
+        };
         let base = self.state_dir.clone();
         let cached = self.model_catalog.clone();
         let tx = app_tx.clone();
@@ -501,14 +514,19 @@ impl TuiApp {
             )
             .collect();
         tokio::spawn(async move {
-            let refresh =
-                crate::harness_catalog::refresh_progressively(base, cached, priority, |partial| {
+            let refresh = crate::harness_catalog::refresh_progressively(
+                base,
+                cached,
+                priority,
+                unchanged,
+                |partial| {
                     let _ = tx.send(TuiMessage::CatalogPartial(
                         partial.catalog.clone(),
                         partial.fresh.clone(),
                     ));
-                })
-                .await;
+                },
+            )
+            .await;
             let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
                 refresh,
             )));

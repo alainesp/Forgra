@@ -14,6 +14,9 @@ const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 impl TuiApp {
     pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
         let mut deadline = self.next_limit_reset(now);
+        if let Some(end) = self.notifications.deadline() {
+            merge_deadline(&mut deadline, end);
+        }
         if self.loading_diffs()
             || self.dashboard_composer_busy()
             || self.explanations.values().any(explain::Panel::loading)
@@ -1167,6 +1170,7 @@ async fn run_loop(
     let mut next_project_refresh = Instant::now() + PROJECT_REFRESH_INTERVAL;
     let mut next_active_task_refresh = Instant::now() + ACTIVE_TASK_REFRESH_INTERVAL;
     let mut next_queue_refresh = Instant::now() + ACTIVE_TASK_REFRESH_INTERVAL;
+    let mut next_catalog = Instant::now() + notifications::HOUR;
     let mut next_harness_limits_refresh = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
     let mut connector_sync_schedule = ConnectorSyncSchedule::new(app, Instant::now());
 
@@ -1362,6 +1366,14 @@ async fn run_loop(
             }
         }
         if app.pending_quit.is_none() {
+            if notifications::hourly_due(
+                now,
+                &mut next_catalog,
+                app.owns_workspace(),
+                app.model_catalog_pending,
+            ) {
+                app.refresh_catalog(&app_tx, true);
+            }
             if app.service_antigravity_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
@@ -1461,7 +1473,7 @@ async fn run_loop(
             project_refresh: Some(next_project_refresh),
             active_task_refresh: (!app.active_tasks.is_empty()).then_some(next_active_task_refresh),
             queue_refresh: Some(next_queue_refresh),
-            harness_limits_refresh: Some(next_harness_limits_refresh),
+            harness_limits_refresh: Some(next_harness_limits_refresh.min(next_catalog)),
             opencode_limits_refresh: app.next_opencode_limits_deadline(now),
             github_sync: next_connector_sync,
             pending_quit: app.pending_quit_deadline(),

@@ -3,6 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct TuiApp {
+    pub(super) notifications: notifications::Notifications,
     pub(super) workflows: Vec<WorkflowSummary>,
     pub(super) queue_order: queue_order::QueueOrder,
     pub(super) parked_launches: BTreeMap<Uuid, ParkedLaunch>,
@@ -476,6 +477,8 @@ impl TuiApp {
         let workflow_target_settings_cache =
             load_workflow_target_settings(&state_dir, git_dir.as_deref());
 
+        let notifications =
+            notifications::Notifications::load(&state_dir, &model_catalog, owns_workspace);
         let mut app = Self {
             workflows,
             recent_tasks,
@@ -637,6 +640,7 @@ impl TuiApp {
             charts: ChartsState::from_filters(ui_state.charts.clone()),
             workflow_overrides: config.workflow_overrides,
             workflow_git_delivery: config.workflow_git_delivery,
+            notifications,
             model_catalog,
             model_probes: Default::default(),
             opencode_read: None,

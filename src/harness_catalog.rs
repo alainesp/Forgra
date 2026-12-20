@@ -414,6 +414,9 @@ pub struct HarnessCatalogEntry {
     pub antigravity_model_labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opencode_agents: Vec<String>,
+    /// IDs from the standalone listing, before session and targeted probe additions.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) opencode_listed_models: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) generation: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -707,13 +710,14 @@ pub async fn refresh_tui_model_catalog(
     base: Utf8PathBuf,
     cached: HarnessCatalog,
 ) -> CatalogRefresh {
-    refresh_progressively(base, cached, Vec::new(), |_| {}).await
+    refresh_progressively(base, cached, Vec::new(), None, |_| {}).await
 }
 
 pub(crate) async fn refresh_progressively(
     base: Utf8PathBuf,
     cached: HarnessCatalog,
     priority: Vec<String>,
+    unchanged: Option<BTreeSet<String>>,
     mut publish: impl FnMut(&CatalogRefresh),
 ) -> CatalogRefresh {
     if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
@@ -734,9 +738,10 @@ pub(crate) async fn refresh_progressively(
         let tx = tx.clone();
         let base = base.clone();
         let priority = priority.clone();
+        let unchanged = unchanged.as_ref();
         async move {
             let result = if kind == HarnessKind::OpenCode {
-                discover_opencode_catalog(&base, priority, |entry| {
+                discover_opencode_catalog(&base, priority, unchanged, |entry| {
                     let _ = tx.send((kind, Ok((entry, vec![]))));
                 })
                 .await
@@ -935,6 +940,7 @@ pub fn parse_opencode_models(text: &str) -> Result<HarnessCatalogEntry> {
     }
     Ok(HarnessCatalogEntry {
         models,
+        opencode_listed_models: seen.into_iter().map(str::to_owned).collect(),
         fallback_efforts: Vec::new(),
         ..Default::default()
     })
@@ -988,7 +994,7 @@ async fn discover_harness_catalog(
                 .await?,
             Vec::new(),
         )),
-        HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], |_| {}).await,
+        HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], None, |_| {}).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
@@ -996,6 +1002,7 @@ async fn discover_harness_catalog(
 async fn discover_opencode_catalog(
     base: &Utf8Path,
     priority: Vec<String>,
+    unchanged: Option<&BTreeSet<String>>,
     publish: impl FnOnce(HarnessCatalogEntry),
 ) -> Result<(HarnessCatalogEntry, Vec<String>)> {
     let harness = HarnessKind::OpenCode;
@@ -1015,6 +1022,9 @@ async fn discover_opencode_catalog(
                     catalog_command_label(harness, OPENCODE_CATALOG_ARGS)
                 )
             })?;
+            if unchanged == Some(&entry.opencode_listed_models) {
+                return Ok((entry, vec![]));
+            }
             publish(entry.clone());
             let mut models: Vec<String> = entry
                 .models

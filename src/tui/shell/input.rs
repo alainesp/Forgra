@@ -24,6 +24,13 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(false);
         }
+        if key.kind == KeyEventKind::Press
+            && self.notifications.details_open()
+            && !self.notice_obstructed()
+            && self.notifications.dialog_key(key.code)
+        {
+            return Ok(false);
+        }
         self.error_message = None;
         if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
             if key.kind == KeyEventKind::Press
@@ -219,6 +226,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
+        if !self.notice_obstructed() && self.notifications.details_open() {
+            return Ok(());
+        }
         if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
             return Ok(());
         }
@@ -630,6 +640,12 @@ impl TuiApp {
         key: KeyEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
+        if view == MainView::Dashboard
+            && key.modifiers.is_empty()
+            && self.notifications.action(key.code)
+        {
+            return;
+        }
         if let Some(scope) = dashboard_card_scope_for_view(view) {
             if is_ctrl_char(key, 'a') {
                 self.select_all_dashboard_card_text_for_scope(scope);
@@ -730,6 +746,9 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if !self.notice_obstructed() && self.notifications.mouse(mouse) {
             return Ok(false);
         }
         if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {

@@ -2777,6 +2777,663 @@ fn archived_task_card_favorite_action_toggles_with_mouse_and_keyboard() {
     assert!(dashboard_card_recent_ids(&app.archived_task_cards()).contains(&task_id));
 }
 
+fn persist_chat_record(
+    root: &Utf8Path,
+    harness: InteractiveHarness,
+    title: &str,
+    status: InteractiveSessionStatus,
+) -> InteractiveSessionRecord {
+    let transcript = interactive_transcript_dir(root).join(format!(
+        "{}-{}.log",
+        harness.id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut record = InteractiveSessionRecord::new(
+        harness,
+        title.to_owned(),
+        root.to_path_buf(),
+        Some(transcript),
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    if status != InteractiveSessionStatus::Running {
+        record.mark_terminal(status);
+    }
+    save_interactive_session(root, &record).unwrap();
+    record
+}
+
+fn dashboard_session_favorite_hit(
+    app: &TuiApp,
+    scope: TaskDetailHitScope,
+    session_id: uuid::Uuid,
+    favorite: bool,
+) -> MainContentHit {
+    main_hit_with_scope(app, scope, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardAction {
+                selection: TaskCardSelection::Session(id),
+                action: DashboardCardAction::Favorite(state),
+            } if *id == session_id && *state == favorite
+        )
+    })
+}
+
+#[test]
+fn standalone_chat_card_favorites_toggle_with_mouse_and_keyboard_for_all_providers() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+        app.icon_mode = IconMode::Ascii;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+
+        for status in [
+            InteractiveSessionStatus::Running,
+            InteractiveSessionStatus::Completed,
+            InteractiveSessionStatus::Failed,
+            InteractiveSessionStatus::Killed,
+        ] {
+            let record = persist_chat_record(
+                &root,
+                harness,
+                &format!("{} {status:?}", harness.label()),
+                status,
+            );
+            let session_id = record.id;
+            let updated_at = record.updated_at;
+            app.interactive_sessions = vec![record];
+            app.selected_task_card = Some(TaskCardSelection::Session(session_id));
+            app.error_message = None;
+            app.status_message = None;
+
+            let buffer = render_to_buffer(&mut app, 130, 30);
+            let card = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                matches!(
+                    kind,
+                    MainContentHitKind::DashboardCard(TaskCardSelection::Session(id))
+                        if *id == session_id
+                )
+            });
+            let favorite = dashboard_session_favorite_hit(
+                &app,
+                TaskDetailHitScope::Dashboard,
+                session_id,
+                false,
+            );
+            assert_eq!(favorite.area.y, card.area.y.saturating_add(1));
+            assert_eq!(favorite.area.width, 1);
+            assert_eq!(
+                favorite.area.x,
+                card.area
+                    .x
+                    .saturating_add(card.area.width)
+                    .saturating_sub(3)
+                    .saturating_sub(favorite.area.width)
+            );
+            assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "f");
+            if status == InteractiveSessionStatus::Running {
+                assert!(dashboard_action_hit_exists(
+                    &app,
+                    TaskCardSelection::Session(session_id),
+                    DashboardCardAction::Abort
+                ));
+            } else {
+                assert!(dashboard_action_hit_exists(
+                    &app,
+                    TaskCardSelection::Session(session_id),
+                    DashboardCardAction::Cleanup
+                ));
+            }
+
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                favorite.area.x,
+                favorite.area.y,
+            ));
+
+            let stored: InteractiveSessionRecord =
+                read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+            assert!(stored.favorite);
+            assert_eq!(stored.updated_at, updated_at);
+            assert!(
+                app.interactive_sessions
+                    .iter()
+                    .find(|record| record.id == session_id)
+                    .unwrap()
+                    .favorite
+            );
+
+            let buffer = render_to_buffer(&mut app, 130, 30);
+            let favorite = dashboard_session_favorite_hit(
+                &app,
+                TaskDetailHitScope::Dashboard,
+                session_id,
+                true,
+            );
+            assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "*");
+
+            drive_core_tab_key(
+                &mut app,
+                MainView::Dashboard,
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                &app_tx,
+            );
+
+            let stored: InteractiveSessionRecord =
+                read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+            assert!(!stored.favorite);
+            assert_eq!(stored.updated_at, updated_at);
+            assert!(
+                !app.interactive_sessions
+                    .iter()
+                    .find(|record| record.id == session_id)
+                    .unwrap()
+                    .favorite
+            );
+            assert_eq!(
+                app.selected_task_card,
+                Some(TaskCardSelection::Session(session_id))
+            );
+            assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        }
+    }
+}
+
+#[test]
+fn archived_chat_favorite_returns_to_favorite_and_unstar_restores_archive() {
+    let (_temp, root) = temp_root();
+    let old = OffsetDateTime::now_utc() - time::Duration::hours(24);
+    let mut record = persist_chat_record(
+        &root,
+        InteractiveHarness::OpenCode,
+        "archived chat star",
+        InteractiveSessionStatus::Completed,
+    );
+    record.updated_at = old;
+    record.completed_at = Some(old);
+    save_interactive_session(&root, &record).unwrap();
+    let session_id = record.id;
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.icon_mode = IconMode::Ascii;
+    app.dashboard_max_age_hours = 1;
+    app.dashboard_max_age_hours_config = Some(1);
+    app.open_core_tab(MainView::ArchivedTasks);
+
+    let buffer = render_to_buffer(&mut app, 130, 28);
+    let card = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardCard(TaskCardSelection::Session(id))
+                if *id == session_id
+        )
+    });
+    let favorite =
+        dashboard_session_favorite_hit(&app, TaskDetailHitScope::ArchivedTasks, session_id, false);
+    assert_eq!(favorite.area.y, card.area.y.saturating_add(1));
+    assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "f");
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        favorite.area.x,
+        favorite.area.y,
+    ));
+
+    let stored: InteractiveSessionRecord =
+        read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+    assert!(stored.favorite);
+    assert_eq!(stored.updated_at, old);
+    assert!(app.archived_task_cards().is_empty());
+    assert_eq!(app.archived_task_card, None);
+
+    app.open_core_tab(MainView::Dashboard);
+    let buffer = render_to_buffer(&mut app, 130, 28);
+    assert!(text_position(&buffer, "Favorite").is_some());
+    let favorite =
+        dashboard_session_favorite_hit(&app, TaskDetailHitScope::Dashboard, session_id, true);
+    assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "*");
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Session(session_id))
+    );
+
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+    );
+
+    let stored: InteractiveSessionRecord =
+        read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+    assert!(!stored.favorite);
+    assert_eq!(stored.updated_at, old);
+    assert!(
+        app.dashboard_cards()
+            .iter()
+            .all(|card| card.selection != TaskCardSelection::Session(session_id))
+    );
+    assert!(
+        app.archived_task_cards()
+            .iter()
+            .any(|card| card.selection == TaskCardSelection::Session(session_id))
+    );
+    app.open_core_tab(MainView::ArchivedTasks);
+    let buffer = render_to_buffer(&mut app, 130, 28);
+    let text = buffer_to_text(&buffer);
+    assert!(
+        text_position(&buffer, "Archived chat star").is_some(),
+        "{text}"
+    );
+    let favorite =
+        dashboard_session_favorite_hit(&app, TaskDetailHitScope::ArchivedTasks, session_id, false);
+    assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "f");
+}
+
+#[test]
+fn chat_favorite_survives_restart_and_preserves_record_fields() {
+    let (_temp, root) = temp_root();
+    let mut record = persist_chat_record(
+        &root,
+        InteractiveHarness::Antigravity,
+        "persistent chat star",
+        InteractiveSessionStatus::Running,
+    );
+    let turn = record.push_running_turn(Some("gemini-4-neon-low".to_owned()), None);
+    record.update_turn_usage(
+        Some(turn),
+        StepUsageMetrics {
+            tokens_read: 200,
+            tokens_written: 50,
+            ..StepUsageMetrics::default()
+        },
+        Vec::new(),
+    );
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    let updated_at = OffsetDateTime::now_utc() - time::Duration::minutes(5);
+    record.updated_at = updated_at;
+    save_interactive_session(&root, &record).unwrap();
+    let session_id = record.id;
+    let before = serde_json::to_value(&record).unwrap();
+
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.interactive_sessions = vec![record.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Session(session_id));
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+    );
+
+    let stored: serde_json::Value =
+        read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+    assert_eq!(stored["favorite"], serde_json::json!(true));
+    let mut stored_without_favorite = stored.clone();
+    stored_without_favorite
+        .as_object_mut()
+        .unwrap()
+        .remove("favorite");
+    assert_eq!(stored_without_favorite, before);
+    assert_eq!(
+        app.interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap()
+            .live_tab_id,
+        Some(7)
+    );
+    assert_eq!(
+        app.interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap()
+            .updated_at,
+        updated_at
+    );
+    drop(app);
+
+    let mut restarted = test_app(root.clone());
+    restarted.icon_mode = IconMode::Ascii;
+    let loaded = restarted
+        .interactive_sessions
+        .iter()
+        .find(|record| record.id == session_id)
+        .unwrap();
+    assert!(loaded.favorite);
+    assert_eq!(loaded.updated_at, updated_at);
+    assert_eq!(loaded.turns.len(), 1);
+    assert_eq!(loaded.turns[0].usage.tokens_read, 200);
+    restarted.selected_task_card = Some(TaskCardSelection::Session(session_id));
+    let buffer = render_to_buffer(&mut restarted, 130, 28);
+    let favorite =
+        dashboard_session_favorite_hit(&restarted, TaskDetailHitScope::Dashboard, session_id, true);
+    assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "*");
+    drive_core_tab_key(
+        &mut restarted,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+    );
+    let stored_without_favorite: serde_json::Value =
+        read_json(interactive_session_metadata_path(&root, session_id)).unwrap();
+    assert!(stored_without_favorite.get("favorite").is_none());
+    assert_eq!(stored_without_favorite, before);
+    drop(restarted);
+
+    let legacy = test_app(root.clone());
+    assert!(
+        !legacy
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap()
+            .favorite
+    );
+}
+
+#[test]
+fn chat_favorite_failed_write_keeps_state_and_surfaces_error() {
+    let (_temp, root) = temp_root();
+    let record = persist_chat_record(
+        &root,
+        InteractiveHarness::Codex,
+        "failing chat star",
+        InteractiveSessionStatus::Completed,
+    );
+    let session_id = record.id;
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.icon_mode = IconMode::Ascii;
+    app.interactive_sessions = vec![record];
+    app.selected_task_card = Some(TaskCardSelection::Session(session_id));
+    let path = interactive_session_metadata_path(&root, session_id);
+    let expected_path = path.as_std_path().to_path_buf();
+    let _fault = set_before_persist_fault_hook(move |path| {
+        if path == expected_path {
+            anyhow::bail!("injected chat favorite failure");
+        }
+        Ok(())
+    });
+
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+    );
+
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("injected chat favorite failure")),
+        "{:?}",
+        app.error_message
+    );
+    assert!(
+        app.interactive_session_warning
+            .as_deref()
+            .is_some_and(|message| message.contains("Interactive session save failed")),
+        "{:?}",
+        app.interactive_session_warning
+    );
+    assert!(
+        !app.interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap()
+            .favorite
+    );
+    let stored: InteractiveSessionRecord = read_json(&path).unwrap();
+    assert!(!stored.favorite);
+    let buffer = render_to_buffer(&mut app, 130, 28);
+    let favorite =
+        dashboard_session_favorite_hit(&app, TaskDetailHitScope::Dashboard, session_id, false);
+    assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "f");
+}
+
+#[test]
+fn passive_window_displays_chat_favorites_but_rejects_toggles() {
+    let (_temp, root) = temp_root();
+    let plain = persist_chat_record(
+        &root,
+        InteractiveHarness::Codex,
+        "passive plain",
+        InteractiveSessionStatus::Completed,
+    );
+    let mut starred = persist_chat_record(
+        &root,
+        InteractiveHarness::Antigravity,
+        "passive starred",
+        InteractiveSessionStatus::Completed,
+    );
+    starred.favorite = true;
+    save_interactive_session(&root, &starred).unwrap();
+    let owner = test_app(root.clone());
+    assert!(owner.owns_workspace());
+    let (mut passive, app_tx, _) = test_app_with_channels(root.clone());
+    assert!(!passive.owns_workspace());
+    passive.icon_mode = IconMode::Ascii;
+    passive.dashboard_max_age_hours = 1;
+    passive.dashboard_max_age_hours_config = Some(1);
+
+    let buffer = render_to_buffer(&mut passive, 180, 36);
+    let plain_hit =
+        dashboard_session_favorite_hit(&passive, TaskDetailHitScope::Dashboard, plain.id, false);
+    let starred_hit =
+        dashboard_session_favorite_hit(&passive, TaskDetailHitScope::Dashboard, starred.id, true);
+    assert_eq!(buffer[(plain_hit.area.x, plain_hit.area.y)].symbol(), "f");
+    assert_eq!(
+        buffer[(starred_hit.area.x, starred_hit.area.y)].symbol(),
+        "*"
+    );
+
+    passive.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        plain_hit.area.x,
+        plain_hit.area.y,
+    ));
+    assert_passive_error(&passive);
+    let stored_plain: InteractiveSessionRecord =
+        read_json(interactive_session_metadata_path(&root, plain.id)).unwrap();
+    assert!(!stored_plain.favorite);
+    assert!(
+        !passive
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == plain.id)
+            .unwrap()
+            .favorite
+    );
+
+    passive.error_message = None;
+    passive.selected_task_card = Some(TaskCardSelection::Session(starred.id));
+    drive_core_tab_key(
+        &mut passive,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+    );
+    assert_passive_error(&passive);
+    let stored_starred: InteractiveSessionRecord =
+        read_json(interactive_session_metadata_path(&root, starred.id)).unwrap();
+    assert!(stored_starred.favorite);
+    assert!(
+        passive
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == starred.id)
+            .unwrap()
+            .favorite
+    );
+}
+
+#[test]
+fn chat_favorite_title_uses_each_icon_mode_and_narrow_card_layout() {
+    for (mode, open, filled) in [
+        (IconMode::Ascii, "f", "*"),
+        (IconMode::Unicode, "☆", "★"),
+        (IconMode::Nerd, "\u{f006}", "\u{f005}"),
+    ] {
+        let (_temp, root) = temp_root();
+        let record = persist_chat_record(
+            &root,
+            InteractiveHarness::Codex,
+            "a narrow but still clearly titled standalone chat favorite",
+            InteractiveSessionStatus::Completed,
+        );
+        let session_id = record.id;
+        let (mut app, _, _) = test_app_with_channels(root.clone());
+        app.icon_mode = mode;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        app.interactive_sessions = vec![record];
+        app.selected_task_card = Some(TaskCardSelection::Session(session_id));
+
+        let buffer = render_to_buffer(&mut app, 40, 28);
+        let card = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+            matches!(
+                kind,
+                MainContentHitKind::DashboardCard(TaskCardSelection::Session(id))
+                    if *id == session_id
+            )
+        });
+        let favorite =
+            dashboard_session_favorite_hit(&app, TaskDetailHitScope::Dashboard, session_id, false);
+        assert_eq!(favorite.area.y, card.area.y.saturating_add(1));
+        assert_eq!(favorite.area.width, 1);
+        assert_eq!(
+            favorite.area.x,
+            card.area
+                .x
+                .saturating_add(card.area.width)
+                .saturating_sub(3)
+                .saturating_sub(favorite.area.width)
+        );
+        assert!(favorite.area.x >= card.area.x);
+        assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), open);
+
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            favorite.area.x,
+            favorite.area.y,
+        ));
+        let buffer = render_to_buffer(&mut app, 40, 28);
+        let favorite =
+            dashboard_session_favorite_hit(&app, TaskDetailHitScope::Dashboard, session_id, true);
+        assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), filled);
+    }
+}
+
+#[test]
+fn chat_favorite_cards_render_cold_and_warm_without_io() {
+    let (_temp, root) = temp_root();
+    let mut starred = persist_chat_record(
+        &root,
+        InteractiveHarness::OpenCode,
+        "starred without io",
+        InteractiveSessionStatus::Completed,
+    );
+    starred.favorite = true;
+    save_interactive_session(&root, &starred).unwrap();
+    let mut old = persist_chat_record(
+        &root,
+        InteractiveHarness::Codex,
+        "archived without io",
+        InteractiveSessionStatus::Completed,
+    );
+    let old_time = OffsetDateTime::now_utc() - time::Duration::hours(24);
+    old.updated_at = old_time;
+    old.completed_at = Some(old_time);
+    save_interactive_session(&root, &old).unwrap();
+    let mut app = test_app(root.clone());
+    app.icon_mode = IconMode::Ascii;
+    app.dashboard_max_age_hours = 1;
+    app.dashboard_max_age_hours_config = Some(1);
+    app.open_core_tab(MainView::Dashboard);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 130, 30);
+            assert!(text_position(&buffer, "Favorite").is_some());
+        }
+    }
+    app.open_core_tab(MainView::ArchivedTasks);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 130, 30);
+            let text = buffer_to_text(&buffer);
+            assert!(
+                text_position(&buffer, "Archived without io").is_some(),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stale_chat_projection_does_not_replace_favorite_toggle() {
+    let (_temp, root) = temp_root();
+    let record = persist_chat_record(
+        &root,
+        InteractiveHarness::OpenCode,
+        "stale favorite chat",
+        InteractiveSessionStatus::Completed,
+    );
+    let session_id = record.id;
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.interactive_sessions = vec![record.clone()];
+    app.selected_task_card = Some(TaskCardSelection::Session(session_id));
+    let stale_generation = app.task_dashboard_projection.begin_refresh().unwrap();
+
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &app_tx,
+    );
+    let stale_snapshot = TaskDashboardSnapshot {
+        interactive_sessions: vec![record],
+        ..TaskDashboardSnapshot::default()
+    };
+    app.handle_projection_message(
+        TuiProjectionMessage::TaskDashboard {
+            generation: stale_generation,
+            result: Ok(Box::new(stale_snapshot)),
+        },
+        None,
+    );
+    assert!(
+        app.interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap()
+            .favorite
+    );
+
+    let current_generation = app.task_dashboard_projection.begin_refresh().unwrap();
+    let fresh_snapshot = TaskDashboardSnapshot {
+        interactive_sessions: load_interactive_sessions(&app.state_dir).unwrap(),
+        ..TaskDashboardSnapshot::default()
+    };
+    app.handle_projection_message(
+        TuiProjectionMessage::TaskDashboard {
+            generation: current_generation,
+            result: Ok(Box::new(fresh_snapshot)),
+        },
+        None,
+    );
+    assert!(
+        app.interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap()
+            .favorite
+    );
+}
+
 #[test]
 fn dashboard_favorites_sort_newest_first_and_leave_archive() {
     let (_temp, root) = temp_root();

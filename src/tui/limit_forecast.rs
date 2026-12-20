@@ -963,6 +963,7 @@ mod tests {
             empty_review: false,
             composer_settings: None,
             linked_session: None,
+            favorite: false,
             id: Uuid::new_v4(),
             harness,
             title: "interactive".to_owned(),

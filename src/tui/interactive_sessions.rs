@@ -104,6 +104,8 @@ pub(super) struct InteractiveSessionRecord {
     pub(super) acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) linked_session: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) favorite: bool,
     pub(super) id: Uuid,
     pub(super) harness: InteractiveHarness,
     pub(super) title: String,
@@ -536,6 +538,7 @@ impl InteractiveSessionRecord {
             agent_selection: None,
             composer_settings: None,
             linked_session: None,
+            favorite: false,
             id: Uuid::new_v4(),
             harness,
             title,
@@ -1091,6 +1094,19 @@ pub(super) fn save_interactive_session(
     write_interactive_session(base, record)
 }
 
+pub(super) fn toggle_interactive_session_favorite(
+    base: &Utf8Path,
+    session_id: Uuid,
+) -> Result<InteractiveSessionRecord> {
+    let _guard = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut record =
+        read_interactive_session(&interactive_session_metadata_path(base, session_id))?;
+    anyhow::ensure!(record.id == session_id, "session changed");
+    record.favorite = !record.favorite;
+    write_interactive_session(base, &record)?;
+    Ok(record)
+}
+
 fn write_interactive_session(base: &Utf8Path, record: &InteractiveSessionRecord) -> Result<()> {
     if let Some(ask) = &record.ask {
         ask.key.store(base)?;
@@ -1346,7 +1362,10 @@ pub(super) fn interactive_session_archived(
     now: OffsetDateTime,
     dashboard_max_age_hours: usize,
 ) -> bool {
-    if dashboard_max_age_hours == 0 || record.status != InteractiveSessionStatus::Completed {
+    if record.favorite
+        || dashboard_max_age_hours == 0
+        || record.status != InteractiveSessionStatus::Completed
+    {
         return false;
     }
     let max_age = time::Duration::hours(dashboard_max_age_hours as i64);
@@ -2328,6 +2347,64 @@ mod tests {
         assert!(!attachment_path.exists());
         assert!(!terminal_result_path.exists());
         assert!(!interactive_session_metadata_path(&root, session_id).exists());
+    }
+
+    #[test]
+    fn session_favorite_roundtrip_defaults_omits_false_and_preserves_fields() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::OpenCode,
+            "Favorite roundtrip".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            9,
+        );
+        let turn = record.push_running_turn(Some("opencode-go/gpt-6-luna".to_owned()), None);
+        record.update_turn_usage(
+            Some(turn),
+            StepUsageMetrics {
+                tokens_read: 120,
+                tokens_written: 30,
+                ..StepUsageMetrics::default()
+            },
+            Vec::new(),
+        );
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        let updated_at = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(2);
+        record.updated_at = updated_at;
+        save_interactive_session(&root, &record).unwrap();
+
+        let path = interactive_session_metadata_path(&root, record.id);
+        let before = serde_json::to_value(&record).unwrap();
+        assert!(before.get("favorite").is_none());
+        let mut legacy = before.clone();
+        legacy.as_object_mut().unwrap().remove("favorite");
+        crate::artifacts::write_json(&path, &legacy).unwrap();
+        let loaded: InteractiveSessionRecord = read_json(&path).unwrap();
+        assert!(!loaded.favorite);
+
+        let toggled = toggle_interactive_session_favorite(&root, record.id).unwrap();
+        assert!(toggled.favorite);
+        assert_eq!(toggled.updated_at, updated_at);
+        assert_eq!(toggled.live_tab_id, Some(9));
+        let stored: serde_json::Value = read_json(&path).unwrap();
+        assert_eq!(stored["favorite"], serde_json::json!(true));
+        let mut stored_without_favorite = stored.clone();
+        stored_without_favorite
+            .as_object_mut()
+            .unwrap()
+            .remove("favorite");
+        assert_eq!(stored_without_favorite, before);
+
+        let untoggled = toggle_interactive_session_favorite(&root, record.id).unwrap();
+        assert!(!untoggled.favorite);
+        assert_eq!(untoggled.updated_at, updated_at);
+        assert_eq!(untoggled.live_tab_id, Some(9));
+        let stored_without_favorite: serde_json::Value = read_json(&path).unwrap();
+        assert!(stored_without_favorite.get("favorite").is_none());
+        assert_eq!(stored_without_favorite, before);
     }
 
     #[test]

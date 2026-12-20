@@ -1070,6 +1070,7 @@ impl TuiApp {
         for session in &self.interactive_sessions {
             session.id.hash(&mut hasher);
             format!("{:?}", session.status).hash(&mut hasher);
+            session.favorite.hash(&mut hasher);
             session.turns.len().hash(&mut hasher);
             for turn in session.turns.iter().filter(|turn| turn.status.is_running()) {
                 if let Some(snapshot) = self
@@ -1738,13 +1739,24 @@ impl TuiApp {
         if !running {
             aggregate_metadata.context = None;
         }
+        let section = if done {
+            if record.favorite {
+                DashboardCardSection::Favorite
+            } else {
+                DashboardCardSection::Done
+            }
+        } else {
+            DashboardCardSection::Active
+        };
+        let mut actions = vec![DashboardCardAction::Favorite(record.favorite)];
+        if running {
+            actions.push(DashboardCardAction::Abort);
+        } else {
+            actions.push(DashboardCardAction::Cleanup);
+        }
         DashboardCard {
             selection: TaskCardSelection::Session(record.id),
-            section: if done {
-                DashboardCardSection::Done
-            } else {
-                DashboardCardSection::Active
-            },
+            section,
             name: record.title.clone(),
             subtask_badge: None,
             status: record.status.label().to_owned(),
@@ -1762,11 +1774,7 @@ impl TuiApp {
             running,
             waiting_for_user: false,
             done,
-            actions: if running {
-                vec![DashboardCardAction::Abort]
-            } else {
-                vec![DashboardCardAction::Cleanup]
-            },
+            actions,
             steps: interactive_session_step_summaries_with_live(record, now, &live_snapshots),
             synthetic_step_state: Some(interactive_session_step_state(record.status)),
         }
@@ -2880,30 +2888,51 @@ impl TuiApp {
         scope: TaskDetailHitScope,
         selection: TaskCardSelection,
     ) {
-        let Some(task_id) = self.task_id_for_task_card_selection(selection) else {
-            self.error_message = Some("task metadata is not available yet".to_owned());
+        if !self.ensure_workspace_owner("toggle favorites") {
             return;
-        };
+        }
         let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
             return;
         };
         let before = self.task_cards_for_feed(feed);
+        if let TaskCardSelection::Session(session_id) = selection {
+            match toggle_interactive_session_favorite(&self.state_dir, session_id) {
+                Ok(persisted) => {
+                    if let Some(record) = self
+                        .interactive_sessions
+                        .iter_mut()
+                        .find(|record| record.id == session_id)
+                    {
+                        record.favorite = persisted.favorite;
+                    }
+                    self.dashboard_frame_cache.clear();
+                    self.invalidate_task_dashboard_projection(None);
+                    self.interactive_session_warning = None;
+                    let state = if persisted.favorite {
+                        "favorited"
+                    } else {
+                        "unfavorited"
+                    };
+                    self.status_message = Some(format!("interactive session {session_id} {state}"));
+                    self.restore_selection_after_favorite_toggle(scope, feed, selection, &before);
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("{error:#}"));
+                    self.interactive_session_warning =
+                        Some(format!("Interactive session save failed: {error:#}"));
+                }
+            }
+            return;
+        }
+        let Some(task_id) = self.task_id_for_task_card_selection(selection) else {
+            self.error_message = Some("task metadata is not available yet".to_owned());
+            return;
+        };
         match self.toggle_task_favorite(task_id) {
             Ok(metadata) => {
                 self.refresh_tasks();
                 self.dashboard_frame_cache.clear();
-                let after = self.task_cards_for_feed(feed);
-                let index = before
-                    .iter()
-                    .position(|card| card.selection == selection)
-                    .unwrap_or(0);
-                let selected = after
-                    .iter()
-                    .find(|card| card.selection == selection)
-                    .or_else(|| after.get(index))
-                    .or_else(|| after.last())
-                    .map(|card| card.selection);
-                self.set_selected_task_card_for_scope(scope, selected);
+                self.restore_selection_after_favorite_toggle(scope, feed, selection, &before);
                 let state = if metadata.favorite {
                     "favorited"
                 } else {
@@ -2913,6 +2942,27 @@ impl TuiApp {
             }
             Err(error) => self.error_message = Some(format!("{error:#}")),
         }
+    }
+
+    fn restore_selection_after_favorite_toggle(
+        &mut self,
+        scope: TaskDetailHitScope,
+        feed: DashboardTaskFeed,
+        selection: TaskCardSelection,
+        before: &[DashboardCard],
+    ) {
+        let after = self.task_cards_for_feed(feed);
+        let index = before
+            .iter()
+            .position(|card| card.selection == selection)
+            .unwrap_or(0);
+        let selected = after
+            .iter()
+            .find(|card| card.selection == selection)
+            .or_else(|| after.get(index))
+            .or_else(|| after.last())
+            .map(|card| card.selection);
+        self.set_selected_task_card_for_scope(scope, selected);
     }
 
     fn task_id_for_task_card_selection(&self, selection: TaskCardSelection) -> Option<Uuid> {
@@ -6492,7 +6542,13 @@ mod tests {
         let running_card = dashboard_session_card(&cards, running.id);
         assert_eq!(running_card.section, DashboardCardSection::Active);
         assert_eq!(running_card.status, "RUNNING");
-        assert_eq!(running_card.actions, vec![DashboardCardAction::Abort]);
+        assert_eq!(
+            running_card.actions,
+            vec![
+                DashboardCardAction::Favorite(false),
+                DashboardCardAction::Abort
+            ]
+        );
         assert_eq!(running_card.steps.len(), 1);
         assert_eq!(running_card.steps[0].label, "Antigravity");
         assert!(running_card.aggregate_metadata.text().contains("$--"));
@@ -6506,14 +6562,26 @@ mod tests {
         let completed_card = dashboard_session_card(&cards, completed.id);
         assert_eq!(completed_card.section, DashboardCardSection::Done);
         assert_eq!(completed_card.status, "COMPLETED");
-        assert_eq!(completed_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert_eq!(
+            completed_card.actions,
+            vec![
+                DashboardCardAction::Favorite(false),
+                DashboardCardAction::Cleanup
+            ]
+        );
         assert!(completed_card.done);
         assert_eq!(completed_card.steps[0].label, "Codex");
 
         let failed_card = dashboard_session_card(&cards, failed.id);
         assert_eq!(failed_card.section, DashboardCardSection::Active);
         assert_eq!(failed_card.status, "FAILED");
-        assert_eq!(failed_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert_eq!(
+            failed_card.actions,
+            vec![
+                DashboardCardAction::Favorite(false),
+                DashboardCardAction::Cleanup
+            ]
+        );
         assert!(!failed_card.done);
         assert_eq!(failed_card.steps[0].label, "Antigravity");
         assert_eq!(
@@ -6524,7 +6592,13 @@ mod tests {
         let killed_card = dashboard_session_card(&cards, killed.id);
         assert_eq!(killed_card.section, DashboardCardSection::Active);
         assert_eq!(killed_card.status, "KILLED");
-        assert_eq!(killed_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert_eq!(
+            killed_card.actions,
+            vec![
+                DashboardCardAction::Favorite(false),
+                DashboardCardAction::Cleanup
+            ]
+        );
         assert_eq!(killed_card.steps[0].label, "Antigravity");
         assert_eq!(
             killed_card.synthetic_step_state.unwrap().task_status,
@@ -6542,8 +6616,119 @@ mod tests {
         let archived_card = dashboard_session_card(&archived_cards, archived.id);
         assert_eq!(archived_card.section, DashboardCardSection::Done);
         assert_eq!(archived_card.status, "COMPLETED");
-        assert_eq!(archived_card.actions, vec![DashboardCardAction::Cleanup]);
+        assert_eq!(
+            archived_card.actions,
+            vec![
+                DashboardCardAction::Favorite(false),
+                DashboardCardAction::Cleanup
+            ]
+        );
         assert_eq!(archived_card.steps[0].label, "Antigravity");
+    }
+
+    #[test]
+    fn dashboard_chat_favorites_follow_status_and_archive_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        let now = OffsetDateTime::now_utc();
+        let old = now - time::Duration::hours(2);
+
+        for harness in InteractiveHarness::all() {
+            let mut running = dashboard_test_interactive_session(
+                &root,
+                harness,
+                "starred running",
+                InteractiveSessionStatus::Running,
+            );
+            running.favorite = true;
+            assert_eq!(
+                app.interactive_session_card(&running, now).section,
+                DashboardCardSection::Active
+            );
+            assert!(!interactive_session_archived(&running, now, 1));
+
+            let mut completed = dashboard_test_interactive_session(
+                &root,
+                harness,
+                "starred completed",
+                InteractiveSessionStatus::Completed,
+            );
+            completed.favorite = true;
+            let card = app.interactive_session_card(&completed, now);
+            assert_eq!(card.section, DashboardCardSection::Favorite);
+            assert!(card.actions.contains(&DashboardCardAction::Favorite(true)));
+            assert!(card.actions.contains(&DashboardCardAction::Cleanup));
+            assert!(!interactive_session_archived(&completed, now, 1));
+
+            let mut archived = dashboard_test_interactive_session(
+                &root,
+                harness,
+                "starred archived",
+                InteractiveSessionStatus::Completed,
+            );
+            archived.updated_at = old;
+            archived.completed_at = Some(old);
+            assert!(interactive_session_archived(&archived, now, 1));
+            archived.favorite = true;
+            assert!(!interactive_session_archived(&archived, now, 1));
+
+            for status in [
+                InteractiveSessionStatus::Failed,
+                InteractiveSessionStatus::Killed,
+            ] {
+                let mut stopped =
+                    dashboard_test_interactive_session(&root, harness, "starred stopped", status);
+                stopped.favorite = true;
+                assert_eq!(
+                    app.interactive_session_card(&stopped, now).section,
+                    DashboardCardSection::Active
+                );
+                assert!(!interactive_session_archived(&stopped, now, 1));
+            }
+        }
+
+        let mut chat = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Codex,
+            "favorite chat",
+            InteractiveSessionStatus::Completed,
+        );
+        chat.favorite = true;
+        let mut workflow = dashboard_test_task(&root, "favorite workflow", TaskStatus::Completed);
+        workflow.metadata.favorite = true;
+        app.recent_tasks = vec![workflow];
+        app.interactive_sessions = vec![chat.clone()];
+        let cards = app.dashboard_cards();
+        assert!(
+            cards
+                .iter()
+                .filter(|card| card.section == DashboardCardSection::Favorite)
+                .count()
+                == 2
+        );
+        assert_eq!(
+            dashboard_session_card(&cards, chat.id).section,
+            DashboardCardSection::Favorite
+        );
+
+        chat.favorite = false;
+        chat.updated_at = old;
+        chat.completed_at = Some(old);
+        app.interactive_sessions = vec![chat.clone()];
+        assert!(
+            app.dashboard_cards()
+                .iter()
+                .all(|card| { card.selection != TaskCardSelection::Session(chat.id) })
+        );
+        assert!(
+            app.archived_task_cards()
+                .iter()
+                .any(|card| card.selection == TaskCardSelection::Session(chat.id))
+        );
     }
 
     #[test]

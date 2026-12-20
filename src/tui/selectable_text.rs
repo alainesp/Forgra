@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthChar;
 pub(in crate::tui) struct SelectableTextBody {
     pub(in crate::tui) rows: Vec<SelectableTextRow>,
     copy_source: SelectableTextCopySource,
+    cue_lines: Vec<usize>,
     table: Option<Box<TablePrefix>>,
     pub(in crate::tui) call_rows: Vec<Range<usize>>,
     pub(in crate::tui) focus: Option<(Range<usize>, Style)>,
@@ -14,6 +15,7 @@ pub(in crate::tui) struct SelectableTextBody {
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SelectableTextRow {
     background: Option<Color>,
+    label_padding: Option<(usize, usize)>,
     tab_width: usize,
     pub(in crate::tui) spans: Vec<Span<'static>>,
     pub(in crate::tui) text: String,
@@ -69,6 +71,7 @@ pub(in crate::tui) struct ExactTextBuilder {
     width: usize,
     rows: Vec<SelectableTextRow>,
     source_lines: Vec<String>,
+    cue_lines: Vec<usize>,
 }
 
 impl ExactTextBuilder {
@@ -77,6 +80,7 @@ impl ExactTextBuilder {
             width: width.max(1),
             rows: Vec::new(),
             source_lines: Vec::new(),
+            cue_lines: Vec::new(),
         }
     }
 
@@ -104,6 +108,33 @@ impl ExactTextBuilder {
         start..self.rows.len()
     }
 
+    pub(in crate::tui) fn push_exchange(
+        &mut self,
+        lines: impl IntoIterator<Item = Line<'static>>,
+        edge: Span<'static>,
+    ) {
+        for line in lines {
+            let index = self.source_lines.len();
+            let cue = line.style.add_modifier.contains(Modifier::DIM);
+            if cue && index > 0 {
+                self.cue_lines.push(index + self.cue_lines.len());
+                let end = self.source_lines[index - 1].chars().count();
+                for mut row in exchange_rows(line, self.width, &edge, index) {
+                    row.source = SelectableTextRowSource::Exact {
+                        line: index - 1,
+                        start_column: end,
+                        end_column: end,
+                    };
+                    self.rows.push(row);
+                }
+            } else {
+                self.source_lines.push(line_plain_text(&line));
+                self.rows
+                    .extend(exchange_rows(line, self.width, &edge, index));
+            }
+        }
+    }
+
     pub(in crate::tui) fn finish(mut self) -> SelectableTextBody {
         if self.rows.is_empty() {
             self.push_block([Line::default()], None);
@@ -112,6 +143,7 @@ impl ExactTextBuilder {
             rows: self.rows,
             table: None,
             copy_source: SelectableTextCopySource::Exact(self.source_lines),
+            cue_lines: self.cue_lines,
             call_rows: Vec::new(),
             focus: None,
         }
@@ -198,6 +230,7 @@ impl SelectableTextBody {
         }
         if rows.is_empty() {
             rows.push(SelectableTextRow {
+                label_padding: None,
                 tab_width: 0,
                 background: None,
                 spans: Vec::new(),
@@ -210,6 +243,7 @@ impl SelectableTextBody {
         Self {
             rows,
             table: None,
+            cue_lines: Vec::new(),
             copy_source: SelectableTextCopySource::Markdown {
                 lines: preview.source_lines,
                 verbatim_select_all: false,
@@ -226,6 +260,9 @@ impl SelectableTextBody {
             unreachable!()
         };
         let offset = source.len();
+        for line in &mut self.cue_lines {
+            *line += offset;
+        }
         let lines = match &mut self.copy_source {
             SelectableTextCopySource::Exact(lines) => lines,
             SelectableTextCopySource::Markdown { lines, .. } => {
@@ -417,6 +454,8 @@ impl SelectableTextBody {
     }
 
     pub(in crate::tui) fn rows_for_exact_line(&self, line_index: usize) -> Vec<usize> {
+        // Fold coordinates include status lines that clipboard text omits.
+        let line_index = line_index - self.cue_lines.partition_point(|&cue| cue < line_index);
         let start = self.rows.partition_point(|row|matches!(row.source, SelectableTextRowSource::Exact {line,..} if line < line_index));
         let end = self.rows.partition_point(|row|matches!(row.source, SelectableTextRowSource::Exact {line,..} if line <= line_index));
         (start..end).collect()
@@ -541,6 +580,10 @@ impl SelectableTextBody {
             }
             if source == line {
                 let count = anchor.column.min(end_column) - start_column;
+                let count = match row.label_padding {
+                    Some((label, pad)) if count >= label => count + pad,
+                    _ => count,
+                };
                 let prefix = substring_until_char(source_text_for_display_row(row), count);
                 result = Some(SelectableTextPosition {
                     row: index,
@@ -570,6 +613,10 @@ impl SelectableTextBody {
                 .column
                 .saturating_sub(row.source_text_display_start),
         );
+        let offset = match row.label_padding {
+            Some((label, pad)) if offset > label => label + (offset - label).saturating_sub(pad),
+            _ => offset,
+        };
         Some(ExactTextPosition {
             line,
             column: start_column.saturating_add(offset).min(end_column),
@@ -682,6 +729,7 @@ where
         .into_iter()
         .map(|row| SelectableTextRow {
             background,
+            label_padding: None,
             tab_width: message_tab_width(width, indents),
             source: source_for_row(row.source_start_column, row.source_end_column),
             spans: row.spans,
@@ -724,6 +772,84 @@ fn hanging_indents(width: usize, indent: usize, first: bool) -> (usize, usize) {
         0
     };
     (if first { 0 } else { indent }, indent)
+}
+
+fn exchange_rows(
+    mut line: Line<'static>,
+    width: usize,
+    edge: &Span<'static>,
+    index: usize,
+) -> Vec<SelectableTextRow> {
+    let stacked = width < 33;
+    let indent = if stacked { 2 } else { 9 };
+    let label = (line.spans.len() == 2).then(|| line.spans.remove(0));
+    let offset = label.as_ref().map_or(0, Span::width);
+    let mut rows = wrap_line_with_source(
+        line,
+        width.saturating_sub(indent).max(1),
+        Some((0, 0)),
+        |start, end| SelectableTextRowSource::Exact {
+            line: index,
+            start_column: start + offset,
+            end_column: end + offset,
+        },
+    );
+    if stacked && label.is_some() {
+        rows.insert(
+            0,
+            SelectableTextRow {
+                label_padding: None,
+                background: rows[0].background,
+                tab_width: 2,
+                spans: vec![],
+                text: String::new(),
+                display_width: 0,
+                source_text_display_start: 0,
+                source: SelectableTextRowSource::Exact {
+                    line: index,
+                    start_column: 0,
+                    end_column: offset,
+                },
+            },
+        );
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        let mut prefix = vec![edge.clone()];
+        let first = i == 0 && label.is_some();
+        if first {
+            prefix.push(label.clone().unwrap());
+            if let SelectableTextRowSource::Exact { start_column, .. } = &mut row.source {
+                *start_column = 0;
+            }
+        }
+        let padding = if stacked {
+            0
+        } else {
+            7 - if first { offset } else { 0 }
+        };
+        if first && !stacked {
+            row.label_padding = Some((offset, padding));
+        }
+        prefix.push(Span::raw(" ".repeat(padding)));
+        row.source_text_display_start = if first { 2 } else { indent };
+        row.display_width += if stacked && first { 2 + offset } else { indent };
+        let prefix_text: String = prefix.iter().map(|s| s.content.as_ref()).collect();
+        row.text.insert_str(0, &prefix_text);
+        prefix.append(&mut row.spans);
+        row.spans = prefix;
+    }
+    rows
+}
+
+pub(super) fn exchange_preview(
+    line: &Line<'static>,
+    width: usize,
+    edge: &Span<'static>,
+) -> Vec<Line<'static>> {
+    exchange_rows(line.clone(), width, edge, 0)
+        .into_iter()
+        .map(|r| Line::from(r.spans).style(line.style))
+        .collect()
 }
 
 pub(super) fn wrap_user_preview(

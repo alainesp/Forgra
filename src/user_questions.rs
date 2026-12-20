@@ -12,6 +12,14 @@ use crate::workflows::types::{Step, UserQuestionOption, UserQuestionPresentation
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExplainIdentity {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<TranscriptField>,
     pub secret: bool,
     pub batch: bool,
     pub origin: Option<(camino::Utf8PathBuf, crate::harness_adapters::HarnessOptions)>,
@@ -21,6 +29,10 @@ impl ExplainIdentity {
     pub fn new(batch: bool) -> Box<Self> {
         Box::new(Self {
             id: Uuid::new_v4(),
+            decision: None,
+            retry: false,
+            keep_index: None,
+            fields: Vec::new(),
             secret: false,
             batch,
             origin: None,
@@ -29,6 +41,10 @@ impl ExplainIdentity {
 
     pub fn codex(question: &Value, batch: bool) -> Box<Self> {
         let mut identity = Self::new(batch);
+        identity.decision = question["question"]
+            .as_str()
+            .or_else(|| question["title"].as_str())
+            .map(str::to_owned);
         identity.secret = [
             "isSecret",
             "is_secret",
@@ -59,6 +75,234 @@ impl ExplainIdentity {
         }
         self.origin = Some((request.cwd.clone(), options));
         self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TranscriptField {
+    pub id: Uuid,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<String>,
+    pub prompt: String,
+    pub choices: Vec<(String, Value)>,
+}
+
+pub(crate) fn keeps_answer(
+    keep_index: Option<usize>,
+    selected: usize,
+    indices: &[usize],
+    notes: Option<&str>,
+) -> bool {
+    // Restored checkboxes can still be selected alongside Keep.
+    keep_index.is_some_and(|keep| {
+        indices.contains(&keep)
+            || (indices.is_empty() && selected == keep && notes.is_none_or(str::is_empty))
+    })
+}
+
+impl ExplainIdentity {
+    pub fn submission(
+        &self,
+        prompt: &str,
+        text: &str,
+        selected: usize,
+        indices: &[usize],
+        notes: Option<&str>,
+    ) -> crate::artifacts::TranscriptEvent {
+        if keeps_answer(self.keep_index, selected, indices, notes) {
+            // Resolve the review prompt without duplicating the original answer.
+            return crate::artifacts::TranscriptEvent::tool_call(EXCHANGE, None, Value::Null, "")
+                .with_item_id(Some(self.id.to_string()))
+                .with_status(Some("resolved".into()));
+        }
+        exchange(self, prompt, Some(text), false)
+    }
+
+    pub fn rejected_form_events(
+        &self,
+        prompt: &str,
+        submitted: &Value,
+    ) -> Vec<crate::artifacts::TranscriptEvent> {
+        let selection = crate::acp::dialog_selection(submitted);
+        let notes = selection.and_then(|s| s["notes"].as_str());
+        let parsed = notes.and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let content = parsed.as_ref().unwrap_or(submitted);
+        let mut events = Vec::new();
+        if content.is_object() {
+            let reply = json!({"content":content});
+            for event in self.form_events(Some(&reply)) {
+                if event.status() == Some("answered") {
+                    // The original pending field remains answerable.
+                    events.push(event.with_item_id(Some(Uuid::new_v4().to_string())));
+                }
+            }
+        }
+        if events.is_empty() {
+            let mut attempt = Self::new(false);
+            attempt.secret = self.secret || (selection.is_some() && notes.is_none());
+            let text = notes
+                .or_else(|| submitted.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| submitted.to_string());
+            events.push(exchange(&attempt, prompt, Some(&text), false));
+        }
+        events.push(
+            crate::artifacts::TranscriptEvent::tool_call(
+                EXCHANGE,
+                None,
+                Value::Null,
+                "*Validation failed*\n",
+            )
+            .with_status(Some("resolved".into())),
+        );
+        events
+    }
+
+    // Queued ACP clients submit a single object for the entire schema.
+    pub fn form_events(&self, answer: Option<&Value>) -> Vec<crate::artifacts::TranscriptEvent> {
+        self.fields
+            .iter()
+            .map(|field| {
+                let mut id = ExplainIdentity::new(false);
+                id.id = field.id;
+                id.secret = self.secret;
+                let value = answer.and_then(|a| a["content"].get(&field.key));
+                let label = |v: &Value| {
+                    field
+                        .choices
+                        .iter()
+                        .find(|(_, value)| value == v)
+                        .map(|(name, _)| sanitized_user_question_option_label(name))
+                        .unwrap_or_else(|| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                };
+                let custom = field
+                    .companion
+                    .as_ref()
+                    .and_then(|key| answer?["content"].get(key)?.as_str())
+                    .filter(|text| !text.is_empty());
+                // Required single-select fields carry a placeholder alongside custom text.
+                let text = match (value, custom) {
+                    (Some(Value::Array(items)), notes) => {
+                        let mut labels = items.iter().map(label).collect::<Vec<_>>().join(", ");
+                        if let Some(notes) = notes {
+                            if !labels.is_empty() {
+                                labels.push('\n');
+                            }
+                            labels.push_str(notes);
+                        }
+                        Some(labels)
+                    }
+                    (_, Some(notes)) => Some(notes.to_owned()),
+                    (value, None) => value.map(label),
+                };
+                exchange(&id, &field.prompt, text.as_deref(), answer.is_some())
+            })
+            .collect()
+    }
+}
+
+pub(crate) const EXCHANGE: &str = "forgra/question";
+
+pub(crate) fn exchange(
+    identity: &ExplainIdentity,
+    prompt: &str,
+    answer: Option<&str>,
+    ended: bool,
+) -> crate::artifacts::TranscriptEvent {
+    use crate::log_redaction::redact_transcript_text;
+    let question = redact_transcript_text(identity.decision.as_deref().unwrap_or_else(|| {
+        crate::acp::strip_question_request_token(prompt)
+            .split("\nForm validation failed")
+            .next()
+            .unwrap_or_default()
+            .split("\nSupply the form as JSON in the answer notes.")
+            .next()
+            .unwrap_or_default()
+    }));
+    let answer = answer.map(|a| {
+        if identity.secret {
+            "[REDACTED]".into()
+        } else {
+            redact_transcript_text(a)
+        }
+    });
+    let quote = |text: &str| {
+        let mut quoted = String::new();
+        let mut lines = text.split('\n').peekable();
+        while let Some(line) = lines.next() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            quoted.push_str(line);
+            if let Some(next) = lines.peek() {
+                if !line.is_empty() && !next.is_empty() {
+                    quoted.push_str("  ");
+                }
+                quoted.push_str("\n>");
+                if !next.is_empty() {
+                    quoted.push(' ');
+                }
+            }
+        }
+        quoted
+    };
+    let (state, body) = match &answer {
+        Some(a) => (
+            "answered",
+            format!(
+                "> **Model** {}\n>\n> **You** {}\n",
+                quote(&question),
+                quote(a)
+            ),
+        ),
+        None if ended => (
+            "unanswered",
+            format!(
+                "> **Model** {}\n>\n> *No answer recorded*\n",
+                quote(&question)
+            ),
+        ),
+        None if identity.retry => ("pending", "*Validation failed*\n".into()),
+        None => ("pending", String::new()),
+    };
+    crate::artifacts::TranscriptEvent::tool_call(
+        EXCHANGE,
+        None,
+        json!({"question":question,"answer":answer,"retry":identity.retry}),
+        body,
+    )
+    .with_item_id(Some(identity.id.to_string()))
+    .with_status(Some(state.into()))
+}
+
+pub(crate) fn display_answer(
+    kind: HarnessQuestionKind,
+    options: &[UserQuestionOption],
+    indices: &[usize],
+    notes: Option<&str>,
+    fallback: &str,
+) -> String {
+    let mut labels = indices
+        .iter()
+        .filter(|&&i| Some(i) != kind.other_option_index())
+        .filter_map(|&i| options.get(i))
+        .filter(|o| o.description != USER_QUESTION_NOTES_DESCRIPTION)
+        .map(|o| sanitized_user_question_option_label(&o.label))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(notes) = notes.filter(|s| !s.is_empty()) {
+        if !labels.is_empty() {
+            labels.push('\n');
+        }
+        labels.push_str(notes);
+    }
+    if labels.is_empty() {
+        fallback.into()
+    } else {
+        labels
     }
 }
 

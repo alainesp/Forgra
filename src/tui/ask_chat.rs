@@ -162,6 +162,13 @@ fn conversation_reply(
     reply
         .into_iter()
         .filter_map(|e| match e {
+            TranscriptEvent::ToolCall { method, params, .. }
+                if method == crate::user_questions::EXCHANGE =>
+            {
+                let question = params["question"].as_str()?;
+                let answer = params["answer"].as_str()?;
+                Some(format!("\n\n{question}\n\nUser:\n{answer}\n\nAssistant:\n"))
+            }
             TranscriptEvent::Agent { body } => Some(body),
             TranscriptEvent::ToolOutput {
                 method: Some(method),

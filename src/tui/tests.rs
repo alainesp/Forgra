@@ -77133,6 +77133,7 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
         assert!(turns[2]["params"]["input"].to_string().contains("Yes"));
         let transcript =
             fs::read_to_string(&app.focused_chat().unwrap().markdown_log_path).unwrap();
+        let transcript = crate::artifacts::visible_transcript_text(&transcript);
         for text in [
             "Which scope?",
             "Fix",
@@ -77215,6 +77216,12 @@ fn interactive_proposal_acp_interview_keeps_questions_and_masks_only_sensitive_a
                 true,
             ),
             (form(false), "Enter password", Some("marigold"), true),
+            (
+                HarnessQuestionKind::AcpPermission,
+                "Allow read?",
+                None,
+                false,
+            ),
             (choice, "Which color?", Some("blue"), false),
             (multi, "Private choices?", Some("lilac"), true),
             (multi, "Which fruits?", None, false),
@@ -77273,26 +77280,30 @@ fn interactive_proposal_acp_interview_keeps_questions_and_masks_only_sensitive_a
         let events = crate::artifacts::decode_transcript_events(&import.transcript)
             .unwrap()
             .unwrap();
-        let bodies: Vec<_> = events.iter().map(|e| e.body().trim()).collect();
+        let pairs = events
+            .iter()
+            .filter_map(|event| match event {
+                TranscriptEvent::ToolCall { method, params, .. }
+                    if method == crate::user_questions::EXCHANGE =>
+                {
+                    Some((params["question"].as_str()?, params["answer"].as_str()?))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            bodies,
+            pairs,
             [
-                "Plan",
-                "Enter value",
-                "[REDACTED]",
-                "Enter password",
-                "[REDACTED]",
-                "Which color?",
-                "blue",
-                "Private choices?",
-                "[REDACTED]",
-                "Which fruits?",
-                "apple, plum",
-                "Any others?",
-                "apple, plum\npear",
-                "Ship it"
+                ("Enter value", "[REDACTED]"),
+                ("Enter password", "[REDACTED]"),
+                ("Which color?", "blue"),
+                ("Private choices?", "[REDACTED]"),
+                ("Which fruits?", "apple, plum"),
+                ("Any others?", "apple, plum\npear"),
             ]
         );
+        assert_eq!(events.first().unwrap().body().trim(), "Plan");
+        assert_eq!(events.last().unwrap().body().trim(), "Ship it");
         let orphan = codex_session_answer_marker_event(1, "orchid").unwrap();
         fs::write(
             &paths.markdown,

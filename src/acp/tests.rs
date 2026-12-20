@@ -1607,6 +1607,119 @@ async fn whole_form_retries_invalid_json_and_schema_errors_with_local_references
     }
 }
 
+#[test]
+fn queued_form_exchanges_preserve_field_identity_choices_and_secrets() {
+    let dialog = form_dialog(&json!({
+        "type":"object",
+        "properties":{
+            "mode":{"description":"Which mode?", "enum":["a","b"],"enumNames":["Alpha (recommended)","Beta"]},
+            "note":{"type":"string","title":"Why?"}
+        }
+    }));
+    let id = dialog.queued_form_identity().unwrap();
+    let pending = id.form_events(None);
+    let restored: crate::user_questions::ExplainIdentity =
+        serde_json::from_value(serde_json::to_value(&id).unwrap()).unwrap();
+    let completed = restored.form_events(Some(
+        &json!({"action":"accept","content":{"mode":"a","note":"  Line\n\n界"}}),
+    ));
+    assert_eq!(completed.len(), 2);
+    for (before, after) in pending.iter().zip(&completed) {
+        assert!(before.body().is_empty());
+        assert_eq!(before.item_id(), after.item_id());
+    }
+    assert_eq!(
+        completed[0].body(),
+        "> **Model** Which mode?\n>\n> **You** Alpha\n"
+    );
+    assert!(completed[1].body().contains("> **You**   Line\n>\n> 界"));
+    let private = form_dialog(
+        &json!({"type":"object","properties":{"value":{"type":"string","writeOnly":true}}}),
+    );
+    let events = private
+        .queued_form_identity()
+        .unwrap()
+        .form_events(Some(&json!({"content":{"value":"private-text"}})));
+    assert!(events[0].body().contains("[REDACTED]"));
+    assert!(
+        !crate::artifacts::encode_transcript_event(&events[0])
+            .unwrap()
+            .contains("private-text")
+    );
+}
+
+#[test]
+fn queued_form_exchanges_use_provider_companions_and_referenced_labels() {
+    let id = plan_question_dialog(|_| {}).queued_form_identity().unwrap();
+    let answer = id.form_events(Some(&json!({"content":{"q1_other":"my choice"}})));
+    assert_eq!(answer.len(), 1);
+    assert!(answer[0].body().contains("> **You** my choice"));
+
+    let schema = json!({
+        "type":"object","required":["mode"],
+        "$defs":{"choice":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"]}},
+        "properties":{
+            "mode":{"$ref":"#/$defs/choice","description":"Mode?"},
+            "mode_custom":{"type":"string"},
+            "tags":{"type":"array","items":{"$ref":"#/$defs/choice"}},
+            "tags_custom":{"type":"string"}
+        }
+    });
+    let id = opencode_dialog(&schema, None)
+        .queued_form_identity()
+        .unwrap();
+    assert_eq!(id.form_events(None).len(), 2);
+    let answer = id.form_events(Some(&json!({"content":{
+        "mode":"a","mode_custom":"custom","tags":["b"],"tags_custom":"extra"
+    }})));
+    assert_eq!(answer[0].body(), "> **Model** Mode?\n>\n> **You** custom\n");
+    assert!(answer[1].body().contains("> **You** Beta  \n> extra"));
+    let answer = id.form_events(Some(&json!({"content":{"mode":"b"}})));
+    assert!(answer[0].body().contains("> **You** Beta"));
+    assert_eq!(answer[1].status(), Some("unanswered"));
+}
+
+#[tokio::test]
+async fn opencode_form_exchange_checks_message_and_description_before_retries() {
+    for (message, description) in [("Enter password", "Value?"), ("Configure", "Password?")] {
+        let schema = json!({"type":"object","properties":{
+            "value":{"type":"string","description":description,"enum":["a","b"]},
+            "value_custom":{"type":"string","minLength":5}
+        }});
+        let dialog = opencode_dialog(&schema, Some(message));
+        let id = dialog.queued_form_identity().unwrap();
+        let reply = json!({"content":{"value_custom":"orchid"}});
+        let events = id.form_events(Some(&reply));
+        assert_eq!(events.len(), 1);
+        assert!(events[0].body().contains("[REDACTED]"));
+        assert!(
+            !crate::artifacts::encode_transcript_event(&events[0])
+                .unwrap()
+                .contains("orchid")
+        );
+        let rejected = id.rejected_form_events("Configure", &json!({"value_custom":"bad"}));
+        assert!(rejected[0].body().contains("[REDACTED]"));
+        assert!(
+            !crate::artifacts::encode_transcript_event(&rejected[0])
+                .unwrap()
+                .contains("\"bad\"")
+        );
+        let mut retry = false;
+        dialog
+            .interact(|q| {
+                let id = q.explain.unwrap();
+                assert!(id.secret);
+                assert_eq!(id.decision.as_deref(), Some(description));
+                assert_eq!(id.retry, retry);
+                let notes = if retry { "orchid" } else { "bad" };
+                retry = true;
+                std::future::ready(Ok(live_answer(2, notes)))
+            })
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn acp_form_transcript_sensitivity_covers_password_and_write_only_fields() {
     for (field, secret) in [
@@ -1622,7 +1735,7 @@ async fn acp_form_transcript_sensitivity_covers_password_and_write_only_fields()
                         q.kind,
                         crate::harness_adapters::HarnessQuestionKind::AcpFormQuestion { .. }
                     ));
-                    assert_eq!(q.explain.is_none(), secret);
+                    assert_eq!(q.explain.unwrap().secret, secret);
                     std::future::ready(Ok(live_answer(0, "orchid")))
                 })
                 .await
@@ -1647,7 +1760,7 @@ async fn explain_acp_sensitivity_includes_references() {
                 });
                 dialog
                     .interact(|q| {
-                        assert_eq!(q.explain.is_some(), !secret);
+                        assert_eq!(q.explain.unwrap().secret, secret);
                         std::future::ready(Ok(live_answer(0, "")))
                     })
                     .await
@@ -2824,6 +2937,7 @@ async fn whole_form_constraint_returns_to_offending_property_with_previous_answe
                     0 => Ok(live_answer(0, "kept")),
                     1 => Ok(live_answer(0, "invalid")),
                     2 => {
+                        assert!(q.explain.as_ref().unwrap().retry);
                         assert!(
                             q.question.contains("Form validation failed"),
                             "{}",
@@ -2856,6 +2970,7 @@ async fn whole_form_root_constraint_returns_to_first_field_with_message() {
             let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
                 if n == 1 {
+                    assert!(!q.explain.as_ref().unwrap().retry);
                     assert!(
                         q.question.contains("Form validation failed"),
                         "{}",
@@ -5897,6 +6012,15 @@ async fn opencode_multiselect_keep_accepts_restored_checks_during_review() {
                 2 => live_answer(0, ""),
                 3 => {
                     assert_eq!(q.restored_indices, [0]);
+                    let id = q.explain.unwrap();
+                    let keep =
+                        id.submission(&q.question, "A, Keep current answer", 0, &[0, 2], None);
+                    assert_eq!(keep.status(), Some("resolved"));
+                    assert!(keep.body().is_empty());
+                    assert_eq!(
+                        id.submission(&q.question, "A", 0, &[0], None).status(),
+                        Some("answered")
+                    );
                     multi_live_answer(&[0, 2], None)
                 }
                 4 => live_answer(1, ""),

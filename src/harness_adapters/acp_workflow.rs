@@ -94,6 +94,7 @@ impl AcpRecovery {
         kind: Option<HarnessQuestionKind>,
         question: &str,
         answer: Value,
+        rejected_form: impl FnOnce(&Value) -> Result<()>,
     ) -> Result<Value> {
         if !kind.is_some_and(HarnessQuestionKind::is_acp) {
             anyhow::ensure!(
@@ -107,7 +108,7 @@ impl AcpRecovery {
             pause.question == question && !pause.consumed && !pause.completed,
             "This ACP request is no longer pending"
         );
-        pause.validate_answer(answer)
+        pause.validate_answer_with(answer, rejected_form)
     }
 
     pub(crate) fn record_queue_answer(
@@ -259,6 +260,14 @@ impl Pause {
     }
 
     fn validate_answer(&self, answer: Value) -> Result<Value> {
+        self.validate_answer_with(answer, |_| Ok(()))
+    }
+
+    fn validate_answer_with(
+        &self,
+        answer: Value,
+        rejected_form: impl FnOnce(&Value) -> Result<()>,
+    ) -> Result<Value> {
         let selection = acp::dialog_selection(&answer);
         let control = selection.or_else(|| {
             (self.permission_options.is_some() || self.text_options.is_some()).then_some(&answer)
@@ -318,7 +327,13 @@ impl Pause {
                 // A restarted turn receives this field and its answer as clarification.
                 return Ok(selection.cloned().unwrap_or(answer));
             }
-            return acp::validate_form_answer(schema, answer);
+            // Only confirmed validation errors belong in the interview history.
+            // Stale requests and failures reading the pause never reach this point.
+            let result = acp::validate_form_answer(schema, answer.clone());
+            if result.is_err() {
+                rejected_form(&answer)?;
+            }
+            return result;
         }
         Ok(answer)
     }
@@ -934,6 +949,9 @@ impl Host for WorkflowHost<'_> {
             return Err(LiveAcpPermissionRequired.into());
         }
         let mut question = dialog.question.clone();
+        if !permission {
+            question.explain = Some(dialog.queued_form_identity()?);
+        }
         pause.save_question(recovery_path(self.request), &mut question)?;
         if !pause.pending_permissions.is_empty() {
             self.prior = Some(Arc::new(Mutex::new(pause)));

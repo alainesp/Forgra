@@ -38,7 +38,11 @@ pub(super) fn classify(text: &str) -> Reply<'_> {
             format!("{decision}\n\n{text}")
         };
         return Reply::Question(HarnessUserQuestion {
-            explain: Some(crate::user_questions::ExplainIdentity::new(false)),
+            explain: Some({
+                let mut identity = crate::user_questions::ExplainIdentity::new(false);
+                identity.decision = Some(decision.to_owned());
+                identity
+            }),
             question,
             kind: HarnessQuestionKind::AcpQuestion {
                 other_index: Some(other_index),

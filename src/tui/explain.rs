@@ -382,7 +382,8 @@ fn recent(
             break;
         };
         bytes = left;
-        if transcript::native_prompt_text(event).is_some()
+        if matches!(event, TranscriptEvent::ToolCall { method, status: Some(status), .. } if method == crate::user_questions::EXCHANGE && status == "answered")
+            || transcript::native_prompt_text(event).is_some()
             || matches!(event, TranscriptEvent::ToolOutput {method: Some(method), ..}
                 if matches!(method.as_str(), transcript::CODEX_SESSION_ANSWER_METHOD | crate::artifacts::TRANSCRIPT_HARNESS_ANSWER_METHOD | "forgra/steer"))
         {

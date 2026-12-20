@@ -98,6 +98,67 @@ impl FormSchema {
 }
 
 impl AcpDialog {
+    fn sensitive_form(&self, form: &FormSchema) -> bool {
+        let schema = &self.params["requestedSchema"];
+        sensitive_schema(schema, form)
+            || schema["properties"].as_object().is_some_and(|properties| {
+                properties
+                    .keys()
+                    .any(|key| crate::log_redaction::is_secret_key_name(key))
+            })
+            || (self.opencode && opencode::sensitive(&self.params))
+    }
+
+    pub(crate) fn queued_form_identity(
+        &self,
+    ) -> Result<Box<crate::user_questions::ExplainIdentity>> {
+        let schema = &self.params["requestedSchema"];
+        let form = FormSchema::compile(schema)?;
+        let mut id = crate::user_questions::ExplainIdentity::new(true);
+        id.secret = self.sensitive_form(&form);
+        if !self.opencode
+            && let Some(fields) = ask_question_fields(schema, &form)
+        {
+            for field in fields {
+                id.fields.push(crate::user_questions::TranscriptField {
+                    id: uuid::Uuid::new_v4(),
+                    key: field.id,
+                    companion: Some(field.other_id),
+                    prompt: field.prompt.to_owned(),
+                    choices: field.choices,
+                });
+            }
+        } else if let Some(properties) = schema["properties"].as_object() {
+            let companion = |key: &str| {
+                self.opencode
+                    .then(|| opencode_custom_companion(key, properties, &form))
+                    .flatten()
+            };
+            for (key, field) in properties {
+                if key.strip_suffix("_custom").and_then(companion).is_some() {
+                    continue;
+                }
+                let definition = form.definitions(field).last().unwrap_or(field);
+                let hint = |name: &str| form.definitions(field).find_map(|v| v[name].as_str());
+                let prompt = hint("description")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| hint("title"))
+                    .unwrap_or(key);
+                id.fields.push(crate::user_questions::TranscriptField {
+                    id: uuid::Uuid::new_v4(),
+                    key: key.clone(),
+                    prompt: prompt.to_owned(),
+                    companion: companion(key).cloned(),
+                    choices: form_field_presentation(field, definition, &form).choices,
+                });
+            }
+        }
+        if id.fields.is_empty() {
+            id.secret = true;
+        }
+        Ok(id)
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         msg: &Value,
@@ -256,18 +317,16 @@ impl AcpDialog {
         }
         // Generic forms also carry the sensitivity signal used by chat transcripts.
         // Check the entire schema, including custom answer fields and references.
-        let safe_form = !sensitive_schema(schema, &form)
-            && schema["properties"].as_object().is_none_or(|properties| {
-                properties
-                    .keys()
-                    .all(|key| !crate::log_redaction::is_secret_key_name(key))
-            });
-        let identity =
-            |batch| safe_form.then(|| crate::user_questions::ExplainIdentity::new(batch));
+        let sensitive = self.sensitive_form(&form);
+        let identity = |batch| {
+            let mut id = crate::user_questions::ExplainIdentity::new(batch);
+            id.secret = sensitive;
+            id
+        };
         let Some(properties) = schema["properties"].as_object().filter(|p| !p.is_empty()) else {
             let base_question = self.question.clone();
             let mut question = self.question.clone();
-            question.explain = identity(false);
+            question.explain = Some(identity(false));
             loop {
                 let answer = ask(question.clone()).await?;
                 let selection = encode_dialog_selection(json!({
@@ -276,6 +335,11 @@ impl AcpDialog {
                 match form_reply(validator, selection) {
                     Ok(reply) => return Ok(DialogAnswer::Reply(reply)),
                     Err(error) => {
+                        question.explain = Some({
+                            let mut id = identity(false);
+                            id.retry = true;
+                            id
+                        });
                         question.question = format!(
                             "{}\nForm validation failed: {error}",
                             base_question.question
@@ -306,10 +370,7 @@ impl AcpDialog {
                     &form.validator,
                     &values,
                     entries.iter().map(|(id, _)| id.as_str()),
-                    sensitive_schema(schema, &form)
-                        || properties
-                            .keys()
-                            .any(|key| crate::log_redaction::is_secret_key_name(key)),
+                    sensitive,
                 ) {
                     Ok(answer) => return Ok(answer),
                     Err((field, message)) => {
@@ -385,10 +446,23 @@ impl AcpDialog {
             } else {
                 Some(error.as_str())
             };
+            let mut retry = field_error.is_some() && navigation.targeted;
             let mut current_prompt = prompt(field_error);
             loop {
                 let answer = ask(HarnessUserQuestion {
-                    explain: identity(field_count > 1),
+                    explain: Some({
+                        let mut identity = identity(field_count > 1);
+                        identity.keep_index = keep;
+                        identity.retry = retry;
+                        identity.decision = Some(
+                            hint("description")
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| hint("title"))
+                                .unwrap_or(id)
+                                .to_owned(),
+                        );
+                        identity
+                    }),
                     restored_indices: Vec::new(),
                     kind: HarnessQuestionKind::AcpFormQuestion {
                         other_index,
@@ -494,6 +568,7 @@ impl AcpDialog {
                     }
                 };
                 if !accepted {
+                    retry = true;
                     current_prompt = prompt(Some(&format!("Enter a value matching {field}.")));
                     continue;
                 }
@@ -503,6 +578,7 @@ impl AcpDialog {
                     .iter_errors(&candidate)
                     .any(|error| error.schema_path.as_str().starts_with("/properties/"))
                 {
+                    retry = true;
                     current_prompt = prompt(Some(&format!("Enter a value matching {field}.")));
                     continue;
                 }
@@ -727,8 +803,12 @@ where
         let other_index = options.len();
         options.push(option("Other", "Write your own answer"));
         let mut question = HarnessUserQuestion {
-            explain: (!field.sensitive)
-                .then(|| crate::user_questions::ExplainIdentity::new(fields.len() > 1)),
+            explain: Some({
+                let mut id = crate::user_questions::ExplainIdentity::new(fields.len() > 1);
+                id.secret = field.sensitive;
+                id.decision = Some(field.prompt.to_owned());
+                id
+            }),
             kind: HarnessQuestionKind::AcpQuestion {
                 other_index: Some(other_index),
                 multi: false,
@@ -738,6 +818,9 @@ where
             restored_indices: Vec::new(),
         };
         if let Some(error) = validation_error {
+            if let Some(id) = &mut question.explain {
+                id.retry = true;
+            }
             question
                 .question
                 .push_str(&format!("\nForm validation failed: {error}"));
@@ -753,6 +836,10 @@ where
             }
             let notes = answer.notes.as_deref().unwrap_or_default().trim();
             if notes.is_empty() {
+                if let Some(id) = &mut question.explain {
+                    id.id = uuid::Uuid::new_v4();
+                    id.retry = true;
+                }
                 continue;
             }
             values.insert(field.other_id.clone(), json!(notes));
@@ -1196,13 +1283,12 @@ impl FormNavigation {
     }
     fn keep(&self, index: Option<usize>, answer: &HarnessLiveAnswer) -> bool {
         self.reviewing
-            && index.is_some_and(|keep| {
-                // Restored checkboxes can still be selected alongside Keep.
-                answer.selected_indices.contains(&keep)
-                    || (answer.selected_indices.is_empty()
-                        && answer.selected_index == keep
-                        && answer.notes.as_deref().is_none_or(str::is_empty))
-            })
+            && crate::user_questions::keeps_answer(
+                index,
+                answer.selected_index,
+                &answer.selected_indices,
+                answer.notes.as_deref(),
+            )
     }
     fn next(&mut self, index: usize, count: usize) -> usize {
         if std::mem::take(&mut self.targeted) {

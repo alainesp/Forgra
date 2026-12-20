@@ -1518,9 +1518,12 @@ fn acp_question_other_choice_opens_notes_editor_immediately() {
 fn explain_chat_repeated_questions_replace_identity() {
     for harness in [InteractiveHarness::Codex, InteractiveHarness::Antigravity] {
         let (_temp, root) = temp_root();
+        let paths = codex_session_log_paths(&root).unwrap();
         let (mut app, tx, log) = test_app_with_channels(root);
         clear_startup_tab(&mut app);
         let mut chat = codex_session_stub("Question");
+        chat.markdown_log_path = paths.markdown;
+        chat.jsonl_log_path = paths.jsonl;
         chat.harness = harness;
         let tab = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
         for _ in 0..2 {
@@ -1565,6 +1568,42 @@ fn explain_chat_repeated_questions_replace_identity() {
                 assert!(app.pending_user_question_dialog().is_some());
             }
         }
+    }
+}
+
+#[test]
+fn question_exchange_stop_closes_pending_acp_once() {
+    for harness in [
+        InteractiveHarness::Antigravity,
+        InteractiveHarness::OpenCode,
+    ] {
+        let (_temp, root) = temp_root();
+        let paths = codex_session_log_paths(&root).unwrap();
+        let mut app = test_app(root);
+        let mut chat = codex_session_stub("Question");
+        chat.harness = harness;
+        chat.markdown_log_path = paths.markdown.clone();
+        chat.jsonl_log_path = paths.jsonl;
+        let tab = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+        let (answer_sender, _rx) = mpsc::unbounded_channel();
+        app.handle_codex_session_event(
+            tab,
+            CodexSessionEvent::UserQuestion {
+                restored_indices: vec![],
+                explain: Some(crate::user_questions::ExplainIdentity::new(false)),
+                question: "Choose".into(),
+                kind: HarnessQuestionKind::AcpQuestion {
+                    other_index: None,
+                    multi: false,
+                },
+                options: vec![],
+                answer_sender,
+            },
+        );
+        app.stop_codex_session_turn(tab);
+        app.handle_codex_session_event(tab, CodexSessionEvent::Stopped);
+        let log = fs::read_to_string(paths.markdown).unwrap();
+        assert_eq!(log.matches("> *No answer recorded*").count(), 1);
     }
 }
 

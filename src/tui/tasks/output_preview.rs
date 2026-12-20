@@ -474,12 +474,16 @@ pub(in crate::tui) fn wrap_calls(
     for (source_line, line) in text.lines.iter().enumerate() {
         let wrapped =
             if let Some(message) = messages.peek().filter(|m| m.lines.contains(&source_line)) {
-                let rows = wrap_user_preview(
-                    line,
-                    usize::from(width),
-                    message.indent,
-                    source_line == message.lines.start,
-                );
+                let rows = if let Some(edge) = &message.edge {
+                    exchange_preview(line, usize::from(width), edge)
+                } else {
+                    wrap_user_preview(
+                        line,
+                        usize::from(width),
+                        message.indent,
+                        source_line == message.lines.start,
+                    )
+                };
                 if source_line + 1 == message.lines.end {
                     messages.next();
                 }

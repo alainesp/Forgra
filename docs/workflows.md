@@ -340,3 +340,9 @@ Child tools appear with their session identity in the transcript. The parent ans
 After a successful prompt, Forgra waits up to 500 ms for a final usage report within the execution deadline. A closed connection during this optional wait leaves accounting incomplete. A required continuation still needs a successful response.
 
 When validation identifies a field, the form returns to it. Otherwise, review each field in order and choose **Keep current answer** or supply a replacement. Forgra validates the complete form again after the last field.
+
+## Question and answer history
+
+New readable v3 transcripts store a pending question in event metadata. A submitted answer adds a Markdown blockquote containing both **Model** and **You**. The question ID links these records across a pause or restart. Separate fields and retries have their own entries. Selected labels and notes appear in the answer. Sensitive answers appear as `[REDACTED]`. The transcript is a display record. Recovery still uses the saved question and answer history.
+
+Opening an existing transcript leaves the file unchanged. Forgra groups older records only when structured markers identify the exchange. Ordinary prose, approvals, permissions and checkpoints keep their existing presentation.

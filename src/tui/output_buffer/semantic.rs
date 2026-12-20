@@ -60,6 +60,16 @@ pub(in crate::tui) fn trim_bounded_semantic_events(
         let Some(trim_index) = semantic_event_body_trim_index(events) else {
             break;
         };
+        // Exchange text lives in both the Markdown body and structured parameters.
+        // Evict the pair as a unit so neither copy outlives the byte budget.
+        if is_exchange(&events[trim_index]) {
+            let removed = events.remove(trim_index);
+            let dropped = semantic_event_approx_bytes(&removed);
+            overflow.dropped_events += 1;
+            overflow.dropped_bytes = overflow.dropped_bytes.saturating_add(dropped);
+            byte_count = byte_count.saturating_sub(dropped);
+            continue;
+        }
         let dropped = trim_string_prefix_to_char_boundary(events[trim_index].body_mut(), excess);
         if dropped == 0 {
             break;
@@ -169,9 +179,14 @@ fn semantic_event_drop_index(events: &[TranscriptEvent]) -> Option<usize> {
         .position(|event| semantic_overflow_marker_body(event).is_none())
 }
 
+fn is_exchange(event: &TranscriptEvent) -> bool {
+    matches!(event, TranscriptEvent::ToolCall { method, .. } if method == crate::user_questions::EXCHANGE)
+}
+
 fn semantic_event_body_trim_index(events: &[TranscriptEvent]) -> Option<usize> {
     events.iter().position(|event| {
-        semantic_overflow_marker_body(event).is_none() && !event.body().is_empty()
+        semantic_overflow_marker_body(event).is_none()
+            && (!event.body().is_empty() || is_exchange(event))
     })
 }
 
@@ -223,6 +238,24 @@ mod tests {
                 .any(|event| event.body().contains("event-10004"))
         );
         assert!(!events.iter().any(|event| event.body() == "event-0"));
+    }
+
+    #[test]
+    fn semantic_buffer_evicts_oversized_exchange_metadata_and_body_together() {
+        use crate::user_questions::{ExplainIdentity, exchange};
+        let id = ExplainIdentity::new(false);
+        let text = "x".repeat(SEMANTIC_TRANSCRIPT_BYTE_LIMIT + 1);
+        for event in [
+            exchange(&id, &text, None, false),
+            exchange(&id, "Q?", Some(&text), false),
+        ] {
+            let mut events = vec![event, TranscriptEvent::agent("tail")];
+            let mut overflow = SemanticOverflowStats::default();
+            trim_bounded_semantic_events(&mut events, &mut overflow, "log");
+            assert_eq!(overflow.dropped_events, 1);
+            assert!(semantic_events_approx_bytes(&events) < SEMANTIC_TRANSCRIPT_BYTE_LIMIT);
+            assert_eq!(events.last().unwrap().body(), "tail");
+        }
     }
 
     #[test]

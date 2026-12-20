@@ -455,7 +455,7 @@ impl InteractiveSessionRecord {
         }
         self.replay_steering(&mut events);
         let conversation = conversation_events(&events, self.harness);
-        // Projection includes provider questions and streamed plans as agent text.
+        // A completed interview exchange can be the entire response for a turn.
         for turn in conversation
             .split(|e| native_prompt_text(e).is_some())
             .skip(1)
@@ -463,6 +463,8 @@ impl InteractiveSessionRecord {
             ensure!(
                 turn.iter().any(|event| {
                     matches!(event, TranscriptEvent::Agent { body } if !body.trim().is_empty())
+                        || matches!(event, TranscriptEvent::ToolCall { method, params, .. }
+                            if method == crate::user_questions::EXCHANGE && params["answer"].is_string())
                 }),
                 "Incomplete planning transcript: missing response"
             );
@@ -472,7 +474,9 @@ impl InteractiveSessionRecord {
             transcript.push_str(&encode_transcript_event(&TranscriptEvent::agent(text))?);
         }
         for mut event in conversation.into_owned() {
-            if let TranscriptEvent::ToolCall { params, .. } = &mut event {
+            if let TranscriptEvent::ToolCall { method, params, .. } = &mut event
+                && method != crate::user_questions::EXCHANGE
+            {
                 // Keep the readable tool description without raw provider arguments.
                 *params = serde_json::Value::Null;
             }

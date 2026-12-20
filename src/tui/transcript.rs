@@ -392,19 +392,35 @@ pub(super) struct SemanticTranscriptRender {
 pub(super) struct UserMessage {
     pub(super) lines: std::ops::Range<usize>,
     pub(super) indent: usize,
+    pub(super) edge: Option<Span<'static>>,
 }
 
 impl SemanticTranscriptRender {
+    pub(super) fn omit_waiting_cues(&mut self) {
+        for m in self.messages.iter().rev() {
+            if m.edge.is_some()
+                && self.text.lines[m.lines.start]
+                    .style
+                    .add_modifier
+                    .contains(Modifier::DIM)
+            {
+                self.text.lines.drain(m.lines.clone());
+            }
+        }
+    }
+
     pub(super) fn selectable_body(self, width: usize) -> SelectableTextBody {
         let mut builder = ExactTextBuilder::new(width);
         let mut lines = self.text.lines.into_iter();
         let mut start = 0;
         for message in self.messages {
             builder.push_block(lines.by_ref().take(message.lines.start - start), None);
-            builder.push_block(
-                lines.by_ref().take(message.lines.len()),
-                Some(message.indent),
-            );
+            let block = lines.by_ref().take(message.lines.len());
+            if let Some(edge) = message.edge {
+                builder.push_exchange(block, edge);
+            } else {
+                builder.push_block(block, Some(message.indent));
+            }
             start = message.lines.end;
         }
         builder.push_block(lines, None);
@@ -501,13 +517,14 @@ pub(super) fn render_semantic_transcript(
 }
 
 pub(super) fn fully_expanded_semantic_transcript_text(events: &[TranscriptEvent]) -> String {
-    let rendered = render_blocks(
+    let mut rendered = render_blocks(
         events,
         &TranscriptFoldState::default(),
         ThemePalette::default(),
         SemanticTranscriptRenderOptions::default(),
         None,
     );
+    rendered.omit_waiting_cues();
     rendered
         .text
         .lines
@@ -541,6 +558,27 @@ pub(super) fn render_semantic_at(
     render_blocks(events, fold_state, palette, options, Some(&offset))
 }
 
+pub(in crate::tui) fn resolved_questions(
+    events: &[TranscriptEvent],
+) -> std::collections::HashSet<&String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TranscriptEvent::ToolCall {
+                method,
+                item_id: Some(id),
+                status: Some(state),
+                ..
+            } if method == crate::user_questions::EXCHANGE
+                && matches!(state.as_str(), "answered" | "unanswered" | "resolved") =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn render_blocks(
     events: &[TranscriptEvent],
     fold_state: &TranscriptFoldState,
@@ -548,6 +586,27 @@ fn render_blocks(
     options: SemanticTranscriptRenderOptions,
     offset: Option<&dyn Fn(usize) -> usize>,
 ) -> SemanticTranscriptRender {
+    // Raw replay and export can bypass interactive history projection.
+    let legacy;
+    let events = if events.iter().any(|event| match event {
+        TranscriptEvent::ToolCall { method, params, .. }
+            if codex_session::is_codex_question(method) =>
+        {
+            params["questions"]
+                .as_array()
+                .is_some_and(|qs| qs.iter().any(codex_session::secret_question))
+        }
+        TranscriptEvent::ToolOutput {
+            method: Some(method),
+            ..
+        } => method == codex_session::ACP_PLAN_QUESTION,
+        _ => false,
+    }) {
+        legacy = codex_session::conversation_events(events, InteractiveHarness::Codex);
+        legacy.as_ref()
+    } else {
+        events
+    };
     let mut lines = Vec::new();
     let mut header_lines = Vec::new();
     let mut call_lines = Vec::new();
@@ -559,6 +618,8 @@ fn render_blocks(
         None => (0..events.len()).map(ConversationBlock::Message).collect(),
     };
     let mut follows_comment = false;
+    let resolved = resolved_questions(events);
+    let last_prompt = events.iter().rposition(|e| native_prompt_text(e).is_some());
     let mut blocks = blocks.into_iter();
     while let Some(block) = blocks.next() {
         let connected = std::mem::take(&mut follows_comment);
@@ -606,6 +667,101 @@ fn render_blocks(
                 continue;
             }
             ConversationBlock::Message(i) => {
+                if matches!(&events[i], TranscriptEvent::ToolCall { method, status: Some(status), .. } if method == crate::user_questions::EXCHANGE && status == "resolved")
+                {
+                    if !events[i].body().is_empty() {
+                        lines.push(Line::styled(
+                            "Validation failed",
+                            Style::default().fg(palette.error),
+                        ));
+                    }
+                    continue;
+                }
+                if let TranscriptEvent::ToolCall {
+                    method,
+                    params,
+                    item_id,
+                    status,
+                    ..
+                } = &events[i]
+                    && method == crate::user_questions::EXCHANGE
+                    && let Some(question) = params["question"].as_str()
+                {
+                    if matches!(status.as_deref(), Some("pending" | "interrupted"))
+                        && params["retry"] == true
+                    {
+                        lines.push(Line::styled(
+                            "Validation failed",
+                            Style::default().fg(palette.error),
+                        ));
+                    }
+                    if status.as_deref() == Some("pending")
+                        && item_id.as_ref().is_some_and(|id| resolved.contains(id))
+                    {
+                        continue;
+                    }
+                    if !lines.is_empty() {
+                        lines.push(Line::raw(""));
+                    }
+                    let edge = Span::styled(
+                        if options.icon_mode == IconMode::Ascii {
+                            "| "
+                        } else {
+                            "│ "
+                        },
+                        Style::default().fg(palette.accent),
+                    );
+                    let mut push = |label: &'static str, text: &str, style: Style| {
+                        let start = lines.len();
+                        for (n, line) in text.split('\n').enumerate() {
+                            let mut spans = Vec::new();
+                            if n == 0 && !label.is_empty() {
+                                spans.push(Span::styled(
+                                    label,
+                                    Style::default()
+                                        .fg(palette.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                            spans.push(Span::styled(
+                                line.strip_suffix('\r').unwrap_or(line).to_owned(),
+                                style,
+                            ));
+                            lines.push(Line::from(spans).style(style));
+                        }
+                        messages.push(UserMessage {
+                            lines: start..lines.len(),
+                            indent: 0,
+                            edge: Some(edge.clone()),
+                        });
+                    };
+                    let style = Style::default().fg(palette.text);
+                    push("Model ", question, style);
+                    if let Some(answer) = params["answer"].as_str() {
+                        push(
+                            "You ",
+                            answer,
+                            style.bg(user_message_background(palette.composer_bg)),
+                        );
+                    } else {
+                        let cue = if fold_state.turn_ended
+                            || last_prompt.is_some_and(|prompt| i < prompt)
+                            || matches!(status.as_deref(), Some("unanswered" | "interrupted"))
+                        {
+                            "No answer recorded"
+                        } else {
+                            "Waiting for your answer"
+                        };
+                        push(
+                            "",
+                            cue,
+                            Style::default()
+                                .fg(palette.muted)
+                                .add_modifier(Modifier::DIM),
+                        );
+                    }
+                    continue;
+                }
                 if let TranscriptEvent::ToolOutput {
                     method: Some(method),
                     name: Some(title),
@@ -832,6 +988,7 @@ fn push_user_message(
     UserMessage {
         lines: start..lines.len(),
         indent: display_width(marker),
+        edge: None,
     }
 }
 

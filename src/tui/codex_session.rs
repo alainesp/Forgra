@@ -1330,6 +1330,9 @@ impl TuiApp {
                 | CodexSessionEvent::Stopped
                 | CodexSessionEvent::Failed { .. }
         );
+        if terminal {
+            close_pending_acp_exchange(tab);
+        }
         let mut clear_transcript_selection = false;
         let harness = tab.harness.label();
         let opencode_turn = tab.harness == InteractiveHarness::OpenCode;
@@ -1532,6 +1535,29 @@ impl TuiApp {
                 answer_sender,
             } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
+                let mut explain = explain;
+                if kind.is_acp_question() || kind == HarnessQuestionKind::AcpForm {
+                    let id = explain.get_or_insert_with(|| {
+                        let mut id = crate::user_questions::ExplainIdentity::new(false);
+                        id.secret = true;
+                        id
+                    });
+                    let event = crate::user_questions::exchange(id, &question, None, false);
+                    let result = CodexSessionLogWriter::open(&CodexSessionLogPaths {
+                        markdown: tab.active_markdown_path(),
+                        jsonl: tab.jsonl_log_path.clone(),
+                    })
+                    .and_then(|mut writer| {
+                        writer.write_semantic_event(&event)?;
+                        Ok(writer.flush()?)
+                    });
+                    if let Err(err) = result {
+                        self.status_message = Some(format!("Saving question failed: {err}"));
+                        return;
+                    }
+                    tab.turn_body_bytes += event.body().len().max(1);
+                    append_codex_session_semantic_event(tab, event);
+                }
                 tab.pending_question = Some(CodexSessionPendingQuestion {
                     restored_indices,
                     explain,
@@ -3001,58 +3027,59 @@ impl TuiApp {
         // The Codex reader owns both sides of an input exchange, including Ask.
         let recorded_by_reader = tab.harness == InteractiveHarness::Codex
             && request.kind == HarnessQuestionKind::CodexAppServerUserInput;
-        // Keep sensitive answers solely in the reply sent to the provider.
-        let mut selected;
-        let answer_text = if request.kind.is_acp_question()
-            && request
-                .explain
-                .as_ref()
-                .is_none_or(|identity| identity.secret)
-        {
-            "[REDACTED]"
-        } else if request.kind.is_multi_select() && !answer.selected_indices.is_empty() {
-            use crate::user_questions::sanitized_user_question_option_label;
-            selected = answer
-                .selected_indices
-                .iter()
-                .filter_map(|&index| request.options.get(index))
-                .map(|option| sanitized_user_question_option_label(&option.label))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if let Some(notes) = answer.notes.as_deref() {
-                selected.push('\n');
-                selected.push_str(notes.trim());
-            }
-            &selected
-        } else {
-            answer_text
-        };
-        let plan_question = (request.kind.is_acp()
-            && tab.active_options.as_ref().is_some_and(is_plan_request))
-        .then(|| {
-            let body = super::explain::question_text(&request.question);
-            crate::artifacts::TranscriptEvent::tool_output(
-                Some(ACP_PLAN_QUESTION.into()),
-                None,
-                format!("\n\n{body}\n\n"),
-            )
-            .redacted()
-        });
+        let exchange = request
+            .explain
+            .as_ref()
+            .filter(|_| {
+                request.kind.is_acp_question() || request.kind == HarnessQuestionKind::AcpForm
+            })
+            .map(|id| {
+                let indices = if answer.selected_indices.is_empty() {
+                    std::slice::from_ref(&answer.selected_index)
+                } else {
+                    &answer.selected_indices
+                };
+                let text = crate::user_questions::display_answer(
+                    request.kind,
+                    &request.options,
+                    indices,
+                    answer.notes.as_deref(),
+                    answer_text,
+                );
+                id.submission(
+                    &request.question,
+                    &text,
+                    answer.selected_index,
+                    &answer.selected_indices,
+                    answer.notes.as_deref(),
+                )
+            });
         if !recorded_by_reader
             && (tab.ask.is_some() || tab.harness.is_acp())
-            && let Some(marker) = codex_session_answer_marker_event(turn_generation, answer_text)
+            && let Some(marker) = exchange
+                .clone()
+                .or_else(|| codex_session_answer_marker_event(turn_generation, answer_text))
         {
             let mut writer = CodexSessionLogWriter::open(&CodexSessionLogPaths {
                 markdown: tab.active_markdown_path(),
                 jsonl: tab.jsonl_log_path.clone(),
             })?;
-            if let Some(question) = &plan_question {
-                writer.write_semantic_event(question)?;
-                tab.turn_body_bytes += question.body().len();
+            if request.kind == HarnessQuestionKind::AcpPermission
+                && tab.active_options.as_ref().is_some_and(is_plan_request)
+            {
+                let body = super::explain::question_text(&request.question);
+                let permission = crate::artifacts::TranscriptEvent::tool_output(
+                    Some(ACP_PLAN_QUESTION.into()),
+                    Some("permission".into()),
+                    format!("\n\n{body}\n\n"),
+                )
+                .redacted();
+                writer.write_semantic_event(&permission)?;
+                tab.turn_body_bytes += permission.body().len();
             }
             writer.write_semantic_event(&marker)?;
             writer.flush()?;
-            tab.turn_body_bytes += marker.body().len();
+            tab.turn_body_bytes += marker.body().len().max(1);
         }
         request
             .answer_sender
@@ -3062,8 +3089,9 @@ impl TuiApp {
         if recorded_by_reader {
             return Ok(());
         }
-        if let Some(question) = plan_question {
-            append_codex_session_semantic_event(tab, question);
+        if let Some(event) = exchange {
+            append_codex_session_semantic_event(tab, event);
+            return Ok(());
         }
         let text = answer_text.trim();
         if !text.is_empty() {
@@ -3155,6 +3183,7 @@ impl TuiApp {
             // Keep this generation attached until the provider finishes cancellation.
             // Its last usage snapshot must reach this turn before a follow-up can resume.
             tab.steer = None;
+            close_pending_acp_exchange(tab);
             tab.pending_question = None;
         } else {
             stop_active_codex_session_turn(tab);
@@ -3320,6 +3349,27 @@ fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
     tab.status = CodexSessionStatus::Idle;
+}
+
+fn close_pending_acp_exchange(tab: &mut CodexSessionTab) {
+    if let Some(request) = &tab.pending_question
+        && (request.kind.is_acp_question() || request.kind == HarnessQuestionKind::AcpForm)
+        && let Some(id) = request.explain.as_deref()
+    {
+        let event = crate::user_questions::exchange(id, &request.question, None, true);
+        let result = CodexSessionLogWriter::open(&CodexSessionLogPaths {
+            markdown: tab.active_markdown_path(),
+            jsonl: tab.jsonl_log_path.clone(),
+        })
+        .and_then(|mut writer| {
+            writer.write_semantic_event(&event)?;
+            Ok(writer.flush()?)
+        });
+        if let Err(err) = result {
+            append_codex_session_failure(tab, &format!("Saving unanswered question failed: {err}"));
+        }
+        append_codex_session_semantic_event(tab, event);
+    }
 }
 
 fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
@@ -4663,7 +4713,19 @@ impl PlanStream {
 }
 
 pub(super) fn secret_question(question: &Value) -> bool {
-    question["isSecret"] == true || question["is_secret"] == true
+    [
+        "isSecret",
+        "is_secret",
+        "secret",
+        "sensitive",
+        "isSensitive",
+    ]
+    .iter()
+    .any(|key| {
+        question
+            .get(key)
+            .is_some_and(|flag| flag.as_bool() != Some(false))
+    })
 }
 
 pub(super) fn is_codex_question(method: &str) -> bool {
@@ -4751,10 +4813,10 @@ async fn record_codex_input(
         );
         Ok(())
     };
-    emit(crate::artifacts::TranscriptEvent::agent(format!(
-        "\n\n{body}\n\n"
-    )))?;
-    let secret = input.explain.as_ref().is_some_and(|e| e.secret);
+    let question = input.explain.clone().context("missing input identity")?;
+    emit(crate::user_questions::exchange(
+        &question, body, None, false,
+    ))?;
     if let Some(explain) = &mut input.explain {
         explain.origin = Some((context.base_dir.to_owned(), resolved));
     }
@@ -4764,22 +4826,28 @@ async fn record_codex_input(
         context.cancellation_token.clone(),
         context.app_tx.clone(),
     )
-    .await?;
-    let answer_text = codex_live_answer_text(&answer, &input.options);
-    let display = if secret {
-        "[REDACTED]".into()
-    } else if answer
-        .notes
-        .as_deref()
-        .is_some_and(|n| !n.trim().is_empty())
-    {
-        answer_text.clone()
-    } else {
-        crate::user_questions::sanitized_user_question_option_label(&answer_text)
+    .await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(err) => {
+            emit(crate::user_questions::exchange(&question, body, None, true))?;
+            return Err(err);
+        }
     };
-    if let Some(marker) = codex_session_answer_marker_event(identity.turn_generation, &display) {
-        emit(marker)?;
-    }
+    let answer_text = codex_live_answer_text(&answer, &input.options);
+    let display = crate::user_questions::display_answer(
+        input.kind,
+        &input.options,
+        &[answer.selected_index],
+        answer.notes.as_deref(),
+        &answer_text,
+    );
+    emit(crate::user_questions::exchange(
+        &question,
+        body,
+        Some(&display),
+        false,
+    ))?;
     Ok(answer_text)
 }
 
@@ -5574,9 +5642,34 @@ pub(super) fn conversation_events(
             TranscriptEvent::ToolOutput {
                 method: Some(method),
                 body,
+                name,
                 ..
             } if method == ACP_PLAN_QUESTION => {
-                projected.to_mut()[index] = TranscriptEvent::agent(body);
+                // The old Plan writer emitted this dedicated marker and answer together.
+                if name.as_deref() != Some("permission")
+                    && let Some(TranscriptEvent::ToolOutput {
+                        method: Some(next),
+                        body: answer,
+                        ..
+                    }) = events.get(index + 1)
+                    && next == CODEX_SESSION_ANSWER_METHOD
+                {
+                    let id = crate::user_questions::ExplainIdentity {
+                        id: uuid::Uuid::from_u128(index as u128),
+                        secret: false,
+                        batch: false,
+                        origin: None,
+                        decision: None,
+                        retry: false,
+                        keep_index: None,
+                        fields: Vec::new(),
+                    };
+                    projected.to_mut()[index] = TranscriptEvent::agent("");
+                    projected.to_mut()[index + 1] =
+                        crate::user_questions::exchange(&id, body.trim(), Some(answer), false);
+                } else {
+                    projected.to_mut()[index] = TranscriptEvent::agent(body);
+                }
             }
             TranscriptEvent::ToolCall { method, params, .. } if is_codex_question(method) => {
                 // Historical Ask logs may coalesce adjacent answers, losing
@@ -5596,7 +5689,13 @@ pub(super) fn conversation_events(
             TranscriptEvent::ToolOutput {
                 method: Some(method),
                 ..
-            } if secret_answers > 0 && method == CODEX_SESSION_ANSWER_METHOD => {
+            } if secret_answers > 0
+                && matches!(
+                    method.as_str(),
+                    CODEX_SESSION_ANSWER_METHOD
+                        | crate::artifacts::TRANSCRIPT_HARNESS_ANSWER_METHOD
+                ) =>
+            {
                 secret_answers -= 1;
                 if let TranscriptEvent::ToolOutput { body, .. } = &mut projected.to_mut()[index] {
                     *body = "[REDACTED]".into();
@@ -6094,7 +6193,14 @@ mod tests {
         assert_eq!(saved, live);
         assert_eq!(
             saved.iter().map(|e| e.body().trim()).collect::<Vec<_>>(),
-            ["First?", "Go", "Second?", "custom", "Secret?", "[REDACTED]"]
+            [
+                "",
+                "> **Model** First?\n>\n> **You** Go",
+                "",
+                "> **Model** Second?\n>\n> **You** custom",
+                "",
+                "> **Model** Secret?\n>\n> **You** [REDACTED]"
+            ]
         );
     }
 

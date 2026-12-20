@@ -3407,6 +3407,7 @@ impl TaskRunner {
                             step,
                             pending.question,
                             &pending.invocation,
+                            false,
                         )?
                     }
                     Err(error) => {
@@ -4224,7 +4225,14 @@ impl TaskRunner {
                 &response,
             )?;
             if let Some(user_question) = response.user_question {
-                return queue_harness_user_question(store, metadata, step, user_question, &step.id);
+                return queue_harness_user_question(
+                    store,
+                    metadata,
+                    step,
+                    user_question,
+                    &step.id,
+                    false,
+                );
             }
             let validation_input = metadata.input.clone();
             let validation_context = WorkflowOutputSemanticContext {
@@ -4907,6 +4915,9 @@ impl TaskRunner {
                     stream_capture,
                     &mut event_batcher,
                 )?;
+                if let Some(pending) = pending_live_question.take() {
+                    pending.close(store, control, &step.id, attempt)?;
+                }
                 finish_harness_invocation_audit_for_result(
                     store,
                     metadata,
@@ -4963,6 +4974,9 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
+                    if let Some(pending) = pending_live_question.take() {
+                        pending.close(store, control, &step.id, attempt)?;
+                    }
                     finish_harness_invocation_audit_for_result(
                         store,
                         metadata,
@@ -4982,10 +4996,14 @@ impl TaskRunner {
                     );
                 }
                 _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
-                    if let Some(pending) = pending_live_question.take()
-                        && !pending.batch.first.kind.is_acp()
-                    {
-                        live_answer_sender.take();
+                    if let Some(pending) = pending_live_question.take() {
+                        flush_harness_event_batcher(
+                            store, control, &step.id, attempt, stream_capture, &mut event_batcher,
+                        )?;
+                        pending.close(store, control, &step.id, attempt)?;
+                        if !pending.batch.first.kind.is_acp() {
+                            live_answer_sender.take();
+                        }
                     }
                     cancelled_during_live_question = true;
                 }
@@ -4996,6 +5014,9 @@ impl TaskRunner {
                         continue;
                     }
                     let pending = pending_live_question.take().expect("pending live question");
+                    flush_harness_event_batcher(
+                        store, control, &step.id, attempt, stream_capture, &mut event_batcher,
+                    )?;
                     let sender = live_answer_sender
                         .as_ref()
                         .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
@@ -6022,6 +6043,9 @@ impl TaskRunner {
                     stream_capture,
                     &mut event_batcher,
                 )?;
+                if let Some(pending) = pending_live_question.take() {
+                    pending.close(store, control, transcript_step_id, transcript_attempt)?;
+                }
                 finish_harness_invocation_audit_for_result(
                     store,
                     metadata,
@@ -6078,6 +6102,9 @@ impl TaskRunner {
                         stream_capture,
                         &mut event_batcher,
                     )?;
+                    if let Some(pending) = pending_live_question.take() {
+                        pending.close(store, control, transcript_step_id, transcript_attempt)?;
+                    }
                     finish_harness_invocation_audit_for_result(
                         store,
                         metadata,
@@ -6097,10 +6124,14 @@ impl TaskRunner {
                     );
                 }
                 _ = control.cancellation_token.cancelled(), if pending_live_question.is_some() => {
-                    if let Some(pending) = pending_live_question.take()
-                        && !pending.batch.first.kind.is_acp()
-                    {
-                        live_sender.take();
+                    if let Some(pending) = pending_live_question.take() {
+                        flush_harness_event_batcher(
+                            store, control, transcript_step_id, transcript_attempt, stream_capture, &mut event_batcher,
+                        )?;
+                        pending.close(store, control, transcript_step_id, transcript_attempt)?;
+                        if !pending.batch.first.kind.is_acp() {
+                            live_sender.take();
+                        }
                     }
                     cancelled_during_live_question = true;
                 }
@@ -6111,6 +6142,9 @@ impl TaskRunner {
                         continue;
                     }
                     let pending = pending_live_question.take().expect("pending live question");
+                    flush_harness_event_batcher(
+                        store, control, transcript_step_id, transcript_attempt, stream_capture, &mut event_batcher,
+                    )?;
                     let sender = live_sender
                         .as_ref()
                         .ok_or_else(|| anyhow!("live harness answer receiver closed"))?;
@@ -6907,13 +6941,58 @@ fn queue_artifact_failure_checkpoint(
     )
 }
 
+fn ensure_question_identity(q: &mut crate::harness_adapters::HarnessUserQuestion) {
+    if q.explain.is_some() {
+        return;
+    }
+    if matches!(
+        q.kind,
+        HarnessQuestionKind::Clarification | HarnessQuestionKind::CodexAppServerUserInput
+    ) {
+        q.explain = Some(crate::user_questions::ExplainIdentity::new(false));
+    } else if q.kind.is_acp_question() || q.kind == HarnessQuestionKind::AcpForm {
+        let mut id = crate::user_questions::ExplainIdentity::new(false);
+        id.secret = true;
+        q.explain = Some(id);
+    }
+}
+
+fn append_question_event(
+    store: &ArtifactStore,
+    control: Option<&TaskControl>,
+    step: &str,
+    attempt: u32,
+    event: TranscriptEvent,
+) -> Result<()> {
+    if attempt > 0 {
+        let boundary = store.append_attempt_transcript_events(step, attempt, [&event])?;
+        if let Some(control) = control
+            && !send_transcript_boundary(control, step, boundary)
+        {
+            forward_harness_event(
+                control,
+                HarnessStreamEvent::SemanticTranscript {
+                    step_id: step.to_owned(),
+                    event,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
 fn queue_harness_user_question(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     step: &Step,
     batch: HarnessQuestionBatch,
     invocation: &str,
+    live: bool,
 ) -> Result<StepDisposition> {
+    let mut batch = batch;
+    for q in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
+        ensure_question_identity(q);
+    }
     let queued = QueuedUserQuestion {
         explain: batch.first.explain,
         task_id: metadata.id,
@@ -6927,6 +7006,22 @@ fn queue_harness_user_question(
         output_schema: step.output_schema.clone(),
         restored_indices: batch.first.restored_indices,
     };
+    if !live && let Some(id) = queued.explain.as_deref() {
+        let attempt = metadata.step(&step.id).map_or(0, |s| s.attempts);
+        if id.fields.is_empty() {
+            append_question_event(
+                store,
+                None,
+                &step.id,
+                attempt,
+                crate::user_questions::exchange(id, &queued.question, None, false),
+            )?;
+        } else {
+            for event in id.form_events(None) {
+                append_question_event(store, None, &step.id, attempt, event)?;
+            }
+        }
+    }
     persist_user_question(store, metadata, step, queued)
 }
 
@@ -6970,6 +7065,26 @@ struct PendingLiveHarnessQuestion {
 }
 
 impl PendingLiveHarnessQuestion {
+    fn close(
+        &self,
+        store: &ArtifactStore,
+        control: &TaskControl,
+        step: &str,
+        attempt: u32,
+    ) -> Result<()> {
+        let question = &self.batch.first;
+        if let Some(id) = question.explain.as_deref() {
+            append_question_event(
+                store,
+                Some(control),
+                step,
+                attempt,
+                crate::user_questions::exchange(id, &question.question, None, true),
+            )?;
+        }
+        Ok(())
+    }
+
     fn matches_answer(&self, answer: &HarnessLiveAnswer) -> bool {
         let question = &self.batch.first;
         !question.kind.is_acp()
@@ -6988,6 +7103,7 @@ impl PendingLiveHarnessQuestion {
             &self.step,
             self.batch.clone(),
             self.resolver_invocation.as_deref().unwrap_or(&self.step.id),
+            true,
         )?;
         Ok(HarnessStreamEvent::UserQuestion {
             step_id: self.step.id.clone(),
@@ -7013,6 +7129,10 @@ fn start_live_harness_question(
     if control.live_answer_receiver.is_none() {
         bail!("harness requested live user input, but this task has no live answer channel");
     }
+    let mut batch = batch;
+    for q in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
+        ensure_question_identity(q);
+    }
     let pending = PendingLiveHarnessQuestion {
         step: step.clone(),
         resolver_invocation: resolver_invocation.map(str::to_owned),
@@ -7029,6 +7149,16 @@ fn start_live_harness_question(
         formatter,
         batcher,
     )?;
+    if let Some(id) = pending.batch.first.explain.as_deref() {
+        capture.mark_semantic_seen();
+        append_question_event(
+            store,
+            Some(control),
+            transcript_step,
+            attempt,
+            crate::user_questions::exchange(id, &pending.batch.first.question, None, false),
+        )?;
+    }
     Ok(pending)
 }
 
@@ -7046,15 +7176,49 @@ fn complete_live_harness_question(
 ) -> Result<Option<PendingLiveHarnessQuestion>> {
     let step = &pending.step;
     let question = &pending.batch.first;
-    append_live_harness_answer_transcript(
-        store,
-        control,
-        transcript_step,
-        attempt,
-        capture,
-        &answer,
-        &question.options,
-    )?;
+    if let Some(id) = question.explain.as_deref() {
+        let indices = if answer.selected_indices.is_empty() {
+            std::slice::from_ref(&answer.selected_index)
+        } else {
+            &answer.selected_indices
+        };
+        let fallback = harness_answer_text(HarnessAnswerQuoteSource {
+            answer: &answer.answer,
+            notes: answer.notes.as_deref(),
+            selected_index: None,
+            options: &question.options,
+        });
+        let text = crate::user_questions::display_answer(
+            question.kind,
+            &question.options,
+            indices,
+            answer.notes.as_deref(),
+            &fallback,
+        );
+        append_question_event(
+            store,
+            Some(control),
+            transcript_step,
+            attempt,
+            id.submission(
+                &question.question,
+                &text,
+                answer.selected_index,
+                &answer.selected_indices,
+                answer.notes.as_deref(),
+            ),
+        )?;
+    } else {
+        append_live_harness_answer_transcript(
+            store,
+            control,
+            transcript_step,
+            attempt,
+            capture,
+            &answer,
+            &question.options,
+        )?;
+    }
     let kind = answer_kind_for_harness_question(question.kind);
     let kind = if pending.resolver_invocation.is_some() && kind == StepUserAnswerKind::Clarification
     {
@@ -7071,6 +7235,15 @@ fn complete_live_harness_question(
     let next = if let Some(first) = pending.batch.remaining.pop_front() {
         // Advance the durable pointer before exposing the next dialog or
         // acknowledging the answer to the adapter. Stay waiting throughout.
+        if let Some(id) = first.explain.as_deref() {
+            append_question_event(
+                store,
+                Some(control),
+                transcript_step,
+                attempt,
+                crate::user_questions::exchange(id, &first.question, None, false),
+            )?;
+        }
         pending.batch.first = first;
         forward_harness_event(control, pending.persist(store, metadata)?);
         Some(pending)
@@ -7095,6 +7268,64 @@ struct HarnessAnswerQuoteSource<'a> {
     notes: Option<&'a str>,
     selected_index: Option<usize>,
     options: &'a [UserQuestionOption],
+}
+
+fn queued_answer_event(
+    id: &crate::user_questions::ExplainIdentity,
+    queued: &QueuedUserQuestion,
+    answer: &Value,
+) -> TranscriptEvent {
+    let indices = answer["indices"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&answer["index"]))
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|i| (i as usize).saturating_sub(1))
+        .collect::<Vec<_>>();
+    let text = queued_answer_text(queued, answer, &indices);
+    let (selected, checked) = if answer["indices"].is_array() {
+        (usize::MAX, indices.as_slice())
+    } else {
+        (indices.first().copied().unwrap_or(usize::MAX), &[][..])
+    };
+    id.submission(
+        &queued.question,
+        &text,
+        selected,
+        checked,
+        answer["notes"].as_str(),
+    )
+}
+
+fn queued_answer_text(queued: &QueuedUserQuestion, answer: &Value, indices: &[usize]) -> String {
+    if indices.is_empty() {
+        // CLI callers may submit literal text without a dialog selection.
+        if let Some(text) = answer.as_str().or_else(|| answer["answer"].as_str()) {
+            return match answer["notes"]
+                .as_str()
+                .filter(|n| !n.is_empty() && *n != text)
+            {
+                Some(notes) => format!("{text}\n{notes}"),
+                None => text.to_owned(),
+            };
+        }
+        return harness_answer_text(HarnessAnswerQuoteSource {
+            answer,
+            notes: None,
+            selected_index: None,
+            options: &queued.options,
+        });
+    }
+    crate::user_questions::display_answer(
+        queued
+            .question_kind
+            .unwrap_or(HarnessQuestionKind::Clarification),
+        &queued.options,
+        indices,
+        answer["notes"].as_str(),
+        answer["answer"].as_str().unwrap_or_default(),
+    )
 }
 
 fn append_queued_harness_answer_transcript(
@@ -10167,6 +10398,15 @@ pub(crate) fn answer_user_step_if_current(
         queued.question_kind,
         &queued.question,
         answer,
+        |submitted| {
+            let mut fallback = crate::user_questions::ExplainIdentity::new(false);
+            fallback.secret = true;
+            let id = queued.explain.as_deref().unwrap_or(&fallback);
+            for event in id.rejected_form_events(&queued.question, submitted) {
+                append_question_event(&store, None, step_id, step_meta.attempts, event)?;
+            }
+            Ok(())
+        },
     )?;
     // Older queued harness questions already carry their kind, including resolver questions.
     let harness_question = matches!(queued.presentation, UserQuestionPresentation::Question)
@@ -10228,15 +10468,55 @@ pub(crate) fn answer_user_step_if_current(
                     answer.clone(),
                     kind,
                 )?;
-                append_queued_harness_answer_transcript(
-                    &store,
-                    &step.id,
-                    attempt,
-                    &answer,
-                    &queued.options,
-                )?;
+                if let Some(id) = queued.explain.as_deref().filter(|id| !id.fields.is_empty()) {
+                    for event in id.form_events(Some(&answer)) {
+                        append_question_event(&store, None, &step.id, attempt, event)?;
+                    }
+                } else if let Some(id) = queued.explain.as_deref() {
+                    append_question_event(
+                        &store,
+                        None,
+                        &step.id,
+                        attempt,
+                        queued_answer_event(id, &queued, &answer),
+                    )?;
+                } else if queued.question_kind.is_some_and(|kind| {
+                    kind.is_acp_question()
+                        || matches!(
+                            kind,
+                            HarnessQuestionKind::AcpForm
+                                | HarnessQuestionKind::CodexAppServerUserInput
+                        )
+                }) {
+                    let mut id = crate::user_questions::ExplainIdentity::new(false);
+                    id.secret = true;
+                    append_question_event(
+                        &store,
+                        None,
+                        &step.id,
+                        attempt,
+                        crate::user_questions::exchange(&id, &question, Some("[REDACTED]"), false),
+                    )?;
+                } else {
+                    append_queued_harness_answer_transcript(
+                        &store,
+                        &step.id,
+                        attempt,
+                        &answer,
+                        &queued.options,
+                    )?;
+                }
             }
             if let Some(next) = queued.remaining.pop_front() {
+                if let Some(id) = next.explain.as_deref() {
+                    append_question_event(
+                        &store,
+                        None,
+                        &step.id,
+                        attempt,
+                        crate::user_questions::exchange(id, &next.question, None, false),
+                    )?;
+                }
                 queued.question = next.question;
                 queued.options = next.options;
                 queued.explain = next.explain;
@@ -19653,6 +19933,7 @@ mod tests {
     #[derive(Default)]
     struct LiveSemanticQuestionAdapter {
         answer: Mutex<Option<HarnessLiveAnswer>>,
+        fail: Option<tokio::sync::Notify>,
     }
 
     impl LiveSemanticQuestionAdapter {
@@ -19703,6 +19984,25 @@ mod tests {
                     .into(),
                 })
                 .expect("user question receiver");
+            sender
+                .send(HarnessStreamEvent::SemanticTranscript {
+                    step_id: request.step_id.clone(),
+                    event: TranscriptEvent::agent("work while waiting"),
+                })
+                .unwrap();
+            // Signal the test only after the preceding event has entered the batcher.
+            sender
+                .send(HarnessStreamEvent::Progress {
+                    step_id: request.step_id.clone(),
+                    update: crate::agent_progress::Update::Reset,
+                })
+                .unwrap();
+            if let Some(fail) = &self.fail {
+                tokio::time::timeout(Duration::from_secs(5), fail.notified())
+                    .await
+                    .unwrap();
+                return Err(crate::acp::Stalled.into());
+            }
 
             let receiver = request
                 .execution
@@ -19753,17 +20053,8 @@ mod tests {
     }
 
     fn is_harness_answer_quote_event(event: &TranscriptEvent, expected_quote: &str) -> bool {
-        matches!(
-            event,
-            TranscriptEvent::ToolOutput {
-                method: Some(method),
-                name: Some(name),
-                body,
-                ..
-            } if method == TRANSCRIPT_HARNESS_ANSWER_METHOD
-                && name == TRANSCRIPT_HARNESS_ANSWER_NAME
-                && body == expected_quote
-        )
+        matches!(event, TranscriptEvent::ToolCall { method, body, status: Some(state), .. }
+            if method == crate::user_questions::EXCHANGE && state == "answered" && body == expected_quote)
     }
 
     fn scripted_usage_failure(usage: StepUsageMetrics, message: &'static str) -> ScriptedAction {
@@ -23785,7 +24076,8 @@ exit 1
                     .with_automation(StepAutomationMode::Manual),
             }),
             fake.clone(),
-        );
+        )
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
 
         let waiting = runner
             .start(
@@ -23815,7 +24107,10 @@ exit 1
         let attempt_transcript =
             fs::read_to_string(store.attempt_transcript_artifact_path("plan", 1)).unwrap();
         assert!(
-            transcript_contains_harness_answer_quote(&attempt_transcript, "> Delete/discard\n"),
+            transcript_contains_harness_answer_quote(
+                &attempt_transcript,
+                "> **Model** Which staged action should be used?\n>\n> **You** Delete/discard\n"
+            ),
             "{attempt_transcript}"
         );
         assert_archived_attempt_contains(&store, "plan", 1, "prompt.md", "test");
@@ -23875,7 +24170,8 @@ exit 1
                     .with_automation(StepAutomationMode::Automatic),
             }),
             fake,
-        );
+        )
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
 
         let target_for_fault = target.clone();
         let error = {
@@ -24226,60 +24522,153 @@ exit 1
     }
 
     #[tokio::test]
-    async fn live_harness_question_answer_is_transcribed_and_forwarded_as_semantic_event() {
-        const EXPECTED_QUOTE: &str = "> Use semantic answer\n> second line\n";
-
+    async fn queued_form_exchange_records_rejections_without_consuming_the_question() {
         let (_temp, target) = temp_git_repo();
-        let adapter = Arc::new(LiveSemanticQuestionAdapter::default());
-        let mut adapters = HarnessAdapterMap::new();
-        adapters.insert(HarnessKind::FakeCodex, adapter.clone());
-        let runner = TaskRunner::new(
-            WorkflowRegistry::new(vec![Box::new(SingleStepWorkflow {
-                step: read_only_step::<GateResult>("implement", HarnessKind::FakeCodex, Vec::new())
-                    .unwrap(),
-            }) as Box<dyn Workflow>])
-            .unwrap(),
-            adapters,
-        );
-        let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
-        let (answer_sender, answer_receiver) = mpsc::unbounded_channel();
-        answer_sender
-            .send(HarnessLiveAnswer {
-                selected_index: 1,
-                selected_indices: Vec::new(),
-                answer: json!({}),
-                notes: Some("Use semantic answer\nsecond line".to_owned()),
-            })
-            .unwrap();
-
-        let completed = runner
-            .start_controlled(
-                "single",
-                WorkflowInput {
-                    user_prompt: "test".into(),
-                    target: target.clone(),
-                    input: None,
-                    image_attachments: Vec::new(),
-                },
-                1,
-                TaskControl {
-                    event_sender: Some(event_sender),
-                    live_answer_receiver: Some(Arc::new(TokioMutex::new(answer_receiver))),
-                    ..TaskControl::default()
-                },
-            )
+        let schema = json!({"type":"object","properties":{
+            "mode":{"description":"Mode?","enum":["a","b"],"enumNames":["Alpha","Beta"]}
+        },"required":["mode"]});
+        let dialog = crate::acp::AcpDialog::new(
+            &json!({"id":7,"method":"elicitation/create","params":{
+                "sessionId":"s","message":"Configure","requestedSchema":schema
+            }}),
+            &Default::default(),
+            false,
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        let mut question = dialog.question.clone();
+        question.explain = Some(dialog.queued_form_identity().unwrap());
+        let token = crate::acp::tag_question_request(&mut question.question);
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::ask_user(question.clone())],
+        )]));
+        let runner = fake_runner(
+            Box::new(SingleStepWorkflow {
+                step: markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap(),
+            }),
+            fake,
+        )
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let waiting = runner
+            .start("single", workflow_input(&target, "test"), 1)
             .await
             .unwrap();
+        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        crate::artifacts::write_json(
+            crate::harness_adapters::AcpRecovery::path(&store, "plan"),
+            &json!({
+                "step":"plan","session":"s","workspace":target,"question":question.question,
+                "form":schema,"consumed":false
+            }),
+        )
+        .unwrap();
+        let submit = |value| answer_user_step(&target, waiting.task_id, "plan", value);
+        let notes = |id: &str| {
+            crate::acp::encode_dialog_selection(
+                json!({"index":1,"notes":"bad json","acpRequest":id}),
+            )
+        };
+        assert!(submit(notes("stale")).is_err());
+        assert!(submit(notes(&token)).is_err());
+        assert!(submit(json!({"mode":"unsupported"})).is_err());
+        assert!(store.step_user_answers("plan").unwrap().is_empty());
+        submit(json!({"mode":"b"})).unwrap();
+        assert_eq!(store.step_user_answers("plan").unwrap().len(), 1);
+        let log = fs::read_to_string(store.attempt_transcript_artifact_path("plan", 1)).unwrap();
+        let text = decoded_transcript_text(&log);
+        let parts = text.split("*Validation failed*").collect::<Vec<_>>();
+        assert_eq!(parts.len(), 3, "{text}");
+        assert!(parts[0].contains("bad json"));
+        assert!(parts[1].contains("**You** unsupported"));
+        assert!(parts[2].contains("**You** Beta"));
+    }
 
+    #[tokio::test]
+    async fn live_harness_question_answer_is_transcribed_and_forwarded_as_semantic_event() {
+        check_live_question_result(false).await;
+    }
+
+    #[tokio::test]
+    async fn live_harness_question_closes_when_provider_fails_first() {
+        check_live_question_result(true).await;
+    }
+
+    async fn check_live_question_result(fail: bool) {
+        const EXPECTED_QUOTE: &str = "> **Model** Live choice?\n>\n> **You** Second  \n> Use semantic answer  \n> second line\n";
+
+        let (_temp, target) = temp_git_repo();
+        let adapter = Arc::new(LiveSemanticQuestionAdapter {
+            fail: fail.then(tokio::sync::Notify::new),
+            ..Default::default()
+        });
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::FakeCodex, adapter.clone());
+        let step =
+            read_only_step::<GateResult>("implement", HarnessKind::FakeCodex, Vec::new()).unwrap();
+        let runner = TaskRunner::new(
+            WorkflowRegistry::new(vec![
+                Box::new(SingleStepWorkflow { step }) as Box<dyn Workflow>
+            ])
+            .unwrap(),
+            adapters,
+        )
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
+        let (answer_sender, answer_receiver) = mpsc::unbounded_channel();
+        let respond = async {
+            let mut waiting = false;
+            while let Some(event) = event_receiver.recv().await {
+                match event {
+                    TaskEvent::Harness(HarnessStreamEvent::UserQuestion { .. }) => waiting = true,
+                    TaskEvent::Harness(HarnessStreamEvent::Progress { .. }) if waiting => break,
+                    _ => {}
+                }
+            }
+            if let Some(fail) = &adapter.fail {
+                fail.notify_one();
+                return;
+            }
+            answer_sender
+                .send(HarnessLiveAnswer {
+                    selected_index: 1,
+                    selected_indices: Vec::new(),
+                    answer: json!({}),
+                    notes: Some("Use semantic answer\nsecond line".to_owned()),
+                })
+                .unwrap();
+        };
+        let run = runner.start_controlled(
+            "single",
+            workflow_input(&target, "test"),
+            1,
+            TaskControl {
+                event_sender: Some(event_sender),
+                live_answer_receiver: Some(Arc::new(TokioMutex::new(answer_receiver))),
+                ..TaskControl::default()
+            },
+        );
+        let (completed, ()) = tokio::join!(run, respond);
+        let completed = completed.unwrap();
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        let transcript =
+            fs::read_to_string(store.attempt_transcript_artifact_path("implement", 1)).unwrap();
+        let text = decoded_transcript_text(&transcript);
+        assert!(
+            text.find("work while waiting").unwrap() < text.find("> **Model**").unwrap(),
+            "{text}"
+        );
+        if fail {
+            assert_eq!(text.matches("No answer recorded").count(), 1);
+            return;
+        }
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(
             adapter.answer().unwrap().notes.as_deref(),
             Some("Use semantic answer\nsecond line")
         );
 
-        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
-        let transcript =
-            fs::read_to_string(store.attempt_transcript_artifact_path("implement", 1)).unwrap();
         let transcript_events = crate::artifacts::decode_transcript_events(&transcript)
             .unwrap()
             .unwrap();

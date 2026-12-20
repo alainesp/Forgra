@@ -47,6 +47,15 @@ pub(in crate::tui::tasks) fn task_transcript_replay_render(
     icon_mode: IconMode,
     animation_frame: usize,
 ) -> TaskTranscriptReplayRender {
+    replay_at_width(transcript_path, icon_mode, animation_frame, usize::MAX / 2)
+}
+
+pub(super) fn replay_at_width(
+    transcript_path: &Utf8Path,
+    icon_mode: IconMode,
+    animation_frame: usize,
+    width: usize,
+) -> TaskTranscriptReplayRender {
     let Ok(source) = read_transcript_aware_tail(
         transcript_path,
         SAVED_TASK_REPLAY_SIZE_LIMIT,
@@ -77,7 +86,7 @@ pub(in crate::tui::tasks) fn task_transcript_replay_render(
                     .then_some((source.read_size, source.total_size)),
                 icon_mode,
                 animation_frame,
-                true,
+                Some(width),
             );
             TaskTranscriptReplayRender {
                 bytes: plain_text_terminal_bytes(&text),
@@ -124,7 +133,7 @@ fn semantic_transcript_replay_text(
     tail_sizes: Option<(u64, u64)>,
     icon_mode: IconMode,
     animation_frame: usize,
-    align_messages: bool,
+    width: Option<usize>,
 ) -> (String, bool) {
     let mut parts = Vec::new();
     if let Some((tail_size, total_size)) = tail_sizes {
@@ -147,12 +156,24 @@ fn semantic_transcript_replay_text(
             ..SemanticTranscriptRenderOptions::default()
         },
     );
-    if align_messages {
-        for message in rendered.messages {
-            for line in &mut rendered.text.lines[message.lines.start + 1..message.lines.end] {
-                line.spans.insert(0, Span::raw(" ".repeat(message.indent)));
+    if let Some(width) = width {
+        // Message ranges refer to logical lines. Expand them in reverse so a
+        // narrow exchange never moves the next range we still need to visit.
+        for message in rendered.messages.into_iter().rev() {
+            if let Some(edge) = message.edge {
+                let rows = rendered.text.lines[message.lines.clone()]
+                    .iter()
+                    .flat_map(|line| exchange_preview(line, width, &edge))
+                    .collect::<Vec<_>>();
+                rendered.text.lines.splice(message.lines, rows);
+            } else {
+                for line in &mut rendered.text.lines[message.lines.start + 1..message.lines.end] {
+                    line.spans.insert(0, Span::raw(" ".repeat(message.indent)));
+                }
             }
         }
+    } else {
+        rendered.omit_waiting_cues();
     }
     let text = rendered
         .text
@@ -310,7 +331,7 @@ fn read_transcript_file(path: &Utf8Path) -> String {
                     .then_some((source.read_size, source.total_size)),
                 IconMode::default(),
                 0,
-                false,
+                None,
             )
             .0
         }

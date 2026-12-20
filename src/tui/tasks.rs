@@ -2064,7 +2064,12 @@ impl TuiApp {
                     has_running_commands: false,
                 }
             } else {
-                task_transcript_replay_render(path, self.icon_mode, animation_frame)
+                transcript_replay::replay_at_width(
+                    path,
+                    self.icon_mode,
+                    animation_frame,
+                    usize::from(terminal_size.cols),
+                )
             };
             let mut parser = saved_task_parser(terminal_size);
             parser.process(&replay.bytes);

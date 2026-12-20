@@ -608,7 +608,10 @@ impl TranscriptIndex {
                             .filter(|qs| qs.iter().any(crate::tui::codex_session::secret_question))
                             .map_or(0, Vec::len);
                     }
-                    Some(CODEX_SESSION_ANSWER_METHOD) if self.secret_answers > 0 => {
+                    Some(
+                        CODEX_SESSION_ANSWER_METHOD
+                        | crate::artifacts::TRANSCRIPT_HARNESS_ANSWER_METHOD,
+                    ) if self.secret_answers > 0 => {
                         self.redacted.insert(start as usize);
                         self.secret_answers -= 1;
                     }
@@ -679,7 +682,12 @@ impl TranscriptIndex {
                 }
                 continue;
             }
-            if !previous.is_some_and(|last| last.coalesces_with(event)) {
+            // An adjacent legacy ACP Plan pair must land in one section.
+            let paired = i > 0
+                && !self.gaps.contains(&i)
+                && matches!(&self.events[i - 1], TranscriptEvent::ToolOutput { method: Some(m), .. } if m == codex_session::ACP_PLAN_QUESTION)
+                && matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == CODEX_SESSION_ANSWER_METHOD);
+            if !paired && !previous.is_some_and(|last| last.coalesces_with(event)) {
                 starts.push(i);
             }
             previous = streamed.then_some(event);
@@ -693,7 +701,10 @@ impl TranscriptIndex {
             let bytes = if streamed {
                 self.stream_bytes[end] - self.stream_bytes[start]
             } else if transcript_message(event) {
-                self.body_len(start)
+                (start..end)
+                    .filter(|&i| self.owners[i] == i)
+                    .map(|i| self.body_len(i))
+                    .sum()
             } else {
                 0
             };
@@ -803,13 +814,14 @@ pub(in crate::tui) fn copy_history(
     harness: InteractiveHarness,
 ) -> anyhow::Result<String> {
     let projected = crate::tui::codex_session::conversation_events(&source.events, harness);
-    let rendered = render_semantic_at(
+    let mut rendered = render_semantic_at(
         &projected,
         folds,
         ThemePalette::default(),
         SemanticTranscriptRenderOptions::default(),
         |i| source.event_offsets[i],
     );
+    rendered.omit_waiting_cues();
     let mut output = source
         .warning
         .as_ref()
@@ -1015,6 +1027,10 @@ pub(in crate::tui) fn indexed_session_history(
         }));
     }
     let mut index = TranscriptIndex::default();
+    let resolved = resolved_questions(&full.events);
+    let later_turn = full.events[range.end..]
+        .iter()
+        .any(|e| native_prompt_text(e).is_some());
     for (i, &owner) in full.owners.iter().enumerate() {
         if range.contains(&owner) {
             index.events.push(full.events[i].clone());
@@ -1039,12 +1055,31 @@ pub(in crate::tui) fn indexed_session_history(
                 *index.events[i].body_mut() = "[REDACTED]".into();
                 continue;
             }
+            if matches!(&index.events[i], TranscriptEvent::ToolCall { method, item_id: Some(id), status: Some(state), .. }
+                if method == crate::user_questions::EXCHANGE && state == "pending" && resolved.contains(id))
+            {
+                if index.body_len(i) != 0 {
+                    index.load(&shared, i, &mut reader, copying)?;
+                }
+                if let TranscriptEvent::ToolCall { status, .. } = &mut index.events[i] {
+                    *status = Some("resolved".into());
+                }
+                continue;
+            }
             let body = &index.bodies[i];
             charge(body.end - body.start)?;
             if matches!(index.events[i], TranscriptEvent::ToolCall { .. }) {
                 charge(body.start - index.offsets[i] as u64)?;
             }
             let controls = index.load(&shared, i, &mut reader, copying)?;
+            if later_turn
+                && let TranscriptEvent::ToolCall { method, status, .. } = &mut index.events[i]
+                && method == crate::user_questions::EXCHANGE
+                && status.as_deref() == Some("pending")
+            {
+                // Keep pending retry metadata intact when the next prompt is off-page.
+                *status = Some("interrupted".into());
+            }
             if terminal_candidate && controls {
                 // Preserve the bounded raw bytes for the terminal emulator.
                 return Ok(None);
@@ -1520,6 +1555,242 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(tail.events[0].body(), "x");
+    }
+
+    #[test]
+    fn question_exchange_reflows_and_copies_across_history() {
+        use crate::user_questions::{ExplainIdentity, exchange};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut id = ExplainIdentity::new(false);
+        let pending = exchange(&id, "Which tests?", None, false);
+        let answer = "Focused first.\n\n  测试 🎯 and a long line that wraps";
+        let complete = exchange(&id, "Which tests?", Some(answer), false);
+        assert!(
+            complete
+                .body()
+                .starts_with("> **Model** Which tests?\n>\n> **You** Focused first.")
+        );
+        id.secret = true;
+        let secret = exchange(&id, "Password?", Some("private-text"), false);
+        assert!(
+            !encode_transcript_event(&secret)
+                .unwrap()
+                .contains("private-text")
+        );
+        let events = [pending.clone(), TranscriptEvent::agent("Update"), complete];
+        let encoded: String = events
+            .iter()
+            .map(|e| encode_transcript_event(e).unwrap())
+            .collect();
+        fs::write(&path, &encoded).unwrap();
+        let folds = TranscriptFoldState::default();
+        let saved = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        let expected = format!("Update\n\nModel Which tests?\nYou {answer}");
+        assert_eq!(copy_folded_transcript(&path, &folds).unwrap(), expected);
+        let narrow =
+            super::super::transcript_replay::replay_at_width(&path, IconMode::Unicode, 0, 22);
+        assert!(
+            String::from_utf8(narrow.bytes)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .contains("│ Model \n│ Which tests?")
+        );
+        let replay = task_transcript_replay_render(&path, IconMode::Ascii, 0);
+        assert!(
+            String::from_utf8(replay.bytes)
+                .unwrap()
+                .contains("| Model  Which tests?")
+        );
+        #[cfg(feature = "tui-harness-tests")]
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for theme in crate::tui::config::THEME_INFOS {
+            for width in [32, 33, 18, 80, 32] {
+                for source in [events.as_slice(), &saved.events] {
+                    let body = render_semantic_transcript_with_options(
+                        source,
+                        &folds,
+                        (theme.palette)(),
+                        SemanticTranscriptRenderOptions {
+                            icon_mode: IconMode::Ascii,
+                            ..Default::default()
+                        },
+                    )
+                    .selectable_body(width);
+                    assert!(body.rows.iter().skip(2).all(|r| r.text.starts_with("| ")));
+                    assert_eq!(
+                        body.rows[2].text.trim_end(),
+                        if width < 33 {
+                            "| Model"
+                        } else {
+                            "| Model  Which tests?"
+                        }
+                    );
+                    let (anchor, focus) = body.select_all_positions().unwrap();
+                    assert_eq!(
+                        body.selected_text(SelectableTextRange { anchor, focus })
+                            .unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+        for ended in [true, false] {
+            let mut state = folds.clone();
+            state.turn_ended = ended;
+            let rendered = render_semantic_transcript(
+                std::slice::from_ref(&pending),
+                &state,
+                ThemePalette::default(),
+            );
+            assert!(rendered.text.to_string().contains(if ended {
+                "No answer recorded"
+            } else {
+                "Waiting for your answer"
+            }));
+        }
+    }
+
+    #[test]
+    fn question_exchange_keeps_interrupted_status_across_turns_and_sections() {
+        use crate::user_questions::{ExplainIdentity, exchange};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let pending = || exchange(&ExplainIdentity::new(false), "Choose?", None, false);
+        let events = [
+            pending(),
+            transcript::codex_session_prompt_marker_event(2, "Next").unwrap(),
+            pending(),
+        ];
+        let mut folds = TranscriptFoldState::default();
+        let text = render_semantic_transcript(&events, &folds, ThemePalette::default())
+            .text
+            .to_string();
+        assert_eq!(text.matches("No answer recorded").count(), 1);
+        assert_eq!(text.matches("Waiting for your answer").count(), 1);
+        let encode = |i: usize| encode_transcript_event(&events[i]).unwrap();
+        fs::write(
+            &path,
+            encode(0) + &notice("working").repeat(SECTION_ITEMS - 1) + &encode(1) + &encode(2),
+        )
+        .unwrap();
+        folds.section = Some(0);
+        let page = indexed_history(&path, &folds, false, None)
+            .unwrap()
+            .unwrap();
+        let text = render_semantic_transcript(&page.events, &folds, ThemePalette::default())
+            .text
+            .to_string();
+        assert!(text.contains("No answer recorded"));
+        assert!(!text.contains("Waiting for your answer"));
+    }
+
+    #[test]
+    fn question_exchange_packs_legacy_plan_pair_at_section_boundary() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let question = TranscriptEvent::tool_output(
+            Some(codex_session::ACP_PLAN_QUESTION.into()),
+            None,
+            "Scope?",
+        );
+        let answer = transcript::codex_session_answer_marker_event(1, "Tests").unwrap();
+        let log = notice("working").repeat(SECTION_ITEMS - 1)
+            + &encode_transcript_event(&question).unwrap()
+            + &encode_transcript_event(&answer).unwrap()
+            + &notice("tail");
+        fs::write(&path, log).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let mut count = 0;
+        for section in [0, 1] {
+            folds.section = Some(section);
+            let page = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            let copy = copy_history(&page, &folds, InteractiveHarness::Antigravity).unwrap();
+            count += copy.matches("Model Scope?\nYou Tests").count();
+        }
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn question_exchange_remaps_partial_selection_after_tab_and_pins_later_call() {
+        use crate::user_questions::{ExplainIdentity, exchange};
+        let id = ExplainIdentity::new(false);
+        let events = [exchange(&id, "Q?", Some("a\txyz"), false)];
+        let mut folds = TranscriptFoldState::default();
+        let render = render_semantic_transcript(&events, &folds, ThemePalette::default());
+        let wide = render.clone().selectable_body(50);
+        let narrow = render.selectable_body(20);
+        let anchor = SelectableTextPosition { row: 1, column: 12 };
+        let focus = SelectableTextPosition { row: 1, column: 14 };
+        assert_eq!(
+            wide.selected_text(SelectableTextRange { anchor, focus })
+                .unwrap(),
+            "xy"
+        );
+        let range = SelectableTextRange {
+            anchor: narrow.remap_position(&wide, anchor).unwrap(),
+            focus: narrow.remap_position(&wide, focus).unwrap(),
+        };
+        assert_eq!(narrow.selected_text(range).unwrap(), "xy");
+
+        let events = [
+            exchange(&id, "Q?", None, true),
+            TranscriptEvent::tool_output(
+                Some("item/commandExecution/outputDelta".into()),
+                Some("command".into()),
+                "output\nmore",
+            )
+            .with_item_id(Some("command".into()))
+            .with_command(Some("cargo test".into())),
+        ];
+        folds.toggle(FoldId::Group(1));
+        folds.toggle(FoldId::Call(1));
+        let render = render_semantic_transcript(&events, &folds, ThemePalette::default());
+        let header = render
+            .header_lines
+            .iter()
+            .find(|(_, id)| *id == FoldId::Call(1))
+            .unwrap()
+            .0;
+        let body = render.selectable_body(80);
+        let row = body.rows_for_exact_line(header)[0];
+        assert!(body.rows[row].text.contains("cargo test"));
+        assert_eq!(body.pinned_call_row(row + 1), Some(row));
+    }
+
+    #[test]
+    fn question_exchange_resolves_across_sections_and_keeps_unrelated_pending() {
+        use crate::user_questions::{ExplainIdentity, exchange};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let first = ExplainIdentity::new(true);
+        let second = ExplainIdentity::new(true);
+        let encode = |event| encode_transcript_event(&event).unwrap();
+        let mut log = encode(exchange(&first, "Same?", None, false));
+        log.push_str(&encode(exchange(&second, "Same?", None, false)));
+        log.push_str(&notice("working").repeat(255));
+        log.push_str(&encode(exchange(&first, "Same?", Some("Yes"), false)));
+        fs::write(&path, &log).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let copy = copy_folded_transcript(&path, &folds).unwrap();
+        assert_eq!(copy.matches("Model Same?").count(), 2);
+        assert!(!copy.contains("Waiting for"));
+        for section in [0, 1] {
+            folds.section = Some(section);
+            let page = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            let text = render_semantic_transcript(&page.events, &folds, ThemePalette::default())
+                .text
+                .to_string();
+            assert_eq!(text.matches("Model Same?").count(), 1);
+            assert_eq!(text.contains("Waiting for your answer"), section == 0);
+            assert_eq!(text.contains("You Yes"), section == 1);
+        }
     }
 
     #[test]

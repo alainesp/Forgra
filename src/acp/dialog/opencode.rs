@@ -191,6 +191,21 @@ pub(super) fn fields(schema: &Value, form: &FormSchema) -> Option<Vec<Field>> {
     }
     (!fields.is_empty()).then_some(fields)
 }
+pub(super) fn sensitive(params: &Value) -> bool {
+    let message = params["message"].as_str().unwrap_or_default();
+    let text = format!("{message} {}", params["requestedSchema"]).to_lowercase();
+    [
+        "password",
+        "secret",
+        "token",
+        "credential",
+        "api key",
+        "private key",
+    ]
+    .iter()
+    .any(|key| text.contains(key))
+}
+
 pub(super) async fn interact<F, Fut>(
     dialog: &AcpDialog,
     form: &FormSchema,
@@ -213,20 +228,7 @@ where
     let mut error = String::new();
     let mut navigation = super::FormNavigation::default();
     let message = dialog.params["message"].as_str().unwrap_or_default();
-    let sensitive = [
-        "password",
-        "secret",
-        "token",
-        "credential",
-        "api key",
-        "private key",
-    ]
-    .iter()
-    .any(|key| {
-        format!("{message} {}", dialog.params["requestedSchema"])
-            .to_lowercase()
-            .contains(key)
-    });
+    let sensitive = sensitive(&dialog.params);
     loop {
         if index == fields.len() {
             match navigation.validate(
@@ -266,6 +268,7 @@ where
         obj.remove(&f.key);
         obj.remove(&custom);
         let next_values;
+        let mut retry = !error.is_empty() && navigation.targeted;
         loop {
             let mut options = f
                 .choices
@@ -300,8 +303,20 @@ where
                     extra,
                 ),
                 options,
-                explain: (!sensitive)
-                    .then(|| crate::user_questions::ExplainIdentity::new(fields.len() > 1)),
+                explain: Some({
+                    let mut id = crate::user_questions::ExplainIdentity::new(fields.len() > 1);
+                    id.secret = sensitive;
+                    id.keep_index = keep;
+                    id.retry = retry;
+                    id.decision = Some(
+                        f.description
+                            .as_ref()
+                            .or(f.header.as_ref())
+                            .unwrap_or(&f.key)
+                            .clone(),
+                    );
+                    id
+                }),
                 kind: HarnessQuestionKind::AcpOpenCodeQuestion {
                     other_index,
                     multi: f.multi,
@@ -309,6 +324,7 @@ where
                 restored_indices: restored_indices.clone(),
             })
             .await?;
+            retry = true;
             if navigation.keep(keep, &answer) {
                 next_values = values.clone();
                 break;

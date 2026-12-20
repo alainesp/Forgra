@@ -715,12 +715,7 @@ async fn handle_codex_turn_message(
                 &raw,
             )
             .await?;
-            runtime.questions.observe(&method, &params, |item| {
-                emit_semantic_transcript_event(
-                    runtime.request,
-                    codex_request_transcript_event("request_user_input_async", item),
-                );
-            })?;
+            runtime.questions.observe(&method, &params, |_| {})?;
             if method == "turn/completed"
                 && let Some(turn) = params.get("turn")
             {
@@ -773,10 +768,12 @@ async fn handle_codex_turn_message(
             if request_ends_rate_limit_wait(&method) {
                 runtime.set_rate_limit(None);
             }
-            emit_semantic_transcript_event(
-                runtime.request,
-                codex_request_transcript_event(&method, &params),
-            );
+            if method != "item/tool/requestUserInput" {
+                emit_semantic_transcript_event(
+                    runtime.request,
+                    codex_request_transcript_event(&method, &params),
+                );
+            }
             let paused_at = tokio::time::Instant::now();
             let mut resolved;
             let request = if method == "item/tool/requestUserInput" {

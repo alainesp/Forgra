@@ -223,7 +223,7 @@ Codex profiles offer **Standard**, **Fast**, and **UltraFast** in that order. St
 
 Codex prefers `gpt-6.3-astra` for general workflow steps and new interactive chats. Default chat uses Implement Medium and Review chat uses Review High. Their default efforts are `medium` and `high` respectively. Conflict resolution, Ask, Plan and the Plan chat preset use `xhigh`.
 
-The Git role prefers `gpt-6.2-sol` with `high` effort for workflow Git steps, queue-generated commit messages, and the Git panel. When Codex reports a different effort or the model catalog omits the selected effort, the Git panel displays a warning in the status line and keeps the generated commit command editable. [Onboarding](#onboarding-and-validation) setup calls use the primary harness's Ask and conflict-resolution defaults instead of saved role profiles.
+The Git role prefers `gpt-6.2-sol` with `high` effort for workflow Git steps, queue-generated commit messages, and the Git panel. When Codex reports a different effort or the model catalog omits the selected effort, the Git panel displays a warning in the status line and keeps the generated commit command editable. [Onboarding](#onboarding-and-validation) setup calls use the selected model preset’s Ask and conflict-resolution settings.
 
 The workflow composer uses the selected target’s Git root for its profile and model catalog. An unset model takes the role’s preferred model when the catalog lists it or is empty. If a populated catalog omits it, Forgra uses the advertised default, then the first model if none is marked. With an empty catalog, the Git, Implement and Review model pickers in Settings and the workflow composer offer both Sol and Astra.
 
@@ -233,7 +233,7 @@ The composer, Settings, workflow nodes, task details, and Charts show compact mo
 
 Selecting Antigravity (`agy`) in the interactive composer, workflow editor, or role settings previews **Neon / High**. The built-in picker offers **Gemini Neon**, **Gemini Helium** and **Gemini Hydrogen** with Low, Medium, High and XHigh; **Gemini Carbon** and **Gemini Argon** with Low, Medium and High; and Claude Opus 5.5 and Claude Sonnet 5.5 with Low, Medium and High. **Gemini Neon** is the preferred default and keeps High as its preferred effort. Helium and Hydrogen are distinct models and never substitute for each other. The provider manages effort for Orchestrator (Neon) and Orchestrator (Carbon). Live and cached model lists take precedence; provider discovery uses the current names when offered and accepts legacy Gemini 4 aliases during rollout without rewriting saved values. Cached labels remain compact, for example `Gemini Neon` displays as `Neon` and `Gemini Helium (High)` as `Helium (High)`. Orchestrator (Argon) remains available when discovered or saved. Choose **Automatic** to clear a model or effort override. The picker keeps Automatic selected while the header shows the inherited choice. If High is unavailable, a new session uses Neon's own effort. If Neon is unavailable, agy keeps its session default. Reopening a chat restores its saved model and effort. Changing models in an open chat uses the new model's effort unless you select one.
 
-In Settings, choosing OpenCode restores that role’s last OpenCode model and effort across provider switches and restarts. A first selection uses the [onboarding model and effort](#onboarding-and-validation) for that role. Reselecting a blank profile fills in the model and keeps any saved effort. Editing a shared profile separates the edited role. Clear the model text and press Enter to restore the role defaults.
+In Settings, choosing OpenCode restores that role’s last OpenCode model and effort across provider switches and restarts. A first manual selection uses DeepSeek Flash with low effort for Git and Low work, high for Medium work and max for other roles. Reselecting a blank profile fills in the model and keeps any saved effort. Editing a shared profile separates the edited role. Clear the model text and press Enter to restore the role defaults.
 
 In the workflow diagram, choosing OpenCode alone follows the target repository’s role settings. Editing either model or effort saves both for that step, even after a provider switch. Clear the model text and press Enter to follow Settings again. In both editors, changing models sets effort to **Default**, including when switching back to DeepSeek. Choose **Default** to let OpenCode manage effort. Esc cancels the edit.
 
@@ -898,28 +898,34 @@ On **1 Setup**, the pointer and highlighted row show keyboard focus. Radio marke
 
 Onboarding preserves customized Explain settings. If Explain follows Ask, it picks up the new Ask settings.
 
-Every **Apply** with Antigravity as primary resets the twelve roles below to these settings, overwriting manual model and effort edits. Each role gets its own profile and the selected automation approval policy. The warning below the harness list also appears for an OpenCode primary. Skip and secondary selection leave this preset unapplied.
+### Model presets
 
-| Role | Model | Effort |
-| --- | --- | --- |
-| `git` | Gemini Helium | Medium |
-| `git_conflict_resolution` | Gemini Neon | XHigh |
-| `ask` | Gemini Neon | XHigh |
-| `plan` | Gemini Neon | XHigh |
-| `implement_xhigh` | Gemini Neon | High |
-| `implement_high` | Gemini Neon | High |
-| `implement_medium` | Gemini Helium | XHigh |
-| `implement_low` | Gemini Helium | High |
-| `review_xhigh` | Gemini Neon | XHigh |
-| `review_high` | Gemini Neon | XHigh |
-| `review_medium` | Gemini Neon | High |
-| `review_low` | Gemini Helium | XHigh |
+Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Model preset, Max active tasks, Minimum review impact and Review rework effort. Disabled impact skips Review rework effort. Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the settings updates immediately for all twelve roles. Scroll down to see the difficulty table.
 
-Forgra saves these values even when the catalog is incomplete. Live ACP validation still checks availability without substituting models or lowering effort.
+**Quality** starts selected. It prioritizes correctness and scales reasoning with difficulty. **Balance** reduces quota use, cost and latency by reserving the strongest models for planning, conflicts and XHigh work. Automation and approvals are independent of this choice.
 
-Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Max active tasks, Minimum review impact and Review rework effort. Disabled impact skips Review rework effort while preserving its saved value.
+Full **Apply** replaces manual models and efforts for all twelve roles, including Codex, and separates shared profiles. The selected automation policy applies to each. Customized Explain stays unchanged and inherited Explain follows Ask. Existing projects keep their settings until Apply. Skip preserves the last applied choice. Forgra stores it in `.forgra/tui.json` as `onboarding.model_preset` (`quality` or `balance`). Missing values use Quality, including on version 1 projects. Global defaults carry the resulting role profiles while the preset stays local.
 
-Every **Apply** with OpenCode as primary resets the same twelve role profiles to `opencode-go/deepseek-v4.1-flash`, replacing manual edits and separating shared profiles. Git uses `low`. Conflict resolution, Ask and Plan use `max`. Implement and Review use `max` for XHigh and High, `high` for Medium and `low` for Low.
+Forgra saves the selections even with an empty or stale catalog. Availability checks still apply at launch. If a selection is unavailable, check the harness catalog and adjust the role in Settings. The wizard never substitutes another model or effort.
+
+| Role | Quality · Codex | Quality · Antigravity | Quality · OpenCode Go | Balance · Codex | Balance · Antigravity | Balance · OpenCode Go |
+| --- | --- | --- | --- | --- | --- | --- |
+| Git | Sol · medium | Helium · Medium | Flash · low | Sol · low | Helium · Low | Flash · low |
+| Conflict resolution | Astra · xhigh | Neon · XHigh | Kimi · max | Astra · high | Neon · High | Kimi · high |
+| Ask | Astra · high | Neon · High | Flash · max | Sol · medium | Helium · Medium | Flash · high |
+| Plan | Astra · xhigh | Neon · XHigh | Kimi · max | Astra · high | Neon · High | Kimi · high |
+| Implement XHigh | Astra · xhigh | Neon · XHigh | Kimi · max | Astra · high | Neon · High | Kimi · high |
+| Implement High | Astra · high | Neon · High | Kimi · high | Sol · high | Helium · High | Flash · max |
+| Implement Medium | Astra · medium | Neon · Medium | Flash · max | Sol · medium | Helium · Medium | Flash · high |
+| Implement Low | Sol · medium | Helium · Medium | Flash · high | Sol · low | Helium · Low | Flash · low |
+| Review XHigh | Astra · xhigh | Neon · XHigh | Kimi · max | Astra · high | Neon · High | Kimi · high |
+| Review High | Astra · high | Neon · High | Kimi · high | Sol · high | Helium · High | Flash · max |
+| Review Medium | Astra · medium | Neon · Medium | Flash · max | Sol · medium | Helium · Medium | Flash · high |
+| Review Low | Sol · medium | Helium · Medium | Flash · high | Sol · low | Helium · Low | Flash · low |
+
+Codex stores `gpt-6.3-astra` and `gpt-6.2-sol`. Antigravity stores `Gemini Neon` and `Gemini Helium`. OpenCode Go stores `opencode-go/kimi-k3.1-pro` and `opencode-go/deepseek-v4.1-flash`. See [model selection and pricing](model-pricing.md#model-selection) for the research and the distinction between API-equivalent estimates and subscription charges.
+
+### Applying setup
 
 **Applying with OpenCode enabled grants repository trust**, including project configuration and plugins, even as a secondary harness. The composer receives the default model only if none is configured. An existing OpenCode model and effort survive reapplying setup. With another primary, that primary supplies the role settings.
 
@@ -951,7 +957,7 @@ The prompt editor and new snapshots use `callsite.task.tests_rework`, `tui.onboa
 
 If another editor changes a prompt while you have a draft, autosave pauses until you reload with `l` or explicitly overwrite with `o`.
 
-The full wizard uses the primary harness's normal defaults for the task role to suggest project test commands. Detection uses the Ask role and the one test-command repair attempt uses conflict resolution. Forgra runs the commands locally before saving them. If the test run fails, onboarding can ask for one revision and run the revised commands locally. Saved `plan`, `ask`, and `git_conflict_resolution` profiles do not affect these setup calls: when OpenCode is primary both roles use `opencode-go/deepseek-v4.1-flash` with `max` effort, Codex uses its normal catalog and role defaults (`xhigh` for both roles), and Antigravity uses its catalog defaults. Ordinary workflow runs continue to use saved role profiles.
+The full wizard uses the selected preset’s Ask profile for project-test detection and conflict resolution for one repair attempt after a failed local run. Changing the preset or primary invalidates earlier detection results and keeps manually edited commands. Forgra runs revised commands locally before saving. The tests-only wizard continues to use saved profiles.
 
 If Cargo reports that `nextest` is missing during `cargo nextest run`, onboarding uses its one retry to verify the full list with `cargo test`. It saves the revised workflow and queue tests only if they all pass. For aliases or commands with extra options, onboarding keeps the list open for editing. To keep using nextest, run `cargo install cargo-nextest --locked` and verify `cargo nextest --version` before applying onboarding. Existing saved tests stay unchanged until you apply onboarding again.
 

@@ -138,6 +138,7 @@ pub struct TuiApp {
     pub(super) project_launch_pending: Option<ProjectLaunchTarget>,
     pub(super) folder_launch_pending: bool,
     pub(super) project_launch_outcome: Option<ProjectLaunchOutcome>,
+    pub(super) onboarding_preset: crate::harness_config::ModelPreset,
     pub(super) onboarding: Option<OnboardingWizard>,
     pub(super) onboarding_request_id: u64,
     pub(super) settings: SettingsState,
@@ -453,6 +454,7 @@ impl TuiApp {
             let mut wizard = OnboardingWizard::new(&base_dir, None)
                 .with_effort(forgra_config.review.rework_effort)
                 .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact);
+            wizard.model_preset = config.onboarding.model_preset;
             if config.project_tests_pending && owns_workspace && git_dir.is_some() {
                 wizard.project_tests_only(
                     &state_dir,
@@ -628,6 +630,7 @@ impl TuiApp {
             folder_launch_pending: false,
             project_launch_outcome: None,
             onboarding,
+            onboarding_preset: config.onboarding.model_preset,
             onboarding_request_id: 0,
             settings: SettingsState::default(),
             chart_generation: None,

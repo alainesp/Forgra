@@ -742,6 +742,7 @@ pub fn update_onboarding_forgra_config(
         base,
         enabled_harnesses,
         primary_harness,
+        ModelPreset::Quality,
         approval_policy,
         Some(queue_tests),
         project_environment_setup,
@@ -761,7 +762,7 @@ impl OpenCodeSelection {
     pub fn defaults(role: HarnessRole) -> Self {
         Self {
             model: DEFAULT_OPENCODE_MODEL.into(),
-            effort: opencode_onboarding_effort(role.manual_profile()).map(str::to_owned),
+            effort: opencode_manual_effort(role.manual_profile()).map(str::to_owned),
         }
     }
 
@@ -798,7 +799,7 @@ impl ForgraConfig {
     }
 }
 
-pub(crate) fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static str> {
+fn opencode_manual_effort(role: HarnessRole) -> Option<&'static str> {
     match role {
         HarnessRole::Git => Some("low"),
         HarnessRole::ConflictResolution
@@ -815,39 +816,59 @@ pub(crate) fn opencode_onboarding_effort(role: HarnessRole) -> Option<&'static s
     }
 }
 
-pub(crate) fn onboarding_role_profile(
-    config: &ForgraConfig,
-    role: HarnessRole,
-    primary_harness: HarnessKind,
-) -> HarnessProfile {
-    let mut profile = profile_for_role_or_default(config, role);
-    if profile.harness != primary_harness {
-        profile.model = None;
-        profile.effort = None;
-    }
-    profile.harness = primary_harness;
-    if primary_harness == HarnessKind::OpenCode {
-        OpenCodeSelection::defaults(role).apply(&mut profile);
-    } else if primary_harness == HarnessKind::Antigravity
-        && let Some((model, effort)) = antigravity_onboarding_preset(role)
-    {
-        profile.model = Some(model.to_owned());
-        profile.effort = Some(effort.to_owned());
-    }
-    profile
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModelPreset {
+    #[default]
+    Quality,
+    Balance,
 }
 
-fn antigravity_onboarding_preset(role: HarnessRole) -> Option<(&'static str, &'static str)> {
+pub(crate) fn onboarding_selection(
+    harness: HarnessKind,
+    preset: ModelPreset,
+    role: HarnessRole,
+) -> (&'static str, &'static str) {
     use HarnessRole::*;
-    match role {
-        Git => Some(("Gemini Helium", "Medium")),
-        ConflictResolution | WorkflowAsk | Explain | WorkflowPlan | ReviewXHigh | ReviewHigh => {
-            Some(("Gemini Neon", "XHigh"))
+    use ModelPreset::*;
+    const ASTRA: &str = "gpt-6.3-astra";
+    const SOL: &str = "gpt-6.2-sol";
+    const NEON: &str = "Gemini Neon";
+    const HELIUM: &str = "Gemini Helium";
+    const KIMI: &str = "opencode-go/kimi-k3.1-pro";
+    const FLASH: &str = "opencode-go/deepseek-v4.1-flash";
+
+    // Columns are Codex, Antigravity and OpenCode Go.
+    let choices = match (preset, role) {
+        (Quality, Git) => [(SOL, "medium"), (HELIUM, "Medium"), (FLASH, "low")],
+        (Quality, ConflictResolution | WorkflowPlan | ImplementXHigh | ReviewXHigh) => {
+            [(ASTRA, "xhigh"), (NEON, "XHigh"), (KIMI, "max")]
         }
-        ImplementXHigh | ImplementHigh | ReviewMedium => Some(("Gemini Neon", "High")),
-        ImplementMedium | ReviewLow => Some(("Gemini Helium", "XHigh")),
-        ImplementLow => Some(("Gemini Helium", "High")),
-        WorkflowImplement | WorkflowReview | Fast => None,
+        (Quality, WorkflowAsk) => [(ASTRA, "high"), (NEON, "High"), (FLASH, "max")],
+        (Quality, ImplementHigh | ReviewHigh) => [(ASTRA, "high"), (NEON, "High"), (KIMI, "high")],
+        (Quality, ImplementMedium | ReviewMedium) => {
+            [(ASTRA, "medium"), (NEON, "Medium"), (FLASH, "max")]
+        }
+        (Quality, ImplementLow | ReviewLow)
+        | (Balance, WorkflowAsk | ImplementMedium | ReviewMedium) => {
+            [(SOL, "medium"), (HELIUM, "Medium"), (FLASH, "high")]
+        }
+        (Balance, Git | ImplementLow | ReviewLow) => {
+            [(SOL, "low"), (HELIUM, "Low"), (FLASH, "low")]
+        }
+        (Balance, ConflictResolution | WorkflowPlan | ImplementXHigh | ReviewXHigh) => {
+            [(ASTRA, "high"), (NEON, "High"), (KIMI, "high")]
+        }
+        (Balance, ImplementHigh | ReviewHigh) => [(SOL, "high"), (HELIUM, "High"), (FLASH, "max")],
+        (_, Explain | WorkflowImplement | WorkflowReview | Fast) => {
+            unreachable!("unmanaged onboarding role")
+        }
+    };
+    match harness.real_kind() {
+        HarnessKind::Codex => choices[0],
+        HarnessKind::Antigravity => choices[1],
+        HarnessKind::OpenCode => choices[2],
+        _ => unreachable!("primary harness must be real"),
     }
 }
 
@@ -908,10 +929,12 @@ pub(crate) fn onboarding_roles() -> impl Iterator<Item = HarnessRoleInfo> {
         .filter(|info| info.role != HarnessRole::Explain)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_onboarding_config(
     base: &Utf8Path,
     enabled_harnesses: &[HarnessKind],
     primary_harness: HarnessKind,
+    preset: ModelPreset,
     approval_policy: ApprovalPolicy,
     queue_tests: Option<&[Vec<String>]>,
     project_environment_setup: Option<&ProjectEnvironmentSetup>,
@@ -945,16 +968,12 @@ pub(crate) fn apply_onboarding_config(
     }
     write_project_environment_setup_to_root(&mut root, project_environment_setup)?;
     persist_expanded_roles(&mut root, &config)?;
-    let split_shared_profiles = matches!(
-        primary_harness,
-        HarnessKind::OpenCode | HarnessKind::Antigravity
-    );
     let mut assigned_profile_names = BTreeSet::new();
     let mut role_writes = Vec::with_capacity(HARNESS_ROLE_INFOS.len());
     for info in onboarding_roles() {
         let source_profile_name = profile_name_for_role_or_default(&config, info.role);
         let profile_name = if config.roles.get(&HarnessRole::Explain) == Some(&source_profile_name)
-            || (split_shared_profiles && assigned_profile_names.contains(&source_profile_name))
+            || assigned_profile_names.contains(&source_profile_name)
         {
             allocated_onboarding_profile_name(
                 &config.harness_profiles,
@@ -964,7 +983,11 @@ pub(crate) fn apply_onboarding_config(
         } else {
             source_profile_name.clone()
         };
-        let mut profile = onboarding_role_profile(&config, info.role, primary_harness);
+        let mut profile = profile_for_role_or_default(&config, info.role);
+        let (model, effort) = onboarding_selection(primary_harness, preset, info.role);
+        profile.harness = primary_harness;
+        profile.model = Some(model.into());
+        profile.effort = Some(effort.into());
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
         assigned_profile_names.insert(profile_name.clone());
@@ -1827,6 +1850,172 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_presets_save_all_twelve_roles() {
+        use HarnessRole::*;
+        use ModelPreset::*;
+        let (_temp, root) = temp_utf8_dir();
+        let astra = "gpt-6.3-astra";
+        let sol = "gpt-6.2-sol";
+        let neon = "Gemini Neon";
+        let helium = "Gemini Helium";
+        let kimi = "opencode-go/kimi-k3.1-pro";
+        let flash = "opencode-go/deepseek-v4.1-flash";
+        let roles = [
+            Git,
+            ConflictResolution,
+            WorkflowAsk,
+            WorkflowPlan,
+            ImplementXHigh,
+            ImplementHigh,
+            ImplementMedium,
+            ImplementLow,
+            ReviewXHigh,
+            ReviewHigh,
+            ReviewMedium,
+            ReviewLow,
+        ];
+        for (harness, preset, expected) in [
+            (
+                HarnessKind::Codex,
+                Quality,
+                [
+                    (sol, "medium"),
+                    (astra, "xhigh"),
+                    (astra, "high"),
+                    (astra, "xhigh"),
+                    (astra, "xhigh"),
+                    (astra, "high"),
+                    (astra, "medium"),
+                    (sol, "medium"),
+                    (astra, "xhigh"),
+                    (astra, "high"),
+                    (astra, "medium"),
+                    (sol, "medium"),
+                ],
+            ),
+            (
+                HarnessKind::Codex,
+                Balance,
+                [
+                    (sol, "low"),
+                    (astra, "high"),
+                    (sol, "medium"),
+                    (astra, "high"),
+                    (astra, "high"),
+                    (sol, "high"),
+                    (sol, "medium"),
+                    (sol, "low"),
+                    (astra, "high"),
+                    (sol, "high"),
+                    (sol, "medium"),
+                    (sol, "low"),
+                ],
+            ),
+            (
+                HarnessKind::Antigravity,
+                Quality,
+                [
+                    (helium, "Medium"),
+                    (neon, "XHigh"),
+                    (neon, "High"),
+                    (neon, "XHigh"),
+                    (neon, "XHigh"),
+                    (neon, "High"),
+                    (neon, "Medium"),
+                    (helium, "Medium"),
+                    (neon, "XHigh"),
+                    (neon, "High"),
+                    (neon, "Medium"),
+                    (helium, "Medium"),
+                ],
+            ),
+            (
+                HarnessKind::Antigravity,
+                Balance,
+                [
+                    (helium, "Low"),
+                    (neon, "High"),
+                    (helium, "Medium"),
+                    (neon, "High"),
+                    (neon, "High"),
+                    (helium, "High"),
+                    (helium, "Medium"),
+                    (helium, "Low"),
+                    (neon, "High"),
+                    (helium, "High"),
+                    (helium, "Medium"),
+                    (helium, "Low"),
+                ],
+            ),
+            (
+                HarnessKind::OpenCode,
+                Quality,
+                [
+                    (flash, "low"),
+                    (kimi, "max"),
+                    (flash, "max"),
+                    (kimi, "max"),
+                    (kimi, "max"),
+                    (kimi, "high"),
+                    (flash, "max"),
+                    (flash, "high"),
+                    (kimi, "max"),
+                    (kimi, "high"),
+                    (flash, "max"),
+                    (flash, "high"),
+                ],
+            ),
+            (
+                HarnessKind::OpenCode,
+                Balance,
+                [
+                    (flash, "low"),
+                    (kimi, "high"),
+                    (flash, "high"),
+                    (kimi, "high"),
+                    (kimi, "high"),
+                    (flash, "max"),
+                    (flash, "high"),
+                    (flash, "low"),
+                    (kimi, "high"),
+                    (flash, "max"),
+                    (flash, "high"),
+                    (flash, "low"),
+                ],
+            ),
+        ] {
+            apply_onboarding_config(
+                &root,
+                &[harness],
+                harness,
+                preset,
+                ApprovalPolicy::AskUser,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let config = load_validated_forgra_config(&root).unwrap();
+            let mut names = BTreeSet::new();
+            for (role, (model, effort)) in roles.into_iter().zip(expected) {
+                assert!(names.insert(&config.roles[&role]));
+                let profile = profile_for_role(&config, role).unwrap();
+                assert_eq!(profile.harness, harness);
+                assert_eq!(
+                    profile.model.as_deref(),
+                    Some(model),
+                    "{harness:?} {preset:?} {role:?}"
+                );
+                assert_eq!(
+                    profile.effort.as_deref(),
+                    Some(effort),
+                    "{harness:?} {preset:?} {role:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn onboarding_config_update_defaults_opencode_model_and_role_efforts() {
         let (_temp, root) = temp_utf8_dir();
         let path = config_path(&root);
@@ -1857,26 +2046,10 @@ mod tests {
         for info in onboarding_roles() {
             let profile = profile_for_role(&config, info.role).unwrap();
             assert_eq!(profile.harness, HarnessKind::OpenCode, "{}", info.id);
-            assert_eq!(
-                profile.model.as_deref(),
-                Some(DEFAULT_OPENCODE_MODEL),
-                "{}",
-                info.id
-            );
-            let expected_effort = match info.role {
-                HarnessRole::Git => Some("low"),
-                HarnessRole::ConflictResolution
-                | HarnessRole::WorkflowAsk
-                | HarnessRole::WorkflowPlan => Some("max"),
-                HarnessRole::ImplementXHigh
-                | HarnessRole::ReviewXHigh
-                | HarnessRole::ImplementHigh
-                | HarnessRole::ReviewHigh => Some("max"),
-                HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
-                HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
-                _ => None,
-            };
-            assert_eq!(profile.effort.as_deref(), expected_effort, "{}", info.id);
+            let (model, effort) =
+                onboarding_selection(HarnessKind::OpenCode, ModelPreset::Quality, info.role);
+            assert_eq!(profile.model.as_deref(), Some(model));
+            assert_eq!(profile.effort.as_deref(), Some(effort));
             assert_eq!(
                 profile.approval_policy,
                 Some(ApprovalPolicy::ProviderAuto),
@@ -1884,7 +2057,7 @@ mod tests {
                 info.id
             );
         }
-        assert_eq!(opencode_onboarding_effort(HarnessRole::Fast), None);
+        assert_eq!(opencode_manual_effort(HarnessRole::Fast), None);
     }
 
     #[test]
@@ -1974,18 +2147,10 @@ mod tests {
             );
             let profile = profile_for_role(&config, info.role).unwrap();
             assert_eq!(profile.harness, HarnessKind::OpenCode, "{}", info.id);
-            assert_eq!(
-                profile.model.as_deref(),
-                Some(DEFAULT_OPENCODE_MODEL),
-                "{}",
-                info.id
-            );
-            assert_eq!(
-                profile.effort.as_deref(),
-                opencode_onboarding_effort(info.role),
-                "{}",
-                info.id
-            );
+            let (model, effort) =
+                onboarding_selection(HarnessKind::OpenCode, ModelPreset::Quality, info.role);
+            assert_eq!(profile.model.as_deref(), Some(model));
+            assert_eq!(profile.effort.as_deref(), Some(effort));
             assert_eq!(
                 profile.approval_policy,
                 Some(ApprovalPolicy::ProviderAuto),
@@ -2033,7 +2198,8 @@ mod tests {
             let config = load_validated_forgra_config(&root).unwrap();
             for info in onboarding_roles() {
                 let profile = profile_for_role(&config, info.role).unwrap();
-                let (model, effort) = antigravity_onboarding_preset(info.role).unwrap();
+                let (model, effort) =
+                    onboarding_selection(HarnessKind::Antigravity, ModelPreset::Quality, info.role);
                 assert_eq!(profile.model.as_deref(), Some(model));
                 assert_eq!(profile.effort.as_deref(), Some(effort));
             }
@@ -2041,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_codex_primary_with_secondary_antigravity_preserves_shared_role_profiles() {
+    fn onboarding_codex_primary_with_secondary_antigravity_splits_shared_role_profiles() {
         let (_temp, root) = temp_utf8_dir();
         let path = config_path(&root);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2071,28 +2237,16 @@ mod tests {
         )
         .unwrap();
 
-        let saved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        for role in [
-            HarnessRole::Git,
-            HarnessRole::ConflictResolution,
-            HarnessRole::WorkflowAsk,
-            HarnessRole::WorkflowPlan,
-        ] {
-            assert_eq!(saved["roles"][role_id(role)], "shared", "{}", role_id(role));
-        }
-        assert!(saved["harness_profiles"].get("plan").is_none());
-        assert!(
-            saved["harness_profiles"]
-                .get("git_conflict_resolution")
-                .is_none()
-        );
         let config = load_validated_forgra_config(&root).unwrap();
+        let mut names = BTreeSet::new();
         for info in onboarding_roles() {
+            assert!(names.insert(&config.roles[&info.role]));
             let profile = profile_for_role(&config, info.role).unwrap();
             assert_eq!(profile.harness, HarnessKind::Codex, "{}", info.id);
-            assert_eq!(profile.model, None, "{}", info.id);
-            assert_eq!(profile.effort, None, "{}", info.id);
+            let (model, effort) =
+                onboarding_selection(HarnessKind::Codex, ModelPreset::Quality, info.role);
+            assert_eq!(profile.model.as_deref(), Some(model));
+            assert_eq!(profile.effort.as_deref(), Some(effort));
         }
     }
 

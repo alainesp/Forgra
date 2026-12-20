@@ -41,6 +41,15 @@ const fn entry(
 // Standard first-party text rates only. Batch, Flex, Priority, promotional,
 // effort-based and gateway rates are deliberately excluded.
 pub(super) const ENTRIES: &[Entry] = &[
+    entry(
+        "opencode-go/kimi-k3.1-pro",
+        "Moonshot AI",
+        "kimi-k3.1-pro",
+        writes(2.00, 0.20, 2.00, 4.00, 10.00),
+        None,
+        "https://platform.kimi.ai/docs/guide/context-caching",
+        "2026-12-20",
+    ),
     // Use fixed peak rates regardless of the invocation or display time.
     entry(
         "opencode-go/deepseek-v4.1-flash",
@@ -126,6 +135,8 @@ mod tests {
             "opencode-go/gpt-6-luna-high",
             "opencode-go/deepseek-v4.1-flash-1214",
             "deepseek-flash",
+            "opencode-go/kimi-k3.1-pro-high",
+            "kimi-k3.1-pro",
             "opencode-go/glm-5.4",
             "anthropic/claude-haiku-5-5",
             "opencode-go/",
@@ -162,6 +173,16 @@ mod tests {
         for tier in ["batch", "flex", "priority", "fast", "free", "auto", ""] {
             assert!(rates("opencode-go/gpt-6-luna", tier, 0).is_none(), "{tier}");
         }
+    }
+
+    #[test]
+    fn kimi_standard_rates_include_both_cache_durations() {
+        let kimi = rates("opencode-go/kimi-k3.1-pro", "standard", 0).unwrap();
+        assert_eq!(kimi.input_per_million, 2.0);
+        assert_eq!(kimi.cached_input_per_million, Some(0.2));
+        assert_eq!(kimi.cache_write_input_per_million, Some(2.0));
+        assert_eq!(kimi.long_write_per_million, Some(4.0));
+        assert_eq!(kimi.output_per_million, 10.0);
     }
 
     #[test]

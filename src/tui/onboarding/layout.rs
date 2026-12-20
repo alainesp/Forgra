@@ -7,6 +7,7 @@ use std::ops::Range;
 pub(in crate::tui) enum OnboardingAction {
     Key(KeyCode),
     Automation(OnboardingAutomationChoice),
+    Preset(ModelPreset),
     Harness(usize, KeyCode),
     Setting(Focus, KeyCode),
     Command(usize),
@@ -43,6 +44,14 @@ impl TuiApp {
                 return Ok(());
             }
             _ if w.step != OnboardingStep::Setup => return Ok(()),
+            Action::Preset(preset) => {
+                w.setup_focus = Focus::Preset;
+                w.reveal_focus = true;
+                if w.model_preset == preset {
+                    return Ok(());
+                }
+                KeyCode::Right
+            }
             Action::Automation(choice) => {
                 w.setup_focus = Focus::Automation;
                 w.automation = choice;
@@ -187,7 +196,15 @@ fn difficulty_role_headers() -> [String; 2] {
     })
 }
 
-fn difficulty_profile_rows(app: &TuiApp, primary: HarnessKind) -> Vec<DifficultyProfileRow> {
+fn preview_cell(primary: HarnessKind, preset: ModelPreset, role: HarnessRole) -> ProfileCell {
+    let (model, effort) = onboarding_selection(primary, preset, role);
+    ProfileCell {
+        model: model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
+        effort: effort.to_owned(),
+    }
+}
+
+fn difficulty_profile_rows(preset: ModelPreset, primary: HarnessKind) -> Vec<DifficultyProfileRow> {
     use crate::artifacts::Difficulty;
     use crate::harness_config::DIFFICULTY_ROLES;
     Difficulty::DESCENDING
@@ -200,25 +217,7 @@ fn difficulty_profile_rows(app: &TuiApp, primary: HarnessKind) -> Vec<Difficulty
                     .find_map(|(role, tier)| (tier == difficulty).then_some(role))
                     .expect("every difficulty tier has implement and review roles")
             });
-            let cells = roles.map(|role| {
-                let mut profile = crate::harness_config::onboarding_role_profile(
-                    &app.forgra_config,
-                    role,
-                    primary,
-                );
-                if primary == HarnessKind::Codex {
-                    profile = crate::harness_config::effective_profile_from_base(
-                        &app.model_catalog,
-                        Some(role),
-                        profile,
-                    );
-                }
-                let model = profile.model.as_deref().unwrap_or("Automatic");
-                ProfileCell {
-                    model: model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
-                    effort: profile.effort.as_deref().unwrap_or("Automatic").to_owned(),
-                }
-            });
+            let cells = roles.map(|role| preview_cell(primary, preset, role));
             DifficultyProfileRow {
                 name: difficulty.name().to_owned(),
                 range: format!("({})", difficulty.range()),
@@ -502,10 +501,29 @@ impl Body {
             }
             self.rows.push(row);
         }
-        if matches!(
-            w.primary_harness,
-            Some(HarnessKind::Antigravity | HarnessKind::OpenCode)
-        ) {
+        self.heading("Model preset");
+        for (preset, label) in [
+            (ModelPreset::Quality, "Quality"),
+            (ModelPreset::Balance, "Balance"),
+        ] {
+            let selected = preset == w.model_preset;
+            let focused = selected && w.setup_focus == Focus::Preset;
+            if focused {
+                self.focus = self.rows.len()..self.rows.len() + 1;
+            }
+            let mut row = self.row(focused);
+            row.control(
+                &format!("{} {label}", self.marker(selected)),
+                p.text_style(),
+                Some(Action::Preset(preset)),
+            );
+            self.rows.push(row);
+        }
+        self.wrap(2, match w.model_preset {
+            ModelPreset::Quality => "Prioritize correctness with more reasoning for difficult work. Uses more quota.",
+            ModelPreset::Balance => "Save time and quota. Keep top models for planning, conflicts and XHigh work.",
+        }, p.muted_style());
+        if w.primary_harness.is_some() {
             self.warning("Applying onboarding resets model and effort for 12 roles. Customized Explain settings stay unchanged.");
         }
         self.heading("Task & review settings");
@@ -615,14 +633,28 @@ impl Body {
             }
         }
         if let Some(primary) = w.primary_harness {
-            self.difficulty_profiles(app, primary);
+            self.heading("Role profiles");
+            for (role, label) in [
+                (HarnessRole::Git, "Git"),
+                (HarnessRole::ConflictResolution, "Conflict resolution"),
+                (HarnessRole::WorkflowAsk, "Ask"),
+                (HarnessRole::WorkflowPlan, "Plan"),
+            ] {
+                let cell = preview_cell(primary, w.model_preset, role);
+                self.wrap(
+                    2,
+                    &format!("{label}  {} / {}", cell.model, cell.effort),
+                    p.text_style(),
+                );
+            }
+            self.difficulty_profiles(w.model_preset, primary);
         }
     }
 
-    fn difficulty_profiles(&mut self, app: &TuiApp, primary: HarnessKind) {
+    fn difficulty_profiles(&mut self, preset: ModelPreset, primary: HarnessKind) {
         let p = self.p;
         self.heading("Plan difficulty profiles");
-        let rows = difficulty_profile_rows(app, primary);
+        let rows = difficulty_profile_rows(preset, primary);
         let headers = difficulty_role_headers();
         let indent = if self.width > 2 { PROFILE_INDENT } else { 0 };
         let available = self.width.saturating_sub(indent);

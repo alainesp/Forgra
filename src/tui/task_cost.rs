@@ -3565,6 +3565,16 @@ mod tests {
         let recorded = price(std::slice::from_ref(&zero));
         assert_eq!(recorded.text().as_deref(), Some("~$0.20"));
         assert_eq!(recorded.spend_amount(), Some(0.0));
+        let mut kimi = zero.clone();
+        kimi.model_id = Some("opencode-go/kimi-k3.1-pro".into());
+        let estimate = price(std::slice::from_ref(&kimi));
+        assert_eq!(estimate.text().as_deref(), Some("~$2.00"));
+        assert_eq!(estimate.spend_amount(), Some(0.0));
+        kimi.reported_turn_usd = Some(1.into());
+        let reported = price(&[kimi]);
+        assert_eq!(reported.text().as_deref(), Some("$1.00"));
+        assert_eq!(reported.spend_amount(), Some(1.0));
+
         let mut unknown = zero.clone();
         unknown.turn_id = Some("unknown".into());
         unknown.model_id = Some("opencode-go/unknown".into());

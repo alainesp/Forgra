@@ -324,6 +324,7 @@ impl ValidatedWorkflowNodeOverride {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ValidatedOnboardingConfig {
+    pub(crate) model_preset: crate::harness_config::ModelPreset,
     pub(crate) project_tests_pending: bool,
     pub(crate) completed_version: Option<u32>,
     pub(crate) completed_at: Option<String>,
@@ -597,6 +598,8 @@ struct RawLabelDefinition {
 #[serde(deny_unknown_fields)]
 struct RawOnboardingConfig {
     #[serde(default)]
+    model_preset: crate::harness_config::ModelPreset,
+    #[serde(default)]
     project_tests_pending: bool,
     completed_version: Option<u32>,
     completed_at: Option<String>,
@@ -680,6 +683,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
                 project_tests_pending: raw.project_tests_pending,
                 completed_version: raw.completed_version,
                 completed_at: normalized_optional_value(raw.completed_at.as_deref()),
+                model_preset: raw.model_preset,
                 skipped: raw.skipped.unwrap_or(false),
             }
         });
@@ -1230,6 +1234,21 @@ mod tests {
             .to_string(),
         );
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn onboarding_preset_defaults_for_v1_and_rejects_invalid_choices() {
+        let legacy =
+            parse_and_validate_strict(r#"{"onboarding":{"completed_version":1}}"#).unwrap();
+        assert_eq!(legacy.onboarding.completed_version, Some(1));
+        assert_eq!(
+            legacy.onboarding.model_preset,
+            crate::harness_config::ModelPreset::Quality
+        );
+        for invalid in [json!("Balance"), json!("fast"), json!(null), json!(1)] {
+            let raw = json!({"onboarding":{"model_preset":invalid}});
+            assert!(parse_and_validate_strict(&raw.to_string()).is_err());
+        }
     }
 
     #[test]

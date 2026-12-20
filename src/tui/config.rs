@@ -321,6 +321,7 @@ pub(super) struct TaskConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct OnboardingConfig {
+    pub(super) model_preset: crate::harness_config::ModelPreset,
     pub(super) completed_version: Option<u32>,
     pub(super) completed_at: Option<String>,
     pub(super) skipped: bool,
@@ -1002,6 +1003,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
         workflow_git_delivery: document.workflow_git_delivery,
         project_tests_pending: document.onboarding.project_tests_pending,
         onboarding: OnboardingConfig {
+            model_preset: document.onboarding.model_preset,
             completed_version: document.onboarding.completed_version,
             completed_at: document.onboarding.completed_at,
             skipped: document.onboarding.skipped,
@@ -1243,6 +1245,10 @@ fn onboarding_config_value(onboarding: OnboardingConfig) -> serde_json::Value {
     if let Some(completed_at) = onboarding.completed_at {
         value.insert("completed_at".to_owned(), completed_at.into());
     }
+    value.insert(
+        "model_preset".into(),
+        serde_json::json!(onboarding.model_preset),
+    );
     value.insert("skipped".to_owned(), onboarding.skipped.into());
     serde_json::Value::Object(value)
 }

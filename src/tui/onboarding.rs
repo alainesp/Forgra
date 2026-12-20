@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness_config::{ModelPreset, onboarding_selection};
 
 use crate::harness_config::DEFAULT_OPENCODE_MODEL;
 use crate::harness_config::ForgraConfig;
@@ -49,6 +50,7 @@ pub(super) enum OnboardingSetupFocus {
     #[default]
     Automation,
     Harnesses,
+    Preset,
     MaxActive,
     Review,
     Effort,
@@ -264,6 +266,7 @@ pub(super) struct OnboardingWizard {
     last_area: Option<Rect>,
     failure_detail: Option<(usize, String)>,
     pub(super) step: OnboardingStep,
+    pub(super) model_preset: ModelPreset,
     pub(super) setup_focus: OnboardingSetupFocus,
     pub(super) automation: OnboardingAutomationChoice,
     pub(super) harnesses: Vec<OnboardingHarnessChoice>,
@@ -314,6 +317,7 @@ impl OnboardingWizard {
             last_area: None,
             failure_detail: None,
             step: OnboardingStep::Setup,
+            model_preset: ModelPreset::default(),
             setup_focus: OnboardingSetupFocus::default(),
             automation: OnboardingAutomationChoice::default(),
             harnesses: HarnessKind::REAL_HARNESSES
@@ -441,6 +445,7 @@ impl OnboardingWizard {
         let mut order = vec![
             OnboardingSetupFocus::Automation,
             OnboardingSetupFocus::Harnesses,
+            OnboardingSetupFocus::Preset,
             OnboardingSetupFocus::MaxActive,
             OnboardingSetupFocus::Review,
         ];
@@ -510,6 +515,12 @@ impl OnboardingWizard {
                 } else {
                     self.automation.next()
                 }
+            }
+            OnboardingSetupFocus::Preset => {
+                self.model_preset = match self.model_preset {
+                    ModelPreset::Quality => ModelPreset::Balance,
+                    ModelPreset::Balance => ModelPreset::Quality,
+                };
             }
             OnboardingSetupFocus::Harnesses => self.move_selected_harness(delta),
             OnboardingSetupFocus::MaxActive => {
@@ -1002,16 +1013,16 @@ impl TuiApp {
         if let Some(onboarding) = &mut self.onboarding {
             onboarding.cancel_pending_tokens();
         }
-        self.onboarding = Some(
-            OnboardingWizard::new(&self.base_dir, self.doctor_report.as_ref())
-                .with_effort(Some(
-                    self.forgra_config.review.rework_effort.unwrap_or_default(),
-                ))
-                .with_settings(
-                    self.max_active_tasks_config,
-                    self.forgra_config.review.minimum_impact,
-                ),
-        );
+        let mut wizard = OnboardingWizard::new(&self.base_dir, self.doctor_report.as_ref())
+            .with_effort(Some(
+                self.forgra_config.review.rework_effort.unwrap_or_default(),
+            ))
+            .with_settings(
+                self.max_active_tasks_config,
+                self.forgra_config.review.minimum_impact,
+            );
+        wizard.model_preset = self.onboarding_preset;
+        self.onboarding = Some(wizard);
         if let Some(tx) = self.runtime_tx.clone()
             && tokio::runtime::Handle::try_current().is_ok()
         {
@@ -1088,6 +1099,7 @@ impl TuiApp {
                 return Ok(());
             }
 
+            let old_preset = onboarding.model_preset;
             match onboarding.step {
                 OnboardingStep::Setup => match key.code {
                     KeyCode::BackTab => onboarding.move_focus(-1),
@@ -1103,6 +1115,9 @@ impl TuiApp {
                     KeyCode::Char(' ') => match onboarding.setup_focus {
                         OnboardingSetupFocus::Harnesses => {
                             reset_detection = onboarding.toggle_selected_harness()
+                        }
+                        OnboardingSetupFocus::Preset => {
+                            onboarding.model_preset = ModelPreset::Quality
                         }
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
                         OnboardingSetupFocus::Review => {
@@ -1158,6 +1173,7 @@ impl TuiApp {
                     _ => {}
                 },
             }
+            reset_detection |= old_preset != onboarding.model_preset;
         }
         if reset_detection {
             self.reset_onboarding_detection();
@@ -1550,10 +1566,12 @@ impl TuiApp {
         .then_some(commands);
         let minimum = onboarding.minimum;
         let effort = onboarding.effort;
+        let model_preset = onboarding.model_preset;
         let previous_review = crate::harness_config::apply_onboarding_config(
             &self.state_dir,
             &enabled_harnesses,
             primary_harness,
+            model_preset,
             approval_policy,
             commands,
             onboarding.detection_result.environment_setup.as_ref(),
@@ -1602,6 +1620,7 @@ impl TuiApp {
             )
             .map_err(|error| format!("TUI config save failed: {error:#}"))?;
             let marker = OnboardingConfig {
+                model_preset,
                 completed_version: Some(ONBOARDING_VERSION),
                 completed_at: Some(onboarding_completed_at()),
                 skipped: false,
@@ -1636,6 +1655,7 @@ impl TuiApp {
         self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
         self.opencode_trust_evaluation =
             crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
+        self.onboarding_preset = model_preset;
         self.max_active_tasks_config = max_active;
         self.max_active_tasks = effective_max_active_tasks(max_active);
         self.forgra_config = config;
@@ -1807,7 +1827,8 @@ fn is_onboarding_stop_key(key: KeyEvent) -> bool {
 
 impl TuiApp {
     fn onboarding_setup_profile(&self, role: HarnessRole) -> Option<HarnessProfile> {
-        if self.onboarding.as_ref()?.tests_only {
+        let wizard = self.onboarding.as_ref()?;
+        if wizard.tests_only {
             let mut profile =
                 effective_profile_for_role(&self.forgra_config, &self.model_catalog, role);
             profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
@@ -1815,46 +1836,17 @@ impl TuiApp {
             let enabled = &self.forgra_config.harnesses.enabled;
             return (enabled.is_empty() || enabled.contains(&profile.harness)).then_some(profile);
         }
-        let primary_harness = self.onboarding.as_ref()?.primary_harness?;
-        let mut profile = HarnessProfile {
+        let primary_harness = wizard.primary_harness?;
+        let (model, effort) = onboarding_selection(primary_harness, wizard.model_preset, role);
+        Some(HarnessProfile {
             opencode_agent: None,
             harness: primary_harness,
-            model: None,
-            effort: None,
+            model: Some(model.into()),
+            effort: Some(effort.into()),
             codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,
-        };
-        if primary_harness.real_kind() == HarnessKind::OpenCode {
-            profile.model = Some(DEFAULT_OPENCODE_MODEL.to_owned());
-            profile.effort =
-                crate::harness_config::opencode_onboarding_effort(role).map(str::to_owned);
-            return Some(profile);
-        }
-        let mut profile = crate::harness_config::effective_profile_from_base(
-            &self.model_catalog,
-            Some(role),
-            profile,
-        );
-        if primary_harness.real_kind() == HarnessKind::Antigravity {
-            profile = profile.for_display(&self.model_catalog);
-            if profile.model.is_none() {
-                let catalog = self.model_catalog.harness(HarnessKind::Antigravity);
-                if let Some(model) = self
-                    .model_catalog
-                    .default_model_for_harness(HarnessKind::Antigravity, Some(role))
-                {
-                    let default_effort = catalog
-                        .models
-                        .iter()
-                        .find(|entry| entry.value == model)
-                        .and_then(|entry| entry.default_effort.clone());
-                    profile.model = Some(model);
-                    profile.effort = default_effort;
-                }
-            }
-        }
-        Some(profile)
+        })
     }
 }
 
@@ -2990,6 +2982,40 @@ mod tests {
     use crate::test_support::temp_utf8_dir;
 
     use super::*;
+
+    #[cfg(feature = "tui-harness-tests")]
+    #[test]
+    fn onboarding_preset_change_cancels_detection_and_keeps_manual_commands() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let id = app.next_onboarding_request_id();
+        let token = CancellationToken::new();
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.setup_focus = OnboardingSetupFocus::Preset;
+        wizard.start_detection(id, token.clone());
+        wizard.editing_command = Some("cargo test".into());
+        wizard.commit_command_edit().unwrap();
+        let commands = wizard.test_commands.clone();
+        let mut stale = wizard.detection_result.clone();
+        stale.source = "stale".into();
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx)
+            .unwrap();
+        assert!(token.is_cancelled());
+        app.handle_onboarding_detection_finished(id, stale);
+        let wizard = app.onboarding.as_ref().unwrap();
+        assert_eq!(wizard.model_preset, ModelPreset::Balance);
+        assert_ne!(wizard.detection_result.source, "stale");
+        assert!(!wizard.detection_started);
+        assert_eq!(wizard.test_commands, commands);
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
+            .unwrap();
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().model_preset,
+            ModelPreset::Quality
+        );
+    }
 
     #[test]
     fn onboarding_git_availability_precedes_repository_and_only_filters_suggestions() {

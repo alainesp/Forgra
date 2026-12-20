@@ -6,6 +6,12 @@ Rates are USD per million text tokens. Pairs give input/output. [Forgra’s esti
 
 See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals, live estimates, reported Antigravity charges, and OpenCode provider-reported and API-equivalent charges. A published API price does not establish harness access, subscription cost or quota. Tool fees, regional adjustments, non-text modalities and storage time are outside this estimate.
 
+## Model selection
+
+The [Quality and Balance matrices](tui.md#model-presets) list the exact effort for each role. Quality favors more reasoning on demanding work. Balance uses efficient models more often. Full Apply overwrites all twelve managed selections even if the local catalog is incomplete. Launch validation still applies.
+
+The December 20, 2026 recommendations draw on [OpenAI model guidance](https://learn.chatgpt.com/docs/models), [Antigravity model selection](https://antigravity.google/docs/models/), published [Kimi K3.1 Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) and [DeepSeek Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) coding benchmarks and [OpenCode Go allowances](https://opencode.ai/console/go). Kimi’s long-running coding results informed the demanding assignments. Flash’s larger Go allowance favors routine work. Forgra has no independent comparison of these presets.
+
 ## OpenCode
 
 Forgra displays Go allowances and Console spend budgets that OpenCode itself reports through its native usage-limits API (see [Provider quotas](tui.md#provider-quotas)); it does not infer quotas from model names, read upstream credentials, or guess missing limits. These limits are optional, depend on OpenCode's native service and installed version, and can be unavailable or signed out. OpenCode reports token usage at prompt boundaries, while the live display counts observed text with the shared ACP character estimator until token counters cover it.
@@ -14,6 +20,7 @@ The bundled [OpenCode catalog](../src/tui/task_cost/opencode.rs) prices confirme
 
 | OpenCode Go ID | Vendor pricing | Verified |
 | --- | --- | --- |
+| `opencode-go/kimi-k3.1-pro` | [Kimi standard API](https://platform.kimi.ai/) per million tokens, $2.00 ordinary input, $0.20 cached input, $2.00 five-minute and $4.00 one-hour [cache writes](https://platform.kimi.ai/docs/guide/context-caching), $10.00 output | 2026-12-20 |
 | `opencode-go/deepseek-v4.1-flash` | [DeepSeek Flash](https://api-docs.deepseek.com/quick_start/pricing/) fixed peak rates of $0.30 per million ordinary input tokens, $0.006 per million cache reads and $1.20 per million output tokens including reasoning | 2026-12-20 |
 | `opencode-go/gpt-6-luna` | OpenAI standard text | 2026-12-15 |
 | `opencode-go/claude-haiku-5-5` | Anthropic standard text | 2026-12-15 |

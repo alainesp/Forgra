@@ -35166,7 +35166,7 @@ fn first_launch_onboarding_renders_modal() {
 }
 
 #[test]
-fn onboarding_antigravity_warning_tracks_primary_without_io() {
+fn onboarding_warning_tracks_primary_without_io() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
@@ -35176,25 +35176,18 @@ fn onboarding_antigravity_warning_tracks_primary_without_io() {
     for primary in [
         HarnessKind::Antigravity,
         HarnessKind::Codex,
-        HarnessKind::Antigravity,
+        HarnessKind::OpenCode,
     ] {
         app.onboarding.as_mut().unwrap().primary_harness = Some(primary);
         for _ in 0..2 {
             let text = render_to_text(&mut app, 52, 48);
-            assert_eq!(
-                text.contains("Applying onboarding"),
-                primary == HarnessKind::Antigravity,
-                "{text}"
+            assert!(text.contains("Applying onboarding"), "{text}");
+            assert!(text.contains("12 roles."), "{text}");
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.contains("Applying onboarding") && line.contains("12 roles."))
             );
-            if primary == HarnessKind::Antigravity {
-                assert!(text.contains("12 roles."), "{text}");
-                assert!(
-                    !text
-                        .lines()
-                        .any(|line| line.contains("Applying onboarding")
-                            && line.contains("12 roles."))
-                );
-            }
         }
     }
 }
@@ -35220,16 +35213,16 @@ async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog(
     for (role, model, effort) in [
         (HarnessRole::Git, "Gemini Helium", "Medium"),
         (HarnessRole::ConflictResolution, "Gemini Neon", "XHigh"),
-        (HarnessRole::WorkflowAsk, "Gemini Neon", "XHigh"),
+        (HarnessRole::WorkflowAsk, "Gemini Neon", "High"),
         (HarnessRole::WorkflowPlan, "Gemini Neon", "XHigh"),
-        (HarnessRole::ImplementXHigh, "Gemini Neon", "High"),
+        (HarnessRole::ImplementXHigh, "Gemini Neon", "XHigh"),
         (HarnessRole::ImplementHigh, "Gemini Neon", "High"),
-        (HarnessRole::ImplementMedium, "Gemini Helium", "XHigh"),
-        (HarnessRole::ImplementLow, "Gemini Helium", "High"),
+        (HarnessRole::ImplementMedium, "Gemini Neon", "Medium"),
+        (HarnessRole::ImplementLow, "Gemini Helium", "Medium"),
         (HarnessRole::ReviewXHigh, "Gemini Neon", "XHigh"),
-        (HarnessRole::ReviewHigh, "Gemini Neon", "XHigh"),
-        (HarnessRole::ReviewMedium, "Gemini Neon", "High"),
-        (HarnessRole::ReviewLow, "Gemini Helium", "XHigh"),
+        (HarnessRole::ReviewHigh, "Gemini Neon", "High"),
+        (HarnessRole::ReviewMedium, "Gemini Neon", "Medium"),
+        (HarnessRole::ReviewLow, "Gemini Helium", "Medium"),
     ] {
         let profile = crate::harness_config::profile_for_role(&config, role).unwrap();
         assert_eq!(profile.harness, HarnessKind::Antigravity);
@@ -35340,7 +35333,7 @@ fn onboarding_setup_descriptions_follow_keys_without_io() {
         assert!(text.contains(&format!("    {expected}")), "{text}");
     };
     check(&[], &automatic);
-    check(&[Tab, Tab, Left], "Up to");
+    check(&[Tab, Tab, Tab, Left], "Up to");
     if count > 1 {
         check(&[Right], &fixed);
     } else {
@@ -35378,11 +35371,13 @@ fn onboarding_setup_reveals_focus_on_short_terminals_without_io() {
         for (key, expected) in [
             (KeyCode::Tab, "Codex"),
             (KeyCode::Down, "Antigravity"),
+            (KeyCode::Tab, "Quality"),
             (KeyCode::Tab, "> Max active tasks"),
             (KeyCode::Tab, "> Minimum review impact"),
             (KeyCode::Tab, "> Review rework effort"),
             (KeyCode::BackTab, "> Minimum review impact"),
             (KeyCode::BackTab, "> Max active tasks"),
+            (KeyCode::BackTab, "Quality"),
             (KeyCode::BackTab, "Antigravity"),
             (KeyCode::Up, "Codex"),
         ] {
@@ -35420,7 +35415,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
         render_to_text(&mut app, 72, 15);
-        for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Right] {
+        for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Tab, KeyCode::Right] {
             app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
                 .unwrap();
         }
@@ -35471,7 +35466,7 @@ async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
     assert!(render_to_text(&mut app, 120, 36).contains("No usable Git repository detected"));
     {
         let _guard = super::guarded_fs::forbid_io();
-        for _ in 0..4 {
+        for _ in 0..5 {
             app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx)
                 .unwrap();
         }
@@ -35694,7 +35689,7 @@ fn onboarding_setup_page_renders_versions_and_states() {
         onboarding.setup_focus = OnboardingSetupFocus::Harnesses;
     }
 
-    let buffer = render_to_buffer(&mut app, 120, 30);
+    let buffer = render_to_buffer(&mut app, 120, 40);
     let text = buffer_to_text(&buffer);
     let codex_row = row_containing(&buffer, "Codex")
         .map(|row| buffer_row_text(&buffer, row, 0, buffer.area.width))
@@ -35710,14 +35705,19 @@ fn onboarding_setup_page_renders_versions_and_states() {
             .trim()
             .is_empty()
     );
-    assert_eq!(row_containing(&buffer, "Max active tasks"), Some(last + 4));
+    assert_eq!(row_containing(&buffer, "Model preset"), Some(last + 3));
+    let settings = row_containing(&buffer, "Task & review settings").unwrap();
+    assert_eq!(
+        row_containing(&buffer, "Max active tasks"),
+        Some(settings + 1)
+    );
     assert_eq!(
         row_containing(&buffer, "Minimum review impact"),
-        Some(last + 6)
+        Some(settings + 3)
     );
     assert_eq!(
         row_containing(&buffer, "Review rework effort"),
-        Some(last + 8)
+        Some(settings + 5)
     );
 
     assert!(text.contains("Version"), "{text}");
@@ -35758,11 +35758,11 @@ fn onboarding_plan_difficulty_profiles_render_aligned_read_only_table_without_io
             .position(|line| line.trim() == "Plan difficulty profiles")
             .unwrap_or_else(|| panic!("{lines:#?}"));
         let expected = [
-            "  Difficulty     Implement       Review",
-            "  XHigh  (9-10)  Neon   / High   Neon   / XHigh",
-            "  High   (7-8)   Neon   / High   Neon   / XHigh",
-            "  Medium (4-6)   Helium / XHigh  Neon   / High",
-            "  Low    (1-3)   Helium / High   Helium / XHigh",
+            "  Difficulty     Implement        Review",
+            "  XHigh  (9-10)  Neon   / XHigh   Neon   / XHigh",
+            "  High   (7-8)   Neon   / High    Neon   / High",
+            "  Medium (4-6)   Neon   / Medium  Neon   / Medium",
+            "  Low    (1-3)   Helium / Medium  Helium / Medium",
         ];
         assert_eq!(&lines[heading + 1..heading + 6], expected, "{lines:#?}");
         assert!(
@@ -35928,7 +35928,7 @@ fn onboarding_plan_difficulty_profiles_follow_primary_and_hide_without_primary_w
         antigravity.contains("Plan difficulty profiles"),
         "{antigravity}"
     );
-    assert!(antigravity.contains("Helium / XHigh"), "{antigravity}");
+    assert!(antigravity.contains("Helium / Medium"), "{antigravity}");
     assert!(!antigravity.contains("Astra 6.3"), "{antigravity}");
 
     let opencode = table_text(Some(HarnessKind::OpenCode));
@@ -35998,6 +35998,10 @@ fn onboarding_plan_difficulty_profiles_wrap_long_models_within_columns_without_i
             .map(|offset| start + 1 + offset)
             .unwrap_or_else(|| panic!("{lines:#?}"));
         let block = &lines[start..end];
+        if width == 120 {
+            assert_eq!(block[0].matches("Astra 6.3 / xhigh").count(), 2);
+            continue;
+        }
         assert!(block.len() > 1, "{block:#?}");
         assert!(block.iter().all(|line| !line.contains(" / ")), "{block:#?}");
         let normalize = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -36021,11 +36025,8 @@ fn onboarding_plan_difficulty_profiles_wrap_long_models_within_columns_without_i
                 .collect::<Vec<_>>()
                 .join(" "),
         );
-        assert_eq!(
-            implement, "Alpha Beta Gamma Delta Epsilon Zeta high",
-            "{block:#?}"
-        );
-        assert_eq!(review, "Theta Iota Kappa Lambda Mu Nu xhigh", "{block:#?}");
+        assert_eq!(implement, "Astra 6.3 xhigh", "{block:#?}");
+        assert_eq!(review, "Astra 6.3 xhigh", "{block:#?}");
     }
 }
 
@@ -36058,7 +36059,14 @@ fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io()
         .unwrap_or_else(|| panic!("{narrow}"));
     assert!(narrow_header.find("Implement").unwrap() < narrow_header.find("Review").unwrap());
     assert!(narrow.contains("  XHigh  (9-10)"), "{narrow}");
-    assert!(!narrow.contains(" / "), "{narrow}");
+    assert!(
+        !narrow
+            .split_once("Plan difficulty profiles")
+            .unwrap()
+            .1
+            .contains(" / "),
+        "{narrow}"
+    );
     let narrow_lines = narrow.lines().collect::<Vec<_>>();
     let narrow_xhigh = narrow_lines
         .iter()
@@ -36112,10 +36120,10 @@ fn onboarding_plan_difficulty_profiles_cold_and_warm_render_without_io() {
             let wide = onboarding_setup_body_lines(&mut app, 120, 90).join("\n");
             assert!(wide.contains("Plan difficulty profiles"), "{wide}");
             assert!(
-                wide.contains("Difficulty     Implement       Review"),
+                wide.contains("Difficulty     Implement        Review"),
                 "{wide}"
             );
-            assert!(wide.contains("Helium / XHigh"), "{wide}");
+            assert!(wide.contains("Helium / Medium"), "{wide}");
             let narrow = onboarding_setup_body_lines(&mut app, 40, 140).join("\n");
             assert!(narrow.contains("Plan difficulty profiles"), "{narrow}");
             assert!(
@@ -37194,24 +37202,13 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
     for info in crate::harness_config::onboarding_roles() {
         let profile = crate::harness_config::profile_for_role(&config, info.role).unwrap();
         assert_eq!(profile.harness, HarnessKind::OpenCode);
-        assert_eq!(
-            profile.model.as_deref(),
-            Some(crate::harness_config::DEFAULT_OPENCODE_MODEL)
+        let (model, effort) = crate::harness_config::onboarding_selection(
+            HarnessKind::OpenCode,
+            crate::harness_config::ModelPreset::Quality,
+            info.role,
         );
-        let expected_effort = match info.role {
-            HarnessRole::Git => Some("low"),
-            HarnessRole::ConflictResolution
-            | HarnessRole::WorkflowAsk
-            | HarnessRole::WorkflowPlan => Some("max"),
-            HarnessRole::ImplementXHigh
-            | HarnessRole::ReviewXHigh
-            | HarnessRole::ImplementHigh
-            | HarnessRole::ReviewHigh => Some("max"),
-            HarnessRole::ImplementMedium | HarnessRole::ReviewMedium => Some("high"),
-            HarnessRole::ImplementLow | HarnessRole::ReviewLow => Some("low"),
-            _ => None,
-        };
-        assert_eq!(profile.effort.as_deref(), expected_effort, "{}", info.id);
+        assert_eq!(profile.model.as_deref(), Some(model));
+        assert_eq!(profile.effort.as_deref(), Some(effort));
         assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
     }
     let trust_path = crate::opencode_trust::trust_path_for_repo(&root).unwrap();
@@ -38119,6 +38116,12 @@ async fn onboarding_opencode_skips_model_selection_and_uses_default_for_detectio
             .unwrap();
         assert_eq!(
             app.onboarding.as_ref().unwrap().setup_focus,
+            OnboardingSetupFocus::Preset
+        );
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &app_tx)
+            .unwrap();
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().setup_focus,
             OnboardingSetupFocus::MaxActive
         );
         let text = render_to_text(&mut app, 120, 40);
@@ -38389,39 +38392,49 @@ async fn onboarding_from_git_subdirectory_uses_launch_dir_for_detection_and_test
 }
 
 #[tokio::test]
-async fn onboarding_ai_requests_use_codex_primary_defaults_not_saved_role_profiles() {
-    assert_onboarding_ai_requests(
-        HarnessKind::Codex,
-        "gpt-6.3-astra",
-        "xhigh",
-        "gpt-6.3-astra",
-        "xhigh",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn onboarding_ai_requests_use_antigravity_catalog_defaults_not_saved_role_profiles() {
-    assert_onboarding_ai_requests(
-        HarnessKind::Antigravity,
-        "Gemini 4 Neon",
-        "High",
-        "Gemini 4 Neon",
-        "High",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn onboarding_ai_requests_use_opencode_primary_defaults_not_saved_role_profiles() {
-    assert_onboarding_ai_requests(
-        HarnessKind::OpenCode,
-        crate::harness_config::DEFAULT_OPENCODE_MODEL,
-        "max",
-        crate::harness_config::DEFAULT_OPENCODE_MODEL,
-        "max",
-    )
-    .await;
+async fn onboarding_ai_requests_follow_both_presets_over_saved_role_profiles() {
+    use crate::harness_config::ModelPreset::{Balance, Quality};
+    use HarnessKind::*;
+    let flash = "opencode-go/deepseek-v4.1-flash";
+    let kimi = "opencode-go/kimi-k3.1-pro";
+    for (primary, preset, ask, effort, repair, repair_effort) in [
+        (
+            Codex,
+            Quality,
+            "gpt-6.3-astra",
+            "high",
+            "gpt-6.3-astra",
+            "xhigh",
+        ),
+        (
+            Codex,
+            Balance,
+            "gpt-6.2-sol",
+            "medium",
+            "gpt-6.3-astra",
+            "high",
+        ),
+        (
+            Antigravity,
+            Quality,
+            "Gemini Neon",
+            "High",
+            "Gemini Neon",
+            "XHigh",
+        ),
+        (
+            Antigravity,
+            Balance,
+            "Gemini Helium",
+            "Medium",
+            "Gemini Neon",
+            "High",
+        ),
+        (OpenCode, Quality, flash, "max", kimi, "max"),
+        (OpenCode, Balance, flash, "high", kimi, "high"),
+    ] {
+        assert_onboarding_ai_requests(primary, preset, ask, effort, repair, repair_effort).await;
+    }
 }
 
 fn onboarding_setup_test_catalog(primary_harness: HarnessKind) -> HarnessCatalog {
@@ -38494,6 +38507,7 @@ fn onboarding_setup_test_catalog(primary_harness: HarnessKind) -> HarnessCatalog
 
 async fn assert_onboarding_ai_requests(
     primary_harness: HarnessKind,
+    preset: crate::harness_config::ModelPreset,
     expected_ask_model: &str,
     expected_ask_effort: &str,
     expected_conflict_model: &str,
@@ -38564,6 +38578,14 @@ async fn assert_onboarding_ai_requests(
         app.onboarding.as_ref().unwrap().primary_harness,
         Some(primary_harness)
     );
+    app.onboarding.as_mut().unwrap().model_preset = preset;
+    let preview = {
+        let _guard = super::guarded_fs::forbid_io();
+        onboarding_setup_body_lines(&mut app, 140, 90)
+            .into_iter()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters.clone());
@@ -38578,6 +38600,33 @@ async fn assert_onboarding_ai_requests(
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
 
     assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let saved_cell = |role| {
+        let profile = crate::harness_config::profile_for_role(&app.forgra_config, role).unwrap();
+        let model = profile.model.as_deref().unwrap();
+        let label = super::model_label(model.strip_prefix("opencode-go/").unwrap_or(model));
+        format!("{label} / {}", profile.effort.as_deref().unwrap())
+    };
+    use HarnessRole::*;
+    for (label, role) in [
+        ("Git", Git),
+        ("Conflict resolution", ConflictResolution),
+        ("Ask", WorkflowAsk),
+        ("Plan", WorkflowPlan),
+    ] {
+        assert!(
+            preview.contains(&format!("{label} {}", saved_cell(role))),
+            "{preview:?}"
+        );
+    }
+    for (tier, implement, review) in [
+        ("XHigh (9-10)", ImplementXHigh, ReviewXHigh),
+        ("High (7-8)", ImplementHigh, ReviewHigh),
+        ("Medium (4-6)", ImplementMedium, ReviewMedium),
+        ("Low (1-3)", ImplementLow, ReviewLow),
+    ] {
+        let row = format!("{tier} {} {}", saved_cell(implement), saved_cell(review));
+        assert!(preview.contains(&row), "{row} missing from {preview:?}");
+    }
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].step_id, "onboarding_project_detection");
@@ -38619,6 +38668,16 @@ async fn assert_onboarding_ai_requests(
     assert_eq!(forgra_config["queue"]["tests"], json!([repaired]));
     let tui_config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(tui_config["onboarding"]["model_preset"], json!(preset));
+    app.start_onboarding_from_settings();
+    assert_eq!(app.onboarding.as_ref().unwrap().model_preset, preset);
+    app.onboarding.as_mut().unwrap().model_preset = Default::default();
+    app.skip_onboarding();
+    drop(app);
+    let mut restarted = TuiApp::new(root.clone()).unwrap();
+    assert!(restarted.onboarding.is_none());
+    restarted.start_onboarding_from_settings();
+    assert_eq!(restarted.onboarding.as_ref().unwrap().model_preset, preset);
     assert_eq!(
         tui_config["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
         json!([repaired])
@@ -39589,11 +39648,28 @@ async fn onboarding_setup_click_targets_and_disabled_controls() {
         onboarding_click(&mut app, Automation(choice));
         assert_eq!(app.onboarding.as_ref().unwrap().automation, choice);
     }
+    use crate::harness_config::ModelPreset::{Balance, Quality};
+    assert_eq!(app.onboarding.as_ref().unwrap().model_preset, Quality);
+    onboarding_click(&mut app, Preset(Balance));
+    let preview = onboarding_setup_body_lines(&mut app, 140, 90).join("\n");
+    for row in [
+        "Git  Sol 6.2 / low",
+        "Conflict resolution  Astra 6.3 / high",
+        "Ask  Sol 6.2 / medium",
+        "Plan  Astra 6.3 / high",
+    ] {
+        assert!(preview.contains(row), "{preview}");
+    }
     onboarding_click(&mut app, Harness(0, Char(' ')));
     assert_eq!(
         app.onboarding.as_ref().unwrap().primary_harness,
         Some(HarnessKind::Antigravity)
     );
+    assert_eq!(app.onboarding.as_ref().unwrap().model_preset, Balance);
+    let preview = onboarding_setup_body_lines(&mut app, 140, 90).join("\n");
+    assert!(preview.contains("Ask  Helium / Medium"), "{preview}");
+    onboarding_click(&mut app, Preset(Quality));
+    assert_eq!(app.onboarding.as_ref().unwrap().model_preset, Quality);
     onboarding_click(&mut app, Harness(0, Char('p')));
     assert_eq!(
         app.onboarding.as_ref().unwrap().primary_harness,

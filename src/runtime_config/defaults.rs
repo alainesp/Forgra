@@ -259,7 +259,7 @@ mod tests {
         }"#).unwrap();
         write_atomic_text(
             &tui,
-            r#"{"labels":[],"tasks":{"max_active":null},"onboarding":{"completed_version":1},
+            r#"{"labels":[],"tasks":{"max_active":null},"onboarding":{"completed_version":1,"model_preset":"balance"},
             "composer":{"interactive_harness":"codex","targets":{"codex":{"model_presets":[]}}}}"#,
         )
         .unwrap();

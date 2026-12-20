@@ -1803,12 +1803,13 @@ fn completion_result_title_line(
     match dialog.difficulty {
         Some((rating, score)) => {
             let name = rating.compact(score, width, icon_mode == IconMode::Ascii);
-            let value = Span::styled(
-                name,
-                crate::tui::dashboard::difficulty_style(rating, palette),
-            );
-            if "Difficulty: ".len() + value.width() <= width {
-                Line::from(vec![Span::raw("Difficulty: "), value])
+            let value = crate::tui::dashboard::difficulty_label_spans(rating, &name, palette);
+            let value_width = value.iter().map(Span::width).sum::<usize>();
+            if "Difficulty: ".len() + value_width <= width {
+                let mut spans = Vec::with_capacity(value.len() + 1);
+                spans.push(Span::raw("Difficulty: "));
+                spans.extend(value);
+                Line::from(spans)
             } else {
                 Line::from(value)
             }

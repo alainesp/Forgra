@@ -4100,6 +4100,30 @@ pub(super) fn difficulty_style(
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
 
+pub(super) fn difficulty_label_spans(
+    rating: crate::artifacts::Difficulty,
+    label: &str,
+    palette: ThemePalette,
+) -> Vec<Span<'static>> {
+    use crate::artifacts::Difficulty;
+    let style = difficulty_style(rating, palette);
+    let prefix = if rating == Difficulty::XHigh {
+        label.strip_suffix("XHigh")
+    } else {
+        None
+    };
+    let Some(prefix) = prefix else {
+        return vec![Span::styled(label.to_owned(), style)];
+    };
+    let mut spans = Vec::with_capacity(3);
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix.to_owned(), style));
+    }
+    spans.push(Span::styled("X".to_owned(), style.fg(palette.accent)));
+    spans.push(Span::styled("High".to_owned(), style));
+    spans
+}
+
 fn difficulty_badge(
     card: Rect,
     rating: crate::artifacts::Difficulty,
@@ -4113,9 +4137,13 @@ fn difficulty_badge(
         return None;
     }
     let prefix = Span::styled("Difficulty: ", palette.text_style());
-    let value = Span::styled(name, difficulty_style(rating, palette));
-    let label = if prefix.width() + value.width() <= available {
-        Line::from(vec![prefix, value])
+    let value = difficulty_label_spans(rating, &name, palette);
+    let value_width = value.iter().map(Span::width).sum::<usize>();
+    let label = if prefix.width() + value_width <= available {
+        let mut spans = Vec::with_capacity(value.len() + 1);
+        spans.push(prefix);
+        spans.extend(value);
+        Line::from(spans)
     } else {
         Line::from(value)
     };
@@ -5924,6 +5952,161 @@ mod tests {
                     }
                 }
                 assert!(saw_progress);
+            }
+        }
+    }
+
+    #[test]
+    fn difficulty_xhigh_spans_highlight_x_across_themes_and_compaction() {
+        use crate::artifacts::Difficulty;
+        let mut palettes = crate::tui::config::THEME_INFOS
+            .iter()
+            .map(|info| (info.id, (info.palette)()))
+            .collect::<Vec<_>>();
+        let mut custom = ThemePalette::dark();
+        custom.text = Color::Rgb(10, 11, 12);
+        custom.accent = Color::Rgb(21, 22, 23);
+        custom.error = Color::Rgb(31, 32, 33);
+        custom.warning = Color::Rgb(41, 42, 43);
+        custom.success = Color::Rgb(51, 52, 53);
+        palettes.push(("custom", custom));
+        let mut shared = ThemePalette::light();
+        shared.accent = Color::Rgb(61, 62, 63);
+        shared.error = shared.accent;
+        palettes.push(("shared-accent-error", shared));
+
+        for (theme, palette) in palettes {
+            let base = Style::default()
+                .fg(palette.error)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            let x_style = base.fg(palette.accent);
+            for (score, ascii, width, expected) in [
+                (Some(9), false, 40, "9/10 · XHigh"),
+                (Some(10), false, 40, "10/10 · XHigh"),
+                (Some(9), true, 40, "9/10 - XHigh"),
+                (Some(10), true, 40, "10/10 - XHigh"),
+                (Some(9), false, 10, "9/10 XHigh"),
+                (Some(10), true, 11, "10/10 XHigh"),
+                (Some(9), false, 4, "9/10"),
+                (Some(10), false, 5, "10/10"),
+                (None, false, 40, "XHigh"),
+            ] {
+                let label = Difficulty::XHigh.compact(score, width, ascii);
+                assert_eq!(label, expected, "{theme}");
+                let spans = difficulty_label_spans(Difficulty::XHigh, &label, palette);
+                let rendered = spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>();
+                assert_eq!(rendered, expected, "{theme}");
+                if let Some(prefix) = expected.strip_suffix("XHigh") {
+                    let expected_spans = if prefix.is_empty() {
+                        vec![("X", x_style), ("High", base)]
+                    } else {
+                        vec![(prefix, base), ("X", x_style), ("High", base)]
+                    };
+                    assert_eq!(spans.len(), expected_spans.len(), "{theme} {expected}");
+                    for (span, (content, style)) in spans.iter().zip(expected_spans) {
+                        assert_eq!(span.content.as_ref(), content, "{theme} {expected}");
+                        assert_eq!(span.style, style, "{theme} {expected}");
+                    }
+                } else {
+                    assert_eq!(spans.len(), 1, "{theme} {expected}");
+                    assert_eq!(spans[0].style, base, "{theme} {expected}");
+                }
+            }
+            for (rating, expected_color) in [
+                (Difficulty::High, palette.error),
+                (Difficulty::Medium, palette.warning),
+                (Difficulty::Low, palette.success),
+            ] {
+                for (score, ascii, width) in [
+                    (None, false, 40),
+                    (Some(8), false, 40),
+                    (Some(8), false, 4),
+                    (Some(8), true, 40),
+                ] {
+                    let label = rating.compact(score, width, ascii);
+                    let spans = difficulty_label_spans(rating, &label, palette);
+                    assert_eq!(spans.len(), 1, "{theme} {rating:?} {label}");
+                    assert_eq!(spans[0].content.as_ref(), label);
+                    assert_eq!(
+                        spans[0].style,
+                        Style::default()
+                            .fg(expected_color)
+                            .add_modifier(Modifier::BOLD),
+                        "{theme} {rating:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn difficulty_badge_xhigh_preserves_compact_and_score_only_layouts() {
+        use crate::artifacts::Difficulty;
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            let base = Style::default()
+                .fg(palette.error)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            let x_style = base.fg(palette.accent);
+            for (score, ascii) in [(None, false), (Some(9), false), (Some(10), true)] {
+                for width in 0..40u16 {
+                    let area = Rect::new(1, 0, width, 10);
+                    let available = width.saturating_sub(2) as usize;
+                    let name = Difficulty::XHigh.compact(score, available, ascii);
+                    let Some((badge, label)) =
+                        difficulty_badge(area, Difficulty::XHigh, score, ascii, palette)
+                    else {
+                        assert!(name.chars().count() > available);
+                        continue;
+                    };
+                    assert!(name.chars().count() <= available);
+                    let value_spans = difficulty_label_spans(Difficulty::XHigh, &name, palette);
+                    let value_width = value_spans.iter().map(Span::width).sum::<usize>();
+                    let include_prefix = Span::styled("Difficulty: ", palette.text_style()).width()
+                        + value_width
+                        <= available;
+                    let expected_text = if include_prefix {
+                        format!("Difficulty: {name}")
+                    } else {
+                        name
+                    };
+                    assert_eq!(label.to_string(), expected_text);
+                    let expected_width = expected_text.chars().count() as u16;
+                    assert_eq!(
+                        badge,
+                        Rect::new(
+                            area.x + (width - expected_width) / 2,
+                            area.bottom() - 1,
+                            expected_width,
+                            1
+                        )
+                    );
+                    let prefix_width = if include_prefix {
+                        "Difficulty: ".len()
+                    } else {
+                        0
+                    };
+                    for (index, (ch, style)) in label
+                        .spans
+                        .iter()
+                        .flat_map(|span| span.content.chars().map(move |ch| (ch, span.style)))
+                        .enumerate()
+                    {
+                        if index < prefix_width {
+                            assert_eq!(style, palette.text_style());
+                        } else {
+                            let is_x = ch == 'X';
+                            assert_eq!(style, if is_x { x_style } else { base });
+                        }
+                    }
+                }
             }
         }
     }

@@ -10,6 +10,24 @@ fn classification(rating: Difficulty) -> PlanClassification {
     }
 }
 
+fn xhigh_classification(score: u8) -> PlanClassification {
+    let (implementation_complexity, verification_difficulty) = match score {
+        9 => (1, 2),
+        10 => (2, 2),
+        _ => panic!("expected an XHigh score"),
+    };
+    crate::artifacts::Assessment::parse(&serde_json::json!({
+        "difficulty": score,
+        "architectural_interactions": 3,
+        "implementation_complexity": implementation_complexity,
+        "defect_risk": 2,
+        "verification_difficulty": verification_difficulty,
+        "material_risks": [],
+        "reason": "Several subsystems. Test recovery carefully."
+    }))
+    .unwrap()
+}
+
 fn click_title(app: &mut TuiApp, area: Rect, label: &str) {
     let x = area.right() - 1 - label.chars().count() as u16;
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, area.y));
@@ -137,9 +155,25 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                     for (i, ch) in label.chars().enumerate() {
                         let cell = &buffer[(x + i as u16, area.y)];
                         let value = i >= "▸ Difficulty: ".chars().count();
+                        let is_x = rating == Difficulty::XHigh
+                            && value
+                            && i == label.chars().count() - "XHigh".len();
                         assert_eq!(cell.symbol(), ch.to_string());
-                        assert_eq!(cell.fg, if value { expected } else { app.palette.text });
+                        assert_eq!(
+                            cell.fg,
+                            if !value {
+                                app.palette.text
+                            } else if is_x {
+                                app.palette.accent
+                            } else {
+                                expected
+                            }
+                        );
                         assert_eq!(cell.modifier.contains(Modifier::BOLD), value);
+                        assert_eq!(
+                            cell.modifier.contains(Modifier::UNDERLINED),
+                            rating == Difficulty::XHigh && value
+                        );
                     }
                     let text = buffer_area_text(&buffer, area);
                     assert_eq!(text.contains("Why this rating?"), expanded);
@@ -198,6 +232,220 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                 assert!(app.dialog_body_selection.is_none());
             }
             assert!(!render_to_text(&mut app, 130, 32).contains("Why this rating?"));
+        }
+    }
+}
+
+#[test]
+fn xhigh_difficulty_highlights_x_across_surfaces_themes_and_overrides_without_io() {
+    let mut palettes = crate::tui::config::THEME_INFOS
+        .iter()
+        .map(|info| (info.id, (info.palette)()))
+        .collect::<Vec<_>>();
+    let mut custom = ThemePalette::dark();
+    custom.text = Color::Rgb(101, 102, 103);
+    custom.border = Color::Rgb(111, 112, 113);
+    custom.accent = Color::Rgb(121, 122, 123);
+    custom.error = Color::Rgb(131, 132, 133);
+    palettes.push(("custom", custom));
+    let mut shared = ThemePalette::light();
+    shared.accent = Color::Rgb(141, 142, 143);
+    shared.error = shared.accent;
+    palettes.push(("shared-accent-error", shared));
+
+    for (theme, palette) in palettes {
+        for archived in [false, true] {
+            let score = if archived { 10 } else { 9 };
+            let (_temp, root) = temp_root();
+            let mut app = test_app(root.clone());
+            let (mut run, _) =
+                single_artifact_recent_task(&root, "plan", "plan.md", "## My plan\n\nDo work.");
+            run.metadata.step_executions[0].difficulty = Some(xhigh_classification(score));
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            let scope = if archived {
+                app.dashboard_max_age_hours = 1;
+                app.dashboard_max_age_hours_config = Some(1);
+                run.metadata.updated_at -= time::Duration::hours(24);
+                app.open_core_tab(MainView::ArchivedTasks);
+                app.icon_mode = IconMode::Ascii;
+                TaskDetailHitScope::ArchivedTasks
+            } else {
+                app.open_core_tab(MainView::Dashboard);
+                app.icon_mode = IconMode::Unicode;
+                TaskDetailHitScope::Dashboard
+            };
+            app.palette = palette;
+            app.recent_tasks = vec![run];
+            let separator = if archived { "-" } else { "·" };
+            let expected_title = format!("Difficulty: {score}/10 {separator} XHigh");
+            let io_guard = crate::tui::guarded_fs::forbid_io();
+            let assert_value_cell = |cell: &Cell, ch: char| {
+                let is_x = ch == 'X';
+                assert_eq!(
+                    cell.fg,
+                    if is_x { palette.accent } else { palette.error },
+                    "{theme} archived={archived} {expected_title}"
+                );
+                assert!(cell.modifier.contains(Modifier::BOLD));
+                assert!(cell.modifier.contains(Modifier::UNDERLINED));
+            };
+
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 160, 44);
+                let area = main_hit_with_scope(&app, scope, |kind| {
+                    matches!(kind, MainContentHitKind::Difficulty(..))
+                })
+                .area;
+                assert_eq!(
+                    usize::from(area.width),
+                    expected_title.chars().count(),
+                    "{theme} archived={archived}"
+                );
+                for (i, ch) in expected_title.chars().enumerate() {
+                    let cell = &buffer[(area.x + i as u16, area.y)];
+                    assert_eq!(cell.symbol(), ch.to_string());
+                    if i < "Difficulty: ".len() {
+                        assert_eq!(cell.fg, palette.text, "{theme} archived={archived}");
+                        assert!(!cell.modifier.contains(Modifier::BOLD));
+                        assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+                    } else {
+                        assert_value_cell(cell, ch);
+                    }
+                }
+            }
+
+            let hit = main_hit_with_scope(&app, scope, |kind| {
+                matches!(kind, MainContentHitKind::Difficulty(..))
+            })
+            .area;
+            app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+            assert!(app.pending_completion_result_dialog().is_some());
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 160, 44);
+                let body = app
+                    .layout
+                    .completion_result_body_hit
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                let y = body.dialog_area.y;
+                let (x, _) = text_position_in_row(&buffer, &expected_title, y)
+                    .unwrap_or_else(|| panic!("{}", buffer_to_text(&buffer)));
+                for (i, ch) in expected_title.chars().enumerate() {
+                    let cell = &buffer[(x + i as u16, y)];
+                    assert_eq!(cell.symbol(), ch.to_string());
+                    if i < "Difficulty: ".len() {
+                        assert_eq!(cell.fg, palette.border, "{theme} archived={archived}");
+                        assert!(!cell.modifier.contains(Modifier::BOLD));
+                        assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+                    } else {
+                        assert_value_cell(cell, ch);
+                    }
+                }
+                assert!(buffer_area_text(&buffer, body.text_area).contains("Several subsystems."));
+            }
+            let close = app.layout.completion_result_button_hits[0].area;
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                close.x,
+                close.y,
+            ));
+            assert!(app.pending_completion_result_dialog().is_none());
+
+            drop(io_guard);
+            click_step(&mut app, scope, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let collapsed = format!(
+                "{} Difficulty: {score}/10 {separator} XHigh",
+                if archived { ">" } else { "▸" }
+            );
+            let expanded_label = format!(
+                "{} Difficulty: {score}/10 {separator} XHigh",
+                if archived { "v" } else { "▾" }
+            );
+            for expanded in [false, true] {
+                let expected = if expanded {
+                    &expanded_label
+                } else {
+                    &collapsed
+                };
+                for _ in 0..2 {
+                    let buffer = render_to_buffer(&mut app, 160, 44);
+                    let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+                    let area = app
+                        .pending_completion_result_dialog()
+                        .unwrap()
+                        .plan_reading
+                        .hit
+                        .as_ref()
+                        .map_or(hit.dialog_area, |h| h.dialog_area);
+                    let text = buffer_area_text(&buffer, area);
+                    assert_eq!(
+                        text.contains("Why this rating?"),
+                        expanded,
+                        "{theme} archived={archived}"
+                    );
+                    let x = area.right() - 1 - expected.chars().count() as u16;
+                    for (i, ch) in expected.chars().enumerate() {
+                        let cell = &buffer[(x + i as u16, area.y)];
+                        assert_eq!(cell.symbol(), ch.to_string());
+                        if i < "▸ Difficulty: ".chars().count() {
+                            assert_eq!(cell.fg, palette.text, "{theme} archived={archived}");
+                            assert!(!cell.modifier.contains(Modifier::BOLD));
+                            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+                        } else {
+                            assert_value_cell(cell, ch);
+                        }
+                    }
+                }
+                if !expanded {
+                    let area = {
+                        let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+                        app.pending_completion_result_dialog()
+                            .unwrap()
+                            .plan_reading
+                            .hit
+                            .as_ref()
+                            .map_or(hit.dialog_area, |h| h.dialog_area)
+                    };
+                    click_title(&mut app, area, &collapsed);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unavailable_difficulty_badge_stays_plain_without_io() {
+    for (theme, palette) in crate::tui::config::THEME_INFOS
+        .iter()
+        .map(|info| (info.id, (info.palette)()))
+    {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Plan body");
+        run.metadata.step_executions[0].difficulty = Some(PlanClassification::Skipped {
+            warning: "Assessment unavailable.".into(),
+        });
+        app.open_core_tab(MainView::Dashboard);
+        app.palette = palette;
+        app.recent_tasks = vec![run];
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 160, 44);
+            let area = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                matches!(kind, MainContentHitKind::Difficulty(..))
+            })
+            .area;
+            let label = buffer_row_text(&buffer, area.y, area.x, area.width);
+            assert_eq!(label.trim(), "Difficulty unavailable", "{theme}");
+            for (i, ch) in label.trim().chars().enumerate() {
+                let cell = &buffer[(area.x + i as u16, area.y)];
+                assert_eq!(cell.symbol(), ch.to_string());
+                assert_eq!(cell.fg, palette.text, "{theme}");
+                assert!(!cell.modifier.contains(Modifier::BOLD));
+                assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+            }
         }
     }
 }

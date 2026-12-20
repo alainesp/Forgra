@@ -1,6 +1,6 @@
 use super::*;
 use crate::artifacts::{Difficulty, StepExecutionRecord};
-use crate::tui::dashboard::difficulty_style;
+use crate::tui::dashboard::difficulty_label_spans;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
@@ -310,10 +310,13 @@ impl PlanDocument {
         };
         let mut right = Line::from(Span::styled(label, palette.text_style()));
         if show_rating {
-            right.spans.push(Span::styled(
-                name,
-                rating.map_or(palette.text_style(), |d| difficulty_style(d, palette)),
-            ));
+            if let Some(rating) = rating {
+                right
+                    .spans
+                    .extend(difficulty_label_spans(rating, &name, palette));
+            } else {
+                right.spans.push(Span::styled(name, palette.text_style()));
+            }
         }
         let width = right.width() as u16;
         reading.button = Some(Rect::new(popup.right() - 1 - width, popup.y, width, 1));

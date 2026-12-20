@@ -4887,8 +4887,8 @@ pub(super) fn compact_name_part(text: &str, max_chars: usize) -> String {
 }
 
 fn dashboard_step_label(id: &str) -> String {
-    if let Some(n) = id.strip_prefix("rework-") {
-        return format!("Rework #{n}");
+    if id.strip_prefix("rework-").is_some() {
+        return "rework".to_owned();
     }
     let label = match id {
         "tests" => "tests",
@@ -5160,7 +5160,7 @@ fn dashboard_step_token_rows(
     {
         let mut group = last.clone();
         group.step_index = usize::MAX - 1;
-        group.label = format!("Rework ×{rounds}");
+        group.label = format!("rework ×{rounds}");
         let mut cost = DashboardCostSummary::default();
         let mut elapsed = 0u64;
         let now = dashboard_step_end_time(run);
@@ -7195,6 +7195,208 @@ mod tests {
         assert_eq!(step_display_name("tests"), "Tests");
     }
 
+    fn numbered_rework_test_task(
+        root: &Utf8Path,
+        title: &str,
+        status: TaskStatus,
+        updated_at: OffsetDateTime,
+        rounds: u32,
+    ) -> RecentTask {
+        use crate::artifacts::{ReworkOrigin, ReworkTrigger, StepStatus};
+
+        let template = dashboard_idle_test_step(StepStatus::Completed);
+        let triggers = [
+            ReworkTrigger::Tests,
+            ReworkTrigger::Review,
+            ReworkTrigger::Checkpoint,
+            ReworkTrigger::DeliveryTests,
+            ReworkTrigger::GitTests,
+        ];
+        let mut run = dashboard_test_task(root, title, status);
+        run.metadata.updated_at = updated_at;
+        run.metadata.steps = (1..=rounds)
+            .map(|n| {
+                let mut step = template.clone();
+                step.id = format!("rework-{n}");
+                step.retry_state.rework = Some(ReworkOrigin {
+                    execution: n,
+                    trigger: triggers[(n as usize - 1) % triggers.len()],
+                });
+                step
+            })
+            .collect();
+        run
+    }
+
+    #[test]
+    fn dashboard_and_archived_cards_label_rework_and_keep_numbered_previews() {
+        for archived in [false, true] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let mut app = TuiApp::new(root.clone()).unwrap();
+            app.onboarding = None;
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            app.set_side_panel_visible(false);
+            let updated_at = if archived {
+                OffsetDateTime::now_utc() - time::Duration::hours(2)
+            } else {
+                OffsetDateTime::now_utc()
+            };
+            let run = numbered_rework_test_task(
+                &root,
+                "Numbered task",
+                TaskStatus::Completed,
+                updated_at,
+                10,
+            );
+            let id = run.metadata.id;
+            app.recent_tasks = vec![run];
+            let (view, scope) = if archived {
+                app.open_core_tab(MainView::ArchivedTasks);
+                (MainView::ArchivedTasks, TaskDetailHitScope::ArchivedTasks)
+            } else {
+                app.open_core_tab(MainView::Dashboard);
+                (MainView::Dashboard, TaskDetailHitScope::Dashboard)
+            };
+            let card = TaskCardSelection::Recent(id);
+            let cards = if archived {
+                app.archived_task_cards()
+            } else {
+                app.dashboard_cards()
+            };
+            let card_data = cards
+                .iter()
+                .find(|card_data| card_data.selection == card)
+                .expect("task card");
+            assert_eq!(card_data.steps.len(), 10);
+            assert!(card_data.steps.iter().all(|step| step.label == "rework"));
+            let step_hits = |app: &TuiApp| {
+                let mut indexes = app
+                    .layout
+                    .main_content_hits
+                    .iter()
+                    .filter_map(|hit| {
+                        if hit.scope != scope {
+                            return None;
+                        }
+                        match hit.kind {
+                            MainContentHitKind::DashboardStepOutput {
+                                selection,
+                                step_index,
+                            } if selection == card => Some(step_index),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                indexes.sort_unstable();
+                indexes
+            };
+            let step_hit = |app: &TuiApp, step_index: usize| {
+                app.layout
+                    .main_content_hits
+                    .iter()
+                    .find(|hit| {
+                        hit.scope == scope
+                            && matches!(
+                                hit.kind,
+                                MainContentHitKind::DashboardStepOutput {
+                                    selection,
+                                    step_index: index,
+                                } if selection == card && index == step_index
+                            )
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| panic!("missing step hit {step_index}"))
+            };
+            let (app_tx, _app_rx) = mpsc::unbounded_channel();
+            let (log_tx, _log_rx) = mpsc::unbounded_channel();
+            let click_step = |app: &mut TuiApp, hit: &MainContentHit| {
+                app.handle_mouse_event_with_channels(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: hit.area.x,
+                        row: hit.area.y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+            };
+            #[cfg(feature = "tui-harness-tests")]
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for mode in [IconMode::Ascii, IconMode::Unicode] {
+                app.icon_mode = mode;
+                for (width, grouped) in [(52u16, true), (260u16, false)] {
+                    let cold =
+                        dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, width, 40));
+                    let warm =
+                        dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, width, 40));
+                    assert_eq!(cold, warm);
+                    if grouped {
+                        assert!(
+                            cold.contains("rework ×10"),
+                            "view={view:?} mode={mode:?} width={width}\n{cold}"
+                        );
+                        assert!(!cold.contains("Rework ×10"), "{cold}");
+                        assert_eq!(step_hits(&app), vec![usize::MAX - 1]);
+                    } else {
+                        assert!(cold.contains("rework"), "{cold}");
+                        assert!(!cold.contains("rework ×"), "{cold}");
+                        assert_eq!(step_hits(&app), (0..10).collect::<Vec<_>>());
+                    }
+                }
+            }
+            // Narrow cards collapse the rounds into a group. Opening it shows the
+            // breakdown rows with the shared lowercase label under the Rework title.
+            dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 52, 40));
+            let group_hit = step_hit(&app, usize::MAX - 1);
+            click_step(&mut app, &group_hit);
+            let dialog = app
+                .pending_completion_result_dialog()
+                .expect("rework group dialog");
+            assert_eq!(dialog.step_id, "rework");
+            assert_eq!(dialog.title, "Rework");
+            let CompletionResult::Markdown(body) = &dialog.result else {
+                panic!("expected rework breakdown markdown");
+            };
+            let breakdown = body.split("\n\n").collect::<Vec<_>>();
+            assert_eq!(breakdown.len(), 10, "{body}");
+            assert!(
+                breakdown.iter().all(|row| row.starts_with("rework · ")),
+                "{body}"
+            );
+            for trigger in ["Tests", "Review", "Checkpoint", "DeliveryTests", "GitTests"] {
+                assert!(body.contains(trigger), "{body}");
+            }
+            let rendered = dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 80, 30));
+            assert!(rendered.contains("Rework"), "{rendered}");
+            assert!(rendered.contains("rework · "), "{rendered}");
+            app.handle_completion_result_dialog_key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            ));
+            assert!(app.pending_completion_result_dialog().is_none());
+            // Identically labeled steps keep their ordering and open the preview
+            // for their own numbered round.
+            for index in 0..10 {
+                dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 260, 40));
+                let hit = step_hit(&app, index);
+                click_step(&mut app, &hit);
+                let dialog = app
+                    .pending_completion_result_dialog()
+                    .expect("numbered rework preview");
+                assert_eq!(dialog.step_id, format!("rework-{}", index + 1));
+                assert_eq!(dialog.title, format!("Rework #{} · cumulative", index + 1));
+                app.handle_completion_result_dialog_key(KeyEvent::new(
+                    KeyCode::Esc,
+                    KeyModifiers::NONE,
+                ));
+                assert!(app.pending_completion_result_dialog().is_none());
+            }
+        }
+    }
+
     #[test]
     fn disabled_review_marker_matches_unrun_step_unicode_and_ascii() {
         use crate::artifacts::{StepStatus, StepTaskMetadata};
@@ -7262,7 +7464,12 @@ mod tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
         let palette = ThemePalette::default_theme();
-        for (id, expected) in [("tests", "tests"), ("plan", "plan")] {
+        for (id, expected) in [
+            ("tests", "tests"),
+            ("plan", "plan"),
+            ("rework-1", "rework"),
+            ("rework-12", "rework"),
+        ] {
             run.metadata
                 .set_test_graph(WorkflowGraph::new(vec![run_tests_step(id)]).unwrap());
             let tokens = dashboard_step_tokens(&run, &[], IconMode::Ascii, palette);
@@ -7726,15 +7933,24 @@ mod tests {
 
     #[test]
     fn numbered_rework_dashboard_overflow_is_disk_free() {
+        use crate::artifacts::ReworkTrigger;
+
         let mut run = dashboard_idle_test_run(TaskStatus::Completed);
         let template = run.metadata.steps[0].clone();
+        let triggers = [
+            ReworkTrigger::Review,
+            ReworkTrigger::Tests,
+            ReworkTrigger::Checkpoint,
+            ReworkTrigger::DeliveryTests,
+            ReworkTrigger::GitTests,
+        ];
         run.metadata.steps = (1..=10)
             .map(|n| {
                 let mut s = template.clone();
                 s.id = format!("rework-{n}");
                 s.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
                     execution: n,
-                    trigger: crate::artifacts::ReworkTrigger::Tests,
+                    trigger: triggers[(n as usize - 1) % triggers.len()],
                 });
                 s
             })
@@ -7755,22 +7971,38 @@ mod tests {
             run.metadata.status = status;
             let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
             assert_eq!(summaries[9].timer.as_deref(), Some("7s"));
-            let rows = |width| {
-                dashboard_step_token_rows(
-                    &run,
-                    &summaries,
-                    width,
-                    IconMode::Ascii,
-                    ThemePalette::default_theme(),
-                )
-            };
-            let history = crate::tui::model_execution::history_markdown(&run.metadata);
-            assert!(history.contains("Rework #1"));
-            assert!(history.contains("Rework #2 · attempt 2"));
-            assert!(history.contains("Tests (execution 2)"));
-            assert_eq!(rows(48)[0][0].label, "Rework ×10");
-            assert_eq!(rows(48)[0][0].timer.as_deref(), Some("7s"));
-            assert_eq!(rows(300)[0][0].label, "Rework #1");
+            assert!(summaries.iter().all(|summary| summary.label == "rework"));
+            for mode in [IconMode::Ascii, IconMode::Unicode] {
+                let palette = ThemePalette::default_theme();
+                let rows =
+                    |width| dashboard_step_token_rows(&run, &summaries, width, mode, palette);
+                let history = crate::tui::model_execution::history_markdown(&run.metadata);
+                assert!(history.contains("Rework #1"));
+                assert!(history.contains("Rework #2 · attempt 2"));
+                assert!(history.contains("Tests (execution 2)"));
+                let grouped = rows(48);
+                assert_eq!(grouped[0].len(), 1);
+                assert_eq!(grouped[0][0].label, "rework ×10");
+                assert_eq!(grouped[0][0].step_index, usize::MAX - 1);
+                assert_eq!(grouped[0][0].timer.as_deref(), Some("7s"));
+                let wide = rows(300);
+                assert_eq!(wide.len(), 1);
+                assert_eq!(wide[0].len(), 10);
+                assert!(
+                    wide[0]
+                        .iter()
+                        .enumerate()
+                        .all(|(index, token)| token.step_index == index && token.label == "rework")
+                );
+                assert_eq!(wide[0][9].timer.as_deref(), Some("7s"));
+                let fallback = dashboard_step_tokens(&run, &[], mode, palette);
+                assert!(
+                    fallback
+                        .iter()
+                        .enumerate()
+                        .all(|(index, token)| token.step_index == index && token.label == "rework")
+                );
+            }
         }
     }
 

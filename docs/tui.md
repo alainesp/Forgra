@@ -4,7 +4,7 @@ Forgra's TUI is a restorable terminal workspace over the task runner, queue, rep
 
 ## Numbered repairs
 
-Dashboard and Archived Tasks show numbered repairs with separate timing and costs. When they exceed two rows, open **Rework ×N** for a breakdown. Artifacts follow execution order. Each repair snapshot includes all changes through that round. Charts filter individual rounds before grouping them under Rework and count the final patch once.
+Dashboard and Archived Tasks label every individual numbered repair `rework` on cards, regardless of its round number or trigger, while keeping separate timing and costs. When the repairs do not fit in the two step rows, the card collapses them into **rework ×N**; opening it shows a breakdown whose rows also read `rework` under a **Rework** dialog title. Numbered step IDs, execution history, artifacts and diff titles keep their round numbers, and each repair preview is titled **Rework #N · cumulative**. Artifacts follow execution order. Each repair snapshot includes all changes through that round. Charts filter individual rounds before grouping them under Rework and count the final patch once.
 
 ## macOS desktop checklist
 

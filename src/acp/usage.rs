@@ -22,6 +22,7 @@ pub(super) fn session_usd(update: &Value) -> Option<f64> {
 struct PromptUsage {
     input_tokens: u64,
     output_tokens: u64,
+    thought_tokens: u64,
     cached_input_tokens: u64,
     cache_write_input_tokens: u64,
 }
@@ -139,6 +140,7 @@ fn text_prompt(update: &Value, outstanding: &BTreeMap<u64, PromptKind>) -> Optio
 fn has_counters(segment: &LiveSegment) -> bool {
     segment.input_tokens.is_some()
         || segment.output_tokens.is_some()
+        || segment.thought_tokens > 0
         || segment.cached_input_tokens > 0
         || segment.cache_write_input_tokens.is_some()
 }
@@ -170,10 +172,7 @@ fn confirm_model(segments: &mut Vec<LiveSegment>, id: &str, label: &str) {
     if !matches
         && !active.assumed
         && ((active.model_id.is_some() && (id != label || id.contains('/')))
-            || active.input_tokens.is_some()
-            || active.output_tokens.is_some()
-            || active.cached_input_tokens > 0
-            || active.cache_write_input_tokens.is_some()
+            || has_counters(active)
             || active.input_chars > 0
             || active.output_chars > 0)
     {
@@ -406,6 +405,7 @@ impl TurnUsage {
         if self.prompts.get(&id).is_some_and(|p| {
             p.input_tokens == 0
                 && p.output_tokens == 0
+                && p.thought_tokens == 0
                 && p.cached_input_tokens == 0
                 && p.cache_write_input_tokens == 0
         }) {
@@ -514,10 +514,17 @@ impl TurnUsage {
             |total: &mut u64, key: &str| reconcile_counter(total, &usage[key], &mut regressed);
         let input = counter(&mut prompt.input_tokens, "inputTokens");
         let output = counter(&mut prompt.output_tokens, "outputTokens");
+        // OpenCode reports reasoning separately. Either counter can advance
+        // while the other is absent or replaying an older snapshot.
+        let thoughts = if session.provider() == Provider::OpenCode {
+            counter(&mut prompt.thought_tokens, "thoughtTokens")
+        } else {
+            None
+        };
         let cached = counter(&mut prompt.cached_input_tokens, "cachedReadTokens");
         let writes = counter(&mut prompt.cache_write_input_tokens, "cachedWriteTokens");
         if regressed
-            && ![input, output, cached, writes]
+            && ![input, output, thoughts, cached, writes]
                 .into_iter()
                 .flatten()
                 .any(|n| n > 0)
@@ -556,6 +563,9 @@ impl TurnUsage {
             let segment = segments.last_mut().expect("initial live segment");
             add_delta(&mut segment.input_tokens, input);
             add_delta(&mut segment.output_tokens, output);
+            segment.thought_tokens = segment
+                .thought_tokens
+                .saturating_add(thoughts.unwrap_or_default());
             add_delta(&mut segment.cache_write_input_tokens, writes);
             segment.cached_input_tokens = segment
                 .cached_input_tokens
@@ -602,7 +612,10 @@ impl TurnUsage {
                     model: segment.model.clone(),
                     model_id: segment.model_id.clone(),
                     input_tokens: segment.input_tokens.unwrap_or_default(),
-                    output_tokens: segment.output_tokens.unwrap_or_default(),
+                    output_tokens: segment
+                        .output_tokens
+                        .unwrap_or_default()
+                        .saturating_add(segment.thought_tokens),
                     cached_input_tokens: segment.cached_input_tokens,
                     cache_write_input_tokens: segment.cache_write_input_tokens,
                     incomplete_reasons: reasons,
@@ -777,6 +790,70 @@ impl TurnUsage {
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+
+    #[test]
+    fn opencode_reconciles_thoughts_and_visible_output_independently() {
+        use serde_json::json;
+
+        for provider in [Provider::OpenCode, Provider::Antigravity] {
+            let session: Session = serde_json::from_value(json!({
+                "session_id": "s", "cwd": ".", "provider": provider.harness_kind()
+            }))
+            .unwrap();
+            let mut usage = TurnUsage::new(&session, None);
+            usage.start_prompt(1, &session, None, false, "prompt");
+            for report in [
+                json!({"outputTokens": 10, "thoughtTokens": 5}),
+                json!({"outputTokens": 10, "thoughtTokens": 5}),
+                json!({"outputTokens": 8, "thoughtTokens": 7}),
+                json!({"outputTokens": 12, "thoughtTokens": 3}),
+                json!({"outputTokens": 9, "thoughtTokens": 2}),
+            ] {
+                usage.observe_tokens(1, &report, &session, true);
+            }
+            let expected = if provider == Provider::OpenCode {
+                19
+            } else {
+                12
+            };
+            assert_eq!(usage.records(&session)[0].output_tokens, expected);
+            if provider == Provider::OpenCode {
+                for _ in 0..2 {
+                    usage.observe_settlement_usage(
+                        &json!({"promptId": 1, "usage": {"thoughtTokens": 11}}),
+                        &session,
+                    );
+                }
+                assert_eq!(usage.records(&session)[0].output_tokens, 23);
+                usage.start_prompt(2, &session, None, false, "steer");
+                usage.observe_tokens(2, &json!({"thoughtTokens": 4}), &session, false);
+                usage.discard_declined(2);
+                let records = usage.records(&session);
+                assert_eq!(records[1].output_tokens, 4);
+                assert!(
+                    records[1]
+                        .incomplete_reasons
+                        .iter()
+                        .any(|r| r == "output_tokens_missing")
+                );
+                usage.observe_tokens(
+                    2,
+                    &json!({"outputTokens": 3, "thoughtTokens": 4}),
+                    &session,
+                    false,
+                );
+                let records = usage.records(&session);
+                assert_eq!(records[1].output_tokens, 7);
+                assert!(
+                    !records[1]
+                        .incomplete_reasons
+                        .iter()
+                        .any(|r| r == "output_tokens_missing")
+                );
+            }
+        }
+    }
+
     #[test]
     fn distinct_ids_with_equal_labels_split() {
         let mut segments = vec![LiveSegment::default()];

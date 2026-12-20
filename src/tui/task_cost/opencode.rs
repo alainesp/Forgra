@@ -41,6 +41,16 @@ const fn entry(
 // Standard first-party text rates only. Batch, Flex, Priority, promotional,
 // effort-based and gateway rates are deliberately excluded.
 pub(super) const ENTRIES: &[Entry] = &[
+    // Use fixed peak rates regardless of the invocation or display time.
+    entry(
+        "opencode-go/deepseek-v4.1-flash",
+        "DeepSeek",
+        "deepseek-flash",
+        cached(0.30, 0.006, 1.20),
+        None,
+        "https://api-docs.deepseek.com/quick_start/pricing/",
+        "2026-12-20",
+    ),
     // OpenAI standard text pricing: short context up to 272,000 input tokens.
     entry(
         "opencode-go/gpt-6-luna",
@@ -114,7 +124,8 @@ mod tests {
             "openai/gpt-6-luna",
             "opencode-go/GPT_6_LUNA",
             "opencode-go/gpt-6-luna-high",
-            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/deepseek-v4.1-flash-1214",
+            "deepseek-flash",
             "opencode-go/glm-5.4",
             "anthropic/claude-haiku-5-5",
             "opencode-go/",

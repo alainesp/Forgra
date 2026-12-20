@@ -119,7 +119,9 @@ pub(crate) struct LiveSegment {
     pub input_chars: u64,
     pub output_chars: u64,
     pub input_tokens: Option<u64>,
+    // Only a visible output report covers streamed response characters.
     pub output_tokens: Option<u64>,
+    pub thought_tokens: u64,
     pub cached_input_tokens: u64,
     pub cache_write_input_tokens: Option<u64>,
 }

@@ -6225,14 +6225,14 @@ mod tests {
         let steps = interactive_session_step_summaries(&record, OffsetDateTime::now_utc());
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].label, "OpenCode");
-        assert_eq!(steps[0].cost.as_deref(), Some("$0.00"));
+        assert_eq!(steps[0].cost.as_deref(), Some("~<$0.01"));
         assert!(!steps[0].label.contains("USD reported by provider"));
         assert!(!steps[0].label.contains("confirmed final amount"));
 
         let cards = app.dashboard_cards();
         let card = dashboard_session_card(&cards, record.id);
         assert_eq!(card.steps[0].label, "OpenCode");
-        assert_eq!(card.steps[0].cost.as_deref(), Some("$0.00"));
+        assert_eq!(card.steps[0].cost.as_deref(), Some("~<$0.01"));
         assert!(!card.steps[0].label.contains("USD reported by provider"));
         assert!(!card.steps[0].label.contains("confirmed final amount"));
     }

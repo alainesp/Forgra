@@ -1,6 +1,6 @@
 # Text inference pricing audit
 
-**December 19, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026**, the Gemini Helium and renamed-label pricing verification on **December 18–19, 2026**, and the reviewed OpenCode Go vendor-rate catalog on **December 19, 2026**.
+**December 20, 2026** · Targeted review of documented rates, defaults, dates and gaps. The original three-catalog audit was **November 21, 2026**. Forgra added the GPT-6.3 Astra verification on **December 12, 2026**, the Gemini Helium and renamed-label pricing verification on **December 18–19, 2026**, and the reviewed OpenCode Go vendor-rate catalog on **December 19, 2026**.
 
 Rates are USD per million text tokens. Pairs give input/output. [Forgra’s estimator](../src/tui/task_cost.rs) uses bundled rates effective **when the estimate is displayed**, so even an old task can change price or become unpriced. It uses the observed provider, model, service tier, request input size and cache categories where available. Missing request boundaries imply short context. Missing or automatic OpenAI tiers use Standard with an uncertainty marker. Unknown tiers can leave a request unpriced.
 
@@ -10,7 +10,16 @@ See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals,
 
 Forgra displays Go allowances and Console spend budgets that OpenCode itself reports through its native usage-limits API (see [Provider quotas](tui.md#provider-quotas)); it does not infer quotas from model names, read upstream credentials, or guess missing limits. These limits are optional, depend on OpenCode's native service and installed version, and can be unavailable or signed out. OpenCode reports token usage at prompt boundaries, while the live display counts observed text with the shared ACP character estimator until token counters cover it.
 
-When no authoritative provider-reported USD covers a Forgra turn, the bundled [OpenCode catalog](../src/tui/task_cost/opencode.rs) can price confirmed exact provider-qualified `opencode-go/*` IDs at the underlying model vendor's published first-party standard pay-as-you-go text API rates. This is a cost-display estimate of what the model would cost at those list prices. It is **not** an OpenCode Go subscription charge, Console budget amount, gateway price or quota consumption. Provider/gateway routing can differ from direct vendor billing, Go is a subscription allowance, and the bundled rates can go stale or be removed; only entries with a recorded source and verification date are included. Initial reviewed coverage is `opencode-go/gpt-6-luna` at OpenAI standard text rates (verified 2026-12-15), `opencode-go/claude-haiku-5-5` at Anthropic standard text rates (verified 2026-12-15), and `opencode-go/gemini-4-neon` at Google standard cached-read text rates without a cache-write rate (verified 2026-12-19). Other Go models and other OpenCode namespaces, display labels, upstream-looking prefixes and requested-only models remain unpriced (`$--`).
+The bundled [OpenCode catalog](../src/tui/task_cost/opencode.rs) prices confirmed, exact provider-qualified IDs at first-party text API rates. OpenCode Go can report zero USD for subscription usage. For nonzero Go usage, Forgra displays the catalog estimate while keeping the reported zero for spend and quota forecasts. Positive final and partial USD charges take precedence per turn. A confirmed zero for free non-Go usage displays as `$0.00`.
+
+| OpenCode Go ID | Vendor pricing | Verified |
+| --- | --- | --- |
+| `opencode-go/deepseek-v4.1-flash` | [DeepSeek Flash](https://api-docs.deepseek.com/quick_start/pricing/) fixed peak rates of $0.30 per million ordinary input tokens, $0.006 per million cache reads and $1.20 per million output tokens including reasoning | 2026-12-20 |
+| `opencode-go/gpt-6-luna` | OpenAI standard text | 2026-12-15 |
+| `opencode-go/claude-haiku-5-5` | Anthropic standard text | 2026-12-15 |
+| `opencode-go/gemini-4-neon` | Google standard text with cache reads | 2026-12-19 |
+
+Forgra uses the same DeepSeek peak rates at all hours. Neither DeepSeek nor Gemini has a cache-write price in this catalog. OpenCode reports ordinary input, cache reads and cache writes separately. Each contributes independently to the estimate. Unlisted models, display names, other namespaces and requested-only identities have no catalog price (`$--`).
 
 Only standard text input, output, cached-read and explicitly published cache-write rates are used; Batch, Flex, Priority, effort-based, promotional and gateway rates are not inferred. Missing request boundaries use the vendor's standard short-context band and mark the estimate approximate. Live figures use `ceil(characters / 4)` only for input and output not covered by reported token deltas, so they can differ from final billing. These figures are cost-display estimates only and do not establish subscription spend, remaining allowance or access. Provider accounts, model access, and all reported limits remain authoritative in OpenCode.
 

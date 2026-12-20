@@ -3554,6 +3554,7 @@ diff --git a/a.txt b/a.txt
         );
         opencode.request_usage = vec![RequestUsageRecord {
             provider: Some("opencode".into()),
+            reported_turn_usd: Some(0.into()),
             thread_id: Some("thread".into()),
             turn_id: Some("turn".into()),
             model: Some("GPT-6 Luna".into()),

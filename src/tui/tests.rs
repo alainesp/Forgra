@@ -4113,6 +4113,183 @@ fn dashboard_git_tool_step_uses_commit_message_audit_cost() {
 }
 
 #[test]
+fn opencode_archived_dashboard_prices_saved_usage_without_render_io() {
+    let (_temp, root) = temp_root();
+    let model = "opencode-go/deepseek-v4.1-flash";
+    let request = |turn: &str, input, cached, output| crate::artifacts::RequestUsageRecord {
+        provider: Some("opencode".into()),
+        turn_id: Some(turn.into()),
+        model_id: Some(model.into()),
+        model: Some("OpenCode Go / DeepSeek V4.1 Flash 1214".into()),
+        input_tokens: input,
+        cached_input_tokens: cached,
+        output_tokens: output,
+        reported_turn_usd: Some(0.into()),
+        incomplete_reasons: vec!["request_boundaries_unknown".into()],
+        ..Default::default()
+    };
+    // All five invocation counters saved by archived task 7e5c4a2a.
+    let mut metadata = dashboard_recent_task(&root, "cost", TaskStatus::Completed).metadata;
+    metadata.acp_backed = true;
+    metadata.steps.clear();
+    for (id, requests) in [
+        (
+            "plan",
+            vec![
+                request("plan", 130_377, 3_881_600, 10_869),
+                request("followup", 5_952, 256, 114),
+            ],
+        ),
+        (
+            "implement",
+            vec![request("implement", 460_214, 31_215_744, 60_593)],
+        ),
+        (
+            "review",
+            vec![request("review", 187_991, 14_506_368, 12_236)],
+        ),
+        ("git", vec![request("git", 29_721, 0, 168)]),
+    ] {
+        let mut usage = StepUsageMetrics::default();
+        for record in &requests {
+            usage.saturating_add_assign(record.usage());
+        }
+        let mut step = dashboard_priced_step(id, Some(HarnessKind::OpenCode), model, usage);
+        step.request_usage = requests;
+        let latest = step.latest_harness_invocation.as_mut().unwrap();
+        latest.actual_provider = Some("opencode".into());
+        latest.request_usage = vec![step.request_usage.last().unwrap().clone()];
+        latest.usage = latest.request_usage[0].usage();
+        latest.invocation_index = step.request_usage.len() as u32;
+        metadata.steps.push(step);
+    }
+    record_test_step_executions(&mut metadata);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    store.write_prompt("plan", "saved prompt").unwrap();
+    let mut app = test_app(root);
+    app.refresh_tasks();
+    let projected = &app.dashboard_task_projections[&metadata.id].cost;
+    assert!((projected.known_usd - 0.642_676_308).abs() < 1e-12);
+    let observation = LimitWindowObservation {
+        kind: LimitWindowKind::FiveHour,
+        used_percent: 50.0,
+        resets_at_epoch_secs: None,
+        observed_at: OffsetDateTime::UNIX_EPOCH,
+    };
+    let spend = observation.spend(
+        &app.limit_tasks([]),
+        &[],
+        HarnessKind::OpenCode,
+        OffsetDateTime::UNIX_EPOCH,
+        super::PricingPeriod::Verified,
+    );
+    assert_eq!(spend, 0.0);
+    app.refresh_chart_cache();
+    let totals = &app.charts.cached_aggregation().unwrap().totals;
+    assert!((totals.known_cost_usd - 0.642_676_308).abs() < 1e-12);
+    assert!(totals.cost_incomplete);
+    for view in [MainView::Dashboard, MainView::ArchivedTasks] {
+        if view == MainView::ArchivedTasks {
+            app.recent_tasks[0].metadata.updated_at -= time::Duration::days(2);
+        }
+        app.open_core_tab(view);
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 180, 34);
+            assert!(text.contains("~$0.64"), "{text}");
+            assert!(text.contains("~$0.40"), "{text}");
+            assert!(text.contains("~<$0.01"), "{text}");
+        }
+    }
+    let frame = render_first_step_folder(&mut app, metadata.id);
+    assert!(frame.contains("Attempt cost: ~$0.08"), "{frame}");
+}
+
+#[test]
+fn opencode_live_subtask_yields_to_final_audit_and_keeps_unknown_sibling_partial() {
+    use crate::acp::live_usage::{InvocationKey, LiveSegment};
+    use crate::acp::provider::Provider;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (_, mut first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    let model = "opencode-go/deepseek-v4.1-flash";
+    let unknown = crate::artifacts::RequestUsageRecord {
+        model_id: Some("opencode-go/unlisted".into()),
+        input_tokens: 100,
+        reported_turn_usd: Some(0.into()),
+        ..Default::default()
+    };
+    first.metadata.steps[0].usage = unknown.usage();
+    first.metadata.steps[0].request_usage = vec![unknown];
+    for task in [&mut first, &mut second] {
+        task.metadata.steps[0].harness = Some(HarnessKind::OpenCode);
+        task.metadata.acp_backed = true;
+        record_test_step_executions(&mut task.metadata);
+        ArtifactStore::open(&root, task.metadata.id)
+            .unwrap()
+            .replace_metadata(&task.metadata)
+            .unwrap();
+    }
+    app.refresh_tasks();
+    let key = InvocationKey {
+        task: second.metadata.id,
+        step: "current".into(),
+        execution: second.metadata.step_executions[0].sequence,
+        invocation: 1,
+    };
+    let live = app
+        .live_acp_usage
+        .register_with_provider(key.clone(), Provider::OpenCode, None);
+    live.handle.lock().prompts.insert(
+        1,
+        vec![LiveSegment {
+            model_id: Some(model.into()),
+            input_chars: 1_600_000,
+            ..Default::default()
+        }],
+    );
+    app.refresh_live_costs();
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let frame = render_to_text(&mut app, 180, 34);
+            assert!(frame.contains("≈$0.12+"), "{frame}");
+        }
+    }
+    let request = crate::artifacts::RequestUsageRecord {
+        model_id: Some(model.into()),
+        input_tokens: 2_000_000,
+        output_tokens: 33_333,
+        reported_turn_usd: Some(0.into()),
+        ..Default::default()
+    };
+    let mut audit = dashboard_harness_invocation_audit(
+        "current",
+        1,
+        HarnessInvocationStatus::Completed,
+        model,
+        request.usage(),
+    );
+    audit.harness = HarnessKind::OpenCode;
+    audit.actual = None;
+    audit.request_usage = vec![request];
+    ArtifactStore::open(&root, key.task)
+        .unwrap()
+        .write_harness_invocations("current", &[audit])
+        .unwrap();
+    app.refresh_tasks();
+    app.refresh_live_costs();
+    assert!(!app.live_step_costs.contains_key(&key.task));
+    let frame = render_to_text(&mut app, 180, 34);
+    assert!(frame.contains("~$0.64+"), "{frame}");
+}
+
+#[test]
 fn task_output_and_cost_views_price_saved_gpt_63_astra_usage() {
     let (_temp, root) = temp_root();
     let model = "gpt-6.3-astra";

@@ -5173,38 +5173,61 @@ fn implement_row_preview_wrapping_and_return() {
 }
 
 #[test]
-fn numbered_rework_preserves_numbered_implement_folder_names() {
+fn numbered_rework_uses_execution_order_artifact_folder_names() {
     let (_temp, root) = temp_root();
     let now = OffsetDateTime::now_utc();
     let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.record_step_execution_start("plan", 1, now);
     metadata.record_step_execution_start("implement", 1, now);
-    metadata.record_step_execution_start("implement", 2, now);
+    metadata.record_step_execution_start("review", 1, now);
     metadata.record_step_execution_start("rework-1", 1, now);
-    let mut rework = StepTaskMetadata::pending(&workflow_render_test_graph().steps()[0]);
-    rework.id = "rework-1".into();
-    rework.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
-        execution: 2,
-        trigger: crate::artifacts::ReworkTrigger::Review,
-    });
-    metadata.steps.push(rework);
+    metadata.record_step_execution_start("rework-1", 2, now);
+    metadata.record_step_execution_start("rework-2", 1, now);
+    for (id, execution) in [("rework-1", 3), ("rework-2", 5)] {
+        let mut rework = StepTaskMetadata::pending(&workflow_render_test_graph().steps()[0]);
+        rework.id = id.into();
+        rework.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+            execution,
+            trigger: crate::artifacts::ReworkTrigger::Review,
+        });
+        metadata.steps.push(rework);
+    }
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     for execution in &metadata.step_executions {
         let dir = store.root().join(&execution.execution_dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("prompt.md"), "prompt").unwrap();
     }
+    assert_eq!(
+        metadata
+            .step_executions
+            .iter()
+            .map(|execution| execution.execution_dir.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "01-plan",
+            "02-implement",
+            "03-review",
+            "04-rework-1",
+            "05-rework-1",
+            "06-rework-2",
+        ]
+    );
     let run = RecentTask {
         metadata,
         task_dir: store.root().to_owned(),
     };
-    assert_eq!(run.metadata.active_implementation(), "rework-1");
+    assert_eq!(run.metadata.active_implementation(), "rework-2");
     assert_eq!(
         task_output_folder_labels(&task_output_entries(&run, &BTreeSet::new())),
         [
             "Execution history",
-            "01-implement",
+            "01-plan",
             "02-implement",
-            "Rework #1 · attempt 1",
+            "03-review",
+            "04-rework",
+            "05-rework",
+            "06-rework",
         ]
     );
 }
@@ -5224,6 +5247,7 @@ fn numbered_rework_keeps_conflict_resolution_in_its_own_artifact_folder() {
         now,
     );
     metadata.record_step_execution_start("rework-1", 2, now);
+    metadata.record_step_execution_start("rework-2", 1, now);
     let store = ArtifactStore::create(&root, &metadata).unwrap();
     for execution in &metadata.step_executions {
         let dir = store.root().join(&execution.execution_dir);
@@ -5238,11 +5262,126 @@ fn numbered_rework_keeps_conflict_resolution_in_its_own_artifact_folder() {
         task_output_folder_labels(&task_output_entries(&run, &BTreeSet::new())),
         [
             "Execution history",
-            "Rework #1 · attempt 1",
+            "01-rework",
             "02-rework-1-conflict-resolution",
-            "Rework #1 · attempt 2",
+            "03-rework",
+            "04-rework",
         ]
     );
+}
+
+#[test]
+fn numbered_rework_folder_actions_resolve_the_original_execution_without_render_io() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.status = TaskStatus::Completed;
+    metadata.record_step_execution_start("plan", 1, now);
+    metadata.record_step_execution_start("implement", 1, now);
+    metadata.record_step_execution_start("review", 1, now);
+    metadata.record_step_execution_start("rework-1", 1, now);
+    metadata.record_step_execution_start("rework-1", 2, now);
+    metadata.record_step_execution_start("rework-2", 1, now);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    for execution in &metadata.step_executions {
+        let dir = store.root().join(&execution.execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sequence = execution.sequence;
+        fs::write(dir.join("prompt.md"), format!("prompt-{sequence}")).unwrap();
+        fs::write(dir.join("output.md"), format!("output-{sequence}")).unwrap();
+    }
+    let task_id = metadata.id;
+    let run = RecentTask {
+        metadata,
+        task_dir: store.root().to_owned(),
+    };
+    let expected_folder = canonical_file_manager_dir(&run.task_dir.join("04-rework-1")).unwrap();
+    take_test_opened_artifacts_folder();
+
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![run.clone()];
+    app.open_task_tab(task_id);
+    let tab = app.active_tab_id().unwrap();
+    let state = app.task_output_state_for_tab(tab).unwrap();
+    assert_eq!(
+        task_output_folder_labels(&state.entries),
+        [
+            "Execution history",
+            "01-plan",
+            "02-implement",
+            "03-review",
+            "04-rework",
+            "05-rework",
+            "06-rework",
+        ]
+    );
+    let rework_index = state
+        .entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry,
+                TaskOutputEntry::Folder { key, label, .. }
+                    if key == "exec:4" && label == "04-rework"
+            )
+        })
+        .unwrap();
+    app.activate_task_output_index(tab, rework_index);
+    let state = app.task_output_state_for_tab(tab).unwrap();
+    assert!(state.expanded_steps.contains("exec:4"));
+    assert!(matches!(
+        &state.entries[state.selected_output],
+        TaskOutputEntry::Folder { key, label, .. }
+            if key == "exec:4" && label == "04-rework"
+    ));
+    let files = task_output_file_labels_and_paths(&state.entries);
+    assert!(files.contains(&("prompt.md".to_owned(), "04-rework-1/prompt.md".to_owned())));
+    assert!(files.contains(&("output.md".to_owned(), "04-rework-1/output.md".to_owned())));
+
+    app.open_task_artifacts_folder(tab);
+    assert_eq!(take_test_opened_artifacts_folder(), Some(expected_folder));
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("opened artifacts folder")
+    );
+    let folder_text = render_to_text(&mut app, 160, 36);
+    assert!(folder_text.contains("04-rework"), "{folder_text}");
+    assert!(
+        folder_text.contains("Select a file under 04-rework."),
+        "{folder_text}"
+    );
+
+    let file_index = state
+        .entries
+        .iter()
+        .position(|entry| {
+            matches!(entry, TaskOutputEntry::File { path, .. } if path == "04-rework-1/output.md")
+        })
+        .unwrap();
+    app.activate_task_output_index(tab, file_index);
+    let text = render_to_text(&mut app, 160, 36);
+    assert!(text.contains("Rework #1/output.md"), "{text}");
+    assert!(text.contains("output-4"), "{text}");
+
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task_id);
+    let tab = app.active_tab_id().unwrap();
+    let state = app.task_output_state_for_tab(tab).unwrap();
+    let rework_index = state
+        .entries
+        .iter()
+        .position(|entry| matches!(entry, TaskOutputEntry::Folder { key, .. } if key == "exec:4"))
+        .unwrap();
+    app.activate_task_output_index(tab, rework_index);
+    let (collection_tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(collection_tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 160, 36);
+        assert!(text.contains("04-rework"), "{text}");
+        assert!(text.contains("Select a file under 04-rework."), "{text}");
+    }
 }
 
 #[test]

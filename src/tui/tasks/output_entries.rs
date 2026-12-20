@@ -239,8 +239,8 @@ pub(in crate::tui) fn task_output_entries(
         let expanded = expanded_steps.contains(&key);
         entries.push(TaskOutputEntry::Folder {
             key,
-            label: if let Some(n) = crate::artifacts::rework_number(&execution.step_id) {
-                format!("Rework #{n} · attempt {}", execution.attempt)
+            label: if crate::artifacts::rework_number(&execution.step_id).is_some() {
+                format!("{:02}-rework", execution.sequence)
             } else {
                 execution.execution_dir.clone()
             },

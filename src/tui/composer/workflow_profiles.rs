@@ -539,14 +539,6 @@ impl TuiApp {
         ) {
             return false;
         }
-        let close = self.layout.popover_hits.iter().rev().any(|hit| {
-            hit.kind == PopoverHitKind::ComposerWorkflowProfilesClose
-                && point_in_rect(column, row, hit.area)
-        });
-        if close {
-            self.dismiss_composer_workflow_profiles_dialog();
-            return true;
-        }
         let inside = self
             .layout
             .composer_workflow_profiles_dialog
@@ -586,9 +578,7 @@ impl TuiApp {
         let step = self.composer_workflow_step(step_id)?;
         let workflow_id = self.composer.workflow_id.clone();
         let profiles = self.workflow_preview_profiles(&workflow_id);
-        let manual = profiles.is_manual_step(&step);
         let comparison = profiles.comparison_profiles(&step);
-        let manual_profile = manual.then(|| profiles.display_profile(&step));
         let fallback_profile = profiles.display_profile(&step);
 
         let mut model_slots = Vec::new();
@@ -603,18 +593,6 @@ impl TuiApp {
                     .map(str::to_owned),
             );
         }
-        let manual_model_slot = manual_profile.as_ref().map(|profile| {
-            let slot = model_slots.len();
-            model_slots.push(
-                profile
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_owned),
-            );
-            slot
-        });
         let disambiguated = model_labels(model_slots.iter().flatten().map(String::as_str));
         let mut disambiguated = disambiguated.into_iter();
         for slot in &mut model_slots {
@@ -631,13 +609,8 @@ impl TuiApp {
             let difficulty = format!("{} ({})", difficulty.name(), difficulty.range());
             rows.push([difficulty, provider, model, effort]);
         }
-        let manual = manual_profile.map(|profile| {
-            let model = manual_model_slot.and_then(|slot| model_slots.get(slot).cloned().flatten());
-            profile_comparison_labels(&profile, model)
-        });
         Some(ComposerWorkflowProfilesModel {
             title: format!("{} profiles", composer_workflow_step_title(step_id)),
-            manual,
             rows,
         })
     }
@@ -703,17 +676,14 @@ impl TuiApp {
             return;
         };
         let natural_width = composer_workflow_profiles_natural_width(&model);
-        let preferred_content_width = natural_width.clamp(48, 92);
-        let preferred_width = preferred_content_width
-            .saturating_add(4)
-            .min(u16::MAX as usize) as u16;
+        let preferred_width = natural_width.min(u16::MAX as usize) as u16;
         let popup_width = preferred_width.min(area.width);
         if popup_width == 0 {
             return;
         }
         let content_width = usize::from(popup_width.saturating_sub(4)).max(1);
         let body = composer_workflow_profiles_body_lines(&model, content_width, palette);
-        let preferred_height = body.len().saturating_add(3).min(u16::MAX as usize) as u16;
+        let preferred_height = body.len().saturating_add(2).min(u16::MAX as usize) as u16;
         let popup = self.composer_workflow_profiles_dialog_rect(
             step_id,
             popup_width,
@@ -738,8 +708,7 @@ impl TuiApp {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let close_reserved = inner.height.min(1);
-        let body_viewport = usize::from(inner.height.saturating_sub(close_reserved));
+        let body_viewport = usize::from(inner.height);
         let max_scroll = body.len().saturating_sub(body_viewport);
         let scroll = scroll.min(max_scroll);
         if let Some(ComposerPopover::WorkflowProfiles {
@@ -761,29 +730,6 @@ impl TuiApp {
                     height: 1,
                 },
             );
-        }
-        let close_label = "[Close]";
-        let close_width = display_width(close_label) as u16;
-        if inner.height >= 1 && content_width >= close_width {
-            let close_x = content_x.saturating_add(content_width.saturating_sub(close_width));
-            let close_y = inner.y.saturating_add(inner.height.saturating_sub(1));
-            let close_rect = Rect {
-                x: close_x,
-                y: close_y,
-                width: close_width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    close_label.to_owned(),
-                    primary_dialog_button_style(palette),
-                )),
-                close_rect,
-            );
-            self.layout.popover_hits.push(PopoverHit {
-                area: close_rect,
-                kind: PopoverHitKind::ComposerWorkflowProfilesClose,
-            });
         }
     }
 }
@@ -846,36 +792,57 @@ fn profile_comparison_labels(
 
 struct ComposerWorkflowProfilesModel {
     title: String,
-    manual: Option<[String; 3]>,
     rows: Vec<[String; 4]>,
 }
 
-fn composer_workflow_profiles_natural_width(model: &ComposerWorkflowProfilesModel) -> usize {
-    let mut width = display_width("Plan difficulty selects one profile.")
-        .max(display_width("Missing score uses XHigh."));
-    width = width.max(display_width(&model.title).saturating_add(2));
-    if let Some(manual) = &model.manual {
-        let line = format!(
-            "Current manual: {} / {} / {}",
-            manual[0], manual[1], manual[2]
-        );
-        width = width.max(display_width(&line)).max(display_width(
-            "Difficulty profiles are inactive. Choose Use profiles to restore them.",
-        ));
-    }
-    let headers = ["Difficulty", "Provider", "Model", "Effort"];
-    let mut table = 0usize;
-    for column in 0..4 {
-        let cell = model
-            .rows
-            .iter()
+const PROFILE_HEADERS: [&str; 4] = ["Difficulty", "Provider", "Model", "Effort"];
+
+fn composer_workflow_profiles_table_rows(
+    model: &ComposerWorkflowProfilesModel,
+) -> Vec<[String; 4]> {
+    let difficulty_name_width = model
+        .rows
+        .iter()
+        .filter_map(|row| row[0].split_once(" (").map(|(name, _)| display_width(name)))
+        .max()
+        .unwrap_or(0);
+    model
+        .rows
+        .iter()
+        .map(|row| {
+            let difficulty = row[0]
+                .split_once(" (")
+                .map(|(name, rest)| {
+                    format!(
+                        "{} ({})",
+                        pad_display_width(name, difficulty_name_width),
+                        rest.trim_end_matches(')')
+                    )
+                })
+                .unwrap_or_else(|| row[0].clone());
+            [difficulty, row[1].clone(), row[2].clone(), row[3].clone()]
+        })
+        .collect()
+}
+
+fn profile_table_desired_widths(rows: &[[String; 4]]) -> [usize; 4] {
+    std::array::from_fn(|column| {
+        rows.iter()
             .map(|row| display_width(&row[column]))
             .max()
             .unwrap_or(0)
-            .max(display_width(headers[column]));
-        table = table.saturating_add(cell);
-    }
-    width.max(table.saturating_add(3 * 3))
+            .max(display_width(PROFILE_HEADERS[column]))
+    })
+}
+
+fn composer_workflow_profiles_natural_width(model: &ComposerWorkflowProfilesModel) -> usize {
+    let rows = composer_workflow_profiles_table_rows(model);
+    let desired = profile_table_desired_widths(&rows);
+    let table = desired.iter().copied().sum::<usize>().saturating_add(3 * 3);
+    // Borders, one column of padding on each side, and room for the title.
+    table
+        .saturating_add(4)
+        .max(display_width(&model.title).saturating_add(4))
 }
 
 fn profile_wrapped_cell_lines(text: &str, width: usize) -> Vec<String> {
@@ -1001,6 +968,32 @@ fn profile_table_line(
     Line::from(spans)
 }
 
+fn push_profile_table_lines(
+    lines: &mut Vec<Line<'static>>,
+    header_strings: &[String; 4],
+    rows: &[[String; 4]],
+    widths: [usize; 4],
+    gap: usize,
+    muted_style: Style,
+    text_style: Style,
+) {
+    lines.push(profile_table_line(header_strings, widths, gap, muted_style));
+    for row in rows {
+        let cell_lines: [Vec<String>; 4] =
+            std::array::from_fn(|column| profile_wrapped_cell_lines(&row[column], widths[column]));
+        let height = cell_lines.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line_index in 0..height {
+            let cells: [String; 4] = std::array::from_fn(|column| {
+                cell_lines[column]
+                    .get(line_index)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            lines.push(profile_table_line(&cells, widths, gap, text_style));
+        }
+    }
+}
+
 fn composer_workflow_profiles_body_lines(
     model: &ComposerWorkflowProfilesModel,
     width: usize,
@@ -1010,114 +1003,65 @@ fn composer_workflow_profiles_body_lines(
     let text_style = palette.text_style();
     let muted_style = palette.muted_style();
     let mut lines = Vec::new();
-    lines.push(Line::from(""));
-    push_profile_wrapped_line(
-        &mut lines,
-        "Plan difficulty selects one profile.",
-        width,
-        text_style,
-    );
-    push_profile_wrapped_line(&mut lines, "Missing score uses XHigh.", width, text_style);
-    lines.push(Line::from(""));
-    if let Some(manual) = &model.manual {
-        let manual_line = format!(
-            "Current manual: {} / {} / {}",
-            manual[0], manual[1], manual[2]
-        );
-        push_profile_wrapped_line(&mut lines, &manual_line, width, text_style);
-        push_profile_wrapped_line(
-            &mut lines,
-            "Difficulty profiles are inactive. Choose Use profiles to restore them.",
-            width,
-            text_style,
-        );
-        lines.push(Line::from(""));
-    }
-    let headers = ["Difficulty", "Provider", "Model", "Effort"];
-    let header_strings: [String; 4] = std::array::from_fn(|column| headers[column].to_owned());
-    let difficulty_name_width = model
-        .rows
-        .iter()
-        .filter_map(|row| row[0].split_once(" (").map(|(name, _)| display_width(name)))
-        .max()
-        .unwrap_or(0);
-    let table_rows: Vec<[String; 4]> = model
-        .rows
-        .iter()
-        .map(|row| {
-            let difficulty = row[0]
-                .split_once(" (")
-                .map(|(name, rest)| {
-                    format!(
-                        "{} ({})",
-                        pad_display_width(name, difficulty_name_width),
-                        rest.trim_end_matches(')')
-                    )
-                })
-                .unwrap_or_else(|| row[0].clone());
-            [difficulty, row[1].clone(), row[2].clone(), row[3].clone()]
-        })
-        .collect();
-    let desired: [usize; 4] = std::array::from_fn(|column| {
-        table_rows
-            .iter()
-            .map(|row| display_width(&row[column]))
-            .max()
-            .unwrap_or(0)
-            .max(display_width(headers[column]))
-    });
-    let minimums = [
-        desired[0].max(display_width(headers[0])),
-        display_width(headers[1]),
-        display_width(headers[2]),
-        display_width(headers[3]),
-    ];
-    let gap = 3;
-    let minimum_total = minimums.iter().sum::<usize>() + gap * 3;
-    if width >= minimum_total {
-        let available = width - gap * 3;
-        let widths = profile_column_widths(desired, minimums, available);
+    let header_strings: [String; 4] =
+        std::array::from_fn(|column| PROFILE_HEADERS[column].to_owned());
+    let table_rows = composer_workflow_profiles_table_rows(model);
+    let desired = profile_table_desired_widths(&table_rows);
+    let desired_total = desired.iter().sum::<usize>();
+    let fitting_gap = [3, 2, 1]
+        .into_iter()
+        .find(|gap| desired_total.saturating_add(gap * 3) <= width);
+    if let Some(gap) = fitting_gap {
         lines.push(profile_table_line(
             &header_strings,
-            widths,
+            desired,
             gap,
             muted_style,
         ));
         for row in &table_rows {
-            let cell_lines: [Vec<String>; 4] = std::array::from_fn(|column| {
-                profile_wrapped_cell_lines(&row[column], widths[column])
-            });
-            let height = cell_lines.iter().map(Vec::len).max().unwrap_or(1).max(1);
-            for line_index in 0..height {
-                let cells: [String; 4] = std::array::from_fn(|column| {
-                    cell_lines[column]
-                        .get(line_index)
-                        .cloned()
-                        .unwrap_or_default()
-                });
-                lines.push(profile_table_line(&cells, widths, gap, text_style));
-            }
+            lines.push(profile_table_line(row, desired, gap, text_style));
         }
     } else {
-        for row in &model.rows {
-            push_profile_wrapped_line(&mut lines, &row[0], width, text_style);
-            for (label, value) in [
-                ("Provider", &row[1]),
-                ("Model", &row[2]),
-                ("Effort", &row[3]),
-            ] {
-                let prefix = format!("  {label}: ");
-                push_profile_hanging_line(
-                    &mut lines,
-                    &prefix,
-                    value,
-                    width,
-                    muted_style,
-                    text_style,
-                );
+        let gap = 1;
+        let minimums = [
+            desired[0],
+            display_width(PROFILE_HEADERS[1]),
+            display_width(PROFILE_HEADERS[2]),
+            display_width(PROFILE_HEADERS[3]),
+        ];
+        let minimum_total = minimums.iter().sum::<usize>() + gap * 3;
+        if width >= minimum_total {
+            let available = width - gap * 3;
+            let widths = profile_column_widths(desired, minimums, available);
+            push_profile_table_lines(
+                &mut lines,
+                &header_strings,
+                &table_rows,
+                widths,
+                gap,
+                muted_style,
+                text_style,
+            );
+        } else {
+            for row in &model.rows {
+                push_profile_wrapped_line(&mut lines, &row[0], width, text_style);
+                for (label, value) in [
+                    ("Provider", &row[1]),
+                    ("Model", &row[2]),
+                    ("Effort", &row[3]),
+                ] {
+                    let prefix = format!("  {label}: ");
+                    push_profile_hanging_line(
+                        &mut lines,
+                        &prefix,
+                        value,
+                        width,
+                        muted_style,
+                        text_style,
+                    );
+                }
             }
         }
     }
-    lines.push(Line::from(""));
     lines
 }

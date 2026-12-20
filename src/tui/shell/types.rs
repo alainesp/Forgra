@@ -292,7 +292,6 @@ pub(in crate::tui) enum PopoverHitKind {
     ComposerWorkflowTitleMenuTrailingAction(usize),
     ComposerWorkflowSkillEntry(usize),
     ComposerWorkflowProfilesBody,
-    ComposerWorkflowProfilesClose,
     ComposerSlashCommand(usize),
     ComposerFileMention(usize),
 }

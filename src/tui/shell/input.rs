@@ -2154,9 +2154,6 @@ impl TuiApp {
                 self.handle_composer_workflow_popover_mouse_commit(kind);
             }
             PopoverHitKind::ComposerWorkflowProfilesBody => {}
-            PopoverHitKind::ComposerWorkflowProfilesClose => {
-                self.dismiss_composer_workflow_profiles_dialog();
-            }
             PopoverHitKind::ComposerSlashCommand(index) => {
                 if let Some(command) = self.composer_slash_command_matches().get(index) {
                     self.click_slash_command(command);

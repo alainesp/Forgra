@@ -77165,6 +77165,57 @@ fn buffer_area_text(buffer: &Buffer, area: Rect) -> String {
         .join("\n")
 }
 
+fn table_column_values(
+    buffer: &Buffer,
+    dialog: Rect,
+    headers: [&str; 4],
+    column: usize,
+) -> Vec<String> {
+    let row_chars = |y: u16| {
+        buffer_row_text(buffer, y, dialog.x, dialog.width)
+            .chars()
+            .collect::<Vec<char>>()
+    };
+    let header_line = row_chars(dialog.y.saturating_add(1));
+    let starts = headers
+        .iter()
+        .map(|label| {
+            let needle = label.chars().collect::<Vec<char>>();
+            header_line
+                .windows(needle.len())
+                .position(|window| window == needle.as_slice())
+                .unwrap_or_else(|| panic!("header {label:?} not found"))
+        })
+        .collect::<Vec<_>>();
+    let start = starts[column];
+    let end = starts
+        .get(column + 1)
+        .copied()
+        .unwrap_or_else(|| header_line.len().saturating_sub(1));
+    let mut values: Vec<String> = Vec::new();
+    let bottom = dialog.y.saturating_add(dialog.height).saturating_sub(1);
+    for y in dialog.y.saturating_add(2)..bottom {
+        let chars = row_chars(y);
+        let before = chars[1..start.min(chars.len())].iter().collect::<String>();
+        let cell = chars[start.min(chars.len())..end.min(chars.len())]
+            .iter()
+            .collect::<String>();
+        let cell = cell.trim();
+        if before.trim().is_empty() {
+            if !cell.is_empty() {
+                if let Some(last) = values.last_mut() {
+                    last.push_str(cell);
+                } else {
+                    values.push(cell.to_owned());
+                }
+            }
+        } else {
+            values.push(cell.to_owned());
+        }
+    }
+    values
+}
+
 fn assert_card_text_omits_favorite_label(buffer: &Buffer, card: &MainContentHit) {
     let text = buffer_area_text(buffer, card.area);
     assert!(!text.contains("fav"), "{text}");
@@ -82718,10 +82769,10 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
             let text = render_to_text(&mut app, 120, 30);
             assert!(text.contains("Implement profiles"), "{text}");
             assert!(
-                text.contains("Plan difficulty selects one profile."),
+                !text.contains("Plan difficulty selects one profile."),
                 "{text}"
             );
-            assert!(text.contains("Missing score uses XHigh."), "{text}");
+            assert!(!text.contains("Missing score uses XHigh."), "{text}");
             assert!(text.contains("XHigh  (9-10)"), "{text}");
             assert!(text.contains("High   (7-8)"), "{text}");
             assert!(text.contains("Medium (4-6)"), "{text}");
@@ -82731,17 +82782,9 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
                 !text.contains("Difficulty profiles are inactive."),
                 "{text}"
             );
-            assert!(text.contains("[Close]"), "{text}");
-            let close = popover_hit(&app, |kind| {
-                matches!(kind, PopoverHitKind::ComposerWorkflowProfilesClose)
-            });
-            assert!(
-                text.lines()
-                    .nth(close.area.y as usize)
-                    .unwrap()
-                    .contains("[Close]")
-            );
+            assert!(!text.contains("[Close]"), "{text}");
             let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+            assert_eq!(dialog.height, 7, "{text}");
             let title = composer_workflow_title_hit(&app, "implement");
             assert!(dialog.y.saturating_add(dialog.height) <= title.area.y);
             let dialog_center = dialog.x.saturating_add(dialog.width / 2);
@@ -82783,16 +82826,19 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
     {
         let _guard = super::guarded_fs::forbid_io();
         let text = render_to_text(&mut app, 120, 30);
+        assert!(!text.contains("Current manual:"), "{text}");
         assert!(
-            text.contains("Current manual: Codex / Astra 6.3 / Low"),
+            !text
+                .contains("Difficulty profiles are inactive. Choose Use profiles to restore them."),
             "{text}"
         );
-        assert!(
-            text.contains("Difficulty profiles are inactive. Choose Use profiles to restore them."),
-            "{text}"
-        );
+        assert!(!text.contains("[Close]"), "{text}");
         assert!(text.contains("XHigh  (9-10)"), "{text}");
         assert!(text.contains("Low    (1-3)"), "{text}");
+        assert_eq!(
+            app.layout.composer_workflow_profiles_dialog.unwrap().height,
+            7
+        );
     }
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -82803,22 +82849,28 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
     assert!(app.composer.popover.is_none());
     app.composer.focus = ComposerFocus::Implement;
     open_dialog_from_header(&mut app, "implement");
-    let close = popover_hit(&app, |kind| {
-        matches!(kind, PopoverHitKind::ComposerWorkflowProfilesClose)
-    });
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("Implement profiles"), "{text}");
+    let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
     app.handle_mouse_event_with_channels(
         mouse(
             MouseEventKind::Down(MouseButton::Left),
-            close.area.x,
-            close.area.y,
+            dialog.x.saturating_add(1),
+            dialog.y.saturating_add(1),
         ),
         &app_tx,
         &log_tx,
     )
     .unwrap();
-    assert!(app.composer.popover.is_none());
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles { .. })
+    ));
     assert_eq!(app.composer.focus, ComposerFocus::Implement);
     assert_eq!(app.composer.prompt, "dialog draft");
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
 
     open_dialog_from_header(&mut app, "implement");
     let main_content = app.layout.main_content.unwrap();
@@ -83071,9 +83123,14 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
         let _guard = super::guarded_fs::forbid_io();
         let buffer = render_to_buffer(&mut app, 140, 34);
         let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(dialog.height, 7);
         let text = buffer_area_text(&buffer, dialog);
-        assert!(text.contains("Current manual:"), "{text}");
-        assert!(text.contains("Difficulty profiles are inactive."), "{text}");
+        assert!(!text.contains("Current manual:"), "{text}");
+        assert!(
+            !text.contains("Difficulty profiles are inactive."),
+            "{text}"
+        );
+        assert!(!text.contains("[Close]"), "{text}");
         assert!(text.contains("opencode-go/glm-5.4"), "{text}");
         assert!(text.contains("glm-5.4"), "{text}");
         for expected in [
@@ -83085,7 +83142,7 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
             assert!(text.contains(expected), "{expected}: {text}");
         }
         assert!(
-            text.contains("custom-super-long-model-name-for-wrapping-without-"),
+            text.contains("custom-super-long-model-name-for-wrapping-without-ellipsis"),
             "{text}"
         );
         assert!(!text.contains('…'), "{text}");
@@ -83106,14 +83163,45 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
     open_dialog_from_header(&mut app, "implement");
     {
         let _guard = super::guarded_fs::forbid_io();
-        let buffer = render_to_buffer(&mut app, 40, 40);
+        let buffer = render_to_buffer(&mut app, 60, 40);
         let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
-        assert_eq!(dialog.width, 40);
+        assert_eq!(dialog.width, 60);
+        let text = buffer_area_text(&buffer, dialog);
+        assert!(text.contains("Difficulty"), "{text}");
+        assert!(text.contains("Provider"), "{text}");
+        assert!(text.contains("Model"), "{text}");
+        assert!(text.contains("Effort"), "{text}");
+        assert!(!text.contains("Provider:"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        let model_values = table_column_values(
+            &buffer,
+            dialog,
+            ["Difficulty", "Provider", "Model", "Effort"],
+            2,
+        );
+        assert_eq!(model_values.len(), 4, "{text}");
+        assert!(
+            model_values
+                .iter()
+                .any(|value| value == "custom-super-long-model-name-for-wrapping-without-ellipsis"),
+            "{model_values:?}: {text}"
+        );
+        assert!(dialog.height > 7, "{text}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 38, 40);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(dialog.width, 38);
         let text = buffer_area_text(&buffer, dialog);
         assert!(text.contains("Provider:"), "{text}");
         assert!(text.contains("Model:"), "{text}");
         assert!(text.contains("Effort:"), "{text}");
         assert!(text.contains("XHigh (9-10)"), "{text}");
+        assert!(!text.contains('…'), "{text}");
         let inner_text = buffer_area_text(&buffer, inset_rect(dialog, 1, 1));
         let compact: String = inner_text
             .chars()
@@ -83130,13 +83218,13 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
     {
         let _guard = super::guarded_fs::forbid_io();
         let before = render_to_text(&mut app, 40, 14);
-        assert!(before.contains("[Close]"), "{before}");
+        assert!(!before.contains("[Close]"), "{before}");
         let before_dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
         let before_text = buffer_area_text(&render_to_buffer(&mut app, 40, 14), before_dialog);
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         let after = render_to_text(&mut app, 40, 14);
-        assert!(after.contains("[Close]"), "{after}");
+        assert!(!after.contains("[Close]"), "{after}");
         let after_dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
         let after_text = buffer_area_text(&render_to_buffer(&mut app, 40, 14), after_dialog);
         assert_ne!(before_text, after_text);
@@ -83146,7 +83234,7 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
         ));
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         let end = render_to_text(&mut app, 40, 14);
-        assert!(end.contains("[Close]"), "{end}");
+        assert!(!end.contains("[Close]"), "{end}");
         assert!(end.contains("Low") || end.contains("Effort"), "{end}");
     }
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -83177,10 +83265,12 @@ fn difficulty_profile_dialog_shows_identical_rows_and_centers_on_small_terminal(
         let _guard = super::guarded_fs::forbid_io();
         let buffer = render_to_buffer(&mut app, 120, 30);
         let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(dialog.height, 7);
         let text = buffer_area_text(&buffer, dialog);
         assert!(text.matches("Sol 6.2").count() >= 4, "{text}");
         assert!(text.contains("XHigh  (9-10)"), "{text}");
         assert!(text.contains("Low    (1-3)"), "{text}");
+        assert!(!text.contains("[Close]"), "{text}");
     }
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     open_dialog_from_header(&mut app, "implement");
@@ -83188,14 +83278,125 @@ fn difficulty_profile_dialog_shows_identical_rows_and_centers_on_small_terminal(
         let _guard = super::guarded_fs::forbid_io();
         let _ = render_to_text(&mut app, 50, 12);
         let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(dialog.height, 7);
         let area = Rect::new(0, 0, 50, 12);
         assert_eq!(dialog, centered_rect(dialog.width, dialog.height, area));
         let text = render_to_text(&mut app, 50, 12);
-        assert!(text.contains("[Close]"), "{text}");
+        assert!(!text.contains("[Close]"), "{text}");
     }
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     let _ = workflow;
 }
+#[test]
+fn difficulty_profile_dialog_adapts_column_gaps_wraps_stacks_and_resizes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    for role in [
+        HarnessRole::ImplementXHigh,
+        HarnessRole::ImplementHigh,
+        HarnessRole::ImplementMedium,
+        HarnessRole::ImplementLow,
+    ] {
+        app.forgra_config.roles.insert(role, "compact".to_owned());
+    }
+    let mut profile = crate::harness_config::default_profile_for_role(HarnessRole::ImplementXHigh);
+    profile.harness = HarnessKind::Codex;
+    profile.model = Some("custommodel".to_owned());
+    profile.effort = Some("low".to_owned());
+    app.forgra_config
+        .harness_profiles
+        .insert("compact".to_owned(), profile);
+    app.composer.prompt = "adaptive draft".to_owned();
+    app.composer.cursor = app.composer.prompt.len();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Implement;
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let header_text = |buffer: &Buffer, dialog: Rect| {
+            buffer_row_text(
+                buffer,
+                dialog.y.saturating_add(1),
+                dialog.x.saturating_add(2),
+                dialog.width.saturating_sub(4),
+            )
+        };
+        for (width, gap) in [(51u16, 3usize), (48, 2), (45, 1)] {
+            let buffer = render_to_buffer(&mut app, width, 20);
+            let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+            assert_eq!(dialog.width, width);
+            assert_eq!(dialog.height, 7, "{width}");
+            let header = header_text(&buffer, dialog);
+            assert!(
+                header.contains(&format!("Difficulty{}Provider", " ".repeat(3 + gap))),
+                "{width}: {header:?}"
+            );
+            assert!(header.contains("Model"), "{header:?}");
+            assert!(header.contains("Effort"), "{header:?}");
+            let text = buffer_area_text(&buffer, dialog);
+            assert!(text.contains("custommodel"), "{width}: {text}");
+            assert!(!text.contains('…'), "{width}: {text}");
+        }
+        for width in [42u16, 39] {
+            let buffer = render_to_buffer(&mut app, width, 24);
+            let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+            assert_eq!(dialog.width, width);
+            assert!(dialog.height > 7, "{width}");
+            let text = buffer_area_text(&buffer, dialog);
+            assert!(!text.contains("Provider:"), "{width}: {text}");
+            assert!(!text.contains('…'), "{width}: {text}");
+            let model_values = table_column_values(
+                &buffer,
+                dialog,
+                ["Difficulty", "Provider", "Model", "Effort"],
+                2,
+            );
+            assert_eq!(
+                model_values,
+                vec!["custommodel".to_owned(); 4],
+                "{width}: {text}"
+            );
+            let header = header_text(&buffer, dialog);
+            assert!(
+                header.contains(&format!("Difficulty{}Provider", " ".repeat(4))),
+                "{width}: {header:?}"
+            );
+        }
+        let buffer = render_to_buffer(&mut app, 38, 40);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(dialog.width, 38);
+        let text = buffer_area_text(&buffer, dialog);
+        assert!(text.contains("Provider:"), "{text}");
+        assert!(text.contains("Model:"), "{text}");
+        assert!(text.contains("Effort:"), "{text}");
+        assert!(text.contains("XHigh (9-10)"), "{text}");
+        assert!(!text.contains("[Close]"), "{text}");
+        assert_eq!(app.composer.prompt, "adaptive draft");
+
+        let _ = render_to_text(&mut app, 40, 10);
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let _ = render_to_text(&mut app, 40, 10);
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowProfiles { scroll, .. }) if scroll > 0
+        ));
+        let _ = render_to_text(&mut app, 51, 20);
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowProfiles { scroll: 0, .. })
+        ));
+        assert_eq!(
+            app.layout.composer_workflow_profiles_dialog.unwrap().height,
+            7
+        );
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "adaptive draft");
+    assert_eq!(app.composer.cursor, "adaptive draft".len());
+}
+
 #[test]
 fn difficulty_profile_legacy_overrides_are_manual_restorable_and_remembered() {
     use crate::task_options::RoleSelection;
@@ -83257,17 +83458,20 @@ fn difficulty_profile_legacy_overrides_are_manual_restorable_and_remembered() {
     {
         let _guard = super::guarded_fs::forbid_io();
         let text = render_to_text(&mut app, 120, 30);
+        assert!(!text.contains("Current manual:"), "{text}");
         assert!(
-            text.contains("Current manual: Codex / Sol 6.2 / Low"),
+            !text
+                .contains("Difficulty profiles are inactive. Choose Use profiles to restore them."),
             "{text}"
         );
-        assert!(
-            text.contains("Difficulty profiles are inactive. Choose Use profiles to restore them."),
-            "{text}"
-        );
+        assert!(!text.contains("[Close]"), "{text}");
         assert!(text.contains("Implement profiles"), "{text}");
         assert!(text.contains("High   (7-8)"), "{text}");
         assert!(text.contains("Low    (1-3)"), "{text}");
+        assert_eq!(
+            app.layout.composer_workflow_profiles_dialog.unwrap().height,
+            7
+        );
     }
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.composer.focus, ComposerFocus::Implement);
@@ -83377,8 +83581,13 @@ fn difficulty_profile_typing_dialog_and_navigation_are_cold_warm_disk_free() {
             let text = render_to_text(&mut app, 120, 30);
             assert!(text.contains("Implement profiles"), "{text}");
             assert!(
-                text.contains("Plan difficulty selects one profile."),
+                !text.contains("Plan difficulty selects one profile."),
                 "{text}"
+            );
+            assert!(!text.contains("[Close]"), "{text}");
+            assert_eq!(
+                app.layout.composer_workflow_profiles_dialog.unwrap().height,
+                7
             );
         }
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));

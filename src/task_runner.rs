@@ -856,7 +856,9 @@ fn reconcile_pinned_skill_sources(
         validate_skill_name(&skill)
             .with_context(|| format!("invalid skill selected for step '{}'", step.id))?;
 
-        if let Some(existing) = metadata.pinned_skill_sources.get(&step.id)
+        if let Some(existing) = metadata
+            .pinned_skill_sources
+            .get(crate::artifacts::configuration_id(&step.id))
             && existing.name == skill
         {
             existing.verify().with_context(|| {
@@ -1813,7 +1815,10 @@ fn begin_harness_invocation_audit(
             selection.step = request.step_id.clone();
             selection.model = request.options.model.clone();
             selection.effort = requested_effort_for_audit(request);
-            if matches!(parent_step_id, "implement" | "review") && request.step_id == parent_step_id
+            if matches!(
+                crate::artifacts::configuration_id(parent_step_id),
+                "implement" | "review"
+            ) && request.step_id == parent_step_id
             {
                 selection.plan = metadata.latest_step_execution("plan").map(|p| p.sequence);
                 selection.difficulty = difficulty::current(metadata);
@@ -3182,8 +3187,12 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let execution_store = ArtifactStore::find_from(base, task_id)?;
         let _execution_lock = execution_store.acquire_execution_lock()?;
-        require_saved_step(&execution_store.read_metadata()?, step_id)?;
+        let saved = execution_store.read_metadata()?;
+        require_saved_step(&saved, &saved.action_id(step_id)?)?;
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
+        // Recovering an interrupted send-back can advance the active round.
+        let action = metadata.action_id(step_id)?;
+        let step_id = action.as_str();
         let settings = load_graph_execution_settings(&repo.root, base)?;
         let run_options = restore_task_options(&metadata);
         if !metadata.depends_on.is_empty() {
@@ -3221,7 +3230,8 @@ impl TaskRunner {
                     requested_step: step_id,
                 },
             )? {
-                TaskTestReworkOutcome::Applied(rework) => rework.implement_step,
+                TaskTestReworkOutcome::Applied(rework) => metadata
+                    .action_id(crate::artifacts::configuration_id(&rework.implement_step))?,
                 TaskTestReworkOutcome::NotApplicable => {
                     if graph.step(step_id).is_some_and(|step| {
                         step.harness_role == Some(HarnessRole::WorkflowImplement)
@@ -3290,9 +3300,8 @@ impl TaskRunner {
             .runtime_options
             .as_ref()
             .context("task metadata does not contain runtime_options")?;
-        let graph = metadata
-            .graph
-            .clone()
+        let mut graph = metadata
+            .runtime_graph()
             .ok_or_else(|| anyhow!("task metadata does not contain a workflow graph snapshot"))?;
         for step in graph.steps() {
             if !step.prompt_catalog_id.is_empty()
@@ -3302,7 +3311,10 @@ impl TaskRunner {
             }
             validate_delivery_rework(&store, &metadata, &graph, step)?;
         }
-        reconcile_queued_user_question(&store, &mut metadata)?;
+        if reconcile_queued_user_question(&store, &mut metadata)?.is_none() {
+            recover_automatic_rework(&store, &mut metadata, &graph)?;
+            graph.bind_implementation(metadata.active_implementation());
+        }
         let repo = prepare_target(&metadata.target)?;
         Ok((store, metadata, graph, repo))
     }
@@ -3317,7 +3329,9 @@ impl TaskRunner {
         mut options: GraphExecutionOptions,
     ) -> Pin<Box<dyn Future<Output = Result<TaskMetadata>> + Send + '_>> {
         Box::pin(async move {
-            let order = graph.topological_order();
+            let mut graph = graph;
+            graph.bind_implementation(metadata.active_implementation());
+            let mut order = graph.topological_order();
             if metadata.worktree_recovery.is_some() || metadata.worktree_recovery_error.is_some() {
                 let next = order
                     .iter()
@@ -3552,6 +3566,8 @@ impl TaskRunner {
                             .iter()
                             .position(|step_id| step_id == &restart_step)
                             .ok_or_else(|| anyhow!("missing restart step '{restart_step}'"))?;
+                        graph.bind_implementation(metadata.active_implementation());
+                        order = graph.topological_order();
                     }
                     StepDisposition::Blocked(message)
                     | StepDisposition::BlockedImmediate(message) => {
@@ -3899,6 +3915,8 @@ impl TaskRunner {
                         &options.harness_config,
                         &options.model_catalog,
                     );
+                    let mut record = record;
+                    record.implement_step.clone_from(&step.id);
                     let decision = match ctx.validate(store, metadata, &record)? {
                         review_effort::Resolution::Ready(d) => d,
                         review_effort::Resolution::Ask(q) => {
@@ -4080,7 +4098,12 @@ impl TaskRunner {
                             HarnessKind::Codex | HarnessKind::FakeCodex
                         )
                     })
-                    .and_then(|_| metadata.pinned_skill_sources.get(&step.id).cloned()),
+                    .and_then(|_| {
+                        metadata
+                            .pinned_skill_sources
+                            .get(crate::artifacts::configuration_id(&step.id))
+                            .cloned()
+                    }),
                 prompt: request_prompt.clone(),
                 image_attachments: image_attachments.clone(),
                 cwd: cwd.clone(),
@@ -5772,6 +5795,7 @@ impl TaskRunner {
                         store,
                         metadata,
                         &options.run_options,
+                        cwd,
                         tests_step_id,
                         &tests,
                     );
@@ -6291,7 +6315,7 @@ impl TaskRunner {
                         continue;
                     };
                     if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.is_acp() {
-                        let step = metadata.graph.as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
+                        let step = metadata.runtime_graph().as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
                         let pending = start_live_harness_question(
                             store,
                             metadata,
@@ -6579,7 +6603,12 @@ impl TaskRunner {
                             HarnessKind::Codex | HarnessKind::FakeCodex
                         )
                     })
-                    .and_then(|_| metadata.pinned_skill_sources.get(&step.id).cloned()),
+                    .and_then(|_| {
+                        metadata
+                            .pinned_skill_sources
+                            .get(crate::artifacts::configuration_id(&step.id))
+                            .cloned()
+                    }),
                 prompt: prompt.clone(),
                 image_attachments: Vec::new(),
                 cwd: process_cwd.to_path_buf(),
@@ -6817,7 +6846,13 @@ fn handle_completed_step(
                             None,
                         )?),
                     )?;
-                    reset_rework_descendants(store, metadata, graph, &implement_step)?;
+                    reset_rework_descendants(
+                        store,
+                        metadata,
+                        graph,
+                        &implement_step,
+                        crate::artifacts::ReworkTrigger::Review,
+                    )?;
                     *automatic_review_reworks += 1;
                     Ok(StepDisposition::ReworkFrom(implement_step))
                 }
@@ -6840,6 +6875,66 @@ fn handle_completed_step(
             queue_checkpoint(store, metadata, step, "", checkpoint_presentation(step))
         }
     }
+}
+
+// Resume an interrupted decision or finish an already recorded send-back.
+fn recover_automatic_rework(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    graph: &WorkflowGraph,
+) -> Result<()> {
+    if metadata.workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+        return Ok(());
+    }
+    let implement = metadata.active_implementation().to_owned();
+    let Some(round) = metadata.latest_step_execution(&implement) else {
+        return Ok(());
+    };
+    let current_source = |id: &str| {
+        metadata
+            .step(id)
+            .filter(|step| step.status == StepStatus::Completed)
+            .and_then(|_| metadata.latest_step_execution(id))
+            .filter(|source| source.sequence > round.sequence)
+            .map(|source| source.sequence)
+    };
+    let trigger = if let Some(review) = current_source("review")
+        && store
+            .review_reworks_with_sequence_for_step(&implement)?
+            .iter()
+            .any(|(seq, r)| *seq == Some(review) && r.automatic && r.implement_step == implement)
+    {
+        crate::artifacts::ReworkTrigger::Review
+    } else if let Some(tests) = current_source("tests")
+        && store
+            .automatic_test_reworks_with_sequence()?
+            .iter()
+            .any(|(seq, r)| *seq == Some(tests) && r.implement_step == implement)
+    {
+        crate::task_tests::test_rework_trigger(metadata, &implement)
+    } else {
+        // No request was appended. Only replay an undecided result, never an
+        // accepted failed Tests checkpoint or an explicitly overridden Review.
+        let Some(id) = ["review", "tests"].into_iter().find(|id| {
+            current_source(id).is_some()
+                && metadata
+                    .step(id)
+                    .is_some_and(|s| s.retry_state.pending_rework)
+        }) else {
+            return Ok(());
+        };
+        let step = graph.step(id).context("missing rework source step")?;
+        let options = restore_task_options(metadata);
+        if id == "tests" {
+            let automatic = options.resolved_step_automation(step) == StepAutomationMode::Automatic;
+            handle_failed_tests_step(step, graph, store, metadata, automatic)?;
+        } else {
+            let output = HarnessOutput::Json(store.read_artifact(id)?);
+            handle_completed_step(step, graph, store, metadata, &output, &options, &mut 0)?;
+        }
+        return Ok(());
+    };
+    reset_rework_descendants(store, metadata, graph, &implement, trigger)
 }
 
 fn automatic_review_rework_budget_available(
@@ -7865,6 +7960,7 @@ fn handle_post_conflict_failed_tests(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     run_options: &TaskOptions,
+    cwd: &Utf8Path,
     tests_step_id: &str,
     tests: &RunTestsResult,
 ) -> Result<StepDisposition> {
@@ -7872,6 +7968,16 @@ fn handle_post_conflict_failed_tests(
         .step(tests_step_id)
         .ok_or_else(|| anyhow!("git tests_step '{tests_step_id}' is missing"))?;
     let tests_value = serde_json::to_value(tests)?;
+    // Resume restores this baseline once Tests becomes the latest read-only execution.
+    refresh_final_patch_from_worktree(store, cwd)?;
+    // Git owns the command run. Publish its failure in a fresh Tests attempt
+    // so the earlier output and elapsed interval remain intact.
+    metadata.step_mut(tests_step_id)?.reset_for_retry();
+    mark_step_running(store, metadata, tests_step, cwd, None)?;
+    metadata
+        .step_mut(tests_step_id)?
+        .retry_state
+        .post_conflict_tests = true;
     complete_step(
         store,
         metadata,
@@ -8625,7 +8731,7 @@ pub(crate) fn actionable_blocked_task_recovery(
     if blocked_before_step_progress(store, metadata) {
         return Some(ActionableBlockedTaskRecovery::PreExecution);
     }
-    let graph = metadata.graph.as_ref()?;
+    let graph = &metadata.runtime_graph()?;
     if let Some(step_id) = stale_head_replay_recovery_step(metadata, graph) {
         return Some(ActionableBlockedTaskRecovery::StaleHeadReplay { step_id });
     }
@@ -8870,6 +8976,15 @@ fn complete_step(
     output: &HarnessOutput,
 ) -> Result<()> {
     write_completed_artifact(store, metadata, step, output)?;
+    if metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+        let pending = match step.id.as_str() {
+            "tests" => output.as_json()?["passed"] == false,
+            "review" => parse_review_artifact(step, output.as_json()?.clone())?
+                .is_blocking(review_minimum(metadata)),
+            _ => false,
+        };
+        metadata.step_mut(&step.id)?.retry_state.pending_rework = pending;
+    }
     store.write_runtime_metadata_preserving_user_fields(metadata)
 }
 
@@ -10426,7 +10541,7 @@ fn validate_commit_message(message: &CommitMessage) -> Result<()> {
 
 fn require_saved_step(metadata: &TaskMetadata, step_id: &str) -> Result<()> {
     if metadata
-        .graph
+        .runtime_graph()
         .as_ref()
         .and_then(|graph| graph.step(step_id))
         .is_none()
@@ -10461,6 +10576,8 @@ pub(crate) fn answer_user_step_if_current(
     let store = ArtifactStore::find_from(base, task_id)?;
     let _lock = store.acquire_execution_lock()?;
     let mut metadata = store.read_metadata()?;
+    let action = metadata.action_id(step_id)?;
+    let step_id = action.as_str();
     if expected_question.is_some()
         && metadata
             .step(step_id)
@@ -10478,8 +10595,7 @@ pub(crate) fn answer_user_step_if_current(
         );
     }
     let graph = metadata
-        .graph
-        .clone()
+        .runtime_graph()
         .ok_or_else(|| anyhow!("task metadata does not contain a workflow graph snapshot"))?;
     let step = graph
         .step(step_id)
@@ -10688,6 +10804,8 @@ pub(crate) fn accept_checkpoint(
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, _graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
+    let action = metadata.action_id(step_id)?;
+    let step_id = action.as_str();
     source.validate(&metadata, step_id, true)?;
     match approval {
         WaitingCheckpointStep::Plan { step }
@@ -10884,7 +11002,13 @@ pub(crate) fn submit_review_rework(
             submission.effort,
         )?),
     )?;
-    reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
+    reset_rework_descendants(
+        &store,
+        &mut metadata,
+        &graph,
+        &implement_step,
+        crate::artifacts::ReworkTrigger::Review,
+    )?;
     store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
     Ok(TaskOutcome::from_store(&store, &metadata))
 }
@@ -10897,6 +11021,18 @@ fn retry_generic_checkpoint(
 ) -> Result<()> {
     if !feedback.is_empty() {
         store.append_step_retry_feedback(step_id, feedback)?;
+    }
+    if metadata.workflow_id == "plan_implement_review"
+        && step_id == metadata.active_implementation()
+    {
+        let graph = metadata.runtime_graph().context("missing workflow graph")?;
+        return reset_rework_descendants(
+            store,
+            metadata,
+            &graph,
+            step_id,
+            crate::artifacts::ReworkTrigger::Checkpoint,
+        );
     }
     metadata.update_step(step_id, |step_meta| {
         step_meta.reset_for_retry();
@@ -10926,6 +11062,8 @@ pub(crate) fn reject_checkpoint(
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
     let (store, mut metadata, graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
+    let action = metadata.action_id(step_id)?;
+    let step_id = action.as_str();
     source.validate(&metadata, step_id, false)?;
     match approval {
         WaitingCheckpointStep::Plan { step } => {
@@ -10962,7 +11100,13 @@ pub(crate) fn reject_checkpoint(
                     None,
                 )?),
             )?;
-            reset_rework_descendants(&store, &mut metadata, &graph, &implement_step)?;
+            reset_rework_descendants(
+                &store,
+                &mut metadata,
+                &graph,
+                &implement_step,
+                crate::artifacts::ReworkTrigger::Review,
+            )?;
         }
         WaitingCheckpointStep::Tests { step, .. } => {
             let outcome = prepare_task_test_rework(
@@ -11040,6 +11184,8 @@ fn mark_checkpoint_dismissed(
 ) -> Result<(ArtifactStore, TaskMetadata)> {
     let (store, mut metadata, _graph, approval, state) =
         load_waiting_approval_step(base, task_id, step_id)?;
+    let action = metadata.action_id(step_id)?;
+    let step_id = action.as_str();
     source.validate(&metadata, step_id, false)?;
     if state == ApprovalStepState::Blocked {
         store.remove_question(step_id)?;
@@ -11162,6 +11308,8 @@ fn load_waiting_approval_step(
     ApprovalStepState,
 )> {
     let (store, metadata, graph, step, state) = load_approval_step(base, task_id, step_id)?;
+    let action = metadata.action_id(step_id)?;
+    let step_id = action.as_str();
     if state == ApprovalStepState::Blocked {
         let approval = blocked_checkpoint_step(&store, &metadata, &graph, &step)?
             .or_else(|| {
@@ -11422,6 +11570,8 @@ fn load_approval_step(
 )> {
     let store = ArtifactStore::find_from(base, task_id)?;
     let metadata = store.read_metadata()?;
+    let action = metadata.action_id(step_id)?;
+    let step_id = action.as_str();
     let state = match metadata.status {
         TaskStatus::WaitingForUser => ApprovalStepState::WaitingForUser,
         TaskStatus::Blocked => ApprovalStepState::Blocked,
@@ -11430,8 +11580,7 @@ fn load_approval_step(
         ),
     };
     let graph = metadata
-        .graph
-        .clone()
+        .runtime_graph()
         .ok_or_else(|| anyhow!("task metadata does not contain a workflow graph snapshot"))?;
     let step = graph
         .step(step_id)
@@ -12061,7 +12210,15 @@ fn render_lifecycle_prompt(
                 .with("tests_result", tests),
         )?;
     }
-    if let Some(feedback) = store.latest_step_retry_feedback(&step.id)? {
+    let checkpoint = task_metadata
+        .step(&step.id)
+        .and_then(|s| s.retry_state.rework)
+        .filter(|origin| origin.trigger == crate::artifacts::ReworkTrigger::Checkpoint);
+    let feedback = match checkpoint {
+        Some(origin) => store.checkpoint_retry_feedback(origin.execution)?,
+        None => store.latest_step_retry_feedback(&step.id)?,
+    };
+    if let Some(feedback) = feedback {
         let (format, previous) = match step.artifact_format {
             StepArtifactFormat::Json => ("JSON", serde_json::to_string_pretty(&feedback.artifact)?),
             StepArtifactFormat::Markdown => (
@@ -12251,7 +12408,7 @@ fn catalog_step_prompt(
             "\n## {}\n{}\n",
             required_step.id, rendered
         );
-        match required_step.id.as_str() {
+        match crate::artifacts::configuration_id(&required_step.id) {
             "plan" => values.insert("plan", rendered),
             "implement" => {
                 if let Ok(value) = store.read_artifact(required_id)
@@ -18766,9 +18923,9 @@ mod tests {
                     "plan",
                     "plan_difficulty",
                     "implement",
-                    "implement",
+                    "rework-1",
                     "review",
-                    "implement",
+                    "rework-2",
                     "review",
                     "git"
                 ]
@@ -18779,7 +18936,34 @@ mod tests {
             } else {
                 HarnessRole::ImplementLow
             };
-            let calls = store.read_harness_invocations("implement").unwrap();
+            let metadata = store.read_metadata().unwrap();
+            let calls: Vec<_> = ["implement", "rework-1", "rework-2"]
+                .into_iter()
+                .flat_map(|id| {
+                    assert_eq!(metadata.step(id).unwrap().attempts, 1);
+                    store.read_harness_invocations(id).unwrap()
+                })
+                .collect();
+            assert_eq!(
+                metadata
+                    .step("rework-1")
+                    .unwrap()
+                    .retry_state
+                    .rework
+                    .unwrap()
+                    .trigger,
+                crate::artifacts::ReworkTrigger::Tests
+            );
+            assert_eq!(
+                metadata
+                    .step("rework-2")
+                    .unwrap()
+                    .retry_state
+                    .rework
+                    .unwrap()
+                    .trigger,
+                crate::artifacts::ReworkTrigger::Review
+            );
             assert_eq!(calls.len(), 3);
             for (call, effort) in calls.iter().zip(efforts) {
                 assert_eq!(call.role, Some(implement));
@@ -18793,7 +18977,11 @@ mod tests {
             for call in store.read_harness_invocations("review").unwrap() {
                 assert_eq!(call.role, Some(review));
             }
-            for call in fake.requests().iter().filter(|c| c.step_id == "implement") {
+            for call in fake
+                .requests()
+                .iter()
+                .filter(|c| crate::artifacts::configuration_id(&c.step_id) == "implement")
+            {
                 assert_eq!(
                     call.options.approval_policy,
                     Some(crate::harness_adapters::ApprovalPolicy::Auto)
@@ -28508,7 +28696,7 @@ exit 1
                 "plan",
                 "plan_difficulty",
                 "implement",
-                "implement",
+                "rework-1",
                 "review",
                 "git"
             ]
@@ -28521,7 +28709,7 @@ exit 1
         assert_eq!(reworks[0].tests["passed"], false);
         let stdout = reworks[0].tests["commands"][0]["stdout"].as_str().unwrap();
         assert!(stdout.contains(UNFORMATTED_RUST.trim_end()), "{stdout}");
-        let patch = fs::read_to_string(store.patch_path("implement")).unwrap();
+        let patch = fs::read_to_string(store.patch_path("rework-1")).unwrap();
         let expected = "+pub fn answer() -> u8 {\n+    42\n+}";
         assert!(patch.contains(expected), "{patch}");
         assert_eq!(store.read_artifact("tests").unwrap()["passed"], true);
@@ -29838,11 +30026,14 @@ exit 1
             ),
             (
                 "implement".into(),
+                vec![scripted_action(move |request| {
+                    fs::write(request.cwd.join("submitted.txt"), "reviewed\n")?;
+                    implemented()
+                })],
+            ),
+            (
+                "rework-1".into(),
                 vec![
-                    scripted_action(move |request| {
-                        fs::write(request.cwd.join("submitted.txt"), "reviewed\n")?;
-                        implemented()
-                    }),
                     scripted_action(|request| {
                         assert_eq!(
                             fs::read_to_string(request.cwd.join("upstream.txt"))?,
@@ -29922,6 +30113,12 @@ exit 1
         let queue = QueueExecutor::new(target.clone(), HarnessAdapterMap::new());
         let failed = queue.drain().await?;
         assert_eq!(failed.reworked_task_ids, [run.task_id]);
+        let items = QueueStore::new(target.clone()).list_items()?;
+        assert!(items.iter().any(|item| {
+            item.error
+                .as_deref()
+                .is_some_and(|message| message.ends_with("queued for rework from step 'rework-1'"))
+        }));
         assert!(repo.is_clean()?);
         assert_eq!(repo.head_sha()?, initial_head);
         advance_target(&target, "upstream.txt", "advanced\n", "Advance target")?;
@@ -32187,6 +32384,11 @@ exit 1
     async fn accepted_manual_git_conflict_resolution_queues_tests_when_post_tests_fail() {
         let fixture = start_manual_git_conflict_checkpoint(true).await;
         let task_id = fixture.waiting.task_id;
+        let store = ArtifactStore::open(&fixture.target, task_id).unwrap();
+        let before = store.read_metadata().unwrap();
+        let first = before.step("tests").unwrap();
+        let first_path = store.artifact_path("tests");
+        let original = fs::read(&first_path).unwrap();
 
         accept_plan_approval(&fixture.target, task_id, "git").unwrap();
         let waiting = fixture
@@ -32205,11 +32407,34 @@ exit 1
             fixture.fake.calls(),
             ["plan", "implement", "review", "git_conflict_resolution"]
         );
-        let store = ArtifactStore::open(&fixture.target, task_id).unwrap();
         let post_conflict_tests: RunTestsResult =
             read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
         assert!(!post_conflict_tests.passed);
         let metadata = store.read_metadata().unwrap();
+        let tests = metadata.step("tests").unwrap();
+        assert_eq!(tests.attempts, first.attempts + 1);
+        assert_eq!(fs::read(first_path).unwrap(), original);
+        assert_ne!(tests.artifact, first.artifact);
+        assert!(
+            fs::read_to_string(store.final_patch_path())
+                .unwrap()
+                .contains("+resolved manually")
+        );
+        assert_eq!(
+            tests.accumulated_elapsed_ms,
+            first.total_elapsed_ms(OffsetDateTime::now_utc())
+        );
+        assert_eq!(
+            crate::task_tests::test_rework_trigger(&metadata, "implement"),
+            crate::artifacts::ReworkTrigger::GitTests
+        );
+        let mut retry = before.clone();
+        retry.step_mut("tests").unwrap().reset_for_retry();
+        retry.record_step_execution_start("tests", tests.attempts, OffsetDateTime::now_utc());
+        assert_eq!(
+            crate::task_tests::test_rework_trigger(&retry, "implement"),
+            crate::artifacts::ReworkTrigger::Tests
+        );
         assert_eq!(
             metadata.step("tests").unwrap().status,
             StepStatus::WaitingForUser
@@ -33705,6 +33930,234 @@ exit 1
         assert!(!prompt.contains("blocked fixture issue"));
     }
 
+    #[test]
+    fn numbered_rework_recovers_before_history_and_respects_acceptance() -> Result<()> {
+        for (source, value) in [
+            (
+                "tests",
+                json!({"passed":false,"summary":"failed","commands":[]}),
+            ),
+            (
+                "review",
+                json!({"blockers":[{"impact":"high","issue":"fix"}]}),
+            ),
+        ] {
+            let (_temp, target) = temp_git_repo();
+            let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::default()));
+            let task = runner.prepare_start_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+            )?;
+            let store = ArtifactStore::open(&target, task.task_id)?;
+            let mut metadata = store.read_metadata()?;
+            let output = HarnessOutput::Json(value);
+            let budget = if source == "tests" { 3 } else { 1 };
+            for attempt in 1..=budget + 1 {
+                let active = metadata.active_implementation().to_owned();
+                let graph = metadata.runtime_graph().unwrap();
+                metadata.step_mut(&active)?.status = StepStatus::Completed;
+                metadata.step_mut(&active)?.attempts = 1;
+                metadata.record_step_execution_start(&active, 1, OffsetDateTime::now_utc());
+                metadata.set_status(TaskStatus::Stopped);
+                let step = graph.step(source).unwrap();
+                mark_step_running(&store, &mut metadata, step, &target, None)?;
+                complete_step(&store, &mut metadata, step, &output)?;
+                // Interrupt before the runner decides between rework and approval.
+                let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
+                let expected = format!("rework-{}", attempt.min(budget));
+                assert_eq!(saved.active_implementation(), expected);
+                metadata = saved;
+            }
+            assert_eq!(metadata.status, TaskStatus::WaitingForUser);
+            if source == "tests" {
+                assert_eq!(store.automatic_test_reworks_with_sequence()?.len(), budget);
+                accept_plan_approval(&target, task.task_id, source)?;
+            } else {
+                assert_eq!(store.review_reworks_for_step("implement")?.len(), 1);
+                override_blocking_review_approval(&target, task.task_id, source)?;
+            }
+            let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
+            assert_eq!(saved.active_implementation(), format!("rework-{budget}"));
+            assert_eq!(saved.step(source).unwrap().status, StepStatus::Completed);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn numbered_rework_recovers_automatic_send_backs_and_pending_failure() -> Result<()> {
+        use crate::artifacts::ReworkTrigger;
+
+        let (_temp, target) = temp_git_repo();
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::default()));
+        let task = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+        )?;
+        let store = ArtifactStore::open(&target, task.task_id)?;
+        let mut metadata = store.read_metadata()?;
+        let frozen = metadata.graph.clone();
+        for (source, trigger, next) in [
+            ("tests", ReworkTrigger::Tests, "rework-1"),
+            ("review", ReworkTrigger::Review, "rework-2"),
+        ] {
+            let active = metadata.active_implementation().to_owned();
+            for id in [active.as_str(), source] {
+                metadata.step_mut(id)?.status = StepStatus::Completed;
+                metadata.step_mut(id)?.attempts = 1;
+                metadata.record_step_execution_start(id, 1, OffsetDateTime::now_utc());
+            }
+            metadata.set_status(TaskStatus::Stopped);
+            store.replace_metadata(&metadata)?;
+            let sequence = metadata.latest_step_execution(source).unwrap().sequence;
+            // Leave only the append-only request, as if the reset write was interrupted.
+            if source == "tests" {
+                store.append_test_rework_from_value(
+                    source,
+                    &active,
+                    "",
+                    true,
+                    json!({"passed":false,"summary":"failed","commands":[]}),
+                )?;
+            } else {
+                store.record_review_rework(
+                    source,
+                    &active,
+                    "fix",
+                    true,
+                    json!({"blockers":[{"impact":"high","issue":"fix"}]}),
+                    None,
+                    None,
+                )?;
+                let error = runner
+                    .retry_step(&target, task.task_id, &active)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("historical rework step"));
+            }
+            for _ in 0..2 {
+                let (_, saved, graph, _) = runner.load_existing_workflow(&target, task.task_id)?;
+                assert_eq!(saved.graph, frozen);
+                assert_eq!(saved.active_implementation(), next);
+                assert!(graph.step(next).is_some());
+                assert_eq!(saved.step(source).unwrap().status, StepStatus::Pending);
+                let origin = saved.step(next).unwrap().retry_state.rework.unwrap();
+                assert_eq!((origin.trigger, origin.execution), (trigger, sequence));
+                metadata = saved;
+            }
+        }
+        assert_eq!(store.automatic_test_reworks_with_sequence()?.len(), 1);
+        assert_eq!(store.review_reworks_for_step("implement")?.len(), 1);
+
+        let graph = metadata.runtime_graph().unwrap();
+        let step = graph.step("rework-2").unwrap();
+        mark_step_running(&store, &mut metadata, step, &target, None)?;
+        queue_failure_checkpoint(&store, &mut metadata, step, "failed")?;
+        // Simulate losing the status write after the question pointer was saved.
+        metadata.step_mut(&step.id)?.status = StepStatus::Running;
+        metadata.set_status(TaskStatus::Stopped);
+        store.replace_metadata(&metadata)?;
+        let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
+        assert_eq!(saved.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            saved.step(&step.id).unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn numbered_rework_checkpoint_rejection_preserves_previous_rounds() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            (
+                "implement".into(),
+                vec![
+                    implementation_edit("README.md", "legacy attempt"),
+                    implementation_edit("README.md", "one"),
+                ],
+            ),
+            (
+                "rework-1".into(),
+                vec![implementation_edit("README.md", "two")],
+            ),
+            (
+                "rework-2".into(),
+                vec![implementation_edit("README.md", "three")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default(),
+            )
+            .await?;
+        let id = task.task_id;
+        accept_plan_approval(&target, id, "plan")?;
+        runner.resume(&target, id).await?;
+        let store = ArtifactStore::open(&target, id)?;
+        store.append_step_retry_feedback("implement", "obsolete feedback")?;
+        runner.retry_step(&target, id, "implement").await?;
+        let initial = store.read_metadata()?;
+        assert_eq!(initial.active_implementation(), "implement");
+        reject_plan_approval(&target, id, "implement", "")?;
+        let first = store.read_metadata()?;
+        assert_eq!(first.active_implementation(), "rework-1");
+        assert_eq!(first.step("rework-1").unwrap().attempts, 0);
+        runner.resume(&target, id).await?;
+        assert!(
+            !fake
+                .requests()
+                .last()
+                .unwrap()
+                .prompt
+                .contains("obsolete feedback")
+        );
+        dismiss_plan_approval(&target, id, "rework-1")?;
+        let dismissed = store.read_metadata()?;
+        assert!(dismissed.step("rework-1").unwrap().error.is_some());
+        reject_plan_approval(&target, id, "rework-1", "fix the second version")?;
+        let saved = store.read_metadata()?;
+        let previous = saved.step("rework-1").unwrap();
+        assert_eq!(previous.status, StepStatus::Completed);
+        assert!(previous.error.is_none());
+        assert_eq!(saved.graph, initial.graph);
+        assert_eq!(saved.active_implementation(), "rework-2");
+        assert!(runner.retry_step(&target, id, "rework-1").await.is_err());
+        assert!(answer_user_step(&target, id, "rework-1", json!("stale")).is_err());
+        runner.resume(&target, id).await?;
+        let latest = store.read_metadata()?;
+        assert_eq!(
+            latest.step("rework-2").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        assert_eq!(
+            latest.step("implement").unwrap().usage,
+            initial.step("implement").unwrap().usage
+        );
+        for (step, attempts) in [("implement", 2), ("rework-1", 1), ("rework-2", 1)] {
+            assert_eq!(latest.step(step).unwrap().attempts, attempts);
+            assert!(store.patch_path(step).is_file());
+        }
+        assert!(
+            fake.requests()
+                .last()
+                .unwrap()
+                .prompt
+                .contains("fix the second version")
+        );
+        Ok(())
+    }
+
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn review_rework_waits_for_implement_approval_before_tests_and_fresh_review() -> Result<()>
@@ -33774,23 +34227,23 @@ exit 1
             "review"
         )?);
         runner.resume(&target, id).await?;
-        let question = read_queued_user_question(&store, "implement")?;
+        let question = read_queued_user_question(&store, "rework-1")?;
         assert_eq!(question.options[0].label, "Auto");
         assert!(question.options.iter().any(|o| o.label == "low"));
         answer_user_step(&target, id, "implement", json!({"answer":"low"}))?;
         runner.resume(&target, id).await?;
-        let question = read_queued_user_question(&store, "implement")?;
+        let question = read_queued_user_question(&store, "rework-1")?;
         assert_eq!(question.options[0].label, "Auto");
         assert!(!question.options.iter().any(|o| o.label == "low"));
-        answer_user_step(&target, id, "implement", json!({"answer":"Auto"}))?;
+        answer_user_step(&target, id, "rework-1", json!({"answer":"Auto"}))?;
         assert_eq!(
-            store.step_user_answers("implement")?.last().unwrap().kind,
+            store.step_user_answers("rework-1")?.last().unwrap().kind,
             StepUserAnswerKind::ReviewEffort
         );
         runner.resume(&target, id).await?;
         let pending = store.read_metadata()?;
         assert_eq!(
-            pending.step("implement").unwrap().status,
+            pending.step("rework-1").unwrap().status,
             StepStatus::WaitingForUser
         );
         for step in ["tests", "review"] {
@@ -33798,7 +34251,7 @@ exit 1
         }
         let calls = fake.requests();
         let edit = calls.last().unwrap();
-        for call in calls.iter().filter(|call| call.step_id == "implement") {
+        for call in calls.iter().filter(|call| call.step_id == "rework-1") {
             assert_eq!(
                 call.options.approval_policy,
                 Some(ApprovalPolicy::ProviderAuto)
@@ -33807,7 +34260,7 @@ exit 1
         }
         assert_eq!(edit.options.effort.as_deref(), Some("medium"));
         assert_eq!(edit.harness_role, Some(HarnessRole::ImplementMedium));
-        let repair = pending.latest_step_execution("implement").unwrap();
+        let repair = pending.latest_step_execution("rework-1").unwrap();
         let request = repair.requests.last().unwrap();
         assert_eq!(request.selection.role, edit.harness_role);
         assert_eq!(request.selection.effort, edit.options.effort);
@@ -33817,14 +34270,14 @@ exit 1
         assert!(edit.prompt.contains("[HIGH] selected issue\noperator note"));
         assert!(edit.prompt.contains("Limit edits to the supplied feedback"));
         assert!(!edit.prompt.contains("skipped issue"));
-        accept_plan_approval(&target, id, "implement")?;
+        accept_plan_approval(&target, id, "rework-1")?;
         runner.resume(&target, id).await?;
         let after = store.read_metadata()?;
         let rerun: Vec<_> = after.step_executions[before.step_executions.len()..]
             .iter()
             .map(|e| e.step_id.as_str())
             .collect();
-        assert_eq!(rerun, ["implement", "tests", "review"]);
+        assert_eq!(rerun, ["rework-1", "tests", "review"]);
         assert_eq!(store.read_artifact("review")?, json!({"blockers":[]}));
         Ok(())
     }

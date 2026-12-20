@@ -19,6 +19,7 @@ use crate::launch_manifest::{resume_tui_launch_manifest, write_tui_launch_manife
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::ProjectCommandEnvironment;
 use crate::task_options::restore_task_options;
+use crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
 use crate::workflows::types::{
     RunTestsResult, Step, StepKind, TestCommandResult, ToolSpec, WorkflowGraph,
 };
@@ -367,8 +368,7 @@ pub(crate) fn prepare_queue_test_rework(
         bail!("queue-test rework is only supported for workflow tasks");
     }
     let graph = metadata
-        .graph
-        .clone()
+        .runtime_graph()
         .ok_or_else(|| anyhow::anyhow!("workflow task metadata is missing its graph"))?;
     let tests_step = queue_rework_tests_step(&graph)?;
     let prepared = PreparedTestRework {
@@ -403,7 +403,11 @@ pub(crate) fn prepare_queue_test_rework(
     )?;
     Ok(QueueTestRework {
         tests_step: prepared.tests_step,
-        implement_step: prepared.implement_step,
+        implement_step: if metadata.workflow_id == PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            metadata.active_implementation().to_owned()
+        } else {
+            prepared.implement_step
+        },
     })
 }
 
@@ -459,6 +463,14 @@ pub(crate) fn validate_delivery_rework(
         || implement.status != StepStatus::Pending
     {
         return Ok(());
+    }
+    if implement
+        .retry_state
+        .rework
+        .is_some_and(|r| r.trigger == crate::artifacts::ReworkTrigger::DeliveryTests)
+        && implement.attempts == 0
+    {
+        anyhow::bail!("missing delivery rework execution for step {}", step.id);
     }
     let Some(previous) = metadata.latest_step_execution(&step.id) else {
         return Ok(());
@@ -555,7 +567,27 @@ fn apply_test_rework(
         automatic,
         tests,
     )?;
-    reset_rework_descendants(store, metadata, graph, &prepared.implement_step)
+    let trigger = test_rework_trigger(metadata, &prepared.implement_step);
+    reset_rework_descendants(store, metadata, graph, &prepared.implement_step, trigger)
+}
+
+pub(crate) fn test_rework_trigger(
+    metadata: &TaskMetadata,
+    implement_step: &str,
+) -> crate::artifacts::ReworkTrigger {
+    if metadata
+        .step(implement_step)
+        .is_some_and(|s| s.retry_state.delivery_rework_execution.is_some())
+    {
+        crate::artifacts::ReworkTrigger::DeliveryTests
+    } else if metadata
+        .step("tests")
+        .is_some_and(|s| s.retry_state.post_conflict_tests)
+    {
+        crate::artifacts::ReworkTrigger::GitTests
+    } else {
+        crate::artifacts::ReworkTrigger::Tests
+    }
 }
 
 fn test_rework_implement_step(graph: &WorkflowGraph, tests_step: &Step) -> Result<String> {

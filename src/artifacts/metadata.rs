@@ -340,6 +340,14 @@ pub(crate) struct ConflictReview {
 #[serde(deny_unknown_fields)]
 pub struct StepRetryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework: Option<ReworkOrigin>,
+    /// The failed Tests or blocking Review result still needs a send-back or checkpoint.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) pending_rework: bool,
+    /// The current Tests result was produced by Git after conflict resolution.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub(crate) post_conflict_tests: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) conflict_review: Option<ConflictReview>,
     /// Tests execution holding the submitted patch until implementation preflight succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +553,61 @@ pub struct StepTaskMetadata {
     pub completed_at: Option<OffsetDateTime>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReworkOrigin {
+    pub trigger: ReworkTrigger,
+    pub execution: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReworkTrigger {
+    Tests,
+    Review,
+    Checkpoint,
+    DeliveryTests,
+    GitTests,
+}
+
+pub(crate) fn rework_number(id: &str) -> Option<u32> {
+    id.strip_prefix("rework-")?.parse().ok()
+}
+
+pub fn configuration_id(id: &str) -> &str {
+    if rework_number(id).is_some() {
+        "implement"
+    } else {
+        id
+    }
+}
+
+impl TaskMetadata {
+    pub fn active_implementation(&self) -> &str {
+        self.steps
+            .iter()
+            .rev()
+            .find(|s| s.retry_state.rework.is_some())
+            .map_or("implement", |s| &s.id)
+    }
+
+    pub fn runtime_graph(&self) -> Option<WorkflowGraph> {
+        let mut graph = self.graph.clone()?;
+        graph.bind_implementation(self.active_implementation());
+        Some(graph)
+    }
+
+    pub fn action_id(&self, id: &str) -> Result<String> {
+        let active = self.active_implementation();
+        if id == "implement" {
+            return Ok(active.to_owned());
+        }
+        anyhow::ensure!(
+            id == active || self.step(id).is_none_or(|s| s.retry_state.rework.is_none()),
+            "historical rework step '{id}'"
+        );
+        Ok(id.to_owned())
+    }
+}
+
 impl StepTaskMetadata {
     pub fn pending(step: &Step) -> Self {
         Self {
@@ -583,6 +646,8 @@ impl StepTaskMetadata {
 
     pub fn reset_for_resume(&mut self) {
         self.roll_latest_attempt_elapsed(OffsetDateTime::now_utc());
+        self.retry_state.pending_rework = false;
+        self.retry_state.post_conflict_tests = false;
         self.status = StepStatus::Pending;
         self.error = None;
         self.artifact = None;
@@ -611,6 +676,7 @@ impl StepTaskMetadata {
     }
 
     pub fn mark_waiting_for_user(&mut self) {
+        self.retry_state.pending_rework = false;
         self.status = StepStatus::WaitingForUser;
         self.error = None;
     }
@@ -620,6 +686,7 @@ impl StepTaskMetadata {
     }
 
     pub fn mark_completed(&mut self, artifact: String) {
+        self.retry_state.pending_rework = false;
         self.retry_state.implementation_retry_execution = None;
         self.artifact = Some(artifact);
         self.pending_question = None;

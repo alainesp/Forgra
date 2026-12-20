@@ -25,7 +25,11 @@ impl ReviewEffortContext {
         let role = selected_role(step, opts, meta);
         let (harness, options) = resolved_step_harness_options(step, role, opts, config, catalog);
         let harness = harness.real_kind();
-        let executions = meta.step_executions.iter().filter(|e| e.step_id == step.id);
+        let implementation = crate::artifacts::configuration_id(&step.id);
+        let executions = meta
+            .step_executions
+            .iter()
+            .filter(|e| crate::artifacts::configuration_id(&e.step_id) == implementation);
         let first_repair = executions.clone().find_map(|e| e.review_effort.as_deref());
         let original = executions
             .clone()
@@ -35,7 +39,9 @@ impl ReviewEffortContext {
                 if first_repair.is_some() {
                     return None;
                 }
-                meta.step(&step.id)?.latest_harness_invocation.as_ref()
+                meta.step(implementation)?
+                    .latest_harness_invocation
+                    .as_ref()
             })
             .filter(|i| {
                 i.harness.real_kind() == harness && (role == step.harness_role || i.role == role)
@@ -384,7 +390,11 @@ impl ReviewEffortContext {
                 .step_executions
                 .iter()
                 .rev()
-                .filter(|e| e.step_id == record.implement_step && completed_repair(e))
+                .filter(|e| {
+                    crate::artifacts::configuration_id(&e.step_id)
+                        == crate::artifacts::configuration_id(&record.implement_step)
+                        && completed_repair(e)
+                })
                 .filter_map(|e| e.review_effort.as_deref())
                 .find(|d| d.review_step == record.review_step && d.index < record.index)
                 .cloned();

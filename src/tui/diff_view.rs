@@ -396,6 +396,17 @@ impl TuiApp {
                 }
             }
             GitDiffContent::Diff(document) => {
+                if let GitDiffTarget::Saved(saved) = &diff.target
+                    && let Some(n) = saved.step.strip_prefix("rework-")
+                    && area.height > 1
+                {
+                    frame.render_widget(
+                        Paragraph::new(format!("Rework #{n} · cumulative snapshot")),
+                        Rect { height: 1, ..area },
+                    );
+                    area.y += 1;
+                    area.height -= 1;
+                }
                 let height = document.note_height(area.width).min(area.height);
                 if height > 0 {
                     frame.render_widget(
@@ -996,6 +1007,23 @@ impl TuiApp {
         if changed_files.is_empty() {
             bail!("implementation result does not list changed files");
         }
+        let sequence = run
+            .metadata
+            .latest_step_execution(&step)
+            .map(|e| e.sequence);
+        if implementation.retry_state.rework.is_some() {
+            let sequence = sequence.context("missing repair execution")?;
+            let targets = changed_files.into_iter().map(|path| {
+                GitDiffTarget::Saved(Box::new(SavedDiff {
+                    task: task_id,
+                    step: step.clone(),
+                    sequence,
+                    path,
+                    live: None,
+                }))
+            });
+            return Ok(self.open_checkpoint_diff_targets(targets));
+        }
         let worktree = implementation
             .worktree
             .clone()
@@ -1008,38 +1036,31 @@ impl TuiApp {
         if !worktree.exists() {
             bail!("task worktree for step '{step}' is unavailable: {worktree}");
         }
-        let sequence = run
-            .metadata
-            .latest_step_execution(&step)
-            .map(|e| e.sequence);
-        let targets = changed_files
-            .iter()
-            .map(|path| AgentWorktreeDiffTarget {
+        let attempts = implementation.attempts;
+        let pending_question = pending_question.to_owned();
+        let targets = changed_files.into_iter().map(|path| {
+            GitDiffTarget::AgentWorktree(Box::new(AgentWorktreeDiffTarget {
                 task_id,
                 sequence,
                 step_id: step.clone(),
-                execution: implementation.attempts,
+                execution: attempts,
                 question_step: question_step_id.to_owned(),
                 pending_question: pending_question.to_owned(),
                 worktree_path: worktree.clone(),
-                path: path.clone(),
+                path,
                 old_path: None,
-            })
-            .collect::<Vec<_>>();
-        self.open_agent_worktree_diff_tab_targets(targets)
+            }))
+        });
+        Ok(self.open_checkpoint_diff_targets(targets))
     }
 
-    fn open_agent_worktree_diff_tab_targets(
+    fn open_checkpoint_diff_targets(
         &mut self,
-        targets: Vec<AgentWorktreeDiffTarget>,
-    ) -> Result<usize> {
-        if targets.is_empty() {
-            return Ok(0);
-        }
+        targets: impl ExactSizeIterator<Item = GitDiffTarget>,
+    ) -> usize {
         let opened = targets.len();
         let mut first_tab_id = None;
         for target in targets {
-            let target = GitDiffTarget::AgentWorktree(Box::new(target));
             let tab_id = self.open_implement_diff(target);
             first_tab_id.get_or_insert(tab_id);
         }
@@ -1048,7 +1069,7 @@ impl TuiApp {
             self.activate_tab_by_id(tab_id);
             self.focus_pane = FocusPane::Main;
         }
-        Ok(opened)
+        opened
     }
 
     pub(super) fn open_implement_diff(&mut self, target: GitDiffTarget) -> u64 {

@@ -5146,6 +5146,99 @@ fn implement_row_preview_wrapping_and_return() {
 }
 
 #[test]
+fn numbered_rework_keeps_conflict_resolution_in_its_own_artifact_folder() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);
+    metadata.record_step_execution_start("rework-1", 1, now);
+    metadata.record_artifact_execution_start(
+        "rework-1_conflict_resolution",
+        1,
+        Some(HarnessRole::ConflictResolution),
+        Some("rework-1-conflict-resolution".into()),
+        Vec::new(),
+        now,
+    );
+    metadata.record_step_execution_start("rework-1", 2, now);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    for execution in &metadata.step_executions {
+        let dir = store.root().join(&execution.execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prompt.md"), "prompt").unwrap();
+    }
+    let run = RecentTask {
+        metadata,
+        task_dir: store.root().to_owned(),
+    };
+    assert_eq!(
+        task_output_folder_labels(&task_output_entries(&run, &BTreeSet::new())),
+        [
+            "Execution history",
+            "Rework #1 · attempt 1",
+            "02-rework-1-conflict-resolution",
+            "Rework #1 · attempt 2",
+        ]
+    );
+}
+
+#[test]
+fn numbered_rework_checkpoint_diff_pins_saved_patch_without_render_io() {
+    let (_temp, root) = temp_git_root();
+    let step = "rework-2";
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        step,
+        "Approve?",
+        UserQuestionPresentation::Checkpoint { step: step.into() },
+        OffsetDateTime::now_utc(),
+    );
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    write_json(
+        step_artifact_path(&run, step),
+        &json!({
+            "summary": "Repaired",
+            "validation_summary": "checked",
+            "changed_files": ["tracked.txt"],
+            "file_line_stats": null,
+            "patch_artifact": null
+        }),
+    )
+    .unwrap();
+    let worktree = crate::git::GitRepo::require(&root)
+        .unwrap()
+        .create_worktree(run.metadata.id, step)
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let repair = metadata.step_mut(step).unwrap();
+    repair.worktree = Some(worktree.clone());
+    repair.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+        trigger: crate::artifacts::ReworkTrigger::Review,
+        execution: 1,
+    });
+    store.replace_metadata(&metadata).unwrap();
+    fs::write(worktree.join("tracked.txt"), "saved-repair\n").unwrap();
+    let patch = crate::git::GitRepo::diff_binary(&worktree).unwrap();
+    store.write_patch_artifacts(step, &patch).unwrap();
+    fs::write(worktree.join("tracked.txt"), "later-edit\n").unwrap();
+    let mut app = test_app(root);
+    assert_eq!(
+        app.open_implementation_checkpoint_diff_tabs(run.metadata.id, step)
+            .unwrap(),
+        1
+    );
+    finish_diff_loads(&mut app);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 130, 36);
+        assert!(text.contains("Rework #2 · cumulative snapshot"), "{text}");
+        assert!(text.contains("saved-repair"), "{text}");
+        assert!(!text.contains("later-edit"));
+    }
+}
+
+#[test]
 fn implement_row_saved_patch_pins_execution_and_handles_missing_blob() {
     let (_temp, root) = temp_git_root();
     let mut run = implementation_checkpoint_task(&root, &["tracked.txt"]);

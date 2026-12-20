@@ -51,6 +51,22 @@ impl<'de> Deserialize<'de> for WorkflowGraph {
 }
 
 impl WorkflowGraph {
+    pub(crate) fn bind_implementation(&mut self, active: &str) {
+        if active == "implement" {
+            return;
+        }
+        for step in &mut self.steps {
+            for id in std::iter::once(&mut step.id)
+                .chain(&mut step.required_artifacts)
+                .chain(&mut step.run_after)
+            {
+                if crate::artifacts::configuration_id(id) == "implement" {
+                    active.clone_into(id);
+                }
+            }
+        }
+    }
+
     pub fn new(steps: Vec<Step>) -> Result<Self> {
         Self::from_parts(steps, None)
     }

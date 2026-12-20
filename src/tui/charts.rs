@@ -746,7 +746,14 @@ fn fallback_implementation_loc_stats(
 ) -> Option<ChartLocStats> {
     let mut stats = ChartLocStats::default();
     let mut found = false;
+    let active = run.metadata.active_implementation();
     for step in &run.metadata.steps {
+        if active != "implement"
+            && step.id != active
+            && (step.id == "implement" || step.retry_state.rework.is_some())
+        {
+            continue;
+        }
         let Some(artifact) = &step.artifact else {
             continue;
         };

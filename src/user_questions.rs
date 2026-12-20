@@ -360,7 +360,7 @@ pub(crate) fn reconcile_question_for_step(
     if !task_status_allows_question_reconciliation(metadata.status) {
         return Ok(None);
     }
-    let Some(graph) = metadata.graph.as_ref() else {
+    let Some(graph) = metadata.runtime_graph() else {
         return Ok(None);
     };
 

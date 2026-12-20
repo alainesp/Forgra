@@ -16,6 +16,9 @@ pub(super) fn commit_message_body_text(message: &CommitMessage) -> Text<'static>
 }
 
 pub(super) fn result_title(step_id: &str) -> String {
+    if let Some(n) = step_id.strip_prefix("rework-") {
+        return format!("Rework #{n} · cumulative");
+    }
     match step_id {
         "ask" => "Ask",
         "plan" => "Plan",
@@ -111,7 +114,11 @@ pub(super) fn load_tests_result(
 ) -> Result<RunTestsResult> {
     let execution = execution.context("No execution was recorded for this step.")?;
     let id = execution.step_id.as_str();
-    let step = run.metadata.graph.as_ref().and_then(|graph| graph.step(id));
+    let step = run
+        .metadata
+        .graph
+        .as_ref()
+        .and_then(|graph| graph.step(crate::artifacts::configuration_id(id)));
     let relative = Utf8Path::new(&execution.execution_dir).join("output.json");
     let roots = ContainmentRoots::from_existing_dirs([(run.task_dir.as_path(), "task directory")])?;
     let path = roots.resolve_existing_relative_file(&run.task_dir, &relative, "result artifact")?;
@@ -164,7 +171,11 @@ impl CompletionResultDialog {
                     CompletionResult::Unavailable(message)
                 }
             });
-        let show_history = origin.is_some() && matches!(step_id, "implement" | "review");
+        let show_history = origin.is_some()
+            && matches!(
+                crate::artifacts::configuration_id(step_id),
+                "implement" | "review"
+            );
         Self {
             history: if show_history {
                 model_execution::StepHistory::capture_with_usage(&run.metadata, step_id, usage)
@@ -195,7 +206,11 @@ impl CompletionResult {
     fn load(run: &RecentTask, execution: &StepExecutionRecord) -> Result<Self> {
         // A step's current artifact pointer can belong to a different Review cycle.
         let id = execution.step_id.as_str();
-        let step = run.metadata.graph.as_ref().and_then(|graph| graph.step(id));
+        let step = run
+            .metadata
+            .graph
+            .as_ref()
+            .and_then(|graph| graph.step(crate::artifacts::configuration_id(id)));
         let markdown_name = if id == "plan" { "plan.md" } else { "output.md" };
         let markdown = step.map_or_else(
             || {

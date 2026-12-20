@@ -331,7 +331,17 @@ pub(super) fn aggregate_charts(
                     || !s.explanation_usage.is_empty()
                     || s.accumulated_elapsed_ms > 0
             })
-            .map(|s| (s.id.as_str(), step_time(s, task), step_contribution(s, now)));
+            .map(|s| {
+                (
+                    if s.retry_state.rework.is_some() {
+                        "rework"
+                    } else {
+                        s.id.as_str()
+                    },
+                    step_time(s, task),
+                    step_contribution(s, now),
+                )
+            });
         let followups = replies
             .get(&task.id)
             .into_iter()

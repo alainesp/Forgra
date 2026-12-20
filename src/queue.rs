@@ -5095,7 +5095,7 @@ impl QueueExecutor {
                 task_context: Some(task_conflict_context(
                     store,
                     metadata,
-                    metadata.graph.as_ref(),
+                    metadata.runtime_graph().as_ref(),
                     touched_paths,
                     None,
                 )),
@@ -5225,7 +5225,7 @@ impl QueueExecutor {
                 task_context: Some(task_conflict_context(
                     store,
                     metadata,
-                    metadata.graph.as_ref(),
+                    metadata.runtime_graph().as_ref(),
                     touched_paths,
                     task_patch_text.as_deref(),
                 )),
@@ -12980,7 +12980,27 @@ mod tests {
                 &implement_step.output_schema,
             )
             .unwrap();
-        let persisted = store.read_metadata().unwrap();
+        let mut persisted = store.read_metadata().unwrap();
+        if !deleted {
+            let mut repair = crate::artifacts::StepTaskMetadata::pending(&implement_step);
+            repair.id = "rework-1".into();
+            repair.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+                trigger: crate::artifacts::ReworkTrigger::Checkpoint,
+                execution: persisted
+                    .latest_step_execution("implement")
+                    .unwrap()
+                    .sequence,
+            });
+            let mut result = store.read_artifact("implement").unwrap();
+            result["summary"] = json!("repair complete");
+            repair.mark_completed(
+                store
+                    .write_artifact(&repair.id, &result, &implement_step.output_schema)
+                    .unwrap(),
+            );
+            persisted = store.read_metadata().unwrap();
+            persisted.steps.push(repair);
+        }
         metadata.step_executions = persisted.step_executions;
         metadata.steps = persisted.steps;
         store.replace_metadata(&metadata).unwrap();
@@ -12990,7 +13010,22 @@ mod tests {
             fs::write(root.join("README.md"), "target side\n").unwrap();
         }
         commit_all(&root, "advance target");
-        enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
+        let id = enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR)
+            .unwrap();
+        if !deleted {
+            // The default template omits the optional implementation context.
+            let queue = QueueStore::new(root.clone());
+            let mut item = queue.read_item(id).unwrap();
+            item.prompt_snapshot
+                .as_mut()
+                .unwrap()
+                .templates
+                .get_mut("queue.conflict_resolution")
+                .unwrap()
+                .template
+                .push_str("\n{{implementation_context}}");
+            write_json(queue.item_path(id), &item).unwrap();
+        }
 
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -13082,6 +13117,10 @@ mod tests {
                 .contains("Original request:\nqueue task delivery prompt")
         );
         assert!(resolver_request.prompt.contains("Approved plan:"));
+        if !deleted {
+            assert!(resolver_request.prompt.contains("Summary: repair complete"));
+            assert!(!resolver_request.prompt.contains("implementation complete"));
+        }
         assert!(
             resolver_request
                 .prompt
@@ -13098,8 +13137,6 @@ mod tests {
             "Task intent:",
             "Workflow: workflow",
             "Implementation result:",
-            "Validation summary:",
-            "Changed files:",
             "Patch-touched paths:",
             "Conflict diff:",
             "diff --cc README.md",
@@ -13111,6 +13148,11 @@ mod tests {
                 resolver_request.prompt
             );
         }
+        assert_eq!(
+            resolver_request.prompt.contains("Validation summary:"),
+            !deleted
+        );
+        assert_eq!(resolver_request.prompt.contains("Changed files:"), !deleted);
         let commit_request = requests
             .iter()
             .find(|request| request.step_id == "queue_commit_message")

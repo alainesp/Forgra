@@ -242,6 +242,7 @@ pub(crate) use self::terminal::restore_terminal_after_panic;
 fn step_display_name(id: &str) -> &str {
     match id {
         "tests" => "Tests",
+        "rework" => "Rework",
         _ => id,
     }
 }

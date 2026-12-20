@@ -416,6 +416,7 @@ struct DashboardStepSummary {
     label: String,
     timer: Option<String>,
     cost: Option<String>,
+    round_cost: DashboardCostSummary,
     synthetic_state: Option<DashboardSyntheticStepState>,
 }
 
@@ -2350,6 +2351,7 @@ impl TuiApp {
                 label: dashboard_step_label("ask"),
                 timer: Some(ask_elapsed_text(self, run, OffsetDateTime::now_utc())),
                 cost: Some(self.dashboard_task_cost_summary(run).text()),
+                round_cost: DashboardCostSummary::default(),
                 synthetic_state: chat
                     .status
                     .is_running()
@@ -2790,7 +2792,34 @@ impl TuiApp {
         let Some((run, step_id)) = self.task_card_step_output_target(selection, step_index) else {
             return;
         };
-        if let Some(step) = run.metadata.step(&step_id)
+        if step_id == "rework" && run.metadata.active_implementation() != "implement" {
+            let mut dialog = CompletionResultDialog::for_step(
+                run,
+                &step_id,
+                None,
+                Some(TaskCardDialogOwner { scope, selection }),
+            );
+            let summaries = self.dashboard_step_summaries_for_task(run);
+            let rows = run
+                .metadata
+                .steps
+                .iter()
+                .zip(summaries)
+                .filter_map(|(s, summary)| {
+                    let cause = s.retry_state.rework?.trigger;
+                    Some(format!(
+                        "{} · {:?} · {:?} · {} · {}",
+                        summary.label,
+                        cause,
+                        s.status,
+                        summary.timer.unwrap_or_default(),
+                        summary.cost.unwrap_or_default()
+                    ))
+                })
+                .collect::<Vec<_>>();
+            dialog.result = CompletionResult::Markdown(rows.join("\n\n"));
+            self.show_step_preview(dialog);
+        } else if let Some(step) = run.metadata.step(&step_id)
             && step.status == crate::artifacts::StepStatus::Completed
         {
             let execution = run.metadata.latest_step_execution(&step_id);
@@ -2898,6 +2927,9 @@ impl TuiApp {
             }
             TaskCardSelection::Session(_) => None,
         }?;
+        if step_index == usize::MAX - 1 {
+            return Some((run, "rework".into()));
+        }
         let step_id = dashboard_step_ids(run).get(step_index).cloned()?;
         Some((run, step_id))
     }
@@ -4654,6 +4686,7 @@ fn interactive_session_step_summaries_with_live(
             label: record.harness.label().to_owned(),
             timer: None,
             cost: Some("$--".to_owned()),
+            round_cost: DashboardCostSummary::default(),
             synthetic_state: Some(interactive_session_step_state(record.status)),
         }];
     }
@@ -4687,6 +4720,7 @@ fn interactive_session_step_summaries_with_live(
                     cost.and_then(|result| result.text())
                         .unwrap_or_else(|| "$--".into())
                 }),
+                round_cost: DashboardCostSummary::default(),
                 synthetic_state: Some(interactive_session_turn_step_state(turn.status)),
             }
         })
@@ -4810,6 +4844,9 @@ pub(super) fn compact_name_part(text: &str, max_chars: usize) -> String {
 }
 
 fn dashboard_step_label(id: &str) -> String {
+    if let Some(n) = id.strip_prefix("rework-") {
+        return format!("Rework #{n}");
+    }
     let label = match id {
         "tests" => "tests",
         _ => step_display_name(id),
@@ -4817,17 +4854,20 @@ fn dashboard_step_label(id: &str) -> String {
     compact_name_part(label, STEP_LABEL_CAP)
 }
 
+fn dashboard_step_end_time(run: &RecentTask) -> OffsetDateTime {
+    if run.metadata.status == TaskStatus::Running {
+        OffsetDateTime::now_utc()
+    } else {
+        run.metadata.updated_at
+    }
+}
+
 fn dashboard_step_summaries_for_task_with_projection(
     run: &RecentTask,
     projection: Option<&DashboardTaskProjection>,
     live: Option<&BTreeMap<String, UsageCostResult>>,
 ) -> Vec<DashboardStepSummary> {
-    let now = OffsetDateTime::now_utc();
-    let missing_completed_at = if run.metadata.status == TaskStatus::Running {
-        now
-    } else {
-        run.metadata.updated_at
-    };
+    let missing_completed_at = dashboard_step_end_time(run);
     dashboard_step_ids(run)
         .into_iter()
         .map(|id| {
@@ -4836,6 +4876,7 @@ fn dashboard_step_summaries_for_task_with_projection(
                     label: dashboard_step_label(&id),
                     timer: None,
                     cost: None,
+                    round_cost: DashboardCostSummary::default(),
                     synthetic_state: None,
                 },
                 |step| DashboardStepSummary {
@@ -4863,6 +4904,23 @@ fn dashboard_step_summaries_for_task_with_projection(
                                 && harness.is_some_and(|h| h.is_acp()))
                             .then(|| "$--".to_owned())
                         }),
+                    round_cost: {
+                        let mut cost = DashboardCostSummary::default();
+                        if step.retry_state.rework.is_some() {
+                            if let Some(live) = live.and_then(|map| map.get(&step.id)) {
+                                cost.add_cost_result(live.clone());
+                            } else if let Some(saved) =
+                                projection.and_then(|p| p.steps.get(&step.id))
+                            {
+                                cost = DashboardCostSummary::from_projection(&saved.cost);
+                            } else if let Some(result) = estimate_step_cost_result(step) {
+                                cost.add_cost_result(result);
+                            } else if dashboard_step_has_attempted_harness(step) {
+                                cost.add_unpriceable_attempt();
+                            }
+                        }
+                        cost
+                    },
                     synthetic_state: None,
                 },
             )
@@ -5036,7 +5094,49 @@ fn dashboard_step_token_rows(
     } else {
         " → "
     };
-    let tokens = dashboard_step_tokens(run, steps, icon_mode, palette);
+    let mut tokens = dashboard_step_tokens(run, steps, icon_mode, palette);
+    let rounds = run
+        .metadata
+        .steps
+        .iter()
+        .filter(|s| s.retry_state.rework.is_some())
+        .count();
+    if rounds > 1
+        && dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style())
+            .iter()
+            .flatten()
+            .filter(|t| t.step_index != usize::MAX)
+            .count()
+            < tokens.len()
+        && let Some(start) = run
+            .metadata
+            .steps
+            .iter()
+            .position(|s| s.retry_state.rework.is_some())
+        && let Some(last) = tokens.get(start + rounds - 1)
+    {
+        let mut group = last.clone();
+        group.step_index = usize::MAX - 1;
+        group.label = format!("Rework ×{rounds}");
+        let mut cost = DashboardCostSummary::default();
+        let mut elapsed = 0u64;
+        let now = dashboard_step_end_time(run);
+        for (i, step) in run
+            .metadata
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.retry_state.rework.is_some())
+        {
+            elapsed = elapsed.saturating_add(step.total_elapsed_ms(now));
+            if let Some(summary) = steps.get(i) {
+                cost.merge(summary.round_cost);
+            }
+        }
+        group.timer = Some(compact_duration(elapsed / 1000));
+        group.cost = Some(cost.text());
+        tokens.splice(start..start + rounds, [group]);
+    }
     let horizontal_width = dashboard_step_tokens_width(&tokens, arrow, icon_mode, false);
     if horizontal_width <= usize::from(width) {
         vec![tokens]
@@ -5122,6 +5222,7 @@ fn dashboard_step_tokens(
                     label: dashboard_step_label(id),
                     timer: None,
                     cost: None,
+                    round_cost: DashboardCostSummary::default(),
                     synthetic_state: None,
                 });
             let (task_status, step_status, attempts) = summary
@@ -5143,7 +5244,9 @@ fn dashboard_step_tokens(
 }
 
 fn dashboard_step_ids(run: &RecentTask) -> Vec<String> {
-    if let Some(graph) = &run.metadata.graph {
+    if let Some(graph) = &run.metadata.graph
+        && run.metadata.active_implementation() == "implement"
+    {
         return graph.topological_order();
     }
     run.metadata
@@ -7504,18 +7607,70 @@ mod tests {
     }
 
     #[test]
+    fn numbered_rework_dashboard_overflow_is_disk_free() {
+        let mut run = dashboard_idle_test_run(TaskStatus::Completed);
+        let template = run.metadata.steps[0].clone();
+        run.metadata.steps = (1..=10)
+            .map(|n| {
+                let mut s = template.clone();
+                s.id = format!("rework-{n}");
+                s.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+                    execution: n,
+                    trigger: crate::artifacts::ReworkTrigger::Tests,
+                });
+                s
+            })
+            .collect();
+        for id in ["rework-1", "rework-2"] {
+            run.metadata
+                .record_step_execution_start(id, 1, OffsetDateTime::now_utc());
+        }
+        run.metadata
+            .record_step_execution_start("rework-2", 2, OffsetDateTime::now_utc());
+        run.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        run.metadata.steps[9].started_at =
+            Some(run.metadata.updated_at - time::Duration::seconds(7));
+        run.metadata.steps[9].completed_at = None;
+        #[cfg(feature = "tui-harness-tests")]
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for status in [TaskStatus::Stopped, TaskStatus::WaitingForUser] {
+            run.metadata.status = status;
+            let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+            assert_eq!(summaries[9].timer.as_deref(), Some("7s"));
+            let rows = |width| {
+                dashboard_step_token_rows(
+                    &run,
+                    &summaries,
+                    width,
+                    IconMode::Ascii,
+                    ThemePalette::default_theme(),
+                )
+            };
+            let history = crate::tui::model_execution::history_markdown(&run.metadata);
+            assert!(history.contains("Rework #1"));
+            assert!(history.contains("Rework #2 · attempt 2"));
+            assert!(history.contains("Tests (execution 2)"));
+            assert_eq!(rows(48)[0][0].label, "Rework ×10");
+            assert_eq!(rows(48)[0][0].timer.as_deref(), Some("7s"));
+            assert_eq!(rows(300)[0][0].label, "Rework #1");
+        }
+    }
+
+    #[test]
     fn dashboard_step_rows_omit_timer_line_when_no_timers_exist() {
         let steps = vec![
             DashboardStepSummary {
                 label: "plan".to_owned(),
                 timer: None,
                 cost: None,
+                round_cost: DashboardCostSummary::default(),
                 synthetic_state: None,
             },
             DashboardStepSummary {
                 label: "review".to_owned(),
                 timer: None,
                 cost: None,
+                round_cost: DashboardCostSummary::default(),
                 synthetic_state: None,
             },
         ];

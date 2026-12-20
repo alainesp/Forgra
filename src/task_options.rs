@@ -263,7 +263,8 @@ impl TaskOptions {
     }
 
     pub fn harness_override_for_step(&self, step_id: &str) -> Option<&StepHarnessOverride> {
-        self.step_harness_overrides.get(step_id)
+        self.step_harness_overrides
+            .get(crate::artifacts::configuration_id(step_id))
     }
 
     pub(crate) fn uses_harness_kind(&self, kind: HarnessKind) -> bool {
@@ -291,7 +292,9 @@ impl TaskOptions {
     }
 
     pub fn step_automation_override(&self, step_id: &str) -> Option<StepAutomationMode> {
-        self.step_automation_overrides.get(step_id).copied()
+        self.step_automation_overrides
+            .get(crate::artifacts::configuration_id(step_id))
+            .copied()
     }
 
     pub fn is_serial(&self) -> bool {

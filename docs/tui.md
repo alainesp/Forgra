@@ -2,6 +2,10 @@
 
 Forgra's TUI is a restorable terminal workspace over the task runner, queue, repository views, Backlog, live harness sessions, and local processes. This page records persistence, scheduling, and interaction contracts rather than every control.
 
+## Numbered repairs
+
+Dashboard and Archived Tasks show numbered repairs with separate timing and costs. When they exceed two rows, open **Rework ×N** for a breakdown. Artifacts follow execution order. Each repair snapshot includes all changes through that round. Charts filter individual rounds before grouping them under Rework and count the final patch once.
+
 ## macOS desktop checklist
 
 After [installing from source](cli.md#apple-silicon-on-macos-26), use two disposable Git checkouts with commits. The owning TUI can start queued work on launch. Record the OS, terminal app, commit and results separately from CI. Automated tests use PTYs, fake harnesses, simulated clipboard contents and substitute launch commands. They cannot establish whether a desktop window appeared or permission was granted.

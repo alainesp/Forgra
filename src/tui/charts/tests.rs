@@ -1525,6 +1525,97 @@ fn local_calendar_fills_days_weeks_months_and_repeated_hours() {
 }
 
 #[test]
+fn numbered_rework_filters_before_aggregation() {
+    use time::{Duration, macros::datetime};
+    let (_work, root) = crate::test_support::temp_utf8_dir();
+    let now = datetime!(2026-12-20 12:00 UTC);
+    let old = now - Duration::days(3);
+    let round = |n, model, at| {
+        let mut s = step(
+            &format!("rework-{n}"),
+            HarnessKind::Codex,
+            model,
+            StepUsageMetrics::default(),
+            100,
+        );
+        s.started_at = Some(at);
+        s.completed_at = Some(at);
+        s.attempts = 2;
+        s.usage.tokens_read = 100;
+        s.explanation_usage
+            .push(crate::tui::explain::sample_usage(1, at));
+        s.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+            execution: n,
+            trigger: crate::artifacts::ReworkTrigger::Review,
+        });
+        s
+    };
+    let mut run = recent_task(
+        &root,
+        "plan_implement_review",
+        TaskStatus::Completed,
+        old,
+        vec![round(1, "gpt-5.5", old), round(2, "gpt-5.3-codex", now)],
+    );
+    run.metadata.steps[0].artifact = Some("01-rework-1/output.json".into());
+    write_implementation_artifact(&run, 5, 0, 0);
+    run.metadata.steps.swap(0, 1);
+    run.metadata.steps[0].artifact = Some("02-rework-2/output.json".into());
+    write_implementation_artifact(&run, 10, 0, 0);
+    run.metadata.steps.swap(0, 1);
+    assert_eq!(
+        fallback_implementation_loc_stats(&run, &CancellationToken::new())
+            .unwrap()
+            .total(),
+        10
+    );
+    let loc = BTreeMap::from([(
+        run.metadata.id,
+        Some(ChartLocStats {
+            added: 10,
+            ..Default::default()
+        }),
+    )]);
+    let calendar = Calendar::resolve(now, old, |_| time::UtcOffset::UTC);
+    let aggregate = |filters: &ChartsFilterState| {
+        aggregate_charts(
+            std::slice::from_ref(&run),
+            filters,
+            &loc,
+            now,
+            &BTreeMap::new(),
+            &calendar,
+        )
+    };
+    let mut filters = ChartsFilterState {
+        time: ChartsTimeFilter::Last7d,
+        ..Default::default()
+    };
+    let data = aggregate(&filters);
+    assert_eq!(data.tasks.len(), 1);
+    assert_eq!(data.totals.loc.total(), 10);
+    assert_eq!(data.step_cost_time.len(), 1);
+    assert_eq!(data.step_cost_time[0].step_id, "rework");
+    assert_eq!(data.step_cost_time[0].metrics.usage, data.totals.usage);
+    assert_eq!(
+        data.step_cost_time[0].metrics.known_cost_usd,
+        data.totals.known_cost_usd
+    );
+    assert_eq!(data.totals.usage.tokens_read, 200);
+    assert_eq!(data.totals.usage.tokens_written, 50_000);
+    assert_eq!(
+        data.periods.iter().filter(|p| !p.tasks.is_empty()).count(),
+        2
+    );
+    filters.models.insert("gpt-5.5".into());
+    assert_eq!(aggregate(&filters).tasks.len(), 1);
+    filters.time = ChartsTimeFilter::Last24h;
+    assert!(aggregate(&filters).tasks.is_empty());
+    filters.models.clear();
+    assert_eq!(aggregate(&filters).tasks.len(), 1);
+}
+
+#[test]
 fn charts_cross_day_task_reconciles_with_filtered_periods_and_ask() {
     use time::{Duration, macros::datetime};
     let (_work, root) = crate::test_support::temp_utf8_dir();

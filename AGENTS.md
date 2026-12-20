@@ -74,6 +74,8 @@ Use these entrypoints to find the owner of a change. The dependency rules for ru
 
 ## Repository-wide rules
 
+For `plan_implement_review`, keep the stored graph frozen. Use the runtime graph for execution and the exact step ID for usage, artifacts and history. The shared rework transition inserts a numbered step and resets downstream steps in one metadata write.
+
 - Preserve resumability. Keep task metadata, logs, artifacts, and histories. Failed, stopped, waiting, and interrupted runs retain their worktrees. A blocked workflow saves its editable recovery files under the task directory before releasing its worktree. Preserve the original checkout if capture fails.
 - Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. Ask uses the dedicated `ask` role. Require current formats recursively, including Tests identifiers, ReviewResultV3 and readable v3 transcripts. Unsupported records stay untouched. Block unsafe launches, recovery and delivery, and report skipped paths.
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.

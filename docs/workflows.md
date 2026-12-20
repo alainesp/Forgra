@@ -48,6 +48,8 @@ The built-in Tests tool starts with an empty command list and a 30-minute timeou
 
 To change workflow tests, select `plan_implement_review` in the [TUI composer](tui.md#composer-workflows) and click the **Tests** title. Select a command to edit it or choose **Add command**. Press `Enter` to save each command. Use the delete icon to remove a command. Launch a fresh task from the composer to run the revised tests.
 
+In `plan_implement_review`, Tests, Review, Git post-conflict tests and delivery tests can request a repair. Rejecting a successful Implement or Rework checkpoint also creates a round, even without feedback. Each round inherits Implement settings and frozen templates. After approval, Tests, Review and Git consume the latest result. Automatic budgets span rounds. Failures, clarification, resume and ordinary retries stay in the current round. Existing tasks keep their original history and start numbering at the next repair.
+
 After validating an Implement response, Forgra captures the patch, changed files, and line statistics directly from the worktree. This applies to new attempts, resumes, retries, and rework.
 
 If the Tests step includes `cargo fmt --check`, it runs against the edits as submitted. A formatting failure follows the usual test-failure recovery path. Automatic rework can send the failure back to Implement to correct the edits before the Tests step runs again, up to three automatic Tests reworks per task.

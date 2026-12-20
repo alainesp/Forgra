@@ -218,6 +218,9 @@ impl Forecast {
 }
 
 fn title(id: &str) -> String {
+    if let Some(n) = crate::artifacts::rework_number(id) {
+        return format!("Rework #{n}");
+    }
     let mut chars = id.chars();
     chars.next().map_or_else(String::new, |c| {
         format!("{}{}", c.to_ascii_uppercase(), chars.as_str())
@@ -405,11 +408,11 @@ pub(super) fn attempts(meta: &TaskMetadata) -> impl Iterator<Item = &Execution> 
             || meta
                 .graph
                 .as_ref()
-                .and_then(|g| g.step(&e.step_id))
+                .and_then(|g| g.step(crate::artifacts::configuration_id(&e.step_id)))
                 .map_or_else(
                     || {
                         matches!(
-                            e.step_id.as_str(),
+                            crate::artifacts::configuration_id(&e.step_id),
                             "plan" | "review" | "git" | "ask" | "implement"
                         )
                     },
@@ -884,6 +887,12 @@ fn history_rows(
                 .map(|decision| repair_note(&decision.reason))
                 .into_iter()
                 .collect();
+            if let Some(origin) = meta.step(&e.step_id).and_then(|s| s.retry_state.rework) {
+                notes.push(format!(
+                    "{:?} (execution {})",
+                    origin.trigger, origin.execution
+                ));
+            }
             let outcome = if let Some(r) = main_request {
                 if let Some(prev) = meta
                     .step_executions
@@ -905,7 +914,11 @@ fn history_rows(
             };
             let first = &mut settings[0];
             let count = attempt_counts.get(e.step_id.as_str()).copied().unwrap_or(1);
-            first.step = if count > 1 || e.attempt != 1 {
+            first.step = if crate::artifacts::rework_number(&e.step_id).is_some()
+                && (count > 1 || e.attempt != 1)
+            {
+                format!("{name} · attempt {}", e.attempt)
+            } else if count > 1 || e.attempt != 1 {
                 format!("{name} #{}", e.attempt)
             } else {
                 name

@@ -1,6 +1,9 @@
 use anyhow::{Result, ensure};
 
-use super::{ArtifactStore, TaskMetadata, TaskStatus};
+use super::{
+    ArtifactStore, ReworkOrigin, ReworkTrigger, StepStatus, StepTaskMetadata, TaskMetadata,
+    TaskStatus,
+};
 use crate::workflows::types::WorkflowGraph;
 
 pub(crate) fn reset_rework_descendants(
@@ -8,6 +11,7 @@ pub(crate) fn reset_rework_descendants(
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
     implement_step: &str,
+    trigger: ReworkTrigger,
 ) -> Result<()> {
     let reset_ids = graph.descendant_step_ids_inclusive(implement_step)?;
     store.ensure_metadata_matches_store(metadata)?;
@@ -29,7 +33,74 @@ pub(crate) fn reset_rework_descendants(
             retry.delivery_rework_execution = Some(sequence);
             current.set_status(TaskStatus::Queued);
         }
+        let numbered = current.workflow_id == "plan_implement_review"
+            && super::configuration_id(implement_step) == "implement";
+        if numbered {
+            ensure!(
+                current.active_implementation() == implement_step,
+                "implementation round changed"
+            );
+            let index = current
+                .steps
+                .iter()
+                .position(|s| s.id == implement_step)
+                .ok_or_else(|| anyhow::anyhow!("missing implementation"))?;
+            let source = match trigger {
+                ReworkTrigger::Checkpoint => implement_step,
+                ReworkTrigger::Review => "review",
+                ReworkTrigger::GitTests => "git",
+                ReworkTrigger::Tests | ReworkTrigger::DeliveryTests => "tests",
+            };
+            let execution = current
+                .latest_step_execution(source)
+                .ok_or_else(|| anyhow::anyhow!("missing rework execution for {source}"))?
+                .sequence;
+            ensure!(
+                metadata
+                    .latest_step_execution(source)
+                    .is_some_and(|e| e.sequence == execution),
+                "rework source changed"
+            );
+            ensure!(
+                metadata
+                    .step(implement_step)
+                    .is_some_and(|s| s.pending_question == current.steps[index].pending_question),
+                "implementation checkpoint changed"
+            );
+            let mut next = StepTaskMetadata::pending(
+                graph
+                    .step(implement_step)
+                    .ok_or_else(|| anyhow::anyhow!("missing implementation step"))?,
+            );
+            let number = current
+                .steps
+                .iter()
+                .filter(|s| s.retry_state.rework.is_some())
+                .count()
+                + 1;
+            next.id = format!("rework-{number}");
+            let previous = &mut current.steps[index];
+            previous.status = StepStatus::Completed;
+            previous.error = None;
+            previous.pending_question = None;
+            previous
+                .completed_at
+                .get_or_insert_with(time::OffsetDateTime::now_utc);
+            next.retry_state.last_success_at = previous.completed_at;
+            next.retry_state.delivery_rework_execution =
+                previous.retry_state.delivery_rework_execution.take();
+            next.retry_state.rework = Some(ReworkOrigin { trigger, execution });
+            current.steps.insert(index + 1, next);
+            if trigger != ReworkTrigger::DeliveryTests
+                && current.status == TaskStatus::WaitingForUser
+            {
+                current.set_status(TaskStatus::Stopped);
+            }
+        }
         for step_id in reset_ids {
+            if numbered && step_id == implement_step {
+                continue;
+            }
             let saved = current.step_mut(&step_id)?;
             ensure!(
                 metadata
@@ -50,7 +121,7 @@ mod tests {
     use serde_json::json;
     use std::{cell::Cell, fs, rc::Rc};
 
-    use super::reset_rework_descendants;
+    use super::{ReworkTrigger, reset_rework_descendants};
     use crate::artifacts::{
         ArtifactStore, StepStatus, StepTaskMetadata, TaskKind, TaskMetadata, TaskStatus,
         set_before_persist_fault_hook,
@@ -122,7 +193,14 @@ mod tests {
                 Ok(())
             }
         });
-        reset_rework_descendants(&store, &mut metadata, &graph, "implement").unwrap();
+        reset_rework_descendants(
+            &store,
+            &mut metadata,
+            &graph,
+            "implement",
+            ReworkTrigger::Tests,
+        )
+        .unwrap();
 
         let persisted = store.read_metadata().unwrap();
         assert!(persisted.step("implement").unwrap().eta_threshold_reached);
@@ -191,16 +269,28 @@ mod tests {
             }
             Ok(())
         });
-        let error =
-            reset_rework_descendants(&store, &mut metadata, &graph, "implement").unwrap_err();
+        let error = reset_rework_descendants(
+            &store,
+            &mut metadata,
+            &graph,
+            "implement",
+            ReworkTrigger::Tests,
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("injected reset failure"));
         drop(guard);
         assert_eq!(serde_json::to_value(&metadata).unwrap(), caller);
         assert_eq!(fs::read(store.metadata_path()).unwrap(), saved);
         let newer = store.write_question("tests", &2).unwrap();
         let saved = fs::read(store.metadata_path()).unwrap();
-        let error =
-            reset_rework_descendants(&store, &mut metadata, &graph, "implement").unwrap_err();
+        let error = reset_rework_descendants(
+            &store,
+            &mut metadata,
+            &graph,
+            "implement",
+            ReworkTrigger::Tests,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("pending question changed"));
         assert_eq!(serde_json::to_value(&metadata).unwrap(), caller);
         assert_eq!(fs::read(store.metadata_path()).unwrap(), saved);
@@ -211,7 +301,14 @@ mod tests {
         );
         metadata = store.read_metadata().unwrap();
         store.write_question("plan", &2).unwrap();
-        reset_rework_descendants(&store, &mut metadata, &graph, "implement").unwrap();
+        reset_rework_descendants(
+            &store,
+            &mut metadata,
+            &graph,
+            "implement",
+            ReworkTrigger::Tests,
+        )
+        .unwrap();
         assert_eq!(
             metadata.step("plan").unwrap().pending_question.as_deref(),
             Some("03-plan/question-0002.json")

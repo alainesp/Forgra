@@ -50,7 +50,10 @@ impl TaskOutputEntry {
             Self::Folder { label, .. } => sanitize_plain_text(label),
             Self::File { step_id, label, .. } => format!(
                 "{}/{}",
-                sanitize_plain_text(step_display_name(step_id)),
+                sanitize_plain_text(&crate::artifacts::rework_number(step_id).map_or_else(
+                    || step_display_name(step_id).to_owned(),
+                    |n| format!("Rework #{n}")
+                )),
                 sanitize_plain_text(label)
             ),
             Self::LiveTranscript { .. } => "Transcript".to_owned(),
@@ -236,7 +239,19 @@ pub(in crate::tui) fn task_output_entries(
         let expanded = expanded_steps.contains(&key);
         entries.push(TaskOutputEntry::Folder {
             key,
-            label: execution.execution_dir.clone(),
+            label: if let Some(n) = crate::artifacts::rework_number(&execution.step_id) {
+                format!("Rework #{n} · attempt {}", execution.attempt)
+            } else if execution.step_id == "implement"
+                && run.metadata.active_implementation() != "implement"
+            {
+                if execution.attempt == 1 {
+                    "Implement".into()
+                } else {
+                    format!("Implement · attempt {}", execution.attempt)
+                }
+            } else {
+                execution.execution_dir.clone()
+            },
             expanded,
         });
         if !expanded {

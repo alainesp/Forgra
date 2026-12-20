@@ -238,8 +238,13 @@ impl HarnessAdapter for FakeHarnessAdapter {
             });
         let action = {
             let mut guard = self.actions.lock().expect("fake actions lock");
+            let key = if guard.contains_key(&request.step_id) {
+                &request.step_id
+            } else {
+                crate::artifacts::configuration_id(&request.step_id)
+            };
             guard
-                .get_mut(&request.step_id)
+                .get_mut(key)
                 .and_then(VecDeque::pop_front)
                 .ok_or_else(|| {
                     anyhow!("no fake action configured for step '{}'", request.step_id)

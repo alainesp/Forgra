@@ -6554,7 +6554,10 @@ fn implementation_checkpoint_body_text(
     lines.push(Line::from(""));
 
     lines.push(checkpoint_subsection_heading(
-        format!("Changed files ({})", result.changed_files.len()),
+        format!(
+            "Changed files ({}) · cumulative",
+            result.changed_files.len()
+        ),
         palette,
     ));
     if result.changed_files.is_empty() {
@@ -10268,7 +10271,7 @@ impl TuiApp {
                     .metadata
                     .graph
                     .as_ref()
-                    .and_then(|graph| graph.step(step));
+                    .and_then(|graph| graph.step(crate::artifacts::configuration_id(step)));
                 let queued_schema_title =
                     value.as_ref().and_then(queued_question_output_schema_title);
                 if completion::is_tests_result(graph_step, step, queued_schema_title) {

@@ -117,6 +117,8 @@ Queue tests stop at the first failure and run with non-interactive Git. The batc
 
 For a task targeting a subdirectory, rehearsal tests and agents use the corresponding directory in the resolver checkout. Edits made by tests inside the patch's path set can become part of the rehearsed patch. Extra paths block delivery before target apply.
 
+In `plan_implement_review`, each delivery send-back creates a numbered Rework step. Its replay pointer references the Tests execution that saved the submitted patch. Each round captures a cumulative snapshot in its own execution directory.
+
 The queue snapshots `final.patch` before rehearsal. When delivery tests send a task back to Implement, the Tests execution saves that same snapshot as `delivery-rework.patch`. If another task attempt is active or has superseded the checked attempt, the queue blocks the stale rework request.
 
 Implement replays the snapshot onto the current target `HEAD` in its isolated worktree, using its usual conflict resolver if needed. A missing rework reference blocks replay. Once replay succeeds, retries preserve the worktree's latest edits, including across an interruption between reset and apply. The original Git execution keeps its patch.

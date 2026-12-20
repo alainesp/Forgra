@@ -1082,7 +1082,7 @@ impl ArtifactStore {
         if let Some(step) = metadata
             .graph
             .as_ref()
-            .and_then(|graph| graph.step(step_id))
+            .and_then(|graph| graph.step(configuration_id(step_id)))
             && step.artifact_format == StepArtifactFormat::Json
             && !step.output_schema.is_null()
         {
@@ -1292,13 +1292,15 @@ impl ArtifactStore {
 
     pub fn latest_review_rework(&self, implement_step: &str) -> Result<Option<ReviewRework>> {
         validate_step_id(implement_step)?;
-        self.latest_numbered_entry(|rework: &ReviewRework| rework.implement_step == implement_step)
+        self.latest_numbered_entry(|rework: &ReviewRework| {
+            configuration_id(&rework.implement_step) == configuration_id(implement_step)
+        })
     }
 
     pub fn review_reworks_for_step(&self, implement_step: &str) -> Result<Vec<ReviewRework>> {
         validate_step_id(implement_step)?;
         self.matching_numbered_entries(|rework: &ReviewRework| {
-            rework.implement_step == implement_step
+            configuration_id(&rework.implement_step) == configuration_id(implement_step)
         })
     }
 
@@ -1308,7 +1310,7 @@ impl ArtifactStore {
     ) -> Result<Vec<(Option<u32>, ReviewRework)>> {
         validate_step_id(implement_step)?;
         self.matching_numbered_entries_with_sequence(|rework: &ReviewRework| {
-            rework.implement_step == implement_step
+            configuration_id(&rework.implement_step) == configuration_id(implement_step)
         })
     }
 
@@ -1348,7 +1350,9 @@ impl ArtifactStore {
 
     pub fn latest_test_rework(&self, implement_step: &str) -> Result<Option<TestRework>> {
         validate_step_id(implement_step)?;
-        self.latest_numbered_entry(|rework: &TestRework| rework.implement_step == implement_step)
+        self.latest_numbered_entry(|rework: &TestRework| {
+            configuration_id(&rework.implement_step) == configuration_id(implement_step)
+        })
     }
 
     pub fn test_reworks_for_step(&self, tests_step: &str) -> Result<Vec<TestRework>> {
@@ -1394,7 +1398,7 @@ impl ArtifactStore {
         let format = metadata
             .graph
             .as_ref()
-            .and_then(|graph| graph.step(step))
+            .and_then(|graph| graph.step(configuration_id(step)))
             .map(|step| step.artifact_format)
             .unwrap_or_default();
         let artifact = match format {
@@ -1413,6 +1417,17 @@ impl ArtifactStore {
     pub fn latest_step_retry_feedback(&self, step: &str) -> Result<Option<StepRetryFeedback>> {
         validate_step_id(step)?;
         self.latest_numbered_entry(|entry: &StepRetryFeedback| entry.step == step)
+    }
+
+    pub(crate) fn checkpoint_retry_feedback(
+        &self,
+        execution: u32,
+    ) -> Result<Option<StepRetryFeedback>> {
+        Ok(self
+            .matching_numbered_entries_with_sequence(|_: &StepRetryFeedback| true)?
+            .into_iter()
+            .rev()
+            .find_map(|(sequence, entry)| (sequence == Some(execution)).then_some(entry)))
     }
 
     pub fn append_step_user_answer(
@@ -1813,9 +1828,9 @@ impl ArtifactStore {
                     }
                     "output.json" => {
                         let value: Value = read_json(path)?;
-                        if let Some(step) =
-                            execution.and_then(|e| metadata.graph.as_ref()?.step(&e.step_id))
-                            && !step.output_schema.is_null()
+                        if let Some(step) = execution.and_then(|e| {
+                            metadata.graph.as_ref()?.step(configuration_id(&e.step_id))
+                        }) && !step.output_schema.is_null()
                         {
                             validate_json(&value, &step.output_schema)
                                 .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;

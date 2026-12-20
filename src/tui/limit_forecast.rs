@@ -54,7 +54,7 @@ impl TaskCostForecastInput {
             .metadata
             .graph
             .as_ref()
-            .and_then(|graph| graph.step(&step.id))
+            .and_then(|graph| graph.step(crate::artifacts::configuration_id(&step.id)))
             .filter(|step| matches!(step.kind, StepKind::Harness))
         else {
             return step_harness_kind(step).into_iter().collect();
@@ -1996,5 +1996,22 @@ mod tests {
         candidate.metadata.prompt_snapshot = None;
         candidate.metadata.steps[0].status = StepStatus::Completed;
         assert!(assess_limit_risk(&tasks, &limit_estimates, &[], &candidate, now).is_none());
+
+        let mut repair = candidate.metadata.steps[1].clone();
+        repair.id = "rework-1".into();
+        assert_eq!(repair.harness, Some(HarnessKind::Codex));
+        for provider in [HarnessKind::Antigravity, HarnessKind::OpenCode] {
+            candidate.run_options = TaskOptions::with_step_harness_overrides([(
+                "implement".into(),
+                StepHarnessOverride {
+                    harness: Some(provider),
+                    ..Default::default()
+                },
+            )]);
+            assert_eq!(
+                candidate.step_harness_kinds(&repair),
+                BTreeSet::from([provider])
+            );
+        }
     }
 }

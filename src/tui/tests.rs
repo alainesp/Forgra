@@ -124,6 +124,7 @@ use super::workflows::*;
 use super::workspace_state::*;
 
 mod display_width;
+mod git_history;
 mod ui_util;
 
 fn drive_core_tab_key(
@@ -42100,7 +42101,7 @@ fn branch_picker_no_git_shows_error_without_panic() {
 }
 
 #[test]
-fn git_history_parses_refs_and_graph_lanes() {
+fn git_history_parses_refs_and_graph_prefixes() {
     let refs = parse_git_history_refs(concat!(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1f\x1frefs/heads/main\x1fmain\n",
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1f\x1frefs/remotes/origin/main\x1forigin/main\n",
@@ -42115,10 +42116,11 @@ fn git_history_parses_refs_and_graph_lanes() {
             "not a commit line\n",
         ),
         &refs,
+        &BTreeSet::new(),
     );
 
     assert_eq!(commits.len(), 2);
-    assert_eq!(commits[0].lane, 0);
+    assert!(!commits[0].ahead);
     assert_eq!(
         commits[0]
             .refs
@@ -42130,14 +42132,13 @@ fn git_history_parses_refs_and_graph_lanes() {
             (&"v1".to_owned(), GitHistoryRefKind::Tag),
         ]
     );
-    assert_eq!(commits[1].lane, 1);
     assert!(
         commits[1]
             .refs
             .iter()
             .any(|reference| reference.kind == GitHistoryRefKind::Remote)
     );
-    assert!(commits[1].shared_with_remote);
+    assert!(!commits[1].ahead);
     assert!(parse_git_history_refs("").is_empty());
 }
 
@@ -42154,148 +42155,6 @@ fn git_history_test_file(
         path: path.to_owned(),
         old_path: old_path.map(str::to_owned),
         status,
-    }
-}
-
-#[test]
-fn git_history_rows_render_subject_refs_and_paths_without_columns() {
-    let commit = GitHistoryCommit {
-        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        short_sha: "aaaaaaa".to_owned(),
-        subject: "main subject".to_owned(),
-        refs: vec![
-            GitHistoryRef {
-                name: "main".to_owned(),
-                kind: GitHistoryRefKind::Local,
-            },
-            GitHistoryRef {
-                name: "origin/main".to_owned(),
-                kind: GitHistoryRefKind::Remote,
-            },
-            GitHistoryRef {
-                name: "v1".to_owned(),
-                kind: GitHistoryRefKind::Tag,
-            },
-        ],
-        shared_with_remote: true,
-        lane: 0,
-    };
-    let snapshot = GitHistorySnapshot {
-        commits: vec![commit.clone()],
-        error: None,
-    };
-    let mut file_cache = BTreeMap::new();
-    file_cache.insert(
-        commit.sha.clone(),
-        vec![
-            git_history_test_file(GitCommitFileStatus::Modified, "src/lib.rs", None),
-            git_history_test_file(GitCommitFileStatus::Added, "src/new.rs", None),
-            git_history_test_file(GitCommitFileStatus::Deleted, "src/old.rs", None),
-            git_history_test_file(
-                GitCommitFileStatus::Renamed,
-                "src/new_name.rs",
-                Some("src/old_name.rs"),
-            ),
-        ],
-    );
-
-    let rows = git_history_rows(
-        &snapshot,
-        Some(commit.sha.as_str()),
-        &file_cache,
-        IconMode::Ascii,
-    );
-    let texts = rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
-
-    assert_eq!(
-        texts,
-        vec![
-            "- main subject main, remote:origin/main, tag:v1",
-            "  src/lib.rs",
-            "  src/new.rs",
-            "  src/old.rs",
-            "  src/old_name.rs -> src/new_name.rs",
-        ]
-    );
-    assert!(!rows[0].text.contains("aaaaaaa"));
-    assert!(!rows[0].text.starts_with("- r "));
-    for row in rows.iter().skip(1) {
-        assert!(!row.text.starts_with("  M "));
-        assert!(!row.text.starts_with("  A "));
-        assert!(!row.text.starts_with("  D "));
-        assert!(!row.text.starts_with("  R "));
-    }
-}
-
-#[test]
-fn git_history_rows_style_remote_local_and_file_statuses() {
-    let palette = ThemePalette::light();
-    let shared_commit = GitHistoryCommit {
-        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        short_sha: "aaaaaaa".to_owned(),
-        subject: "shared subject".to_owned(),
-        refs: Vec::new(),
-        shared_with_remote: true,
-        lane: 3,
-    };
-    let local_commit = GitHistoryCommit {
-        sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
-        short_sha: "ccccccc".to_owned(),
-        subject: "local subject".to_owned(),
-        refs: Vec::new(),
-        shared_with_remote: false,
-        lane: 1,
-    };
-    let snapshot = GitHistorySnapshot {
-        commits: vec![shared_commit.clone(), local_commit.clone()],
-        error: None,
-    };
-    let mut file_cache = BTreeMap::new();
-    file_cache.insert(
-        shared_commit.sha.clone(),
-        vec![
-            git_history_test_file(GitCommitFileStatus::Modified, "modified.rs", None),
-            git_history_test_file(GitCommitFileStatus::Added, "added.rs", None),
-            git_history_test_file(GitCommitFileStatus::Deleted, "deleted.rs", None),
-            git_history_test_file(GitCommitFileStatus::Renamed, "new.rs", Some("old.rs")),
-        ],
-    );
-
-    let rows = git_history_rows(
-        &snapshot,
-        Some(shared_commit.sha.as_str()),
-        &file_cache,
-        IconMode::Ascii,
-    );
-    let shared_style = git_history_style(&rows[0], palette);
-    assert_eq!(shared_style.fg, Some(palette.text));
-    assert!(!shared_style.add_modifier.contains(Modifier::BOLD));
-
-    let local_row = rows
-        .iter()
-        .find(|row| matches!(&row.kind, GitHistoryRowKind::Commit(commit) if commit.sha == local_commit.sha))
-        .unwrap();
-    let local_style = git_history_style(local_row, palette);
-    assert_eq!(local_style.fg, Some(palette.warning));
-    assert!(!local_style.add_modifier.contains(Modifier::BOLD));
-
-    for (status, path, color) in [
-        (
-            GitCommitFileStatus::Modified,
-            "modified.rs",
-            palette.warning,
-        ),
-        (GitCommitFileStatus::Added, "added.rs", palette.success),
-        (GitCommitFileStatus::Deleted, "deleted.rs", palette.error),
-        (GitCommitFileStatus::Renamed, "new.rs", palette.renamed),
-    ] {
-        let row = rows
-            .iter()
-            .find(|row| {
-                matches!(&row.kind, GitHistoryRowKind::File(file) if file.status == status && file.path == path)
-            })
-            .unwrap();
-        assert_eq!(git_history_style(row, palette).fg, Some(color));
     }
 }
 
@@ -42479,32 +42338,17 @@ fn git_history_upstream_ancestor_commits_use_normal_text_color() {
         .iter()
         .find(|commit| commit.subject == "initial")
         .unwrap();
-    assert!(!ancestor.has_remote_ref());
-    assert!(ancestor.shared_with_remote);
+    assert!(!ancestor.ahead);
     let local = history
         .commits
         .iter()
         .find(|commit| commit.subject == "local only")
         .unwrap();
-    assert!(!local.shared_with_remote);
-
-    let palette = ThemePalette::light();
-    let file_cache = BTreeMap::new();
-    let rows = git_history_rows(&history, None, &file_cache, IconMode::Ascii);
-    let ancestor_row = git_history_commit_row(&rows, "initial");
-    let local_row = git_history_commit_row(&rows, "local only");
-    assert_eq!(
-        git_history_style(ancestor_row, palette).fg,
-        Some(palette.text)
-    );
-    assert_eq!(
-        git_history_style(local_row, palette).fg,
-        Some(palette.success)
-    );
+    assert!(local.ahead);
 }
 
 #[test]
-fn git_history_without_upstream_shares_exact_remote_ref_commits_only() {
+fn git_history_without_upstream_never_marks_ahead() {
     let (_temp, root) = temp_git_root();
     fs::write(root.join("tracked.txt"), "remote label tip\n").unwrap();
     commit_all(&root, "remote label tip");
@@ -42524,40 +42368,13 @@ fn git_history_without_upstream_shares_exact_remote_ref_commits_only() {
         .iter()
         .find(|commit| commit.subject == "remote label tip")
         .unwrap();
-    assert!(remote_tip.has_remote_ref());
-    assert!(remote_tip.shared_with_remote);
-    let ancestor = history
-        .commits
-        .iter()
-        .find(|commit| commit.subject == "initial")
-        .unwrap();
-    assert!(!ancestor.has_remote_ref());
-    assert!(!ancestor.shared_with_remote);
-    let local = history
-        .commits
-        .iter()
-        .find(|commit| commit.subject == "local only")
-        .unwrap();
-    assert!(!local.shared_with_remote);
-
-    let palette = ThemePalette::light();
-    let file_cache = BTreeMap::new();
-    let rows = git_history_rows(&history, None, &file_cache, IconMode::Ascii);
-    let remote_tip_row = git_history_commit_row(&rows, "remote label tip");
-    let ancestor_row = git_history_commit_row(&rows, "initial");
-    let local_row = git_history_commit_row(&rows, "local only");
-    assert_eq!(
-        git_history_style(remote_tip_row, palette).fg,
-        Some(palette.text)
+    assert!(
+        remote_tip
+            .refs
+            .iter()
+            .any(|r| r.kind == GitHistoryRefKind::Remote)
     );
-    assert_eq!(
-        git_history_style(ancestor_row, palette).fg,
-        Some(palette.success)
-    );
-    assert_eq!(
-        git_history_style(local_row, palette).fg,
-        Some(palette.success)
-    );
+    assert!(history.commits.iter().all(|c| !c.ahead));
 }
 
 #[test]
@@ -42637,20 +42454,12 @@ fn git_history_expand_caches_files_and_opens_committed_diff() {
             .commits
             .iter()
             .find(|commit| commit.sha == expanded)
-            .is_some_and(GitHistoryCommit::has_remote_ref)
+            .is_some_and(|c| c.refs.iter().any(|r| r.kind == GitHistoryRefKind::Remote))
     );
 
-    let rows = git_history_rows(
-        &app.git_history,
-        app.git_history_expanded_commit.as_deref(),
-        &app.git_history_file_cache,
-        app.icon_mode,
-    );
-    app.git_history_selected_line = rows
+    app.git_history_selected_line += 1 + files
         .iter()
-        .position(
-            |row| matches!(&row.kind, GitHistoryRowKind::File(file) if file.path == "tracked.txt"),
-        )
+        .position(|file| file.path == "tracked.txt")
         .unwrap();
     app.activate_selected_git_history_row(true);
 
@@ -42697,22 +42506,8 @@ fn git_history_committed_diff_opens_decoded_spaced_rename_path() {
             && file.path == new_path
     }));
 
-    let rows = git_history_rows(
-        &app.git_history,
-        app.git_history_expanded_commit.as_deref(),
-        &app.git_history_file_cache,
-        app.icon_mode,
-    );
-    app.git_history_selected_line = rows
-        .iter()
-        .position(|row| {
-            matches!(
-                &row.kind,
-                GitHistoryRowKind::File(file)
-                    if file.path == new_path && file.old_path.as_deref() == Some(old_path)
-            )
-        })
-        .unwrap();
+    app.git_history_selected_line +=
+        1 + files.iter().position(|file| file.path == new_path).unwrap();
     app.activate_selected_git_history_row(true);
 
     assert!(matches!(
@@ -42751,22 +42546,17 @@ fn git_history_refresh_preserves_expanded_file_rows() {
     assert!(app.git_history_file_cache.contains_key(&expanded));
 
     app.refresh_project_state();
-    let rows = git_history_rows(
-        &app.git_history,
-        app.git_history_expanded_commit.as_deref(),
-        &app.git_history_file_cache,
-        app.icon_mode,
-    );
-
     assert_eq!(
         app.git_history_expanded_commit.as_deref(),
         Some(expanded.as_str())
     );
     assert!(app.git_history_file_cache.contains_key(&expanded));
-    assert!(rows.iter().any(
-        |row| matches!(&row.kind, GitHistoryRowKind::File(file) if file.path == "tracked.txt")
-    ));
-    assert!(!rows.iter().any(|row| row.text.contains("loading files...")));
+    assert!(
+        app.git_history_file_cache[&expanded]
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+    assert!(app.pending_history.is_none());
 }
 
 #[test]
@@ -76023,12 +75813,6 @@ fn configure_origin_upstream(root: &Utf8Path, branch: &str) {
     .unwrap();
 }
 
-fn git_history_commit_row<'a>(rows: &'a [GitHistoryLine], subject: &str) -> &'a GitHistoryLine {
-    rows.iter()
-        .find(|row| matches!(&row.kind, GitHistoryRowKind::Commit(commit) if commit.subject == subject))
-        .unwrap()
-}
-
 fn test_channels() -> (
     mpsc::UnboundedSender<TuiMessage>,
     mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
@@ -78402,7 +78186,7 @@ fn git_diff_history_publication_keeps_selected_commit() {
     let mut app = test_app(root);
     app.git_history_selected_line = 0;
     app.activate_selected_git_history_row(false);
-    app.git_history_selected_line = 2;
+    app.move_git_history_selection(1);
     finish_diff_loads(&mut app);
     assert_eq!(app.git_history_selected_line, 4);
 }

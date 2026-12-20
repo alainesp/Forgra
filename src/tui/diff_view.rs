@@ -1264,6 +1264,7 @@ impl TuiApp {
     pub(super) fn request_history_files(&mut self, sha: String, short: String) {
         let base = self.git_base_dir().to_owned();
         let slot = Arc::new(OnceLock::new());
+        self.history_file_error = None;
         self.pending_history = Some((sha.clone(), slot.clone()));
         submit_diff(Box::new(move || {
             let _ =
@@ -1282,31 +1283,13 @@ impl TuiApp {
         let base = self.git_base_dir().to_owned();
         let palette = self.palette;
         let mut changed = false;
-        if let Some((sha, slot)) = &self.pending_history
-            && let Some(result) = slot.get()
+        if let Some((sha, result)) = self
+            .pending_history
+            .as_ref()
+            .and_then(|(sha, slot)| slot.get().map(|result| (sha.clone(), result.clone())))
         {
-            if self.git_history_expanded_commit.as_ref() == Some(sha) {
-                if let Some(index) = self.git_history.commits.iter().position(|c| &c.sha == sha) {
-                    let placeholder = index + 1;
-                    if self.git_history_selected_line > placeholder {
-                        let count = result.as_ref().map_or(0, |files| files.len().max(1));
-                        self.git_history_selected_line = self.git_history_selected_line - 1 + count;
-                    } else if self.git_history_selected_line == placeholder && result.is_err() {
-                        self.git_history_selected_line = index;
-                    }
-                }
-                match result {
-                    Ok(files) => {
-                        self.git_history_file_cache
-                            .insert(sha.clone(), files.clone());
-                    }
-                    Err(error) => {
-                        self.error_message = Some(error.clone());
-                        self.git_history_expanded_commit = None;
-                    }
-                }
-            }
             self.pending_history = None;
+            self.publish_history_files(sha, result);
             changed = true;
         }
         let mut renames = Vec::new();

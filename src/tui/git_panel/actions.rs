@@ -6,22 +6,45 @@ impl TuiApp {
         key: KeyEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+        {
+            self.git_panel_focus = if self.git_panel_focus == GitPanelFocus::Status
+                && self.layout.side_panel.is_none_or(|area| {
+                    git_panel_split_areas(area, self.git_history_height_percent)
+                        .2
+                        .height
+                        > 0
+                }) {
+                GitPanelFocus::History
+            } else {
+                GitPanelFocus::Status
+            };
+            return;
+        }
+        if self.git_panel_focus == GitPanelFocus::History {
+            match key.code {
+                KeyCode::Up => self.move_git_history_selection(-1),
+                KeyCode::Down => self.move_git_history_selection(1),
+                KeyCode::Enter => self.activate_selected_git_history_row(true),
+                KeyCode::Left => self.history_left(),
+                KeyCode::Right => self.history_right(),
+                _ => {}
+            }
+            return;
+        }
         let line_count = git_panel_row_count(&self.git_status);
         match key.code {
-            KeyCode::Down if self.git_panel_focus == GitPanelFocus::History => {
-                self.move_git_history_selection(1);
-            }
             KeyCode::Down => {
                 self.git_selected_line = next_index(self.git_selected_line, line_count)
             }
-            KeyCode::Up if self.git_panel_focus == GitPanelFocus::History => {
-                self.move_git_history_selection(-1);
-            }
             KeyCode::Up => {
                 self.git_selected_line = previous_index(self.git_selected_line, line_count);
-            }
-            KeyCode::Enter if self.git_panel_focus == GitPanelFocus::History => {
-                self.activate_selected_git_history_row(true);
             }
             KeyCode::Enter => self.activate_selected_git_row(),
             KeyCode::Char('c') => self.enqueue_selected_git_row_commit(app_tx),
@@ -59,45 +82,77 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn move_git_history_selection(&mut self, delta: isize) {
-        let count = git_history_rows(
-            &self.git_history,
-            self.git_history_expanded_commit.as_deref(),
-            &self.git_history_file_cache,
-            self.icon_mode,
-        )
-        .len();
-        self.git_history_selected_line = move_index(self.git_history_selected_line, count, delta);
-        self.git_panel_focus = GitPanelFocus::History;
+        // Navigation can put a different item under the previous click.
+        if matches!(self.mouse.last_click, Some((_, ClickTarget::History(..)))) {
+            self.mouse.last_click = None;
+        }
+        let max_offset = self.history_max_offset();
+        let offset = self.history_line_offset.min(max_offset);
+        if (delta > 0 && offset < max_offset) || (delta < 0 && offset > 0) {
+            self.history_line_offset = offset.saturating_add_signed(delta).min(max_offset);
+            return;
+        }
+        let next = move_index(
+            self.git_history_selected_line,
+            self.history_items().len(),
+            delta,
+        );
+        if next != self.git_history_selected_line {
+            self.select_history(next);
+            if delta < 0 {
+                self.history_line_offset = self.history_max_offset();
+            }
+        }
+    }
+
+    fn history_left(&mut self) {
+        let Some(parent) = self.history_items().expanded else {
+            return;
+        };
+        if parent == self.git_history_selected_line {
+            self.collapse_history();
+            self.select_history(parent);
+        } else if matches!(
+            self.history_items().get(self.git_history_selected_line),
+            Some(HistoryItem::File(_))
+        ) {
+            self.select_history(parent);
+        }
+    }
+
+    fn history_right(&mut self) {
+        let items = self.history_items();
+        if items.expanded == Some(self.git_history_selected_line) {
+            if !items.files.is_empty() {
+                self.select_history(self.git_history_selected_line + 1);
+            }
+        } else {
+            self.activate_selected_git_history_row(false);
+        }
     }
 
     pub(in crate::tui) fn activate_selected_git_history_row(&mut self, open_file: bool) {
-        let rows = git_history_rows(
-            &self.git_history,
-            self.git_history_expanded_commit.as_deref(),
-            &self.git_history_file_cache,
-            self.icon_mode,
-        );
-        let Some(row) = rows.get(self.git_history_selected_line).cloned() else {
-            return;
-        };
-        match row.kind {
-            GitHistoryRowKind::Commit(commit) => {
-                self.git_history_expanded_commit =
-                    if self.git_history_expanded_commit.as_deref() == Some(commit.sha.as_str()) {
-                        None
-                    } else {
-                        Some(commit.sha.clone())
-                    };
-                if self.git_history_expanded_commit.as_deref() == Some(commit.sha.as_str())
-                    && !self.git_history_file_cache.contains_key(&commit.sha)
-                {
-                    self.request_history_files(commit.sha, commit.short_sha);
+        let items = self.history_items();
+        let index = self.git_history_selected_line;
+        match items.get(index) {
+            Some(HistoryItem::Commit(commit)) => {
+                let position = items.parent(index);
+                let expand = items.expanded != Some(index)
+                    || (open_file && self.history_file_error.is_some());
+                let (sha, short) = (commit.sha.clone(), commit.short_sha.clone());
+                self.collapse_history();
+                self.select_history(position);
+                if expand {
+                    self.git_history_expanded_commit = Some(sha.clone());
+                    if !self.git_history_file_cache.contains_key(&sha) {
+                        self.request_history_files(sha, short);
+                    }
                 }
             }
-            GitHistoryRowKind::File(file) if open_file => {
-                self.open_git_commit_diff_tab(file);
+            Some(HistoryItem::File(file)) if open_file => {
+                self.open_git_commit_diff_tab(file.clone())
             }
-            GitHistoryRowKind::File(_) | GitHistoryRowKind::Message => {}
+            _ => {}
         }
     }
 
@@ -156,6 +211,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         let line_count = git_panel_row_count(&self.git_status);
+        self.git_panel_focus = GitPanelFocus::Status;
         self.git_selected_line = hit.row_index.min(line_count.saturating_sub(1));
         self.run_selected_git_panel_action(hit.action, app_tx);
     }

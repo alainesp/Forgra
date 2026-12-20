@@ -92,10 +92,11 @@ impl ActivityRailIcons {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum ClickTarget {
     ExplorerRow(usize),
     GitRow(usize),
+    History(HistorySelection, u16),
     ComposerPrompt {
         start: usize,
         end: usize,
@@ -878,7 +879,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) backlog_row_hits: Vec<RowHit>,
     pub(in crate::tui) backlog_action_hits: Vec<BacklogActionHit>,
     pub(in crate::tui) git_row_hits: Vec<RowHit>,
-    pub(in crate::tui) git_history_row_hits: Vec<RowHit>,
+    pub(in crate::tui) git_history_row_hits: Vec<(u16, HistorySelection)>,
     pub(in crate::tui) git_history_splitter_y: Option<u16>,
     pub(in crate::tui) git_action_hits: Vec<GitActionHit>,
     pub(in crate::tui) task_output_action_hits: Vec<TaskOutputActionHit>,

@@ -279,16 +279,7 @@ pub(in crate::tui) struct GitHistoryCommit {
     pub(in crate::tui) short_sha: String,
     pub(in crate::tui) subject: String,
     pub(in crate::tui) refs: Vec<GitHistoryRef>,
-    pub(in crate::tui) shared_with_remote: bool,
-    pub(in crate::tui) lane: usize,
-}
-
-impl GitHistoryCommit {
-    pub(in crate::tui) fn has_remote_ref(&self) -> bool {
-        self.refs
-            .iter()
-            .any(|reference| reference.kind == GitHistoryRefKind::Remote)
-    }
+    pub(in crate::tui) ahead: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +306,7 @@ pub(in crate::tui) struct GitCommitFile {
     pub(in crate::tui) status: GitCommitFileStatus,
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 impl GitCommitFile {
     pub(in crate::tui) fn display_path(&self) -> String {
         self.old_path.as_ref().map_or_else(
@@ -382,62 +374,6 @@ pub(in crate::tui) enum GitPanelRowKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct GitPanelRow {
     pub(in crate::tui) kind: GitPanelRowKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tui) enum GitHistoryRowKind {
-    Commit(GitHistoryCommit),
-    File(GitCommitFile),
-    Message,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tui) struct GitHistoryLine {
-    pub(in crate::tui) text: String,
-    pub(in crate::tui) kind: GitHistoryRowKind,
-    pub(in crate::tui) lane: Option<usize>,
-    pub(in crate::tui) shared_with_remote: bool,
-}
-
-impl GitHistoryLine {
-    pub(in crate::tui) fn plain(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            kind: GitHistoryRowKind::Message,
-            lane: None,
-            shared_with_remote: false,
-        }
-    }
-
-    pub(in crate::tui) fn commit(
-        commit: GitHistoryCommit,
-        expanded: bool,
-        icon_mode: IconMode,
-    ) -> Self {
-        let marker = tree_expansion_marker(true, expanded, icon_mode);
-        let shared_with_remote = commit.shared_with_remote;
-        let refs = git_history_ref_display(&commit.refs);
-        let refs = if refs.is_empty() {
-            String::new()
-        } else {
-            format!(" {refs}")
-        };
-        Self {
-            text: format!("{marker}{}{}", commit.subject, refs),
-            lane: Some(commit.lane),
-            shared_with_remote,
-            kind: GitHistoryRowKind::Commit(commit),
-        }
-    }
-
-    pub(in crate::tui) fn file(file: GitCommitFile) -> Self {
-        Self {
-            text: format!("  {}", file.display_path()),
-            kind: GitHistoryRowKind::File(file),
-            lane: None,
-            shared_with_remote: false,
-        }
-    }
 }
 
 const NO_GIT_PANEL_ACTIONS: &[GitPanelAction] = &[];
@@ -613,6 +549,7 @@ pub(in crate::tui) struct GeneratedGitCommitPrefill {
     pub(in crate::tui) command: String,
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn git_panel_lines(snapshot: &GitStatusSnapshot) -> Vec<String> {
     git_panel_rows(snapshot)
         .into_iter()
@@ -641,17 +578,6 @@ pub(in crate::tui) fn git_panel_rows(snapshot: &GitStatusSnapshot) -> Vec<GitPan
     }
     push_stash_group(&mut lines, &snapshot.stashes);
     lines
-}
-
-fn git_history_ref_display(refs: &[GitHistoryRef]) -> String {
-    refs.iter()
-        .map(|reference| match reference.kind {
-            GitHistoryRefKind::Local => reference.name.clone(),
-            GitHistoryRefKind::Remote => format!("remote:{}", reference.name),
-            GitHistoryRefKind::Tag => format!("tag:{}", reference.name),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 pub(in crate::tui) fn push_git_group(

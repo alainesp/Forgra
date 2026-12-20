@@ -747,7 +747,7 @@ impl TuiApp {
         match snapshot.git_history {
             Ok(history) => self.apply_git_history_refresh(history),
             Err(error) => {
-                if self.git_history == GitHistorySnapshot::default() {
+                if !self.history_loaded {
                     self.git_history = GitHistorySnapshot::unavailable(error.clone());
                 }
                 warnings.push(format!("Git history refresh failed: {error}"));
@@ -802,53 +802,11 @@ impl TuiApp {
         self.clamp_git_refresh_selection();
     }
 
-    fn apply_git_history_refresh(&mut self, refreshed_history: GitHistorySnapshot) {
-        let visible_commits = refreshed_history
-            .commits
-            .iter()
-            .map(|commit| commit.sha.clone())
-            .collect::<BTreeSet<_>>();
-        let previous_file_cache = std::mem::take(&mut self.git_history_file_cache);
-        self.git_history_file_cache = previous_file_cache
-            .into_iter()
-            .filter(|(sha, _)| visible_commits.contains(sha))
-            .collect();
-        if self
-            .git_history_expanded_commit
-            .as_ref()
-            .is_some_and(|sha| !visible_commits.contains(sha))
-        {
-            self.git_history_expanded_commit = None;
-        }
-        if let Some(sha) = &self.git_history_expanded_commit
-            && !self.git_history_file_cache.contains_key(sha)
-            && self
-                .pending_history
-                .as_ref()
-                .is_none_or(|(pending, _)| pending != sha)
-            && let Some(commit) = refreshed_history.commits.iter().find(|c| &c.sha == sha)
-        {
-            self.request_history_files(sha.clone(), commit.short_sha.clone());
-        }
-        self.git_history = refreshed_history;
-    }
-
     fn clamp_git_refresh_selection(&mut self) {
         let line_count = git_panel_row_count(&self.git_status);
         if self.git_selected_line >= line_count {
             self.git_selected_line = line_count.saturating_sub(1);
         }
-        let history_count = git_history_rows(
-            &self.git_history,
-            self.git_history_expanded_commit.as_deref(),
-            &self.git_history_file_cache,
-            self.icon_mode,
-        )
-        .len();
-        if self.git_history_selected_line >= history_count {
-            self.git_history_selected_line = history_count.saturating_sub(1);
-        }
-        self.git_history_scroll = self.git_history_scroll.min(history_count.saturating_sub(1));
     }
 
     pub(in crate::tui) fn persist_tui_state(&mut self) {

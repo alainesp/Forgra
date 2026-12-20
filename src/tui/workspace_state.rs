@@ -169,6 +169,10 @@ pub(super) fn capture_tui_state(app: &TuiApp) -> TuiState {
         git_panel_focus: Some(git_panel_focus_id(app.git_panel_focus).to_owned()),
         git_selected_line: Some(app.git_selected_line),
         git_history_selected_line: Some(app.git_history_selected_line),
+        history_selection: app
+            .history_restore
+            .clone()
+            .or_else(|| app.history_selection()),
         git_history_scroll: Some(app.git_history_scroll),
         git_history_expanded_commit: app.git_history_expanded_commit.clone(),
         git_history_height_percent: Some(app.git_history_height_percent),

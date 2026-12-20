@@ -704,6 +704,8 @@ pub(super) struct TuiState {
     pub(super) git_selected_line: Option<usize>,
     #[serde(default)]
     pub(super) git_history_selected_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) history_selection: Option<HistorySelection>,
     #[serde(default)]
     pub(super) git_history_scroll: Option<usize>,
     #[serde(default)]

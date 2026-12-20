@@ -178,7 +178,7 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('q') => Ok(self.request_quit()),
             KeyCode::Esc => {
-                if matches!(self.focus_pane, FocusPane::Side | FocusPane::Composer) {
+                if self.focus_pane == FocusPane::Composer {
                     self.focus_pane = FocusPane::Main;
                 } else {
                     self.handle_active_tab_key(key, app_tx, log_tx)?;
@@ -446,6 +446,10 @@ impl TuiApp {
         }
         if is_ctrl_char(key, 'g') {
             self.reveal_side_panel(SidePanel::Git);
+            return true;
+        }
+        if key.code == KeyCode::Esc && self.focus_pane == FocusPane::Side {
+            self.focus_pane = FocusPane::Main;
             return true;
         }
         if key.code == KeyCode::F(6) {
@@ -1401,12 +1405,7 @@ impl TuiApp {
                 SidePanel::Git => {
                     if let Some(hit) = self.git_action_hit_at(column, row) {
                         self.run_git_action_hit(hit, app_tx);
-                    } else if self
-                        .layout
-                        .git_history_row_hits
-                        .iter()
-                        .any(|hit| hit.y == row)
-                    {
+                    } else if self.layout.git_history_splitter_y.is_some_and(|y| row > y) {
                         self.handle_git_history_row_click(row);
                     } else {
                         self.handle_git_row_click(row);
@@ -1725,12 +1724,7 @@ impl TuiApp {
                     }
                 }
                 SidePanel::Git => {
-                    if self
-                        .layout
-                        .git_history_row_hits
-                        .iter()
-                        .any(|hit| hit.y == row)
-                    {
+                    if self.layout.git_history_splitter_y.is_some_and(|y| row > y) {
                         self.git_panel_focus = GitPanelFocus::History;
                         self.move_git_history_selection(delta);
                     } else {
@@ -2412,38 +2406,52 @@ impl TuiApp {
     }
 
     fn handle_git_history_row_click(&mut self, row: u16) {
-        let Some(row_hit) = self
+        self.git_panel_focus = GitPanelFocus::History;
+        // Expanding or wrapping the first click may move the target under the cursor.
+        if let Some((time, ClickTarget::History(key, y))) = &self.mouse.last_click
+            && *y == row
+            && time.elapsed() <= DOUBLE_CLICK_WINDOW
+        {
+            let key = key.clone();
+            self.mouse.last_click = None;
+            if let Some(index) = self.history_items().locate(&key)
+                && matches!(self.history_items().get(index), Some(HistoryItem::File(_)))
+            {
+                self.select_history(index);
+                self.activate_selected_git_history_row(true);
+            }
+            return;
+        }
+        let Some((_, key)) = self
             .layout
             .git_history_row_hits
             .iter()
-            .find(|hit| hit.y == row)
-            .cloned()
+            .find(|(y, _)| *y == row)
         else {
             return;
         };
-        let line_count = git_history_rows(
-            &self.git_history,
-            self.git_history_expanded_commit.as_deref(),
-            &self.git_history_file_cache,
-            self.icon_mode,
-        )
-        .len();
-        self.git_history_selected_line = row_hit.index.min(line_count.saturating_sub(1));
-        self.git_panel_focus = GitPanelFocus::History;
-        let double_click = self.record_click(ClickTarget::GitRow(
-            git_panel_lines(&self.git_status)
-                .len()
-                .saturating_add(1)
-                .saturating_add(self.git_history_selected_line),
-        ));
-        self.activate_selected_git_history_row(double_click);
+        let Some(index) = self.history_items().locate(key) else {
+            return;
+        };
+        let same_item = matches!(&self.mouse.last_click, Some((time, ClickTarget::History(previous, _)))
+            if previous == key && time.elapsed() <= DOUBLE_CLICK_WINDOW);
+        self.record_click(ClickTarget::History(key.clone(), row));
+        self.select_history(index);
+        if !same_item || matches!(self.history_items().get(index), Some(HistoryItem::File(_))) {
+            self.activate_selected_git_history_row(same_item);
+        }
     }
 
     pub(in crate::tui) fn record_click(&mut self, target: ClickTarget) -> bool {
         let now = Instant::now();
-        let double_click = self.mouse.last_click.is_some_and(|(last, last_target)| {
-            last_target == target && now.saturating_duration_since(last) <= DOUBLE_CLICK_WINDOW
-        });
+        let double_click = self
+            .mouse
+            .last_click
+            .as_ref()
+            .is_some_and(|(last, last_target)| {
+                last_target == &target
+                    && now.saturating_duration_since(*last) <= DOUBLE_CLICK_WINDOW
+            });
         self.mouse.last_click = Some((now, target));
         double_click
     }

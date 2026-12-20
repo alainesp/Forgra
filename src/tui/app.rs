@@ -85,6 +85,10 @@ pub struct TuiApp {
     pub(super) git_panel_focus: GitPanelFocus,
     pub(super) git_selected_line: usize,
     pub(super) git_history_selected_line: usize,
+    pub(super) history_loaded: bool,
+    pub(super) history_file_error: Option<String>,
+    pub(super) history_restore: Option<HistorySelection>,
+    pub(super) history_line_offset: usize,
     pub(super) git_history_scroll: usize,
     pub(super) git_history_expanded_commit: Option<String>,
     pub(super) pending_history: Option<(String, PendingHistory)>,
@@ -549,6 +553,14 @@ impl TuiApp {
             git_panel_focus: restore_git_panel_focus(&ui_state),
             git_selected_line: ui_state.git_selected_line.unwrap_or(0),
             git_history_selected_line: ui_state.git_history_selected_line.unwrap_or(0),
+            history_loaded: false,
+            history_file_error: None,
+            history_restore: ui_state.history_selection.clone().or_else(|| {
+                ui_state
+                    .git_history_selected_line
+                    .map(HistorySelection::Legacy)
+            }),
+            history_line_offset: 0,
             git_history_scroll: ui_state.git_history_scroll.unwrap_or(0),
             git_history_expanded_commit: ui_state.git_history_expanded_commit.clone(),
             pending_history: None,

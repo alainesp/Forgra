@@ -22,19 +22,17 @@ pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistory
             "refs/tags",
         ],
     )?);
-    if !git_revision_resolves(base, "HEAD^{commit}")? {
-        return Ok(GitHistorySnapshot {
-            commits: Vec::new(),
-            error: None,
-        });
-    }
-
-    let upstream_resolves = git_revision_resolves(base, "@{upstream}^{commit}")?;
-    let shared_commits = if upstream_resolves {
-        Some(load_git_history_upstream_commits(base)?)
-    } else {
-        None
+    let Some(head) = resolve_history_revision(base, "HEAD^{commit}")? else {
+        return Ok(GitHistorySnapshot::default());
     };
+    let upstream = resolve_history_revision(base, "@{upstream}^{commit}")?;
+    let mut ahead = BTreeSet::new();
+    if let Some(upstream) = &upstream {
+        let range = format!("{upstream}..{head}");
+        let output =
+            run_tui_git_checked_at(base, ["rev-list", "--date-order", "--max-count=50", &range])?;
+        ahead.extend(output.stdout.lines().map(str::to_owned));
+    }
 
     let mut args = vec![
         "log".to_owned(),
@@ -42,43 +40,20 @@ pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistory
         "--date-order".to_owned(),
         "--format=%x1f%H%x1f%h%x1f%s".to_owned(),
         "--max-count=50".to_owned(),
-        "HEAD".to_owned(),
+        head,
     ];
-    if upstream_resolves {
-        args.push("@{upstream}".to_owned());
-    }
+    args.extend(upstream);
 
     let output = run_tui_git_checked_at(base, args)?;
     Ok(GitHistorySnapshot {
-        commits: parse_git_history_log_with_shared_commits(
-            &output.stdout,
-            &refs,
-            shared_commits.as_ref(),
-        ),
+        commits: parse_git_history_log(&output.stdout, &refs, &ahead),
         error: None,
     })
 }
 
-fn load_git_history_upstream_commits(base: &Utf8Path) -> Result<BTreeSet<String>> {
-    let output = run_tui_git_checked_at(
-        base,
-        ["rev-list", "--date-order", "--max-count=50", "@{upstream}"],
-    )?;
-    Ok(parse_git_history_shared_commits(&output.stdout))
-}
-
-fn parse_git_history_shared_commits(output: &str) -> BTreeSet<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn git_revision_resolves(base: &Utf8Path, revision: &str) -> Result<bool> {
+fn resolve_history_revision(base: &Utf8Path, revision: &str) -> Result<Option<String>> {
     let output = run_tui_git_raw_at(base, ["rev-parse", "--verify", "--quiet", revision])?;
-    Ok(output.success)
+    Ok(output.success.then(|| output.stdout.trim().to_owned()))
 }
 
 pub(in crate::tui) fn parse_git_history_refs(output: &str) -> BTreeMap<String, Vec<GitHistoryRef>> {
@@ -143,25 +118,16 @@ impl GitHistoryRef {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
 pub(in crate::tui) fn parse_git_history_log(
     output: &str,
     refs: &BTreeMap<String, Vec<GitHistoryRef>>,
-) -> Vec<GitHistoryCommit> {
-    parse_git_history_log_with_shared_commits(output, refs, None)
-}
-
-fn parse_git_history_log_with_shared_commits(
-    output: &str,
-    refs: &BTreeMap<String, Vec<GitHistoryRef>>,
-    shared_commits: Option<&BTreeSet<String>>,
+    ahead: &BTreeSet<String>,
 ) -> Vec<GitHistoryCommit> {
     output
         .lines()
         .filter_map(|line| {
             let marker = line.find('\x1f')?;
-            let graph = &line[..marker];
-            let fields = line[marker + 1..].split('\x1f').collect::<Vec<_>>();
+            let fields = line[marker + 1..].splitn(3, '\x1f').collect::<Vec<_>>();
             if fields.len() != 3 {
                 return None;
             }
@@ -171,33 +137,15 @@ fn parse_git_history_log_with_shared_commits(
             if sha.is_empty() || short_sha.is_empty() {
                 return None;
             }
-            let mut commit = GitHistoryCommit {
+            Some(GitHistoryCommit {
                 sha: sha.to_owned(),
                 short_sha: short_sha.to_owned(),
                 subject: subject.to_owned(),
                 refs: refs.get(sha).cloned().unwrap_or_default(),
-                shared_with_remote: false,
-                lane: git_graph_lane_index(graph),
-            };
-            commit.shared_with_remote = shared_commits
-                .map(|commits| commits.contains(sha))
-                .unwrap_or_else(|| commit.has_remote_ref());
-            Some(commit)
+                ahead: ahead.contains(sha),
+            })
         })
         .collect()
-}
-
-fn git_graph_lane_index(graph: &str) -> usize {
-    graph
-        .chars()
-        .position(|ch| matches!(ch, '*' | 'o'))
-        .map(|index| {
-            graph[..index]
-                .chars()
-                .filter(|ch| matches!(ch, '|' | '\\' | '/'))
-                .count()
-        })
-        .unwrap_or(0)
 }
 
 pub(in crate::tui) fn load_git_commit_files(
@@ -302,36 +250,4 @@ pub(in crate::tui) fn parse_git_commit_file_status_z(
             })
         })
         .collect()
-}
-
-pub(in crate::tui) fn git_history_rows(
-    snapshot: &GitHistorySnapshot,
-    expanded_commit: Option<&str>,
-    file_cache: &BTreeMap<String, Vec<GitCommitFile>>,
-    icon_mode: IconMode,
-) -> Vec<GitHistoryLine> {
-    if let Some(error) = &snapshot.error {
-        return vec![
-            GitHistoryLine::plain("history unavailable"),
-            GitHistoryLine::plain(error.clone()),
-        ];
-    }
-    if snapshot.commits.is_empty() {
-        return vec![GitHistoryLine::plain("No commits found")];
-    }
-    let mut rows = Vec::new();
-    for commit in &snapshot.commits {
-        let expanded = expanded_commit == Some(commit.sha.as_str());
-        rows.push(GitHistoryLine::commit(commit.clone(), expanded, icon_mode));
-        if expanded {
-            match file_cache.get(&commit.sha) {
-                Some(files) if files.is_empty() => {
-                    rows.push(GitHistoryLine::plain("  no changed files"));
-                }
-                Some(files) => rows.extend(files.iter().cloned().map(GitHistoryLine::file)),
-                None => rows.push(GitHistoryLine::plain("  loading files...")),
-            }
-        }
-    }
-    rows
 }

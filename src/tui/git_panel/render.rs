@@ -10,20 +10,27 @@ impl TuiApp {
 
         let (status_area, _splitter_area, history_area) =
             git_panel_split_areas(area, self.git_history_height_percent);
-        self.render_git_status_panel(frame, status_area);
+        if history_area.height == 0 {
+            self.git_panel_focus = GitPanelFocus::Status;
+        }
+        self.render_git_status_panel(frame, status_area, history_area.height > 0);
         if history_area.height > 0 {
             self.layout.git_history_splitter_y = Some(history_area.y);
         }
         self.render_git_history_panel(frame, history_area);
     }
 
-    fn render_git_status_panel(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_git_status_panel(&mut self, frame: &mut Frame<'_>, area: Rect, has_history: bool) {
         let lines = git_panel_rows(&self.git_status);
         let visible_rows = area.height.saturating_sub(2) as usize;
         let content_x = area.x.saturating_add(1);
         let content_width = area.width.saturating_sub(2);
-        for (index, line) in lines.iter().enumerate().take(visible_rows) {
-            let y = area.y.saturating_add(1 + index as u16);
+        let focused =
+            self.focus_pane == FocusPane::Side && self.git_panel_focus == GitPanelFocus::Status;
+        let selected = self.git_selected_line.min(lines.len().saturating_sub(1));
+        let start = selected.saturating_add(1).saturating_sub(visible_rows);
+        for (index, line) in lines.iter().enumerate().skip(start).take(visible_rows) {
+            let y = area.y.saturating_add(1 + (index - start) as u16);
             self.layout.git_row_hits.push(RowHit { index, y });
             push_git_action_hits(
                 &mut self.layout.git_action_hits,
@@ -46,62 +53,34 @@ impl TuiApp {
                 .style(git_status_style(line.status(), self.palette))
             })
             .collect::<Vec<_>>();
+        let mut block = focused_panel_block("Git status", focused, self.palette);
+        if focused && has_history {
+            block = block.title_bottom("Tab History");
+        }
         let mut state = ListState::default();
         if !items.is_empty() {
-            state.select(Some(self.git_selected_line.min(items.len() - 1)));
+            state.select(Some(selected));
         }
-        let list = List::new(items)
-            .block(focused_panel_block(
-                "Git status",
-                self.focus_pane == FocusPane::Side && self.git_panel_focus == GitPanelFocus::Status,
-                self.palette,
-            ))
-            .highlight_style(self.palette.selection_style());
+        let list = List::new(items).block(block).highlight_style(if focused {
+            self.palette.selection_style()
+        } else {
+            Style::default()
+        });
         frame.render_stateful_widget(list, area, &mut state);
+        if !focused && !lines.is_empty() && visible_rows > 0 {
+            self.mark_git_selection(frame, area.x, area.y + 1 + (selected - start) as u16);
+        }
     }
 
-    fn render_git_history_panel(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let lines = git_history_rows(
-            &self.git_history,
-            self.git_history_expanded_commit.as_deref(),
-            &self.git_history_file_cache,
-            self.icon_mode,
-        );
-        let visible_rows = area.height.saturating_sub(2) as usize;
-        self.git_history_scroll = clamp_selection_scroll(
-            self.git_history_selected_line
-                .min(lines.len().saturating_sub(1)),
-            self.git_history_scroll,
-            visible_rows,
-            lines.len(),
-        );
-        for (screen_index, index) in (self.git_history_scroll..lines.len())
-            .take(visible_rows)
-            .enumerate()
-        {
-            let y = area.y.saturating_add(1 + screen_index as u16);
-            self.layout.git_history_row_hits.push(RowHit { index, y });
-        }
-        let items = lines
-            .iter()
-            .map(|line| {
-                ListItem::new(Line::from(git_history_row_display(line, area.width)))
-                    .style(git_history_style(line, self.palette))
-            })
-            .collect::<Vec<_>>();
-        let mut state = ListState::default();
-        if !items.is_empty() {
-            state.select(Some(self.git_history_selected_line.min(items.len() - 1)));
-        }
-        let list = List::new(items)
-            .block(focused_panel_block(
-                "History",
-                self.focus_pane == FocusPane::Side
-                    && self.git_panel_focus == GitPanelFocus::History,
-                self.palette,
-            ))
-            .highlight_style(self.palette.selection_style());
-        frame.render_stateful_widget(list, area, &mut state);
+    pub(super) fn mark_git_selection(&self, frame: &mut Frame<'_>, x: u16, y: u16) {
+        let marker = if self.icon_mode == IconMode::Ascii {
+            ">"
+        } else {
+            "▏"
+        };
+        frame.buffer_mut()[(x, y)]
+            .set_symbol(marker)
+            .set_style(self.palette.muted_style());
     }
 }
 
@@ -150,50 +129,6 @@ pub(in crate::tui) fn git_panel_split_areas(
         height: history_height.saturating_add(1),
     };
     (status_area, splitter_area, history_area)
-}
-
-pub(in crate::tui) fn clamp_selection_scroll(
-    selected: usize,
-    scroll: usize,
-    visible_rows: usize,
-    row_count: usize,
-) -> usize {
-    if row_count == 0 || visible_rows == 0 {
-        return 0;
-    }
-    let max_scroll = row_count.saturating_sub(visible_rows);
-    if selected < scroll {
-        selected.min(max_scroll)
-    } else if selected >= scroll.saturating_add(visible_rows) {
-        selected
-            .saturating_sub(visible_rows.saturating_sub(1))
-            .min(max_scroll)
-    } else {
-        scroll.min(max_scroll)
-    }
-}
-
-fn git_history_row_display(row: &GitHistoryLine, width: u16) -> String {
-    truncate_display_width(&row.text, width.saturating_sub(2) as usize)
-}
-
-pub(in crate::tui) fn git_history_style(row: &GitHistoryLine, palette: ThemePalette) -> Style {
-    match &row.kind {
-        GitHistoryRowKind::Commit(_) if row.shared_with_remote => palette.text_style(),
-        GitHistoryRowKind::Commit(_) => {
-            let colors = [
-                palette.success,
-                palette.warning,
-                palette.accent,
-                palette.renamed,
-                palette.text,
-            ];
-            let lane = row.lane.unwrap_or(0);
-            Style::default().fg(colors[lane % colors.len()])
-        }
-        GitHistoryRowKind::File(file) => file.status.style(palette),
-        GitHistoryRowKind::Message => palette.muted_style(),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

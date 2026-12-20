@@ -1409,6 +1409,9 @@ fn main() {
                 }
                 "turn/start" if line.contains("async-ask-probe") => {
                     write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"ask-race\"}}");
+                    for method in ["item/started", "item/completed"] {
+                        writeln!(stdout, "{{\"method\":\"{method}\",\"params\":{{\"turnId\":\"ask-race\",\"item\":{{\"type\":\"agentMessage\",\"id\":\"eta\",\"delivery\":\"async\",\"questions\":null,\"text\":\"ETA five minutes\"}}}}}}").unwrap();
+                    }
                     stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"turnId\":\"ask-race\",\"item\":{\"type\":\"agentMessage\",\"id\":\"async-ask\",\"delivery\":\"async\",\"text\":\"Which color?\",\"questions\":[{\"title\":\"Which color?\",\"options\":[\"Blue\",\"Green\"]}]}}}\n").unwrap();
                     stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"ask-race\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"async-ask\",\"delivery\":\"async\",\"text\":\"Which color?\",\"questions\":[{\"title\":\"Which color?\",\"options\":[\"Blue\",\"Green\"]}]}]}}}\n").unwrap();
                     stdout.flush().unwrap();

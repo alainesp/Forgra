@@ -604,7 +604,10 @@ fn render_blocks(
         TranscriptEvent::ToolOutput {
             method: Some(method),
             ..
-        } => method == codex_session::ACP_PLAN_QUESTION,
+        } => {
+            method == codex_session::ACP_PLAN_QUESTION
+                || crate::codex_semantic::assistant_marker(event)
+        }
         _ => false,
     }) {
         legacy = codex_session::conversation_events(events, InteractiveHarness::Codex);

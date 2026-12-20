@@ -4055,60 +4055,6 @@ fn persist_codex_session_terminal_success(
     })
 }
 
-// Some Codex workers send a completed message without streaming all of it.
-// Track only the current answer so an item echoed in turn/completed is shown once.
-#[derive(Default)]
-struct AskAnswer {
-    item_id: Option<String>,
-    text: String,
-}
-
-impl AskAnswer {
-    fn observe(
-        &mut self,
-        method: &str,
-        params: &Value,
-        turn_id: &str,
-    ) -> Option<crate::artifacts::TranscriptEvent> {
-        let item = match method {
-            "item/agentMessage/delta" => {
-                let id = params["itemId"]
-                    .as_str()
-                    .or_else(|| params["item_id"].as_str());
-                if self.item_id.as_deref() != id {
-                    self.text.clear();
-                    self.item_id = id.map(str::to_owned);
-                }
-                self.text.push_str(params["delta"].as_str()?);
-                return None;
-            }
-            "item/completed" => crate::codex_semantic::codex_notification_item(params)?,
-            "turn/completed" if params["turn"]["id"] == turn_id => {
-                params["turn"]["items"].as_array()?.iter().rev().find(|i| {
-                    matches!(i["type"].as_str(), Some("agentMessage" | "agent_message"))
-                })?
-            }
-            _ => return None,
-        };
-        if !matches!(
-            item["type"].as_str(),
-            Some("agentMessage" | "agent_message")
-        ) {
-            return None;
-        }
-        let id = item["id"].as_str();
-        let text = item["text"].as_str()?;
-        let missing = if self.item_id.is_some() && id.is_some() && self.item_id.as_deref() != id {
-            text
-        } else {
-            text.strip_prefix(&self.text).unwrap_or(text)
-        };
-        self.item_id = id.map(str::to_owned);
-        self.text = text.to_owned();
-        (!missing.is_empty()).then(|| crate::artifacts::TranscriptEvent::agent(missing))
-    }
-}
-
 struct CodexProviderTurn<'a> {
     thread_id: &'a str,
     turn_id: String,
@@ -4230,7 +4176,7 @@ async fn read_codex_provider_turn(
     };
     let mut reviews = crate::codex_semantic::ReviewDecisions::default();
     let mut compaction_notice_tracker = CodexContextCompactionTracker::default();
-    let mut answer = context.ask.map(|_| AskAnswer::default());
+    let mut messages = crate::codex_semantic::AssistantMessages::default();
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
     let mut plan = is_plan_request(context.options)
         .then(crate::harness_adapters::CodexFinalMessageTracker::default);
@@ -4421,14 +4367,14 @@ async fn read_codex_provider_turn(
                 {
                     continue;
                 }
-                let completed = answer
-                    .as_mut()
-                    .filter(|_| !questions.pending())
-                    .and_then(|a| a.observe(&method, &params, turn_id));
-                if !(plan.is_some() && method == "item/plan/delta")
-                    && let Some(event) = completed
-                        .or_else(|| codex_notification_transcript_event(&method, &params, ""))
+                let mut events = messages.observe(&method, &params);
+                if method != "item/agentMessage/delta"
+                    && !(plan.is_some() && method == "item/plan/delta")
+                    && let Some(event) = codex_notification_transcript_event(&method, &params, "")
                 {
+                    events.push(event);
+                }
+                for event in events {
                     log_writer.write_semantic_event(&event)?;
                     push_persisted_event(
                         &log_writer.markdown,
@@ -5628,7 +5574,7 @@ pub(super) fn conversation_events(
             body,
             ..
         } = event
-            && method == PLAN_STREAM
+            && (method == PLAN_STREAM || method == crate::codex_semantic::ASSISTANT_MESSAGE)
         {
             let latest = revisions.entry(turn).or_insert(status);
             projected.to_mut()[index] =

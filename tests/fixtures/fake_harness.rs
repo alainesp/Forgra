@@ -470,6 +470,11 @@ fn run_fake_codex_app_server(mode: &str) {
                 continue;
             }
             if mode == "codex-app-idle-recovery-stale-turn" && turn_start_count == 2 {
+                for method in ["item/started", "item/completed"] {
+                    println!(
+                        r#"{{"method":"{method}","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","item":{{"type":"agentMessage","delivery":"async","phase":"final_answer","id":"eta","questions":null,"text":"ETA five minutes"}}}}}}"#
+                    );
+                }
                 let stale_turn_id_json = json_string("turn_fake_1");
                 let stale_agent_delta = "stale agent delta from turn 1";
                 let stale_agent_delta_json = json_string(stale_agent_delta);

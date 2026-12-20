@@ -1762,6 +1762,15 @@ async fn codex_async_ask_question_survives_completion_race_and_stays_read_only()
         if let Some(q) = &codex_session_tab_ref(&app, tab).pending_question {
             assert!(!answered);
             assert_eq!(q.question, "Which color?");
+            app.drain_codex_session_output_buffer(tab);
+            assert_eq!(
+                codex_session_tab_ref(&app, tab)
+                    .semantic_transcript
+                    .iter()
+                    .filter(|event| event.body() == "ETA five minutes")
+                    .count(),
+                1
+            );
             answered = true;
             let answer = HarnessLiveAnswer {
                 selected_index: 1,
@@ -1807,7 +1816,7 @@ async fn codex_async_ask_question_survives_completion_race_and_stays_read_only()
         .iter()
         .map(TranscriptEvent::body)
         .collect::<String>();
-    for expected in ["Which color?", "Green", "Codex reply"] {
+    for expected in ["ETA five minutes", "Which color?", "Green", "Codex reply"] {
         assert_eq!(text.matches(expected).count(), 1, "{text}");
     }
 }

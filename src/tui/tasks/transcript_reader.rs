@@ -253,7 +253,14 @@ impl IndexedFile {
         let mut reader = BufReader::new(fs::File::open(path)?);
         let mut trailing = true;
         for (i, event) in self.index.events.iter().enumerate().rev() {
-            if !matches!(event, TranscriptEvent::Agent { .. }) {
+            if self.index.owners[i] == usize::MAX
+                || matches!(event, TranscriptEvent::ToolOutput {name: Some(n), ..} if crate::codex_semantic::assistant_marker(event) && n == "async")
+            {
+                continue;
+            }
+            if !matches!(event, TranscriptEvent::Agent { .. })
+                && !crate::codex_semantic::assistant_marker(event)
+            {
                 if self.index.owners[i] != i
                     || context_compaction_notice_body(event).is_some()
                     || trailing
@@ -575,6 +582,7 @@ fn parameter_ranges(header: &str, start: u64) -> Vec<std::ops::Range<u64>> {
 
 pub(in crate::tui) fn streamed_message(event: &TranscriptEvent) -> bool {
     matches!(event, TranscriptEvent::Agent { .. })
+        || crate::codex_semantic::assistant_marker(event)
         || matches!(event, TranscriptEvent::ToolOutput { method: Some(method), .. }
             if method == codex_session::PLAN_STREAM)
 }
@@ -646,6 +654,17 @@ impl TranscriptIndex {
             },
         )?;
         self.owners = record_owners(&self.events);
+        // Resolve revisions before pagination. Keep physical lengths for steering
+        // offsets but exclude obsolete records from all page and copy ranges.
+        let mut latest = std::collections::HashMap::new();
+        for (i, event) in self.events.iter().enumerate().rev() {
+            if crate::codex_semantic::assistant_marker(event)
+                && let Some(id) = event.item_id()
+                && *latest.entry(id).or_insert(event.status()) != event.status()
+            {
+                self.owners[i] = usize::MAX;
+            }
+        }
         self.rebuild_sections();
         Ok(())
     }
@@ -666,7 +685,7 @@ impl TranscriptIndex {
         let mut bytes = 0;
         for (i, event) in self.events.iter().enumerate() {
             let streamed = streamed_message(event);
-            if streamed {
+            if streamed && self.owners[i] == i {
                 bytes += self.body_len(i);
             }
             self.stream_bytes.push(bytes);
@@ -1263,10 +1282,11 @@ pub(in crate::tui) fn indexed_session_history(
             // Updates shown on an earlier page consume steering positions
             // here, where they occurred in the physical stream.
             if range.contains(&i) {
-                body_lengths
-                    .last_mut()
-                    .unwrap()
-                    .skip(full.body_len(i).max(1));
+                if let Some(span) = body_lengths.last_mut() {
+                    span.skip(full.body_len(i).max(1));
+                } else {
+                    preceding_bytes += full.body_len(i).max(1);
+                }
             }
             continue;
         }
@@ -2054,6 +2074,33 @@ mod tests {
         fs::write(&path, data).unwrap();
         let text = copy_folded_transcript(&path, &folds).unwrap();
         assert!(text.contains("output-256") && !text.contains("output-255"));
+    }
+
+    #[test]
+    fn indexed_transcript_codex_message_revisions_and_copy() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut messages = crate::codex_semantic::AssistantMessages::default();
+        let mut data = String::new();
+        for (id, text) in [
+            ("a", "old".repeat(SECTION_BYTES)),
+            ("b", "**ETA**".into()),
+            ("a", "**ETA**".into()),
+        ] {
+            let params = serde_json::json!({"item":{"type":"agentMessage","id":id,"text":text}});
+            for event in messages.observe("item/completed", &params) {
+                data.push_str(&encode_transcript_event(&event).unwrap());
+            }
+        }
+        fs::write(&path, data).unwrap();
+        let source = indexed_history(&path, &Default::default(), false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.indexes[0].totals().items, 2);
+        assert_eq!(source.events.len(), 2);
+        let copy = copy_folded_transcript(&path, &Default::default()).unwrap();
+        assert_eq!(copy.matches("ETA").count(), 2);
+        assert!(!copy.contains("old") && !copy.contains("forgra/"));
     }
 
     #[test]

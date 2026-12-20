@@ -772,9 +772,19 @@ fn replay_original(
         };
         (!streamed).then_some(answer)
     };
-    let mut keep_streamed_answer = false;
+    let mut keep_streamed_answer = answer.as_ref().is_some_and(|answer| {
+        activity
+            .iter()
+            .rev()
+            .find(|event| {
+                crate::codex_semantic::assistant_marker(event)
+                    && matches!(event, TranscriptEvent::ToolOutput { name: None, .. })
+            })
+            .is_some_and(|event| event.body().trim() == answer.trim())
+    });
     // The last agent message can contain both commentary and the streamed answer.
-    if let Some(answer) = &answer
+    if !keep_streamed_answer
+        && let Some(answer) = &answer
         && let Some(index) = activity
             .iter()
             .rposition(|event| matches!(event, TranscriptEvent::Agent { .. }))

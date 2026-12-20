@@ -3,8 +3,8 @@ use super::super::deps::*;
 use super::super::*;
 use crate::codex_app_server::{CodexAppServerMessage, CodexAppServerRawJsonlTail};
 use crate::codex_semantic::{
-    codex_item_is_agent_or_plan_output, codex_item_is_turn_progress, codex_notification_item,
-    codex_notification_transcript_event,
+    AssistantKey, async_message, codex_item_is_agent_or_plan_output, codex_item_is_turn_progress,
+    codex_notification_item, codex_notification_transcript_event,
 };
 use crate::harness_output::{BoundedTextTail, append_bytes_lossless};
 
@@ -248,7 +248,25 @@ pub(super) async fn handle_codex_notification(
     {
         bail!("unexpected tool use during Plan classification");
     }
-    if let Some(event) = codex_notification_transcript_event(method, params, raw) {
+    if method == "item/completed"
+        && let Some(item) = codex_notification_item(params)
+    {
+        // Capture the anonymous ordinal before observe advances it.
+        final_message.set_completed_item(item);
+    }
+    for event in final_message.messages.observe(method, params) {
+        emit_semantic_transcript_event(request, event);
+    }
+    if method == "item/agentMessage/delta"
+        && final_message
+            .messages
+            .excluded(&final_message.messages.current_key(params))
+    {
+        return Ok(());
+    }
+    if method != "item/agentMessage/delta"
+        && let Some(event) = codex_notification_transcript_event(method, params, raw)
+    {
         emit_semantic_transcript_event(request, event);
     }
     match method {
@@ -280,12 +298,8 @@ pub(super) async fn handle_codex_notification(
             let message = params.get("message").and_then(Value::as_str).unwrap_or(raw);
             append_stderr(request, stderr, &format!("{message}\n")).await?;
         }
-        "item/completed" => {
-            if let Some(item) = codex_notification_item(params) {
-                final_message.set_completed_item(item);
-            }
-        }
-        "turn/started"
+        "item/completed"
+        | "turn/started"
         | "turn/completed"
         | "turn/diff/updated"
         | "turn/plan/updated"
@@ -351,21 +365,35 @@ pub(super) fn ensure_turn_succeeded(turn: &Value) -> Result<()> {
     }
 }
 
-fn final_turn_text(turn: &Value) -> Option<String> {
-    turn.get("items")?
-        .as_array()?
-        .iter()
-        .rev()
-        .find_map(|item| match item.get("type").and_then(Value::as_str) {
-            Some("agentMessage") => item.get("text").and_then(Value::as_str).map(str::to_owned),
-            Some("plan") => item.get("text").and_then(Value::as_str).map(str::to_owned),
-            _ => None,
-        })
+fn final_turn_text(
+    turn: &Value,
+    messages: &crate::codex_semantic::AssistantMessages,
+) -> Option<String> {
+    let mut ordinal = 0;
+    let mut result = None;
+    for item in turn.get("items")?.as_array()? {
+        if !codex_item_is_agent_or_plan_output(item) {
+            continue;
+        }
+        if item["type"] != "plan" {
+            let key = AssistantKey::next(item, &mut ordinal);
+            if async_message(item) || messages.excluded(&key) {
+                continue;
+            }
+        }
+        if let Some(text) = item["text"].as_str() {
+            result = Some(text);
+        }
+    }
+    result.map(str::to_owned)
 }
 
 #[derive(Default)]
 pub(crate) struct CodexFinalMessageTracker {
+    messages: crate::codex_semantic::AssistantMessages,
     last_output: StreamedItem,
+    last_assistant: Option<AssistantKey>,
+    previous_output: Option<(AssistantKey, String)>,
     plan: StreamedItem,
     completed_plan: Option<String>,
 }
@@ -420,7 +448,23 @@ impl CodexFinalMessageTracker {
         if method == "item/plan/delta" {
             self.plan.push_delta(method, params, delta);
         }
+        let key = (method == "item/agentMessage/delta").then(|| self.messages.current_key(params));
+        self.select_output(key);
         self.last_output.push_delta(method, params, delta);
+    }
+
+    fn select_output(&mut self, key: Option<AssistantKey>) {
+        if key == self.last_assistant {
+            return;
+        }
+        // A late async classification must not displace the preceding result.
+        let previous = std::mem::take(&mut self.last_output);
+        if let Some(old) = self.last_assistant.take()
+            && !self.messages.excluded(&old)
+        {
+            self.previous_output = Some((old, previous.text));
+        }
+        self.last_assistant = key;
     }
 
     pub(crate) fn finish(&self, turn: &Value, native_plan: bool) -> String {
@@ -437,16 +481,37 @@ impl CodexFinalMessageTracker {
                 .unwrap_or(self.plan.text.trim())
                 .to_owned();
         }
-        final_turn_text(turn).unwrap_or_else(|| self.last_output.text.trim().to_owned())
+        final_turn_text(turn, &self.messages).unwrap_or_else(|| {
+            // Delivery can first appear on completion or in the turn summary.
+            if self
+                .last_assistant
+                .as_ref()
+                .is_some_and(|key| self.messages.excluded(key))
+            {
+                return self
+                    .previous_output
+                    .as_ref()
+                    .filter(|(key, _)| !self.messages.excluded(key))
+                    .map(|(_, text)| text.trim().to_owned())
+                    .unwrap_or_default();
+            }
+            self.last_output.text.trim().to_owned()
+        })
     }
 
     fn set_completed_item(&mut self, item: &Value) {
         let Some(text) = item.get("text").and_then(Value::as_str) else {
             return;
         };
-        if codex_item_is_agent_or_plan_output(item) {
-            self.last_output.text = text.to_owned();
+        if !codex_item_is_agent_or_plan_output(item) || async_message(item) {
+            return;
         }
+        let key = (item["type"] != "plan").then(|| self.messages.current_key(item));
+        if key.as_ref().is_some_and(|key| self.messages.excluded(key)) {
+            return;
+        }
+        self.select_output(key);
+        self.last_output.text = text.to_owned();
         if let Some(plan) = native_plan_text(item) {
             self.completed_plan = Some(plan.to_owned());
         }
@@ -599,6 +664,48 @@ mod tests {
             ));
         }
         assert!(ends_rate_limit_wait("error", &json!({"willRetry":false})));
+    }
+
+    #[test]
+    fn codex_message_notifications_do_not_replace_workflow_output() {
+        let mut tracker = CodexFinalMessageTracker::default();
+        let answer = json!({"type":"agentMessage","id":"answer","text":"artifact"});
+        tracker.set_completed_item(&answer);
+        for questions in [Value::Null, json!([{"title":"Color?"}])] {
+            let notice = json!({"type":"agentMessage","id":"notice","delivery":"async","questions":questions,"phase":"final_answer","text":"ETA"});
+            tracker.set_completed_item(&notice);
+            assert_eq!(tracker.finish(&Value::Null, false), "artifact");
+            assert_eq!(
+                tracker.finish(&json!({"items":[answer,notice]}), false),
+                "artifact"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_message_late_async_delivery_invalidates_streamed_fallback() {
+        for method in ["item/completed", "turn/completed"] {
+            for questions in [Value::Null, json!([{"title":"Color?"}])] {
+                let mut tracker = CodexFinalMessageTracker::default();
+                let params = json!({"itemId":"late","delta":"ETA"});
+                tracker.messages.observe("item/agentMessage/delta", &params);
+                tracker.push_delta("item/agentMessage/delta", &params, "ETA");
+                assert_eq!(tracker.finish(&Value::Null, false), "ETA");
+                let item = json!({"type":"agentMessage","id":"late","delivery":"async","questions":questions,"text":"ETA"});
+                let params = json!({"item":item,"turn":{"items":[item]}});
+                tracker.messages.observe(method, &params);
+                assert_eq!(tracker.finish(&params["turn"], false), "");
+                tracker.set_completed_item(
+                    &json!({"type":"agentMessage","id":"answer","text":"artifact"}),
+                );
+                tracker.push_delta("item/agentMessage/delta", &json!({"itemId":"other"}), "ETA");
+                tracker.messages.observe(
+                    "item/completed",
+                    &json!({"type":"agentMessage","id":"other","delivery":"async","text":"ETA"}),
+                );
+                assert_eq!(tracker.finish(&Value::Null, false), "artifact");
+            }
+        }
     }
 
     #[test]

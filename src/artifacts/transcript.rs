@@ -383,6 +383,7 @@ impl TranscriptEventMetadata {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TranscriptStreamCapture {
     auxiliary_agent: String,
+    auxiliary_marker: Option<TranscriptEventMetadata>,
     auxiliary_envelope: bool,
     auxiliary_in_fence: bool,
     auxiliary_outputs: Vec<TranscriptEvent>,
@@ -400,11 +401,24 @@ impl TranscriptStreamCapture {
         request: super::TranscriptRequest,
         mut event: TranscriptEvent,
     ) -> Result<()> {
-        if let TranscriptEvent::Agent { body } = event {
+        let marked = crate::codex_semantic::assistant_marker(&event);
+        if marked
+            && matches!(&event, TranscriptEvent::ToolOutput { name: Some(name), .. } if name == "async")
+        {
+            // Notifications are independent of the structured response stream.
+            return store.append_auxiliary_event(execution, request, &event);
+        }
+        if matches!(event, TranscriptEvent::Agent { .. }) || marked {
+            let marker = marked.then(|| event.metadata());
+            if marker != self.auxiliary_marker {
+                self.flush_agent(store, execution, request, true)?;
+                self.auxiliary_marker = marker;
+                self.auxiliary_in_fence = false;
+            }
             if self.auxiliary_envelope {
                 return Ok(());
             }
-            self.auxiliary_agent.push_str(&body);
+            self.auxiliary_agent.push_str(event.body());
             // Warnings and tools can interrupt a line between a secret's key and value.
             if self.auxiliary_agent.ends_with('\n') {
                 self.flush_agent(store, execution, request, false)?;
@@ -510,7 +524,11 @@ impl TranscriptStreamCapture {
         let body = std::mem::take(&mut self.auxiliary_agent);
         self.auxiliary_in_fence ^= body.matches("```").count() % 2 == 1;
         if !body.trim().is_empty() {
-            store.append_auxiliary_event(execution, request, &TranscriptEvent::agent(body))?;
+            let event = match &self.auxiliary_marker {
+                Some(marker) => marker.clone().into_event(body),
+                None => TranscriptEvent::agent(body),
+            };
+            store.append_auxiliary_event(execution, request, &event)?;
         }
         Ok(())
     }
@@ -1122,6 +1140,52 @@ mod tests {
             let saved = std::fs::read_to_string(path).unwrap();
             assert_eq!(visible_transcript_text(&saved).trim(), "Checking {name}.");
         }
+    }
+
+    #[test]
+    fn auxiliary_transcript_keeps_codex_message_markers_across_envelope() {
+        use crate::artifacts::{ArtifactStore, TaskKind, TaskMetadata, TranscriptRequest};
+        let (_dir, root) = crate::test_support::temp_utf8_dir();
+        let mut task = TaskMetadata::new("plan", root.clone(), None, TaskKind::Workflow, 1);
+        task.record_step_execution_start("plan", 1, time::OffsetDateTime::UNIX_EPOCH);
+        let store = ArtifactStore::create(&root, &task).unwrap();
+        let execution = &task.step_executions[0];
+        let request = TranscriptRequest::Classification {
+            invocation: 1,
+            filename: crate::artifacts::ClassificationFilename::LegacyTranscript,
+        };
+        let path = store
+            .root()
+            .join(&execution.execution_dir)
+            .join(request.filename());
+        let mut capture = TranscriptStreamCapture::default();
+        let mut send = |event| {
+            capture
+                .auxiliary_activity(&store, execution, request, event)
+                .unwrap()
+        };
+        let marker = |id: &str, revision: &str, body: &str, notice: bool| {
+            TranscriptEvent::tool_output(
+                Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                notice.then(|| "async".into()),
+                body,
+            )
+            .with_item_id(Some(id.into()))
+            .with_status(Some(revision.into()))
+        };
+        send(marker("a", "0", "First", false));
+        send(marker("b", "0", "Second", false));
+        send(marker("b", "1", "Revised", false));
+        send(marker("result", "0", "{\"raw\":true}\n", false));
+        send(marker("eta", "0", "ETA", true));
+        send(marker("eta", "1", "Updated", true));
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(!saved.contains("raw"));
+        let events = decode_transcript_events(&saved).unwrap().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0], marker("a", "0", "First", false));
+        assert_eq!(events[2], marker("b", "1", "Revised", false));
+        assert_eq!(events[4], marker("eta", "1", "Updated", true));
     }
 
     #[test]

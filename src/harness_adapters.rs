@@ -2792,6 +2792,7 @@ mod tests {
             semantic_events.contains("\\\"turn\\\":2"),
             "{semantic_events}"
         );
+        assert_eq!(semantic_events.matches("ETA five minutes").count(), 1);
         assert!(
             !semantic_events.contains("stale agent delta from turn 1"),
             "{semantic_events}"

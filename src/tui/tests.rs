@@ -24384,6 +24384,37 @@ fn codex_session_streaming_select_all_copy() {
 }
 
 #[test]
+fn codex_session_streaming_message_revisions_cold_and_warm() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    let mut chat = codex_session_stub("chat");
+    let mut messages = crate::codex_semantic::AssistantMessages::default();
+    for (id, text) in [
+        ("a", "Obsolete"),
+        ("a", "**Five minutes**"),
+        ("b", "**Five minutes**"),
+    ] {
+        chat.semantic_transcript.extend(messages.observe(
+            "item/completed",
+            &json!({"item":{"type":"agentMessage","id":id,"text":text}}),
+        ));
+    }
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.activate_tab_by_id(id);
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 120, 24);
+        assert_eq!(text.matches("Five minutes").count(), 2, "{text}");
+        assert!(
+            !text.contains("Obsolete")
+                && !text.contains("**Five")
+                && !text.contains("forgra/codex-message")
+        );
+    }
+}
+
+#[test]
 fn codex_session_streaming_plan_revisions_preserve_tool_offsets() {
     let (_temp, root) = temp_root();
     let plan = |revision: &str, body: &str| {
@@ -78994,8 +79025,14 @@ fn agent_progress_survives_detach_resets_on_retry_and_stays_out_of_artifacts() {
     send_step_started(&mut app, key, id);
     report(&mut app, "old");
     assert!(app.active_tasks[&key].progress.context.is_none());
+    // Use the runtime's background artifact loader for guarded repaints.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
     let dashboard = app.open_dashboard_task_output_tab(id).unwrap();
     assert!(!render_to_text(&mut app, 120, 32).contains("Ctx 42k"));
+    while let Ok(message) = rx.try_recv() {
+        app.handle_tui_message(message);
+    }
     let height = app.task_output_content_viewport_height(dashboard);
     let assert_artifacts = |app: &mut TuiApp, tab_id| {
         assert!(matches!(

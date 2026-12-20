@@ -571,8 +571,7 @@ fn codex_app_server_message_is_control(message: &CodexAppServerMessage) -> bool 
                 || method.starts_with("item/autoApprovalReview/")
                 || (matches!(method.as_str(), "item/started" | "item/completed")
                     && codex_notification_item(params)
-                        .and_then(crate::codex_semantic::codex_async_questions)
-                        .is_some())
+                        .is_some_and(crate::codex_semantic::async_message))
         }
         CodexAppServerMessage::Response { .. } | CodexAppServerMessage::Invalid { .. } => false,
     }
@@ -1764,13 +1763,14 @@ mod tests {
         for raw in [
             r#"{"id":1,"method":"future/request"}"#,
             r#"{"method":"item/started","params":{"item":{"type":"agentMessage","delivery":"async","questions":[{"title":"Choice?"}]}}}"#,
+            r#"{"method":"item/started","params":{"item":{"type":"agentMessage","delivery":"async","questions":null,"text":"ETA"}}}"#,
             r#"{"method":"turn/completed"}"#,
         ] {
             messages
                 .push(CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned()))
                 .unwrap();
         }
-        assert_eq!(messages.messages().len(), 3);
+        assert_eq!(messages.messages().len(), 4);
         assert!(messages.dropped.is_empty());
     }
 

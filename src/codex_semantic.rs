@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::artifacts::TranscriptEvent;
 #[cfg(test)]
@@ -421,12 +422,185 @@ pub(crate) fn codex_item_is_tool(item: &Value) -> bool {
         )
 }
 
-pub(crate) fn codex_async_questions(item: &Value) -> Option<&[Value]> {
-    if !matches!(
+pub(crate) const ASSISTANT_MESSAGE: &str = "forgra/codex-message";
+
+pub(crate) fn assistant_marker(event: &TranscriptEvent) -> bool {
+    matches!(event, TranscriptEvent::ToolOutput {method: Some(m), ..} if m == ASSISTANT_MESSAGE)
+}
+
+pub(crate) fn async_message(item: &Value) -> bool {
+    matches!(
         codex_item_type(item),
         Some("agentMessage" | "agent_message")
-    ) || item["delivery"] != "async"
-    {
+    ) && item["delivery"] == "async"
+}
+
+// A fresh tracker belongs to exactly one admitted thread/turn. Persist an opaque
+// identity so provider IDs can safely repeat on resume or after an interview.
+#[derive(Default)]
+pub(crate) struct AssistantMessages {
+    items: std::collections::HashMap<AssistantKey, AssistantItem>,
+    anonymous: usize,
+    last: Option<AssistantKey>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum AssistantKey {
+    Named(String),
+    Anonymous(usize),
+}
+
+impl AssistantKey {
+    pub(crate) fn next(item: &Value, ordinal: &mut usize) -> Self {
+        if let Some(id) = codex_item_id(item) {
+            return Self::Named(id);
+        }
+        let key = Self::Anonymous(*ordinal);
+        *ordinal += 1;
+        key
+    }
+}
+
+#[derive(Default)]
+struct AssistantItem {
+    key: String,
+    // Retain only a prefix fingerprint, even for very long provider turns.
+    digest: Sha256,
+    bytes: usize,
+    revision: usize,
+    notification: bool,
+    question: bool,
+    completed: bool,
+    fragmented: bool,
+}
+
+impl AssistantMessages {
+    pub(crate) fn current_key(&self, item: &Value) -> AssistantKey {
+        codex_item_id(item).map_or(AssistantKey::Anonymous(self.anonymous), AssistantKey::Named)
+    }
+
+    pub(crate) fn excluded(&self, key: &AssistantKey) -> bool {
+        self.items.get(key).is_some_and(|i| i.notification)
+    }
+
+    pub(crate) fn observe(&mut self, method: &str, params: &Value) -> Vec<TranscriptEvent> {
+        match method {
+            "item/agentMessage/delta" => {
+                let key = self.current_key(params);
+                let state = self.items.entry(key.clone()).or_default();
+                if !state.completed
+                    && !state.question
+                    && let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty())
+                {
+                    state.fragmented |= state.bytes > 0 && self.last.as_ref() != Some(&key);
+                    self.last = Some(key);
+                    return vec![state.event(delta)];
+                }
+            }
+            "item/started" | "item/completed" => {
+                if let Some(item) = codex_notification_item(params) {
+                    if codex_item_is_tool(item) {
+                        self.last = None;
+                    }
+                    let started = method == "item/started";
+                    let mut ordinal = self.anonymous;
+                    let event = self.item(item, started, &mut ordinal);
+                    if !started {
+                        self.anonymous = ordinal;
+                    }
+                    return event.into_iter().collect();
+                }
+            }
+            "turn/completed" => {
+                // Replay anonymous assistant items in provider order, independently
+                // of named items and non-assistant records.
+                let mut ordinal = 0;
+                return params["turn"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| self.item(item, false, &mut ordinal))
+                    .collect();
+            }
+            "item/plan/delta" | "warning" | "guardianWarning" | "configWarning"
+            | "deprecationNotice" | "error" => self.last = None,
+            _ if method.ends_with("/outputDelta") => self.last = None,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn item(
+        &mut self,
+        item: &Value,
+        started: bool,
+        ordinal: &mut usize,
+    ) -> Option<TranscriptEvent> {
+        if !matches!(
+            codex_item_type(item),
+            Some("agentMessage" | "agent_message")
+        ) {
+            return None;
+        }
+        let key = AssistantKey::next(item, ordinal);
+        let state = self.items.entry(key.clone()).or_default();
+        let was_notification = state.notification;
+        state.notification |= async_message(item);
+        state.question |= codex_async_questions(item).is_some();
+        if state.question || (started && (!state.notification || state.bytes != 0)) {
+            return None;
+        }
+        let text = item["text"].as_str().filter(|s| !s.is_empty())?;
+        // A populated async start is already a snapshot. Ignore echoed deltas
+        // but still accept a corrected completion or turn summary.
+        state.completed = true;
+        let matches = text
+            .get(..state.bytes)
+            .is_some_and(|prefix| Sha256::digest(prefix) == state.digest.clone().finalize());
+        if matches
+            && text.len() == state.bytes
+            && !state.fragmented
+            && was_notification == state.notification
+        {
+            return None;
+        }
+        // Only adjacent chunks can be joined by live and persisted readers.
+        if state.bytes > 0
+            && (!matches
+                || state.fragmented
+                || self.last.as_ref() != Some(&key)
+                || was_notification != state.notification)
+        {
+            state.fragmented = false;
+            state.revision += 1;
+            state.digest = Sha256::new();
+            state.bytes = 0;
+        }
+        self.last = Some(key);
+        let missing = &text[state.bytes..];
+        (!missing.is_empty()).then(|| state.event(missing))
+    }
+}
+
+impl AssistantItem {
+    fn event(&mut self, body: &str) -> TranscriptEvent {
+        self.digest.update(body);
+        self.bytes += body.len();
+        if self.key.is_empty() {
+            self.key = uuid::Uuid::new_v4().to_string();
+        }
+        TranscriptEvent::tool_output(
+            Some(ASSISTANT_MESSAGE.into()),
+            self.notification.then(|| "async".into()),
+            body,
+        )
+        .with_item_id(Some(self.key.clone()))
+        .with_status(Some(self.revision.to_string()))
+    }
+}
+
+pub(crate) fn codex_async_questions(item: &Value) -> Option<&[Value]> {
+    if !async_message(item) {
         return None;
     }
     item["questions"]
@@ -524,6 +698,74 @@ mod tests {
     use super::*;
     use crate::artifacts::{TranscriptEvent, decode_transcript_events, encode_transcript_event};
     use serde_json::json;
+
+    #[test]
+    fn codex_message_reconciles_each_item_in_one_provider_turn() {
+        let mut messages = AssistantMessages::default();
+        let eta = json!({"type":"agentMessage","id":"eta","delivery":"async","questions":null,"text":"**Five minutes**"});
+        let notice = json!({"item":eta});
+        let first = messages.observe("item/started", &notice);
+        assert_eq!(first[0].body(), "**Five minutes**");
+        assert!(messages.observe("item/completed", &notice).is_empty());
+        let partial = messages.observe(
+            "item/agentMessage/delta",
+            &json!({"itemId":"a","delta":"Par"}),
+        );
+        let summary = json!({"turn":{"items":[eta,
+            {"type":"agentMessage","id":"a","text":"Partial"},
+            {"type":"agentMessage","id":"b","text":"Partial"},
+            {"type":"agentMessage","id":"q","delivery":"async","questions":[{"title":"Color?"}],"text":"Color?"},
+            {"type":"reasoning","text":"hidden"}]}});
+        let tail = messages.observe("turn/completed", &summary);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].body(), "tial");
+        assert!(partial[0].coalesces_with(&tail[0]));
+        assert!(!tail[0].coalesces_with(&tail[1]));
+        assert!(messages.observe("turn/completed", &summary).is_empty());
+        let resumed = AssistantMessages::default().observe("item/started", &notice);
+        assert!(!first[0].coalesces_with(&resumed[0]));
+    }
+
+    #[test]
+    fn codex_message_interleaved_partial_replays_the_full_revision() {
+        for continued in [false, true] {
+            let mut messages = AssistantMessages::default();
+            let first = messages.observe(
+                "item/agentMessage/delta",
+                &json!({"itemId":"a","delta":"Par"}),
+            );
+            messages.observe(
+                "item/started",
+                &json!({"item":{"type":"agentMessage","id":"eta","delivery":"async","text":"ETA"}}),
+            );
+            if continued {
+                messages.observe(
+                    "item/agentMessage/delta",
+                    &json!({"itemId":"a","delta":"tial"}),
+                );
+            }
+            let item = json!({"type":"agentMessage","id":"a","text":"Partial"});
+            let full = messages.observe("item/completed", &item);
+            assert_eq!(full[0].body(), "Partial");
+            assert_eq!(first[0].item_id(), full[0].item_id());
+            assert!(!first[0].coalesces_with(&full[0]));
+            assert!(messages.observe("item/completed", &item).is_empty());
+        }
+    }
+
+    #[test]
+    fn codex_message_anonymous_summary_preserves_distinct_replies() {
+        let mut messages = AssistantMessages::default();
+        let question =
+            json!({"type":"agentMessage","delivery":"async","questions":[{}],"text":"Q"});
+        let reply = json!({"type":"agentMessage","text":"Same"});
+        messages.observe("item/completed", &question);
+        let summary = json!({"turn":{"items":[question,reply,reply]}});
+        let events = messages.observe("turn/completed", &summary);
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].item_id(), events[1].item_id());
+        assert!(messages.observe("turn/completed", &summary).is_empty());
+    }
 
     #[test]
     fn maps_agent_and_plan_deltas_to_agent_events() {

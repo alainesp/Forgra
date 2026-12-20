@@ -996,6 +996,8 @@ OpenCode choice questions use the field header as the dialog title and the field
 
 ## Model questions in transcripts
 
+In new and resumed Codex chats, Plan, Review, Ask and workflow transcripts, informational notifications appear as separate Markdown messages while work continues. Structured questions and approvals still open dialogs. If streaming stops early or never starts, the completed reply appears once. Reopened and copied conversations show the latest wording for each message, including distinct messages with identical text. Existing logs are left unchanged.
+
 Interactive chats, Ask continuations and workflow previews show a separate **Model** and **You** exchange for each structured question or form field. A colored left edge runs through the exchange. ASCII mode uses `|`. The answer has the same background as your messages. Labels move above the text when fewer than 24 columns remain beside them.
 
 While a question is open, the transcript shows *Waiting for your answer*. After submission the pair appears at the answer's position, so intervening tool activity stays in order. A finished or interrupted chat can show *No answer recorded*. Select and copy an exchange to get the speaker names and original lines without the border, wrapping or waiting cue. Sensitive answers appear as `[REDACTED]`.

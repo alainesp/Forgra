@@ -1621,6 +1621,7 @@ impl TuiApp {
         self.max_active_tasks_config = max_active;
         self.max_active_tasks = effective_max_active_tasks(max_active);
         self.forgra_config = config;
+        self.refresh_ask_trust();
         self.workflow_overrides = overrides;
         self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
         self.config_warning = None;

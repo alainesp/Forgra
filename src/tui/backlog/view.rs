@@ -292,6 +292,14 @@ impl TuiApp {
         else {
             return;
         };
+        self.queue_backlog_item_by_id(item_id, app_tx);
+    }
+
+    pub(in crate::tui) fn queue_backlog_item_by_id(
+        &mut self,
+        item_id: Uuid,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
         let item = match self.load_backlog_item_by_id(item_id) {
             Ok(Some(item)) => item,
             Ok(None) => {
@@ -357,6 +365,19 @@ impl TuiApp {
                 original_labels: github.original_labels.clone(),
                 labels: item.labels.clone(),
             });
+        }
+        if workflow_id == "ask" {
+            match self.ask_launch_consent(&input.target, &options) {
+                Ok(Some(scope)) => {
+                    self.confirm_ask_trust(scope, opencode::AskAction::Backlog(item.id));
+                    return;
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("{error:#}"));
+                    return;
+                }
+                Ok(None) => {}
+            }
         }
         let (outcome, manifest_input, manifest_options, manifest_jobs) = match (|| -> Result<_> {
             let runner = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real());

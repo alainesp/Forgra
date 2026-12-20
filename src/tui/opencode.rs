@@ -320,10 +320,35 @@ pub(super) enum View {
     Range(String, String, usize),
     Preview(Snapshot, bool, u16),
     Trust(Box<Trust>, usize),
+    AskTrust(Box<AskTrust>),
     Sessions(Vec<Listing>, String, usize, bool),
     History(String, String, u16),
     Forked(Box<InteractiveSessionRecord>),
 }
+pub(super) enum AskAction {
+    Manage,
+    Backlog(Uuid),
+    ForEach(String),
+    Audit(String),
+    Batch(Box<ForEachResolvedBatch>),
+    AuditBatch(Box<AuditCodebaseBatch>),
+    Why(crate::diagnostic::Origin),
+    Workflow {
+        input: Box<WorkflowInput>,
+        tab_id: Option<u64>,
+        options: Box<TaskOptions>,
+        logs: mpsc::UnboundedSender<TaskEvent>,
+    },
+    Continue(AskKey, Option<String>, String, SubmissionIntent),
+}
+
+pub(super) struct AskTrust {
+    scope: crate::opencode_trust::ask::Scope,
+    action: AskAction,
+    confirm: bool,
+    pub(super) visible: bool,
+}
+
 pub(super) struct Trust {
     role: HarnessRole,
     agent: Option<String>,
@@ -464,6 +489,40 @@ impl View {
                 format!("{}\n{}", s.label(), s.text),
                 *n,
             ),
+            Self::AskTrust(t) => {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title("OpenCode Full Access · Ask, Why and Continue");
+                let inner = block.inner(area);
+                let body = Text::from(format!(
+                    "{}  Cancel\n{}  Trust Full Access\n\nContinue runs in the actual checkout, including Plan replies.\nShell commands can modify files despite the forgra-readonly agent.\nAsk and Why run in isolated worktrees.\n\nAsk profile {} · configured agent {}\n{}",
+                    if t.confirm { " " } else { "›" },
+                    if t.confirm { "›" } else { " " },
+                    t.scope.profile,
+                    t.scope.agent.as_deref().unwrap_or("provider default"),
+                    t.scope.root,
+                ));
+                let wrapped = soft_wrap_text(&body, inner.width);
+                t.visible = body
+                    .lines
+                    .iter()
+                    .take(2)
+                    .all(|line| line.width() <= usize::from(inner.width))
+                    && wrapped.height() <= usize::from(inner.height);
+                frame.render_widget(Clear, area);
+                frame.render_widget(block, area);
+                if t.visible {
+                    frame.render_widget(Paragraph::new(wrapped), inner);
+                } else {
+                    t.confirm = false;
+                    frame.render_widget(
+                        Paragraph::new("Resize to confirm · Esc cancels")
+                            .wrap(Wrap { trim: false }),
+                        inner,
+                    );
+                }
+                return;
+            }
             Self::Trust(t, i) => (
                 "OpenCode Full Access",
                 format!(
@@ -512,6 +571,65 @@ impl View {
     }
 }
 impl TuiApp {
+    pub(super) fn why_trust_pending(&self) -> bool {
+        // Keep the source failure queued underneath its own trust prompt.
+        matches!(&self.opencode_view, Some(View::AskTrust(t))
+            if matches!(t.action, AskAction::Why(origin) if self.popup_why() == Some(origin)))
+    }
+
+    pub(super) fn refresh_ask_trust(&mut self) {
+        self.invalidate_pending_project_refresh();
+        self.opencode_ask_trusted =
+            crate::opencode_trust::ask::workflow_trusted(&self.state_dir, &self.forgra_config);
+    }
+
+    pub(super) fn confirm_ask_trust(
+        &mut self,
+        scope: crate::opencode_trust::ask::Scope,
+        action: AskAction,
+    ) {
+        self.opencode_view = Some(View::AskTrust(Box::new(AskTrust {
+            scope,
+            action,
+            confirm: false,
+            visible: false,
+        })));
+    }
+
+    pub(super) fn ask_launch_consent(
+        &self,
+        target: &Utf8Path,
+        options: &TaskOptions,
+    ) -> Result<Option<crate::opencode_trust::ask::Scope>> {
+        if let Some(scope) = crate::opencode_trust::ask::Scope::for_launch(target, options)?
+            && !scope.trusted(false)?
+        {
+            return Ok(Some(scope));
+        }
+        Ok(None)
+    }
+
+    // Once an extractor finishes there is no composer draft to return to.
+    pub(super) fn restore_ask_batch(&mut self, action: AskAction) {
+        self.confirmation = Some(match action {
+            AskAction::Batch(batch) => (
+                format!(
+                    "/for-each resolved {} items. Queue all item tasks?",
+                    batch.items.len()
+                ),
+                ConfirmAction::RunForEachBatch { batch },
+            ),
+            AskAction::AuditBatch(batch) => (
+                audit_codebase_confirmation_message(
+                    &batch,
+                    audit_codebase_generated_task_count(&batch),
+                ),
+                ConfirmAction::RunAuditCodebaseFanout { batch },
+            ),
+            _ => return,
+        });
+    }
+
     pub(super) fn publish_catalog(&mut self, mut catalog: HarnessCatalog) {
         for (kind, entry) in &self.model_catalog.harnesses {
             if *kind == HarnessKind::OpenCode {
@@ -717,6 +835,9 @@ impl TuiApp {
             {
                 token.cancel();
             }
+            if let View::AskTrust(t) = view {
+                self.restore_ask_batch(t.action);
+            }
             return Ok(());
         }
         match &mut view {
@@ -748,6 +869,66 @@ impl TuiApp {
                         profile.approval_policy = Some(ApprovalPolicy::AskUser);
                     }
                     self.save_role_profile(*role, profile, TrustIntent::Authorize);
+                    return Ok(());
+                }
+                _ => {}
+            },
+            View::AskTrust(t) => match key.code {
+                KeyCode::Enter if !t.visible => {}
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                    t.confirm = t.visible && !t.confirm
+                }
+                KeyCode::Enter => {
+                    let action = std::mem::replace(&mut t.action, AskAction::Manage);
+                    if !t.confirm || !self.ensure_workspace_owner("trust OpenCode Ask") {
+                        self.restore_ask_batch(action);
+                        return Ok(());
+                    }
+                    if let Err(error) = t.scope.set(true) {
+                        self.restore_ask_batch(action);
+                        return Err(error);
+                    }
+                    self.refresh_ask_trust();
+                    self.status_message =
+                        Some("Trusted OpenCode Full Access for Ask, Why and Continue".into());
+                    match action {
+                        AskAction::Manage => {}
+                        AskAction::Backlog(id) => self.queue_backlog_item_by_id(id, tx),
+                        AskAction::ForEach(args) => self.submit_for_each_command(&args, tx)?,
+                        AskAction::Audit(args) => self.submit_audit_codebase_command(&args, tx)?,
+                        AskAction::Batch(batch) => self.start_for_each_batch(*batch, Some(tx))?,
+                        AskAction::AuditBatch(batch) => {
+                            self.start_audit_codebase_batch(*batch, Some(tx))?
+                        }
+                        AskAction::Why(origin) => {
+                            if self.launch_why(Some(origin), tx) && self.popup_why() == Some(origin)
+                            {
+                                self.dismiss_step_failure_dialog();
+                            }
+                        }
+                        AskAction::Workflow {
+                            input,
+                            tab_id,
+                            options,
+                            logs,
+                        } => {
+                            self.launch_start_run(
+                                "ask".into(),
+                                *input,
+                                tab_id,
+                                *options,
+                                tx,
+                                &logs,
+                            );
+                        }
+                        AskAction::Continue(key, skill, prompt, intent) => {
+                            ensure!(
+                                self.focused_ask() == Some(key),
+                                "Reopen the original Ask conversation"
+                            );
+                            self.submit_interactive_launch(skill, &prompt, tx, intent)?;
+                        }
+                    }
                     return Ok(());
                 }
                 _ => {}

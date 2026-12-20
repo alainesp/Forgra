@@ -1223,7 +1223,7 @@ impl TuiApp {
         } else {
             None
         };
-        restrict_ask(&mut options.harness_options);
+        key.apply_approval(&self.state_dir, harness, &mut options.harness_options)?;
         options.submitted = Some(false);
         let replay = options.clone();
         let (options, _) =
@@ -3516,6 +3516,11 @@ async fn run_codex_session_turn(
     }
     if let Some(key) = launch.ask {
         key.checkout(&launch.state_dir, &launch.cwd)?;
+        key.apply_approval(
+            &launch.state_dir,
+            launch.harness,
+            &mut launch.options.harness_options,
+        )?;
     }
     if launch.harness.is_acp() {
         return run_acp_chat(launch, app_tx).await;

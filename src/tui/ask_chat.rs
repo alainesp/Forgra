@@ -369,6 +369,38 @@ impl AskKey {
         Ok((store, metadata))
     }
 
+    pub(super) fn full_access_scope(
+        self,
+        base: &Utf8Path,
+    ) -> Result<Option<crate::opencode_trust::ask::Scope>> {
+        let (_, metadata) = self.validated_task(base)?;
+        if metadata
+            .runtime_options
+            .as_ref()
+            .is_some_and(crate::opencode_trust::ask::saved_full_access)
+        {
+            return crate::opencode_trust::ask::Scope::load(&metadata.target).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn apply_approval(
+        self,
+        base: &Utf8Path,
+        harness: InteractiveHarness,
+        options: &mut HarnessOptions,
+    ) -> Result<()> {
+        restrict_ask(options);
+        if harness == InteractiveHarness::OpenCode
+            && let Some(scope) = self.full_access_scope(base)?
+        {
+            let instructions = crate::opencode_trust::ask::INSTRUCTIONS;
+            anyhow::ensure!(scope.trusted(true).context(instructions)?, "{instructions}");
+            options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        }
+        Ok(())
+    }
+
     pub fn checkout(self, base: &Utf8Path, target: &Utf8Path) -> Result<Utf8PathBuf> {
         let (_, metadata) = self.validated_task(base)?;
         anyhow::ensure!(metadata.target == target, "Ask target checkout has changed");

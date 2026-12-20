@@ -44,6 +44,8 @@ See [workflow restrictions and recovery](workflows.md#harness-and-runtime-resolu
 
 OpenCode writable execution requires repository trust before Forgra launches it. It uses OpenCode's configured primary agent and local permissions; the transcript warns that locally allowed actions can bypass Forgra approval dialogs. Auto (Native) forwards provider permission requests to Forgra dialogs, but OpenCode can still allow local actions without asking. Full Access additionally requires separate explicit trust for the matching profile fingerprint. Read-only OpenCode roles use a managed read-only agent validated with `opencode debug agents --standalone` and require the confirmed ACP `forgra-readonly` mode before submitting a prompt. On read-only OpenCode turns, Full Access selects `allow_once` without command or directory checks and declines if that option is missing; the managed agent still denies direct edit tools, and workflow read-only file-change checks still apply.
 
+For OpenCode Ask and Why, an existing matching Full Access Ask profile grants workflow consent. For a provider override or for Continue, use **Trust Full Access** in the TUI Ask step menu. This separate decision lives in the target repository’s `.git/info/forgra-opencode-ask-trust.json`. It grants neither project plugin access nor writable Full Access. If a launch, resume or retry stops for missing or invalid consent, review the target and profile in that menu before retrying. Continue runs in the actual checkout, where shell commands can modify files.
+
 ## Side-effect classes
 
 | Class | Meaning |

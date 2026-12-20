@@ -1043,7 +1043,7 @@ fn no_ui_thread_io_while_opening_filtering_navigating_rendering_and_clicking_lau
                 saw_launch = true;
             }
             app.handle_tui_message_with_sender(message, &tx);
-            if saw_launch && !app.project_launch_pending.is_some() {
+            if saw_launch && app.project_launch_pending.is_none() {
                 break;
             }
         } else {

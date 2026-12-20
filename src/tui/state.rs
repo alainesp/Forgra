@@ -216,6 +216,7 @@ pub(super) struct ProjectRefreshSnapshot {
         crate::harness_config::ForgraConfig,
         Option<crate::codex_trust::CodexTrustEvaluation>,
         Option<crate::opencode_trust::OpenCodeTrustEvaluation>,
+        bool,
     )>,
     pub(super) workflow_target_settings: Option<CachedWorkflowTargetSettings>,
 }

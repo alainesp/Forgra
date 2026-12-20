@@ -1140,7 +1140,7 @@ fn opencode_acp_config(model: &str, effort: &str, mode: &str) -> String {
     let effort = json_string(effort);
     let mode = json_string(mode);
     format!(
-        r#"{{"sessionId":"fake-opencode","configOptions":[{{"id":"model","category":"model","type":"select","currentValue":{model},"options":[{{"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}},{{"value":"opencode/fixture-model","name":"Fixture Model"}},{{"value":"opencode/alt","name":"Alternate Model"}}]}},{{"id":"effort","category":"thought_level","type":"select","currentValue":{effort},"options":[{{"value":"default","name":"Default"}},{{"value":"low","name":"Low"}},{{"value":"high","name":"High"}}]}},{{"id":"mode","category":"mode","type":"select","currentValue":{mode},"options":[{{"value":"build","name":"Build"}},{{"value":"plan","name":"Plan"}},{{"value":"forgra-readonly","name":"Forgra Read-only"}}]}}]}}"#
+        r#"{{"sessionId":"fake-opencode","configOptions":[{{"id":"model","category":"model","type":"select","currentValue":{model},"options":[{{"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}},{{"value":"opencode/fixture-model","name":"Fixture Model"}},{{"value":"opencode/alt","name":"Alternate Model"}},{{"value":"opencode-go/deepseek-v4.1-flash","name":"Flash"}}]}},{{"id":"effort","category":"thought_level","type":"select","currentValue":{effort},"options":[{{"value":"default","name":"Default"}},{{"value":"low","name":"Low"}},{{"value":"high","name":"High"}},{{"value":"max","name":"Max"}}]}},{{"id":"mode","category":"mode","type":"select","currentValue":{mode},"options":[{{"value":"build","name":"Build"}},{{"value":"plan","name":"Plan"}},{{"value":"forgra-readonly","name":"Forgra Read-only"}}]}}]}}"#
     )
 }
 
@@ -1230,7 +1230,8 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
             )?;
             stdout.flush()
         };
-    for line in stdin.lock().lines() {
+    let mut lines = stdin.lock().lines();
+    while let Some(line) = lines.next() {
         let line = line?;
         let id = json_id(&line);
         let method = json_string_field(&line, "method");
@@ -1321,6 +1322,25 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 send_result(&mut stdout, &id, "{}")?;
             }
             Some("session/prompt") => {
+                if line.contains("ASK_SIMULATE_MUTATION") {
+                    assert_eq!(mode, "forgra-readonly");
+                    std::fs::write("unexpected-change.txt", "simulated shell write")?;
+                }
+                if line.contains("ASK_SHELL_73") {
+                    assert_eq!(mode, "forgra-readonly");
+                    for n in 0..73 {
+                        writeln!(
+                            stdout,
+                            r#"{{"jsonrpc":"2.0","id":"shell-{n}","method":"session/request_permission","params":{{"sessionId":"fake-opencode","toolCall":{{"toolCallId":"tool-{n}","kind":"execute","name":"shell","rawInput":{{"command":"cargo test case_{n}"}}}},"options":[{{"optionId":"always","kind":"allow_always","name":"Always"}},{{"optionId":"yes","kind":"allow_once","name":"Allow once"}},{{"optionId":"no","kind":"reject_once","name":"Deny"}}]}}}}"#
+                        )?;
+                        stdout.flush()?;
+                        let reply = lines.next().expect("permission response")?;
+                        assert_eq!(
+                            json_string_field(&reply, "optionId").as_deref(),
+                            Some("yes")
+                        );
+                    }
+                }
                 if line.contains("WAIT_STEER") {
                     send_chunk(&mut stdout, "working\n")?;
                     pending = Some((id, WaitingFor::Steering));

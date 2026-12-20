@@ -778,12 +778,13 @@ impl TuiApp {
                 warnings.push(format!("Backlog load failed: {error}"));
             }
         }
-        if let Some((config, trust, opencode_trust)) = snapshot.forgra_config {
+        if let Some((config, trust, opencode_trust, ask_trusted)) = snapshot.forgra_config {
             let changed =
                 self.forgra_config != config || self.opencode_trust_evaluation != opencode_trust;
             self.forgra_config = config;
             self.codex_trust_evaluation = trust;
             self.opencode_trust_evaluation = opencode_trust;
+            self.opencode_ask_trusted = ask_trusted;
             if changed {
                 self.invalidate_opencode_limits();
             }
@@ -887,6 +888,7 @@ fn load_project_refresh_snapshot(
     let (config, _) = load_forgra_config(state_dir);
     let trust = evaluate_codex_trust(state_dir, &config).ok();
     let opencode_trust = crate::opencode_trust::evaluate_opencode_trust(state_dir, &config).ok();
+    let ask_trusted = crate::opencode_trust::ask::workflow_trusted(state_dir, &config);
     ProjectRefreshSnapshot {
         explorer_rows: load_explorer_rows(explorer_root, explorer_expanded)
             .map_err(|error| format!("{error:#}")),
@@ -898,7 +900,7 @@ fn load_project_refresh_snapshot(
         worktrees: crate::git::worktree_inventory(state_dir, true)
             .map(WorktreeSnapshot::from)
             .map_err(|error| format!("{error:#}")),
-        forgra_config: Some((config, trust, opencode_trust)),
+        forgra_config: Some((config, trust, opencode_trust, ask_trusted)),
         workflow_target_settings: load_workflow_target_settings(
             state_dir,
             workflow_target_git_root,

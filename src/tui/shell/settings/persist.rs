@@ -55,6 +55,15 @@ impl TuiApp {
         }
         let previous_name = profile_name_for_role_or_default(&self.forgra_config, role);
         let previous = self.settings_edit_profile(role);
+        if role == HarnessRole::WorkflowAsk
+            && (previous.harness != profile.harness
+                || previous.opencode_agent != profile.opencode_agent
+                || previous.approval_policy != profile.approval_policy)
+            && let Err(error) = crate::opencode_trust::ask::revoke_existing(&self.state_dir)
+        {
+            self.error_message = Some(format!("Cannot revoke OpenCode Ask consent. {error:#}"));
+            return;
+        }
         match update_role_profile_with_split(
             &self.state_dir,
             role,
@@ -143,6 +152,7 @@ impl TuiApp {
                 self.opencode_trust_evaluation =
                     crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
                 self.forgra_config = config;
+                self.refresh_ask_trust();
                 match trust_result {
                     Ok(()) => {
                         let cleanup_warning = if self.owns_workspace() {

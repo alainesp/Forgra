@@ -33,6 +33,7 @@ pub struct TuiApp {
     pub(super) model_catalog_present: bool,
     pub(super) codex_trust_evaluation: Option<crate::codex_trust::CodexTrustEvaluation>,
     pub(super) opencode_trust_evaluation: Option<crate::opencode_trust::OpenCodeTrustEvaluation>,
+    pub(super) opencode_ask_trusted: bool,
     pub(super) forgra_config: crate::harness_config::ForgraConfig,
     pub(super) ui_state_warning: Option<String>,
     pub(super) last_tui_state_snapshot: Option<TuiState>,
@@ -386,6 +387,8 @@ impl TuiApp {
         let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
         let opencode_trust_evaluation =
             crate::opencode_trust::evaluate_opencode_trust(&state_dir, &forgra_config).ok();
+        let opencode_ask_trusted =
+            crate::opencode_trust::ask::workflow_trusted(&state_dir, &forgra_config);
         let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
         let mut composer = ComposerState::from_config_with_history(
             config.composer.clone(),
@@ -495,6 +498,7 @@ impl TuiApp {
             model_catalog_present,
             codex_trust_evaluation,
             opencode_trust_evaluation,
+            opencode_ask_trusted,
             forgra_config,
             ui_state_warning,
             last_tui_state_snapshot: None,

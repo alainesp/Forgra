@@ -1,6 +1,536 @@
 use super::*;
 use uuid::Uuid;
 
+fn ask_override_app(root: &Utf8Path) -> TuiApp {
+    write_forgra_config(
+        root,
+        r#"{"roles":{"ask":"primary"},"harness_profiles":{"primary":{"harness":"codex","approval_policy":"full_access"}}}"#,
+    );
+    let mut app = test_app(root.to_owned());
+    app.max_active_tasks = 0;
+    app.composer.workflow_id = "ask".into();
+    assert!(app.update_workflow_node_override("ask", "ask", |step| step.select_opencode(None)));
+    app
+}
+
+#[test]
+fn opencode_ask_why_preserves_popup_and_reuses_pending_after_revoke() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let mut app = ask_override_app(&root);
+    let (tx, logs) = test_channels();
+    let (id, _) = write_step_error_task(
+        &root,
+        "test",
+        TaskStatus::Failed,
+        &[("implement", Some("failed"))],
+    );
+    app.refresh_tasks();
+    app.enqueue_step_failure_dialog_for_task(id);
+    show_dashboard_for_modal(&mut app);
+    app.reveal_pending_modal_dialogs();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    render_to_text(&mut app, 140, 32);
+    let origin = app.popup_why().unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )?;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+        }
+    }
+    app.handle_key(enter, &tx, &logs)?;
+    assert_eq!(app.popup_why(), Some(origin));
+    assert_eq!(origin.pending(&root)?, None);
+    render_to_text(&mut app, 140, 32);
+    let (area, _) = app.layout.why_popup.unwrap();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        area.y,
+    ));
+    assert!(render_to_text(&mut app, 140, 32).contains("actual checkout"));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.pending_step_failure_dialog().is_none());
+    let ask = origin.pending(&root)?.unwrap();
+    crate::opencode_trust::ask::revoke_existing(&root)?;
+    assert!(app.launch_why(Some(origin), &tx));
+    assert!(app.opencode_view.is_none());
+    assert!(app.status_message.unwrap().contains(&ask.to_string()));
+    Ok(())
+}
+
+#[test]
+fn opencode_ask_images_wait_for_consent_including_serial() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let mut app = ask_override_app(&root);
+    let (tx, logs) = test_channels();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    app.handle_key(ctrl_key('v'), &tx, &logs)?;
+    set_test_clipboard_image(None);
+    let staging = forgra_root(&root).join("tmp/composer-attachments");
+    for prompt in ["Review", "/serial Review"] {
+        app.composer.set_prompt(prompt.into());
+        app.handle_key(enter, &tx, &logs)?;
+        assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+        app.handle_key(enter, &tx, &logs)?;
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert!(!staging.exists());
+    }
+    app.handle_key(enter, &tx, &logs)?;
+    render_to_text(&mut app, 140, 32);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    let task = read_active_task_metadata(app.active_tasks.values().next().unwrap());
+    assert_eq!(task.input.unwrap().image_attachments.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn opencode_ask_delayed_batch_survives_cancel() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let mut app = ask_override_app(&root);
+    let (tx, logs) = test_channels();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let scope = crate::opencode_trust::ask::Scope::load(&root)?;
+    scope.set(true)?;
+    app.submit_for_each_command(
+        "--max-items 1 --items [alpha,beta] --do 'Review {{item}}'",
+        &tx,
+    )?;
+    scope.set(false)?;
+    show_dashboard_for_modal(&mut app);
+    app.reveal_pending_modal_dialogs();
+    for cancel in [KeyCode::Esc, KeyCode::Enter] {
+        render_to_text(&mut app, 140, 32);
+        app.handle_key(enter, &tx, &logs)?;
+        assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+        app.handle_key(KeyEvent::new(cancel, KeyModifiers::NONE), &tx, &logs)?;
+        let Some((_, ConfirmAction::RunForEachBatch { batch })) = &app.confirmation else {
+            panic!("missing resolved batch");
+        };
+        assert_eq!(batch.items, ["alpha", "beta"]);
+        assert!(app.active_tasks.is_empty());
+    }
+    scope.set(true)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert_eq!(app.active_tasks.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn opencode_ask_audit_checks_first_use_and_inherited_child_approval() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let mut app = ask_override_app(&root);
+    let (tx, logs) = test_channels();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let command = "/audit-codebase --yes queue";
+    app.composer.set_prompt(command.into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+    app.handle_key(enter, &tx, &logs)?;
+    assert_eq!(app.composer.prompt, command);
+    assert!(app.active_tasks.is_empty());
+    app.handle_key(enter, &tx, &logs)?;
+    render_to_text(&mut app, 140, 32);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    let request = app.pending_audit_codebase_extractors.pop_first().unwrap().1;
+    let (id, _) = write_completed_audit_codebase_modules_task(
+        &root,
+        "queue",
+        json!({"modules":[audit_module_json("Queue", ["src/queue.rs"])]}),
+    );
+    app.pending_audit_codebase_extractors.insert(id, request);
+    crate::opencode_trust::ask::revoke_existing(&root)?;
+    app.handle_audit_codebase_modules_terminal_run(id, TaskStatus::Completed, None)?;
+    assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+    assert_eq!(app.active_tasks.len(), 1);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    let children: Vec<_> = app
+        .active_tasks
+        .values()
+        .filter(|task| task.workflow_id == "ask")
+        .map(read_active_task_metadata)
+        .collect();
+    assert!(children.len() > 1, "{:?}", app.error_message);
+    for child in children {
+        assert!(!child.is_user_ask());
+        assert!(crate::opencode_trust::ask::saved_full_access(
+            &child.runtime_options.unwrap()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_ask_scoped_settings_and_inherited_provider_revocation() -> anyhow::Result<()> {
+    use crate::opencode_trust::ask::Scope;
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"shared","plan":"shared"},"harness_profiles":{"shared":{"harness":"opencode","approval_policy":"full_access"}}}"#,
+    );
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let ignored = |app: &mut TuiApp| {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(app, 150, 48)
+            .matches("Full Access (ignored)")
+            .count()
+    };
+    assert_eq!(ignored(&mut app), 2);
+    let scope = Scope::load(&root)?;
+    app.confirm_ask_trust(scope.clone(), crate::tui::opencode::AskAction::Manage);
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(render_to_text(&mut app, 150, 32).contains("actual checkout"));
+    app.handle_key(down, &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(scope.trusted(true)?);
+    assert!(!crate::opencode_trust::repo_is_trusted(&root));
+    assert_eq!(ignored(&mut app), 1);
+    app.refresh_project_state();
+    assert_eq!(ignored(&mut app), 1);
+    assert!(app.update_workflow_node_override("ask", "ask", |step| {
+        step.model = Some("opencode/fixture-model".into());
+        step.effort = Some("high".into());
+    }));
+    assert!(scope.trusted(true)?);
+    assert!(app.update_workflow_node_override("ask", "ask", |step| {
+        step.harness = Some(HarnessKind::Codex);
+    }));
+    assert!(!scope.trusted(true)?);
+    assert_eq!(ignored(&mut app), 2);
+    assert!(app.update_workflow_node_override("ask", "ask", |step| {
+        step.select_opencode(None);
+    }));
+    assert!(!scope.trusted(false)?);
+    Ok(())
+}
+
+#[test]
+fn opencode_ask_batch_and_backlog_confirm_before_queueing() -> anyhow::Result<()> {
+    use crate::opencode_trust::ask::Scope;
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"primary"},"harness_profiles":{"primary":{"harness":"codex","approval_policy":"full_access"}}}"#,
+    );
+    let item = add_backlog_item(&root, "Pending".into(), "ask".into(), vec![], &[])?;
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.composer.workflow_id = "ask".into();
+    assert!(app.update_workflow_node_override("ask", "ask", |step| step.select_opencode(None)));
+    let scope = Scope::load(&root)?;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    let command = "/for-each --items [alpha,beta] --do 'Review {{item}}'";
+    app.composer.set_prompt(command.into());
+    render_to_text(&mut app, 140, 32);
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+    app.handle_key(enter, &tx, &logs)?;
+    assert_eq!(app.composer.prompt, command);
+    assert!(app.active_tasks.is_empty());
+    assert_eq!(task_metadata_count(&root), 1);
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(render_to_text(&mut app, 140, 32).contains("actual checkout"));
+    app.handle_key(down, &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(scope.trusted(true)?);
+    assert!(app.opencode_view.is_none());
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.active_tasks.len(), 2);
+
+    scope.set(false)?;
+    app.queue_selected_backlog_item(&tx);
+    assert!(render_to_text(&mut app, 140, 32).contains("›  Cancel"));
+    app.handle_key(enter, &tx, &logs)?;
+    assert_eq!(load_backlog_items(&root)?[0].id, item.id);
+    assert_eq!(app.active_tasks.len(), 2);
+    app.queue_selected_backlog_item(&tx);
+    assert!(render_to_text(&mut app, 140, 32).contains("actual checkout"));
+    app.handle_key(down, &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(scope.trusted(true)?);
+    assert!(load_backlog_items(&root)?.is_empty());
+    assert_eq!(app.active_tasks.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_ask_full_access_why_override_and_retry() -> anyhow::Result<()> {
+    use crate::opencode_trust::ask::Scope;
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"primary"},"harness_profiles":{"primary":{"harness":"codex","approval_policy":"full_access"}},"remembered_opencode":{"ask":{"model":"opencode-go/deepseek-v4.1-flash","effort":"max"}}}"#,
+    );
+    let mut source = TaskMetadata::new("failed", root.clone(), None, TaskKind::Workflow, 1);
+    source.status = TaskStatus::Failed;
+    ArtifactStore::create(&root, &source)?;
+    let mut options = TaskOptions::with_step_harness_overrides([(
+        "ask".into(),
+        StepHarnessOverride {
+            harness: Some(HarnessKind::OpenCode),
+            follow_opencode_role: true,
+            ..Default::default()
+        },
+    )]);
+    options.diagnostic = crate::diagnostic::Origin::workflow(&source);
+    assert!(options.diagnostic.is_some());
+    let scope = Scope::for_launch(&root, &options)?.unwrap();
+    scope.set(true)?;
+    assert!(!crate::opencode_trust::repo_is_trusted(&root));
+    let runner = TaskRunner::new(
+        crate::workflows::built_in_registry()?,
+        HarnessAdapterMap::real(),
+    );
+    let result = runner
+        .start_controlled_with_options(
+            "ask",
+            WorkflowInput {
+                target: root.clone(),
+                user_prompt: "Why? ASK_SHELL_73".into(),
+                input: None,
+                image_attachments: vec![],
+            },
+            1,
+            TaskControl::default(),
+            options,
+        )
+        .await?;
+    let store = ArtifactStore::open(&root, result.task_id)?;
+    assert_eq!(
+        result.status,
+        TaskStatus::Completed,
+        "{:?}",
+        store.read_metadata()?.steps
+    );
+    let saved = store.read_metadata()?.runtime_options.unwrap();
+    assert_eq!(
+        saved.profile_approvals[&HarnessRole::WorkflowAsk],
+        Some(ApprovalPolicy::FullAccess)
+    );
+    assert!(!store.question_path("ask").exists());
+    let audit = store.read_harness_invocations("ask")?.pop().unwrap();
+    assert_ne!(audit.cwd, root);
+    assert_eq!(
+        audit.requested_model.as_deref(),
+        Some("opencode-go/deepseek-v4.1-flash")
+    );
+    assert_eq!(audit.requested_effort.as_deref(), Some("max"));
+    assert_eq!(audit.requested_approval.as_deref(), Some("full_access"));
+    let approval = audit.actual.unwrap().approval.unwrap();
+    assert_eq!(approval.effective, ApprovalPolicy::FullAccess);
+    assert_eq!(approval.provider_setting, "forgra-readonly");
+    let transcript = fs::read_to_string(store.step_transcript_path("ask"))?;
+    assert_eq!(transcript.matches("OpenCode Full Access").count(), 1);
+    assert_eq!(
+        runner
+            .retry_step(&root, result.task_id, "ask")
+            .await?
+            .status,
+        TaskStatus::Completed
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_ask_full_access_pauses_until_trusted_on_resume() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"ask":"code"},"harness_profiles":{"code":{"harness":"opencode","model":"opencode/fixture-model","approval_policy":"full_access"}}}"#,
+    );
+    let runner = TaskRunner::new(
+        crate::workflows::built_in_registry()?,
+        HarnessAdapterMap::real(),
+    );
+    let input = WorkflowInput {
+        target: root.clone(),
+        user_prompt: "ASK_SHELL_73".into(),
+        input: None,
+        image_attachments: vec![],
+    };
+    let result = runner.start("ask", input.clone(), 1).await?;
+    assert_eq!(result.status, TaskStatus::Stopped);
+    let store = ArtifactStore::open(&root, result.task_id)?;
+    let metadata = store.read_metadata()?;
+    assert!(format!("{:?}", metadata.steps).contains("Ask step menu"));
+    assert!(metadata.step_executions.is_empty());
+    crate::opencode_trust::ask::Scope::load(&root)?.set(true)?;
+    let resumed = runner.resume(&root, result.task_id).await?;
+    assert_eq!(
+        resumed.status,
+        TaskStatus::Completed,
+        "{:?}",
+        store.read_metadata()?.steps
+    );
+    assert!(!store.question_path("ask").exists());
+    let mut question = input.clone();
+    question.user_prompt = "ASK_PLAN_QUESTION".into();
+    let waiting = runner.start("ask", question, 1).await?;
+    assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+    let mut mutation = input;
+    mutation.user_prompt = "ASK_SIMULATE_MUTATION".into();
+    let stopped = runner.start("ask", mutation, 1).await?;
+    assert_eq!(stopped.status, TaskStatus::Stopped);
+    let violation = ArtifactStore::open(&root, stopped.task_id)?;
+    assert!(
+        violation
+            .read_logs("ask")?
+            .1
+            .contains("read-only mutation policy violation")
+    );
+    assert!(!root.join("unexpected-change.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_ask_full_access_continue_plan_cancel_restart_and_revoke() -> anyhow::Result<()> {
+    use crate::opencode_trust::ask::Scope;
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Saved answer");
+    let store = ArtifactStore::open(&root, id)?;
+    let mut metadata = store.read_metadata()?;
+    metadata.steps[0].harness = Some(HarnessKind::OpenCode);
+    let mut options = TaskOptions::default();
+    options
+        .profile_approvals
+        .insert(HarnessRole::WorkflowAsk, Some(ApprovalPolicy::FullAccess));
+    metadata.runtime_options = Some(options);
+    store.replace_metadata(&metadata)?;
+    let before = fs::read(store.metadata_path())?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.continue_ask(id);
+    app.set_chat_preset(InteractivePreset::Plan);
+    app.composer.set_prompt("ASK_SHELL_73".into());
+    app.handle_key(enter, &tx, &logs)?;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for width in [84, 120, 120] {
+            let text = render_to_text(&mut app, width, 32);
+            assert!(
+                text.contains("›  Cancel") && text.contains("actual checkout"),
+                "{text}"
+            );
+        }
+    }
+    app.handle_key(enter, &tx, &logs)?;
+    assert_eq!(app.composer.prompt, "ASK_SHELL_73");
+    let scope = Scope::load(&root)?;
+    assert!(!scope.trusted(true)?);
+    app.handle_key(enter, &tx, &logs)?;
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    assert!(render_to_text(&mut app, 120, 32).contains("actual checkout"));
+    app.handle_key(down, &tx, &logs)?;
+    super::super::runtime::handle_terminal_event(&mut app, &tx, &logs, Event::Resize(120, 10))?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(!scope.trusted(true)?);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 10);
+            assert!(text.contains("Resize to confirm"), "{text}");
+            assert!(!text.contains("Trust Full Access"));
+        }
+    }
+    app.handle_key(down, &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(!scope.trusted(true)?);
+    assert_eq!(app.composer.prompt, "ASK_SHELL_73");
+    assert!(render_to_text(&mut app, 120, 32).contains("actual checkout"));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(scope.trusted(true)?);
+    assert!(!crate::opencode_trust::repo_is_trusted(&root));
+    let key = app.focused_ask().unwrap();
+    let record = key.load(&root)?.unwrap();
+    let turn = record.turns.last().unwrap();
+    assert_eq!(
+        turn.approval.as_ref().unwrap().effective,
+        ApprovalPolicy::FullAccess
+    );
+    assert_eq!(
+        record.ask.unwrap().launches[&turn.index].preset,
+        InteractivePreset::Plan
+    );
+    assert_eq!(fs::read(store.metadata_path())?, before);
+    drop(app);
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    app.composer.set_prompt("again".into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.opencode_view.is_none());
+    while app.focused_chat().unwrap().pending_first_send.is_some() {
+        let message = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(message, &tx);
+    }
+    let queued = codex_launch_options("ASK_SHELL_73 queued");
+    app.submit_focused_codex_session_turn(queued, &tx);
+    assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    let history = key.load(&root)?.unwrap();
+    assert_eq!(history.turns.len(), 3);
+    assert!(history.turns.iter().all(|turn| {
+        turn.approval
+            .as_ref()
+            .is_some_and(|a| a.effective == ApprovalPolicy::FullAccess)
+    }));
+    app.composer.set_prompt("last trusted reply".into());
+    app.handle_key(enter, &tx, &logs)?;
+    while app.focused_chat().unwrap().pending_first_send.is_some() {
+        let message = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(message, &tx);
+    }
+    app.composer.set_prompt("hold this reply".into());
+    app.submit_focused_codex_session_turn(codex_launch_options("hold this reply"), &tx);
+    assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+    app.composer.clear_prompt();
+    scope.set(false)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|s| s.contains("Ask step menu")),
+        "{:?}",
+        app.error_message
+    );
+    assert_eq!(app.composer.prompt, "hold this reply");
+    app.composer.set_prompt("revoked".into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.opencode_view.is_some());
+    assert_eq!(app.composer.prompt, "revoked");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)?;
+    let path = crate::opencode_trust::trust_path_for_repo(&root)?
+        .with_file_name("forgra-opencode-ask-trust.json");
+    let future = r#"{"version":2,"fingerprint":"future","granted":true}"#;
+    fs::write(&path, future)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.opencode_view.is_none());
+    let error = app.error_message.unwrap();
+    assert!(error.contains("Unsupported OpenCode Ask"));
+    assert!(error.contains("Trust Full Access in the Ask step menu"));
+    assert_eq!(app.composer.prompt, "revoked");
+    assert_eq!(fs::read_to_string(path)?, future);
+    Ok(())
+}
+
 async fn wait_for_rendered(
     app: &mut TuiApp,
     rx: &mut mpsc::UnboundedReceiver<TuiMessage>,

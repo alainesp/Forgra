@@ -598,10 +598,20 @@ fn explained_profile(
     {
         profile.codex_service_tier = Some(compatible);
     }
-    if run_options.diagnostic.is_some() {
+    let opencode_ask = profile.harness.real_kind() == HarnessKind::OpenCode
+        && profile_role == Some(HarnessRole::WorkflowAsk)
+        && step.id == "ask"
+        && step.permission == PermissionPosture::ReadOnly;
+    if opencode_ask && crate::opencode_trust::ask::saved_full_access(run_options) {
+        // This request is gated separately against the target before dispatch.
+        profile.approval_policy = Some(ApprovalPolicy::FullAccess);
+    }
+    if run_options.diagnostic.is_some()
+        || (opencode_ask && profile.approval_policy == Some(ApprovalPolicy::FullAccess))
+    {
         use crate::harness_adapters::CodexSandboxMode;
         profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
-        if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
+        if !opencode_ask && profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
             profile.approval_policy = Some(ApprovalPolicy::Auto);
         }
     }
@@ -898,6 +908,7 @@ struct GraphExecutionOptions {
 }
 
 struct GraphExecutionSettings {
+    ask_profile: HarnessProfile,
     catalog_root: Utf8PathBuf,
     harness_config: ForgraConfig,
     codex_trust: CodexTrustEvaluation,
@@ -915,6 +926,10 @@ impl GraphExecutionSettings {
     ) -> Result<TaskOptions> {
         options.review_minimum = self.harness_config.review.minimum_impact;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
+        // Preserve the request before provider-specific gates downgrade the default profile.
+        let opencode_ask = metadata.workflow_id == crate::workflows::ASK_WORKFLOW_ID
+            && matches!(metadata.kind, TaskKind::Workflow)
+            && crate::opencode_trust::ask::uses_opencode(&options, self.ask_profile.harness);
         for step in graph.steps() {
             let Some(role) = step.harness_role else {
                 continue;
@@ -932,6 +947,9 @@ impl GraphExecutionSettings {
                 .chain(conflict);
             for role in roles {
                 options.profile_approvals.entry(role).or_insert_with(|| {
+                    if role == HarnessRole::WorkflowAsk && opencode_ask {
+                        return self.ask_profile.approval_policy;
+                    }
                     crate::harness_config::profile_for_role_or_default(&self.harness_config, role)
                         .approval_policy
                 });
@@ -972,11 +990,16 @@ fn load_graph_execution_settings(
     crate::runtime_config::check_repo_launch_harness_settings(config_base, storage_base)?;
     let harness_config = load_validated_forgra_config(config_base)
         .with_context(|| format!("loading Forgra config from git root '{config_base}'"))?;
+    let ask_profile = crate::harness_config::profile_for_role_or_default(
+        &harness_config,
+        HarnessRole::WorkflowAsk,
+    );
     let (harness_config, codex_trust) = gate_repo_codex_config(config_base, harness_config)?;
     let (harness_config, opencode_trust) = gate_repo_opencode_config(config_base, harness_config)?;
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
     Ok(GraphExecutionSettings {
+        ask_profile,
         catalog_root: config_base.to_owned(),
         harness_config,
         codex_trust,
@@ -3681,6 +3704,14 @@ impl TaskRunner {
             &options.model_catalog,
         );
         let (harness, mut harness_options) = (profile.harness, profile.harness_options());
+        if harness.real_kind() == HarnessKind::OpenCode
+            && role == Some(HarnessRole::WorkflowAsk)
+            && harness_options.full_access_requested()
+            && step.permission == PermissionPosture::ReadOnly
+        {
+            crate::opencode_trust::ask::require(&repo.root, false)
+                .context(crate::harness_adapters::approval::ApprovalStop)?;
+        }
         let classify = difficulty::enabled(metadata, step);
         if classify
             && options.retry_step.as_deref() != Some("plan")
@@ -9353,6 +9384,15 @@ fn record_codex_trust_warning_for_role(
     let Some(role) = role else {
         return Ok(());
     };
+    if role == HarnessRole::WorkflowAsk
+        && metadata
+            .step(step_id)
+            .and_then(|s| s.harness)
+            .is_some_and(|h| h.real_kind() == HarnessKind::OpenCode)
+        && crate::opencode_trust::ask::saved_full_access(&options.run_options)
+    {
+        return Ok(());
+    }
     if options.run_options.role_override(role).is_some() {
         return Ok(());
     }

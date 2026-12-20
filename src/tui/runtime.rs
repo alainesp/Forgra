@@ -400,6 +400,9 @@ pub(super) fn handle_terminal_event(
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, app_tx, log_tx),
         Event::Resize(width, _) => {
+            if let Some(opencode::View::AskTrust(dialog)) = &mut app.opencode_view {
+                dialog.visible = false;
+            }
             // Later shortcuts in this batch must see the new width before redraw.
             app.reconcile_side_panel(width);
             Ok(false)

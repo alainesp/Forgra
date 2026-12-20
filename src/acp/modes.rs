@@ -139,6 +139,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 );
             }
             approval.provider_setting = OPENCODE_READONLY_AGENT.into();
+            approval.sandbox = crate::harness_adapters::CodexSandboxMode::ReadOnly;
             approval.provider_sandbox = Some("OPENCODE_CONFIG_CONTENT".into());
         } else {
             let option =

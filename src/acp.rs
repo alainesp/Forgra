@@ -471,6 +471,9 @@ impl Delivery {
 }
 
 pub(crate) trait Host {
+    fn ask_checkout(&self) -> bool {
+        false
+    }
     fn approval(&mut self, _approval: &Resolution) -> Result<()> {
         Ok(())
     }
@@ -1953,6 +1956,22 @@ async fn handle_compaction(
     save_session(turn, host, session)
 }
 
+fn check_ask_consent(turn: &Turn<'_>, host: &impl Host) -> Result<bool> {
+    if host.provider() != Provider::OpenCode
+        || host.role() != Some(crate::workflows::types::HarnessRole::WorkflowAsk)
+        || !turn.read_only
+        || !turn.options.full_access_requested()
+    {
+        return Ok(false);
+    }
+    crate::opencode_trust::ask::require(
+        &host.trust_root().context("Missing OpenCode Ask target")?,
+        host.ask_checkout(),
+    )
+    .context(crate::harness_adapters::approval::ApprovalStop)?;
+    Ok(true)
+}
+
 async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
     client: &mut Connection<W, R>,
     mut turn: Turn<'_>,
@@ -2002,6 +2021,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     );
     prompt.extend(resources);
     let mut usage = TurnUsage::new(&session, host.live_usage());
+    if check_ask_consent(&turn, host)? {
+        host.event(TranscriptEvent::tool_output(
+            Some("approval".into()),
+            Some("opencode".into()),
+            "OpenCode Full Access · forgra-readonly · automatically allowing one-time permissions.",
+        ))?;
+    }
     host.before_prompt(&session).await?;
     invalidate_balance(&turn, host, &mut session)?;
     let id = client
@@ -2231,6 +2257,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     Some((id, blocks)) => (Some(id), blocks),
                     None => (None, prompt_blocks(&input, &[])?),
                 };
+                check_ask_consent(&turn, host)?;
                 invalidate_balance(&turn, host, &mut session)?;
                 if let Some(id) = submission {
                     host.delivery(id, Delivery::Dispatched).await?;

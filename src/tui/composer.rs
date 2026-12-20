@@ -972,6 +972,7 @@ enum ComposerWorkflowTitleMenuAction {
     EditEffort,
     EditSpeed(CodexServiceTier),
     EditApproval(ApprovalPolicy),
+    AskTrust(bool),
     EditSkill,
     ResetSkill,
     EditCommand(usize),
@@ -3090,6 +3091,18 @@ impl TuiApp {
                 ),
                 trailing_action: None,
             });
+            if workflow_id == "ask" && step.id == "ask" {
+                for (label, grant) in [
+                    ("OpenCode · Trust Full Access", true),
+                    ("OpenCode · Revoke Full Access", false),
+                ] {
+                    entries.push(ComposerWorkflowTitleMenuEntry {
+                        label: label.into(),
+                        action: ComposerWorkflowTitleMenuAction::AskTrust(grant),
+                        trailing_action: None,
+                    });
+                }
+            }
         }
 
         if matches!(step.kind, StepKind::Harness) {
@@ -4298,6 +4311,27 @@ impl TuiApp {
                     step_id: step.id.clone(),
                     selected: speed as usize,
                 });
+                true
+            }
+            ComposerWorkflowTitleMenuAction::AskTrust(grant) => {
+                if !self.ensure_workspace_owner("manage OpenCode Ask trust") {
+                    return false;
+                }
+                let target = Utf8Path::new(self.target_input.trim());
+                match crate::opencode_trust::ask::Scope::load(target) {
+                    Ok(scope) if grant => {
+                        self.confirm_ask_trust(scope, opencode::AskAction::Manage)
+                    }
+                    Ok(scope) => match scope.set(false) {
+                        Ok(()) => {
+                            self.refresh_ask_trust();
+                            self.status_message =
+                                Some("Revoked OpenCode Ask, Why and Continue Full Access".into())
+                        }
+                        Err(e) => self.error_message = Some(format!("{e:#}")),
+                    },
+                    Err(e) => self.error_message = Some(format!("{e:#}")),
+                }
                 true
             }
             ComposerWorkflowTitleMenuAction::EditApproval(approval) => {
@@ -6169,8 +6203,7 @@ impl TuiApp {
                 return Ok(false);
             }
             if token == "/for-each" {
-                if let Err(error) = self.submit_for_each_command(rest.trim_start(), app_tx, log_tx)
-                {
+                if let Err(error) = self.submit_for_each_command(rest.trim_start(), app_tx) {
                     self.error_message = Some(format!("{error:#}"));
                 }
                 return Ok(false);
@@ -6254,7 +6287,7 @@ impl TuiApp {
         let options = self
             .workflow_composer_run_options()
             .with_depends_on(depends_on);
-        let mut input = WorkflowInput {
+        let input = WorkflowInput {
             user_prompt: task,
             target: Utf8PathBuf::from(self.target_input.trim()),
             input: None,
@@ -6265,7 +6298,6 @@ impl TuiApp {
         if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options) {
             return Ok(());
         }
-        input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
         self.launch_start_run(workflow_id, input, None, options, app_tx, log_tx);
         Ok(())
     }
@@ -6286,7 +6318,7 @@ impl TuiApp {
             .workflow_options(&workflow_id)
             .with_serial(true)
             .with_depends_on(depends_on);
-        let mut input = WorkflowInput {
+        let input = WorkflowInput {
             user_prompt: task,
             target: Utf8PathBuf::from(self.target_input.trim()),
             input: None,
@@ -6297,23 +6329,21 @@ impl TuiApp {
         if !self.validate_workflow_image_capability_preflight(&input.target, &graph, &options) {
             return Ok(());
         }
-        input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
         self.launch_start_run(workflow_id, input, None, options, app_tx, log_tx);
         Ok(())
     }
 
-    fn submit_for_each_command(
+    pub(super) fn submit_for_each_command(
         &mut self,
-        args: &str,
+        raw_args: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
-        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
         if self.composer.mode != ComposerMode::Workflow {
             self.error_message = Some("/for-each is only available in workflow mode".to_owned());
             return Ok(());
         }
 
-        let (depends_on, args) = parse_leading_dependencies(args)?;
+        let (depends_on, args) = parse_leading_dependencies(raw_args)?;
         let command = parse_for_each_command(&args)?;
         let batch_id = Uuid::new_v4();
         let workflow_id = self.composer.workflow_id.clone();
@@ -6322,6 +6352,12 @@ impl TuiApp {
             .workflow_composer_run_options()
             .with_depends_on(depends_on);
 
+        if workflow_id == "ask"
+            && let Some(scope) = self.ask_launch_consent(&target, &options)?
+        {
+            self.confirm_ask_trust(scope, opencode::AskAction::ForEach(raw_args.to_owned()));
+            return Ok(());
+        }
         match command.source {
             ForEachCommandSource::Literal(items) => {
                 let batch = ForEachResolvedBatch {
@@ -6358,7 +6394,7 @@ impl TuiApp {
         Ok(())
     }
 
-    fn submit_audit_codebase_command(
+    pub(super) fn submit_audit_codebase_command(
         &mut self,
         args: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -6389,6 +6425,10 @@ impl TuiApp {
             selected_workflow_options,
         };
 
+        if let Some(scope) = self.ask_launch_consent(&request.target, &request.options)? {
+            self.confirm_ask_trust(scope, opencode::AskAction::Audit(args.to_owned()));
+            return Ok(());
+        }
         self.launch_audit_codebase_modules(request, app_tx)?;
         self.clear_submitted_composer_prompt();
         Ok(())
@@ -6884,6 +6924,17 @@ impl TuiApp {
         if batch.categories.is_empty() {
             bail!("/audit-codebase category list cannot be empty");
         }
+        match self.ask_launch_consent(&batch.request.target, &batch.request.options) {
+            Ok(None) => {}
+            Ok(Some(scope)) => {
+                self.confirm_ask_trust(scope, opencode::AskAction::AuditBatch(Box::new(batch)));
+                return Ok(());
+            }
+            Err(error) => {
+                self.restore_ask_batch(opencode::AskAction::AuditBatch(Box::new(batch)));
+                return Err(error);
+            }
+        }
 
         let mut child_task_refs = Vec::new();
         let mut prompt_refinement_task_refs = Vec::new();
@@ -7239,6 +7290,20 @@ impl TuiApp {
         }
         if batch.items.is_empty() {
             bail!("/for-each item list cannot be empty");
+        }
+        // Extraction or the item-count confirmation may have delayed submission.
+        if batch.workflow_id == "ask" {
+            match self.ask_launch_consent(&batch.target, &batch.options) {
+                Ok(None) => {}
+                Ok(Some(scope)) => {
+                    self.confirm_ask_trust(scope, opencode::AskAction::Batch(Box::new(batch)));
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.restore_ask_batch(opencode::AskAction::Batch(Box::new(batch)));
+                    return Err(error);
+                }
+            }
         }
 
         let item_count = batch.items.len();
@@ -7658,6 +7723,31 @@ impl TuiApp {
         }
         let mut harness_options = self.interactive_harness_options(selected_harness, preset);
         if selected_harness == InteractiveHarness::OpenCode
+            && let Some(key) = self.focused_ask()
+        {
+            match key.full_access_scope(&self.state_dir).and_then(|scope| {
+                if let Some(scope) = scope
+                    && !scope.trusted(true)?
+                {
+                    return Ok(Some(scope));
+                }
+                Ok(None)
+            }) {
+                Ok(Some(scope)) => {
+                    self.confirm_ask_trust(
+                        scope,
+                        opencode::AskAction::Continue(key, skill, raw_prompt.into(), intent),
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("{error:#}"));
+                    return Ok(());
+                }
+                Ok(None) => {}
+            }
+        }
+        if selected_harness == InteractiveHarness::OpenCode
             && preset == InteractivePreset::Default
             && !matches!(intent, SubmissionIntent::Review(_))
             && harness_options.full_access_requested()
@@ -7814,7 +7904,7 @@ impl TuiApp {
         }
     }
 
-    fn persist_composer_images_for_workflow_submission(
+    pub(super) fn persist_composer_images_for_workflow_submission(
         &self,
     ) -> Result<Vec<HarnessImageAttachment>> {
         self.persist_composer_images_to(

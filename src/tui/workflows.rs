@@ -131,18 +131,43 @@ impl TuiApp {
     pub(super) fn launch_start_run(
         &mut self,
         workflow_id: String,
-        input: WorkflowInput,
+        mut input: WorkflowInput,
         tab_id: Option<u64>,
         options: TaskOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
-        _log_tx: &mpsc::UnboundedSender<TaskEvent>,
+        log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) {
         if !self.ensure_workspace_owner("launch workflow tasks") {
             return;
         }
+        if workflow_id == "ask" {
+            match self.ask_launch_consent(&input.target, &options) {
+                Ok(Some(scope)) => {
+                    self.confirm_ask_trust(
+                        scope,
+                        opencode::AskAction::Workflow {
+                            input: Box::new(input),
+                            tab_id,
+                            options: Box::new(options),
+                            logs: log_tx.clone(),
+                        },
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("{error:#}"));
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
         let prompt = input.user_prompt.clone();
         let should_open_output = tab_id.is_some();
         let outcome = match built_in_registry().and_then(|registry| {
+            // Stage the composer's images only after any Ask confirmation.
+            if tab_id.is_none() && input.image_attachments.is_empty() {
+                input.image_attachments = self.persist_composer_images_for_workflow_submission()?;
+            }
             TaskRunner::new(registry, HarnessAdapterMap::real()).prepare_start_with_storage_base(
                 &workflow_id,
                 input.clone(),
@@ -452,7 +477,25 @@ impl TuiApp {
             .entry(workflow_id.to_owned())
             .or_default();
         let override_config = steps.entry(step_id.to_owned()).or_default();
+        let previous = override_config.clone();
         update(override_config);
+        let lowered = previous.approval_policy != override_config.approval_policy
+            && override_config.approval_policy != Some(ApprovalPolicy::FullAccess);
+        let check_consent = workflow_id == "ask"
+            && step_id == "ask"
+            && (lowered || previous.harness != override_config.harness);
+        if check_consent {
+            let target = Utf8Path::new(self.target_input.trim());
+            if let Err(error) = crate::opencode_trust::ask::revoke_if(target, |default| {
+                let before = previous.harness.unwrap_or(default).real_kind();
+                let after = override_config.harness.unwrap_or(default).real_kind();
+                lowered || (before == HarnessKind::OpenCode && after != HarnessKind::OpenCode)
+            }) {
+                *override_config = previous;
+                self.error_message = Some(format!("Cannot revoke OpenCode Ask consent. {error:#}"));
+                return false;
+            }
+        }
         if override_config.is_empty() {
             steps.remove(step_id);
         }
@@ -460,6 +503,9 @@ impl TuiApp {
             self.workflow_overrides.remove(workflow_id);
         }
         self.persist_workflow_overrides();
+        if check_consent {
+            self.refresh_ask_trust();
+        }
         true
     }
 

@@ -31,9 +31,15 @@ impl Host for ChatHost<'_> {
         crate::acp::provider::Provider::from_harness(self.context.harness.harness_kind())
     }
     fn role(&self) -> Option<HarnessRole> {
+        if self.context.ask.is_some() {
+            return Some(HarnessRole::WorkflowAsk);
+        }
         Some(composer::interactive_preset_role(
             self.context.options.preset,
         ))
+    }
+    fn ask_checkout(&self) -> bool {
+        self.context.ask.is_some()
     }
     fn form_generation(&self) -> Option<u64> {
         Some(self.context.identity.turn_generation)

@@ -47,6 +47,7 @@ impl TuiApp {
                 .codex_trust_evaluation
                 .as_ref()
                 .is_none_or(|evaluation| evaluation.affects_role(role)),
+            HarnessKind::OpenCode if role == HarnessRole::WorkflowAsk => !self.opencode_ask_trusted,
             HarnessKind::OpenCode => self
                 .opencode_trust_evaluation
                 .as_ref()

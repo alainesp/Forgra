@@ -9,6 +9,8 @@ use crate::harness_config::{ForgraConfig, parse_harness_role, role_id};
 use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
 use crate::workflows::types::{HarnessKind, HarnessRole};
 
+pub(crate) mod ask;
+
 const TRUST_VERSION: u8 = 1;
 pub(crate) const UNTRUSTED_OPENCODE_WARNING_PREFIX: &str =
     "untrusted repository OpenCode project configuration";

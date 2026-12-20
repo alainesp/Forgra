@@ -61,6 +61,36 @@ impl WorkflowPreviewProfiles<'_> {
         .collect()
     }
 
+    pub(super) fn is_manual_step(&self, step: &Step) -> bool {
+        crate::task_runner::automatic_roles(step, &self.options).is_none()
+    }
+
+    /// Resolve the four automatic difficulty candidates even while the step
+    /// is in Manual mode. The temporary copy keeps independent Approval,
+    /// Speed, skill and checkpoint settings while ignoring manual routing.
+    pub(super) fn comparison_profiles(&self, step: &Step) -> Vec<HarnessProfile> {
+        let mut local = self
+            .options
+            .harness_override_for_step(&step.id)
+            .cloned()
+            .unwrap_or_default();
+        local.role_selection = Some(crate::task_options::RoleSelection::ByDifficulty);
+        let options = self
+            .options
+            .clone()
+            .with_step_harness_override(step.id.clone(), local);
+        crate::task_runner::possible_step_profiles(
+            None,
+            step,
+            &options,
+            &self.config,
+            &self.catalog,
+        )
+        .into_iter()
+        .map(|(_, p)| p.for_display(&self.catalog))
+        .collect()
+    }
+
     pub(super) fn inherited_model(&self, step: &Step) -> Option<String> {
         self.manual_profile(step, true).model
     }

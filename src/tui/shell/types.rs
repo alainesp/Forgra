@@ -203,6 +203,7 @@ pub(in crate::tui) struct ListPopoverRender<'b> {
     pub(in crate::tui) entries: &'b [String],
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) hit_kind: fn(usize) -> PopoverHitKind,
+    pub(in crate::tui) hint: Option<&'b str>,
 }
 
 pub(in crate::tui) struct EditorPopoverRender<'b> {
@@ -211,6 +212,7 @@ pub(in crate::tui) struct EditorPopoverRender<'b> {
     pub(in crate::tui) selected_entry: Option<usize>,
     pub(in crate::tui) entries: &'b [PickerEntry],
     pub(in crate::tui) hit_kind: fn(usize) -> PopoverHitKind,
+    pub(in crate::tui) hint: Option<&'b str>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +289,8 @@ pub(in crate::tui) enum PopoverHitKind {
     ComposerWorkflowTitleMenuEntry(usize),
     ComposerWorkflowTitleMenuTrailingAction(usize),
     ComposerWorkflowSkillEntry(usize),
+    ComposerWorkflowProfilesBody,
+    ComposerWorkflowProfilesClose,
     ComposerSlashCommand(usize),
     ComposerFileMention(usize),
 }
@@ -878,6 +882,8 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) composer_dialog_notice_hit: Option<Rect>,
     pub(in crate::tui) composer_workflow_field_hits: Vec<ComposerWorkflowFieldHit>,
     pub(in crate::tui) composer_workflow_title_hits: Vec<ComposerWorkflowTitleHit>,
+    pub(in crate::tui) composer_workflow_profile_hits: Vec<ComposerWorkflowProfileHit>,
+    pub(in crate::tui) composer_workflow_profiles_dialog: Option<Rect>,
     pub(in crate::tui) composer_workflow_preview_area: Option<Rect>,
     pub(in crate::tui) activity_rail_hits: Vec<ActivityRailHit>,
     pub(in crate::tui) explorer_row_hits: Vec<RowHit>,

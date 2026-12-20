@@ -4,10 +4,12 @@ use unicode_width::UnicodeWidthChar;
 mod file_mentions;
 mod prompt;
 mod slash;
+mod workflow_profiles;
 
 pub(super) use self::file_mentions::*;
 pub(super) use self::prompt::*;
 pub(super) use self::slash::*;
+pub(super) use self::workflow_profiles::*;
 
 pub(super) const COMPOSER_HEADER_ROWS: u16 = 1;
 pub(super) const COMPOSER_HEIGHT: u16 = COMPOSER_HEADER_ROWS + COMPOSER_PROMPT_ROWS;
@@ -107,6 +109,8 @@ pub(super) enum ComposerFocus {
     Model,
     Effort,
     Speed,
+    Implement,
+    Review,
 }
 
 const INTERACTIVE_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
@@ -121,6 +125,8 @@ const WORKFLOW_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
     ComposerFocus::Prompt,
     ComposerFocus::Mode,
     ComposerFocus::Target,
+    ComposerFocus::Implement,
+    ComposerFocus::Review,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +172,14 @@ pub(super) struct ComposerWorkflowTitleHit {
 struct ComposerWorkflowPreviewRender<'a> {
     workflow_id: &'a str,
     area: Rect,
+    scroll_x: usize,
+    scroll_y: usize,
+}
+
+struct ComposerWorkflowPreviewData {
+    workflow_id: String,
+    graph: WorkflowGraph,
+    composer_layout: ComposerWorkflowGraphLayout,
     scroll_x: usize,
     scroll_y: usize,
 }
@@ -946,6 +960,11 @@ pub(super) enum ComposerPopover {
         step_id: String,
         selected: usize,
     },
+    WorkflowProfiles {
+        step_id: String,
+        scroll: usize,
+        return_focus: ComposerFocus,
+    },
     WorkflowCommand {
         step_id: String,
         command_index: usize,
@@ -966,7 +985,9 @@ pub(super) struct ComposerWorkflowTitleMenuEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ComposerWorkflowTitleMenuAction {
-    ToggleRoleSelection,
+    ViewProfiles,
+    UseManualSettings,
+    UseProfiles,
     EditHarness,
     EditModel,
     EditEffort,
@@ -1201,6 +1222,8 @@ impl TuiApp {
         self.layout.composer_dialog_notice_hit = None;
         self.layout.composer_workflow_field_hits.clear();
         self.layout.composer_workflow_title_hits.clear();
+        self.layout.composer_workflow_profile_hits.clear();
+        self.layout.composer_workflow_profiles_dialog = None;
         self.layout.composer_workflow_preview_area = None;
     }
 
@@ -1210,11 +1233,17 @@ impl TuiApp {
         } else {
             self.clear_composer_layout_hits();
             self.layout.composer = Some(area);
-            self.render_shared_header(frame, area, true);
+            self.render_shared_header(frame, area, true, None);
         }
     }
 
-    fn render_shared_header(&mut self, frame: &mut Frame<'_>, area: Rect, compact: bool) {
+    fn render_shared_header(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        compact: bool,
+        workflow_header: Option<&ComposerWorkflowHeaderGeometry>,
+    ) {
         if area.is_empty() {
             return;
         }
@@ -1259,7 +1288,7 @@ impl TuiApp {
             return;
         }
         let line = if !compact {
-            self.composer_header_line(left, left.y)
+            self.composer_header_line(left, left.y, workflow_header)
         } else if self.composer.has_chat_input() {
             Line::from(" Composer · Draft")
         } else {
@@ -1299,20 +1328,52 @@ impl TuiApp {
         ])
         .areas(area);
         if self.dashboard_composer_busy() && prompt.is_empty() {
-            self.render_shared_header(frame, area, true);
+            self.render_shared_header(frame, area, true, None);
             return area;
         }
+        let workflow_id = self.composer.workflow_id.clone();
+        let prepared_preview = if self.composer.mode == ComposerMode::Workflow {
+            Some(self.prepare_composer_workflow_preview(&workflow_id, area.width))
+        } else {
+            None
+        };
+        let header_geometry = prepared_preview
+            .as_ref()
+            .and_then(|prepared| prepared.as_ref().ok())
+            .map(|prepared| {
+                composer_workflow_header_geometry(
+                    &prepared.graph,
+                    &prepared.composer_layout,
+                    prepared.scroll_x,
+                    usize::from(area.width),
+                )
+            });
         if self.chat_composer.is_none() {
-            self.render_shared_header(frame, header, false);
+            self.render_shared_header(frame, header, false, header_geometry.as_ref());
         } else if !header.is_empty() {
-            let line = self.composer_header_line(header, header.y);
+            let line = self.composer_header_line(header, header.y, None);
             frame.render_widget(
                 Paragraph::new(line).style(self.palette.composer_style()),
                 header,
             );
         }
         if !preview.is_empty() {
-            self.render_composer_workflow_preview(frame, preview);
+            self.layout.composer_workflow_preview_area = Some(preview);
+            match &prepared_preview {
+                Some(Ok(prepared)) => {
+                    self.render_prepared_composer_workflow_preview(frame, preview, prepared)
+                }
+                Some(Err(error)) => {
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            format!(" workflow preview unavailable: {error}"),
+                            self.palette.muted_style(),
+                        ))),
+                        preview,
+                    );
+                }
+                None => {}
+            }
         }
         if attachment_rows > 0 && !images.is_empty() {
             let chips = self.composer_image_chips(images.width);
@@ -1334,6 +1395,8 @@ impl TuiApp {
             self.layout.composer_control_hits.clear();
             self.layout.composer_workflow_field_hits.clear();
             self.layout.composer_workflow_title_hits.clear();
+            self.layout.composer_workflow_profile_hits.clear();
+            self.layout.composer_workflow_profiles_dialog = None;
             self.layout.composer_workflow_preview_area = None;
             self.render_commit_generation(frame, editable);
             return prompt;
@@ -1564,7 +1627,24 @@ impl TuiApp {
         }
     }
 
-    fn composer_header_line(&mut self, area: Rect, y: u16) -> Line<'static> {
+    fn composer_header_line(
+        &mut self,
+        area: Rect,
+        y: u16,
+        workflow_header: Option<&ComposerWorkflowHeaderGeometry>,
+    ) -> Line<'static> {
+        let prefix_before_name = display_width(" ")
+            .saturating_add(display_width("Workflow"))
+            .saturating_add(display_width(": "));
+        if self.composer.mode == ComposerMode::Workflow
+            && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            && self.chat_composer.is_none()
+            && self.focused_chat().is_none()
+            && area.width as usize > prefix_before_name
+            && let Some(geometry) = workflow_header
+        {
+            return self.composer_workflow_header_line(area, y, geometry);
+        }
         let mut spans = Vec::new();
         let mut x = area.x;
         push_raw(&mut spans, &mut x, " ");
@@ -1888,29 +1968,18 @@ impl TuiApp {
         *x = x.saturating_add(width);
     }
 
-    fn render_composer_workflow_preview(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.layout.composer_workflow_preview_area = Some(area);
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let workflow_id = self.composer.workflow_id.clone();
-        let graph = match self.workflow_graph_for_id(&workflow_id) {
-            Ok(graph) => graph,
-            Err(error) => {
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        format!(" workflow preview unavailable: {error:#}"),
-                        self.palette.muted_style(),
-                    ))),
-                    area,
-                );
-                return;
-            }
-        };
+    fn prepare_composer_workflow_preview(
+        &mut self,
+        workflow_id: &str,
+        area_width: u16,
+    ) -> std::result::Result<ComposerWorkflowPreviewData, String> {
+        let graph = self
+            .workflow_graph_for_id(workflow_id)
+            .map_err(|error| format!("{error:#}"))?;
         let composer_layout =
-            self.composer_workflow_graph_layout_for_preview(&workflow_id, &graph, area.width);
+            self.composer_workflow_graph_layout_for_preview(workflow_id, &graph, area_width);
         let content_width = composer_workflow_preview_content_width(&graph, &composer_layout);
-        let max_scroll = content_width.saturating_sub(usize::from(area.width));
+        let max_scroll = content_width.saturating_sub(usize::from(area_width));
         if max_scroll == 0 {
             self.composer.workflow_preview_scroll_x = 0;
         } else {
@@ -1918,23 +1987,134 @@ impl TuiApp {
                 self.composer.workflow_preview_scroll_x.min(max_scroll);
         }
         let scroll_x = self.composer.workflow_preview_scroll_x;
-        let preview = ComposerWorkflowPreviewRender {
-            workflow_id: &workflow_id,
-            area,
+        let scroll_y = composer_workflow_preview_scroll_y(&composer_layout.layout);
+        Ok(ComposerWorkflowPreviewData {
+            workflow_id: workflow_id.to_owned(),
+            graph,
+            composer_layout,
             scroll_x,
-            scroll_y: composer_workflow_preview_scroll_y(&composer_layout.layout),
+            scroll_y,
+        })
+    }
+
+    fn render_prepared_composer_workflow_preview(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        prepared: &ComposerWorkflowPreviewData,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let preview = ComposerWorkflowPreviewRender {
+            workflow_id: &prepared.workflow_id,
+            area,
+            scroll_x: prepared.scroll_x,
+            scroll_y: prepared.scroll_y,
         };
-        self.push_composer_workflow_mermaid_hits(&preview, &graph, &composer_layout);
+        self.push_composer_workflow_mermaid_hits(
+            &preview,
+            &prepared.graph,
+            &prepared.composer_layout,
+        );
         frame.render_widget(
-            Paragraph::new(composer_layout.layout.lines.clone())
-                .scroll((0, scroll_x.min(u16::MAX as usize) as u16)),
+            Paragraph::new(prepared.composer_layout.layout.lines.clone())
+                .scroll((0, prepared.scroll_x.min(u16::MAX as usize) as u16)),
             area,
         );
         self.render_composer_workflow_final_automation_icon(
             frame,
             &preview,
-            &graph,
-            &composer_layout,
+            &prepared.graph,
+            &prepared.composer_layout,
+        );
+        self.render_composer_workflow_focused_title(frame, &preview, prepared);
+    }
+
+    fn render_composer_workflow_focused_title(
+        &self,
+        frame: &mut Frame<'_>,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        prepared: &ComposerWorkflowPreviewData,
+    ) {
+        let focused_step = if self.focus_pane == FocusPane::Composer {
+            match self.composer.focus {
+                ComposerFocus::Implement => Some("implement"),
+                ComposerFocus::Review => Some("review"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(focused_step) = focused_step else {
+            return;
+        };
+        let Some(step_index) = prepared
+            .graph
+            .steps()
+            .iter()
+            .position(|step| step.id == focused_step)
+        else {
+            return;
+        };
+        let Some(node) = prepared.composer_layout.nodes.get(step_index) else {
+            return;
+        };
+        let Some(node_layout) = prepared
+            .composer_layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == step_index)
+        else {
+            return;
+        };
+        let Some(row_index) = node_layout
+            .y
+            .saturating_add(1)
+            .checked_sub(preview.scroll_y)
+        else {
+            return;
+        };
+        if row_index >= usize::from(preview.area.height) {
+            return;
+        }
+        let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
+        let title_end = title_x.saturating_add(display_width(&node.title));
+        let visible_start = title_x.max(preview.scroll_x);
+        let visible_end = title_end.min(
+            preview
+                .scroll_x
+                .saturating_add(usize::from(preview.area.width)),
+        );
+        if visible_start >= visible_end {
+            return;
+        }
+        let title = display_width_range(
+            &node.title,
+            visible_start.saturating_sub(title_x),
+            visible_end.saturating_sub(title_x),
+        );
+        if title.is_empty() {
+            return;
+        }
+        let area = Rect {
+            x: preview
+                .area
+                .x
+                .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16),
+            y: preview.area.y.saturating_add(row_index as u16),
+            width: visible_end.saturating_sub(visible_start) as u16,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                title,
+                Style::default()
+                    .fg(self.palette.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )),
+            area,
         );
     }
 
@@ -2230,6 +2410,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerModeEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2244,6 +2425,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerTargetEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2262,6 +2444,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerEffortEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2282,6 +2465,7 @@ impl TuiApp {
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerWorkflowApprovalEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2300,6 +2484,7 @@ impl TuiApp {
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerSpeedEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2319,6 +2504,7 @@ impl TuiApp {
                         selected_entry: *selected_preset,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerModelPreset,
+                        hint: None,
                     },
                 );
             }
@@ -2327,6 +2513,7 @@ impl TuiApp {
                     .iter()
                     .map(|harness| harness.display_name().to_owned())
                     .collect::<Vec<_>>();
+                let hint = self.workflow_picker_manual_hint(step_id, "provider");
                 self.render_composer_workflow_list_popover(
                     frame,
                     area,
@@ -2337,6 +2524,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerWorkflowHarnessEntry,
+                        hint: hint.as_deref(),
                     },
                 );
             }
@@ -2351,6 +2539,7 @@ impl TuiApp {
                         self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
                     })
                     .unwrap_or_default();
+                let hint = self.workflow_picker_manual_hint(step_id, "model");
                 self.render_composer_workflow_editor_popover(
                     frame,
                     area,
@@ -2362,6 +2551,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerWorkflowModelEntry,
+                        hint: hint.as_deref(),
                     },
                 );
             }
@@ -2376,6 +2566,7 @@ impl TuiApp {
                         self.workflow_effort_entries_for_step(&self.composer.workflow_id, &step)
                     })
                     .unwrap_or_default();
+                let hint = self.workflow_picker_manual_hint(step_id, "effort");
                 self.render_composer_workflow_editor_popover(
                     frame,
                     area,
@@ -2387,6 +2578,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerWorkflowEffortEntry,
+                        hint: hint.as_deref(),
                     },
                 );
             }
@@ -2408,6 +2600,7 @@ impl TuiApp {
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerWorkflowSpeedEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2425,6 +2618,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerWorkflowApprovalEntry,
+                        hint: None,
                     },
                 );
             }
@@ -2458,8 +2652,14 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ComposerWorkflowSkillEntry,
+                        hint: None,
                     },
                 );
+            }
+            ComposerPopover::WorkflowProfiles {
+                step_id, scroll, ..
+            } => {
+                self.render_composer_workflow_profiles_dialog(frame, area, step_id, *scroll);
             }
             ComposerPopover::WorkflowCommand { step_id, value, .. }
             | ComposerPopover::WorkflowAddCommand { step_id, value } => {
@@ -2641,15 +2841,40 @@ impl TuiApp {
         field: ComposerWorkflowField,
         render: ListPopoverRender<'_>,
     ) {
-        let height = (render.entries.len() as u16).saturating_add(2).clamp(4, 10);
+        let base_height = (render.entries.len() as u16).saturating_add(2).clamp(4, 10);
+        let mut width_labels = render
+            .entries
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if let Some(hint) = render.hint {
+            width_labels.push(hint);
+        }
         let width = self.composer_workflow_popover_width(
             step_id,
             field,
-            render.entries.iter().map(String::as_str),
+            width_labels.into_iter(),
             24,
-            52,
+            if render.hint.is_some() { 64 } else { 52 },
         );
-        let popup = self.composer_workflow_dropdown_rect(step_id, field, width, height, area);
+        let mut hint_lines = Vec::new();
+        let popup = if let Some(hint) = render.hint {
+            let provisional =
+                self.composer_workflow_dropdown_rect(step_id, field, width, base_height, area);
+            let inner_width = usize::from(inner_panel_rect(provisional).width).max(1);
+            hint_lines = wrap_display_columns(hint, inner_width);
+            if hint_lines.is_empty() {
+                hint_lines.push(String::new());
+            }
+            let hint_rows = hint_lines.len().min(usize::from(u16::MAX)) as u16;
+            let height = (render.entries.len() as u16)
+                .saturating_add(hint_rows)
+                .saturating_add(2)
+                .clamp(4, 12);
+            self.composer_workflow_dropdown_rect(step_id, field, width, height, area)
+        } else {
+            self.composer_workflow_dropdown_rect(step_id, field, width, base_height, area)
+        };
         frame.render_widget(Clear, popup);
         let items = render
             .entries
@@ -2659,16 +2884,67 @@ impl TuiApp {
         let mut state = ListState::default();
         if !render.entries.is_empty() {
             state.select(Some(render.selected.min(render.entries.len() - 1)));
-            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
         }
-        frame.render_stateful_widget(
-            List::new(items)
-                .block(panel_block(render.title, self.palette))
-                .highlight_style(self.palette.selection_style())
-                .highlight_symbol("> "),
-            popup,
-            &mut state,
-        );
+        if hint_lines.is_empty() {
+            if !render.entries.is_empty() {
+                self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
+            }
+            frame.render_stateful_widget(
+                List::new(items)
+                    .block(panel_block(render.title, self.palette))
+                    .highlight_style(self.palette.selection_style())
+                    .highlight_symbol("> "),
+                popup,
+                &mut state,
+            );
+        } else {
+            frame.render_widget(panel_block(render.title, self.palette), popup);
+            let inner = inner_panel_rect(popup);
+            let hint_rows = hint_lines.len().min(usize::from(u16::MAX)) as u16;
+            let entry_height = inner.height.saturating_sub(hint_rows);
+            let entry_area = Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: entry_height,
+            };
+            if !render.entries.is_empty() {
+                self.push_popover_row_hits_in(
+                    entry_area,
+                    0..render.entries.len(),
+                    0,
+                    render.hit_kind,
+                );
+            }
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(self.palette.selection_style())
+                    .highlight_symbol("> "),
+                entry_area,
+                &mut state,
+            );
+            for (index, line) in hint_lines.into_iter().enumerate() {
+                let y = inner
+                    .y
+                    .saturating_add(entry_height)
+                    .saturating_add(index as u16);
+                if y >= inner.y.saturating_add(inner.height) {
+                    break;
+                }
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        line,
+                        self.palette.muted_style().add_modifier(Modifier::ITALIC),
+                    )),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
+        }
     }
 
     fn render_composer_workflow_editor_popover(
@@ -3050,17 +3326,31 @@ impl TuiApp {
         let override_config = self.workflow_node_override(workflow_id, &step.id);
         let mut entries = Vec::new();
 
+        let profiles = self.workflow_preview_profiles(workflow_id);
         let candidates = if composer_workflow_step_has_profile(step) {
-            self.workflow_preview_profiles(workflow_id).candidates(step)
+            profiles.candidates(step)
         } else {
             Vec::new()
         };
         if difficulty_step(workflow_id, &step.id) {
-            let auto = candidates.len() > 1;
-            let label = if auto { "By difficulty" } else { "Manual" };
+            let auto = !profiles.is_manual_step(step);
             entries.push(ComposerWorkflowTitleMenuEntry {
-                label: format!("Role selection: {label}"),
-                action: ComposerWorkflowTitleMenuAction::ToggleRoleSelection,
+                label: "View profiles".to_owned(),
+                action: ComposerWorkflowTitleMenuAction::ViewProfiles,
+                trailing_action: None,
+            });
+            entries.push(ComposerWorkflowTitleMenuEntry {
+                label: if auto {
+                    "Use manual settings"
+                } else {
+                    "Use profiles"
+                }
+                .to_owned(),
+                action: if auto {
+                    ComposerWorkflowTitleMenuAction::UseManualSettings
+                } else {
+                    ComposerWorkflowTitleMenuAction::UseProfiles
+                },
                 trailing_action: None,
             });
         }
@@ -3287,12 +3577,14 @@ impl TuiApp {
                 self.composer.focus =
                     next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
                 while self.chat_focus_locked()
+                    || !self.composer_focus_available(self.composer.focus)
                     || (self.composer.focus == ComposerFocus::Speed
                         && self.composer.interactive_harness != InteractiveHarness::Codex)
                 {
                     self.composer.focus =
                         next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
                 }
+                self.reveal_composer_workflow_focus_step();
                 self.composer.reset_caret_blink();
             }
             KeyCode::BackTab => {
@@ -3302,12 +3594,14 @@ impl TuiApp {
                 self.composer.focus =
                     previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
                 while self.chat_focus_locked()
+                    || !self.composer_focus_available(self.composer.focus)
                     || (self.composer.focus == ComposerFocus::Speed
                         && self.composer.interactive_harness != InteractiveHarness::Codex)
                 {
                     self.composer.focus =
                         previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
                 }
+                self.reveal_composer_workflow_focus_step();
                 self.composer.reset_caret_blink();
             }
             KeyCode::Enter => {
@@ -4210,11 +4504,104 @@ impl TuiApp {
         })
     }
 
+    fn composer_focus_available(&self, focus: ComposerFocus) -> bool {
+        match focus {
+            ComposerFocus::Implement | ComposerFocus::Review => {
+                self.composer.mode == ComposerMode::Workflow
+                    && self.composer.workflow_id
+                        == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                    && self.focused_chat().is_none()
+            }
+            _ => true,
+        }
+    }
+
+    fn reveal_composer_workflow_focus_step(&mut self) {
+        let step_id = match self.composer.focus {
+            ComposerFocus::Implement => "implement",
+            ComposerFocus::Review => "review",
+            _ => return,
+        };
+        let Some(preview_area) = self.layout.composer_workflow_preview_area else {
+            return;
+        };
+        let workflow_id = self.composer.workflow_id.clone();
+        let Ok(graph) = self.workflow_graph_for_id(&workflow_id) else {
+            return;
+        };
+        let layout = self.composer_workflow_graph_layout_for_preview(
+            &workflow_id,
+            &graph,
+            preview_area.width,
+        );
+        let content_width = composer_workflow_preview_content_width(&graph, &layout);
+        let max_scroll = content_width.saturating_sub(usize::from(preview_area.width));
+        let Some(step_index) = graph.steps().iter().position(|step| step.id == step_id) else {
+            return;
+        };
+        let Some(node_layout) = layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == step_index)
+        else {
+            return;
+        };
+        let Some(node) = layout.nodes.get(step_index) else {
+            return;
+        };
+        let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
+        let title_width = display_width(&node.title);
+        let title_end = title_x.saturating_add(title_width);
+        let viewport_width = usize::from(preview_area.width);
+        let mut scroll_x = self.composer.workflow_preview_scroll_x.min(max_scroll);
+        if title_width <= viewport_width {
+            if title_x < scroll_x {
+                scroll_x = title_x.saturating_sub(1);
+            }
+            if title_end > scroll_x.saturating_add(viewport_width) {
+                scroll_x = title_end.saturating_sub(viewport_width);
+            }
+        } else {
+            scroll_x = title_x.saturating_sub(1);
+        }
+        self.composer.workflow_preview_scroll_x = scroll_x.min(max_scroll);
+    }
+
+    fn open_composer_workflow_title_menu_for_focused_step(&mut self, step_id: &str) {
+        let workflow_id = self.composer.workflow_id.clone();
+        let Some(step) = self.composer_workflow_step(step_id) else {
+            return;
+        };
+        if self
+            .composer_workflow_title_menu_entries(&workflow_id, &step)
+            .is_empty()
+        {
+            return;
+        }
+        self.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+            step_id: step_id.to_owned(),
+            selected: 0,
+        });
+    }
+
     fn open_composer_popover_for_focus(&mut self) {
         if self.chat_focus_locked() {
             if self.focused_ask().is_some() {
                 self.status_message =
                     Some("Ask keeps its provider and read-only permissions".into());
+            }
+            return;
+        }
+        if let Some(step_id) = match self.composer.focus {
+            ComposerFocus::Implement => Some("implement"),
+            ComposerFocus::Review => Some("review"),
+            _ => None,
+        } {
+            if self.composer.mode == ComposerMode::Workflow
+                && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            {
+                self.open_composer_workflow_title_menu_for_focused_step(step_id);
             }
             return;
         }
@@ -4257,7 +4644,9 @@ impl TuiApp {
             ComposerFocus::Prompt
             | ComposerFocus::Model
             | ComposerFocus::Effort
-            | ComposerFocus::Speed => None,
+            | ComposerFocus::Speed
+            | ComposerFocus::Implement
+            | ComposerFocus::Review => None,
         };
     }
 
@@ -4294,16 +4683,26 @@ impl TuiApp {
         action: ComposerWorkflowTitleMenuAction,
     ) -> bool {
         match action {
-            ComposerWorkflowTitleMenuAction::ToggleRoleSelection => {
+            ComposerWorkflowTitleMenuAction::ViewProfiles => {
+                self.open_composer_workflow_profiles_dialog(&step.id);
+                true
+            }
+            ComposerWorkflowTitleMenuAction::UseManualSettings => {
                 if crate::task_runner::automatic_roles(step, &self.workflow_options(workflow_id))
                     .is_some()
                 {
                     self.commit_manual_profile(workflow_id, &step.id, |_| {})
                 } else {
-                    self.update_workflow_node_override(workflow_id, &step.id, |node| {
-                        node.role_selection =
-                            Some(crate::task_options::RoleSelection::ByDifficulty);
-                    })
+                    true
+                }
+            }
+            ComposerWorkflowTitleMenuAction::UseProfiles => {
+                if crate::task_runner::automatic_roles(step, &self.workflow_options(workflow_id))
+                    .is_none()
+                {
+                    self.restore_composer_workflow_step_profiles(workflow_id, &step.id)
+                } else {
+                    true
                 }
             }
             ComposerWorkflowTitleMenuAction::EditHarness => {
@@ -5497,6 +5896,13 @@ impl TuiApp {
                     }
                 }
             }
+            ComposerPopover::WorkflowProfiles {
+                step_id,
+                scroll,
+                return_focus,
+            } => {
+                self.handle_composer_workflow_profiles_key(step_id, scroll, return_focus, key);
+            }
             ComposerPopover::WorkflowCommand {
                 step_id,
                 command_index,
@@ -5672,6 +6078,7 @@ impl TuiApp {
     }
 
     pub(super) fn handle_composer_mouse_down(&mut self, column: u16, row: u16) {
+        let previous_focus = self.composer.focus;
         if point_in_area(self.layout.composer_toggle, column, row) {
             self.set_shared_composer_expanded(!self.shared_composer_expanded);
             return;
@@ -5689,6 +6096,32 @@ impl TuiApp {
         }
         self.focus_pane = FocusPane::Composer;
         self.composer.popover = None;
+        if let Some(hit) = self
+            .layout
+            .composer_workflow_profile_hits
+            .iter()
+            .find(|hit| {
+                hit.workflow_id == self.composer.workflow_id && point_in_rect(column, row, hit.area)
+            })
+            .cloned()
+        {
+            self.composer.slash_completion = None;
+            self.composer.file_completion = None;
+            self.composer.clear_selection();
+            match hit.action {
+                ComposerWorkflowProfileAction::OpenProfiles => {
+                    self.open_composer_workflow_profiles_dialog_with_focus(
+                        &hit.step_id,
+                        previous_focus,
+                    );
+                }
+                ComposerWorkflowProfileAction::RestoreProfiles => {
+                    self.restore_composer_workflow_step_profiles(&hit.workflow_id, &hit.step_id);
+                }
+            }
+            self.composer.reset_caret_blink();
+            return;
+        }
         if let Some(hit) = self
             .layout
             .composer_control_hits

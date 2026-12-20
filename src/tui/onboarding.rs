@@ -1686,56 +1686,6 @@ fn onboarding_detection_defaults_status(onboarding: &OnboardingWizard) -> String
     }
 }
 
-fn wrap_display_columns(text: &str, width: usize) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    if width == 0 {
-        return vec![String::new()];
-    }
-
-    let mut lines = Vec::new();
-    for source_line in text.lines() {
-        let mut remaining = source_line.trim();
-        while !remaining.is_empty() && display_width(remaining) > width {
-            let mut current_width: usize = 0;
-            let mut end = 0;
-            let mut last_break = None;
-            for (byte_index, ch) in remaining.char_indices() {
-                let next_width = current_width.saturating_add(char_display_width(ch));
-                if next_width > width {
-                    break;
-                }
-                current_width = next_width;
-                end = byte_index + ch.len_utf8();
-                if ch.is_whitespace() {
-                    last_break = Some(byte_index);
-                }
-            }
-
-            let split = last_break.filter(|index| *index > 0).unwrap_or(end);
-            if split == 0 {
-                break;
-            }
-            let line = remaining[..split].trim_end();
-            if !line.is_empty() {
-                lines.push(line.to_owned());
-            }
-            remaining = remaining[split..].trim_start();
-        }
-        if !remaining.is_empty() || lines.is_empty() {
-            lines.push(remaining.to_owned());
-        }
-    }
-
-    lines
-}
-
-fn char_display_width(ch: char) -> usize {
-    let mut buffer = [0; 4];
-    display_width(ch.encode_utf8(&mut buffer))
-}
-
 fn onboarding_command_status(
     onboarding: &OnboardingWizard,
     index: usize,

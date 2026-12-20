@@ -1005,6 +1005,9 @@ impl TuiApp {
         if let Some(should_quit) = self.handle_visible_modal_mouse_down(mouse, app_tx, log_tx)? {
             return Ok(should_quit);
         }
+        if self.handle_composer_workflow_profiles_mouse_down(column, row) {
+            return Ok(false);
+        }
         if mouse.modifiers.contains(KeyModifiers::CONTROL)
             && !self.non_footer_transient_overlay_open()
             && self.harness_limits_overlay.is_none()
@@ -1686,6 +1689,9 @@ impl TuiApp {
                 }
             }
         }
+        if self.handle_composer_workflow_profiles_wheel(delta) {
+            return;
+        }
         if let Some(confirmation) = self
             .harness_limits_overlay
             .as_mut()
@@ -1995,6 +2001,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> PopoverMouseResult {
         let Some(hit) = self.popover_hit_at(column, row) else {
+            if self.dismiss_composer_workflow_profiles_dialog() {
+                return PopoverMouseResult::Consumed;
+            }
             if self.dismiss_picker_popovers() {
                 return PopoverMouseResult::Dismissed;
             }
@@ -2123,6 +2132,10 @@ impl TuiApp {
             | PopoverHitKind::ComposerWorkflowTitleMenuTrailingAction(_)
             | PopoverHitKind::ComposerWorkflowSkillEntry(_)) => {
                 self.handle_composer_workflow_popover_mouse_commit(kind);
+            }
+            PopoverHitKind::ComposerWorkflowProfilesBody => {}
+            PopoverHitKind::ComposerWorkflowProfilesClose => {
+                self.dismiss_composer_workflow_profiles_dialog();
             }
             PopoverHitKind::ComposerSlashCommand(index) => {
                 if let Some(command) = self.composer_slash_command_matches().get(index) {

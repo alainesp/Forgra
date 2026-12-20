@@ -181,6 +181,19 @@ impl TaskOptions {
         Self::from_parts(step_overrides, run_test_commands, role_overrides)
     }
 
+    pub(crate) fn with_step_harness_override(
+        mut self,
+        step_id: String,
+        override_: StepHarnessOverride,
+    ) -> Self {
+        if override_.is_empty() {
+            self.step_harness_overrides.remove(&step_id);
+        } else {
+            self.step_harness_overrides.insert(step_id, override_);
+        }
+        self
+    }
+
     pub fn with_automation(mut self, automation: TaskAutomationMode) -> Self {
         self.automation = automation;
         self

@@ -21,6 +21,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ReviewEffortOption,
+                        hint: None,
                     },
                 );
             }
@@ -34,6 +35,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ReviewImpactOption,
+                        hint: None,
                     },
                 );
             }
@@ -51,6 +53,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::GitHubOption,
+                        hint: None,
                     },
                 );
             }
@@ -85,6 +88,7 @@ impl TuiApp {
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsHarnessEntry,
+                        hint: None,
                     },
                 );
                 self.settings.rendered_full_access = full.then(|| {
@@ -120,6 +124,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsModelEntry,
+                        hint: None,
                     },
                 );
             }
@@ -138,6 +143,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsEffortEntry,
+                        hint: None,
                     },
                 );
             }
@@ -155,6 +161,7 @@ impl TuiApp {
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsSpeedEntry,
+                        hint: None,
                     },
                 );
             }
@@ -170,6 +177,7 @@ impl TuiApp {
                             .collect::<Vec<_>>(),
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsApprovalEntry,
+                        hint: None,
                     },
                 );
             }

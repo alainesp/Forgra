@@ -165,7 +165,8 @@ fn startup_opens_welcome_with_focused_composer() {
     assert!(text.contains("Dashboard"));
     assert!(!text.contains("Architecture"));
     assert!(text.contains("Ask Forgra to work on this repository"));
-    assert!(text.contains("Workflow: plan_implement_review"));
+    assert!(text.contains("Workflow: plan_implement_…"));
+    assert!(text.contains("[4 profiles]"));
     assert!(!text.contains("[Workflow]"));
     assert!(!text.contains("[plan_implement_review]"));
     assert!(!text.contains("[Model:"));
@@ -8337,10 +8338,18 @@ fn composer_focus_cycles_by_mode_order() {
     );
     assert_eq!(
         next_composer_focus_for_mode(ComposerFocus::Target, ComposerMode::Workflow),
+        ComposerFocus::Implement
+    );
+    assert_eq!(
+        next_composer_focus_for_mode(ComposerFocus::Review, ComposerMode::Workflow),
         ComposerFocus::Prompt
     );
     assert_eq!(
         previous_composer_focus_for_mode(ComposerFocus::Prompt, ComposerMode::Workflow),
+        ComposerFocus::Review
+    );
+    assert_eq!(
+        previous_composer_focus_for_mode(ComposerFocus::Implement, ComposerMode::Workflow),
         ComposerFocus::Target
     );
     assert_eq!(
@@ -8349,7 +8358,7 @@ fn composer_focus_cycles_by_mode_order() {
     );
     assert_eq!(
         previous_composer_focus_for_mode(ComposerFocus::Effort, ComposerMode::Workflow),
-        ComposerFocus::Target
+        ComposerFocus::Review
     );
 }
 
@@ -44991,6 +45000,7 @@ fn settings_editor_popover_width_uses_terminal_display_width() {
                     selected_entry: None,
                     entries: &entries,
                     hit_kind: PopoverHitKind::SettingsModelEntry,
+                    hint: None,
                 },
             );
         })
@@ -56838,9 +56848,17 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
         }
     }
     let toggle = |app: &mut TuiApp| {
+        let entries = app.composer_workflow_title_menu_entries_for_step_id("implement");
+        let selected = entries
+            .iter()
+            .position(|entry| {
+                let entry = format!("{entry:?}");
+                entry.contains("Use manual settings") || entry.contains("Use profiles")
+            })
+            .expect("profile selection action");
         app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
             step_id: "implement".into(),
-            selected: 0,
+            selected,
         });
         app.handle_composer_popover_key(enter);
     };
@@ -57007,14 +57025,14 @@ fn difficulty_composer_pickers_follow_displayed_policy_and_preserve_inheritance(
             .as_deref(),
         Some("low")
     );
-    open(&mut app, "Role selection: Manual");
+    open(&mut app, "Use profiles");
     open(&mut app, "Speed: Standard");
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_composer_popover_key(enter);
     let node = app.workflow_node_override(&workflow, "implement").unwrap();
     assert_eq!(node.role_selection, Some(RoleSelection::ByDifficulty));
     assert_eq!(node.codex_service_tier, Some(CodexServiceTier::Fast));
-    open(&mut app, "Role selection: By difficulty");
+    open(&mut app, "Use manual settings");
     let profile = app.effective_workflow_step_profile(&workflow, step);
     assert_eq!(profile.model.as_deref(), Some("limited"));
     assert_eq!(profile.codex_service_tier, Some(CodexServiceTier::Standard));
@@ -59136,7 +59154,9 @@ fn workflow_composer_step_title_menu_hides_visible_profile_fields_and_keeps_othe
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
     assert!(!text.contains("bypass"));
-    assert!(!text.contains("profile"));
+    assert!(!text.contains("View profiles"));
+    assert!(!text.contains("Use manual settings"));
+    assert!(!text.contains("Use profiles"));
 
     let skill = popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(1))
@@ -81469,4 +81489,1223 @@ fn markdown_result_fragment_scrolls_inside_dialog() {
         assert_eq!(app.error_message.take().is_some(), label == "broken");
     }
     assert!(render_to_text(&mut app, 100, 24).contains("Details"));
+}
+
+fn composer_header_line_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+    let text = render_to_text(app, width, height);
+    let composer = app.layout.composer.expect("composer layout");
+    text.lines()
+        .nth(composer.y as usize)
+        .unwrap_or("")
+        .chars()
+        .skip(composer.x as usize)
+        .take(composer.width as usize)
+        .collect()
+}
+
+fn profile_header_hit(
+    app: &TuiApp,
+    step_id: &str,
+    action: ComposerWorkflowProfileAction,
+) -> ComposerWorkflowProfileHit {
+    app.layout
+        .composer_workflow_profile_hits
+        .iter()
+        .find(|hit| hit.step_id == step_id && hit.action == action)
+        .cloned()
+        .expect("composer profile header hit")
+}
+
+fn open_dialog_from_header(app: &mut TuiApp, step_id: &str) {
+    render_to_text(app, 260, 32);
+    let hit = app
+        .layout
+        .composer_workflow_profile_hits
+        .iter()
+        .find(|hit| {
+            hit.step_id == step_id && hit.action == ComposerWorkflowProfileAction::OpenProfiles
+        })
+        .cloned();
+    if let Some(hit) = hit {
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    } else {
+        title_menu_action(app, step_id, "View profiles");
+    }
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles {
+            step_id: ref dialog_step,
+            ..
+        }) if dialog_step == step_id
+    ));
+    render_to_text(app, 260, 32);
+}
+
+fn title_menu_action(app: &mut TuiApp, step_id: &str, label: &str) {
+    let entries = app.composer_workflow_title_menu_entries_for_step_id(step_id);
+    let selected = entries
+        .iter()
+        .position(|entry| format!("{entry:?}").contains(label))
+        .unwrap_or_else(|| panic!("missing title menu entry {label}"));
+    app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+        step_id: step_id.to_owned(),
+        selected,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+#[test]
+fn difficulty_profile_header_controls_center_and_shorten_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.prompt = "keep this draft".to_owned();
+    app.composer.cursor = app.composer.prompt.len();
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let header = composer_header_line_text(&mut app, 260, 32);
+            assert!(
+                header.contains("Workflow: plan_implement_review"),
+                "{header}"
+            );
+            assert_eq!(header.matches("[4 profiles]").count(), 2, "{header}");
+            let implement_hit = profile_header_hit(
+                &app,
+                "implement",
+                ComposerWorkflowProfileAction::OpenProfiles,
+            );
+            let review_hit =
+                profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+            assert_eq!(implement_hit.area.height, 1);
+            assert_eq!(review_hit.area.height, 1);
+            let implement_title = composer_workflow_title_hit(&app, "implement");
+            let review_title = composer_workflow_title_hit(&app, "review");
+            let implement_center = implement_hit.area.x + implement_hit.area.width / 2;
+            let title_center = implement_title.area.x + implement_title.area.width / 2;
+            assert!(implement_center.abs_diff(title_center) <= 1);
+            let review_center = review_hit.area.x + review_hit.area.width / 2;
+            let review_title_center = review_title.area.x + review_title.area.width / 2;
+            assert!(review_center.abs_diff(review_title_center) <= 1);
+            let target = composer_control_hit(&app, ComposerChip::Target);
+            assert!(target.x_end < implement_hit.area.x);
+            assert!(
+                implement_hit
+                    .area
+                    .x
+                    .saturating_add(implement_hit.area.width)
+                    <= review_hit.area.x
+            );
+        }
+    }
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let header = composer_header_line_text(&mut app, 116, 24);
+        assert!(header.contains('…'), "{header}");
+        assert!(!header.contains("plan_implement_review"), "{header}");
+        let target = composer_control_hit(&app, ComposerChip::Target);
+        assert!(target.x_start <= target.x_end);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            target.x_start,
+            target.y,
+        ));
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::Target { .. })
+        ));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+    assert_eq!(app.composer.prompt, "keep this draft");
+}
+#[test]
+fn difficulty_profile_title_menus_and_header_restore_steps_independently() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.prompt = "draft stays".to_owned();
+    let workflow = app.composer.workflow_id.clone();
+    for step in ["implement", "review"] {
+        let entries = app.composer_workflow_title_menu_entries_for_step_id(step);
+        let labels = entries
+            .iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect::<Vec<_>>();
+        assert!(labels[0].contains("View profiles"), "{labels:?}");
+        assert!(labels[1].contains("Use manual settings"), "{labels:?}");
+        assert!(
+            labels.iter().all(|label| !label.contains("Role selection")),
+            "{labels:?}"
+        );
+    }
+    let plan_entries = format!(
+        "{:?}",
+        app.composer_workflow_title_menu_entries_for_step_id("plan")
+    );
+    assert!(!plan_entries.contains("View profiles"));
+    assert!(!plan_entries.contains("Use manual settings"));
+
+    title_menu_action(&mut app, "implement", "Use manual settings");
+    assert_eq!(
+        app.workflow_node_override(&workflow, "implement")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::Manual)
+    );
+    assert!(app.workflow_node_override(&workflow, "review").is_none());
+    let buffer = render_to_buffer(&mut app, 260, 32);
+    let text = buffer_to_text(&buffer);
+    let header = composer_header_line_text(&mut app, 260, 32);
+    assert!(header.contains("Manual [Use profiles]"), "{header}");
+    assert_eq!(header.matches("[4 profiles]").count(), 1, "{header}");
+    let (manual_x, manual_y) = text_position(&buffer, "Manual").unwrap();
+    let manual_cell = &buffer[(manual_x, manual_y)];
+    assert_eq!(manual_cell.fg, app.palette.renamed);
+    assert_ne!(manual_cell.fg, app.palette.error);
+    let (button_x, button_y) = text_position(&buffer, "[Use profiles]").unwrap();
+    assert_eq!(buffer[(button_x, button_y)].fg, app.palette.accent);
+    assert_eq!(
+        profile_header_hit(
+            &app,
+            "implement",
+            ComposerWorkflowProfileAction::RestoreProfiles
+        )
+        .area
+        .width,
+        UnicodeWidthStr::width("[Use profiles]") as u16
+    );
+    assert_eq!(
+        profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles)
+            .area
+            .width,
+        UnicodeWidthStr::width("[4 profiles]") as u16
+    );
+    assert_eq!(manual_y, button_y);
+    assert!(
+        profile_header_hit(
+            &app,
+            "implement",
+            ComposerWorkflowProfileAction::RestoreProfiles
+        )
+        .area
+        .x > manual_x
+    );
+    let _ = text;
+
+    app.update_workflow_node_override(&workflow, "implement", |node| {
+        node.effort = Some("low".to_owned());
+        node.approval_policy = Some(ApprovalPolicy::Auto);
+        node.codex_service_tier = Some(CodexServiceTierOverride::Standard);
+    });
+    let before = app
+        .workflow_node_override(&workflow, "implement")
+        .unwrap()
+        .clone();
+    render_to_text(&mut app, 260, 32);
+    let review_open =
+        profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        review_open.area.x,
+        review_open.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles { ref step_id, .. }) if step_id == "review"
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+    assert!(app.workflow_node_override(&workflow, "review").is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert_eq!(app.composer.prompt, "draft stays");
+
+    render_to_text(&mut app, 260, 32);
+    let restore = profile_header_hit(
+        &app,
+        "implement",
+        ComposerWorkflowProfileAction::RestoreProfiles,
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        restore.area.x + 1,
+        restore.area.y,
+    ));
+    let after = app
+        .workflow_node_override(&workflow, "implement")
+        .unwrap()
+        .clone();
+    assert_eq!(after.role_selection, Some(RoleSelection::ByDifficulty));
+    assert_eq!(after.harness, before.harness);
+    assert_eq!(after.model, before.model);
+    assert_eq!(after.effort, before.effort);
+    assert_eq!(after.approval_policy, before.approval_policy);
+    assert_eq!(after.codex_service_tier, before.codex_service_tier);
+    let header = composer_header_line_text(&mut app, 260, 32);
+    assert!(!header.contains("Manual"), "{header}");
+    assert_eq!(header.matches("[4 profiles]").count(), 2, "{header}");
+
+    title_menu_action(&mut app, "implement", "Use manual settings");
+    title_menu_action(&mut app, "review", "Use manual settings");
+    let header = composer_header_line_text(&mut app, 260, 32);
+    assert_eq!(
+        header.matches("Manual [Use profiles]").count(),
+        2,
+        "{header}"
+    );
+    let review_restore = profile_header_hit(
+        &app,
+        "review",
+        ComposerWorkflowProfileAction::RestoreProfiles,
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        review_restore.area.x,
+        review_restore.area.y,
+    ));
+    assert_eq!(
+        app.workflow_node_override(&workflow, "review")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::ByDifficulty)
+    );
+    assert_eq!(
+        app.workflow_node_override(&workflow, "implement")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::Manual)
+    );
+    let header = composer_header_line_text(&mut app, 260, 32);
+    assert!(header.contains("Manual [Use profiles]"), "{header}");
+    assert_eq!(header.matches("[4 profiles]").count(), 1, "{header}");
+
+    title_menu_action(&mut app, "review", "Use manual settings");
+    title_menu_action(&mut app, "implement", "Use profiles");
+    assert_eq!(
+        app.workflow_node_override(&workflow, "implement")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::ByDifficulty)
+    );
+    assert_eq!(
+        app.workflow_node_override(&workflow, "review")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::Manual)
+    );
+    let restored = app.effective_workflow_step_profile(
+        &workflow,
+        app.workflow_graph_for_id(&workflow)
+            .unwrap()
+            .step("implement")
+            .unwrap(),
+    );
+    assert_eq!(restored.effort.as_deref(), Some("low"));
+    assert_eq!(app.composer.prompt, "draft stays");
+}
+
+#[test]
+fn difficulty_profile_header_falls_back_to_manual_label_and_keeps_title_menu() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    app.update_workflow_node_override(&workflow, "implement", |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.effort = Some("low".to_owned());
+    });
+    let mut fallback_width = None;
+    for width in (16..=140).rev() {
+        render_to_text(&mut app, width, 24);
+        let header = composer_header_line_text(&mut app, width, 24);
+        if header.contains("Manual") && !header.contains("[Use profiles]") {
+            fallback_width = Some(width);
+            assert!(!header.contains("[Use profiles]"), "{width}: {header}");
+            assert!(
+                app.layout
+                    .composer_workflow_profile_hits
+                    .iter()
+                    .all(|hit| hit.action != ComposerWorkflowProfileAction::RestoreProfiles),
+                "{header}"
+            );
+            break;
+        }
+    }
+    assert!(fallback_width.is_some(), "expected Manual-only fallback");
+    let entries = format!(
+        "{:?}",
+        app.composer_workflow_title_menu_entries_for_step_id("implement")
+    );
+    assert!(entries.contains("Use profiles"), "{entries}");
+    title_menu_action(&mut app, "implement", "Use profiles");
+    assert_eq!(
+        app.workflow_node_override(&workflow, "implement")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::ByDifficulty)
+    );
+}
+
+#[test]
+fn difficulty_profile_header_keeps_automatic_control_when_manual_uses_label_fallback() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    app.update_workflow_node_override(&workflow, "implement", |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.effort = Some("low".to_owned());
+    });
+    app.composer.workflow_preview_scroll_x = 30;
+    let width = 40;
+    let header = composer_header_line_text(&mut app, width, 24);
+    assert!(header.contains("Manual"), "{header}");
+    assert!(!header.contains("[Use profiles]"), "{header}");
+    assert_eq!(
+        header.matches("[4 profiles]").count(),
+        1,
+        "expected manual fallback to keep automatic profile control: {header}"
+    );
+    assert!(
+        !app.layout
+            .composer_workflow_profile_hits
+            .iter()
+            .any(|hit| hit.action == ComposerWorkflowProfileAction::RestoreProfiles),
+        "{header}"
+    );
+    let review = profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+    assert_eq!(
+        review.area.width,
+        UnicodeWidthStr::width("[4 profiles]") as u16
+    );
+    let composer = app.layout.composer.expect("composer layout");
+    assert!(review.area.x >= composer.x, "{header}");
+    assert!(
+        review.area.x.saturating_add(review.area.width) <= composer.right(),
+        "{header}"
+    );
+}
+
+#[test]
+fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let workflow = app.composer.workflow_id.clone();
+    app.composer.prompt = "dialog draft".to_owned();
+    app.composer.cursor = app.composer.prompt.len();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Implement;
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 30);
+            assert!(text.contains("Implement profiles"), "{text}");
+            assert!(
+                text.contains("Plan difficulty selects one profile."),
+                "{text}"
+            );
+            assert!(text.contains("Missing score uses XHigh."), "{text}");
+            assert!(text.contains("XHigh  (9-10)"), "{text}");
+            assert!(text.contains("High   (7-8)"), "{text}");
+            assert!(text.contains("Medium (4-6)"), "{text}");
+            assert!(text.contains("Low    (1-3)"), "{text}");
+            assert!(!text.contains("Current manual:"), "{text}");
+            assert!(
+                !text.contains("Difficulty profiles are inactive."),
+                "{text}"
+            );
+            assert!(text.contains("[Close]"), "{text}");
+            let close = popover_hit(&app, |kind| {
+                matches!(kind, PopoverHitKind::ComposerWorkflowProfilesClose)
+            });
+            assert!(
+                text.lines()
+                    .nth(close.area.y as usize)
+                    .unwrap()
+                    .contains("[Close]")
+            );
+            let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+            let title = composer_workflow_title_hit(&app, "implement");
+            assert!(dialog.y.saturating_add(dialog.height) <= title.area.y);
+            let dialog_center = dialog.x.saturating_add(dialog.width / 2);
+            let title_center = title.area.x.saturating_add(title.area.width / 2);
+            assert!(dialog_center.abs_diff(title_center) <= 1);
+        }
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "dialog draft");
+    assert_eq!(app.composer.cursor, "dialog draft".len());
+
+    app.composer.focus = ComposerFocus::Prompt;
+    open_dialog_from_header(&mut app, "review");
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("Review profiles"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert_eq!(app.composer.prompt, "dialog draft");
+
+    app.update_workflow_node_override(&workflow, "implement", |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.effort = Some("low".to_owned());
+    });
+    app.composer.focus = ComposerFocus::Implement;
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 30);
+        assert!(
+            text.contains("Current manual: Codex / Astra 6.3 / Low"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Difficulty profiles are inactive. Choose Use profiles to restore them."),
+            "{text}"
+        );
+        assert!(text.contains("XHigh  (9-10)"), "{text}");
+        assert!(text.contains("Low    (1-3)"), "{text}");
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.composer.popover.is_none());
+    app.composer.focus = ComposerFocus::Implement;
+    open_dialog_from_header(&mut app, "implement");
+    let close = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerWorkflowProfilesClose)
+    });
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close.area.x,
+            close.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "dialog draft");
+
+    open_dialog_from_header(&mut app, "implement");
+    let main_content = app.layout.main_content.unwrap();
+    let outside_x = main_content.x;
+    let outside_y = main_content.y;
+    let title_before = composer_workflow_title_hit(&app, "implement");
+    let _ = title_before;
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            outside_x,
+            outside_y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "dialog draft");
+}
+#[test]
+fn difficulty_profile_picker_hints_follow_automatic_mode_and_cancel_cleanly() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    for (field, hint) in [
+        (
+            ComposerWorkflowField::Harness,
+            "Choosing a provider switches Review to Manual.",
+        ),
+        (
+            ComposerWorkflowField::Model,
+            "Choosing a model switches Review to Manual.",
+        ),
+        (
+            ComposerWorkflowField::Effort,
+            "Choosing an effort switches Review to Manual.",
+        ),
+    ] {
+        render_to_text(&mut app, 260, 32);
+        let hit = composer_workflow_field_hit(&app, "review", field);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+        let text = render_to_text(&mut app, 260, 32);
+        assert!(text.contains(hint), "{field:?}: {text}");
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.workflow_node_override(&workflow, "review").is_none());
+        assert!(app.composer.popover.is_none());
+    }
+    render_to_text(&mut app, 260, 32);
+    let hit = composer_workflow_field_hit(&app, "review", ComposerWorkflowField::Effort);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.workflow_node_override(&workflow, "review")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::Manual)
+    );
+    render_to_text(&mut app, 260, 32);
+    let hit = composer_workflow_field_hit(&app, "review", ComposerWorkflowField::Model);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    let text = render_to_text(&mut app, 260, 32);
+    assert!(
+        !text.contains("Choosing a model switches Review to Manual."),
+        "{text}"
+    );
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+}
+
+#[test]
+fn difficulty_profile_tab_navigation_focuses_reveals_and_opens_titles() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.prompt = "navigate".to_owned();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    render_to_text(&mut app, 260, 32);
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Target);
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    let buffer = render_to_buffer(&mut app, 260, 32);
+    let title = composer_workflow_title_hit(&app, "implement");
+    let title_cell = &buffer[(title.area.x, title.area.y)];
+    assert_eq!(title_cell.fg, app.palette.accent);
+    assert!(
+        title_cell
+            .modifier
+            .contains(Modifier::BOLD | Modifier::UNDERLINED)
+    );
+    let control = profile_header_hit(
+        &app,
+        "implement",
+        ComposerWorkflowProfileAction::OpenProfiles,
+    );
+    assert!(
+        buffer[(control.area.x, control.area.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowTitleMenu { ref step_id, selected: 0 })
+            if step_id == "implement"
+    ));
+    let text = render_to_text(&mut app, 260, 32);
+    assert!(text.contains("View profiles"), "{text}");
+    assert!(text.contains("Use manual settings"), "{text}");
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles { ref step_id, .. }) if step_id == "implement"
+    ));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "navigate");
+
+    app.composer.focus = ComposerFocus::Prompt;
+    let narrow = 64u16;
+    render_to_text(&mut app, narrow, 26);
+    let initially_visible = app
+        .layout
+        .composer_workflow_title_hits
+        .iter()
+        .any(|hit| hit.step_id == "review");
+    assert!(!initially_visible, "review title should start offscreen");
+    app.handle_key(backtab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Review);
+    render_to_text(&mut app, narrow, 26);
+    assert!(app.composer.workflow_preview_scroll_x > 0);
+    let review_title = composer_workflow_title_hit(&app, "review");
+    let review_buffer = render_to_buffer(&mut app, narrow, 26);
+    assert!(
+        review_buffer[(review_title.area.x, review_title.area.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    app.handle_key(enter, &app_tx, &log_tx).unwrap();
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowTitleMenu { ref step_id, .. }) if step_id == "review"
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    app.composer.workflow_id = "ask".to_owned();
+    app.composer.focus = ComposerFocus::Target;
+    render_to_text(&mut app, 160, 28);
+    assert!(
+        composer_header_line_text(&mut app, 160, 28)
+            .find("[4 profiles]")
+            .is_none()
+    );
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    app.handle_key(backtab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Target);
+
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Target);
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Model);
+}
+
+#[test]
+fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow = app.composer.workflow_id.clone();
+    let config = crate::harness_config::parse_forgra_config(
+        r#"{
+            "roles": {
+                "implement_xhigh": "p1",
+                "implement_high": "p2",
+                "implement_medium": "p3",
+                "implement_low": "p4",
+                "review": "p1"
+            },
+            "harness_profiles": {
+                "p1": {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                "p2": {"harness": "codex", "model": "opencode-go/glm-5.4", "effort": "medium"},
+                "p3": {"harness": "codex", "model": "glm-5.4", "effort": "low"},
+                "p4": {"harness": "codex", "model": "custom-super-long-model-name-for-wrapping-without-ellipsis", "effort": "xhigh"}
+            }
+        }"#,
+    )
+    .unwrap();
+    let other = root.join("target-other");
+    app.workflow_target_git_root = Some(other.clone());
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: other,
+        config,
+        catalog: Default::default(),
+    });
+    app.update_workflow_node_override(&workflow, "implement", |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.effort = Some("low".to_owned());
+        node.approval_policy = Some(ApprovalPolicy::Auto);
+        node.codex_service_tier = Some(CodexServiceTierOverride::Fast);
+        node.skill = Some(StepSkillOverride::Skill("grill-me".to_owned()));
+        node.automation = Some(StepAutomationMode::Automatic);
+    });
+    let step = app
+        .workflow_graph_for_id(&workflow)
+        .unwrap()
+        .step("implement")
+        .unwrap()
+        .clone();
+    let comparison = app
+        .workflow_preview_profiles(&workflow)
+        .comparison_profiles(&step);
+    assert_eq!(comparison.len(), 4);
+    assert!(comparison.iter().all(|profile| {
+        profile.approval_policy == Some(ApprovalPolicy::Auto)
+            && profile.codex_service_tier == Some(CodexServiceTierOverride::Fast)
+    }));
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 140, 34);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        let text = buffer_area_text(&buffer, dialog);
+        assert!(text.contains("Current manual:"), "{text}");
+        assert!(text.contains("Difficulty profiles are inactive."), "{text}");
+        assert!(text.contains("opencode-go/glm-5.4"), "{text}");
+        assert!(text.contains("glm-5.4"), "{text}");
+        for expected in [
+            "XHigh  (9-10)",
+            "High   (7-8)",
+            "Medium (4-6)",
+            "Low    (1-3)",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(
+            text.contains("custom-super-long-model-name-for-wrapping-without-"),
+            "{text}"
+        );
+        assert!(!text.contains('…'), "{text}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let node = app.workflow_node_override(&workflow, "implement").unwrap();
+    assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+    assert_eq!(
+        node.codex_service_tier,
+        Some(CodexServiceTierOverride::Fast)
+    );
+    assert_eq!(
+        node.skill,
+        Some(StepSkillOverride::Skill("grill-me".to_owned()))
+    );
+    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 40, 40);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(dialog.width, 40);
+        let text = buffer_area_text(&buffer, dialog);
+        assert!(text.contains("Provider:"), "{text}");
+        assert!(text.contains("Model:"), "{text}");
+        assert!(text.contains("Effort:"), "{text}");
+        assert!(text.contains("XHigh (9-10)"), "{text}");
+        let inner_text = buffer_area_text(&buffer, inset_rect(dialog, 1, 1));
+        let compact: String = inner_text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            compact.contains("custom-super-long-model-name-for-wrapping-without-ellipsis"),
+            "{text}"
+        );
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let before = render_to_text(&mut app, 40, 14);
+        assert!(before.contains("[Close]"), "{before}");
+        let before_dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        let before_text = buffer_area_text(&render_to_buffer(&mut app, 40, 14), before_dialog);
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let after = render_to_text(&mut app, 40, 14);
+        assert!(after.contains("[Close]"), "{after}");
+        let after_dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        let after_text = buffer_area_text(&render_to_buffer(&mut app, 40, 14), after_dialog);
+        assert_ne!(before_text, after_text);
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowProfiles { scroll, .. }) if scroll > 0
+        ));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let end = render_to_text(&mut app, 40, 14);
+        assert!(end.contains("[Close]"), "{end}");
+        assert!(end.contains("Low") || end.contains("Effort"), "{end}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+}
+
+#[test]
+fn difficulty_profile_dialog_shows_identical_rows_and_centers_on_small_terminal() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    for role in [
+        HarnessRole::ImplementXHigh,
+        HarnessRole::ImplementHigh,
+        HarnessRole::ImplementMedium,
+        HarnessRole::ImplementLow,
+    ] {
+        app.forgra_config.roles.insert(role, "same".to_owned());
+    }
+    let mut profile = crate::harness_config::default_profile_for_role(HarnessRole::ImplementXHigh);
+    profile.harness = HarnessKind::Codex;
+    profile.model = Some("gpt-6.2-sol".to_owned());
+    profile.effort = Some("high".to_owned());
+    app.forgra_config
+        .harness_profiles
+        .insert("same".to_owned(), profile);
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 120, 30);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        let text = buffer_area_text(&buffer, dialog);
+        assert!(text.matches("Sol 6.2").count() >= 4, "{text}");
+        assert!(text.contains("XHigh  (9-10)"), "{text}");
+        assert!(text.contains("Low    (1-3)"), "{text}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    open_dialog_from_header(&mut app, "implement");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let _ = render_to_text(&mut app, 50, 12);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        let area = Rect::new(0, 0, 50, 12);
+        assert_eq!(dialog, centered_rect(dialog.width, dialog.height, area));
+        let text = render_to_text(&mut app, 50, 12);
+        assert!(text.contains("[Close]"), "{text}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let _ = workflow;
+}
+#[test]
+fn difficulty_profile_legacy_overrides_are_manual_restorable_and_remembered() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    write_tui_config(
+        &root,
+        r#"{
+            "workflow_overrides": {
+                "plan_implement_review": {
+                    "implement": {
+                        "harness": "codex",
+                        "model": "gpt-6.2-sol",
+                        "effort": "low",
+                        "approval_policy": "auto",
+                        "codex_service_tier": "fast"
+                    },
+                    "review": {"model": "gpt-6.3-astra"}
+                }
+            }
+        }"#,
+    );
+    let mut app = test_app(root.clone());
+    let workflow = app.composer.workflow_id.clone();
+    let options = app.workflow_options(&workflow);
+    assert!(
+        options
+            .harness_override_for_step("implement")
+            .unwrap()
+            .manual()
+    );
+    assert!(
+        options
+            .harness_override_for_step("review")
+            .unwrap()
+            .manual()
+    );
+    let header = composer_header_line_text(&mut app, 260, 32);
+    assert_eq!(
+        header.matches("Manual [Use profiles]").count(),
+        2,
+        "{header}"
+    );
+    let entries = format!(
+        "{:?}",
+        app.composer_workflow_title_menu_entries_for_step_id("implement")
+    );
+    assert!(entries.contains("View profiles"), "{entries}");
+    assert!(entries.contains("Use profiles"), "{entries}");
+    assert!(!entries.contains("Use manual settings"), "{entries}");
+
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Implement;
+    title_menu_action(&mut app, "implement", "View profiles");
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles { ref step_id, .. }) if step_id == "implement"
+    ));
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 30);
+        assert!(
+            text.contains("Current manual: Codex / Sol 6.2 / Low"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Difficulty profiles are inactive. Choose Use profiles to restore them."),
+            "{text}"
+        );
+        assert!(text.contains("Implement profiles"), "{text}");
+        assert!(text.contains("High   (7-8)"), "{text}");
+        assert!(text.contains("Low    (1-3)"), "{text}");
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+
+    title_menu_action(&mut app, "implement", "Use profiles");
+    assert_eq!(
+        app.workflow_node_override(&workflow, "implement")
+            .unwrap()
+            .role_selection,
+        Some(RoleSelection::ByDifficulty)
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        saved["workflow_overrides"]["plan_implement_review"]["implement"]["role_selection"],
+        json!("by_difficulty")
+    );
+    assert_eq!(
+        saved["workflow_overrides"]["plan_implement_review"]["implement"]["model"],
+        json!("gpt-6.2-sol")
+    );
+    assert_eq!(
+        saved["workflow_overrides"]["plan_implement_review"]["implement"]["effort"],
+        json!("low")
+    );
+    assert!(
+        saved["workflow_overrides"]["plan_implement_review"]["review"]
+            .get("role_selection")
+            .is_none()
+    );
+    assert!(app.workflow_node_override(&workflow, "review").is_some());
+    let header = composer_header_line_text(&mut app, 260, 32);
+    assert_eq!(header.matches("[4 profiles]").count(), 1, "{header}");
+    assert!(header.contains("Manual [Use profiles]"), "{header}");
+
+    let step = app
+        .workflow_graph_for_id(&workflow)
+        .unwrap()
+        .step("implement")
+        .unwrap()
+        .clone();
+    title_menu_action(&mut app, "implement", "Use manual settings");
+    let profile = app.effective_workflow_step_profile(&workflow, &step);
+    assert_eq!(profile.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(profile.effort.as_deref(), Some("low"));
+
+    render_to_text(&mut app, 260, 32);
+    let restore = profile_header_hit(
+        &app,
+        "review",
+        ComposerWorkflowProfileAction::RestoreProfiles,
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        restore.area.x,
+        restore.area.y,
+    ));
+    let review = app.workflow_node_override(&workflow, "review").unwrap();
+    assert_eq!(review.role_selection, Some(RoleSelection::ByDifficulty));
+    assert_eq!(review.model.as_deref(), Some("gpt-6.3-astra"));
+    let review_step = app
+        .workflow_graph_for_id(&workflow)
+        .unwrap()
+        .step("review")
+        .unwrap()
+        .clone();
+    title_menu_action(&mut app, "review", "Use manual settings");
+    let review_profile = app.effective_workflow_step_profile(&workflow, &review_step);
+    assert_eq!(review_profile.model.as_deref(), Some("gpt-6.3-astra"));
+}
+
+#[test]
+fn difficulty_profile_typing_dialog_and_navigation_are_cold_warm_disk_free() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 30);
+            assert!(text.contains("[4 profiles]"), "{text}");
+            assert!(text.contains("PLAN"), "{text}");
+        }
+        let open = profile_header_hit(
+            &app,
+            "implement",
+            ComposerWorkflowProfileAction::OpenProfiles,
+        );
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                open.area.x,
+                open.area.y,
+            ),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 30);
+            assert!(text.contains("Implement profiles"), "{text}");
+            assert!(
+                text.contains("Plan difficulty selects one profile."),
+                "{text}"
+            );
+        }
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let _ = render_to_text(&mut app, 120, 30);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.composer.popover.is_none());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert_eq!(app.composer.focus, ComposerFocus::Implement);
+        for _ in 0..2 {
+            let _ = render_to_text(&mut app, 120, 30);
+        }
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowTitleMenu { .. })
+        ));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.composer.focus = ComposerFocus::Prompt;
+    }
+    assert_eq!(app.composer.prompt, "aa");
+}
+
+#[test]
+fn difficulty_profile_header_lays_out_scrolls_resizes_and_icon_modes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+        app.icon_mode = mode;
+        for width in [260u16, 160, 116, 90, 70, 50, 40, 30] {
+            let _ = render_to_text(&mut app, width, 28);
+            let composer = app.layout.composer.unwrap();
+            assert_eq!(composer.height, COMPOSER_WORKFLOW_HEIGHT);
+            let toggle = app.layout.composer_toggle.unwrap();
+            let header = Rect::new(
+                composer.x,
+                composer.y,
+                composer.width.saturating_sub(toggle.width),
+                1,
+            );
+            let target = composer_control_hit(&app, ComposerChip::Target);
+            assert!(target.x_start >= header.x);
+            assert!(target.x_end < header.right());
+            let buffer = render_to_buffer(&mut app, width, 28);
+            let hits = app.layout.composer_workflow_profile_hits.clone();
+            let mut previous_end = None;
+            for hit in &hits {
+                assert_eq!(hit.area.y, composer.y);
+                assert!(hit.area.x >= header.x);
+                assert!(
+                    hit.area.x.saturating_add(hit.area.width) <= header.right(),
+                    "{mode:?} {width}: {hit:?} {header:?}"
+                );
+                assert!(hit.area.x > target.x_end);
+                if let Some(previous_end) = previous_end {
+                    assert!(hit.area.x > previous_end);
+                }
+                previous_end = Some(hit.area.x.saturating_add(hit.area.width).saturating_sub(1));
+                let label = match hit.action {
+                    ComposerWorkflowProfileAction::OpenProfiles => "[4 profiles]",
+                    ComposerWorkflowProfileAction::RestoreProfiles => "[Use profiles]",
+                };
+                assert_eq!(
+                    buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width),
+                    label
+                );
+            }
+            let header_text = buffer_row_text(&buffer, composer.y, composer.x, composer.width);
+            assert_eq!(
+                header_text.matches("[4 profiles]").count(),
+                hits.iter()
+                    .filter(|hit| hit.action == ComposerWorkflowProfileAction::OpenProfiles)
+                    .count(),
+                "{mode:?} {width}: {header_text}"
+            );
+        }
+    }
+    app.icon_mode = IconMode::Unicode;
+    let width = 70u16;
+    let _ = render_to_text(&mut app, width, 28);
+    assert!(
+        !app.layout
+            .composer_workflow_profile_hits
+            .iter()
+            .any(|hit| hit.step_id == "review")
+    );
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    for _ in 0..30 {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, preview.x, preview.y));
+    }
+    let _ = render_to_text(&mut app, width, 28);
+    assert!(app.composer.workflow_preview_scroll_x > 0);
+    let review = profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+    let composer = app.layout.composer.unwrap();
+    let toggle = app.layout.composer_toggle.unwrap();
+    let header = Rect::new(
+        composer.x,
+        composer.y,
+        composer.width.saturating_sub(toggle.width),
+        1,
+    );
+    assert!(review.area.x >= header.x);
+    assert!(review.area.x.saturating_add(review.area.width) <= header.right());
+    let _ = render_to_text(&mut app, 260, 32);
+    assert_eq!(app.composer.workflow_preview_scroll_x, 0);
+    let implement = profile_header_hit(
+        &app,
+        "implement",
+        ComposerWorkflowProfileAction::OpenProfiles,
+    );
+    let review = profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+    assert!(implement.area.x.saturating_add(implement.area.width) <= review.area.x);
 }

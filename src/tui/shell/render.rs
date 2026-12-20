@@ -1588,7 +1588,7 @@ impl TuiApp {
         &mut self,
         frame: &mut Frame<'_>,
         render: EditorPopoverRender<'_>,
-        place: impl FnOnce(&Self, &[&str], u16) -> Rect,
+        place: impl Fn(&Self, &[&str], u16) -> Rect,
     ) {
         let selected = render
             .selected_entry
@@ -1626,8 +1626,26 @@ impl TuiApp {
                 }
             }))
             .collect();
-        let height = labels.len().saturating_add(2).clamp(5, 14) as u16;
-        let popup = place(self, &labels, height);
+        let base_height = labels.len().saturating_add(2).clamp(5, 14) as u16;
+        let mut hint_lines = Vec::new();
+        let popup = if let Some(hint) = render.hint {
+            let mut width_labels = labels.clone();
+            width_labels.push(hint);
+            let provisional = place(self, &width_labels, base_height);
+            let inner_width = usize::from(inner_panel_rect(provisional).width).max(1);
+            hint_lines = wrap_display_columns(hint, inner_width);
+            if hint_lines.is_empty() {
+                hint_lines.push(String::new());
+            }
+            let hint_rows = hint_lines.len().min(usize::from(u16::MAX)) as u16;
+            let height = (labels.len() as u16)
+                .saturating_add(hint_rows)
+                .saturating_add(2)
+                .clamp(5, 16);
+            place(self, &width_labels, height)
+        } else {
+            place(self, &labels, base_height)
+        };
         let width = usize::from(inner_panel_rect(popup).width);
         let rows = labels.into_iter().map(|label| {
             let line = Line::from(label);
@@ -1641,40 +1659,77 @@ impl TuiApp {
         });
         let mut state = ListState::default().with_selected(selected);
         frame.render_widget(Clear, popup);
-        frame.render_stateful_widget(
-            List::new(rows)
-                .style(self.palette.muted_style())
-                .highlight_style(self.palette.selection_style())
-                .block(panel_block(render.title, self.palette)),
-            popup,
-            &mut state,
-        );
-        // The literal input row is visible only when no entry is selected.
-        self.push_popover_row_hits_from(
-            popup,
-            state.offset()..render.entries.len(),
-            u16::from(input_row.is_some()),
-            render.hit_kind,
-        );
+        if hint_lines.is_empty() {
+            frame.render_stateful_widget(
+                List::new(rows)
+                    .style(self.palette.muted_style())
+                    .highlight_style(self.palette.selection_style())
+                    .block(panel_block(render.title, self.palette)),
+                popup,
+                &mut state,
+            );
+            // The literal input row is visible only when no entry is selected.
+            self.push_popover_row_hits_from(
+                popup,
+                state.offset()..render.entries.len(),
+                u16::from(input_row.is_some()),
+                render.hit_kind,
+            );
+        } else {
+            frame.render_widget(panel_block(render.title, self.palette), popup);
+            let inner = inner_panel_rect(popup);
+            let hint_rows = hint_lines.len().min(usize::from(u16::MAX)) as u16;
+            let entry_height = inner.height.saturating_sub(hint_rows);
+            let entry_area = Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: entry_height,
+            };
+            frame.render_stateful_widget(
+                List::new(rows)
+                    .style(self.palette.muted_style())
+                    .highlight_style(self.palette.selection_style()),
+                entry_area,
+                &mut state,
+            );
+            for (index, line) in hint_lines.into_iter().enumerate() {
+                let y = inner
+                    .y
+                    .saturating_add(entry_height)
+                    .saturating_add(index as u16);
+                if y >= inner.y.saturating_add(inner.height) {
+                    break;
+                }
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        line,
+                        self.palette.muted_style().add_modifier(Modifier::ITALIC),
+                    )),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
+            self.push_popover_row_hits_in(
+                entry_area,
+                state.offset()..render.entries.len(),
+                u16::from(input_row.is_some()),
+                render.hit_kind,
+            );
+        }
     }
 
-    pub(in crate::tui) fn push_popover_row_hits(
+    pub(in crate::tui) fn push_popover_row_hits_in(
         &mut self,
-        area: Rect,
-        len: usize,
-        hit_kind: fn(usize) -> PopoverHitKind,
-    ) {
-        self.push_popover_row_hits_from(area, 0..len, 0, hit_kind);
-    }
-
-    pub(in crate::tui) fn push_popover_row_hits_from(
-        &mut self,
-        area: Rect,
+        inner: Rect,
         indices: std::ops::Range<usize>,
         row_offset: u16,
         hit_kind: fn(usize) -> PopoverHitKind,
     ) {
-        let inner = inner_panel_rect(area);
         for (row, index) in indices.enumerate() {
             let y = inner
                 .y
@@ -1693,6 +1748,25 @@ impl TuiApp {
                 kind: hit_kind(index),
             });
         }
+    }
+
+    pub(in crate::tui) fn push_popover_row_hits(
+        &mut self,
+        area: Rect,
+        len: usize,
+        hit_kind: fn(usize) -> PopoverHitKind,
+    ) {
+        self.push_popover_row_hits_from(area, 0..len, 0, hit_kind);
+    }
+
+    pub(in crate::tui) fn push_popover_row_hits_from(
+        &mut self,
+        area: Rect,
+        indices: std::ops::Range<usize>,
+        row_offset: u16,
+        hit_kind: fn(usize) -> PopoverHitKind,
+    ) {
+        self.push_popover_row_hits_in(inner_panel_rect(area), indices, row_offset, hit_kind);
     }
 
     pub(in crate::tui) fn render_footer(&mut self, frame: &mut Frame<'_>, area: Rect) {

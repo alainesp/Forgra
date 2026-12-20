@@ -12,15 +12,17 @@ Ordinary agent wrappers let models edit your live working tree and hope for the 
 
 ```mermaid
 flowchart LR
-    target["Target Git Checkout (untouched)"] --> wt["Isolated Task Worktree"]
-    subgraph wf["plan_implement_review (resumable DAG)"]
+    prompt["User Prompt"]
+    subgraph wf["plan_implement_review (isolated worktree, resumable DAG)"]
         plan["Plan & Interview"] --> diff["Difficulty Rating (1-10)"]
-        diff --> impl["Implement (routed profile)"]
-        impl --> tests["Tests (up to 3 auto reworks)"]
-        tests --> rev["Review (adaptive rework effort)"]
-        rev --> gitstep["Git Replay & Commit Msg"]
+        diff --> impl["Implement / Rework<br/>Low (1-3): implement_low<br/>Medium (4-6): implement_medium<br/>High (7-8): implement_high<br/>xHigh (9-10): implement_xhigh"]
+        impl --> tests["Tests"]
+        tests --> rev["Review (routed by difficulty)"]
+        tests -.->|"Fail (up to 3 auto reworks)"| impl
+        rev -.->|"Findings (rework, adaptive effort+)"| impl
+        rev --> gitstep["Git Commit Message Generation"]
     end
-    wt --> plan
+    prompt --> plan
     gitstep --> patch["final.patch"]
     patch --> queue["Delivery Queue (Preflight, Rehearsal, Queue Tests, Scope Check)"]
     queue --> branch["Current Branch Commit / Push"]
@@ -32,7 +34,7 @@ flowchart LR
 Workflow graphs are compiled Rust modules in Forgra's built-in registry; project configuration selects harnesses, models, approvals, and runtime policy without replacing the graph. See [Workflows](docs/workflows.md#built-in-workflows).
 
 - **`plan_implement_review`** (`plan -> implement -> tests -> review -> git`):
-  - **Plan** runs a read-only planning interview (using Codex's native Plan collaboration mode or Antigravity/OpenCode ACP elicitation and structured question dialogs) and writes `plan.md`.
+  - **Plan** runs a read-only planning interview (using Codex's native Plan collaboration mode or Antigravity/OpenCode ACP elicitation and structured Ask User question dialogs, with an inline **Explain** button when you need extra codebase context before answering) and writes `plan.md`.
   - **Implement** executes in the isolated task worktree against the approved plan and captures cumulative diffs directly from Git.
   - **Tests** runs your configured verification commands (formatting, linting, builds, tests) in order against a shared deadline. Failures can automatically route back to Implement with structured failure output (up to **3 automatic Tests reworks** per task).
   - **Review** performs a fresh read-only inspection of the worktree against the accepted plan and emits typed `ReviewResultV3` findings (`HIGH`, `MEDIUM`, `LOW`). Blocking findings can trigger scoped rework (automatically once per review step, or interactively through a finding checklist).
@@ -147,17 +149,39 @@ Standalone interactive chats and Ask continuations live alongside workflows in t
 | `/codex`, `/agy` (`/antigravity`), `/opencode` | Dashboard / standalone chat | Open a focused standalone chat tab (also supports `-plan` and `-review` variants such as `/agy-plan` or `/codex-review`). |
 | `/plan`, `/default`, `/review` | Standalone chat (`/plan`, `/default` also in Ask) | Switch chat modes or launch a read-only `/review` against current changes, a base branch, a specific commit, or custom instructions. |
 | `/model`, `/effort`, `/compact`, `/fresh`, `/clear` | Standalone chat (`/model`, `/effort` also in Ask) | Adjust model or reasoning effort, trigger native context compaction, replay in a linked fresh session, or reset to a clean draft. |
-| `/for-each`, `/audit-codebase`, `/suggest-features`, `/terminal` | Dashboard / workflow composer | Run prompt/list batch fanouts, structured multi-module codebase audits, feature suggestions, or an embedded local shell tab. |
+| `/for-each --items`, `/for-each --from-prompt`, `/audit-codebase`, `/suggest-features`, `/terminal` | Dashboard / workflow composer | Fan out workflows over explicit or prompt-extracted item lists, run multi-module codebase audits, generate ranked feature proposals, or open an embedded local shell tab. |
 | `Enter` / `Ctrl+Enter` (while running), `Ctrl+R` (empty composer) | Standalone chat & Ask | Steer the active turn mid-flight (`Enter`), explicitly queue a follow-up after durable completion (`Ctrl+Enter`), or restore an unconfirmed, unsent, or failed message while running, idle, or from a closed Codex transcript without duplicate auto-resends (`Ctrl+R`). |
 
 - **Live Agent Progress**: An active header and Dashboard card border display running tool counts, provider checklists (`List 2/5`), tracked subagents, context-window occupancy (warning at 80%, critical at 95%), and confirmed `Context compacted` dividers.
 - **Interactive Plan Handoff**: After a standalone chat or Ask continuation completes a Plan turn, Forgra presents **Implement this plan?**. Standalone chats let you execute in the current session, open a clean session (preselected automatically at 40%+ context usage), or **Send to `plan_implement_review`**. Ask continuations stay read-only, preselect **Send to `plan_implement_review`**, and open a separate Default chat for either interactive choice (**Implement with Ask context** or **Implement in a clear session**). Sending to `plan_implement_review` archives the proposal, redacted transcript, and attachments into an isolated workflow task.
 
-### Fix Diagnostics, Charts & Harness Limits
+### Smart Composer Commands & AI Helpers
 
-- **Fix (`Shift+F`)**: On any failed or blocked task or delivery item, launch a read-only diagnostic investigation using `roles.explain` over redacted failure evidence. For blocked `plan_implement_review` Tests or unresolved Git conflicts, Fix can also run targeted isolated repair or conflict resolution without consuming automatic rework retries.
+Beyond single prompts, the workflow composer and TUI dialogs include built-in batch orchestration and in-context AI helpers (see [Composer workflows](docs/tui.md#composer-workflows) and [Explain a question](docs/tui.md#explain-a-question)):
+
+- **Two `/for-each` Batch Fanout Commands**: Typing `/for-each` offers two syntax-highlighted composer templates that expand the selected workflow (`plan_implement_review` or `ask`) across multiple isolated tasks:
+  - **`/for-each --items [a, b, ...] --do 'Do {{item}}'`**: Fans out directly over an explicit comma-separated bracket list (supporting spaces and escaped delimiters such as `\,` and `\]`).
+  - **`/for-each --from-prompt '<prompt>' --do 'Do {{item}}'`**: Runs a read-only item extractor against your repository first to derive the item list dynamically from a natural-language prompt, then queues one task per extracted item.
+  - Both templates render `--do` through Forgra's strict template engine with `{{item}}`, one-based `{{item_number}}`, `{{item_count}}`, and `{{source_prompt}}`; run items in parallel by default or ordered and exclusively with `--serial`; accept leading `--depends-on <task>` flags; and ask for confirmation above `--max-items` (default `50`) without truncating items.
+- **Multi-Module Codebase Audits (`/audit-codebase`)**: Extracts repository modules (default cap `6`, configurable with `--max-modules`), fans out parallel read-only inventory and per-module/category Ask audits — or inserts per-pair prompt-refinement steps with `--deep` — and synthesizes a structured summary with optional `--min-severity` filtering. Keep findings in a dialog or send them straight to Backlog or queued fixes via `--findings-action dialog|backlog|queue-now`.
+- **Ranked Feature Discovery (`/suggest-features [focus]`)**: Inspects the repository to generate up to 10 ranked feature proposals and lets you send selected items directly into your Backlog without closing the result dialog.
+- **Explain Button on Ask User Question Dialogs (`[ E Explain ]`)**: Whenever Codex, Antigravity, or OpenCode opens an **Ask User** question dialog (during workflow steps, Plan interviews, or interactive chats), click the **[ E Explain ]** button on the top-right border (or press `E`; `Alt+E` while editing notes) to ask `roles.explain` for a separate read-only explanation backed by repository inspection — optionally using a different provider or model than the asking agent. Results open in a scrollable inline panel with estimated cost and stay cached while you keep your selection and draft intact.
+- **Fix Diagnostics (`Shift+F`)**: On any failed or blocked task or delivery, press `Shift+F` (**Fix**) to run a read-only diagnostic investigation over redacted failure evidence — and, for eligible workflow failures, attempt verified isolated recovery (with explicit review for any proposed cleanup or extra changes) before leaving the card **Ready to resume**.
+
+### Provider Limits, Codex Banked Resets & Charts
+
+Forgra tracks live provider quotas in the background, shows relevant limits right in the footer, and lets you redeem Codex banked reset credits directly from the app (see [Provider quotas](docs/tui.md#provider-quotas)):
+
+| Provider | Live Limits Shown | Source & Refresh |
+| --- | --- | --- |
+| **Codex** | 5-hour (`5h`) and weekly (`wk`) remaining allowances, plus banked reset credit availability and expiration dates | App-server account API (every 5 minutes); also feeds Charts allowance estimates, pre-launch quota warnings when projected active + candidate spend exceeds estimated remaining allowance, and live `↻ Rate limited` retry timers on cards during HTTP 429 retries |
+| **Antigravity** | Quota groups by model family — `Agy` (Gemini: `Neon`, `Carbon`, `Hydrogen`, Gemini orchestrators) and `Agy 3P` (Claude & GPT) — with `5h` and `wk` remaining allowances | `agy usage --json` (every 5 minutes while relevant in the owning TUI) |
+| **OpenCode** | OpenCode Go `5h`, `wk`, and `mo` remaining allowances plus the tightest eligible Console USD budget (`budget $X left`) | Native `opencode api` usage-limits endpoint (every 5 minutes while relevant, plus throttled post-turn refreshes; works in passive windows too) |
+
+- **Context-Aware Footer & Unified Overview**: The footer shows only quota groups relevant to your selected workflow steps, open or draft chat, and running tasks/turns — updating immediately when you pick a provider or model before submitting. Remaining percentages are color-graded by consumption pace relative to elapsed window time (showing `<1%`, `0%`, `reset`, or `stale` as conditions change). Click any footer block to open its dedicated provider dialog (**Codex Harness Limits**, **Antigravity Harness Limits**, or **OpenCode Harness Limits**) with full breakdowns and relative reset times, or open **Harness Limits** from the command palette for a scrollable overview across all three providers.
+- **Use Codex Banked Resets Directly from Forgra**: Inside **Codex Harness Limits** or the **Harness Limits** overview, Forgra lists your available Codex reset credits and expiry dates. When your Codex weekly allowance drops to **5% or less remaining** and an eligible credit is available, **[ Use banked reset ]** activates in the owning TUI — automatically targeting the earliest-expiring eligible credit first (with non-expiring credits last). Clicking the button (or pressing `Enter`) opens a confirmation displaying your remaining weekly percentage and the credit's expiry; confirming rechecks the credit live, redeems it directly through Codex, reports the provider's outcome, and refreshes your limits immediately.
+- **Early Refill & Model-Change Banners**: Dashboard notification banners alert you when weekly or monthly quotas refill early ahead of schedule and when Codex, Antigravity, or OpenCode add or remove models.
 - **Charts**: Switch across **1 Trends**, **2 Breakdown**, **3 Tasks**, and **4 Code** (`24h`, `7d`, `30d`, `90d`, `All time` with workflow, status, harness, and model filters) to analyze token totals, offline API-equivalent and live ACP USD cost estimates, changed LOC, cost per 1K LOC, defect density, and code churn. See [Charts contract](docs/tui.md#charts-contract) and [Model pricing](docs/model-pricing.md).
-- **Harness Limits & Refill Banners**: The footer and **Harness Limits** overview display Codex 5-hour/weekly windows (plus **Use banked reset** credits when 5% or less remains), Antigravity quota groups (`Agy` / `Agy 3P`), and OpenCode Go allowances (`5h` / `wk` / `mo`) alongside tightest eligible Console USD budgets. Dashboard banners surface early quota refills and newly discovered or removed provider models.
 
 ---
 

@@ -7992,7 +7992,8 @@ mod tests {
                 let history = crate::tui::model_execution::history_markdown(&run.metadata);
                 assert!(history.contains("Rework #1"));
                 assert!(history.contains("Rework #2 · attempt 2"));
-                assert!(history.contains("Tests (execution 2)"));
+                assert!(!history.contains("(execution "));
+                assert!(!history.contains("Tests (execution 2)"));
                 let grouped = rows(48);
                 assert_eq!(grouped[0].len(), 1);
                 assert_eq!(grouped[0][0].label, "rework ×10");

@@ -896,12 +896,6 @@ fn history_rows(
                 .map(|decision| repair_note(&decision.reason))
                 .into_iter()
                 .collect();
-            if let Some(origin) = meta.step(&e.step_id).and_then(|s| s.retry_state.rework) {
-                notes.push(format!(
-                    "{:?} (execution {})",
-                    origin.trigger, origin.execution
-                ));
-            }
             let outcome = if let Some(r) = main_request {
                 if let Some(prev) = meta
                     .step_executions

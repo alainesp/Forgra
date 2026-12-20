@@ -1962,6 +1962,14 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
             run.metadata.record_step_execution_start("plan", 1, now);
             run.metadata.record_step_execution_start(step, 2, now);
             run.metadata.record_step_execution_start(step, 3, now);
+            run.metadata.steps[0].retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+                trigger: if step == "implement" {
+                    crate::artifacts::ReworkTrigger::Review
+                } else {
+                    crate::artifacts::ReworkTrigger::Tests
+                },
+                execution: 42,
+            });
             let attempts = &mut run.metadata.step_executions;
             let mut request = recorded_request();
             request.selection.step = step.into();
@@ -2084,6 +2092,7 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 !table.contains("Changed:") && !table.contains("Request changed:"),
                 "{table}"
             );
+            assert!(!table.contains("(execution "), "{table}");
             if step == "implement" {
                 assert!(
                     table.contains("Review repair (repeated High finding) · effort ↑"),
@@ -2105,6 +2114,7 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
             ));
             let frame = render_to_text(&mut app, 32, 18);
             assert!(frame.contains(expected), "{frame}");
+            assert!(!frame.contains("(execution "), "{frame}");
             assert!(app.pending_completion_result_dialog().unwrap().body_scroll > 0);
             assert_eq!(app.layout.completion_result_button_hits.len(), 2);
             drop(_guard);
@@ -2117,6 +2127,201 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
                 matches!(&state.entries[state.selected_output], TaskOutputEntry::File {path, ..} if path == &relative)
             );
         }
+    }
+}
+
+#[test]
+fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
+    use crate::artifacts::{ReviewEffortDecision, ReworkOrigin, ReworkTrigger};
+    use crate::harness_config::ReviewReworkEffort;
+
+    let triggers = [
+        ReworkTrigger::Review,
+        ReworkTrigger::Tests,
+        ReworkTrigger::Checkpoint,
+        ReworkTrigger::DeliveryTests,
+        ReworkTrigger::GitTests,
+    ];
+    let implement_result = json!({
+        "summary": "Latest",
+        "validation_summary": "Checked",
+        "changed_files": []
+    })
+    .to_string();
+    let review_result = json!({"blockers": []}).to_string();
+
+    for trigger in triggers {
+        for (step, role, result) in [
+            (
+                "implement",
+                HarnessRole::WorkflowImplement,
+                &implement_result,
+            ),
+            ("review", HarnessRole::WorkflowReview, &review_result),
+        ] {
+            let (_temp, root) = temp_root();
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            let (mut run, _) = single_artifact_recent_task(&root, step, "output.json", result);
+            run.metadata.steps[0].retry_state.rework = Some(ReworkOrigin {
+                trigger,
+                execution: 7,
+            });
+            let mut request = recorded_request();
+            request.selection.step = step.into();
+            request.selection.role = Some(role);
+            run.metadata.step_executions[0].requests.push(request);
+            let rows = model_execution::history(&run.metadata, false);
+            assert_eq!(rows.len(), 1);
+            assert!(
+                rows.iter()
+                    .all(|row| row.settings.iter().all(|setting| setting.notes.is_empty()))
+            );
+            let markdown = model_execution::history_markdown(&run.metadata);
+            assert!(!markdown.contains("| Notes |"), "{markdown}");
+            assert!(!markdown.contains("(execution "), "{markdown}");
+
+            let card = TaskCardSelection::Recent(run.metadata.id);
+            app.recent_tasks = vec![run];
+            app.open_core_tab(MainView::Dashboard);
+            click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let wide = render_to_text(&mut app, 140, 48);
+            let header = wide
+                .lines()
+                .find(|line| line.contains("Tokens in/out/cached"))
+                .expect("history header");
+            assert!(!header.contains("Notes"), "{wide}");
+            assert!(!wide.contains("(execution "), "{wide}");
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let copied = take_test_clipboard_text().unwrap();
+            let (table, _) = copied.split_once("\n\n").unwrap();
+            assert_eq!(table, markdown);
+            assert!(!table.contains("| Notes |"), "{table}");
+
+            let narrow = render_to_text(&mut app, 32, 18);
+            assert!(!narrow.contains("Notes:"), "{narrow}");
+            assert!(!narrow.contains("(execution "), "{narrow}");
+            app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+            app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+            let narrow_copy = take_test_clipboard_text().unwrap();
+            assert_eq!(narrow_copy.split_once("\n\n").unwrap().0, markdown);
+        }
+
+        let (_temp, root) = temp_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        let (mut run, _) =
+            single_artifact_recent_task(&root, "implement", "output.json", &implement_result);
+        run.metadata.steps[0].retry_state.rework = Some(ReworkOrigin {
+            trigger,
+            execution: 7,
+        });
+        let now = OffsetDateTime::now_utc();
+        let repair = ReviewEffortDecision {
+            review_step: "review".into(),
+            index: 1,
+            mode: ReviewReworkEffort::Adaptive,
+            harness: HarnessKind::Codex,
+            model: Some("gpt-6.3-astra".into()),
+            baseline: Some("low".into()),
+            requested: Some("high".into()),
+            manual: false,
+            escalation_from: None,
+            increased: true,
+            reason: "Persistent High".into(),
+            highs: Vec::new(),
+        };
+        let mut first = recorded_request();
+        first.selection.step = "implement".into();
+        first.selection.role = Some(HarnessRole::WorkflowImplement);
+        first.selection.effort = Some("high".into());
+        first.selection.fallback = Some("legacy fallback".into());
+        first.selection.rework = Some(Box::new(repair.clone()));
+        first.evidence.as_mut().unwrap().effort = Some("high".into());
+        run.metadata.step_executions[0].requests.push(first);
+        let owner = run
+            .metadata
+            .record_step_execution_start("implement", 2, now);
+        let second_dir = run.metadata.step_executions[1].execution_dir.clone();
+        let path = run.task_dir.join(&second_dir).join("output.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &implement_result).unwrap();
+        let mut second = recorded_request();
+        second.owner = owner;
+        second.index = 2;
+        second.selection.step = "implement".into();
+        second.selection.role = Some(HarnessRole::WorkflowImplement);
+        second.selection.effort = Some("low".into());
+        second.selection.fallback = Some("legacy fallback".into());
+        second.selection.rework = Some(Box::new(repair));
+        second.evidence.as_mut().unwrap().effort = Some("low".into());
+        run.metadata.step_executions[1].requests.push(second);
+        let relative = format!("{second_dir}/output.json");
+        run.metadata.step_executions[1]
+            .artifact_paths
+            .push(relative.clone());
+        run.metadata.steps[0].artifact = Some(relative);
+        run.metadata.step_executions[0].outcome = Some(StepStatus::Completed);
+        run.metadata.step_executions[1].outcome = Some(StepStatus::Completed);
+
+        let rows = model_execution::history(&run.metadata, false);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let notes = &row.settings[0].notes;
+            assert!(
+                notes.contains("Review repair (repeated High finding)"),
+                "{notes}"
+            );
+            assert!(notes.contains("Fallback"), "{notes}");
+            assert!(!notes.contains("(execution "), "{notes}");
+        }
+        assert!(
+            rows[1].settings[0].notes.contains("effort"),
+            "{:?}",
+            rows[1]
+        );
+        let markdown = model_execution::history_markdown(&run.metadata);
+        assert!(markdown.contains("| Notes |"), "{markdown}");
+        assert!(
+            markdown.contains("Review repair (repeated High finding)"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("Fallback"), "{markdown}");
+        assert!(markdown.contains("effort"), "{markdown}");
+        assert!(!markdown.contains("(execution "), "{markdown}");
+
+        let card = TaskCardSelection::Recent(run.metadata.id);
+        app.recent_tasks = vec![run];
+        app.open_core_tab(MainView::Dashboard);
+        click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let wide = render_to_text(&mut app, 300, 48);
+        let header = wide
+            .lines()
+            .find(|line| line.contains("Tokens in/out/cached"))
+            .expect("history header");
+        assert!(header.contains("Notes"), "{wide}");
+        assert!(
+            wide.contains("Review repair") && wide.contains("Fallback") && wide.contains("effort"),
+            "{wide}"
+        );
+        assert!(!wide.contains("(execution "), "{wide}");
+        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        let copied = take_test_clipboard_text().unwrap();
+        assert_eq!(copied.split_once("\n\n").unwrap().0, markdown);
+
+        let narrow = render_to_text(&mut app, 32, 18);
+        assert!(narrow.contains("Notes:"), "{narrow}");
+        assert!(
+            narrow.contains("repair (repeated High finding)") && narrow.contains("Fallback"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("(execution "), "{narrow}");
+        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        let narrow_copy = take_test_clipboard_text().unwrap();
+        assert_eq!(narrow_copy.split_once("\n\n").unwrap().0, markdown);
     }
 }
 

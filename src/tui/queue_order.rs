@@ -114,7 +114,7 @@ impl TuiApp {
             .map_or(usize::MAX, |(rank, _)| *rank)
     }
 
-    fn queued_launch(&self, task: &RecentTask) -> Option<Launch> {
+    pub(super) fn queued_launch(&self, task: &RecentTask) -> Option<Launch> {
         let metadata = &task.metadata;
         if !matches!(
             metadata.status,
@@ -153,6 +153,30 @@ impl TuiApp {
             return None;
         }
         self.queued_launch(task)
+    }
+
+    pub(super) fn validate_queued_launch(&self, task: &RecentTask) -> Result<Launch> {
+        let id = task.metadata.id;
+        let base = task_base_from_task_dir(&task.task_dir, id)?;
+        let store = ArtifactStore::open(&base, id)?;
+        let metadata = store.read_metadata()?;
+        let saved = read_tui_launch_manifest(&task.task_dir)?;
+        if metadata.id != id
+            || metadata.status != task.metadata.status
+            || !matches!(metadata.kind, TaskKind::Workflow)
+            || metadata.workflow_id != task.metadata.workflow_id
+            || metadata.created_at != task.metadata.created_at
+            || metadata.depends_on != task.metadata.depends_on
+            || metadata.serial != task.metadata.serial
+            || serial_for_each_batch_id(&metadata) != serial_for_each_batch_id(&task.metadata)
+            || serde_json::to_value(&saved)? != serde_json::to_value(self.projected_manifest(id))?
+        {
+            bail!("queued launch {id} changed, refresh and try again");
+        }
+        Ok(Launch {
+            task_id: id,
+            launch_id: saved.launch_id,
+        })
     }
 
     fn prerequisite_order(

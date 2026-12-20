@@ -1669,16 +1669,20 @@ impl TuiApp {
                     self.dashboard_active_task_cards(&indexes, now, visible_user_question_owner);
                 cards.extend(recent_cards);
                 cards.extend(session_cards);
-                for (_, card) in &mut cards {
-                    if card.section == DashboardCardSection::Queued
-                        && let Some(task) = card.task_id.and_then(|id| indexes.recent(id))
+                sort_dashboard_cards(self, &mut cards);
+                let mut queued_cards = cards
+                    .iter_mut()
+                    .map(|(_, card)| card)
+                    .filter(|card| card.section == DashboardCardSection::Queued);
+                queued_cards.next();
+                for card in queued_cards {
+                    if let Some(task) = card.task_id.and_then(|id| indexes.recent(id))
                         && let Some(launch) = self.movable_launch(task)
                     {
                         card.actions
                             .insert(0, DashboardCardAction::MoveToFront(launch));
                     }
                 }
-                sort_dashboard_cards(self, &mut cards);
                 cards.into_iter().map(|(_, card)| card).collect()
             }
             DashboardTaskFeed::Archived => {
@@ -2971,15 +2975,49 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let cards = self.dashboard_cards();
-        let card = cards
+        let selection_matches_launch = match selection {
+            TaskCardSelection::Recent(id) => id == launch.task_id,
+            TaskCardSelection::Active(key) => {
+                self.active_tasks
+                    .get(&key)
+                    .and_then(|active| active.task_id)
+                    == Some(launch.task_id)
+            }
+            TaskCardSelection::Session(_) => false,
+        };
+        let card_index = cards
             .iter()
-            .find(|card| {
-                card.action_selection == selection
-                    && card
-                        .actions
-                        .contains(&DashboardCardAction::MoveToFront(launch))
-            })
-            .context("this queued launch is no longer available")?;
+            .position(|card| card.action_selection == selection)
+            .or_else(|| {
+                selection_matches_launch.then(|| {
+                    cards
+                        .iter()
+                        .position(|card| card.task_id == Some(launch.task_id))
+                })?
+            });
+        let card_index = card_index.context("this queued launch is no longer available")?;
+        let card = &cards[card_index];
+        let has_move_action = card
+            .actions
+            .contains(&DashboardCardAction::MoveToFront(launch));
+        if !has_move_action {
+            let first_queued = cards
+                .iter()
+                .position(|card| card.section == DashboardCardSection::Queued);
+            if first_queued == Some(card_index) && card.task_id == Some(launch.task_id) {
+                let task = card
+                    .task_id
+                    .and_then(|id| self.recent_task(id))
+                    .context("this queued launch is no longer available")?;
+                if self.queued_launch(task) == Some(launch)
+                    && self.validate_queued_launch(task)? == launch
+                {
+                    self.status_message = Some(format!("{} is already at the front", card.name));
+                    return Ok(());
+                }
+            }
+            bail!("this queued launch is no longer available");
+        }
         let displayed: Vec<_> = cards.iter().filter_map(|card| card.task_id).collect();
         let count = self.promote_launch(launch, &displayed)?;
         if count.is_some() {

@@ -64,6 +64,153 @@ fn assert_next(app: &TuiApp, task: &RecentTask) {
     assert_eq!(app.active_tasks[&key].task_id, Some(task.metadata.id));
 }
 
+fn render_move_action_hit(
+    app: &mut TuiApp,
+    width: u16,
+    height: u16,
+    task_id: Uuid,
+) -> Option<MainContentHit> {
+    render_to_buffer(app, width, height);
+    let target = selection(app, task_id);
+    app.layout
+        .main_content_hits
+        .iter()
+        .find(|hit| {
+            hit.scope == TaskDetailHitScope::Dashboard
+                && matches!(
+                    hit.kind,
+                    MainContentHitKind::DashboardAction {
+                        selection,
+                        action: DashboardCardAction::MoveToFront(_)
+                    } if selection == target
+                )
+        })
+        .cloned()
+}
+
+#[test]
+fn single_queued_task_has_no_move_button() {
+    let (_temp, root) = temp_root();
+    let a = queued(&root, "A", &[]);
+    let mut app = paused(&root, 0);
+    show_dashboard_for_modal(&mut app);
+    assert_eq!(app.dashboard_cards().len(), 1);
+    assert!(render_move_action_hit(&mut app, 130, 30, a.metadata.id).is_none());
+    let text = render_to_text(&mut app, 130, 30);
+    assert!(!text.contains("Move to front"), "{text}");
+}
+
+#[test]
+fn only_first_queued_card_hides_move_button() {
+    let (_temp, root) = temp_root();
+    let a = queued(&root, "A", &[]);
+    let b = queued(&root, "B", &[]);
+    let c = queued(&root, "C", &[]);
+    let mut app = paused(&root, 0);
+    show_dashboard_for_modal(&mut app);
+    assert_front(&app, &[&a, &b, &c]);
+    assert!(render_move_action_hit(&mut app, 130, 44, a.metadata.id).is_none());
+    assert!(render_move_action_hit(&mut app, 130, 44, b.metadata.id).is_some());
+    assert!(render_move_action_hit(&mut app, 130, 44, c.metadata.id).is_some());
+}
+
+#[test]
+fn blocked_first_queued_card_leaves_second_move_button_available() {
+    let (_temp, root) = temp_root();
+    let mut a = queued(&root, "A", &[]);
+    a.metadata.status = TaskStatus::Blocked;
+    save(&a);
+    let b = queued(&root, "B", &[]);
+    let mut app = paused(&root, 0);
+    show_dashboard_for_modal(&mut app);
+    assert_eq!(
+        app.dashboard_cards()[0].selection,
+        TaskCardSelection::Recent(a.metadata.id)
+    );
+    assert!(render_move_action_hit(&mut app, 130, 36, a.metadata.id).is_none());
+    let hit =
+        render_move_action_hit(&mut app, 130, 36, b.metadata.id).expect("second card move button");
+    assert!(hit.area.width > 0);
+}
+
+#[test]
+fn moving_task_transfers_move_button_visibility() {
+    let (_temp, root) = temp_root();
+    let a = queued(&root, "A", &[]);
+    let b = queued(&root, "B", &[]);
+    let c = queued(&root, "C", &[]);
+    let mut app = paused(&root, 0);
+    show_dashboard_for_modal(&mut app);
+    assert!(render_move_action_hit(&mut app, 130, 44, a.metadata.id).is_none());
+    assert!(render_move_action_hit(&mut app, 130, 44, b.metadata.id).is_some());
+    assert!(render_move_action_hit(&mut app, 130, 44, c.metadata.id).is_some());
+
+    promote(&mut app, &b);
+    assert_front(&app, &[&b, &a, &c]);
+    assert!(render_move_action_hit(&mut app, 130, 44, b.metadata.id).is_none());
+    assert!(render_move_action_hit(&mut app, 130, 44, a.metadata.id).is_some());
+    assert!(render_move_action_hit(&mut app, 130, 44, c.metadata.id).is_some());
+
+    promote(&mut app, &c);
+    assert_front(&app, &[&c, &b, &a]);
+    assert!(render_move_action_hit(&mut app, 130, 44, c.metadata.id).is_none());
+    assert!(render_move_action_hit(&mut app, 130, 44, b.metadata.id).is_some());
+    assert!(render_move_action_hit(&mut app, 130, 44, a.metadata.id).is_some());
+}
+
+#[test]
+fn repeated_stale_clicks_keep_state_and_reject_replaced_launch() {
+    let (_temp, root) = temp_root();
+    let a = queued(&root, "A", &[]);
+    let b = queued(&root, "B", &[]);
+    let c = queued(&root, "C", &[]);
+    let mut app = paused(&root, 0);
+    show_dashboard_for_modal(&mut app);
+    let _ = render_to_buffer(&mut app, 130, 44);
+    let hit = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+        matches!(kind, MainContentHitKind::DashboardAction {
+            selection: TaskCardSelection::Recent(id), action: DashboardCardAction::MoveToFront(_)
+        } if *id == b.metadata.id)
+    });
+    let target_selection = selection(&app, b.metadata.id);
+    let action = match hit.kind {
+        MainContentHitKind::DashboardAction { action, .. } => action,
+        _ => unreachable!(),
+    };
+    app.dashboard_scroll = 3;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_front(&app, &[&b, &a, &c]);
+    assert_eq!(app.selected_task_card, Some(selection(&app, b.metadata.id)));
+    assert_eq!(app.dashboard_scroll, 0);
+    assert!(app.status_message.as_deref().unwrap().contains("Moved"));
+
+    app.selected_task_card = Some(selection(&app, a.metadata.id));
+    app.dashboard_scroll = 2;
+    let path = forgra_root(&root).join("tui-queue-order.json");
+    let saved = fs::read(&path).unwrap();
+    app.activate_dashboard_card_action(target_selection, action, &test_channels().0);
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("B is already at the front")
+    );
+    assert_eq!(app.selected_task_card, Some(selection(&app, a.metadata.id)));
+    assert_eq!(app.dashboard_scroll, 2);
+    assert_front(&app, &[&b, &a, &c]);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+
+    write_resume_manifest(&b);
+    app.activate_dashboard_card_action(target_selection, action, &test_channels().0);
+    assert!(app.error_message.take().unwrap().contains("queued launch"));
+    assert_eq!(app.selected_task_card, Some(selection(&app, a.metadata.id)));
+    assert_eq!(app.dashboard_scroll, 2);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
 #[test]
 fn mouse_icons_narrow_cards_selection_and_disk_free_repaints() {
     let (_temp, root) = temp_root();
@@ -71,23 +218,58 @@ fn mouse_icons_narrow_cards_selection_and_disk_free_repaints() {
     let b = queued(&root, "B", &[]);
     let mut app = paused(&root, 0);
     show_dashboard_for_modal(&mut app);
-    for (mode, icon, width) in [
-        (IconMode::Ascii, "<", 130),
-        (IconMode::Unicode, "←", 52),
-        (IconMode::Nerd, "", 90),
+    for (mode, icon) in [
+        (IconMode::Ascii, "<"),
+        (IconMode::Unicode, "←"),
+        (IconMode::Nerd, ""),
     ] {
         app.icon_mode = mode;
         let _guard = crate::tui::guarded_fs::forbid_io();
-        for _ in 0..2 {
-            let buffer = render_to_buffer(&mut app, width, 36);
-            let hit = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
-                matches!(kind, MainContentHitKind::DashboardAction {
-                    selection: TaskCardSelection::Recent(id), action: DashboardCardAction::MoveToFront(_)
-                } if *id == b.metadata.id)
-            });
-            assert!(
-                (0..hit.area.width).any(|x| buffer[(hit.area.x + x, hit.area.y)].symbol() == icon)
-            );
+        for width in [130_u16, 90, 52] {
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, width, 36);
+                let hit = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                    matches!(kind, MainContentHitKind::DashboardAction {
+                        selection: TaskCardSelection::Recent(id), action: DashboardCardAction::MoveToFront(_)
+                    } if *id == b.metadata.id)
+                });
+                assert!(
+                    (0..hit.area.width)
+                        .any(|x| buffer[(hit.area.x + x, hit.area.y)].symbol() == icon),
+                    "{mode:?} at width {width}"
+                );
+                assert!(
+                    !app.layout.main_content_hits.iter().any(|hit| matches!(
+                        hit.kind,
+                        MainContentHitKind::DashboardAction {
+                            selection: TaskCardSelection::Recent(id),
+                            action: DashboardCardAction::MoveToFront(_)
+                        } if id == a.metadata.id
+                    )),
+                    "{mode:?} at width {width} exposed hidden move target"
+                );
+                let cleanup = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                    matches!(kind, MainContentHitKind::DashboardAction {
+                            selection: TaskCardSelection::Recent(id), action: DashboardCardAction::Cleanup
+                        } if *id == a.metadata.id)
+                });
+                let card = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+                    matches!(kind, MainContentHitKind::DashboardCard(
+                            TaskCardSelection::Recent(id)
+                        ) if *id == a.metadata.id)
+                });
+                let row = buffer_row_text(
+                    &buffer,
+                    cleanup.area.y,
+                    card.area.x.saturating_add(1),
+                    card.area.width.saturating_sub(2),
+                );
+                assert!(!row.contains(icon), "{mode:?} at width {width}: {row:?}");
+                assert!(
+                    !row.contains("Move to front"),
+                    "{mode:?} at width {width}: {row:?}"
+                );
+            }
         }
     }
     let hit = main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
@@ -108,6 +290,25 @@ fn mouse_icons_narrow_cards_selection_and_disk_free_repaints() {
     let _guard = crate::tui::guarded_fs::forbid_io();
     for _ in 0..2 {
         render_to_buffer(&mut app, 90, 36);
+        let b_selection = selection(&app, b.metadata.id);
+        let a_selection = selection(&app, a.metadata.id);
+        assert!(
+            !app.layout.main_content_hits.iter().any(|hit| matches!(
+                hit.kind,
+                MainContentHitKind::DashboardAction {
+                    selection,
+                    action: DashboardCardAction::MoveToFront(_)
+                } if selection == b_selection
+            )),
+            "first card kept move target after move"
+        );
+        assert!(app.layout.main_content_hits.iter().any(|hit| matches!(
+            hit.kind,
+            MainContentHitKind::DashboardAction {
+                selection,
+                action: DashboardCardAction::MoveToFront(_)
+            } if selection == a_selection
+        )));
     }
 }
 
@@ -150,7 +351,7 @@ fn repeated_moves_rebalance_window_restore_and_expire_individually() {
 }
 
 #[test]
-fn moving_first_card_keeps_reserved_slot_and_precedes_unreserved_answers() {
+fn moving_later_card_keeps_reserved_slot_and_precedes_unreserved_answers() {
     let (_temp, root) = temp_root();
     let a = queued(&root, "A", &[]);
     let b = queued(&root, "B", &[]);
@@ -167,7 +368,7 @@ fn moving_first_card_keeps_reserved_slot_and_precedes_unreserved_answers() {
     assert_next(&app, &c);
     let key = app.next_queued_task_key().unwrap();
     app.active_tasks.get_mut(&key).unwrap().reservation = Some(SlotReservation::Reserved);
-    promote(&mut app, &a);
+    promote(&mut app, &b);
     assert_next(&app, &c);
     assert_eq!(app.active_task_slot_count(), 1);
     assert_eq!(app.active_tasks.len(), 1);
@@ -176,7 +377,7 @@ fn moving_first_card_keeps_reserved_slot_and_precedes_unreserved_answers() {
     drop(app);
     let mut app = paused(&root, 1);
     app.restore_queued_tasks(&tx);
-    assert_next(&app, &a);
+    assert_next(&app, &b);
     app.stop_queued_run(app.next_queued_task_key().unwrap())
         .unwrap();
     app.try_start_queued_tasks(&tx);
@@ -563,6 +764,17 @@ fn folded_card_moves_the_displayed_child_and_keeps_parent_selected() {
     );
     write_resume_manifest(&child);
     let mut app = paused(&root, 1);
+    show_dashboard_for_modal(&mut app);
+    assert_eq!(
+        app.dashboard_cards()[0].selection,
+        selection(&app, a.metadata.id)
+    );
+    assert_eq!(
+        app.dashboard_cards()[1].selection,
+        TaskCardSelection::Recent(parent.metadata.id)
+    );
+    assert!(render_move_action_hit(&mut app, 130, 36, a.metadata.id).is_none());
+    assert!(render_move_action_hit(&mut app, 130, 36, child.metadata.id).is_some());
     promote(&mut app, &child);
     assert_next(&app, &child);
     assert_eq!(
@@ -573,6 +785,8 @@ fn folded_card_moves_the_displayed_child_and_keeps_parent_selected() {
         app.dashboard_cards()[1].selection,
         selection(&app, a.metadata.id)
     );
+    assert!(render_move_action_hit(&mut app, 130, 36, child.metadata.id).is_none());
+    assert!(render_move_action_hit(&mut app, 130, 36, a.metadata.id).is_some());
     assert_eq!(
         app.selected_task_card,
         Some(TaskCardSelection::Recent(parent.metadata.id))

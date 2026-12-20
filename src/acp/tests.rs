@@ -4289,7 +4289,12 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
         let saved = read_json::<Session>(&path).unwrap();
         assert!(saved.completed_compaction_ids.contains(method));
         assert!(saved.completed_compaction_ids.contains("live"));
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+        // The saved cwd may start with /private/var on macOS.
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("private summary")
+        );
     }
 }
 

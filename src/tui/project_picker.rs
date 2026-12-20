@@ -303,8 +303,11 @@ pub(super) fn validate_project_launch_target(
     Ok(())
 }
 
-fn spawn_project_work<T, F, M>(app_tx: &mpsc::UnboundedSender<TuiMessage>, work: F, message: M)
-where
+pub(super) fn spawn_project_work<T, F, M>(
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    work: F,
+    message: M,
+) where
     T: Send + 'static,
     F: FnOnce() -> std::result::Result<T, String> + Send + 'static,
     M: FnOnce(std::result::Result<T, String>) -> TuiMessage + Send + 'static,
@@ -468,10 +471,15 @@ impl TuiApp {
                     target: target.clone(),
                     error: error.clone(),
                 });
-                if let Some(picker) = self.project_picker.as_mut() {
-                    picker.feedback = Some(format!("Could not open {}: {error}", target.name));
+                let message = if is_mac_launch_error(&error) {
+                    format!("{error} (project: {})", target.name)
                 } else {
-                    self.error_message = Some(format!("Could not open {}: {error}", target.name));
+                    format!("Could not open {}: {error}", target.name)
+                };
+                if let Some(picker) = self.project_picker.as_mut() {
+                    picker.feedback = Some(message);
+                } else {
+                    self.error_message = Some(message);
                 }
             }
         }

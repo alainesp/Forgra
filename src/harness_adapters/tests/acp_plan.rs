@@ -12,8 +12,7 @@ const DRAFT: &str =
     "<forgra_plan>\n# Draft\n\nWhich file should I use for the preview settings?\n</forgra_plan>";
 const FINAL: &str =
     "<forgra_plan>\n# Preview\n\nExpand the summary. Read preview.toml.\n</forgra_plan>";
-const CLASSIFICATION: &str =
-    r#"{"difficulty":"low","reason":"The change is local. Verify the updated preview."}"#;
+const CLASSIFICATION: &str = r#"{"difficulty":2,"architectural_interactions":0,"implementation_complexity":1,"defect_risk":0,"verification_difficulty":0,"material_risks":[],"reason":"The change is local. Verify the updated preview."}"#;
 const EXIT: &str = "[exit mid-prompt]";
 
 fn prepare(

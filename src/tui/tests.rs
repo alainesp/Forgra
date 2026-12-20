@@ -3412,7 +3412,8 @@ fn archived_task_card_double_click_opens_output_and_completed_step_previews_it()
     );
 
     app.open_core_tab(MainView::ArchivedTasks);
-    render_to_text(&mut app, 140, 30);
+    // Opening output split the workspace. Leave room for the steps in both panes.
+    render_to_text(&mut app, 140, 60);
     let step = main_hit_with_scope(&app, TaskDetailHitScope::ArchivedTasks, |kind| {
         matches!(
             kind,
@@ -23151,7 +23152,7 @@ fn codex_session_streaming_history_boundary() {
     let frame = |app: &mut TuiApp| {
         let text = render_to_buffer(app, 100, 16);
         // Compare styled content without the independently animated tab spinner.
-        let area = app.layout.main_content.unwrap();
+        let area = app.layout.pane_hits[0].content;
         let mut content = Buffer::empty(area);
         for position in area.positions() {
             content[position] = text[position].clone();
@@ -24061,6 +24062,48 @@ fn task_output_actions_render_and_ignore_disabled_hits() {
     assert!(take_test_clipboard_text().is_none());
     assert!(app.status_message.is_none());
     assert!(app.error_message.is_none());
+}
+
+#[tokio::test]
+async fn folder_worker_coalesces_requests_and_keeps_the_workspace_on_failure() {
+    let (_temp, root) = temp_root();
+    let (run, _) = single_artifact_recent_task(&root, "data", "artifacts/data.json", "raw\n");
+    let task_id = run.metadata.id;
+    let mut app = test_app(root.clone());
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task_id);
+    let tab = app.active_pane_tab_id().unwrap();
+    render_to_text(&mut app, 130, 18);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        app.open_task_artifacts_folder(tab);
+        app.open_task_artifacts_folder(tab);
+        assert!(app.folder_launch_pending);
+        render_to_text(&mut app, 130, 18);
+    }
+    // Repainting may also request artifact previews on the runtime channel.
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let TuiMessage::FolderOpened(result) = rx.recv().await.unwrap() {
+                break result;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    app.handle_tui_message(TuiMessage::FolderOpened(Ok(())));
+    assert!(!app.folder_launch_pending);
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("opened artifacts folder")
+    );
+    app.handle_tui_message(TuiMessage::FolderOpened(Err("permission denied".into())));
+    assert_eq!(app.error_message.as_deref(), Some("permission denied"));
+    assert_eq!(app.active_pane_tab_id(), Some(tab));
+    assert_eq!(app.base_dir, root);
 }
 
 #[test]
@@ -46311,6 +46354,33 @@ fn composer_right_click_selected_text_is_blocked_by_modal_pickers_overlays_and_s
 }
 
 #[test]
+fn clipboard_image_and_multiline_text_keep_cold_and_warm_typing_disk_free() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    set_clipboard_text("資料\r\nline two\rline three").unwrap();
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    let _guard = super::guarded_fs::forbid_io();
+    app.handle_key(ctrl_key('v'), &tx, &logs).unwrap();
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    set_test_clipboard_image(None);
+    app.handle_key(ctrl_key('v'), &tx, &logs).unwrap();
+    assert_eq!(app.composer.prompt, "資料\nline two\nline three");
+    for width in [100, 100, 85] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(render_to_text(&mut app, width, 26).contains("image-1.png"));
+    }
+    assert_eq!(app.composer.prompt, "資料\nline two\nline threexxx");
+    assert!(app.active_tasks.is_empty());
+    take_test_clipboard_text();
+}
+
+#[test]
 fn composer_paste_shortcut_inserts_text_when_clipboard_has_no_image() {
     set_test_clipboard_image(None);
     let (_temp, root) = temp_root();
@@ -60111,9 +60181,11 @@ fn auto_open_chooses_largest_visible_pane() {
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
     app.open_core_tab(MainView::Doctor);
-    render_to_text(&mut app, 180, 44);
+    // Leave a remainder for the right pane and room to split it horizontally.
+    // Otherwise equal areas favor the active pane, or a vertical split moves the divider.
+    render_to_text(&mut app, 397, 28);
     app.split_active_pane_right();
-    render_to_text(&mut app, 180, 44);
+    render_to_text(&mut app, 397, 28);
     let left_pane = app
         .layout
         .pane_hits
@@ -60123,7 +60195,7 @@ fn auto_open_chooses_largest_visible_pane() {
         .id;
     app.focus_pane(left_pane);
     app.split_active_pane_down();
-    render_to_text(&mut app, 180, 44);
+    render_to_text(&mut app, 397, 28);
     let largest = app
         .layout
         .pane_hits
@@ -60139,9 +60211,9 @@ fn auto_open_chooses_largest_visible_pane() {
         .unwrap()
         .id;
     app.focus_pane(small_pane);
-
     app.push_tab_auto_panel(MainTabKind::Core(MainView::Queue));
-    render_to_text(&mut app, 180, 44);
+    assert_eq!(app.pane_tree.leaf_count(), 4);
+    render_to_text(&mut app, 397, 28);
     let active = app
         .layout
         .pane_hits
@@ -60217,6 +60289,7 @@ fn auto_open_respects_max_and_layout_fallbacks() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
+    app.set_shared_composer_expanded(true);
     render_to_text(&mut app, 50, 18);
     app.push_tab_auto_panel(MainTabKind::Core(MainView::Doctor));
     assert_eq!(app.pane_tree.leaf_count(), 1);
@@ -62628,7 +62701,7 @@ fn transcript_markdown_file_tab_opens_top_aligned() {
     let (_temp, root) = temp_root();
     let file = root.join("transcript.md");
     let lines = (0..80)
-        .map(|index| format!("static transcript line {index}"))
+        .map(|index| format!("static transcript line {index}  "))
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(&file, lines).unwrap();
@@ -73935,6 +74008,8 @@ fn assert_workspace_panes_reference_only(
 }
 
 fn seed_modal_dismissal_composer_draft(app: &mut TuiApp, draft: &str) -> Instant {
+    app.reconcile_shared_composer();
+    app.set_shared_composer_expanded(true);
     app.composer.prompt = draft.to_owned();
     app.composer.cursor = 0;
     app.focus_pane = FocusPane::Main;
@@ -74210,6 +74285,12 @@ fn redraw_recovery_restores_frame_and_cursor_after_console_failures() {
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
     app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    // Use a static card so the empty Dashboard's pulsing logo cannot change mid-comparison.
+    app.recent_tasks = vec![dashboard_recent_task(
+        &app.base_dir,
+        "redraw",
+        TaskStatus::Completed,
+    )];
     let mut terminal = Terminal::new(RecordingBackend::new(100, 24)).unwrap();
     let viewport = || Ok(Rect::new(0, 0, 100, 24));
     draw_console_frame(&mut terminal, &mut app, false, viewport).unwrap();
@@ -79167,14 +79248,12 @@ fn plan_number_background_clear_failure_preserves_origin_and_composer() {
         plan_number_key(&mut app, &tx, '2');
         let pending = app.pending_plan_choice.clone().unwrap();
         assert_eq!(pending.choice, PlanChoice::ImplementClear);
-        let active_before;
         if keep_origin_loaded {
             app.opencode_view = Some(crate::tui::opencode::View::Loading(uuid::Uuid::new_v4()));
-            active_before = app.active_pane_tab_id();
         } else {
             app.open_core_tab(MainView::Dashboard);
-            active_before = app.active_pane_tab_id();
         }
+        let active_before = app.active_pane_tab_id();
         let log_dir = forgra_root(&root).join(CODEX_SESSION_LOG_DIR);
         if log_dir.exists() {
             fs::remove_dir_all(&log_dir).unwrap();

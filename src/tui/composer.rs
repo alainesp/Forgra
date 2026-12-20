@@ -7674,7 +7674,10 @@ impl TuiApp {
         let chat = self.focused_chat();
         let clear_for_review = matches!(intent, SubmissionIntent::Review(_))
             && chat.is_some_and(|t| !t.is_draft && t.ask.is_none());
-        if !clear_for_review && chat.is_some_and(|t| t.pending_first_send.is_some()) {
+        if !clear_for_review
+            && intent != SubmissionIntent::Compact
+            && chat.is_some_and(|t| t.pending_first_send.is_some())
+        {
             self.status_message = Some("Still sending".into());
             return Ok(());
         }
@@ -8372,7 +8375,9 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> ComposerTargetConfig {
-        if self.focused_ask().is_some() {
+        if self.focused_ask().is_some()
+            || (harness == InteractiveHarness::Antigravity && self.focused_acp_session().is_none())
+        {
             return self.composer.active_target_config();
         }
         self.composer_picker_config_for(&self.composer, harness, preset, self.focused_acp_session())

@@ -38,10 +38,22 @@ pub(crate) fn existing_task_process_cwd(
 }
 
 fn task_target_relative_path(repo_root: &Utf8Path, target: &Utf8Path) -> Result<Utf8PathBuf> {
-    let relative = target.strip_prefix(repo_root).with_context(|| {
-        format!("task target '{target}' is not inside repository root '{repo_root}'")
-    })?;
-    Ok(relative.to_path_buf())
+    // Stored targets may use a temporary directory alias while Git reports its
+    // physical path. Keep the lexical mapping for missing subdirectories.
+    if let Ok(relative) = target.strip_prefix(repo_root)
+        && !relative
+            .components()
+            .any(|c| c == camino::Utf8Component::ParentDir)
+    {
+        return Ok(relative.to_path_buf());
+    }
+    let outside = || format!("task target '{target}' is not inside repository root '{repo_root}'");
+    let root = repo_root.canonicalize_utf8().with_context(outside)?;
+    let physical = target.canonicalize_utf8().with_context(outside)?;
+    Ok(physical
+        .strip_prefix(&root)
+        .with_context(outside)?
+        .to_owned())
 }
 
 #[cfg(test)]

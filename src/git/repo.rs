@@ -280,7 +280,7 @@ fn discover_from_output_result(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let root = Utf8PathBuf::from(stdout.trim());
+    let root = Utf8PathBuf::from(stdout.trim_end_matches(['\r', '\n']));
     Ok(Some(GitRepo { root }))
 }
 

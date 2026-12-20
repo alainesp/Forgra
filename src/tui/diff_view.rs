@@ -1627,6 +1627,10 @@ fn load_worktree_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> Gi
 
     let resolve = || -> Result<GitDiffContent> {
         let path = normalized_git_object_path(&entry.path)?;
+        if entry.status == GitFileStatus::Untracked {
+            // Git can omit paths below symlinks from status. Check containment first.
+            resolve_git_worktree_file_path(base, &path)?;
+        }
         if let Some(old) = &entry.old_path {
             normalized_git_object_path(old)?;
         }

@@ -100,7 +100,7 @@ pub(crate) fn temp_utf8_dir() -> (TempDir, Utf8PathBuf) {
     let temp = tempdir().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf())
         .expect("test temp directory path is UTF-8");
-    #[cfg(windows)]
+    // Git reports the physical root even when TMPDIR starts with /var or /tmp on macOS.
     let root = crate::artifacts::normalize_existing_dir(&root, "test temp directory").unwrap();
     (temp, root)
 }

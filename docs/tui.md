@@ -2,6 +2,17 @@
 
 Forgra's TUI is a restorable terminal workspace over the task runner, queue, repository views, Backlog, live harness sessions, and local processes. This page records persistence, scheduling, and interaction contracts rather than every control.
 
+## macOS desktop checklist
+
+After [installing from source](cli.md#apple-silicon-on-macos-26), use two disposable Git checkouts with commits. The owning TUI can start queued work on launch. Record the OS, terminal app, commit and results separately from CI. Automated tests use PTYs, fake harnesses, simulated clipboard contents and substitute launch commands. They cannot establish whether a desktop window appeared or permission was granted.
+
+1. Start `forgra tui` in each checkout in turn to register them. Quit the second instance. From the first project's picker, open the second project. Confirm a new Terminal window runs Forgra in the correct directory, including spaces and Unicode. Confirm the first window keeps its tabs and draft.
+2. When prompted, try denying Terminal control and check that the picker reports the failure. In **System Settings → Privacy & Security → Automation**, allow the requesting app to control Terminal and retry. Project launches use `/usr/bin/osascript`. After a timeout, check for a window before retrying.
+3. In a task with saved artifacts select a file and press `o` or click the folder icon. Verify Finder opens its containing directory. For access errors check **Privacy & Security → Files and Folders** and the directory's permissions. Both launchers wait up to 20 seconds in the background. A successful exit confirms the request. Check the resulting window yourself.
+4. Keep Forgra's Ctrl shortcuts. Command+C and Command+V belong to the terminal and usually copy a terminal selection or paste text. Try Unicode and multiline text using bracketed paste and Forgra's Ctrl+V. Check that neither submits. Shift+Enter inserts a newline when the terminal sends the modifier. If your terminal sends plain Enter instead, paste the lines together with Ctrl+V. Plain Enter can submit.
+5. Copy a screenshot to the system clipboard with Control+Shift+Command+4. In an editable prompt press Ctrl+V or right-click without a selection. Verify `image-1.png` appears, then remove it with Backspace in an empty prompt. An image takes precedence over clipboard text. Check the terminal's key bindings if it intercepts Ctrl+V. A remote session may have no access to the Mac pasteboard.
+6. Run `/terminal`, check `pwd` and `echo "$ZSH_VERSION"`, resize, then type `exit`. With a configured harness, try an Ask follow-up and inspect its saved transcript. Quit Forgra, check echo, mouse and cursor behavior, and reopen to verify workspace ownership was released.
+
 ## Startup and restoration
 
 Launch from the intended target checkout. Startup discovers the nearest Git root. Inside a verified Forgra-managed worktree, the TUI uses the owning checkout’s `.forgra/` state and workspace lock. An ordinary linked worktree has its own state.

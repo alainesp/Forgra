@@ -483,6 +483,67 @@ pub(super) fn truncate_title(value: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_shell_runs_commands_and_interactive_input_in_embedded_pty() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let cwd = root.join("資料 folder");
+        fs::create_dir(&cwd).unwrap();
+        let shell = if cfg!(target_os = "macos") {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        };
+        let (kind, executable) =
+            resolve_unix_shell_from(Some(shell.as_ref()), |name| which::which(name).ok());
+        assert_eq!(executable, Path::new(shell));
+        for interactive in [false, true] {
+            let command = "test -t 0 && test -t 1 && printf 'native-%s\\n' \"$PWD\"";
+            let spec =
+                terminal_command_spec_for(kind, &executable, (!interactive).then_some(command));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut tab = spawn_process_tab(
+                1,
+                &root,
+                &cwd,
+                spec,
+                ProjectCommandEnvironment::default(),
+                tx,
+            )
+            .unwrap();
+            if interactive {
+                write_pty_bytes(tab.writer.as_ref(), format!("{command}\nexit\n").as_bytes())
+                    .unwrap();
+            }
+            let finished = tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut exited, mut drained) = (false, false);
+                while !(exited && drained) {
+                    match rx.recv().await.unwrap() {
+                        TuiMessage::ProcessExited { result, .. } => {
+                            assert!(result.unwrap().success);
+                            exited = true;
+                        }
+                        TuiMessage::ProcessPtyReaderFinished { result, .. } => {
+                            result.unwrap();
+                            drained = true;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            if finished.is_err() {
+                let _ = kill_running_process(&mut tab);
+                panic!("PTY did not exit and drain");
+            }
+            let transcript = fs::read_to_string(&tab.transcript_path).unwrap();
+            assert!(
+                transcript.contains(&format!("native-{cwd}")),
+                "{transcript}"
+            );
+        }
+    }
+
     #[test]
     fn cmd_uses_execute_and_exit_only_for_explicit_commands() {
         assert!(shell_args_for(ShellKind::Cmd, None).is_empty());

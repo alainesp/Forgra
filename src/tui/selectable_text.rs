@@ -764,9 +764,13 @@ impl SelectableTextBody {
         } else {
             end.row
         };
-        for row_index in start.row..=end_row.min(self.rows.len().saturating_sub(1)) {
-            let SelectableTextRowSource::Markdown(Some(source_span)) = self.rows[row_index].source
-            else {
+        for row in self
+            .rows
+            .iter()
+            .take(end_row.saturating_add(1))
+            .skip(start.row)
+        {
+            let SelectableTextRowSource::Markdown(Some(source_span)) = row.source else {
                 continue;
             };
             for line_index in source_span.start..=source_span.end {

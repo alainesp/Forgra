@@ -1238,8 +1238,17 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
             assert_eq!(chat.ask.as_ref().unwrap().settings.codex_service_tier, None);
         }
         assert_eq!(chat.ask.unwrap().notices.len(), 1);
+        assert!(
+            store.try_acquire_execution_lock().unwrap().is_some(),
+            "{provider:?} still owns the task after completing both replies"
+        );
         options.prompt = "disconnect".into();
         app.submit_focused_codex_session_turn(options, &tx);
+        assert!(
+            codex_session_tab_ref(&app, tab).status.is_running(),
+            "{provider:?} {:?}",
+            app.error_message
+        );
         while codex_session_tab_ref(&app, tab).status.is_running() {
             let msg = receive_tui_message(&mut rx).await;
             app.handle_tui_message_with_sender(msg, &tx);

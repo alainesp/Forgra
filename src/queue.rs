@@ -9829,6 +9829,63 @@ mod tests {
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alias_target_recovers_isolated_unicode_worktree_and_delivers_through_queue() {
+        let (_temp, root) = temp_git_repo();
+        let (_aliases, aliases) = temp_utf8_dir();
+        let alias = aliases.join("temporary alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let package = "資料 folder";
+        let path = format!("{package}/file name.txt");
+        fs::create_dir(root.join(package)).unwrap();
+        fs::write(root.join(&path), "base\n").unwrap();
+        commit_all(&root, "add nested file");
+        let target = alias.join(package);
+        let repo = GitRepo::require(&target).unwrap();
+        let id = Uuid::new_v4();
+        let worktree = repo.create_worktree(id, "implement").unwrap();
+        let cwd = mirrored_task_process_cwd(&repo.root, &worktree, &target).unwrap();
+        assert_eq!(cwd, worktree.join(package));
+        fs::write(cwd.join("file name.txt"), "recovered\n").unwrap();
+        let snapshot = aliases.join("recovery files");
+        fs::create_dir(&snapshot).unwrap();
+        crate::git::recovery::capture(&worktree, &snapshot, id).unwrap();
+        let restored = repo.create_worktree(id, "restore").unwrap();
+        crate::git::recovery::restore(&restored, &snapshot).unwrap();
+        crate::git::recovery::release_head(&root, id).unwrap();
+        assert_eq!(
+            fs::read_to_string(restored.join(&path)).unwrap(),
+            "recovered\n"
+        );
+        assert_eq!(fs::read_to_string(root.join(&path)).unwrap(), "base\n");
+        repo.ensure_clean().unwrap();
+
+        let (store, mut metadata) =
+            completed_task_delivery_path_fixture(&root, &path, "recovered\n");
+        metadata.target = target;
+        store
+            .write_final_patch(&GitRepo::diff_binary(&restored).unwrap())
+            .unwrap();
+        store.replace_metadata(&metadata).unwrap();
+        enqueue_task_commit_with_delivery(
+            &root,
+            metadata.id,
+            crate::artifacts::FINAL_PATCH_SELECTOR,
+            Some(TaskDeliveryOptions::current_branch(false)),
+        )
+        .unwrap();
+        let report =
+            QueueExecutor::new(root.clone(), commit_message_adapters("Recover file", None))
+                .drain()
+                .await
+                .unwrap();
+        assert!(report.blocked.is_none(), "{report:?}");
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "recovered\n");
+        repo.ensure_clean().unwrap();
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
     async fn task_branch_delivery_pushes_branch_when_enabled() {
         let (_temp, root) = temp_git_repo();

@@ -350,7 +350,12 @@ mod tests {
 
     #[test]
     fn attempt_cost_details_omit_price_sources_and_keep_diagnostics() {
-        let reported = opencode_usage(vec![reported_tokens_segment()], Some(0.0), true);
+        let free = LiveSegment {
+            model: Some("DeepSeek V4.1 Flash Free".into()),
+            model_id: Some("opencode/deepseek-v4.1-flash-free".into()),
+            ..reported_tokens_segment()
+        };
+        let reported = opencode_usage(vec![free], Some(0.0), true);
         let reported_details = attempt_cost_details(&reported);
         assert!(reported_details.contains("Attempt cost: $0.00"));
         assert!(reported_details.contains("Tokens in: 10"));

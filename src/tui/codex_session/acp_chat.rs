@@ -189,7 +189,7 @@ impl Host for ChatHost<'_> {
 pub(super) async fn run_acp_chat(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
-) -> Result<CodexSessionTurnOutcome> {
+) -> Result<CodexSessionEvent> {
     let writer = CodexSessionLogWriter::open(&launch.log_paths)?;
     let context = CodexSessionTurnContext {
         evidence: None,
@@ -201,7 +201,7 @@ pub(super) async fn run_acp_chat(
         options: &launch.options,
         cancellation_token: launch.cancellation_token.clone(),
         output_buffer: &launch.output_buffer,
-        app_tx: app_tx.clone(),
+        app_tx,
     };
     let path = launch
         .ask
@@ -261,14 +261,14 @@ pub(super) async fn run_acp_chat(
         let can_resume = key.acp_resume(&launch.state_dir, &launch.cwd)?;
         if can_resume {
             prepared = tokio::select! {
-                _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionTurnOutcome::Stopped),
+                _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionEvent::Stopped),
                 result=acp::prepare(build_turn(true,None),&mut host)=>result.ok(),
             };
         }
         let mut notice = if prepared.is_none() {
             let message = key.saved_context(&launch.state_dir, &mut options)?;
             prepared = Some(tokio::select! {
-                _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionTurnOutcome::Stopped),
+                _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionEvent::Stopped),
                 result=acp::prepare(build_turn(false,None),&mut host)=>result?,
             });
             Some(message)
@@ -317,20 +317,16 @@ pub(super) async fn run_acp_chat(
         acp::run(turn, &mut host, Duration::ZERO).await
     };
     if launch.cancellation_token.is_cancelled() {
-        return Ok(CodexSessionTurnOutcome::Stopped);
+        return Ok(CodexSessionEvent::Stopped);
     }
     let outcome = result?;
-    let event = persist_codex_session_terminal_success(
+    persist_codex_session_terminal_success(
         &host.context,
         &mut host.writer,
         outcome.usage,
         outcome.request_usage,
         proposing.then(|| proposed_plan(&outcome.text)).flatten(),
-    )?;
-    app_tx
-        .send(codex_session_event_message(launch.identity, event))
-        .map_err(|_| anyhow!("session owner closed"))?;
-    Ok(CodexSessionTurnOutcome::Finished)
+    )
 }
 
 impl TuiApp {

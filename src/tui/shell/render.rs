@@ -1706,6 +1706,22 @@ impl TuiApp {
             area,
         );
 
+        // The default footer can run out of space before the message field.
+        if let Some(error) = self.error_message.as_deref()
+            && is_mac_launch_error(error)
+            && (self.footer_config.fields.contains(&FooterField::Message)
+                || self
+                    .footer_config
+                    .right_fields
+                    .contains(&FooterField::Message))
+        {
+            frame.render_widget(
+                Paragraph::new(error).style(self.palette.footer_style(FooterTone::Error)),
+                area,
+            );
+            return;
+        }
+
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let agy = self.agy_limits.footer_lines(now, self.palette);
         let agy_minimum = self.agy_limits.minimum_footer_width(&agy);

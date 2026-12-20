@@ -1768,7 +1768,8 @@ fn json_id(line: &str) -> Option<String> {
         fn workdir(&self) -> Utf8PathBuf {
             let workdir = self._temp.path().join("work");
             fs::create_dir_all(&workdir).unwrap();
-            Utf8PathBuf::from_path_buf(workdir).unwrap()
+            let path = Utf8PathBuf::from_path_buf(workdir).unwrap();
+            crate::artifacts::normalize_existing_dir(&path, "shim working directory").unwrap()
         }
 
         fn process_records(&self) -> Vec<String> {

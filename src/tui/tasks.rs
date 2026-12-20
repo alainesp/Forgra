@@ -6,7 +6,7 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-#[cfg(not(test))]
+#[cfg(not(any(test, target_os = "macos")))]
 use std::process::Command;
 
 use crate::task_delivery::{
@@ -668,7 +668,12 @@ impl TuiApp {
                     .history
                     .and_then(|pos| doc.restore(pos))
                     .unwrap_or_default();
-                let Some(index) = current.checked_add_signed(jump) else {
+                let index = match scroll {
+                    Some(0) => Some(0),
+                    Some(usize::MAX) => doc.attempts.len().checked_sub(1),
+                    _ => current.checked_add_signed(jump),
+                };
+                let Some(index) = index else {
                     return true;
                 };
                 // End must select the final attempt even when several fit in the last viewport.
@@ -3000,17 +3005,38 @@ impl TuiApp {
             self.error_message = Some("folder unavailable".to_owned());
             return;
         };
-        self.open_task_output_folder_target(target);
+        if self.folder_launch_pending {
+            return;
+        }
+        if let Some(tx) = &self.runtime_tx {
+            self.folder_launch_pending = true;
+            self.status_message = Some("opening artifacts folder".to_owned());
+            spawn_project_work(
+                tx,
+                move || open_path_in_file_manager(&target).map_err(|error| format!("{error:#}")),
+                TuiMessage::FolderOpened,
+            );
+            return;
+        }
+        // Standalone test apps use a thread-local file manager.
+        #[cfg(test)]
+        self.finish_folder_launch(
+            open_path_in_file_manager(&target).map_err(|error| format!("{error:#}")),
+        );
+        #[cfg(not(test))]
+        self.finish_folder_launch(Err("folder launcher unavailable".to_owned()));
     }
 
-    fn open_task_output_folder_target(&mut self, target: Utf8PathBuf) {
-        match open_path_in_file_manager(&target) {
+    pub(super) fn finish_folder_launch(&mut self, result: Result<(), String>) {
+        self.folder_launch_pending = false;
+        match result {
             Ok(()) => {
                 self.error_message = None;
                 self.status_message = Some("opened artifacts folder".to_owned());
             }
             Err(error) => {
-                self.error_message = Some(format!("{error:#}"));
+                self.status_message = None;
+                self.error_message = Some(error);
             }
         }
     }

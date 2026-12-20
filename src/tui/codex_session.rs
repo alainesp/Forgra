@@ -1689,15 +1689,17 @@ impl TuiApp {
                     .codex_session_tab_mut_by_id(tab_id)
                     .and_then(|tab| tab.pending_first_send.take())
                 {
-                    if first {
+                    let composer_id = if first {
                         let draft = self.new_chat_draft(
                             tab_id,
                             pending.draft.harness,
                             pending.draft.cwd.clone(),
                         );
-                        self.restore_chat_tab(tab_id, session_id, draft);
-                    }
-                    self.finish_first_send(session_id, *pending);
+                        self.restore_chat_tab(tab_id, session_id, draft)
+                    } else {
+                        session_id
+                    };
+                    self.finish_first_send(composer_id, *pending);
                 }
                 self.interactive_sessions.retain(|r| {
                     if r.empty_review {
@@ -1904,6 +1906,8 @@ impl TuiApp {
             }
             if let Some((_, dashboard)) = &mut self.chat_composer {
                 dashboard.record_prompt_history(pending.input.prompt);
+            } else {
+                self.composer.record_prompt_history(pending.input.prompt);
             }
             self.persist_tui_state();
             return;
@@ -3432,6 +3436,7 @@ fn spawn_codex_session_turn(
         {
             Ok(runtime) => runtime,
             Err(error) => {
+                drop(launch);
                 let _ = app_tx.send(codex_session_event_message(
                     identity,
                     CodexSessionEvent::Failed {
@@ -3441,24 +3446,14 @@ fn spawn_codex_session_turn(
                 return;
             }
         };
-        let result = runtime.block_on(run_codex_session_turn(launch, app_tx.clone()));
-        match result {
-            Ok(CodexSessionTurnOutcome::Finished) => {}
-            Ok(CodexSessionTurnOutcome::Stopped) => {
-                let _ = app_tx.send(codex_session_event_message(
-                    identity,
-                    CodexSessionEvent::Stopped,
-                ));
-            }
-            Err(error) => {
-                let _ = app_tx.send(codex_session_event_message(
-                    identity,
-                    CodexSessionEvent::Failed {
-                        error: format!("{error:#}"),
-                    },
-                ));
-            }
-        }
+        // Finish dropping the launch (including its Ask execution lock) before
+        // the UI can mark the tab idle and accept the next reply.
+        let event = runtime
+            .block_on(run_codex_session_turn(launch, app_tx.clone()))
+            .unwrap_or_else(|error| CodexSessionEvent::Failed {
+                error: format!("{error:#}"),
+            });
+        let _ = app_tx.send(codex_session_event_message(identity, event));
     });
 }
 
@@ -3471,12 +3466,6 @@ fn codex_session_event_message(
         turn_generation: identity.turn_generation,
         event,
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodexSessionTurnOutcome {
-    Finished,
-    Stopped,
 }
 
 async fn persist_ask_opened(
@@ -3504,15 +3493,11 @@ async fn persist_ask_opened(
 async fn run_codex_session_turn(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
-) -> Result<CodexSessionTurnOutcome> {
+) -> Result<CodexSessionEvent> {
     if let Some(target) = &launch.options.review
         && !target.prepare(&launch.cwd, &mut launch.options.prompt)?
     {
-        let _ = app_tx.send(codex_session_event_message(
-            launch.identity,
-            CodexSessionEvent::EmptyReview,
-        ));
-        return Ok(CodexSessionTurnOutcome::Finished);
+        return Ok(CodexSessionEvent::EmptyReview);
     }
     if let Some(key) = launch.ask {
         key.checkout(&launch.state_dir, &launch.cwd)?;
@@ -3577,7 +3562,7 @@ async fn run_codex_session_turn(
     );
     if cancellation_token.is_cancelled() {
         let _ = log_writer.flush();
-        return Ok(CodexSessionTurnOutcome::Stopped);
+        return Ok(CodexSessionEvent::Stopped);
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
     let mut approval = crate::harness_adapters::approval::Resolution::resolve(
@@ -3661,7 +3646,7 @@ async fn run_codex_session_turn(
         let mut params = codex_session_thread_start_params(&cwd, &options);
         if let Some(key) = ask {
             if cancellation_token.is_cancelled() {
-                return Ok(CodexSessionTurnOutcome::Stopped);
+                return Ok(CodexSessionEvent::Stopped);
             }
             notice = Some(key.saved_context(&state_dir, &mut options)?);
             usage_tracker = CodexUsageTracker::default();
@@ -3722,7 +3707,7 @@ async fn run_codex_session_turn(
         .context("Cannot save native thread")?;
     if cancellation_token.is_cancelled() {
         let _ = log_writer.flush();
-        return Ok(CodexSessionTurnOutcome::Stopped);
+        return Ok(CodexSessionEvent::Stopped);
     }
     // Once turn/start is sent the provider may already be processing it.
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
@@ -3739,7 +3724,7 @@ async fn run_codex_session_turn(
         steering::save_delivery(&app_tx, identity, id, Delivery::Dispatched).await?;
     }
     if dispatch_claimed.swap(true, Ordering::AcqRel) {
-        return Ok(CodexSessionTurnOutcome::Stopped);
+        return Ok(CodexSessionEvent::Stopped);
     }
     let turn = if options.compact {
         client
@@ -4124,7 +4109,7 @@ async fn wait_for_codex_session_turn(
     log_writer: &mut CodexSessionLogWriter,
     mut turn: CodexProviderTurn<'_>,
     usage_tracker: &mut CodexUsageTracker,
-) -> Result<CodexSessionTurnOutcome> {
+) -> Result<CodexSessionEvent> {
     loop {
         let batch = match read_codex_provider_turn(
             client,
@@ -4136,20 +4121,15 @@ async fn wait_for_codex_session_turn(
         )
         .await?
         {
-            CodexProviderEnd::Stopped => return Ok(CodexSessionTurnOutcome::Stopped),
+            CodexProviderEnd::Stopped => return Ok(CodexSessionEvent::Stopped),
             CodexProviderEnd::Complete(proposal) => {
-                let terminal_event = persist_codex_session_terminal_success(
+                return persist_codex_session_terminal_success(
                     &context,
                     log_writer,
                     usage_tracker.snapshot(),
                     usage_tracker.request_usage(),
                     proposal,
-                )?;
-                let _ = context.app_tx.send(codex_session_event_message(
-                    context.identity,
-                    terminal_event,
-                ));
-                return Ok(CodexSessionTurnOutcome::Finished);
+                );
             }
             CodexProviderEnd::Questions(batch) => *batch,
         };
@@ -4164,7 +4144,7 @@ async fn wait_for_codex_session_turn(
             let answer =
                 record_codex_input(&context, log_writer, usage_tracker, question, &text).await;
             if context.cancellation_token.is_cancelled() {
-                return Ok(CodexSessionTurnOutcome::Stopped);
+                return Ok(CodexSessionEvent::Stopped);
             }
             answers.push(json!({"question": text, "answer": answer?}));
         }
@@ -4185,7 +4165,7 @@ async fn wait_for_codex_session_turn(
         }
         effort::use_thread_model(&mut params, turn.model);
         if context.cancellation_token.is_cancelled() {
-            return Ok(CodexSessionTurnOutcome::Stopped);
+            return Ok(CodexSessionEvent::Stopped);
         }
         let _ = context.app_tx.send(codex_session_event_message(
             context.identity,

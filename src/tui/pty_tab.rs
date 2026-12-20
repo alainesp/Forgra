@@ -594,11 +594,16 @@ mod tests {
     #[test]
     fn unix_pty_killer_terminates_foreground_job_control_process_group() {
         let pair = native_pty_system().openpty(DEFAULT_PTY_SIZE).unwrap();
-        let mut command = CommandBuilder::new("sh");
+        // Noninteractive macOS sh can leave the job in the shell's own group
+        // even with -m. Request interactive job control without startup scripts.
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.env("ENV", "/dev/null");
         command.args([
+            "-i",
             "-m",
             "-c",
-            "sh -c 'trap \"\" HUP; echo FG_PID=$$; exec sleep 30'",
+            // Keep macOS sh from replacing itself with the last command.
+            "sh -c 'trap \"\" HUP; echo FG_PID=$$; exec sleep 30'; exit $?",
         ]);
         let mut child = pair.slave.spawn_command(command).unwrap();
         let shell_pid = child.process_id().expect("shell PID") as libc::pid_t;

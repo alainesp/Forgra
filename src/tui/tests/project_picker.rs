@@ -471,7 +471,9 @@ fn project_picker_distinguishes_loading_empty_warning_and_no_match_states() {
     assert!(popup_text.contains("No available projects"));
     assert!(!popup_text.contains(&workspace_name(&root)));
 
-    app.project_snapshot = vec![planet_walker_row(&root.join("Other"))];
+    // Keep the full path visible at 80 columns even with a long macOS TMPDIR.
+    let other = Utf8Path::new("/Users/test/Project Files/Other");
+    app.project_snapshot = vec![planet_walker_row(other)];
     app.project_picker.as_mut().unwrap().query = "does-not-match".to_owned();
     let text = render_to_text(&mut app, 80, 16);
     assert!(text.contains("No matching projects"));
@@ -488,7 +490,7 @@ fn project_picker_distinguishes_loading_empty_warning_and_no_match_states() {
             .contains("Project registry refresh failed: invalid json")
     );
     assert!(text.contains("Other"));
-    assert!(text.contains(&root.join("Other").to_string()));
+    assert!(text.contains(other.as_str()));
 }
 
 #[test]
@@ -791,6 +793,59 @@ fn duplicate_activations_are_blocked_while_pending_and_pending_target_is_shown()
     app.handle_tui_message_with_sender(message, &tx);
     assert!(app.project_picker.is_none());
     assert!(!app.status_message.as_deref().unwrap_or_default().is_empty());
+}
+
+#[test]
+fn mac_launch_permissions_are_visible_in_80_columns() {
+    let denial = |launch| {
+        #[cfg(windows)]
+        let mut command = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        command.args(["/d", "/c", "exit 7"]);
+        #[cfg(unix)]
+        let mut command = std::process::Command::new("/bin/sh");
+        #[cfg(unix)]
+        command.args(["-c", "exit 7"]);
+        run_mac_launch(command, launch, Duration::from_secs(5))
+            .unwrap_err()
+            .to_string()
+    };
+    let terminal = denial(MacLaunch::Terminal);
+    let finder = denial(MacLaunch::Finder);
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, _) = mpsc::unbounded_channel();
+    let failed = || {
+        TuiMessage::Project(TuiProjectMessage::LaunchFinished {
+            target: ProjectLaunchTarget {
+                name: "long project name ".repeat(5),
+                path: root.clone(),
+            },
+            result: Err(terminal.clone()),
+        })
+    };
+
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    app.open_project_picker(branch_picker_test_anchor(), &tx);
+    app.handle_tui_message(failed());
+    for _ in 0..2 {
+        let buffer = render_to_buffer(&mut app, 80, 16);
+        let text = buffer_area_text(&buffer, app.layout.project_picker_area.unwrap());
+        let line = text.lines().last().unwrap();
+        assert!(line.contains("Check Automation for Terminal"), "{line}");
+    }
+    press_key(&mut app, &tx, KeyCode::Esc);
+    app.handle_tui_message(failed());
+    let text = render_to_text(&mut app, 80, 16);
+    assert!(text.lines().last().unwrap().contains("Check Automation"));
+
+    app.handle_tui_message(TuiMessage::FolderOpened(Err(finder)));
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 80, 16);
+        let line = text.lines().last().unwrap();
+        assert!(line.contains("Check Files and Folders"), "{line}");
+        assert!(line.contains("Finder") && line.contains('7'), "{line}");
+    }
 }
 
 #[test]

@@ -2,6 +2,25 @@
 
 This page indexes the public command surface by purpose, side effects, and recovery behavior. `src/cli.rs` and the executable help are authoritative for routine arguments and flags; use `forgra --help` and `forgra <command> --help` for syntax.
 
+## Apple silicon on macOS 26
+
+Use a native terminal session. Check that `uname -m` prints `arm64`, `sw_vers -productVersion` starts with 26 and `rustc -Vv` reports `aarch64-apple-darwin`. Install Apple's Command Line Tools with `xcode-select --install` if Git or the linker is missing. Install native stable Rust with Cargo (Rust 1.92 minimum). Intel Macs, signed packages and a Homebrew formula are outside this release.
+
+From the Forgra source checkout, run these commands in zsh.
+
+```sh
+git --version
+cargo build --locked --release --bin forgra
+export PATH="$PWD/target/release:$PATH"
+forgra --help
+forgra workflow list --json
+forgra doctor --json
+```
+
+For future windows, add the absolute release directory and your harness executable directories to the PATH in your zsh startup files. Check `command -v forgra` and the equivalent for your harness in a fresh Terminal window. If Doctor reports a missing provider, check its installation and sign-in from that same shell. Set `SHELL=/bin/zsh` for Forgra if your inherited shell is wrong. Use a writable Git checkout and configure Git's user name and email before local delivery. See [first run](#first-run) before starting the TUI.
+
+Maintainers can run [macOS 26](../.github/workflows/macos.yml) from GitHub Actions with **Run workflow**. The job records the tested commit and native environment, runs both Clippy and test configurations with fake harnesses, then builds and smoke-tests the release binary. It needs no provider credentials. Record [desktop checks](tui.md#macos-desktop-checklist) separately.
+
 ## First run
 
 Install Git and Rust 1.92 or newer with Cargo. In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.

@@ -185,17 +185,23 @@ fn resolve_linux_file_manager_launch(
     bail!("opening folder {path}: xdg-open was not found on PATH")
 }
 
-#[cfg(not(test))]
+#[cfg(any(target_os = "macos", test))]
+fn finder_command(path: &Utf8Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.arg(path.as_std_path());
+    command
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn launch_file_manager(path: &Utf8Path) -> Result<()> {
+    run_mac_launch(finder_command(path), MacLaunch::Finder, MAC_LAUNCH_TIMEOUT)
+}
+
+#[cfg(not(any(test, target_os = "macos")))]
 pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = Command::new("explorer.exe");
-        command.arg(path.as_std_path());
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
         command.arg(path.as_std_path());
         command
     };
@@ -249,6 +255,17 @@ pub(in crate::tui) fn take_test_opened_artifacts_folder() -> Option<Utf8PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_opens_the_whole_folder_as_one_argument() {
+        let path = Utf8Path::new("/private/tmp/资料 $HOME/'quoted' folder");
+        let command = finder_command(path);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [path.as_std_path().as_os_str()]
+        );
+    }
 
     #[test]
     fn linux_file_manager_prefers_xdg_open_and_errors_clearly_when_missing() {

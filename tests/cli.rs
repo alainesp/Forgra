@@ -1319,7 +1319,6 @@ impl CliWorkspace {
     fn new() -> Self {
         let temp = tempdir().unwrap();
         let root = utf8_path_buf(temp.path().to_path_buf(), "test root").unwrap();
-        #[cfg(windows)]
         let root = forgra::artifacts::normalize_existing_dir(&root, "test root").unwrap();
         Self { _temp: temp, root }
     }
@@ -1736,6 +1735,17 @@ fn queue_item() -> QueueItem {
 #[cfg(unix)]
 #[test]
 fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
+    check_unix_tui_shutdown(libc::SIGTERM);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_tui_hangup_restores_terminal_and_removes_owner_file() {
+    check_unix_tui_shutdown(libc::SIGHUP);
+}
+
+#[cfg(unix)]
+fn check_unix_tui_shutdown(signal: libc::c_int) {
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1745,6 +1755,10 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
     let temp = tempdir().unwrap();
     let root = utf8_path_buf(temp.path().to_path_buf(), "temp root").unwrap();
     run_git_status_at(&root, ["init", "--initial-branch=main"]).unwrap();
+    // Start as a new user without probing installed provider CLIs or updating
+    // the developer's project registry.
+    let home = tempdir().unwrap();
+    std::os::unix::fs::symlink(which::which("git").unwrap(), home.path().join("git")).unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -1759,6 +1773,8 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
     command.cwd(root.as_str());
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("HOME", home.path());
+    command.env("PATH", home.path());
 
     let mut child = pair.slave.spawn_command(command).unwrap();
     let pid = child.process_id().expect("Unix PTY child PID") as libc::pid_t;
@@ -1771,12 +1787,21 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
     let reader_handle = std::thread::spawn(move || {
         let mut buf = [0_u8; 4096];
         let mut pending = Vec::new();
+        let mut skipped_setup = false;
         while let Ok(count) = reader.read(&mut buf) {
             if count == 0 {
                 break;
             }
             let chunk = &buf[..count];
-            reader_captured.lock().unwrap().extend_from_slice(chunk);
+            let mut bytes = reader_captured.lock().unwrap();
+            bytes.extend_from_slice(chunk);
+            if !skipped_setup && bytes.windows(10).any(|window| window == b"Onboarding") {
+                // The first-run overlay covers the Dashboard at this PTY size.
+                writer.write_all(b"\x1b").unwrap();
+                writer.flush().unwrap();
+                skipped_setup = true;
+            }
+            drop(bytes);
             pending.extend_from_slice(chunk);
             while let Some(pos) = pending.windows(4).position(|window| window == b"\x1b[6n") {
                 let _ = writer.write_all(b"\x1b[1;1R");
@@ -1817,7 +1842,7 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
 
     let exit_deadline = Instant::now() + Duration::from_secs(10);
     let exit_status = loop {
@@ -1826,7 +1851,7 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
         }
         assert!(
             Instant::now() < exit_deadline,
-            "TUI did not exit cleanly after SIGTERM"
+            "TUI did not exit cleanly after signal {signal}"
         );
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -1835,13 +1860,13 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
 
     assert!(
         exit_status.success(),
-        "expected clean exit after SIGTERM, got code={} signal={:?}",
+        "expected clean exit after signal {signal}, got code={} signal={:?}",
         exit_status.exit_code(),
         exit_status.signal()
     );
     assert!(
         !owner_path.exists(),
-        "expected .forgra/tui-owner.json to be removed on SIGTERM"
+        "expected .forgra/tui-owner.json to be removed on signal {signal}"
     );
 
     let crashes_dir = root.join(".forgra").join("crashes");
@@ -1852,7 +1877,7 @@ fn unix_tui_sigterm_restores_terminal_and_removes_owner_file() {
             .collect();
         assert!(
             crash_files.is_empty(),
-            "unexpected crash reports written after SIGTERM: {crash_files:?}"
+            "unexpected crash reports written after signal {signal}: {crash_files:?}"
         );
     }
 

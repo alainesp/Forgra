@@ -207,7 +207,7 @@ pub(in crate::tui) fn mac_terminal_plan(
         apple_script_string_escape(&shell_command)
     );
     MacTerminalPlan {
-        program: "osascript",
+        program: "/usr/bin/osascript",
         args: vec!["-e".to_owned(), script],
         shell_command,
     }
@@ -215,19 +215,65 @@ pub(in crate::tui) fn mac_terminal_plan(
 
 #[cfg(target_os = "macos")]
 fn spawn_macos_terminal(executable: &Path, project_dir: &Utf8Path) -> Result<()> {
-    use std::process::{Command, Stdio};
-
     let plan = mac_terminal_plan(executable, project_dir);
-    let mut command = Command::new(plan.program);
-    command
-        .args(&plan.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = command
-        .spawn()
-        .with_context(|| format!("asking macOS Terminal to open {} (osascript)", project_dir))?;
-    drop(child);
+    let mut command = std::process::Command::new(plan.program);
+    command.args(plan.args);
+    run_mac_launch(command, MacLaunch::Terminal, MAC_LAUNCH_TIMEOUT)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) const MAC_LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[cfg(any(
+    target_os = "macos",
+    all(test, any(unix, feature = "tui-harness-tests"))
+))]
+pub(super) enum MacLaunch {
+    Terminal,
+    Finder,
+}
+
+const TERMINAL_HELP: &str = "Check Automation for Terminal.";
+const FINDER_HELP: &str = "Check Files and Folders.";
+
+pub(super) fn is_mac_launch_error(message: &str) -> bool {
+    message.starts_with(TERMINAL_HELP) || message.starts_with(FINDER_HELP)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(test, any(unix, feature = "tui-harness-tests"))
+))]
+pub(super) fn run_mac_launch(
+    command: std::process::Command,
+    launch: MacLaunch,
+    timeout: Duration,
+) -> Result<()> {
+    use crate::bounded_process::{ProcessOptions, ProcessTermination, run_blocking_command};
+
+    let (label, help) = match launch {
+        MacLaunch::Terminal => ("Terminal (osascript)", TERMINAL_HELP),
+        MacLaunch::Finder => ("Finder (open)", FINDER_HELP),
+    };
+    let settings = "See System Settings > Privacy & Security.";
+    let output = run_blocking_command(
+        command,
+        label,
+        ProcessOptions {
+            deadline: Instant::now() + timeout,
+            timeout,
+            termination: ProcessTermination::ProcessTree,
+        },
+    )
+    .map_err(|error| anyhow!("{help} {error:#}. {settings}"))?;
+    if !output.status.success() {
+        let detail = crate::log_redaction::redact_secrets(&String::from_utf8_lossy(&output.stderr));
+        bail!(
+            "{help} {label} failed ({}). {settings} {}",
+            output.status,
+            detail.trim()
+        );
+    }
     Ok(())
 }
 
@@ -350,7 +396,7 @@ mod tests {
         let executable = Path::new("/Applications/Forgra App/forgra");
         let project = Utf8Path::new("/Users/me/Repo 'One' $HOME; echo x");
         let plan = mac_terminal_plan(executable, project);
-        assert_eq!(plan.program, "osascript");
+        assert_eq!(plan.program, "/usr/bin/osascript");
         assert_eq!(plan.args[0], "-e");
         assert_eq!(
             plan.shell_command,
@@ -373,6 +419,42 @@ mod tests {
         let script = &plan.args[1];
         assert!(script.contains("\\\"quoted\\\""));
         assert!(script.contains("\\\\backslash"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mac_launch_checks_success_denial_and_timeout_without_a_desktop() {
+        let shell = |script: &str| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        let timeout = Duration::from_secs(3);
+        for (launch, permission) in [
+            (MacLaunch::Terminal, "Automation"),
+            (MacLaunch::Finder, "Files and Folders"),
+        ] {
+            let error = run_mac_launch(shell("echo denied >&2; exit 7"), launch, timeout)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("denied") && error.contains(permission) && error.contains('7'),
+                "{error}"
+            );
+        }
+        run_mac_launch(shell("exit 0"), MacLaunch::Terminal, timeout).unwrap();
+        run_mac_launch(shell("exit 0"), MacLaunch::Finder, timeout).unwrap();
+        let error = run_mac_launch(
+            shell("sleep 30"),
+            MacLaunch::Terminal,
+            Duration::from_secs(1),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("timed out") && error.contains("Automation"),
+            "{error}"
+        );
     }
 
     #[test]

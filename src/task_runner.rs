@@ -13441,7 +13441,7 @@ mod tests {
             );
             assert!(event.item_id().unwrap().starts_with("test:"));
         }
-        for pair in events.chunks_exact(2) {
+        for pair in events.as_chunks::<2>().0 {
             assert_eq!(pair[0].item_id(), pair[1].item_id());
             assert_eq!(pair[1].body(), output);
         }
@@ -18260,7 +18260,11 @@ mod tests {
             assert!(step.warnings.is_empty());
             let audits = store.read_harness_invocations("plan").unwrap();
             assert_eq!(audits.len() as u64, revision * 3);
-            for (execution, triple) in metadata.step_executions.iter().zip(audits.chunks_exact(3)) {
+            for (execution, triple) in metadata
+                .step_executions
+                .iter()
+                .zip(audits.as_chunks::<3>().0)
+            {
                 assert_eq!(execution.transcripts.len(), 1);
                 assert_eq!(
                     execution.transcripts[0].request,

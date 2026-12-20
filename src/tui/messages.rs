@@ -50,6 +50,7 @@ pub(super) enum TuiMessage {
     Projection(TuiProjectionMessage),
     Backlog(TuiBacklogMessage),
     Project(TuiProjectMessage),
+    FolderOpened(Result<(), String>),
     GeneratedCommitMessage {
         id: Uuid,
         result: Result<GeneratedGitCommitPrefill, String>,
@@ -245,6 +246,7 @@ impl TuiMessage {
             | Self::Refresh(_)
             | Self::Projection(_)
             | Self::Project(_)
+            | Self::FolderOpened(_)
             | Self::GeneratedCommitMessage { .. }
             | Self::WorktreePruneFinished { .. }
             | Self::ExplanationTranscript
@@ -476,6 +478,7 @@ impl TuiApp {
             }
             TuiMessage::Backlog(message) => self.handle_backlog_message(message),
             TuiMessage::Project(message) => self.handle_project_message(message, app_tx),
+            TuiMessage::FolderOpened(result) => self.finish_folder_launch(result),
             TuiMessage::GeneratedCommitMessage { id, result } => {
                 // The loop still drains input for the spinner before the next draw.
                 if let Some(request) = &mut self.commit_generation

@@ -4115,6 +4115,70 @@ fn waiting_failed_tests_checkpoint_renders_structured_tests_dialog() {
 }
 
 #[test]
+fn automatic_tests_rework_limit_notice_survives_reopen_and_renders_without_io() {
+    let (_temp, root) = temp_root();
+    let run = waiting_tests_checkpoint_task(&root, "tests");
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    let notice = crate::task_tests::AUTOMATIC_TEST_REWORK_PAUSED_NOTICE;
+    let question_path = store.question_path("tests");
+    let mut question: serde_json::Value = read_json(&question_path).unwrap();
+    let base = question["question"].as_str().unwrap().to_owned();
+    question["question"] = json!(format!(
+        "{base}\n\n{notice}\n\nDelivery will rerun `cargo test`."
+    ));
+    write_json(&question_path, &question).unwrap();
+
+    let mut dimensions = None;
+    for _ in 0..2 {
+        let (mut app, _tx, _logs) = test_app_with_channels(root.clone());
+        app.max_active_tasks = 0;
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 34);
+            assert_structured_tests_checkpoint(&text, "Tests");
+            assert!(text.contains(notice), "{text}");
+            let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+            assert!(popup.width > 39, "{popup:?}");
+            assert!(popup.height > 10, "{popup:?}");
+            match dimensions {
+                Some(expected) => assert_eq!((popup.width, popup.height), expected),
+                None => dimensions = Some((popup.width, popup.height)),
+            }
+            for button in [
+                ApprovalButton::Continue,
+                ApprovalButton::Retry,
+                ApprovalButton::Block,
+            ] {
+                let area = approval_button_hit(&app, button).area;
+                assert!(area.width > 0);
+                assert_eq!(area.intersection(popup), area);
+            }
+        }
+    }
+
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 120, 34);
+    assert!(text.contains(notice), "{text}");
+    let continue_hit = approval_button_hit(&app, ApprovalButton::Continue);
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            continue_hit.area.x,
+            continue_hit.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(metadata.status, TaskStatus::Queued);
+    assert!(!store.question_path("tests").exists());
+}
+
+#[test]
 fn restored_blocked_tests_checkpoint_without_question_payload_matches_waiting_dialog() {
     let (_temp, root) = temp_root();
     let run = reworkable_tests_blocked_task(&root);

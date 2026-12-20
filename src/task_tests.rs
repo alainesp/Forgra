@@ -311,11 +311,7 @@ pub(crate) fn prepare_task_test_rework(
             let Some(prepared) = test_rework_candidate(graph, tests_step)? else {
                 return Ok(TaskTestReworkOutcome::NotApplicable);
             };
-            if !automatic_test_rework_budget_available(
-                store,
-                &prepared.tests_step,
-                &prepared.implement_step,
-            )? {
+            if !automatic_test_rework_budget_available(store)? {
                 return Ok(TaskTestReworkOutcome::AutomaticBudgetExhausted(prepared));
             }
             apply_test_rework(store, metadata, graph, &prepared, true, None, None)?;
@@ -607,38 +603,18 @@ pub(crate) fn tests_rework_feedback(rework: &crate::artifacts::TestRework) -> Re
 
 const MAX_AUTOMATIC_TEST_REWORKS_PER_TASK: usize = 3;
 
-fn automatic_test_rework_budget_available(
-    store: &ArtifactStore,
-    tests_step: &str,
-    implement_step: &str,
-) -> Result<bool> {
+pub(crate) const AUTOMATIC_TEST_REWORK_PAUSED_NOTICE: &str =
+    "Auto paused after 3 automatic Tests reworks for this task.";
+
+pub(crate) fn tests_checkpoint_notice(question: &str) -> Option<&'static str> {
+    question
+        .contains(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE)
+        .then_some(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE)
+}
+
+fn automatic_test_rework_budget_available(store: &ArtifactStore) -> Result<bool> {
     let auto_test_reworks = store.automatic_test_reworks_with_sequence()?;
-    if auto_test_reworks.len() >= MAX_AUTOMATIC_TEST_REWORKS_PER_TASK {
-        return Ok(false);
-    }
-    let mut step_reworks = auto_test_reworks
-        .into_iter()
-        .filter(|(_, rework)| rework.tests_step == tests_step);
-    let latest_review = store
-        .review_reworks_with_sequence_for_step(implement_step)?
-        .into_iter()
-        .max_by(|(left_seq, left), (right_seq, right)| {
-            left_seq
-                .cmp(right_seq)
-                .then_with(|| left.requested_at.cmp(&right.requested_at))
-                .then_with(|| left.index.cmp(&right.index))
-        });
-    let Some((latest_review_seq, latest_review)) = latest_review else {
-        return Ok(step_reworks.next().is_none());
-    };
-    let automatic_in_current_cycle = step_reworks.any(|(test_seq, rework)| {
-        let after_by_sequence = matches!(
-            (test_seq, latest_review_seq),
-            (Some(c_seq), Some(r_seq)) if c_seq > r_seq
-        );
-        after_by_sequence || rework.requested_at > latest_review.requested_at
-    });
-    Ok(!automatic_in_current_cycle)
+    Ok(auto_test_reworks.len() < MAX_AUTOMATIC_TEST_REWORKS_PER_TASK)
 }
 
 pub(crate) fn failed_tests_delivery_queue_warning(

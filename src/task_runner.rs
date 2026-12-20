@@ -81,9 +81,10 @@ use crate::task_dependencies::{
 };
 use crate::task_options::{restore_task_options, review_minimum};
 use crate::task_tests::{
-    DEFAULT_TEST_TIMEOUT, TaskTestReworkOutcome, TaskTestReworkRequest, TestCommandProgress,
-    TestRunOptions, classify_failed_test, failed_tests_delivery_queue_warning,
-    prepare_task_test_rework, run_test_commands, validate_delivery_rework,
+    AUTOMATIC_TEST_REWORK_PAUSED_NOTICE, DEFAULT_TEST_TIMEOUT, TaskTestReworkOutcome,
+    TaskTestReworkRequest, TestCommandProgress, TestRunOptions, classify_failed_test,
+    failed_tests_delivery_queue_warning, prepare_task_test_rework, run_test_commands,
+    validate_delivery_rework,
 };
 use crate::task_titles::{first_compact_title, plan_title_from_markdown};
 use crate::user_questions::{
@@ -7795,6 +7796,7 @@ fn handle_failed_tests_step(
                     graph,
                     &step.id,
                     "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or stop the task.",
+                    Some(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE),
                 );
                 reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
                 return queue_checkpoint(
@@ -7828,7 +7830,8 @@ fn handle_failed_tests_step(
     } else {
         "Workflow tests failed. Continue to accept the failed tests artifact, retry tests, or stop the task."
     };
-    let prompt = failed_tests_checkpoint_prompt(store, metadata, graph, &step.id, base_prompt);
+    let prompt =
+        failed_tests_checkpoint_prompt(store, metadata, graph, &step.id, base_prompt, None);
     reset_descendant_steps_after_checkpoint(store, metadata, graph, &step.id)?;
     queue_checkpoint(
         store,
@@ -7845,11 +7848,16 @@ fn failed_tests_checkpoint_prompt(
     graph: &WorkflowGraph,
     tests_step: &str,
     base_prompt: &str,
+    notice: Option<&str>,
 ) -> String {
-    match failed_tests_delivery_queue_warning(store, metadata, graph, tests_step) {
-        Some(warning) => format!("{base_prompt} {warning}"),
-        None => base_prompt.to_owned(),
+    let mut paragraphs = vec![base_prompt.to_owned()];
+    if let Some(notice) = notice.map(str::trim).filter(|notice| !notice.is_empty()) {
+        paragraphs.push(notice.to_owned());
     }
+    if let Some(warning) = failed_tests_delivery_queue_warning(store, metadata, graph, tests_step) {
+        paragraphs.push(warning);
+    }
+    paragraphs.join("\n\n")
 }
 
 fn handle_post_conflict_failed_tests(
@@ -20466,50 +20474,105 @@ exit 1
         write_test_script(target, "flaky-check", &windows_body, &unix_body)
     }
 
-    fn twice_failing_test_command(target: &Utf8Path) -> Vec<String> {
-        let first_marker = target.join(".forgra").join("twice-failing-check-first");
-        let second_marker = target.join(".forgra").join("twice-failing-check-second");
-        fs::create_dir_all(first_marker.parent().unwrap()).unwrap();
-        let windows_first = first_marker.as_str().replace('"', "\"\"");
-        let windows_second = second_marker.as_str().replace('"', "\"\"");
-        let unix_first = first_marker.as_str().replace('\'', "'\\''");
-        let unix_second = second_marker.as_str().replace('\'', "'\\''");
+    fn failing_test_command_until_pass(
+        target: &Utf8Path,
+        name: &str,
+        failures_before_success: usize,
+    ) -> Vec<String> {
+        let markers = (0..failures_before_success)
+            .map(|index| {
+                target
+                    .join(".forgra")
+                    .join(format!("{name}-failure-{index}"))
+            })
+            .collect::<Vec<_>>();
+        for marker in &markers {
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        }
+        let mut windows_body = String::from("@echo off\r\n");
+        for marker in &markers {
+            let marker = marker.as_str().replace('"', "\"\"");
+            windows_body.push_str(&format!(
+                "if not exist \"{marker}\" (\r\n  echo state>\"{marker}\"\r\n  echo persistent failed stdout\r\n  echo persistent failed stderr 1>&2\r\n  exit /b 1\r\n)\r\n"
+            ));
+        }
+        windows_body.push_str("echo ok after manual retry\r\nexit /b 0\r\n");
+        let mut unix_body = String::new();
+        for marker in &markers {
+            let marker = marker.as_str().replace('\'', "'\\''");
+            unix_body.push_str(&format!(
+                "if [ ! -f '{marker}' ]; then\n  echo state > '{marker}'\n  echo \"persistent failed stdout\"\n  echo \"persistent failed stderr\" >&2\n  exit 1\nfi\n"
+            ));
+        }
+        unix_body.push_str("echo \"ok after manual retry\"\nexit 0\n");
+        write_test_script(target, name, &windows_body, &unix_body)
+    }
+
+    fn consecutive_failure_test_command(target: &Utf8Path) -> Vec<String> {
+        let clippy_marker = target.join(".forgra").join("clippy-rework-check");
+        let fmt_marker = target.join(".forgra").join("formatting-rework-check");
+        fs::create_dir_all(clippy_marker.parent().unwrap()).unwrap();
+        let windows_clippy = clippy_marker.as_str().replace('"', "\"\"");
+        let windows_fmt = fmt_marker.as_str().replace('"', "\"\"");
+        let unix_clippy = clippy_marker.as_str().replace('\'', "'\\''");
+        let unix_fmt = fmt_marker.as_str().replace('\'', "'\\''");
         let windows_body = format!(
             r#"@echo off
-if not exist "{windows_first}" (
-  echo state>"{windows_first}"
-  echo persistent failed stdout
-  echo persistent failed stderr 1>&2
+if not exist "{windows_clippy}" (
+  echo state>"{windows_clippy}"
+  echo clippy failed stdout
+  echo clippy failed stderr 1>&2
   exit /b 1
 )
-if not exist "{windows_second}" (
-  echo state>"{windows_second}"
-  echo persistent failed stdout
-  echo persistent failed stderr 1>&2
+if not exist "{windows_fmt}" (
+  echo state>"{windows_fmt}"
+  echo formatting failed stdout
+  echo formatting failed stderr 1>&2
   exit /b 1
 )
-echo ok after manual retry
+echo all checks passed
 exit /b 0
 "#
         );
         let unix_body = format!(
-            r#"if [ ! -f '{unix_first}' ]; then
-  echo state > '{unix_first}'
-  echo "persistent failed stdout"
-  echo "persistent failed stderr" >&2
+            r#"if [ ! -f '{unix_clippy}' ]; then
+  echo state > '{unix_clippy}'
+  echo "clippy failed stdout"
+  echo "clippy failed stderr" >&2
   exit 1
 fi
-if [ ! -f '{unix_second}' ]; then
-  echo state > '{unix_second}'
-  echo "persistent failed stdout"
-  echo "persistent failed stderr" >&2
+if [ ! -f '{unix_fmt}' ]; then
+  echo state > '{unix_fmt}'
+  echo "formatting failed stdout"
+  echo "formatting failed stderr" >&2
   exit 1
 fi
-echo "ok after manual retry"
+echo "all checks passed"
 exit 0
 "#
         );
-        write_test_script(target, "twice-failing-check", &windows_body, &unix_body)
+        write_test_script(
+            target,
+            "consecutive-rework-check",
+            &windows_body,
+            &unix_body,
+        )
+    }
+
+    fn always_failing_test_command(target: &Utf8Path) -> Vec<String> {
+        write_test_script(
+            target,
+            "always-failing-rework-check",
+            r#"@echo off
+echo always failed stdout
+echo always failed stderr 1>&2
+exit /b 1
+"#,
+            r#"echo "always failed stdout"
+echo "always failed stderr" >&2
+exit 1
+"#,
+        )
     }
 
     fn passing_test_command(target: &Utf8Path) -> Vec<String> {
@@ -28570,6 +28633,202 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
+    async fn failed_tests_automatically_rework_twice_then_pass_without_confirmation() {
+        let (_temp, target) = temp_git_repo();
+        let implementation = |text: &str| {
+            FakeAction::json_with_effects(
+                json!({
+                    "changed_files": [],
+                    "summary": "implementation complete",
+                    "validation_summary": "not run"
+                }),
+                [FakeEffect::write_file("README.md".into(), text.into())],
+            )
+        };
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::json(plan_value("## Plan\n- one"))],
+            ),
+            (
+                "implement".into(),
+                vec![
+                    implementation("initial implementation\n"),
+                    implementation("clippy fixed\n"),
+                    implementation("formatting fixed\n"),
+                ],
+            ),
+            (
+                "review".into(),
+                vec![FakeAction::json(json!({"blockers": []}))],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value(
+                    "Fix clippy and formatting",
+                ))],
+            ),
+        ]));
+        let runner = fake_runner(
+            Box::new(ReviewApprovalWorkflow {
+                review_automation: StepAutomationMode::Automatic,
+            }),
+            fake.clone(),
+        );
+
+        let completed = runner
+            .start_controlled_with_options(
+                "review_approval",
+                WorkflowInput {
+                    user_prompt: "test".into(),
+                    target: target.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+                TaskControl::default(),
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![consecutive_failure_test_command(&target)],
+                )]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            fake.calls(),
+            [
+                "plan",
+                "implement",
+                "implement",
+                "implement",
+                "review",
+                "git"
+            ]
+        );
+        let store = ArtifactStore::open(&target, completed.task_id).unwrap();
+        let reworks = store.test_reworks_for_step("tests").unwrap();
+        assert_eq!(reworks.len(), 2);
+        assert!(reworks.iter().all(|rework| rework.automatic));
+        assert!(
+            reworks[0].tests["commands"][0]["stdout"]
+                .as_str()
+                .is_some_and(|stdout| stdout.contains("clippy failed stdout"))
+        );
+        assert!(
+            reworks[1].tests["commands"][0]["stdout"]
+                .as_str()
+                .is_some_and(|stdout| stdout.contains("formatting failed stdout"))
+        );
+        assert!(!store.question_path("tests").exists());
+        assert_eq!(store.read_artifact("tests").unwrap()["passed"], true);
+        let requests = fake.requests();
+        assert!(requests[2].prompt.contains("clippy failed stderr"));
+        assert!(requests[3].prompt.contains("formatting failed stderr"));
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn failed_tests_automatic_rework_allows_three_then_opens_one_checkpoint() {
+        let (_temp, target) = temp_git_repo();
+        let implementation = |text: &str| {
+            FakeAction::json_with_effects(
+                json!({
+                    "changed_files": [],
+                    "summary": "implementation complete",
+                    "validation_summary": "not run"
+                }),
+                [FakeEffect::write_file("README.md".into(), text.into())],
+            )
+        };
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::json(plan_value("## Plan\n- one"))],
+            ),
+            (
+                "implement".into(),
+                vec![
+                    implementation("implementation 1\n"),
+                    implementation("implementation 2\n"),
+                    implementation("implementation 3\n"),
+                    implementation("implementation 4\n"),
+                ],
+            ),
+        ]));
+        let runner = fake_runner(
+            Box::new(ReviewApprovalWorkflow {
+                review_automation: StepAutomationMode::Automatic,
+            }),
+            fake.clone(),
+        );
+
+        let waiting = runner
+            .start_controlled_with_options(
+                "review_approval",
+                WorkflowInput {
+                    user_prompt: "test".into(),
+                    target: target.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+                TaskControl::default(),
+                TaskOptions::with_run_test_commands([(
+                    "tests".to_owned(),
+                    vec![always_failing_test_command(&target)],
+                )]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(waiting.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "implement", "implement", "implement", "implement"]
+        );
+        let store = ArtifactStore::open(&target, waiting.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(metadata.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            metadata.step("tests").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        let reworks = store.test_reworks_for_step("tests").unwrap();
+        assert_eq!(reworks.len(), 3);
+        assert!(reworks.iter().all(|rework| rework.automatic));
+        let question: QueuedUserQuestion = read_json(store.question_path("tests")).unwrap();
+        assert!(matches!(
+            question.presentation,
+            UserQuestionPresentation::Checkpoint { ref step } if step == "tests"
+        ));
+        assert!(
+            question
+                .question
+                .split("\n\n")
+                .any(|paragraph| paragraph == AUTOMATIC_TEST_REWORK_PAUSED_NOTICE),
+            "{}",
+            question.question
+        );
+        let question_files = metadata
+            .step_executions
+            .iter()
+            .filter(|execution| execution.step_id == "tests")
+            .map(|execution| {
+                fs::read_dir(store.root().join(&execution.execution_dir))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("question-"))
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(question_files, 1);
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
     async fn workflow_implement_retry_context_preserves_tests_rework_feedback() {
         let (_temp, target) = temp_git_repo();
         const PLAN: &str = "# Approved plan for 70458735\nPreserve the literal Implementation retry context: heading.";
@@ -28697,7 +28956,7 @@ exit 1
     }
 
     #[test]
-    fn automatic_test_rework_budget_allows_only_one_automatic_rework() {
+    fn automatic_test_rework_budget_allows_three_per_task_and_ignores_manual() {
         let (_temp, target) = temp_utf8_dir();
         let mut metadata =
             TaskMetadata::new("test_budget", target.clone(), None, TaskKind::Workflow, 1);
@@ -28741,18 +29000,23 @@ exit 1
         store
             .append_test_rework("tests", "implement", "manual", false)
             .unwrap();
-        assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "tests",
-                },
-            )
-            .unwrap(),
-            TaskTestReworkOutcome::Applied(_)
-        ));
+        for _ in 0..3 {
+            assert!(matches!(
+                prepare_task_test_rework(
+                    &store,
+                    &mut metadata,
+                    &graph,
+                    TaskTestReworkRequest::AutomaticFailure {
+                        tests_step: "tests",
+                    },
+                )
+                .unwrap(),
+                TaskTestReworkOutcome::Applied(_)
+            ));
+            store
+                .append_test_rework("tests", "implement", "manual", false)
+                .unwrap();
+        }
         assert!(matches!(
             prepare_task_test_rework(
                 &store,
@@ -28765,10 +29029,19 @@ exit 1
             .unwrap(),
             TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
         ));
+        assert_eq!(
+            store
+                .test_reworks_for_step("tests")
+                .unwrap()
+                .into_iter()
+                .filter(|rework| rework.automatic)
+                .count(),
+            3
+        );
     }
 
     #[test]
-    fn automatic_test_rework_budget_resets_after_review_rework_with_task_cap() {
+    fn automatic_test_rework_budget_is_task_wide_across_reviews_restarts_and_tests_steps() {
         let (_temp, target) = temp_utf8_dir();
         let mut metadata = TaskMetadata::new(
             "test_budget_cycle",
@@ -28812,6 +29085,7 @@ exit 1
             .map(StepTaskMetadata::pending)
             .collect();
         metadata.set_test_graph(graph.clone());
+        let task_id = metadata.id;
         let store = ArtifactStore::create(&target, &metadata).unwrap();
         let start_step_attempt =
             |store: &ArtifactStore, metadata: &mut TaskMetadata, step_id: &str| {
@@ -28825,26 +29099,27 @@ exit 1
                     .write_runtime_metadata_preserving_user_fields(metadata)
                     .unwrap();
             };
-        let write_failed_tests = |store: &ArtifactStore, metadata: &mut TaskMetadata| {
-            start_step_attempt(store, metadata, "tests");
-            store
-                .write_artifact(
-                    "tests",
-                    &json!({
-                        "passed": false,
-                        "summary": "tests failed",
-                        "commands": [{
-                            "command": ["cargo", "fmt", "--check"],
-                            "status_code": 1,
-                            "success": false,
-                            "stdout": "diff",
-                            "stderr": ""
-                        }]
-                    }),
-                    &json!({"type": "object"}),
-                )
-                .unwrap();
-        };
+        let write_failed_tests =
+            |store: &ArtifactStore, metadata: &mut TaskMetadata, tests_step: &str| {
+                start_step_attempt(store, metadata, tests_step);
+                store
+                    .write_artifact(
+                        tests_step,
+                        &json!({
+                            "passed": false,
+                            "summary": "tests failed",
+                            "commands": [{
+                                "command": ["cargo", "fmt", "--check"],
+                                "status_code": 1,
+                                "success": false,
+                                "stdout": "diff",
+                                "stderr": ""
+                            }]
+                        }),
+                        &json!({"type": "object"}),
+                    )
+                    .unwrap();
+            };
         let record_review_rework =
             |store: &ArtifactStore, metadata: &mut TaskMetadata, feedback: &str| {
                 start_step_attempt(store, metadata, "review");
@@ -28856,98 +29131,65 @@ exit 1
                     )
                     .unwrap();
                 store
-                    .append_review_rework("review", "implement", feedback)
+                    .append_review_rework_with_automatic("review", "implement", feedback, true)
                     .unwrap();
             };
+        let apply_automatic =
+            |store: &ArtifactStore, metadata: &mut TaskMetadata, tests_step: &str| {
+                prepare_task_test_rework(
+                    store,
+                    metadata,
+                    &graph,
+                    TaskTestReworkRequest::AutomaticFailure { tests_step },
+                )
+                .unwrap()
+            };
 
-        // Cycle 1: 1 automatic test rework allowed, second exhausted.
-        write_failed_tests(&store, &mut metadata);
+        write_failed_tests(&store, &mut metadata, "tests");
         assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "tests",
-                },
-            )
-            .unwrap(),
+            apply_automatic(&store, &mut metadata, "tests"),
             TaskTestReworkOutcome::Applied(_)
         ));
-        write_failed_tests(&store, &mut metadata);
-        assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "tests",
-                },
-            )
-            .unwrap(),
-            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
-        ));
 
-        // Review rework #1 resets the per-cycle automatic test-rework budget.
+        // Review reworks and manual test reworks neither reset nor consume the allowance.
         record_review_rework(&store, &mut metadata, "fix");
-        write_failed_tests(&store, &mut metadata);
+        store
+            .append_test_rework("tests", "implement", "manual", false)
+            .unwrap();
+        write_failed_tests(&store, &mut metadata, "tests");
         assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "tests",
-                },
-            )
-            .unwrap(),
+            apply_automatic(&store, &mut metadata, "tests"),
             TaskTestReworkOutcome::Applied(_)
         ));
-        write_failed_tests(&store, &mut metadata);
+
+        // Reopening from disk simulates a restart; the durable history still counts both reworks.
+        let store = ArtifactStore::open(&target, task_id).unwrap();
+        let mut metadata = store.read_metadata().unwrap();
+        write_failed_tests(&store, &mut metadata, "second_tests");
         assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "tests",
-                },
-            )
-            .unwrap(),
-            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
+            apply_automatic(&store, &mut metadata, "second_tests"),
+            TaskTestReworkOutcome::Applied(_)
         ));
 
-        // Review rework #2 grants the 3rd (final) automatic test rework.
+        // A third review rework and another manual retry cannot replenish or extend the task cap.
         record_review_rework(&store, &mut metadata, "fix 2");
-        write_failed_tests(&store, &mut metadata);
+        store
+            .append_test_rework("second_tests", "implement", "manual", false)
+            .unwrap();
+        write_failed_tests(&store, &mut metadata, "tests");
         assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "tests",
-                },
-            )
-            .unwrap(),
-            TaskTestReworkOutcome::Applied(_)
-        ));
-
-        // Review rework #3 hits the task-wide cap (3 automatic test reworks total).
-        record_review_rework(&store, &mut metadata, "fix 3");
-        write_failed_tests(&store, &mut metadata);
-        assert!(matches!(
-            prepare_task_test_rework(
-                &store,
-                &mut metadata,
-                &graph,
-                TaskTestReworkRequest::AutomaticFailure {
-                    tests_step: "second_tests",
-                },
-            )
-            .unwrap(),
+            apply_automatic(&store, &mut metadata, "tests"),
             TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
         ));
+        write_failed_tests(&store, &mut metadata, "second_tests");
+        assert!(matches!(
+            apply_automatic(&store, &mut metadata, "second_tests"),
+            TaskTestReworkOutcome::AutomaticBudgetExhausted(_)
+        ));
+        assert_eq!(
+            store.automatic_test_reworks_with_sequence().unwrap().len(),
+            3
+        );
     }
 
     #[test]
@@ -29020,6 +29262,30 @@ exit 1
         assert!(
             warning.contains("If a test command fails again"),
             "{warning}"
+        );
+        let prompt = failed_tests_checkpoint_prompt(
+            &store,
+            &metadata,
+            &graph,
+            "tests",
+            "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or stop the task.",
+            Some(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE),
+        );
+        assert_eq!(
+            prompt.split("\n\n").collect::<Vec<_>>(),
+            [
+                "Workflow tests failed. Continue to accept the failed tests artifact, retry/rework, or stop the task.",
+                AUTOMATIC_TEST_REWORK_PAUSED_NOTICE,
+                warning.as_str()
+            ]
+        );
+        assert_eq!(
+            crate::task_tests::tests_checkpoint_notice(&prompt),
+            Some(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE)
+        );
+        assert_eq!(
+            crate::task_tests::tests_checkpoint_notice("Workflow tests failed."),
+            None
         );
 
         let secret_command = ["verify", "--api-key", "fixture-a"]
@@ -29254,7 +29520,18 @@ exit 1
                         }),
                         [FakeEffect::write_file(
                             "README.md".into(),
-                            "manual tests fix\n".into(),
+                            "second automatic rework\n".into(),
+                        )],
+                    ),
+                    FakeAction::json_with_effects(
+                        json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }),
+                        [FakeEffect::write_file(
+                            "README.md".into(),
+                            "third automatic rework\n".into(),
                         )],
                     ),
                 ],
@@ -29288,7 +29565,11 @@ exit 1
                 TaskControl::default(),
                 TaskOptions::with_run_test_commands([(
                     "tests".to_owned(),
-                    vec![twice_failing_test_command(&target)],
+                    vec![failing_test_command_until_pass(
+                        &target,
+                        "budget-exhausting-check",
+                        4,
+                    )],
                 )]),
             )
             .await
@@ -29301,14 +29582,23 @@ exit 1
         let still_waiting = runner.resume(&target, waiting.task_id).await.unwrap();
 
         assert_eq!(still_waiting.status, TaskStatus::WaitingForUser);
-        assert_eq!(fake.calls(), ["plan", "implement", "implement"]);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "implement", "implement", "implement", "implement"]
+        );
         let store = ArtifactStore::open(&target, still_waiting.task_id).unwrap();
         let reworks = store.test_reworks_for_step("tests").unwrap();
-        assert_eq!(reworks.len(), 1);
-        assert!(reworks[0].automatic);
+        assert_eq!(reworks.len(), 3);
+        assert!(reworks.iter().all(|rework| rework.automatic));
         assert_eq!(
             store.read_metadata().unwrap().step("tests").unwrap().status,
             StepStatus::WaitingForUser
+        );
+        let question: QueuedUserQuestion = read_json(store.question_path("tests")).unwrap();
+        assert!(
+            question
+                .question
+                .contains(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE)
         );
     }
 
@@ -29354,6 +29644,28 @@ exit 1
                         }),
                         [FakeEffect::write_file(
                             "README.md".into(),
+                            "second automatic rework\n".into(),
+                        )],
+                    ),
+                    FakeAction::json_with_effects(
+                        json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }),
+                        [FakeEffect::write_file(
+                            "README.md".into(),
+                            "third automatic rework\n".into(),
+                        )],
+                    ),
+                    FakeAction::json_with_effects(
+                        json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }),
+                        [FakeEffect::write_file(
+                            "README.md".into(),
                             "retry tests fix\n".into(),
                         )],
                     ),
@@ -29388,7 +29700,11 @@ exit 1
                 TaskControl::default(),
                 TaskOptions::with_run_test_commands([(
                     "tests".to_owned(),
-                    vec![twice_failing_test_command(&target)],
+                    vec![failing_test_command_until_pass(
+                        &target,
+                        "budget-exhausting-check",
+                        4,
+                    )],
                 )]),
             )
             .await
@@ -29406,17 +29722,22 @@ exit 1
                 "implement",
                 "implement",
                 "implement",
+                "implement",
+                "implement",
                 "review",
                 "git"
             ]
         );
         let store = ArtifactStore::open(&target, completed.task_id).unwrap();
         let reworks = store.test_reworks_for_step("tests").unwrap();
-        assert_eq!(reworks.len(), 2);
+        assert_eq!(reworks.len(), 4);
         assert!(reworks[0].automatic);
-        assert!(!reworks[1].automatic);
+        assert!(reworks[1].automatic);
+        assert!(reworks[2].automatic);
+        assert!(!reworks[3].automatic);
+        assert_eq!(reworks[3].feedback, "retry failed tests");
         assert!(
-            reworks[1].tests["commands"][0]["stdout"]
+            reworks[3].tests["commands"][0]["stdout"]
                 .as_str()
                 .is_some_and(|stdout| stdout.contains("persistent failed stdout"))
         );
@@ -32750,6 +33071,28 @@ exit 1
                             "post-conflict test rework\n".into(),
                         )],
                     ),
+                    FakeAction::json_with_effects(
+                        json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }),
+                        [FakeEffect::write_file(
+                            "README.md".into(),
+                            "post-conflict test rework 2\n".into(),
+                        )],
+                    ),
+                    FakeAction::json_with_effects(
+                        json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }),
+                        [FakeEffect::write_file(
+                            "README.md".into(),
+                            "post-conflict test rework 3\n".into(),
+                        )],
+                    ),
                 ],
             ),
             (
@@ -32817,6 +33160,8 @@ exit 1
                 "implement",
                 "review",
                 "git_conflict_resolution",
+                "implement",
+                "implement",
                 "implement"
             ]
         );
@@ -32839,9 +33184,14 @@ exit 1
             question.presentation,
             UserQuestionPresentation::Checkpoint { step } if step == "tests"
         ));
+        assert!(
+            question
+                .question
+                .contains(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE)
+        );
         let reworks = store.test_reworks_for_step("tests").unwrap();
-        assert_eq!(reworks.len(), 1);
-        assert!(reworks[0].automatic);
+        assert_eq!(reworks.len(), 3);
+        assert!(reworks.iter().all(|rework| rework.automatic));
         assert!(
             reworks[0].tests["commands"][0]["stdout"]
                 .as_str()
@@ -32892,6 +33242,26 @@ exit 1
                         assert!(request.prompt.contains("## Rework feedback"));
                         assert!(request.prompt.contains("second run failed"));
                         fs::write(request.cwd.join("README.md"), "post-conflict check fix\n")?;
+                        scripted_json_response(json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }))
+                    }),
+                    scripted_action(|request| {
+                        assert!(request.prompt.contains("## Rework feedback"));
+                        assert!(request.prompt.contains("second run failed"));
+                        fs::write(request.cwd.join("README.md"), "post-conflict check fix 2\n")?;
+                        scripted_json_response(json!({
+                            "changed_files": [],
+                            "summary": "implementation complete",
+                            "validation_summary": "not run"
+                        }))
+                    }),
+                    scripted_action(|request| {
+                        assert!(request.prompt.contains("## Rework feedback"));
+                        assert!(request.prompt.contains("second run failed"));
+                        fs::write(request.cwd.join("README.md"), "post-conflict check fix 3\n")?;
                         scripted_json_response(json!({
                             "changed_files": [],
                             "summary": "implementation complete",
@@ -32970,6 +33340,8 @@ exit 1
                 "implement",
                 "review",
                 "git_conflict_resolution",
+                "implement",
+                "implement",
                 "implement"
             ]
         );
@@ -32980,9 +33352,15 @@ exit 1
             StepStatus::WaitingForUser
         );
         assert_eq!(metadata.step("git").unwrap().status, StepStatus::Pending);
+        let question: QueuedUserQuestion = read_json(store.question_path("tests")).unwrap();
+        assert!(
+            question
+                .question
+                .contains(AUTOMATIC_TEST_REWORK_PAUSED_NOTICE)
+        );
         let reworks = store.test_reworks_for_step("tests").unwrap();
-        assert_eq!(reworks.len(), 1);
-        assert!(reworks[0].automatic);
+        assert_eq!(reworks.len(), 3);
+        assert!(reworks.iter().all(|rework| rework.automatic));
         let post_conflict_tests: Value =
             read_latest_auxiliary_json(&store, "git", "post_conflict_tests.json");
         assert_eq!(post_conflict_tests["passed"], false);
@@ -33000,12 +33378,14 @@ exit 1
                 "implement",
                 "review",
                 "git_conflict_resolution",
+                "implement",
+                "implement",
                 "implement"
             ]
         );
         let reworks = store.test_reworks_for_step("tests").unwrap();
-        assert_eq!(reworks.len(), 1);
-        assert!(reworks[0].automatic);
+        assert_eq!(reworks.len(), 3);
+        assert!(reworks.iter().all(|rework| rework.automatic));
         assert_eq!(post_conflict_tests["passed"], false);
         assert!(!store.artifact_path("git").exists());
     }

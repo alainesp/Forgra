@@ -5736,7 +5736,7 @@ pub(in crate::tui) fn render_approval_dialog(
                 .map(|&b| approval_button_label(question, b).len());
             let gaps = buttons.len().saturating_sub(1) * APPROVAL_BUTTON_GAP.len();
             Some(TestsSizing::new(
-                &result.text(palette),
+                &completion::tests_checkpoint_text(&question.question, result, palette),
                 tests_checkpoint_title(question).width(),
                 (labels.sum::<usize>() + gaps) as u16,
                 2 + APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN * 2,
@@ -6323,9 +6323,10 @@ fn approval_dialog_body(
             implementation_checkpoint_body_text(result, palette),
             body_width as usize,
         ),
-        Some(CheckpointBody::Tests(result)) => {
-            SelectableDialogBody::from_exact_text(result.text(palette), body_width as usize)
-        }
+        Some(CheckpointBody::Tests(result)) => SelectableDialogBody::from_exact_text(
+            completion::tests_checkpoint_text(&question.question, result, palette),
+            body_width as usize,
+        ),
         Some(CheckpointBody::CommitMessage(message)) => SelectableDialogBody::from_exact_text(
             completion::commit_message_body_text(message),
             body_width as usize,

@@ -50,6 +50,22 @@ impl TestsDialogResult {
     }
 }
 
+pub(super) fn tests_checkpoint_text(
+    question: &str,
+    result: &TestsDialogResult,
+    palette: ThemePalette,
+) -> Text<'static> {
+    let mut text = result.text(palette);
+    if let Some(notice) = crate::task_tests::tests_checkpoint_notice(question) {
+        text.push_line(Line::default());
+        text.push_line(Line::from(Span::styled(
+            notice.to_owned(),
+            palette.muted_style(),
+        )));
+    }
+    text
+}
+
 fn tests_result_body_text(result: &RunTestsResult, palette: ThemePalette) -> Text<'static> {
     let outcome = |passed| {
         if passed {

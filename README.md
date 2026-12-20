@@ -6,6 +6,18 @@
 
 [![Forgra dashboard showing the file explorer, active and completed tasks, and the workflow from Plan through Git](docs/images/forgra.png)](docs/images/forgra.png)
 
+## License
+
+**Copyright © 2026 Alain Espinosa**
+
+Forgra is licensed under the [Mozilla Public License, v. 2.0](LICENSE). The official Exhibit A notice is:
+
+> This Source Code Form is subject to the terms of the Mozilla Public
+> License, v. 2.0. If a copy of the MPL was not distributed with this
+> file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+This license covers Forgra's original source code, documentation, prompts, fixtures, configuration, and original screenshot content, including earlier revisions back to the initial commit. Third-party components and their attribution requirements are described in [Third-party licensing](docs/licensing.md).
+
 ---
 
 ## How Forgra Works
@@ -333,6 +345,7 @@ forgra worktree list
 | Unattended schedule and tracker automation operator | [docs/automation.md](docs/automation.md) |
 | Offline API-equivalent cost tables and pricing audit | [docs/model-pricing.md](docs/model-pricing.md) |
 | Codex app-server invariants and regression harness | [docs/codex-workflow-harness.md](docs/codex-workflow-harness.md) |
+| Source license, third-party notices, and compliance checklist | [docs/licensing.md](docs/licensing.md) |
 | Windows TUI profiling and UI-thread no-I/O checks | [docs/profiling.md](docs/profiling.md) |
 | Behavior-preserving simplification guide | [docs/simplify.md](docs/simplify.md) |
 | Architecture Decision Records | [docs/adr/README.md](docs/adr/README.md) |

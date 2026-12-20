@@ -37516,6 +37516,23 @@ fn onboarding_setup_body_lines(app: &mut TuiApp, width: u16, height: u16) -> Vec
         .collect()
 }
 
+fn onboarding_role_profiles_lines(lines: &[String]) -> Vec<String> {
+    let heading = lines
+        .iter()
+        .position(|line| line.trim() == "Role profiles")
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    let end = lines[heading + 1..]
+        .iter()
+        .position(|line| line.trim() == "Plan difficulty profiles")
+        .map(|offset| heading + 1 + offset)
+        .unwrap_or(lines.len());
+    let mut table = lines[heading + 1..end].to_vec();
+    while table.last().is_some_and(|line| line.trim().is_empty()) {
+        table.pop();
+    }
+    table
+}
+
 #[test]
 fn onboarding_plan_difficulty_profiles_render_aligned_read_only_table_without_io() {
     let (_temp, root) = temp_root();
@@ -37908,6 +37925,366 @@ fn onboarding_plan_difficulty_profiles_cold_and_warm_render_without_io() {
                 narrow.contains("Difficulty") && narrow.contains("Review"),
                 "{narrow}"
             );
+            let small = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
+            assert!(!small.trim().is_empty(), "{small}");
+        }
+    }
+}
+
+#[test]
+fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
+    use crate::harness_config::ModelPreset::{Balance, Quality};
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    let _guard = super::guarded_fs::forbid_io();
+    let cases = [
+        (
+            HarnessKind::Codex,
+            Quality,
+            [
+                "  Role                 Model / Effort",
+                "  Git                  Sol 6.2   / medium",
+                "  Conflict resolution  Astra 6.3 / xhigh",
+                "  Ask                  Astra 6.3 / high",
+                "  Plan                 Astra 6.3 / xhigh",
+            ],
+        ),
+        (
+            HarnessKind::Codex,
+            Balance,
+            [
+                "  Role                 Model / Effort",
+                "  Git                  Sol 6.2   / low",
+                "  Conflict resolution  Astra 6.3 / high",
+                "  Ask                  Sol 6.2   / medium",
+                "  Plan                 Astra 6.3 / high",
+            ],
+        ),
+        (
+            HarnessKind::Antigravity,
+            Quality,
+            [
+                "  Role                 Model / Effort",
+                "  Git                  Helium / Medium",
+                "  Conflict resolution  Neon   / XHigh",
+                "  Ask                  Neon   / High",
+                "  Plan                 Neon   / XHigh",
+            ],
+        ),
+        (
+            HarnessKind::Antigravity,
+            Balance,
+            [
+                "  Role                 Model / Effort",
+                "  Git                  Helium / Low",
+                "  Conflict resolution  Neon   / High",
+                "  Ask                  Helium / Medium",
+                "  Plan                 Neon   / High",
+            ],
+        ),
+        (
+            HarnessKind::OpenCode,
+            Quality,
+            [
+                "  Role                 Model / Effort",
+                "  Git                  deepseek-v4.1-flash / low",
+                "  Conflict resolution  kimi-k3.1-pro       / max",
+                "  Ask                  deepseek-v4.1-flash / max",
+                "  Plan                 kimi-k3.1-pro       / max",
+            ],
+        ),
+        (
+            HarnessKind::OpenCode,
+            Balance,
+            [
+                "  Role                 Model / Effort",
+                "  Git                  deepseek-v4.1-flash / low",
+                "  Conflict resolution  kimi-k3.1-pro       / high",
+                "  Ask                  deepseek-v4.1-flash / high",
+                "  Plan                 kimi-k3.1-pro       / high",
+            ],
+        ),
+    ];
+    for (primary, preset, expected) in cases {
+        {
+            let wizard = app.onboarding.as_mut().unwrap();
+            wizard.primary_harness = Some(primary);
+            wizard.model_preset = preset;
+        }
+        let lines = onboarding_setup_body_lines(&mut app, 140, 160);
+        let heading = lines
+            .iter()
+            .position(|line| line.trim() == "Role profiles")
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        assert_eq!(&lines[heading + 1..heading + 6], &expected, "{lines:#?}");
+        assert_eq!(onboarding_popup_width(&app), 100, "{primary:?} {preset:?}");
+        let body = onboarding_body_hit(&app).body_area;
+        let table_top = body.y + heading as u16 + 1;
+        let table_bottom = table_top + expected.len() as u16;
+        assert!(
+            !app.layout
+                .onboarding_actions
+                .iter()
+                .any(|(rect, _)| { rect.y >= table_top && rect.y < table_bottom }),
+            "role table must stay read-only"
+        );
+    }
+}
+
+#[test]
+fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::OpenCode,
+        true,
+    )));
+    let _guard = super::guarded_fs::forbid_io();
+
+    // Rule 1: the usual 100-column dialog still fits the role table.
+    let wide = onboarding_setup_body_lines(&mut app, 140, 160);
+    assert_eq!(onboarding_popup_width(&app), 100);
+    assert_eq!(
+        onboarding_role_profiles_lines(&wide),
+        [
+            "  Role                 Model / Effort",
+            "  Git                  deepseek-v4.1-flash / low",
+            "  Conflict resolution  kimi-k3.1-pro       / max",
+            "  Ask                  deepseek-v4.1-flash / max",
+            "  Plan                 kimi-k3.1-pro       / max",
+        ]
+    );
+
+    // Rule 2: effort moves below the model, keeping the full role column.
+    let effort_below = onboarding_setup_body_lines(&mut app, 44, 160);
+    assert_eq!(onboarding_body_hit(&app).body_area.width, 42);
+    let table = onboarding_role_profiles_lines(&effort_below);
+    assert_eq!(
+        table,
+        [
+            "  Role                 Model / Effort".to_owned(),
+            "  Git                  deepseek-v4.1-flash".to_owned(),
+            format!("{}low", " ".repeat(23)),
+            "  Conflict resolution  kimi-k3.1-pro".to_owned(),
+            format!("{}max", " ".repeat(23)),
+            "  Ask                  deepseek-v4.1-flash".to_owned(),
+            format!("{}max", " ".repeat(23)),
+            "  Plan                 kimi-k3.1-pro".to_owned(),
+            format!("{}max", " ".repeat(23)),
+        ]
+    );
+    assert!(!table[1..].iter().any(|line| line.contains(" / ")));
+
+    // A one-cell wider body keeps the inline slash alignment.
+    let inline = onboarding_setup_body_lines(&mut app, 50, 160);
+    assert_eq!(onboarding_body_hit(&app).body_area.width, 48);
+    assert_eq!(
+        onboarding_role_profiles_lines(&inline),
+        [
+            "  Role                 Model / Effort",
+            "  Git                  deepseek-v4.1-flash / low",
+            "  Conflict resolution  kimi-k3.1-pro       / max",
+            "  Ask                  deepseek-v4.1-flash / max",
+            "  Plan                 kimi-k3.1-pro       / max",
+        ]
+    );
+
+    // Rule 3: at 40 columns, Conflict resolution wraps at its space so every
+    // model name remains complete.
+    let forty = onboarding_setup_body_lines(&mut app, 40, 160);
+    assert_eq!(onboarding_body_hit(&app).body_area.width, 38);
+    let table = onboarding_role_profiles_lines(&forty);
+    assert_eq!(
+        table,
+        [
+            "  Role        Model / Effort".to_owned(),
+            "  Git         deepseek-v4.1-flash".to_owned(),
+            format!("{}low", " ".repeat(14)),
+            "  Conflict    kimi-k3.1-pro".to_owned(),
+            "  resolution  max".to_owned(),
+            "  Ask         deepseek-v4.1-flash".to_owned(),
+            format!("{}max", " ".repeat(14)),
+            "  Plan        kimi-k3.1-pro".to_owned(),
+            format!("{}max", " ".repeat(14)),
+        ]
+    );
+    assert!(table.iter().any(|line| line.starts_with("  Conflict    ")));
+    assert!(table.iter().any(|line| line.starts_with("  resolution  ")));
+    assert!(
+        !table
+            .iter()
+            .any(|line| line.contains("Conflict resolution"))
+    );
+    assert!(!table[1..].iter().any(|line| line.contains(" / ")));
+
+    // Rule 4: narrower two-column space wraps model names inside their column.
+    let wrapped = onboarding_setup_body_lines(&mut app, 30, 160);
+    assert_eq!(onboarding_body_hit(&app).body_area.width, 28);
+    let table = onboarding_role_profiles_lines(&wrapped);
+    assert_eq!(table[0], "  Role        Model / Effort");
+    assert!(table.iter().any(|line| line.starts_with("  Git         ")));
+    assert!(table.iter().any(|line| line.contains("deepseek-v4.1-")));
+    assert!(table.iter().any(|line| line.trim() == "flash"));
+    assert!(
+        !table
+            .iter()
+            .any(|line| line.contains("deepseek-v4.1-flash"))
+    );
+    assert!(
+        table
+            .iter()
+            .any(|line| line.contains("  Conflict    kimi-k3.1-pro"))
+    );
+    assert!(!table[1..].iter().any(|line| line.contains(" / ")));
+
+    // Rule 5: once the longest role word and both headers no longer fit,
+    // each role stacks above its model and effort.
+    let stacked = onboarding_setup_body_lines(&mut app, 29, 160);
+    assert_eq!(onboarding_body_hit(&app).body_area.width, 27);
+    assert_eq!(
+        onboarding_role_profiles_lines(&stacked),
+        [
+            "  Git",
+            "    deepseek-v4.1-flash",
+            "    low",
+            "  Conflict resolution",
+            "    kimi-k3.1-pro",
+            "    max",
+            "  Ask",
+            "    deepseek-v4.1-flash",
+            "    max",
+            "  Plan",
+            "    kimi-k3.1-pro",
+            "    max",
+        ]
+    );
+}
+
+#[test]
+fn onboarding_role_profiles_resize_scroll_follow_and_hide_without_io() {
+    use crate::harness_config::ModelPreset::Balance;
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::OpenCode,
+        true,
+    )));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _guard = super::guarded_fs::forbid_io();
+
+    let wide = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+    assert!(
+        wide.contains("  Role                 Model / Effort"),
+        "{wide}"
+    );
+    assert!(
+        wide.contains("  Plan                 kimi-k3.1-pro       / max"),
+        "{wide}"
+    );
+    assert_eq!(onboarding_popup_width(&app), 100);
+
+    app.onboarding.as_mut().unwrap().model_preset = Balance;
+    let changed = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+    assert!(
+        changed.contains("  Conflict resolution  kimi-k3.1-pro       / high"),
+        "{changed}"
+    );
+    assert!(
+        changed.contains("  Ask                  deepseek-v4.1-flash / high"),
+        "{changed}"
+    );
+
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.primary_harness = Some(HarnessKind::Antigravity);
+        wizard.model_preset = crate::harness_config::ModelPreset::Quality;
+    }
+    let antigravity = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+    assert!(
+        antigravity.contains("  Conflict resolution  Neon   / XHigh"),
+        "{antigravity}"
+    );
+    assert!(
+        antigravity.contains("  Ask                  Neon   / High"),
+        "{antigravity}"
+    );
+
+    let narrow = onboarding_setup_body_lines(&mut app, 34, 160).join("\n");
+    assert!(narrow.contains("  Role        Model / Effort"), "{narrow}");
+    assert!(narrow.contains("  Conflict    Neon"), "{narrow}");
+    assert!(narrow.contains("  resolution  XHigh"), "{narrow}");
+
+    let small = onboarding_setup_body_lines(&mut app, 24, 32);
+    let hit = onboarding_body_hit(&app);
+    assert!(hit.max_scroll > 0);
+    assert!(!small.join("\n").trim().is_empty());
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(onboarding_body_scroll(&app), hit.max_scroll);
+    let scrolled = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
+    assert!(!scrolled.trim().is_empty());
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(onboarding_body_scroll(&app), 0);
+
+    let restored = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+    assert!(
+        restored.contains("  Role                 Model / Effort"),
+        "{restored}"
+    );
+    assert!(
+        restored.contains("  Plan                 Neon   / XHigh"),
+        "{restored}"
+    );
+
+    app.onboarding.as_mut().unwrap().primary_harness = None;
+    let hidden = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+    assert!(!hidden.contains("Role profiles"), "{hidden}");
+    assert!(!hidden.contains("Model / Effort"), "{hidden}");
+    assert!(!hidden.contains("Plan difficulty profiles"), "{hidden}");
+
+    app.onboarding.as_mut().unwrap().primary_harness = Some(HarnessKind::Codex);
+    let shown = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+    assert!(shown.contains("Role profiles"), "{shown}");
+    assert!(
+        shown.contains("  Role                 Model / Effort"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn onboarding_role_profiles_cold_and_warm_render_without_io() {
+    for mode in [IconMode::Ascii, IconMode::Unicode] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.icon_mode = mode;
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+            HarnessKind::OpenCode,
+            true,
+        )));
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let wide = onboarding_setup_body_lines(&mut app, 140, 160).join("\n");
+            assert!(
+                wide.contains("  Role                 Model / Effort"),
+                "{wide}"
+            );
+            assert!(
+                wide.contains("  Conflict resolution  kimi-k3.1-pro       / max"),
+                "{wide}"
+            );
+            let forty = onboarding_setup_body_lines(&mut app, 40, 160).join("\n");
+            assert!(forty.contains("  Role        Model / Effort"), "{forty}");
+            assert!(
+                forty.contains("  Git         deepseek-v4.1-flash"),
+                "{forty}"
+            );
+            assert!(forty.contains("  Conflict    kimi-k3.1-pro"), "{forty}");
+            assert!(forty.contains("  resolution  max"), "{forty}");
             let small = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
             assert!(!small.trim().is_empty(), "{small}");
         }
@@ -41431,10 +41808,10 @@ async fn onboarding_setup_click_targets_and_disabled_controls() {
     onboarding_click(&mut app, Preset(Balance));
     let preview = onboarding_setup_body_lines(&mut app, 140, 90).join("\n");
     for row in [
-        "Git  Sol 6.2 / low",
-        "Conflict resolution  Astra 6.3 / high",
-        "Ask  Sol 6.2 / medium",
-        "Plan  Astra 6.3 / high",
+        "  Git                  Sol 6.2   / low",
+        "  Conflict resolution  Astra 6.3 / high",
+        "  Ask                  Sol 6.2   / medium",
+        "  Plan                 Astra 6.3 / high",
     ] {
         assert!(preview.contains(row), "{preview}");
     }
@@ -41445,7 +41822,10 @@ async fn onboarding_setup_click_targets_and_disabled_controls() {
     );
     assert_eq!(app.onboarding.as_ref().unwrap().model_preset, Balance);
     let preview = onboarding_setup_body_lines(&mut app, 140, 90).join("\n");
-    assert!(preview.contains("Ask  Helium / Medium"), "{preview}");
+    assert!(
+        preview.contains("  Ask                  Helium / Medium"),
+        "{preview}"
+    );
     onboarding_click(&mut app, Preset(Quality));
     assert_eq!(app.onboarding.as_ref().unwrap().model_preset, Quality);
     onboarding_click(&mut app, Harness(0, Char('p')));

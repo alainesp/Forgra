@@ -138,10 +138,22 @@ impl Row {
 
 const PROFILE_INDENT: usize = 2;
 const PROFILE_GAP: usize = 2;
+const ROLE_PROFILE_HEADERS: [&str; 2] = ["Role", "Model / Effort"];
+const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 4] = [
+    (HarnessRole::Git, "Git"),
+    (HarnessRole::ConflictResolution, "Conflict resolution"),
+    (HarnessRole::WorkflowAsk, "Ask"),
+    (HarnessRole::WorkflowPlan, "Plan"),
+];
 
 struct ProfileCell {
     model: String,
     effort: String,
+}
+
+struct RoleProfileRow {
+    name: String,
+    cell: ProfileCell,
 }
 
 struct DifficultyProfileRow {
@@ -225,6 +237,67 @@ fn difficulty_profile_rows(preset: ModelPreset, primary: HarnessKind) -> Vec<Dif
             }
         })
         .collect()
+}
+
+fn role_profile_rows(preset: ModelPreset, primary: HarnessKind) -> Vec<RoleProfileRow> {
+    ROLE_PROFILE_ROLES
+        .into_iter()
+        .map(|(role, label)| RoleProfileRow {
+            name: label.to_owned(),
+            cell: preview_cell(primary, preset, role),
+        })
+        .collect()
+}
+
+fn role_profile_name_width(rows: &[RoleProfileRow]) -> usize {
+    rows.iter()
+        .map(|row| display_width(&row.name))
+        .max()
+        .unwrap_or_default()
+        .max(display_width(ROLE_PROFILE_HEADERS[0]))
+}
+
+fn role_profile_wrapped_name_width(rows: &[RoleProfileRow]) -> usize {
+    rows.iter()
+        .flat_map(|row| row.name.split_whitespace())
+        .map(display_width)
+        .max()
+        .unwrap_or_default()
+        .max(display_width(ROLE_PROFILE_HEADERS[0]))
+}
+
+fn role_profile_max_model_width(rows: &[RoleProfileRow]) -> usize {
+    rows.iter()
+        .map(|row| display_width(&row.cell.model))
+        .max()
+        .unwrap_or_default()
+}
+
+fn role_profile_max_effort_width(rows: &[RoleProfileRow]) -> usize {
+    rows.iter()
+        .map(|row| display_width(&row.cell.effort))
+        .max()
+        .unwrap_or_default()
+}
+
+fn role_profiles_natural_width(preset: ModelPreset, primary: HarnessKind) -> usize {
+    let rows = role_profile_rows(preset, primary);
+    let role_width = role_profile_name_width(&rows);
+    let value_width = display_width(ROLE_PROFILE_HEADERS[1])
+        .max(role_profile_max_model_width(&rows) + 3 + role_profile_max_effort_width(&rows));
+    PROFILE_INDENT + role_width + PROFILE_GAP + value_width
+}
+
+fn role_profiles_popup_width(preset: ModelPreset, primary: HarnessKind) -> u16 {
+    let inner = role_profiles_natural_width(preset, primary);
+    let popup = if inner >= 84 {
+        inner + 6
+    } else if inner >= 56 {
+        inner + 4
+    } else {
+        inner + 2
+    };
+    popup.min(usize::from(u16::MAX)) as u16
 }
 
 fn wrapped_profile_cell_lines(text: &str, width: usize) -> Vec<String> {
@@ -633,21 +706,142 @@ impl Body {
             }
         }
         if let Some(primary) = w.primary_harness {
-            self.heading("Role profiles");
-            for (role, label) in [
-                (HarnessRole::Git, "Git"),
-                (HarnessRole::ConflictResolution, "Conflict resolution"),
-                (HarnessRole::WorkflowAsk, "Ask"),
-                (HarnessRole::WorkflowPlan, "Plan"),
-            ] {
-                let cell = preview_cell(primary, w.model_preset, role);
-                self.wrap(
-                    2,
-                    &format!("{label}  {} / {}", cell.model, cell.effort),
-                    p.text_style(),
-                );
-            }
+            self.role_profiles(w.model_preset, primary);
             self.difficulty_profiles(w.model_preset, primary);
+        }
+    }
+
+    fn role_profiles(&mut self, preset: ModelPreset, primary: HarnessKind) {
+        let p = self.p;
+        self.heading("Role profiles");
+        let rows = role_profile_rows(preset, primary);
+        let headers = ROLE_PROFILE_HEADERS;
+        let indent = if self.width > 2 { PROFILE_INDENT } else { 0 };
+        let role_width = role_profile_name_width(&rows);
+        let wrapped_role_width = role_profile_wrapped_name_width(&rows);
+        let max_model = role_profile_max_model_width(&rows);
+        let max_effort = role_profile_max_effort_width(&rows);
+        let header_value_width = display_width(headers[1]);
+        let inline_value_width = header_value_width.max(max_model + 3 + max_effort);
+        let stacked_value_width = header_value_width.max(max_model).max(max_effort);
+        let inline_total = indent + role_width + PROFILE_GAP + inline_value_width;
+        let effort_below_total = indent + role_width + PROFILE_GAP + stacked_value_width;
+        let wrapped_total = indent + wrapped_role_width + PROFILE_GAP + stacked_value_width;
+        let two_column_minimum = indent + wrapped_role_width + PROFILE_GAP + header_value_width;
+        if self.width >= inline_total {
+            self.role_profiles_table(
+                &rows,
+                headers,
+                indent,
+                role_width,
+                inline_value_width,
+                max_model,
+                true,
+                p,
+            );
+        } else if self.width >= effort_below_total {
+            self.role_profiles_table(
+                &rows,
+                headers,
+                indent,
+                role_width,
+                stacked_value_width,
+                0,
+                false,
+                p,
+            );
+        } else if self.width >= wrapped_total {
+            self.role_profiles_table(
+                &rows,
+                headers,
+                indent,
+                wrapped_role_width,
+                stacked_value_width,
+                0,
+                false,
+                p,
+            );
+        } else if self.width >= two_column_minimum {
+            let value_width = self.width - indent - wrapped_role_width - PROFILE_GAP;
+            self.role_profiles_table(
+                &rows,
+                headers,
+                indent,
+                wrapped_role_width,
+                value_width,
+                0,
+                false,
+                p,
+            );
+        } else {
+            self.role_profiles_stacked(&rows, indent, p);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn role_profiles_table(
+        &mut self,
+        rows: &[RoleProfileRow],
+        headers: [&str; 2],
+        indent: usize,
+        role_width: usize,
+        value_width: usize,
+        max_model: usize,
+        inline_effort: bool,
+        p: ThemePalette,
+    ) {
+        let value_x = indent + role_width + PROFILE_GAP;
+        let mut header = Row::default();
+        header.pad(indent);
+        header.push(headers[0], p.muted_style());
+        header.pad(value_x);
+        header.push(headers[1], p.muted_style());
+        self.rows.push(header);
+        for row in rows {
+            let role_lines = wrapped_profile_cell_lines(&row.name, role_width);
+            let value_lines = if inline_effort {
+                vec![format!(
+                    "{} / {}",
+                    pad_display_width(&row.cell.model, max_model),
+                    row.cell.effort
+                )]
+            } else {
+                profile_cell_lines(&row.cell, value_width, false)
+            };
+            let height = role_lines.len().max(value_lines.len()).max(1);
+            for line_index in 0..height {
+                let mut line = Row::default();
+                line.pad(indent);
+                if let Some(part) = role_lines.get(line_index) {
+                    line.push(part.clone(), p.text_style());
+                }
+                line.pad(value_x);
+                if let Some(part) = value_lines.get(line_index) {
+                    line.push(part.clone(), p.text_style());
+                }
+                self.rows.push(line);
+            }
+        }
+    }
+
+    fn role_profiles_stacked(&mut self, rows: &[RoleProfileRow], indent: usize, p: ThemePalette) {
+        let width = self.width;
+        for row in rows {
+            let role_width = width.saturating_sub(indent).max(1);
+            for part in wrapped_profile_cell_lines(&row.name, role_width) {
+                let mut line = Row::default();
+                line.pad(indent);
+                line.push(part, p.text_style());
+                self.rows.push(line);
+            }
+            let value_indent = (indent + PROFILE_GAP).min(width.saturating_sub(1));
+            let value_width = width.saturating_sub(value_indent).max(1);
+            for part in profile_cell_lines(&row.cell, value_width, false) {
+                let mut line = Row::default();
+                line.pad(value_indent);
+                line.push(part, p.text_style());
+                self.rows.push(line);
+            }
         }
     }
 
@@ -1166,10 +1360,18 @@ impl TuiApp {
             .max()
             .unwrap_or_default();
         let outer = if area.width >= 90 { 4 } else { 0 };
-        let popup_width = area
-            .width
-            .saturating_sub(outer)
-            .min((longest + 10).clamp(100, 65535) as u16);
+        let requested_popup_width = (longest + 10).clamp(100, 65535) as u16;
+        let desired_popup_width = if w.step == OnboardingStep::Setup {
+            match w.primary_harness {
+                Some(primary) => {
+                    requested_popup_width.max(role_profiles_popup_width(w.model_preset, primary))
+                }
+                None => requested_popup_width,
+            }
+        } else {
+            requested_popup_width
+        };
+        let popup_width = area.width.saturating_sub(outer).min(desired_popup_width);
         let inset = if popup_width >= 90 {
             3
         } else if popup_width >= 60 {

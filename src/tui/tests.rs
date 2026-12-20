@@ -44849,7 +44849,6 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Archived Tasks",
             "Charts",
             "Queue",
-            "Browse OpenCode Sessions",
             "Refresh providers",
             "Doctor",
             "Settings",
@@ -44862,6 +44861,20 @@ fn command_palette_defaults_include_core_and_pane_commands() {
             "Focus pane down",
             "Close pane"
         ]
+    );
+    assert!(app.palette_entries("browse opencode sessions").is_empty());
+    let opencode = app
+        .palette_entries("opencode")
+        .into_iter()
+        .map(|entry| entry.label)
+        .collect::<Vec<_>>();
+    assert_eq!(opencode, ["Harness Limits"]);
+    assert_eq!(
+        app.palette_entries("opencode harness limits")
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect::<Vec<_>>(),
+        ["Harness Limits"]
     );
 }
 

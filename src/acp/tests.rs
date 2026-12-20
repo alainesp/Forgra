@@ -6068,37 +6068,6 @@ async fn opencode_settlement_only_after_success() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn opencode_pagination_retains_verified_rows_at_both_bounds() {
-    for pages in [1, 100] {
-        let (mut client, mut server) = wires();
-        let caps = json!({"sessionCapabilities":{"list":{},"additionalDirectories":{}},"loadSession":true});
-        let script = async {
-            for page in 0..pages {
-                let call = server.read().await.unwrap();
-                assert_eq!(call["method"], "session/list");
-                server.send(json!({"id":call["id"],"result":{"nextCursor":page.to_string(),"sessions":[{"sessionId":format!("s{page}"),"cwd":"root","additionalDirectories":[]},{"sessionId":"foreign","cwd":"other"}]}})).await.unwrap();
-            }
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let (result, ()) = tokio::join!(
-            sessions::list_connected(
-                &mut client,
-                &caps,
-                Utf8Path::new("root"),
-                BTreeSet::new(),
-                deadline
-            ),
-            script
-        );
-        let (items, partial) = result.unwrap();
-        assert!(partial);
-        assert_eq!(items.len(), pages);
-        assert!(items.iter().all(|item| item.preview));
-        assert_eq!(tokio::time::Instant::now() >= deadline, pages == 1);
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn opencode_interview_older_cost_does_not_replace_latest_balance() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let path = root.join("interview.json");

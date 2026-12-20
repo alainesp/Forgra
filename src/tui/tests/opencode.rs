@@ -948,7 +948,7 @@ fn opencode_agent_picker_cold_warm_typing_and_repaint_are_disk_free() {
 }
 
 #[tokio::test]
-async fn opencode_fork_preserves_history_and_filters_external_sessions() {
+async fn opencode_fork_preserves_local_history_and_draft() {
     let _shim = crate::harness_adapters::opencode_acp_shim();
     let (_temp, root) = temp_git_root();
     crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
@@ -1017,27 +1017,6 @@ async fn opencode_fork_preserves_history_and_filters_external_sessions() {
         std::fs::read_to_string(path)
             .unwrap()
             .contains("OpenCode chat reply")
-    );
-    let (listed, partial) =
-        crate::acp::sessions::list(&root, BTreeSet::from(["fake-opencode".into()]))
-            .await
-            .unwrap();
-    assert!(!partial);
-    assert_eq!(listed.len(), 2);
-    assert!(listed[0].preview);
-    assert!(!listed[1].preview);
-    use crate::acp::sessions;
-    assert!(sessions::preview(&root, "grant").await.is_err());
-    assert!(
-        sessions::preview(&root, "external")
-            .await
-            .unwrap()
-            .contains("inherited response")
-    );
-    let (fork, messages) = sessions::fork(&root, "grant", true).await.unwrap();
-    assert_eq!(fork.session_id, "forked-opencode");
-    assert!(
-        matches!(messages.as_slice(),[sessions::Message::Agent(text)] if text=="inherited response")
     );
 }
 

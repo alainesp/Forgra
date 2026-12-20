@@ -1,5 +1,5 @@
 use super::*;
-use crate::acp::sessions::{self, Listing};
+use crate::acp::sessions;
 use anyhow::ensure;
 use serde_json::{Value, json};
 
@@ -321,8 +321,6 @@ pub(super) enum View {
     Preview(Snapshot, bool, u16),
     Trust(Box<Trust>, usize),
     AskTrust(Box<AskTrust>),
-    Sessions(Vec<Listing>, String, usize, bool),
-    History(String, String, u16),
     Forked(Box<InteractiveSessionRecord>),
 }
 pub(super) enum AskAction {
@@ -538,24 +536,6 @@ impl View {
                     )
                 ),
                 0,
-            ),
-            Self::Sessions(items, q, i, partial) => (
-                if *partial {
-                    "Partial results · reopen to retry"
-                } else {
-                    "OpenCode Sessions · Enter preview · Ctrl+F Fork into Forgra"
-                },
-                choices(
-                    &filter(&items.iter().map(Listing::label).collect::<Vec<_>>(), q),
-                    q,
-                    *i,
-                ),
-                0,
-            ),
-            Self::History(title, text, n) => (
-                "History · ↑ ↓ scroll · Esc close",
-                format!("{title}\n{text}"),
-                *n,
             ),
             Self::Forked(_) => return,
         };
@@ -977,7 +957,7 @@ impl TuiApp {
             View::Preview(s, _, _) if ctrl && key.code == KeyCode::Char('l') => {
                 view = View::Range(s.path.clone(), String::new(), s.text.lines().count())
             }
-            View::Preview(_, _, n) | View::History(_, _, n) => match key.code {
+            View::Preview(_, _, n) => match key.code {
                 KeyCode::Up => *n = n.saturating_sub(1),
                 KeyCode::Down => *n = n.saturating_add(1),
                 KeyCode::PageDown => *n = n.saturating_add(10),
@@ -1059,33 +1039,6 @@ impl TuiApp {
                 }
                 return Ok(());
             }
-            View::Sessions(items, q, i, _)
-                if key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('f')) =>
-            {
-                let item = items
-                    .iter()
-                    .filter(|v| v.label().to_lowercase().contains(&q.to_lowercase()))
-                    .nth(*i)
-                    .cloned()
-                    .context("No matching session")?;
-                if ctrl {
-                    self.start_fork(item.id, item.title, None, tx)?;
-                } else {
-                    ensure!(
-                        item.preview,
-                        "Preview disabled because additional directories may be granted. Use Fork into Forgra."
-                    );
-                    let root = self.state_dir.clone();
-                    self.oc_job(tx, false, async move {
-                        Ok(View::History(
-                            item.title,
-                            sessions::preview(&root, &item.id).await?,
-                            0,
-                        ))
-                    });
-                }
-                return Ok(());
-            }
             View::Files(picker) => match key.code {
                 KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
                 KeyCode::Down => {
@@ -1103,7 +1056,7 @@ impl TuiApp {
                 }
                 _ => {}
             },
-            View::Agent(_, _, q, i, _) | View::Sessions(_, q, i, _) => match key.code {
+            View::Agent(_, _, q, i, _) => match key.code {
                 KeyCode::Up => *i = i.saturating_sub(1),
                 KeyCode::Down => *i = i.saturating_add(1),
                 KeyCode::Backspace => {
@@ -1124,30 +1077,6 @@ impl TuiApp {
 }
 
 impl TuiApp {
-    pub(super) fn browse_sessions(&mut self, tx: &Tx) {
-        if !self.ensure_workspace_owner("browse OpenCode sessions") {
-            return;
-        }
-        let root = self.state_dir.clone();
-        let paths = self
-            .interactive_sessions
-            .iter()
-            .filter(|r| r.harness == InteractiveHarness::OpenCode)
-            .map(|r| interactive_session_dir(&root, r.id).join("acp.json"))
-            .collect::<Vec<_>>();
-        self.oc_job(tx, false, async move {
-            let mut managed = BTreeSet::new();
-            for path in paths {
-                if path.try_exists()? {
-                    managed.insert(
-                        crate::artifacts::read_json::<crate::acp::Session>(path)?.session_id,
-                    );
-                }
-            }
-            let (items, partial) = sessions::list(&root, managed).await?;
-            Ok(View::Sessions(items, String::new(), 0, partial))
-        });
-    }
     pub(super) fn fork_chat(&mut self, tx: &Tx) -> Result<()> {
         let tab = self
             .focused_acp_session()
@@ -1169,7 +1098,7 @@ impl TuiApp {
         self.start_fork(
             tab.thread_id.clone().context("No provider session")?,
             parent.title.clone(),
-            Some((parent.id, path)),
+            (parent.id, path),
             tx,
         )
     }
@@ -1177,32 +1106,24 @@ impl TuiApp {
         &mut self,
         id: String,
         title: String,
-        parent: Option<(Uuid, Utf8PathBuf)>,
+        parent: (Uuid, Utf8PathBuf),
         tx: &Tx,
     ) -> Result<()> {
         ensure!(self.owns_workspace(), "Fork requires the workspace owner");
         let state = self.state_dir.clone();
-        let root = if parent.is_some() {
-            self.oc_root()
-        } else {
-            state.clone()
-        };
-        let settings = parent.as_ref().map(|_| {
-            (
-                self.composer.interactive_preset,
-                self.composer.chat_selections(),
-            )
-        });
-        let selection = parent
-            .as_ref()
-            .map(|_| self.composer.active_target_config().agent_selection);
-        let external = parent.is_none();
-        let default_agent = parent
-            .as_ref()
-            .and_then(|_| self.focused_acp_settings()?.writable_agent.clone());
-        let original = parent
-            .as_ref()
-            .and_then(|(id, _)| self.interactive_sessions.iter().find(|r| r.id == *id))
+        let root = self.oc_root();
+        let settings = (
+            self.composer.interactive_preset,
+            self.composer.chat_selections(),
+        );
+        let selection = self.composer.active_target_config().agent_selection;
+        let default_agent = self
+            .focused_acp_settings()
+            .and_then(|settings| settings.writable_agent.clone());
+        let original = self
+            .interactive_sessions
+            .iter()
+            .find(|r| r.id == parent.0)
             .cloned();
         ensure!(
             self.opencode_fork.is_none(),
@@ -1222,40 +1143,20 @@ impl TuiApp {
                 Box::new(catalog),
             );
             record.live_tab_id = None;
-            record.linked_session = parent.as_ref().map(|p| p.0);
-            record.agent_selection=selection;
-            record.composer_settings = settings;
+            record.linked_session = Some(parent.0);
+            record.agent_selection=Some(selection);
+            record.composer_settings = Some(settings);
             record.mark_terminal(InteractiveSessionStatus::Completed);
-            let local = if let Some((_, path)) = parent {
-                let mut events =
-                    crate::artifacts::decode_transcript_events(&fs::read_to_string(path)?)?
-                        .context("Unsupported transcript")?;
-                if let Some(original) = original {
-                    original.replay_steering(&mut events);
-                }
-                Some(events)
-            } else {
-                None
-            };
-            let (mut session, messages) = sessions::fork(&root, &id, external).await?;
+            let mut events =
+                crate::artifacts::decode_transcript_events(&fs::read_to_string(parent.1)?)?
+                    .context("Unsupported transcript")?;
+            if let Some(original) = original {
+                original.replay_steering(&mut events);
+            }
+            let mut session = sessions::fork(&root, &id).await?;
             session.writable_agent = default_agent;
-            let inherited = local.unwrap_or_else(|| {
-                messages
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, message)| match message {
-                        sessions::Message::User(text) => {
-                            codex_session_prompt_marker_event(i as u64, &text)
-                        }
-                        sessions::Message::Agent(text) => {
-                            Some(crate::artifacts::TranscriptEvent::agent(text))
-                        }
-                        sessions::Message::Tool(event) => Some(event),
-                    })
-                    .collect()
-            });
-            publish_fork(&state, &record, &session, &fork_history(&title, &id, inherited)?)
-                .with_context(||format!("OpenCode created fork {} but Forgra could not save it. Check Browse OpenCode Sessions before trying again.",session.session_id))?;
+            publish_fork(&state, &record, &session, &fork_history(&title, &id, events)?)
+                .with_context(||format!("OpenCode created fork {} but Forgra could not save it. Check OpenCode directly before trying again.",session.session_id))?;
             Ok(View::Forked(Box::new(record)))
         });
         Ok(())

@@ -2,8 +2,25 @@ use super::*;
 
 const BACKLOG_DETAIL_TITLE_DISPLAY_WIDTH: usize = 60;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabOpenMode {
+    Preview,
+    Permanent,
+}
+
+impl TabOpenMode {
+    pub(super) fn sidebar(double_click: bool) -> Self {
+        if double_click {
+            Self::Permanent
+        } else {
+            Self::Preview
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct MainTab {
+    pub(super) preview: bool,
     pub(super) id: u64,
     pub(super) kind: MainTabKind,
 }
@@ -122,7 +139,11 @@ pub(super) struct ActiveTaskTab {
 
 impl MainTab {
     pub(super) fn new(id: u64, kind: MainTabKind) -> Self {
-        Self { id, kind }
+        Self {
+            id,
+            kind,
+            preview: false,
+        }
     }
 
     pub(super) fn title(&self) -> String {

@@ -1109,7 +1109,9 @@ impl TuiApp {
             if max_title == 0 {
                 break;
             }
-            if display_width(&title) > max_title {
+            if tab.preview && max_title == 1 {
+                title.truncate(1);
+            } else if display_width(&title) > max_title {
                 title = truncate_display_width(&title, max_title);
             }
             let label = format!(" {title} x ");
@@ -1128,7 +1130,15 @@ impl TuiApp {
             } else {
                 self.palette.muted_style()
             };
-            spans.push(Span::styled(label.clone(), style));
+            if tab.preview {
+                spans.push(Span::styled(
+                    format!(" {title}"),
+                    style.add_modifier(Modifier::ITALIC),
+                ));
+                spans.push(Span::styled(" x ", style));
+            } else {
+                spans.push(Span::styled(label, style));
+            }
             self.layout.tab_hits.push(TabHit {
                 pane_id: pane.id,
                 id: tab.id,

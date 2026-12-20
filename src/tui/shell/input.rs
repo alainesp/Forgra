@@ -1427,7 +1427,8 @@ impl TuiApp {
                     self.close_tab_by_id(hit.id);
                     return true;
                 }
-                self.activate_tab_by_id(hit.id);
+                let double = self.record_click(ClickTarget::TabTitle(hit.id));
+                self.activate_document_tab(hit.id, TabOpenMode::sidebar(double));
                 self.mouse.dragging_tab_id = Some(hit.id);
             } else {
                 self.focus_pane(pane.id);
@@ -2446,7 +2447,13 @@ impl TuiApp {
         self.explorer.selected = row_hit
             .index
             .min(self.explorer.rows.len().saturating_sub(1));
-        if self.record_click(ClickTarget::ExplorerRow(self.explorer.selected)) {
+        let Some(row) = self.explorer.selected_row().cloned() else {
+            return;
+        };
+        let double = self.record_click(ClickTarget::ExplorerRow(row.path.clone()));
+        if !row.is_dir {
+            self.open_file_with_mode(row.path, TabOpenMode::sidebar(double));
+        } else if double {
             self.activate_selected_explorer_row();
         }
     }
@@ -2466,7 +2473,21 @@ impl TuiApp {
         }
         self.git_selected_line = row_hit.index;
         self.git_panel_focus = GitPanelFocus::Status;
-        if self.record_click(ClickTarget::GitRow(self.git_selected_line)) {
+        if let Some(entry) = self
+            .git_rows()
+            .get(row_hit.index)
+            .and_then(GitPanelRow::entry)
+        {
+            let double = self.record_click(ClickTarget::GitFile(entry.clone()));
+            if entry.status != GitFileStatus::Conflict && !entry.path.ends_with('/') {
+                self.open_diff_with_mode(
+                    GitDiffTarget::Worktree(entry.clone()),
+                    TabOpenMode::sidebar(double),
+                );
+            } else if double {
+                self.activate_selected_git_row();
+            }
+        } else if self.record_click(ClickTarget::GitRow(self.git_selected_line)) {
             self.activate_selected_git_row();
         }
     }
@@ -2474,7 +2495,7 @@ impl TuiApp {
     fn handle_git_history_row_click(&mut self, row: u16) {
         self.git_panel_focus = GitPanelFocus::History;
         // Expanding or wrapping the first click may move the target under the cursor.
-        if let Some((time, ClickTarget::History(key, y))) = &self.mouse.last_click
+        if let Some((time, ClickTarget::History(key, Some(y)))) = &self.mouse.last_click
             && *y == row
             && time.elapsed() <= DOUBLE_CLICK_WINDOW
         {
@@ -2501,10 +2522,15 @@ impl TuiApp {
         };
         let same_item = matches!(&self.mouse.last_click, Some((time, ClickTarget::History(previous, _)))
             if previous == key && time.elapsed() <= DOUBLE_CLICK_WINDOW);
-        self.record_click(ClickTarget::History(key.clone(), row));
+        self.record_click(ClickTarget::History(key.clone(), Some(row)));
         self.select_history(index);
-        if !same_item || matches!(self.history_items().get(index), Some(HistoryItem::File(_))) {
-            self.activate_selected_git_history_row(same_item);
+        if let Some(HistoryItem::File(file)) = self.history_items().get(index) {
+            self.open_diff_with_mode(
+                GitDiffTarget::CommitFile(Box::new(file.clone())),
+                TabOpenMode::sidebar(same_item),
+            );
+        } else if !same_item {
+            self.activate_selected_git_history_row(false);
         }
     }
 

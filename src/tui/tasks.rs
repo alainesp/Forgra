@@ -4807,6 +4807,9 @@ pub(super) fn active_task_tab(
 
 impl TuiApp {
     pub(super) fn tab_title(&self, tab: &MainTab) -> String {
+        if tab.preview {
+            return format!("~ {}", tab.title());
+        }
         match &tab.kind {
             MainTabKind::Task(run) => self
                 .recent_task(run.task_id)

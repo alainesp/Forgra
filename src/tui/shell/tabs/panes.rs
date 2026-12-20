@@ -156,6 +156,9 @@ impl TuiApp {
             PaneSplitSource::MoveActiveTab,
         ) {
             self.active_pane_id = split.new_pane_id;
+            if let Some(id) = self.active_pane_tab_id() {
+                self.keep_tab(id);
+            }
             self.focus_pane = FocusPane::Main;
             self.hide_side_panel_after_pane_created();
             self.sync_context_from_active_tab();
@@ -240,6 +243,7 @@ impl TuiApp {
         let Some(source_pane_id) = self.pane_tree.pane_for_tab(tab_id) else {
             return;
         };
+        let before = self.pane_tree.tab_index_in_pane(source_pane_id, tab_id);
         let adjusted_insert = if source_pane_id == target_pane_id {
             if let (Some(from), Some(to)) = (
                 self.pane_tree.tab_index_in_pane(source_pane_id, tab_id),
@@ -258,6 +262,11 @@ impl TuiApp {
             .is_none()
         {
             return;
+        }
+        if source_pane_id != target_pane_id
+            || before != self.pane_tree.tab_index_in_pane(target_pane_id, tab_id)
+        {
+            self.keep_tab(tab_id);
         }
         self.collapse_empty_pane(source_pane_id);
         if self.pane_tree.contains_pane(target_pane_id) {

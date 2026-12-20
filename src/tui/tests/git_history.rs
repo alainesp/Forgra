@@ -301,6 +301,83 @@ fn git_history_escape_returns_focus_to_running_terminal() {
 }
 
 #[test]
+fn preview_tab_replaces_file_and_pending_status_diff_with_history() {
+    let (_temp, root) = temp_root();
+    let path = root.join("tracked.txt");
+    fs::write(&path, "text").unwrap();
+    let mut app = fixture(root);
+    key(&mut app, KeyCode::Right);
+    app.open_file_with_mode(path, TabOpenMode::Preview);
+    let file_id = app.active_tab_id().unwrap();
+    panel(&mut app, 56, 41);
+    let y = app
+        .layout
+        .git_row_hits
+        .iter()
+        .find(|hit| app.git_rows()[hit.index].entry().is_some())
+        .unwrap()
+        .y;
+    let click = |app: &mut TuiApp, y| {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 5, y))
+    };
+    click(&mut app, y);
+    let status = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(file_id).is_none());
+    assert!(app.tab_by_id(status).unwrap().preview);
+    app.service_diffs();
+    assert!(app.loading_diffs());
+    let y = app
+        .layout
+        .git_history_row_hits
+        .iter()
+        .find(|(_, key)| matches!(key, HistorySelection::Item { path: Some(_), .. }))
+        .unwrap()
+        .0;
+    click(&mut app, y);
+    let history = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(status).is_none());
+    assert!(app.tab_by_id(history).unwrap().preview);
+    app.service_diffs();
+    let diff = app.git_diff_tab_mut(history).unwrap();
+    diff.layout_mode = GitDiffLayoutMode::Unified;
+    diff.cursor = 3;
+    diff.scroll = 2;
+    let GitDiffTarget::CommitFile(file) = diff.target.clone() else {
+        panic!()
+    };
+    app.open_git_commit_diff_tab(*file);
+    assert_eq!(app.active_tab_id(), Some(history));
+    assert!(!app.tab_by_id(history).unwrap().preview);
+    let diff = app.git_diff_tab_mut(history).unwrap();
+    assert_eq!(diff.layout_mode, GitDiffLayoutMode::Unified);
+    assert_eq!((diff.cursor, diff.scroll), (3, 2));
+}
+
+#[test]
+fn git_history_double_click_across_refresh_matches_commit_file() {
+    for reorder in [false, true] {
+        let (_temp, root) = temp_root();
+        let mut app = fixture(root);
+        key(&mut app, KeyCode::Right);
+        let text = buffer_to_text(&panel(&mut app, 56, 41));
+        let row = text.lines().position(|l| l.contains("render.rs")).unwrap() as u16;
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), 5, row);
+        app.handle_mouse_event(click);
+        let tab = app.active_tab_id().unwrap();
+        assert!(app.tab_by_id(tab).unwrap().preview);
+
+        let mut history = app.git_history.clone();
+        if reorder {
+            history.commits.swap(0, 1);
+        }
+        app.apply_git_history_refresh(history);
+        panel(&mut app, 56, 41);
+        app.handle_mouse_event(click);
+        assert_eq!(app.tab_by_id(tab).unwrap().preview, reorder);
+    }
+}
+
+#[test]
 fn git_history_wheel_breaks_double_click_on_reused_row() {
     let (_temp, root) = temp_root();
     let mut app = fixture(root);
@@ -310,15 +387,19 @@ fn git_history_wheel_breaks_double_click_on_reused_row() {
     let row = app.layout.git_history_row_hits.last().unwrap().0;
     assert!(buffer_row_text(&first, row, 1, 54).contains("render.rs"));
     let click = mouse(MouseEventKind::Down(MouseButton::Left), 5, row);
-    let tab = app.active_tab_id();
     app.handle_mouse_event(click);
+    let tab = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(tab).unwrap().preview);
     app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, 5, row));
     let second = panel(&mut app, 56, 7);
     assert!(buffer_row_text(&second, row, 1, 54).contains("src/new.rs"));
     app.handle_mouse_event(click);
-    assert_eq!(app.active_tab_id(), tab);
+    let next = app.active_tab_id().unwrap();
+    assert_ne!(next, tab);
+    assert!(app.tab_by_id(next).unwrap().preview);
     assert_eq!(app.git_history_selected_line, 2);
     app.handle_mouse_event(click);
+    assert!(!app.tab_by_id(next).unwrap().preview);
     assert!(matches!(
         active_tab_kind(&app),
         Some(MainTabKind::GitDiff(diff))

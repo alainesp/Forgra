@@ -934,11 +934,28 @@ impl TuiApp {
     }
 
     pub(super) fn open_git_diff_tab(&mut self, entry: GitChangeEntry) {
-        let target = GitDiffTarget::Worktree(entry);
+        self.open_diff_with_mode(GitDiffTarget::Worktree(entry), TabOpenMode::Permanent);
+    }
+
+    pub(super) fn open_git_commit_diff_tab(&mut self, file: GitCommitFile) {
+        self.open_diff_with_mode(
+            GitDiffTarget::CommitFile(Box::new(file)),
+            TabOpenMode::Permanent,
+        );
+    }
+
+    pub(super) fn open_diff_with_mode(&mut self, target: GitDiffTarget, mode: TabOpenMode) {
+        if self.request_prompt_settings_continuation(PromptSettingsContinuation::OpenDiff(
+            Box::new(target.clone()),
+            mode,
+        )) {
+            self.focus_pane = FocusPane::Main;
+            return;
+        }
         if let Some(tab_id) = self.find_tab_in_active_pane(
             |tab| matches!(&tab.kind, MainTabKind::GitDiff(diff) if diff.target == target),
         ) {
-            self.activate_tab_by_id(tab_id);
+            self.activate_document_tab(tab_id, mode);
             if let Some(diff) = self.git_diff_tab_mut(tab_id)
                 && matches!(diff.target, GitDiffTarget::Worktree(_))
             {
@@ -946,24 +963,7 @@ impl TuiApp {
             }
             return;
         }
-        let tab = build_git_diff_tab(target);
-        self.push_tab(MainTabKind::GitDiff(tab));
-        self.refresh_git_diff_tab_titles();
-        self.focus_pane = FocusPane::Main;
-    }
-
-    pub(super) fn open_git_commit_diff_tab(&mut self, file: GitCommitFile) {
-        let target = GitDiffTarget::CommitFile(Box::new(file));
-        if let Some(tab_id) = self.find_tab_in_active_pane(
-            |tab| matches!(&tab.kind, MainTabKind::GitDiff(diff) if diff.target == target),
-        ) {
-            self.activate_tab_by_id(tab_id);
-            return;
-        }
-        let tab = build_git_diff_tab(target);
-        self.push_tab(MainTabKind::GitDiff(tab));
-        self.refresh_git_diff_tab_titles();
-        self.focus_pane = FocusPane::Main;
+        self.push_document_tab(MainTabKind::GitDiff(build_git_diff_tab(target)), mode);
     }
 
     pub(in crate::tui) fn open_implementation_checkpoint_diff_tabs(

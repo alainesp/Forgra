@@ -94,9 +94,11 @@ impl ActivityRailIcons {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum ClickTarget {
-    ExplorerRow(usize),
+    ExplorerRow(Utf8PathBuf),
+    GitFile(GitChangeEntry),
+    TabTitle(u64),
     GitRow(usize),
-    History(HistorySelection, u16),
+    History(HistorySelection, Option<u16>),
     ComposerPrompt {
         start: usize,
         end: usize,

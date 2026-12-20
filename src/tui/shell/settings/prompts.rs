@@ -641,6 +641,12 @@ impl TuiApp {
         match continuation {
             PromptSettingsContinuation::Page(page) => self.settings.page = page,
             PromptSettingsContinuation::ActivateTab(tab_id) => self.activate_tab_by_id(tab_id),
+            PromptSettingsContinuation::OpenFile(path, mode) => {
+                self.open_file_with_mode(path, mode)
+            }
+            PromptSettingsContinuation::OpenDiff(target, mode) => {
+                self.open_diff_with_mode(*target, mode)
+            }
             PromptSettingsContinuation::OpenCore(view) => self.open_core_tab(view),
             PromptSettingsContinuation::CloseTab(tab_id) => self.close_tab_by_id(tab_id),
             PromptSettingsContinuation::ClosePane(pane_id) => {

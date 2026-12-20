@@ -249,8 +249,10 @@ pub(in crate::tui) enum PromptSettingsConfirmation {
     SelectMember(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum PromptSettingsContinuation {
+    OpenFile(Utf8PathBuf, TabOpenMode),
+    OpenDiff(Box<GitDiffTarget>, TabOpenMode),
     Page(SettingsPage),
     ActivateTab(u64),
     OpenCore(MainView),

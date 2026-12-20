@@ -119,6 +119,12 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn apply_git_history_refresh(&mut self, history: GitHistorySnapshot) {
+        // Changed commits can shift rows. Keep matching by identity across the refresh.
+        if let Some((_, ClickTarget::History(_, row))) = &mut self.mouse.last_click
+            && self.git_history.commits != history.commits
+        {
+            *row = None;
+        }
         let selection = self
             .history_restore
             .take()

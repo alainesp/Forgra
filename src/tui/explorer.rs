@@ -285,6 +285,17 @@ impl TuiApp {
     }
 
     pub(super) fn open_file_tab(&mut self, path: Utf8PathBuf) {
+        self.open_file_with_mode(path, TabOpenMode::Permanent);
+    }
+
+    pub(super) fn open_file_with_mode(&mut self, path: Utf8PathBuf, mode: TabOpenMode) {
+        if self.request_prompt_settings_continuation(PromptSettingsContinuation::OpenFile(
+            path.clone(),
+            mode,
+        )) {
+            self.focus_pane = FocusPane::Main;
+            return;
+        }
         if path.is_dir() {
             return;
         }
@@ -298,12 +309,17 @@ impl TuiApp {
         if let Some(tab_id) = self.find_tab_in_active_pane(
             |tab| matches!(&tab.kind, MainTabKind::File(file) if file.link_origin.is_none() && file.path == path),
         ) {
-            self.activate_tab_by_id(tab_id);
+            self.activate_document_tab(tab_id, mode);
             return;
         }
         let tab = read_only_file_tab(&self.base_dir, path, 0, 0);
-        self.push_tab(MainTabKind::File(tab));
-        self.focus_pane = FocusPane::Main;
+        if mode == TabOpenMode::Preview
+            && let FileContent::Unreadable(error) = &tab.content
+        {
+            self.error_message = Some(format!("file open failed: {error}"));
+            return;
+        }
+        self.push_document_tab(MainTabKind::File(tab), mode);
     }
 
     fn resolve_live_file_tab_path(&self, path: &Utf8Path) -> Result<Utf8PathBuf> {

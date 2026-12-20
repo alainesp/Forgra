@@ -10,6 +10,9 @@ use crate::path_containment::ContainmentRoots;
 use camino::Utf8Path;
 
 pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<WorkspaceTabState> {
+    if tab.preview {
+        return None;
+    }
     let kind = match &tab.kind {
         MainTabKind::Core(view) => WorkspaceTabKindState::Core {
             view: main_view_id(*view).to_owned(),

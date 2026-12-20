@@ -64896,7 +64896,12 @@ fn mouse_double_click_on_git_file_opens_diff_tab() {
     let x = app.layout.side_panel.unwrap().x + 2;
 
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, row.y));
+    let id = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(id).unwrap().preview);
+    assert_eq!(app.focus_pane, FocusPane::Main);
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, row.y));
+    assert_eq!(app.active_tab_id(), Some(id));
+    assert!(!app.tab_by_id(id).unwrap().preview);
 
     assert!(matches!(
         active_tab_kind(&app),
@@ -72658,6 +72663,182 @@ fn mouse_click_on_inactive_file_tab_updates_pane_selection() {
 }
 
 #[test]
+fn preview_tab_directory_conflict_and_folder_picker() {
+    let (_temp, root) = temp_root();
+    let dir = root.join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("child"), "text").unwrap();
+    let path = root.join("keep.txt");
+    fs::write(&path, "text").unwrap();
+    let mut app = test_app(root);
+    app.open_file_with_mode(path, TabOpenMode::Preview);
+    let id = app.active_tab_id().unwrap();
+    app.reveal_side_panel(SidePanel::Explorer);
+    render_to_text(&mut app, 140, 30);
+    let x = app.layout.side_panel.unwrap().x + 2;
+    let row = app
+        .layout
+        .explorer_row_hits
+        .iter()
+        .find(|hit| app.explorer.rows[hit.index].path == dir)
+        .unwrap();
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), x, row.y);
+    app.handle_mouse_event(click);
+    assert!(!app.explorer.selected_row().unwrap().expanded);
+    app.handle_mouse_event(click);
+    assert!(app.explorer.selected_row().unwrap().expanded);
+    assert_eq!(app.active_tab_id(), Some(id));
+
+    app.reveal_side_panel(SidePanel::Git);
+    app.publish_git_status(parse_git_status_porcelain_z(
+        b"## main\0UU conflict.txt\0?? folder/\0",
+    ));
+    render_to_text(&mut app, 140, 30);
+    for path in ["conflict.txt", "folder/"] {
+        let y = app
+            .layout
+            .git_row_hits
+            .iter()
+            .find(|hit| {
+                app.git_rows()[hit.index]
+                    .entry()
+                    .is_some_and(|entry| entry.path == path)
+            })
+            .unwrap()
+            .y;
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+        app.handle_mouse_event(click);
+        assert_eq!(app.active_tab_id(), Some(id));
+        assert!(app.git_view.menu.is_none());
+        app.handle_mouse_event(click);
+        if path == "conflict.txt" {
+            assert!(app.git_view.menu.take().is_some());
+        } else {
+            assert!(matches!(
+                active_tab_kind(&app),
+                Some(MainTabKind::GitDiff(_))
+            ));
+            assert!(!app.active_pane_tab().unwrap().preview);
+        }
+        assert!(app.tab_by_id(id).unwrap().preview);
+    }
+}
+
+#[test]
+fn preview_tab_render_keep_close_and_restore() {
+    let (_temp, root) = temp_root();
+    let path = root.join("日本語-long-document.md");
+    fs::write(&path, "# Title\n".repeat(40)).unwrap();
+    let mut app = test_app(root.clone());
+    app.open_file_with_mode(path.clone(), TabOpenMode::Preview);
+    let id = app.active_tab_id().unwrap();
+    for width in [120, 120, 30] {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, width, 20);
+        let hit = app.layout.tab_hits.iter().find(|h| h.id == id).unwrap();
+        let y = app.layout.pane_hits[0].tab_strip.y;
+        let marker = &buffer[(hit.x_start + 1, y)];
+        assert_eq!(marker.symbol(), "~");
+        assert!(marker.modifier.contains(Modifier::ITALIC));
+        let close = &buffer[(hit.close_x, y)];
+        assert_eq!(close.symbol(), "x");
+        assert!(!close.modifier.contains(Modifier::ITALIC));
+    }
+    let hit = app
+        .layout
+        .tab_hits
+        .iter()
+        .find(|h| h.id == id)
+        .unwrap()
+        .clone();
+    let y = app.layout.pane_hits[0].tab_strip.y;
+    app.handle_tab_strip_mouse_down(hit.close_x, y);
+    assert!(app.tab_by_id(id).is_none());
+
+    app.open_file_with_mode(path, TabOpenMode::Preview);
+    let kept = app.active_tab_id().unwrap();
+    render_to_text(&mut app, 120, 20);
+    let x = app
+        .layout
+        .tab_hits
+        .iter()
+        .find(|h| h.id == kept)
+        .unwrap()
+        .x_start
+        + 2;
+    let y = app.layout.pane_hits[0].tab_strip.y;
+    let MainTabKind::File(file) = &mut app.tab_mut_by_id(kept).unwrap().kind else {
+        panic!()
+    };
+    file.scroll = 7;
+    file.view_mode = FileViewMode::Source;
+    app.handle_tab_strip_mouse_down(x, y);
+    assert!(app.tab_by_id(kept).unwrap().preview);
+    app.handle_tab_strip_mouse_down(x, y);
+    assert!(!app.tab_by_id(kept).unwrap().preview);
+    assert!(
+        matches!(active_tab_kind(&app), Some(MainTabKind::File(f)) if f.scroll == 7 && f.view_mode == FileViewMode::Source)
+    );
+    let other = root.join("other.txt");
+    fs::write(&other, "other").unwrap();
+    app.open_file_with_mode(other, TabOpenMode::Preview);
+    let transient = app.active_tab_id().unwrap();
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    let restored = test_app(root);
+    assert!(restored.tab_by_id(kept).is_some());
+    assert!(restored.tab_by_id(transient).is_none());
+}
+
+#[test]
+fn preview_tab_pane_local_replacement_and_moves() {
+    let (_temp, root) = temp_root();
+    let a = root.join("a");
+    let b = root.join("b");
+    let c = root.join("c");
+    for path in [&a, &b, &c] {
+        fs::write(path, "text").unwrap();
+    }
+    let mut app = test_app(root.clone());
+    let left = app.active_pane_id;
+    app.open_file_with_mode(a.clone(), TabOpenMode::Preview);
+    let first = app.active_tab_id().unwrap();
+    app.open_file_tab(b.clone());
+    let permanent = app.active_tab_id().unwrap();
+    app.open_file_with_mode(c.clone(), TabOpenMode::Preview);
+    let second = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(first).is_none());
+    assert_eq!(app.pane_tree.tab_index_in_pane(left, second), Some(1));
+    app.open_file_with_mode(root.join("missing"), TabOpenMode::Preview);
+    assert_eq!(app.active_tab_id(), Some(second));
+    app.open_file_with_mode(b.clone(), TabOpenMode::Preview);
+    assert_eq!(app.active_tab_id(), Some(permanent));
+    assert!(app.tab_by_id(second).unwrap().preview);
+    render_to_text(&mut app, 220, 40);
+    app.split_active_pane_right();
+    let right = app.active_pane_id;
+    assert_ne!(left, right);
+    app.open_file_with_mode(a.clone(), TabOpenMode::Preview);
+    let third = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(second).unwrap().preview);
+    app.move_tab_to_pane(third, right, Some(0));
+    assert!(!app.tab_by_id(third).unwrap().preview);
+    app.open_file_with_mode(c.clone(), TabOpenMode::Preview);
+    let fourth = app.active_tab_id().unwrap();
+    app.move_tab_to_pane(fourth, left, None);
+    assert!(!app.tab_by_id(fourth).unwrap().preview);
+    assert!(app.tab_by_id(second).unwrap().preview);
+    app.activate_tab_by_id(second);
+    render_to_text(&mut app, 220, 40);
+    app.split_active_pane_right();
+    assert!(!app.tab_by_id(second).unwrap().preview);
+    app.open_file_with_mode(a.clone(), TabOpenMode::Preview);
+    let last = app.active_tab_id().unwrap();
+    app.open_file_tab(a);
+    assert_eq!(app.active_tab_id(), Some(last));
+    assert!(!app.tab_by_id(last).unwrap().preview);
+}
+
+#[test]
 fn mouse_double_click_on_explorer_file_opens_file_tab() {
     let (_temp, root) = temp_root();
     let file = root.join("README.md");
@@ -72675,7 +72856,12 @@ fn mouse_double_click_on_explorer_file_opens_file_tab() {
     let x = app.layout.side_panel.unwrap().x + 2;
 
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, row.y));
+    let id = app.active_tab_id().unwrap();
+    assert!(app.tab_by_id(id).unwrap().preview);
+    assert_eq!(app.focus_pane, FocusPane::Main);
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, row.y));
+    assert_eq!(app.active_tab_id(), Some(id));
+    assert!(!app.tab_by_id(id).unwrap().preview);
 
     assert!(matches!(
         active_tab_kind(&app),
@@ -79995,6 +80181,7 @@ fn git_diff_checkpoint_execution_and_reused_pool_are_isolated() {
         app.refresh_tasks();
         app.open_implementation_checkpoint_diff_tabs(id, "implement")
             .unwrap();
+        assert!(!app.active_pane_tab().unwrap().preview);
         finish_diff_loads(&mut app);
         run.metadata.step_mut("implement").unwrap().attempts += 1;
         store.replace_metadata(&run.metadata).unwrap();
@@ -81260,7 +81447,7 @@ fn markdown_ctrl_click_file_restores_source_and_blocks_escape() {
     fs::write(&escaped, "secret").unwrap();
     fs::write(&file,format!("[local](next.md#next-section) [outside](<{}>) [line](next.md#L3) [bad](next.md#absent)",escaped.as_str().replace('\\',"/"))).unwrap();
     let mut app = test_app(root);
-    app.open_file_tab(file);
+    app.open_file_with_mode(file, TabOpenMode::Preview);
     let id = app.active_tab_id();
     let click = |app: &mut TuiApp, label: &str, mods| {
         let buffer = {
@@ -81301,6 +81488,8 @@ fn markdown_ctrl_click_file_restores_source_and_blocks_escape() {
             panic!()
         };
         assert_eq!(tab.link_origin, id, "{:?}", app.error_message);
+        assert!(!app.active_pane_tab().unwrap().preview);
+        assert!(app.tab_by_id(id.unwrap()).unwrap().preview);
         assert_eq!(tab.view_mode, mode);
         assert_eq!(tab.scroll, 2);
         app.close_active_tab();

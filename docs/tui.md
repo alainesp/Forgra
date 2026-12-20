@@ -706,6 +706,12 @@ Source-backed rows preserve original and sanitized labels. Deletion records the 
 
 ## Repository views
 
+Click a file in Explorer, Git status, or Git History to focus a read-only preview. Each pane shares one preview across these views. Its italic title starts with `~ `. The first preview opens at the end of the tab strip. Clicking another file replaces the preview in place. Clicking a permanent tab’s file activates that tab and leaves the preview open.
+
+Double-click the sidebar file or the preview tab title to keep it. Pressing `Enter`, choosing **Diff**, or opening a file or diff from the command palette also opens it permanently. Keeping a preview preserves its position, cursor, scroll, Markdown mode and diff layout. Reordering it, moving it to another pane or splitting it into a new pane also keeps it.
+
+Scrolling, navigating and changing the Markdown or diff display leave the preview temporary. Close it like any other tab. Only permanent file and diff tabs return after a restart.
+
 Explorer excludes runtime/heavy directories such as `.git`, `.forgra`, `target`, and `node_modules`. Expanding and collapsing directories filters the repository projection without filesystem access. File tabs remain read-only.
 
 **Explorer icons.** The existing `icons` setting in `.forgra/tui.json` controls the display. The default `unicode` mode puts labels such as `Rs`, `Py`, and `JS` or symbols such as `♫` in two terminal columns. For `nerd`, select a [Nerd Fonts 3.3](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.3.0) compatible monospace font in your terminal. Forgra reserves one cell for its glyphs and does no font detection. Both modes add a space before the name, distinguish open and closed folders, and color icons independently of Git status. Default and dark use the dark color set, light uses the light set, and high contrast uses bright theme colors. Selection covers the entire row. The `ascii` mode retains `[D]`, `[F]`, and the Git row colors.
@@ -734,7 +740,7 @@ Nonempty groups appear in order of Conflicts, Staged, Unstaged, Untracked and St
 | `!` | Conflict |
 | `*` suffix | Partially staged. The file appears on both sides with each side’s change letter and counts once in the header. |
 
-Click once to select a row. Double-click a file or press `Enter` to open its read-only diff. Conflicts offer details only. The bottom bar follows the selection. Click **More** or press `.` for the escaped path, original rename path, change details and available commands. In menus, use the arrow keys and `Enter` or click a command. Scroll with the wheel or `Page Up` and `Page Down`. Press `Esc` or click outside to dismiss. With two usable rows the header hides. With one, use `.` for actions.
+Click a file to preview its diff. Double-click it or press `Enter` to keep it. Conflicts offer details only. The bottom bar follows the selection. Click **More** or press `.` for the escaped path, original rename path, change details and available commands. In menus, use the arrow keys and `Enter` or click a command. Scroll with the wheel or `Page Up` and `Page Down`. Press `Esc` or click outside to dismiss. With two usable rows the header hides. With one, use `.` for actions.
 
 Shortcuts for the selected file, group or stash work only in Git status.
 
@@ -761,7 +767,7 @@ History shows up to 50 commits from HEAD and its configured upstream. An `↑` (
 | `→` | Expand the commit, then press again to select its first file. |
 | `←` | Return from a file to its commit, or collapse that commit. |
 | `Enter` | Toggle a commit, retry a failed file load, or open the selected file’s read-only diff. |
-| Click | Toggle a commit or select a file. Double-click a file to open its diff. |
+| Click | Toggle a commit or preview a file’s diff. Double-click the file to keep the diff. |
 
 ### Git diffs
 

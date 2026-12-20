@@ -44,6 +44,42 @@ impl TuiApp {
         self.sync_context_from_active_tab();
     }
 
+    pub(in crate::tui) fn keep_tab(&mut self, id: u64) {
+        if let Some(tab) = self.tab_mut_by_id(id) {
+            tab.preview = false;
+        }
+    }
+
+    pub(in crate::tui) fn activate_document_tab(&mut self, id: u64, mode: TabOpenMode) {
+        self.activate_tab_by_id(id);
+        if mode == TabOpenMode::Permanent && self.active_tab_id() == Some(id) {
+            self.keep_tab(id);
+        }
+    }
+
+    pub(in crate::tui) fn push_document_tab(&mut self, kind: MainTabKind, mode: TabOpenMode) {
+        let preview = mode == TabOpenMode::Preview;
+        if preview
+            && let Some(old) = self.find_tab_in_active_pane(|tab| tab.preview)
+            && let Some(index) = self.tab_index_by_id(old)
+        {
+            let id = self.next_tab_id;
+            if !self.pane_tree.replace_tab(self.active_pane_id, old, id) {
+                return;
+            }
+            self.next_tab_id += 1;
+            self.clear_transient_tab_pickers();
+            self.cleanup_removed_tab(old, index);
+            self.tabs[index] = MainTab { id, kind, preview };
+            self.finish_tab_activation(self.active_pane_id, id, index);
+        } else {
+            self.push_tab(kind);
+            self.tabs[self.active_tab].preview = preview;
+            self.focus_pane = FocusPane::Main;
+        }
+        self.refresh_git_diff_tab_titles();
+    }
+
     pub(in crate::tui) fn push_tab(&mut self, kind: MainTabKind) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;

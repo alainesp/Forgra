@@ -536,10 +536,8 @@ impl TuiApp {
                 return;
             }
             TuiTaskMessage::Deferred { task_key, reason } => {
-                if let Some(active) = self.active_tasks.remove(&task_key)
-                    && let Some(id) = active.task_id
-                {
-                    self.replace_active_task_tab(task_key, id);
+                if let Some(id) = active.task_id {
+                    self.release_queued_slot(task_key, id);
                     if let Some(p) = self.dashboard_task_projections.get_mut(&id) {
                         p.git_wait = Some(reason.clone());
                     }

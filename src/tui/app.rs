@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct TuiApp {
     pub(super) workflows: Vec<WorkflowSummary>,
+    pub(super) queue_order: queue_order::QueueOrder,
+    pub(super) parked_launches: BTreeMap<Uuid, ParkedLaunch>,
     pub(super) recent_tasks: Vec<RecentTask>,
     pub(super) terminal_title_counts: TerminalTitleCounts,
     pub(super) recent_task_cache: RecentTaskCache,
@@ -391,6 +393,11 @@ impl TuiApp {
             crate::opencode_trust::evaluate_opencode_trust(&state_dir, &forgra_config).ok();
         let opencode_ask_trusted =
             crate::opencode_trust::ask::workflow_trusted(&state_dir, &forgra_config);
+        let mut order_error = None;
+        let queue_order = queue_order::QueueOrder::load(&state_dir).unwrap_or_else(|error| {
+            order_error = Some(format!("Loading queue order: {error:#}"));
+            Default::default()
+        });
         let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
         let mut composer = ComposerState::from_config_with_history(
             config.composer.clone(),
@@ -474,6 +481,8 @@ impl TuiApp {
             terminal_title_counts: TerminalTitleCounts::default(),
             recent_task_cache,
             dashboard_audit_cache: DashboardAuditCache::default(),
+            queue_order,
+            parked_launches: BTreeMap::new(),
             dashboard_task_projections: BTreeMap::new(),
             live_acp_usage: Default::default(),
             live_step_costs: BTreeMap::new(),
@@ -692,7 +701,7 @@ impl TuiApp {
             commit_generation: None,
             generated_commit_message_adapters: None,
             status_message: queue_status_message,
-            error_message: None,
+            error_message: order_error,
             card_reading: CardReading::default(),
             confirmation_rows: ReadingRows::default(),
             progress_rows: ReadingRows::default(),

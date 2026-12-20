@@ -1665,7 +1665,16 @@ impl TuiApp {
                     self.dashboard_active_task_cards(&indexes, now, visible_user_question_owner);
                 cards.extend(recent_cards);
                 cards.extend(session_cards);
-                sort_dashboard_cards(&mut cards);
+                for (_, card) in &mut cards {
+                    if card.section == DashboardCardSection::Queued
+                        && let Some(task) = card.task_id.and_then(|id| indexes.recent(id))
+                        && let Some(launch) = self.movable_launch(task)
+                    {
+                        card.actions
+                            .insert(0, DashboardCardAction::MoveToFront(launch));
+                    }
+                }
+                sort_dashboard_cards(self, &mut cards);
                 cards.into_iter().map(|(_, card)| card).collect()
             }
             DashboardTaskFeed::Archived => {
@@ -2895,16 +2904,62 @@ impl TuiApp {
         self.launch_why(origin, tx);
     }
 
+    fn move_card_to_front(
+        &mut self,
+        selection: TaskCardSelection,
+        launch: queue_order::Launch,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let cards = self.dashboard_cards();
+        let card = cards
+            .iter()
+            .find(|card| {
+                card.action_selection == selection
+                    && card
+                        .actions
+                        .contains(&DashboardCardAction::MoveToFront(launch))
+            })
+            .context("this queued launch is no longer available")?;
+        let displayed: Vec<_> = cards.iter().filter_map(|card| card.task_id).collect();
+        let count = self.promote_launch(launch, &displayed)?;
+        if count.is_some() {
+            self.try_start_queued_tasks(app_tx);
+        }
+        self.dashboard_frame_cache.clear();
+        self.dashboard_scroll = 0;
+        self.selected_task_card = self
+            .dashboard_cards()
+            .iter()
+            .find(|card| card.task_id == Some(launch.task_id))
+            .map(|card| card.selection);
+        let name = &card.name;
+        self.status_message = Some(match count {
+            None => format!("{name} is already at the front"),
+            Some(0) => format!("Moved {name} to the front"),
+            Some(1) => format!("Moved {name} and 1 prerequisite to the front"),
+            Some(n) => format!("Moved {name} and {n} prerequisites to the front"),
+        });
+        Ok(())
+    }
+
     pub(super) fn activate_dashboard_card_action(
         &mut self,
         selection: TaskCardSelection,
         action: DashboardCardAction,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
-        if !matches!(action, DashboardCardAction::Why(_)) {
+        if !matches!(
+            action,
+            DashboardCardAction::Why(_) | DashboardCardAction::MoveToFront(_)
+        ) {
             self.selected_task_card = Some(selection);
         }
         match action {
+            DashboardCardAction::MoveToFront(launch) => {
+                if let Err(error) = self.move_card_to_front(selection, launch, app_tx) {
+                    self.error_message = Some(format!("Could not move to front: {error:#}"));
+                }
+            }
             DashboardCardAction::Why(o) => {
                 self.launch_why(Some(o), app_tx);
             }
@@ -2937,6 +2992,7 @@ impl TuiApp {
             self.archived_task_card = Some(selection);
         }
         match action {
+            DashboardCardAction::MoveToFront(_) => {}
             DashboardCardAction::Why(o) => {
                 self.launch_why(Some(o), app_tx);
             }
@@ -3907,11 +3963,26 @@ fn dashboard_action_segments(
         return segments;
     }
     let inter_segment_gap = usize::from(DASHBOARD_CARD_GAP);
-    let group_width = segments
+    let mut group_width = segments
         .iter()
         .map(|segment| segment.width)
         .sum::<usize>()
         .saturating_add(inter_segment_gap.saturating_mul(segments.len().saturating_sub(1)));
+    if group_width > usize::from(content_width)
+        && segments
+            .iter()
+            .any(|segment| matches!(segment.action, DashboardCardAction::MoveToFront(_)))
+    {
+        for segment in &mut segments {
+            let icon = dashboard_action_icon(segment.action, mode);
+            group_width -= segment.width - display_width(icon);
+            segment.text = icon.to_owned();
+            segment.width = display_width(icon);
+            if group_width <= usize::from(content_width) {
+                break;
+            }
+        }
+    }
     let mut x_offset = usize::from(content_width).saturating_sub(group_width);
     for segment in &mut segments {
         segment.x_offset = x_offset;
@@ -4184,14 +4255,16 @@ fn dashboard_interactive_session_sort_key(
     }
 }
 
-fn sort_dashboard_cards(cards: &mut [(DashboardTaskSortKey, DashboardCard)]) {
+fn sort_dashboard_cards(app: &TuiApp, cards: &mut [(DashboardTaskSortKey, DashboardCard)]) {
     cards.sort_by(|(left_key, left_card), (right_key, right_card)| {
         left_card
             .section
             .cmp(&right_card.section)
             .then_with(|| match left_card.section {
-                DashboardCardSection::Queued => dashboard_queued_sort_key(*left_key, left_card)
-                    .cmp(&dashboard_queued_sort_key(*right_key, right_card)),
+                DashboardCardSection::Queued => {
+                    dashboard_queued_sort_key(app, *left_key, left_card)
+                        .cmp(&dashboard_queued_sort_key(app, *right_key, right_card))
+                }
                 DashboardCardSection::Active
                 | DashboardCardSection::Favorite
                 | DashboardCardSection::Done => right_key.cmp(left_key),
@@ -4200,10 +4273,16 @@ fn sort_dashboard_cards(cards: &mut [(DashboardTaskSortKey, DashboardCard)]) {
 }
 
 fn dashboard_queued_sort_key(
+    app: &TuiApp,
     key: DashboardTaskSortKey,
     card: &DashboardCard,
-) -> (bool, OffsetDateTime, DashboardTaskSortTieBreaker) {
-    (card.queued_active_fallback, key.created_at, key.tie_breaker)
+) -> (usize, bool, OffsetDateTime, DashboardTaskSortTieBreaker) {
+    (
+        card.task_id.map_or(usize::MAX, |id| app.queue_rank(id)),
+        card.queued_active_fallback,
+        key.created_at,
+        key.tie_breaker,
+    )
 }
 
 fn dashboard_card_section(
@@ -4824,6 +4903,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
         IconMode::Ascii => match action {
             DashboardCardAction::Favorite(false) => "f",
             DashboardCardAction::Favorite(true) => "*",
+            DashboardCardAction::MoveToFront(_) => "^",
             DashboardCardAction::Abort => "a",
             DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "r",
@@ -4834,6 +4914,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
         IconMode::Unicode => match action {
             DashboardCardAction::Favorite(false) => "☆",
             DashboardCardAction::Favorite(true) => "★",
+            DashboardCardAction::MoveToFront(_) => "↑",
             DashboardCardAction::Abort => "✕",
             DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "↻",
@@ -4844,6 +4925,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
         IconMode::Nerd => match action {
             DashboardCardAction::Favorite(false) => "",
             DashboardCardAction::Favorite(true) => "",
+            DashboardCardAction::MoveToFront(_) => "",
             DashboardCardAction::Abort => "󰜺",
             DashboardCardAction::Why(_) => "w",
             DashboardCardAction::Resume => "",
@@ -4857,6 +4939,7 @@ fn dashboard_action_icon(action: DashboardCardAction, mode: IconMode) -> &'stati
 fn dashboard_action_label(action: DashboardCardAction) -> &'static str {
     match action {
         DashboardCardAction::Favorite(_) => "fav",
+        DashboardCardAction::MoveToFront(_) => "Move to front",
         DashboardCardAction::Abort => "abort",
         DashboardCardAction::Why(_) => "Why",
         DashboardCardAction::Resume => "resume",
@@ -4869,9 +4952,10 @@ fn dashboard_action_label(action: DashboardCardAction) -> &'static str {
 fn dashboard_action_style(action: DashboardCardAction, palette: ThemePalette) -> Style {
     let bg = match action {
         DashboardCardAction::Abort | DashboardCardAction::Cleanup => palette.error,
-        DashboardCardAction::Why(_) | DashboardCardAction::Apply | DashboardCardAction::Resume => {
-            palette.success
-        }
+        DashboardCardAction::MoveToFront(_)
+        | DashboardCardAction::Why(_)
+        | DashboardCardAction::Apply
+        | DashboardCardAction::Resume => palette.success,
         DashboardCardAction::Favorite(_) | DashboardCardAction::Queue => palette.warning,
     };
     Style::default()

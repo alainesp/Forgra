@@ -169,6 +169,7 @@ mod project_launcher;
 mod project_picker;
 mod projections;
 mod pty_tab;
+mod queue_order;
 mod queue_status;
 mod queue_tab;
 mod runtime;

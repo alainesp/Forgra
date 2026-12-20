@@ -533,6 +533,7 @@ pub(in crate::tui) struct DialogAnchor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum DashboardCardAction {
+    MoveToFront(queue_order::Launch),
     Why(crate::diagnostic::Origin),
     Favorite(bool),
     Abort,

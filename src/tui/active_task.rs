@@ -12,6 +12,7 @@ pub(super) enum SlotReservation {
 pub(super) struct ActiveTask {
     pub(super) progress: crate::agent_progress::Progress,
     pub(super) phase: ActiveTaskPhase,
+    pub(super) launch_id: Option<Uuid>,
     pub(super) worker_exited: bool,
     pub(super) reservation: Option<SlotReservation>,
     pub(super) answer_order: Option<u64>,
@@ -366,6 +367,7 @@ impl ActiveTask {
     ) -> Self {
         Self {
             phase: ActiveTaskPhase::Queued,
+            launch_id: None,
             worker_exited: false,
             reservation: None,
             answer_order: None,

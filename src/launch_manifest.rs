@@ -51,6 +51,8 @@ impl LaunchStorageError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuiLaunchManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch_id: Option<Uuid>,
     version: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     acp_backed: bool,
@@ -90,6 +92,7 @@ impl TuiLaunchOperation {
 impl TuiLaunchManifest {
     fn new(operation: TuiLaunchOperation) -> Self {
         let mut manifest = Self {
+            launch_id: Some(Uuid::new_v4()),
             version: TUI_LAUNCH_MANIFEST_VERSION,
             acp_backed: false,
             serial_predecessors: Vec::new(),
@@ -126,6 +129,7 @@ impl TuiLaunchManifest {
     }
 
     pub(crate) fn into_resume_workflow(mut self, options: TaskOptions) -> Self {
+        self.launch_id = Some(Uuid::new_v4());
         self.operation = TuiLaunchOperation::Resume { options };
         self.refresh_acp_backed();
         self
@@ -159,6 +163,9 @@ impl TuiLaunchManifest {
     // Preparation resolves project preferences against the target, which may
     // differ from the workspace that built the launch request.
     pub(crate) fn with_prepared_minimum(mut self, base: &Utf8Path, task_id: Uuid) -> Result<Self> {
+        // Both enqueue and resume prepare a new launch, even when reusing a
+        // saved manifest. Hydration and Git deferrals keep the existing ID.
+        self.launch_id = Some(Uuid::new_v4());
         if let TuiLaunchOperation::Start { options, .. } = &mut self.operation {
             let metadata = ArtifactStore::find_from(base, task_id)?.read_metadata()?;
             options.review_minimum = crate::task_options::review_minimum(&metadata);

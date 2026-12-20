@@ -8,6 +8,7 @@ use std::cell::Cell;
 thread_local! {
     static PROJECTION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
     static DASHBOARD_AUDIT_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+    pub(super) static SERIAL_PREDECESSOR_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -382,6 +383,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) manifest: Option<Result<Arc<TuiLaunchManifest>, String>>,
     pub(in crate::tui) dependency_transition: bool,
     pub(in crate::tui) serial_ready: bool,
+    pub(in crate::tui) dependency_wait: bool,
     pub(in crate::tui) git_wait: Option<String>,
     pub(in crate::tui) review_efforts:
         BTreeMap<String, crate::task_runner::review_effort::ReviewEffortContext>,
@@ -458,9 +460,10 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
         }
     }
     let mut gate = crate::checkout_gate::Projection::default();
+    let batch_heads = serial_batch_heads(&tasks);
     let mut dashboard = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for task in &mut tasks {
+    for task in &tasks {
         seen.insert(task.metadata.id);
         let signature = dashboard_audit_signature(task);
         let mut projection = match audit_cache.entries.get(&task.metadata.id) {
@@ -477,7 +480,11 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                 projection
             }
         };
-        project_task_actions(base, task, &mut projection, &mut gate);
+        project_task_actions(base, task, &batch_heads, &mut projection, &mut gate);
+        dashboard.insert(task.metadata.id, projection);
+    }
+    for task in &mut tasks {
+        let projection = &dashboard[&task.metadata.id];
         for step in &mut task.metadata.steps {
             if let Some(projected) = projection.steps.get(&step.id)
                 && !projected.historical_acp_aggregates.is_empty()
@@ -491,7 +498,6 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
                     .extend_from_slice(&projected.historical_acp_aggregates);
             }
         }
-        dashboard.insert(task.metadata.id, projection);
     }
     audit_cache
         .entries
@@ -521,10 +527,41 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
     })
 }
 
+// Only the first queued item in each serial batch can be ready. Keep its
+// earlier items for the full dependency check, including delivery state.
+fn serial_batch_heads(tasks: &[RecentTask]) -> BTreeMap<Uuid, Vec<Uuid>> {
+    let mut batches = BTreeMap::new();
+    for task in tasks {
+        if let Some(batch) = queue_order::serial_for_each_batch_id(&task.metadata) {
+            batches
+                .entry(batch)
+                .or_insert_with(Vec::new)
+                .push(&task.metadata);
+        }
+    }
+    let mut heads = BTreeMap::new();
+    for mut items in batches.into_values() {
+        items.sort_unstable_by_key(|item| (item.created_at, item.id));
+        if let Some(index) = items.iter().position(|item| {
+            matches!(
+                item.status,
+                TaskStatus::Queued | TaskStatus::WaitingForDependencies
+            )
+        }) {
+            heads.insert(
+                items[index].id,
+                items[..index].iter().map(|item| item.id).collect(),
+            );
+        }
+    }
+    heads
+}
+
 // Action inputs have a different lifetime from the invocation audit cache.
 fn project_task_actions(
     base: &Utf8Path,
     task: &RecentTask,
+    batch_heads: &BTreeMap<Uuid, Vec<Uuid>>,
     projection: &mut DashboardTaskProjection,
     gate: &mut crate::checkout_gate::Projection,
 ) {
@@ -553,11 +590,25 @@ fn project_task_actions(
             projection.dependency_transition =
                 evaluation.is_satisfied() || evaluation.problem_message().is_some();
         }
+        if task.metadata.status == TaskStatus::Queued && !task.metadata.depends_on.is_empty() {
+            projection.dependency_wait =
+                !evaluate_task_dependencies(base, &task.metadata).is_satisfied();
+        }
         if task.metadata.serial
             && let Some(Ok(manifest)) = &projection.manifest
+            && (queue_order::serial_for_each_batch_id(&task.metadata).is_none()
+                || batch_heads.contains_key(&task.metadata.id))
         {
             let mut metadata = task.metadata.clone();
             metadata.depends_on = manifest.serial_predecessors().to_vec();
+            if let Some(earlier) = batch_heads.get(&metadata.id) {
+                metadata.depends_on.extend_from_slice(earlier);
+                metadata.depends_on.sort_unstable();
+                metadata.depends_on.dedup();
+            }
+            #[cfg(all(test, feature = "tui-harness-tests"))]
+            SERIAL_PREDECESSOR_CHECKS
+                .with(|count| count.set(count.get() + metadata.depends_on.len()));
             projection.serial_ready = evaluate_task_dependencies(base, &metadata).is_satisfied();
         }
     }
@@ -601,6 +652,7 @@ fn project_task_actions(
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
 pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
+    let batch_heads = serial_batch_heads(&app.recent_tasks);
     for task in &app.recent_tasks {
         let mut projection = load_dashboard_task_projection(
             task,
@@ -610,6 +662,7 @@ pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
         project_task_actions(
             &app.state_dir,
             task,
+            &batch_heads,
             &mut projection,
             &mut Default::default(),
         );

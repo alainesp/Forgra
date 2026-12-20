@@ -35,7 +35,8 @@ pub(super) struct HarnessLimitEntry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum HarnessLimitStatus {
-    CodexUsage(ProviderRateLimitDetails),
+    CodexUsage(ProviderRateLimitDetails, i64),
+    Stale(ProviderRateLimitDetails, i64, String),
     Error { message: String },
 }
 
@@ -52,6 +53,69 @@ struct CodexUsageWindow {
     duration_mins: u64,
     used_percent: f64,
     resets_at_epoch_secs: Option<i64>,
+}
+
+struct WindowValue {
+    text: String,
+    tone: FooterTone,
+    expired: bool,
+}
+
+fn percent_style(tone: FooterTone) -> DetailTextStyle {
+    match tone {
+        FooterTone::Error => DetailTextStyle::Error,
+        FooterTone::Warning => DetailTextStyle::Warning,
+        _ => DetailTextStyle::Muted,
+    }
+}
+
+impl WindowValue {
+    fn new(used: f64, minutes: u64, reset: Option<i64>, limited: bool, at: i64, now: i64) -> Self {
+        if reset.is_some_and(|end| end <= now) {
+            return Self {
+                text: "reset".into(),
+                tone: FooterTone::Muted,
+                expired: true,
+            };
+        }
+        let remaining = if limited { 0.0 } else { 100.0 - used };
+        Self::active(remaining, used, minutes, reset, at)
+    }
+
+    fn active(remaining: f64, used: f64, minutes: u64, reset: Option<i64>, at: i64) -> Self {
+        let text = match rounded_percent(remaining) {
+            0 if remaining > 0.0 => "<1%".into(),
+            n => format!("{n}%"),
+        };
+        let tone = limit_percent_tone(used, minutes, reset, remaining <= 0.0, at);
+        Self {
+            text,
+            tone,
+            expired: false,
+        }
+    }
+
+    fn row(&self, prefix: String, width: usize, suffix: String) -> HarnessLimitsDetailRow {
+        let padding = " ".repeat(width.saturating_sub(self.text.len()));
+        HarnessLimitsDetailRow::Styled(vec![
+            (prefix + &padding, DetailTextStyle::Normal),
+            (self.text.clone(), percent_style(self.tone)),
+            (suffix, DetailTextStyle::Normal),
+        ])
+    }
+}
+
+impl CodexUsageWindow {
+    fn value(&self, limits: &ProviderRateLimitDetails, at: i64, now: i64) -> WindowValue {
+        WindowValue::new(
+            self.used_percent,
+            self.duration_mins,
+            self.resets_at_epoch_secs,
+            limits.explicit_reached,
+            at,
+            now,
+        )
+    }
 }
 
 fn codex_usage_windows(limits: &ProviderRateLimitDetails) -> Vec<CodexUsageWindow> {
@@ -103,7 +167,7 @@ async fn refresh_harness_limits_with_snapshot(
     for harness in harnesses {
         let status = match harness.real_kind() {
             HarnessKind::Codex => match snapshot.take() {
-                Some(limits) => HarnessLimitStatus::CodexUsage(limits),
+                Some(limits) => HarnessLimitStatus::CodexUsage(limits, current_epoch_secs()),
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
             HarnessKind::Antigravity | HarnessKind::OpenCode => continue,
@@ -125,7 +189,7 @@ where
     ReadFuture: std::future::Future<Output = Result<ProviderRateLimitDetails>>,
 {
     match read().await {
-        Ok(limits) => HarnessLimitStatus::CodexUsage(limits),
+        Ok(limits) => HarnessLimitStatus::CodexUsage(limits, current_epoch_secs()),
         Err(error) => HarnessLimitStatus::Error {
             message: format!("{error:#}"),
         },
@@ -273,7 +337,11 @@ fn harness_limits_detail_rows_at(
     } else if entries.is_empty() {
         lines.push(Text("not refreshed".to_owned()));
     }
-    if let Some(elapsed) = last_refresh_elapsed {
+    if let Some(elapsed) = last_refresh_elapsed
+        && !entries
+            .iter()
+            .any(|e| matches!(e.status, HarnessLimitStatus::Stale(..)))
+    {
         lines.push(Text(format!(
             "Refreshed: {}",
             relative_elapsed_text(elapsed)
@@ -306,16 +374,31 @@ fn harness_limit_detail_rows_for_entry(
 
     let mut lines = Vec::new();
     let reset_credits = match &entry.status {
-        HarnessLimitStatus::CodexUsage(limits) => {
-            for window in codex_usage_windows(limits) {
+        HarnessLimitStatus::CodexUsage(limits, at) | HarnessLimitStatus::Stale(limits, at, _) => {
+            if let HarnessLimitStatus::Stale(_, _, message) = &entry.status {
                 lines.push(Text(format!(
-                    "  {:<6} {:>3}% left  {}",
-                    window.detail_label,
-                    remaining_percent(window.used_percent),
-                    reset_detail_text(window.resets_at_epoch_secs, now_epoch_secs)
+                    "  stale: sampled {}",
+                    relative_epoch_text(*at, now_epoch_secs)
                 )));
+                lines.push(Text(format!("  error: {message}")));
             }
-            if limits.is_reached() {
+            let windows = codex_usage_windows(limits);
+            let mut reached = windows.is_empty() && limits.explicit_reached;
+            for window in windows {
+                let value = window.value(limits, *at, now_epoch_secs);
+                reached |=
+                    !value.expired && (limits.explicit_reached || window.used_percent >= 100.0);
+                let suffix = if value.expired {
+                    String::new()
+                } else {
+                    format!(
+                        " left  {}",
+                        reset_detail_text(window.resets_at_epoch_secs, now_epoch_secs)
+                    )
+                };
+                lines.push(value.row(format!("  {:<6} ", window.detail_label), 4, suffix));
+            }
+            if reached {
                 lines.push(Text("  Rate Limit Reached".to_owned()));
             }
             Some(&limits.reset_credits)
@@ -355,10 +438,52 @@ pub(super) struct BankedResetConfirmation {
 }
 
 impl TuiApp {
+    pub(super) fn retain_failed_codex_sample(&self, entries: &mut [HarnessLimitEntry]) {
+        for entry in entries {
+            if let HarnessLimitStatus::Error { message } = &entry.status
+                && let Some(previous) = self
+                    .harness_limits
+                    .iter()
+                    .find(|old| old.harness == entry.harness)
+                && let HarnessLimitStatus::CodexUsage(details, at)
+                | HarnessLimitStatus::Stale(details, at, _) = &previous.status
+            {
+                entry.status = HarnessLimitStatus::Stale(details.clone(), *at, message.clone());
+            }
+        }
+    }
+
+    pub(super) fn next_limit_reset(&self, now: Instant) -> Option<Instant> {
+        let codex = self
+            .harness_limits
+            .iter()
+            .filter_map(|entry| match &entry.status {
+                HarnessLimitStatus::CodexUsage(details, _)
+                | HarnessLimitStatus::Stale(details, ..) => Some(details),
+                _ => None,
+            })
+            .flat_map(|details| {
+                [
+                    details.codex_five_hour_window(),
+                    details.codex_weekly_window(),
+                ]
+            })
+            .flatten()
+            .filter_map(|w| w.resets_at_epoch_secs);
+        let wall = OffsetDateTime::now_utc();
+        let reset = codex
+            .chain(self.opencode_limits.resets())
+            .chain(self.agy_limits.resets())
+            .filter(|at| *at > wall.unix_timestamp())
+            .min()?;
+        let delay = OffsetDateTime::from_unix_timestamp(reset).ok()? - wall;
+        now.checked_add(delay.try_into().ok()?)
+    }
+
     fn has_current_codex_windows(&self) -> bool {
         let now = current_epoch_secs();
         self.harness_limits.iter().any(|entry| {
-            let HarnessLimitStatus::CodexUsage(limits) = &entry.status else {
+            let HarnessLimitStatus::CodexUsage(limits, _) = &entry.status else {
                 return false;
             };
             let windows = codex_usage_windows(limits);
@@ -398,7 +523,9 @@ impl TuiApp {
             rows.push(Text(format!("warning: {warning}")));
         }
         if let Some(entry) = entry {
-            if let Some(last) = self.harness_limits_last_refresh {
+            if let Some(last) = self.harness_limits_last_refresh
+                && !matches!(entry.status, HarnessLimitStatus::Stale(..))
+            {
                 rows.push(Text(format!(
                     "Refreshed: {}",
                     relative_elapsed_text(last.elapsed())
@@ -411,6 +538,18 @@ impl TuiApp {
         rows
     }
 
+    pub(super) fn has_current_weekly_sample(&self) -> bool {
+        let now = current_epoch_secs();
+        self.harness_limits.iter().any(|entry| {
+            let HarnessLimitStatus::CodexUsage(details, _) = &entry.status else {
+                return false;
+            };
+            details
+                .codex_weekly_window()
+                .is_some_and(|weekly| weekly.resets_at_epoch_secs.is_none_or(|reset| reset > now))
+        })
+    }
+
     pub(super) fn banked_reset_choice(&self) -> Result<(f64, SelectedResetCredit), &'static str> {
         if self.harness_limits_pending {
             return Err("Refreshing limits…");
@@ -421,7 +560,7 @@ impl TuiApp {
         self.harness_limits
             .iter()
             .find_map(|entry| match &entry.status {
-                HarnessLimitStatus::CodexUsage(limits) => Some(limits),
+                HarnessLimitStatus::CodexUsage(limits, _) => Some(limits),
                 _ => None,
             })
             .ok_or("Weekly allowance is unknown.")?
@@ -475,6 +614,7 @@ impl TuiApp {
         };
         if button == ConfirmationButton::Cancel
             || !self.ensure_workspace_owner("use a banked reset")
+            || !self.has_current_weekly_sample()
         {
             return;
         }
@@ -555,6 +695,7 @@ fn push_codex_footer_segments(
     segments: &mut Vec<HarnessLimitFooterSegment>,
     entry: &HarnessLimitEntry,
     limits: &ProviderRateLimitDetails,
+    at: i64,
     now_epoch_secs: i64,
 ) {
     let windows = codex_usage_windows(limits);
@@ -587,15 +728,10 @@ fn push_codex_footer_segments(
             text: label,
             tone: FooterTone::Muted,
         });
+        let value = window.value(limits, at, now_epoch_secs);
         segments.push(HarnessLimitFooterSegment {
-            text: format!("{}%", remaining_percent(window.used_percent)),
-            tone: limit_percent_tone(
-                f64::from(rounded_percent(window.used_percent)),
-                window.duration_mins,
-                window.resets_at_epoch_secs,
-                limits.is_reached(),
-                now_epoch_secs,
-            ),
+            text: value.text,
+            tone: value.tone,
         });
     }
 }
@@ -725,8 +861,15 @@ fn harness_limits_footer_segments(
             });
         }
         match &entry.status {
-            HarnessLimitStatus::CodexUsage(limits) => {
-                push_codex_footer_segments(&mut segments, entry, limits, now_epoch_secs);
+            HarnessLimitStatus::CodexUsage(limits, at)
+            | HarnessLimitStatus::Stale(limits, at, _) => {
+                push_codex_footer_segments(&mut segments, entry, limits, *at, now_epoch_secs);
+                if matches!(entry.status, HarnessLimitStatus::Stale(..)) {
+                    segments.push(HarnessLimitFooterSegment {
+                        text: " stale".into(),
+                        tone: FooterTone::Muted,
+                    });
+                }
             }
             HarnessLimitStatus::Error { .. } => {
                 segments.push(HarnessLimitFooterSegment {
@@ -794,17 +937,17 @@ fn pace_aware_limit_percent_tone(
         return static_limit_percent_tone(used_percent);
     }
     let remaining_secs = i128::from(resets_at_epoch_secs) - i128::from(now_epoch_secs);
-    let elapsed_secs = (duration_secs - remaining_secs).clamp(0, duration_secs);
-    let pace_ratio = if elapsed_secs == 0 {
-        f64::INFINITY
-    } else {
-        let expected_percent = (elapsed_secs as f64 / duration_secs as f64) * 100.0;
-        used_percent / expected_percent
-    };
-    if used_percent >= LIMIT_PACE_ERROR_FLOOR_PERCENT && pace_ratio >= LIMIT_PACE_ERROR_RATIO {
+    if remaining_secs <= 0 || remaining_secs > duration_secs {
+        return static_limit_percent_tone(used_percent);
+    }
+    let elapsed = (duration_secs - remaining_secs) as f64;
+    let consumed = used_percent * duration_secs as f64;
+    if used_percent >= LIMIT_PACE_ERROR_FLOOR_PERCENT
+        && consumed >= elapsed * 100.0 * LIMIT_PACE_ERROR_RATIO
+    {
         FooterTone::Error
     } else if used_percent >= LIMIT_PACE_WARNING_FLOOR_PERCENT
-        && pace_ratio >= LIMIT_PACE_WARNING_RATIO
+        && consumed >= elapsed * 100.0 * LIMIT_PACE_WARNING_RATIO
     {
         FooterTone::Warning
     } else {
@@ -841,10 +984,6 @@ async fn collect_codex_limits(base: &Utf8Path) -> Result<ProviderRateLimitDetail
 
 fn rounded_percent(value: f64) -> u32 {
     value.round().clamp(0.0, 100.0) as u32
-}
-
-fn remaining_percent(used_percent: f64) -> u32 {
-    rounded_percent(100.0 - used_percent)
 }
 
 fn current_epoch_secs() -> i64 {
@@ -961,7 +1100,9 @@ mod refresh_tests {
         })
         .await;
 
-        assert_eq!(status, HarnessLimitStatus::CodexUsage(expected));
+        assert!(
+            matches!(status, HarnessLimitStatus::CodexUsage(details, _) if details == expected)
+        );
         assert_eq!(calls.get(), 1);
     }
 
@@ -986,36 +1127,119 @@ mod refresh_tests {
 
     #[test]
     fn remaining_percentage_matches_codex_rounding() {
-        assert_eq!(remaining_percent(0.0), 100);
-        assert_eq!(remaining_percent(100.0), 0);
-        assert_eq!(remaining_percent(6.0), 94);
-        assert_eq!(remaining_percent(1.0), 99);
-        assert_eq!(remaining_percent(6.4), 94);
-        assert_eq!(remaining_percent(6.5), 94);
-        assert_eq!(remaining_percent(6.6), 93);
+        for (used, expected) in [
+            (0.0, "100%"),
+            (100.0, "0%"),
+            (6.4, "94%"),
+            (6.5, "94%"),
+            (6.6, "93%"),
+        ] {
+            assert_eq!(
+                WindowValue::new(used, 300, None, false, 0, 0).text,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn providers_grade_the_same_sample_and_keep_it_until_reset() {
+        use crate::opencode_limits::{GoLimits, GoMeter, Snapshot};
+        use FooterTone::{Error, Muted, Warning};
+        let at = 100;
+        let palette = ThemePalette::default();
+        for (used, elapsed, expected, tone) in [
+            (9.99, Some(1), "90%", Muted),
+            (10.0, Some(8), "90%", Warning),
+            (19.99, Some(1), "80%", Warning),
+            (20.0, Some(1), "80%", Error),
+            (24.999, Some(20), "75%", Muted),
+            (25.0, Some(20), "75%", Warning),
+            (29.999, Some(20), "70%", Warning),
+            (30.0, Some(20), "70%", Error),
+            (69.99, None, "30%", Muted),
+            (70.0, None, "30%", Warning),
+            (90.0, None, "10%", Error),
+            (99.9, Some(99), "<1%", Muted),
+            (100.0, Some(99), "0%", Error),
+        ] {
+            let seconds = elapsed.map(|pct| (100 - pct) * 180_i64);
+            let reset = seconds.map(|secs| at + secs);
+            let mut details = sample_limits();
+            details.windows[0].used_percent = used;
+            details.windows[0].resets_at_epoch_secs = reset;
+            let entries = [HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status: HarnessLimitStatus::CodexUsage(details, at),
+            }];
+            let mut agy = AntigravityLimits::default();
+            agy.models.push(Some("Gemini".into()));
+            agy.finish(
+                Ok(
+                    serde_json::from_value(serde_json::json!({"quota":{"gemini-5h":{
+                        "remaining_fraction": (100.0 - used) / 100.0, "reset_in_seconds": seconds
+                    }}}))
+                    .unwrap(),
+                ),
+                at,
+            );
+            let mut go = OpenCodeLimits::default();
+            let now = Instant::now();
+            let generation = go.begin_refresh(now);
+            let snapshot = Snapshot {
+                go: GoLimits {
+                    rolling: Some(GoMeter {
+                        used_percent: used,
+                        limited: false,
+                        resets_at_epoch_secs: reset,
+                    }),
+                    ..Default::default()
+                },
+                budgets: vec![],
+            };
+            go.finish(generation, Ok(snapshot.into()), now, at);
+            for time in [at, reset.unwrap_or(500) - 1, reset.unwrap_or(500)] {
+                let (text, grade) = if Some(time) == reset {
+                    ("reset", Muted)
+                } else {
+                    (expected, tone)
+                };
+                for spans in [
+                    harness_limits_footer_spans_at(&entries, false, palette, time).unwrap(),
+                    agy.footer_lines(time, palette).remove(0).spans,
+                    go.footer_line(&[], time, palette, 100).unwrap(),
+                ] {
+                    let value = spans.last().unwrap();
+                    assert_eq!(value.content, text, "{used} at {time}");
+                    assert_eq!(value.style, palette.footer_style(grade), "{used} at {time}");
+                }
+            }
+        }
     }
 
     #[test]
     fn codex_usage_renders_remaining_percentages() {
         let entries = [HarnessLimitEntry {
             harness: HarnessKind::Codex,
-            status: HarnessLimitStatus::CodexUsage(ProviderRateLimitDetails {
-                provider: HarnessKind::Codex,
-                explicit_reached: false,
-                reset_credits: Default::default(),
-                windows: vec![
-                    ProviderRateLimitWindow {
-                        duration_mins: CODEX_FIVE_HOUR_WINDOW_MINS,
-                        used_percent: 6.0,
-                        resets_at_epoch_secs: None,
-                    },
-                    ProviderRateLimitWindow {
-                        duration_mins: CODEX_WEEKLY_WINDOW_MINS,
-                        used_percent: 1.0,
-                        resets_at_epoch_secs: None,
-                    },
-                ],
-            }),
+            status: HarnessLimitStatus::CodexUsage(
+                ProviderRateLimitDetails {
+                    provider: HarnessKind::Codex,
+                    explicit_reached: false,
+                    reset_credits: Default::default(),
+                    windows: vec![
+                        ProviderRateLimitWindow {
+                            duration_mins: CODEX_FIVE_HOUR_WINDOW_MINS,
+                            used_percent: 6.0,
+                            resets_at_epoch_secs: None,
+                        },
+                        ProviderRateLimitWindow {
+                            duration_mins: CODEX_WEEKLY_WINDOW_MINS,
+                            used_percent: 1.0,
+                            resets_at_epoch_secs: None,
+                        },
+                    ],
+                },
+                0,
+            ),
         }];
 
         assert_eq!(

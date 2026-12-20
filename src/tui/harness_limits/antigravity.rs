@@ -22,22 +22,17 @@ struct QuotaWindow {
 }
 
 enum QuotaBalance {
-    Numeric(String, FooterTone),
+    Percent(WindowValue),
+    Amount(String),
     Status(&'static str),
 }
 
 impl QuotaBalance {
     fn text(&self) -> &str {
         match self {
-            Self::Numeric(value, _) => value,
+            Self::Percent(value) => &value.text,
+            Self::Amount(value) => value,
             Self::Status(status) => status,
-        }
-    }
-
-    fn padded(&self, width: usize) -> String {
-        match self {
-            Self::Numeric(value, _) => format!("{value:>width$}"),
-            Self::Status(status) => pad_display_width(status, width),
         }
     }
 }
@@ -48,12 +43,6 @@ impl QuotaWindow {
         let remaining = if bucket.disabled {
             QuotaBalance::Status("disabled")
         } else if let Some(fraction) = bucket.remaining_fraction {
-            let percent = (fraction * 100.0).clamp(0.0, 100.0).round_ties_even() as u8;
-            let text = if percent == 0 && fraction > 0.0 {
-                "<1%".into()
-            } else {
-                format!("{percent}%")
-            };
             let duration_mins = match window {
                 "5h" => CODEX_FIVE_HOUR_WINDOW_MINS,
                 "weekly" => CODEX_WEEKLY_WINDOW_MINS,
@@ -61,17 +50,12 @@ impl QuotaWindow {
             };
             // Allow for floating-point roundoff at inclusive thresholds. For example,
             // 55% remaining can otherwise yield just under 45% used.
-            let used_percent = 100.0 - fraction.clamp(0.0, 1.0) * 100.0;
-            let tone = limit_percent_tone(
-                used_percent + 100.0 * f64::EPSILON,
-                duration_mins,
-                resets_at,
-                fraction <= 0.0,
-                sampled_at,
-            );
-            QuotaBalance::Numeric(text, tone)
+            let remaining = fraction.clamp(0.0, 1.0) * 100.0;
+            let used = 100.0 - remaining + 100.0 * f64::EPSILON;
+            let value = WindowValue::active(remaining, used, duration_mins, resets_at, sampled_at);
+            QuotaBalance::Percent(value)
         } else if let Some(amount) = bucket.remaining_amount {
-            QuotaBalance::Numeric(amount.to_string(), FooterTone::Muted)
+            QuotaBalance::Amount(amount.to_string())
         } else {
             QuotaBalance::Status("unavailable")
         };
@@ -196,15 +180,8 @@ impl AntigravityLimits {
         matches!(view, LimitsView::Overview | LimitsView::Antigravity)
     }
 
-    pub(in crate::tui) fn next_reset_redraw(&self, now: Instant) -> Option<Instant> {
-        let sample = self.sample.as_ref()?;
-        let wall = OffsetDateTime::now_utc();
-        let reset = sample
-            .resets()
-            .filter(|at| *at > wall.unix_timestamp())
-            .min()?;
-        let delay = OffsetDateTime::from_unix_timestamp(reset).ok()? - wall;
-        now.checked_add(delay.try_into().ok()?)
+    pub(super) fn resets(&self) -> impl Iterator<Item = i64> + '_ {
+        self.sample.iter().flat_map(QuotaSample::resets)
     }
 
     fn begin_refresh(&mut self, direct: bool, now: Instant) -> bool {
@@ -280,8 +257,8 @@ impl AntigravityLimits {
                     spans.push(Span::styled(format!(" {label} "), muted));
                     let balance = bucket.balance(now);
                     let style = match balance {
-                        QuotaBalance::Numeric(_, tone) => palette.footer_style(*tone),
-                        QuotaBalance::Status(_) => muted,
+                        QuotaBalance::Percent(value) => palette.footer_style(value.tone),
+                        QuotaBalance::Amount(_) | QuotaBalance::Status(_) => muted,
                     };
                     spans.push(Span::styled(balance.text().to_owned(), style));
                 }
@@ -325,19 +302,45 @@ impl AntigravityLimits {
                     None => "agy did not report the default model. Showing all groups.".into(),
                 });
             }
+            let mut lines: Vec<_> = lines
+                .into_iter()
+                .map(HarnessLimitsDetailRow::Text)
+                .collect();
             let (window_width, balance_width) = sample.column_widths(now);
             for (group, windows) in &sample.groups {
-                lines.push(group_heading(group).to_owned());
+                lines.push(HarnessLimitsDetailRow::Text(
+                    group_heading(group).to_owned(),
+                ));
                 for (window, bucket) in windows {
                     let window = pad_display_width(window, window_width);
-                    let balance = bucket.balance(now).padded(balance_width);
                     let when = bucket
                         .resets_at
                         .map(|at| format!("({})", reset_detail_text(Some(at), now)))
                         .unwrap_or_else(|| "reset unavailable".into());
-                    lines.push(format!("  {window}  {balance}  {when}"));
+                    let prefix = format!("  {window}  ");
+                    lines.push(match bucket.balance(now) {
+                        QuotaBalance::Percent(value) => {
+                            value.row(prefix, balance_width, format!("  {when}"))
+                        }
+                        QuotaBalance::Amount(amount) => HarnessLimitsDetailRow::Text(format!(
+                            "{prefix}{amount:>balance_width$}  {when}"
+                        )),
+                        QuotaBalance::Status(status) => HarnessLimitsDetailRow::Styled(vec![
+                            (prefix, DetailTextStyle::Normal),
+                            (
+                                pad_display_width(status, balance_width),
+                                if *status == "reset" {
+                                    DetailTextStyle::Muted
+                                } else {
+                                    DetailTextStyle::Normal
+                                },
+                            ),
+                            (format!("  {when}"), DetailTextStyle::Normal),
+                        ]),
+                    });
                 }
             }
+            return lines;
         }
         lines
             .into_iter()
@@ -477,10 +480,10 @@ mod tests {
                 }))
                 .unwrap();
                 let quota = QuotaWindow::new(window, bucket, 100);
-                let QuotaBalance::Numeric(_, tone) = quota.remaining else {
+                let QuotaBalance::Percent(value) = quota.remaining else {
                     panic!("expected a percentage");
                 };
-                assert_eq!(tone, expected, "{window} {fraction} {elapsed:?}");
+                assert_eq!(value.tone, expected, "{window} {fraction} {elapsed:?}");
             }
         }
     }
@@ -600,9 +603,9 @@ mod tests {
             limits
                 .detail_rows(200)
                 .into_iter()
-                .filter_map(|row| match row {
-                    HarnessLimitsDetailRow::Text(line) => Some(line),
-                    _ => None,
+                .map(|row| {
+                    row.into_line(ThemePalette::default(), Style::default())
+                        .to_string()
                 })
                 .collect::<Vec<_>>()
                 .join("\n")

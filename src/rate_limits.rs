@@ -528,6 +528,12 @@ impl ProviderRateLimitDetails {
         let weekly = self
             .codex_weekly_window()
             .ok_or("Weekly allowance is unknown.")?;
+        if weekly
+            .resets_at_epoch_secs
+            .is_some_and(|reset| reset <= now.unix_timestamp())
+        {
+            return Err("Weekly allowance has reset.");
+        }
         if weekly.used_percent < 95.0 {
             return Err("Weekly allowance is above 5%.");
         }

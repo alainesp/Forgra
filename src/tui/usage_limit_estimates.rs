@@ -107,7 +107,7 @@ impl Measurement {
 fn readings(limits: &[HarnessLimitEntry], now: OffsetDateTime) -> Vec<LimitWindowObservation> {
     let mut readings = Vec::new();
     for entry in limits {
-        let HarnessLimitStatus::CodexUsage(details) = &entry.status else {
+        let HarnessLimitStatus::CodexUsage(details, _) = &entry.status else {
             continue;
         };
         for kind in [LimitWindowKind::FiveHour, LimitWindowKind::Weekly] {

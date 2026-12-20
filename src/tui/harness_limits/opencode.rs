@@ -5,9 +5,6 @@ use crate::opencode_limits::{Budget, BudgetCoverage, GoLimits, GoMeter, LimitsOu
 
 pub(super) const OPENCODE_LIMITS_DIALOG_MAX_AGE_SECS: i64 = 60;
 const OPENCODE_ACTIVITY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const OPENCODE_GO_ROLLING_WINDOW_MINS: u64 = CODEX_FIVE_HOUR_WINDOW_MINS;
-const OPENCODE_GO_WEEKLY_WINDOW_MINS: u64 = CODEX_WEEKLY_WINDOW_MINS;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct OpenCodeLimitsContext {
     base_dir: Utf8PathBuf,
@@ -140,35 +137,23 @@ fn format_usd_cents(cents: i64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
-fn go_remaining_percent(meter: &GoMeter) -> u32 {
-    if meter.limited {
-        0
-    } else {
-        remaining_percent(meter.used_percent)
-    }
+fn monthly_minutes(reset: i64) -> Option<u64> {
+    let end = OffsetDateTime::from_unix_timestamp(reset).ok()?;
+    let month = end.month().previous();
+    let year = end.year() - i32::from(end.month() == time::Month::January);
+    let day = end.day().min(month.length(year));
+    let start = end.replace_date(time::Date::from_calendar_date(year, month, day).ok()?);
+    (end - start).whole_minutes().try_into().ok()
 }
 
-fn go_tone(window: &'static str, meter: &GoMeter, sampled_at: i64) -> FooterTone {
-    if meter.limited {
-        return FooterTone::Error;
-    }
-    match window {
-        "5h" => limit_percent_tone(
-            meter.used_percent,
-            OPENCODE_GO_ROLLING_WINDOW_MINS,
-            meter.resets_at_epoch_secs,
-            false,
-            sampled_at,
-        ),
-        "weekly" => limit_percent_tone(
-            meter.used_percent,
-            OPENCODE_GO_WEEKLY_WINDOW_MINS,
-            meter.resets_at_epoch_secs,
-            false,
-            sampled_at,
-        ),
-        _ => static_limit_percent_tone(meter.used_percent),
-    }
+fn go_value(window: &str, meter: &GoMeter, at: i64, now: i64) -> WindowValue {
+    let reset = meter.resets_at_epoch_secs;
+    let minutes = match window {
+        "5h" => CODEX_FIVE_HOUR_WINDOW_MINS,
+        "weekly" => CODEX_WEEKLY_WINDOW_MINS,
+        _ => reset.and_then(monthly_minutes).unwrap_or_default(),
+    };
+    WindowValue::new(meter.used_percent, minutes, reset, meter.limited, at, now)
 }
 
 fn budget_tone(budget: &Budget) -> FooterTone {
@@ -433,7 +418,17 @@ impl OpenCodeLimits {
         self.capability == OpenCodeCapability::Unsupported
     }
 
-    fn footer_items(&self, active_models: &[String], _now_epoch_secs: i64) -> Vec<FooterItem> {
+    pub(super) fn resets(&self) -> impl Iterator<Item = i64> + '_ {
+        self.snapshot.iter().flat_map(|sample| {
+            let go = &sample.snapshot.go;
+            [&go.rolling, &go.weekly, &go.monthly]
+                .into_iter()
+                .flatten()
+                .filter_map(|meter| meter.resets_at_epoch_secs)
+        })
+    }
+
+    fn footer_items(&self, active_models: &[String], now_epoch_secs: i64) -> Vec<FooterItem> {
         let Some(sampled) = &self.snapshot else {
             return Vec::new();
         };
@@ -446,16 +441,18 @@ impl OpenCodeLimits {
             let Some(meter) = meter else {
                 continue;
             };
-            let tone = go_tone(window, meter, sampled.sampled_at);
-            let urgency = if meter.limited {
+            let value = go_value(window, meter, sampled.sampled_at, now_epoch_secs);
+            let urgency = if value.expired {
+                -1.0
+            } else if meter.limited {
                 100.0
             } else {
                 meter.used_percent
             };
             items.push(FooterItem {
                 kind: FooterItemKind::Go(footer_label),
-                value: format!("{}%", go_remaining_percent(meter)),
-                tone,
+                value: value.text,
+                tone: value.tone,
                 urgency,
             });
         }
@@ -639,12 +636,14 @@ impl OpenCodeLimits {
         } else {
             let go_rows: Vec<GoTableRow> = meters
                 .into_iter()
-                .map(|(window, detail_label, meter)| GoTableRow {
-                    label: detail_label.to_owned(),
-                    remaining: format!("{}% left", go_remaining_percent(meter)),
-                    tone: go_tone(window, meter, sampled_at),
-                    reset: reset_detail_text(meter.resets_at_epoch_secs, now_epoch_secs),
-                    limited: meter.limited,
+                .map(|(window, detail_label, meter)| {
+                    let value = go_value(window, meter, sampled_at, now_epoch_secs);
+                    GoTableRow {
+                        label: detail_label.to_owned(),
+                        limited: meter.limited && !value.expired,
+                        value,
+                        reset: reset_detail_text(meter.resets_at_epoch_secs, now_epoch_secs),
+                    }
                 })
                 .collect();
             let label_width = go_rows
@@ -654,7 +653,7 @@ impl OpenCodeLimits {
                 .unwrap_or(0);
             let remaining_width = go_rows
                 .iter()
-                .map(|row| display_width(&row.remaining))
+                .map(|row| display_width(&row.value.text))
                 .max()
                 .unwrap_or(0);
             let reset_width = go_rows
@@ -668,11 +667,16 @@ impl OpenCodeLimits {
                     (pad_display_width(&row.label, label_width), Normal),
                     ("  ".to_owned(), Normal),
                 ];
-                let leading = remaining_width.saturating_sub(display_width(&row.remaining));
+                let leading = remaining_width.saturating_sub(display_width(&row.value.text));
                 if leading > 0 {
                     segments.push((" ".repeat(leading), Normal));
                 }
-                segments.push((row.remaining, FooterToneStyle::tone(row.tone)));
+                segments.push((row.value.text, percent_style(row.value.tone)));
+                if row.value.expired {
+                    rows.push(Styled(segments));
+                    continue;
+                }
+                segments.push((" left".into(), Normal));
                 segments.push(("  ".to_owned(), Normal));
                 segments.push((row.reset.clone(), Normal));
                 if row.limited {
@@ -754,8 +758,7 @@ impl OpenCodeLimits {
 
 struct GoTableRow {
     label: String,
-    remaining: String,
-    tone: FooterTone,
+    value: WindowValue,
     reset: String,
     limited: bool,
 }
@@ -929,14 +932,14 @@ mod tests {
             &mut limits,
             LimitsOutcome::Limits(combined_snapshot()),
             Instant::now(),
-            1_792_890_000,
+            1_792_889_900,
         );
-        let entries = limits.footer_entries(&[], 1_792_890_000);
+        let entries = limits.footer_entries(&[], 1_792_889_900);
         assert_eq!(
             entries,
             ["OpenCode Go 5h 85% wk 70% mo 60% · budget $12.40 left"]
         );
-        let detail = limits.detail_lines(&[], 1_792_890_000).join("\n");
+        let detail = limits.detail_lines(&[], 1_792_889_900).join("\n");
         assert!(detail.contains("  5h       85% left"));
         assert!(detail.contains("$12.40 left of $20.00  All spend"));
     }
@@ -1374,7 +1377,72 @@ mod tests {
     }
 
     #[test]
-    fn tone_rules_use_pace_for_rolling_weekly_static_monthly_and_budget_thresholds() {
+    fn monthly_estimate_clamps_in_utc_and_rejects_invalid_timing() {
+        use time::macros::datetime;
+        for (end, days) in [
+            (datetime!(2023-03-31 23:59:45 UTC), 31),
+            (datetime!(2024-03-31 23:59:45 UTC), 31),
+            (datetime!(2023-03-01 00:01 UTC), 28),
+            (datetime!(2024-03-01 00:01 UTC), 29),
+            (datetime!(2024-02-29 17:15 UTC), 31),
+            (datetime!(2025-01-15 09:30 UTC), 31),
+            (datetime!(2025-05-31 14:00 UTC), 31),
+        ] {
+            let reset = end.unix_timestamp();
+            assert_eq!(monthly_minutes(reset), Some(days * 1440));
+            let start = reset - days as i64 * 86400;
+            let meter = GoMeter {
+                used_percent: 30.0,
+                limited: false,
+                resets_at_epoch_secs: Some(reset),
+            };
+            assert_eq!(
+                go_value("monthly", &meter, start + days as i64 * 17280, reset - 1).tone,
+                FooterTone::Error
+            );
+            assert_eq!(
+                go_value("monthly", &meter, start - 1, start).tone,
+                FooterTone::Muted
+            );
+        }
+        assert_eq!(monthly_minutes(i64::MAX), None);
+        assert_eq!(monthly_minutes(i64::MIN), None);
+    }
+
+    #[test]
+    fn go_expiration_removes_only_the_expired_limit_and_changes_collapse() {
+        let mut limits = OpenCodeLimits::default();
+        accept(
+            &mut limits,
+            parse(json!({"go": {
+                "rolling": {"percent": 10, "limited": true, "resetsAt": 101000},
+                "weekly": {"percent": 99.9, "limited": false}
+            }})),
+            Instant::now(),
+            100,
+        );
+        assert_eq!(
+            limits.footer_entries(&[], 100),
+            ["OpenCode Go 5h 0% wk <1%"]
+        );
+        assert_eq!(
+            limits.footer_entries(&[], 101),
+            ["OpenCode Go 5h reset wk <1%"]
+        );
+        let lines = limits.detail_lines(&[], 101).join("\n");
+        assert!(!lines.contains("limited"));
+        let palette = ThemePalette::default();
+        let collapsed = limits.footer_line(&[], 101, palette, 24).unwrap();
+        assert!(
+            collapsed
+                .iter()
+                .any(|s| s.content == "<1%" && s.style == palette.footer_style(FooterTone::Error))
+        );
+    }
+
+    #[test]
+    fn tone_rules_use_pace_for_rolling_weekly_monthly_and_budget_thresholds() {
+        let go_tone = |window: &str, meter: &GoMeter, at| go_value(window, meter, at, at).tone;
         let now = 1_700_000_000_i64;
         let rolling_resets = now + 4 * 3600 + 300; // nearly fresh window: expected ~1.7%
         let meter = |percent, limited, reset| GoMeter {
@@ -1403,11 +1471,11 @@ mod tests {
             FooterTone::Muted
         );
         assert_eq!(
-            go_tone("monthly", &meter(70.0, false, Some(now + 10)), now),
+            go_tone("monthly", &meter(70.0, false, None), now),
             FooterTone::Warning
         );
         assert_eq!(
-            go_tone("monthly", &meter(90.0, false, Some(now + 10)), now),
+            go_tone("monthly", &meter(90.0, false, None), now),
             FooterTone::Error
         );
         assert_eq!(

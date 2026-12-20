@@ -26,9 +26,9 @@ fn combined_limits() -> LimitsOutcome {
     limits_outcome(json!({
         "workspace": {"id": "wrk_fixture_private", "name": "private@example.com", "usageURL": "https://private.example"},
         "go": {
-            "rolling": {"percent": 15, "limited": false, "resetsAt": 1_792_890_000_000_i64},
-            "weekly": {"percent": 30, "limited": false, "resetsAt": 1_793_232_000_000_i64},
-            "monthly": {"percent": 40, "limited": false, "resetsAt": 1_793_491_200_000_i64}
+            "rolling": {"percent": 15, "limited": false, "resetsAt": 4_102_444_800_000_i64},
+            "weekly": {"percent": 30, "limited": false, "resetsAt": 4_102_444_800_000_i64},
+            "monthly": {"percent": 40, "limited": false, "resetsAt": 4_102_444_800_000_i64}
         },
         "budgets": [{
             "id": "rule_fixture_private",
@@ -49,9 +49,9 @@ fn combined_limits() -> LimitsOutcome {
 fn aligned_limits() -> LimitsOutcome {
     limits_outcome(json!({
         "go": {
-            "rolling": {"percent": 15, "limited": false, "resetsAt": 1_793_491_200_000_i64},
+            "rolling": {"percent": 15, "limited": false, "resetsAt": 4_102_444_800_000_i64},
             "weekly": {"percent": 30, "limited": true},
-            "monthly": {"percent": 0, "limited": false, "resetsAt": 1_793_491_200_000_i64}
+            "monthly": {"percent": 0, "limited": false, "resetsAt": 4_102_444_800_000_i64}
         },
         "budgets": [{
             "id": "all",
@@ -434,7 +434,7 @@ fn opencode_footer_collapses_without_truncating_numbers_or_units() {
 }
 
 #[test]
-fn opencode_footer_coexists_with_codex_and_antigravity_and_stays_whole() {
+fn harness_limits_colors_and_hit_targets_across_providers_and_layouts() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
     select_opencode(&mut app, Some("opencode/fixture-model"));
@@ -454,16 +454,51 @@ fn opencode_footer_coexists_with_codex_and_antigravity_and_stays_whole() {
         chat.push_running_turn(Some(model.into()), None);
         app.interactive_sessions.push(chat);
     }
-    app.harness_limits = vec![harness_limit_entry_with_reset_credit_expiries(1)];
+    app.harness_limits = vec![codex_available_limit_entry(70.0, 90.0, None, None)];
     app.agy_limits.finish(
-        Ok(crate::antigravity_limits::parse_usage(include_bytes!(
-            "../../../tests/fixtures/agy_usage.json"
-        ))
+        Ok(serde_json::from_value(json!({"quota": {
+            "gemini-5h": {"remaining_fraction": 0.29},
+            "gemini-weekly": {"remaining_fraction": 0.09}
+        }}))
         .unwrap()),
-        OffsetDateTime::now_utc().unix_timestamp(),
+        100,
     );
     app.sync_limit_relevance();
-    deliver(&mut app, Ok(combined_limits()));
+    deliver(
+        &mut app,
+        Ok(limits_outcome(json!({"go": {
+            "rolling": {"percent": 72, "limited": false},
+            "weekly": {"percent": 92, "limited": false}
+        }}))),
+    );
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for right in [false, true] {
+        app.footer_config.fields.clear();
+        app.footer_config.right_fields.clear();
+        if right {
+            app.footer_config
+                .right_fields
+                .push(FooterField::HarnessLimits);
+        } else {
+            app.footer_config.fields.push(FooterField::HarnessLimits);
+        }
+        let buffer = render_to_buffer(&mut app, 160, 16);
+        for (label, warning, error) in [
+            ("Codex", "30%", "10%"),
+            ("Agy", "29%", "9%"),
+            ("OpenCode Go", "28%", "8%"),
+        ] {
+            let line = format!("{label} 5h {warning} wk {error}");
+            for (value, color) in [(warning, app.palette.warning), (error, app.palette.error)] {
+                let (before, y) = buffer_fragment_position(&buffer, &line, &format!(" {value}"));
+                let x = before + 1;
+                for dx in 0..value.len() as u16 {
+                    assert_eq!(buffer[(x + dx, y)].fg, color);
+                }
+                assert_eq!(buffer[(x - 1, y)].fg, app.palette.muted);
+            }
+        }
+    }
     app.footer_config.fields.clear();
     app.footer_config.right_fields = vec![FooterField::HarnessLimits];
     for width in [50, 72, 100, 160] {
@@ -498,6 +533,39 @@ fn opencode_footer_coexists_with_codex_and_antigravity_and_stays_whole() {
                 .any(|hit| hit.view == LimitsView::Antigravity),
             "{width}: {footer}"
         );
+    }
+    for view in [
+        LimitsView::Codex,
+        LimitsView::Antigravity,
+        LimitsView::OpenCode,
+        LimitsView::Overview,
+    ] {
+        app.open_limits_view(Rect::default(), view);
+        let buffer = render_to_buffer(&mut app, 160, 42);
+        let (area, rows) = limits_overlay_rows(&mut app, &buffer);
+        for (provider, warning, error) in [
+            (LimitsView::Codex, "30%", "10%"),
+            (LimitsView::Antigravity, "29%", "9%"),
+            (LimitsView::OpenCode, "28%", "8%"),
+        ] {
+            if view != LimitsView::Overview && view != provider {
+                continue;
+            }
+            for (value, color) in [(warning, app.palette.warning), (error, app.palette.error)] {
+                let (index, row) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains(&format!(" {value} ")))
+                    .unwrap();
+                let x = area.x + 1 + row_fragment_column(row, value) as u16;
+                let y = area.y + 1 + index as u16;
+                for dx in 0..value.len() as u16 {
+                    assert_eq!(buffer[(x + dx, y)].fg, color, "{row}");
+                }
+                assert_eq!(buffer[(x - 1, y)].fg, app.palette.text);
+                assert_eq!(buffer[(x + value.len() as u16, y)].fg, app.palette.text);
+            }
+        }
     }
 }
 
@@ -617,7 +685,10 @@ async fn opencode_service_uses_fake_fixture_read_only_and_schedules_cadence_and_
         generation, result,
     )));
     passive.sync_limit_relevance();
-    let (footer, _) = render_limits_footer(&mut passive, 160);
+    let footer = passive
+        .opencode_limits
+        .footer_entries(&[], 1_792_889_900)
+        .join("");
     assert!(
         footer.contains("OpenCode Go 5h 85% wk 70% mo 60%"),
         "{footer}"
@@ -939,25 +1010,27 @@ fn opencode_footer_and_dialog_render_and_type_without_io() {
     app.sync_limit_relevance();
     deliver(&mut app, Ok(combined_limits()));
     let _guard = crate::tui::guarded_fs::forbid_io();
-    let (footer, _) = render_limits_footer(&mut app, 160);
-    assert!(footer.contains("OpenCode Go 5h 85%"), "{footer}");
-    app.open_limits_view(Rect::default(), LimitsView::OpenCode);
-    let text = render_to_text(&mut app, 160, 36);
-    assert!(text.contains("OpenCode Harness Limits"), "{text}");
-    assert!(text.contains("Go") && text.contains("85% left"), "{text}");
-    assert!(text.contains("Console budgets"), "{text}");
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+    for _ in 0..2 {
+        let (footer, _) = render_limits_footer(&mut app, 160);
+        assert!(footer.contains("OpenCode Go 5h 85%"), "{footer}");
+        app.open_limits_view(Rect::default(), LimitsView::OpenCode);
+        let text = render_to_text(&mut app, 160, 36);
+        assert!(text.contains("OpenCode Harness Limits"), "{text}");
+        assert!(text.contains("Go") && text.contains("85% left"), "{text}");
+        assert!(text.contains("Console budgets"), "{text}");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        app.focus_pane = FocusPane::Composer;
+        app.composer.focus = ComposerFocus::Prompt;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
         .unwrap();
-    app.focus_pane = FocusPane::Composer;
-    app.composer.focus = ComposerFocus::Prompt;
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-        &tx,
-        &logs,
-    )
-    .unwrap();
-    let text = render_to_text(&mut app, 160, 36);
-    assert!(text.contains("OpenCode"), "{text}");
+        let text = render_to_text(&mut app, 160, 36);
+        assert!(text.contains("OpenCode"), "{text}");
+    }
 }
 
 #[test]
@@ -1170,4 +1243,30 @@ fn harness_limits_overview_passive_workspace_explains_owner_only_reads() {
     let text = rows.join("\n");
     assert_eq!(text.matches("owns this workspace").count(), 2, "{text}");
     assert!(text.contains("85% left"), "{text}");
+}
+
+#[test]
+fn harness_limits_redraw_deadline_tracks_codex_and_go_without_refresh() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let epoch = OffsetDateTime::now_utc().unix_timestamp();
+    app.harness_limits = vec![codex_available_limit_entry(
+        100.0,
+        5.0,
+        Some(epoch + 180),
+        None,
+    )];
+    let now = Instant::now();
+    let first = app.next_limit_reset(now).unwrap();
+    assert!(first > now + Duration::from_secs(170) && first <= now + Duration::from_secs(180));
+    deliver(
+        &mut app,
+        Ok(limits_outcome(json!({"go": {
+            "rolling": {"percent": 45, "limited": false, "resetsAt": (epoch + 60) * 1000}
+        }}))),
+    );
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let next = app.next_limit_reset(now).unwrap();
+    assert!(next > now + Duration::from_secs(50) && next <= now + Duration::from_secs(60));
+    assert!(!app.harness_limits_pending && !app.opencode_limits.pending());
 }

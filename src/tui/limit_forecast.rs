@@ -928,23 +928,26 @@ mod tests {
     ) -> HarnessLimitEntry {
         HarnessLimitEntry {
             harness: HarnessKind::Codex,
-            status: HarnessLimitStatus::CodexUsage(crate::rate_limits::ProviderRateLimitDetails {
-                provider: HarnessKind::Codex,
-                explicit_reached: false,
-                reset_credits: Default::default(),
-                windows: vec![
-                    crate::rate_limits::ProviderRateLimitWindow {
-                        duration_mins: crate::rate_limits::CODEX_FIVE_HOUR_WINDOW_MINS,
-                        used_percent: five_hour_used_percent,
-                        resets_at_epoch_secs: five_hour_resets_at_epoch_secs,
-                    },
-                    crate::rate_limits::ProviderRateLimitWindow {
-                        duration_mins: crate::rate_limits::CODEX_WEEKLY_WINDOW_MINS,
-                        used_percent: weekly_used_percent,
-                        resets_at_epoch_secs: weekly_resets_at_epoch_secs,
-                    },
-                ],
-            }),
+            status: HarnessLimitStatus::CodexUsage(
+                crate::rate_limits::ProviderRateLimitDetails {
+                    provider: HarnessKind::Codex,
+                    explicit_reached: false,
+                    reset_credits: Default::default(),
+                    windows: vec![
+                        crate::rate_limits::ProviderRateLimitWindow {
+                            duration_mins: crate::rate_limits::CODEX_FIVE_HOUR_WINDOW_MINS,
+                            used_percent: five_hour_used_percent,
+                            resets_at_epoch_secs: five_hour_resets_at_epoch_secs,
+                        },
+                        crate::rate_limits::ProviderRateLimitWindow {
+                            duration_mins: crate::rate_limits::CODEX_WEEKLY_WINDOW_MINS,
+                            used_percent: weekly_used_percent,
+                            resets_at_epoch_secs: weekly_resets_at_epoch_secs,
+                        },
+                    ],
+                },
+                0,
+            ),
         }
     }
 

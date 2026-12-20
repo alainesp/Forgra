@@ -30324,15 +30324,18 @@ fn codex_usage_status_with_windows_reset_credits_and_expiry(
     reset_credits_available: Option<u64>,
     reset_credit_expiries_at_epoch_secs: Vec<i64>,
 ) -> HarnessLimitStatus {
-    HarnessLimitStatus::CodexUsage(ProviderRateLimitDetails {
-        provider: HarnessKind::Codex,
-        explicit_reached: rate_limit_reached,
-        reset_credits: crate::rate_limits::CodexResetCredits::from_payload(&json!({
-            "availableCount": reset_credits_available,
-            "credits": (!reset_credit_expiries_at_epoch_secs.is_empty()).then(|| reset_credit_expiries_at_epoch_secs.iter().map(|at| json!({"expiresAt": at})).collect::<Vec<_>>())
-        })),
-        windows,
-    })
+    HarnessLimitStatus::CodexUsage(
+        ProviderRateLimitDetails {
+            provider: HarnessKind::Codex,
+            explicit_reached: rate_limit_reached,
+            reset_credits: crate::rate_limits::CodexResetCredits::from_payload(&json!({
+                "availableCount": reset_credits_available,
+                "credits": (!reset_credit_expiries_at_epoch_secs.is_empty()).then(|| reset_credit_expiries_at_epoch_secs.iter().map(|at| json!({"expiresAt": at})).collect::<Vec<_>>())
+            })),
+            windows,
+        },
+        1_700_000_000,
+    )
 }
 
 #[test]
@@ -30475,8 +30478,8 @@ fn harness_limits_detail_lines_cover_statuses_and_relative_times() {
             .join("\n");
 
     assert!(text.contains("Refreshed: 2m ago"));
-    assert!(text.contains("Codex Usage\n  5h      58% left  resets in 1h 35m"));
-    assert!(text.contains("  weekly  27% left  reset unavailable"));
+    assert!(text.contains("Codex Usage\n  5h       0% left  resets in 1h 35m"));
+    assert!(text.contains("  weekly   0% left  reset unavailable"));
     assert!(text.contains("  Rate Limit Reached\nReset Credits  [ Use banked reset ]"));
     assert!(!text.contains("rate limit reached: yes"));
     assert!(!text.contains("rate limit reached: no"));
@@ -30553,7 +30556,7 @@ fn harness_limits_detail_lines_hide_the_reset_button_only_for_known_empty_balanc
         .unwrap();
         let entries = [HarnessLimitEntry {
             harness: HarnessKind::Codex,
-            status: HarnessLimitStatus::CodexUsage(limits),
+            status: HarnessLimitStatus::CodexUsage(limits, 1_700_000_000),
         }];
         let lines = harness_limits_detail_lines_at(&entries, false, None, None, now);
         assert_eq!(lines.last().unwrap(), expected, "{credits}");
@@ -31243,17 +31246,17 @@ fn codex_rate_limit_parser_uses_current_fields_for_display_and_forecast() {
 
     let entry = HarnessLimitEntry {
         harness: HarnessKind::Codex,
-        status: HarnessLimitStatus::CodexUsage(limits),
+        status: HarnessLimitStatus::CodexUsage(limits, 1_700_000_000),
     };
     let detail_text =
         harness_limits_detail_lines_at(std::slice::from_ref(&entry), false, None, None, 0)
             .join("\n");
-    assert!(detail_text.contains("  5h      88% left"));
-    assert!(detail_text.contains("  weekly  56% left"));
+    assert!(detail_text.contains("  5h       0% left"));
+    assert!(detail_text.contains("  weekly   0% left"));
     assert!(detail_text.contains("Reset Credits  [ Use banked reset ]"));
     assert_eq!(
         harness_limits_footer(&[entry], false).unwrap(),
-        ("Codex 5h 88% wk 56%".to_owned(), FooterTone::Error)
+        ("Codex 5h 0% wk 0%".to_owned(), FooterTone::Error)
     );
 }
 
@@ -32123,7 +32126,7 @@ fn scheduler_limit_risk_tracks_windows_and_cache_freshness_independently() {
         .push(completed_priced_limit_history_task(&root, "wf", now, 2));
     publish_usage_limits(&mut app, both(22.25, 82.5));
     let mut partial = both(22.25, 0.0);
-    let HarnessLimitStatus::CodexUsage(details) = &mut partial[0].status else {
+    let HarnessLimitStatus::CodexUsage(details, _) = &mut partial[0].status else {
         unreachable!()
     };
     details
@@ -45877,7 +45880,7 @@ fn charts_limit_estimates_are_global_dollar_only_kpis() {
     }
     app.recent_tasks = vec![run];
     let mut partial = limits.clone();
-    let HarnessLimitStatus::CodexUsage(details) = &mut partial[0].status else {
+    let HarnessLimitStatus::CodexUsage(details, _) = &mut partial[0].status else {
         unreachable!()
     };
     details
@@ -74696,7 +74699,7 @@ fn completed_priced_limit_history_task(
 fn publish_zero_baseline(app: &mut TuiApp, limits: &[HarnessLimitEntry]) {
     let mut baseline = limits.to_vec();
     for entry in &mut baseline {
-        if let HarnessLimitStatus::CodexUsage(details) = &mut entry.status {
+        if let HarnessLimitStatus::CodexUsage(details, _) = &mut entry.status {
             for window in &mut details.windows {
                 window.used_percent = 0.0;
             }

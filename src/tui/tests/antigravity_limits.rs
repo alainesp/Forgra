@@ -728,9 +728,9 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
         .agy_limits
         .detail_rows(280)
         .into_iter()
-        .filter_map(|r| match r {
-            HarnessLimitsDetailRow::Text(s) => Some(s),
-            _ => None,
+        .map(|row| {
+            row.into_line(ThemePalette::default(), Default::default())
+                .to_string()
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -752,9 +752,15 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
     assert!(!lines.contains("1970-01-01T"));
 
     let four_days_before_reset = time::macros::datetime!(2099-12-27 16:00 UTC).unix_timestamp();
-    assert!(app.agy_limits.detail_rows(four_days_before_reset).iter().any(
-        |row| matches!(row, HarnessLimitsDetailRow::Text(s) if s == "  weekly    64%  (resets in 4d)")
-    ));
+    assert!(
+        app.agy_limits
+            .detail_rows(four_days_before_reset)
+            .into_iter()
+            .any(|row| row
+                .into_line(ThemePalette::default(), Default::default())
+                .to_string()
+                == "  weekly    64%  (resets in 4d)")
+    );
 }
 
 #[test]
@@ -779,9 +785,9 @@ fn antigravity_limits_align_detail_columns_across_groups_in_terminal_cells() {
         .agy_limits
         .detail_rows(100)
         .into_iter()
-        .filter_map(|row| match row {
-            HarnessLimitsDetailRow::Text(text) => Some(text),
-            _ => None,
+        .map(|row| {
+            row.into_line(ThemePalette::default(), Default::default())
+                .to_string()
         })
         .collect();
     assert_eq!(
@@ -825,8 +831,10 @@ fn antigravity_limits_click_targets_overflow_and_keyboard_palette() {
         chat.push_running_turn(Some(model.into()), None);
         app.interactive_sessions.push(chat);
     }
-    app.agy_limits
-        .finish(Ok(snapshot()), OffsetDateTime::now_utc().unix_timestamp());
+    app.agy_limits.finish(
+        Ok(snapshot()),
+        time::macros::datetime!(2099-12-25 16:00 UTC).unix_timestamp(),
+    );
     let key = |app: &mut TuiApp, code| {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log_tx)
             .unwrap()

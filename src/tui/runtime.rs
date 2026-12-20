@@ -13,7 +13,7 @@ const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl TuiApp {
     pub(super) fn next_animation_redraw_at(&self, now: Instant) -> Option<Instant> {
-        let mut deadline = self.agy_limits.next_reset_redraw(now);
+        let mut deadline = self.next_limit_reset(now);
         if self.loading_diffs()
             || self.dashboard_composer_busy()
             || self.explanations.values().any(explain::Panel::loading)

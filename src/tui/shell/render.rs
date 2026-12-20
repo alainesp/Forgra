@@ -2121,6 +2121,9 @@ impl TuiApp {
         let Some(mut overlay) = self.harness_limits_overlay.take() else {
             return;
         };
+        if overlay.confirmation.is_some() && !self.has_current_weekly_sample() {
+            overlay.confirmation = None;
+        }
         if let Some(confirmation) = &mut overlay.confirmation {
             confirmation.hits = render_confirmation(
                 frame,

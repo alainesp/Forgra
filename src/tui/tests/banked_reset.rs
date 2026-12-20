@@ -18,7 +18,7 @@ fn harness_limits_banked_reset_tracks_balance_in_both_dialogs() {
             HarnessLimitsRefresh {
                 entries: Some(vec![HarnessLimitEntry {
                     harness: HarnessKind::Codex,
-                    status: HarnessLimitStatus::CodexUsage(limits),
+                    status: HarnessLimitStatus::CodexUsage(limits, 1_700_000_000),
                 }]),
                 warning: None,
             },
@@ -123,6 +123,7 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
             harness: HarnessKind::Codex,
             status: HarnessLimitStatus::CodexUsage(
                 parse_codex_rate_limit_payload(&initial).unwrap(),
+                0,
             ),
         }];
     };
@@ -249,9 +250,8 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
                 .unwrap()
                 .contains("changed")
         );
-        assert_eq!(
-            app.harness_limits[0].status,
-            HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(&changed).unwrap())
+        assert!(
+            matches!(&app.harness_limits[0].status, HarnessLimitStatus::CodexUsage(details, _) if *details == parse_codex_rate_limit_payload(&changed).unwrap())
         );
     }
     let requests = || -> Vec<serde_json::Value> {
@@ -325,9 +325,8 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
         } else {
             &updated
         };
-        assert_eq!(
-            app.harness_limits[0].status,
-            HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(refreshed).unwrap())
+        assert!(
+            matches!(&app.harness_limits[0].status, HarnessLimitStatus::CodexUsage(details, _) if *details == parse_codex_rate_limit_payload(refreshed).unwrap())
         );
         assert!(
             app.banked_reset_message
@@ -397,7 +396,7 @@ fn harness_limits_banked_reset_styles_eligibility_and_reviews_non_expiring_credi
     });
     let entry = |payload: &serde_json::Value| HarnessLimitEntry {
         harness: HarnessKind::Codex,
-        status: HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(payload).unwrap()),
+        status: HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(payload).unwrap(), 0),
     };
     app.harness_limits = vec![entry(&payload)];
     let row = "Reset Credits  [ Use banked reset ]";
@@ -446,7 +445,7 @@ fn harness_limits_overview_enter_requires_current_visible_reset_button() {
         &mut app,
         vec![HarnessLimitEntry {
             harness: HarnessKind::Codex,
-            status: HarnessLimitStatus::CodexUsage(limits),
+            status: HarnessLimitStatus::CodexUsage(limits, 1_700_000_000),
         }],
     );
     assert!(app.banked_reset_choice().is_ok());
@@ -496,4 +495,81 @@ fn harness_limits_overview_enter_requires_current_visible_reset_button() {
     assert!(app.confirming_banked_reset());
     drop(guard);
     app.flush_workspace_writer().unwrap();
+}
+
+#[test]
+fn harness_limits_stale_and_expired_samples_block_even_pending_confirmation() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, _) = test_app_with_channels(root);
+    let success =
+        |reset| {
+            HarnessLimitStatus::CodexUsage(parse_codex_rate_limit_payload(&json!({
+        "rateLimits": {
+            "primary": {"windowDurationMins": 300, "usedPercent": 25, "resetsAt": 14400},
+            "secondary": {"windowDurationMins": 10080, "usedPercent": 95, "resetsAt": reset}
+        },
+        "rateLimitResetCredits": {"availableCount": 1, "credits": [{
+            "id": "first", "status": "available", "resetType": "codexRateLimits",
+            "expiresAt": 4102444800_i64
+        }]}
+    })).unwrap(), 0)
+        };
+    let publish = |app: &mut TuiApp, generation, status| {
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+            generation,
+            HarnessLimitsRefresh {
+                entries: Some(vec![HarnessLimitEntry {
+                    harness: HarnessKind::Codex,
+                    status,
+                }]),
+                warning: None,
+            },
+        )));
+    };
+    let failed = || HarnessLimitStatus::Error {
+        message: "offline".into(),
+    };
+    let future = 4_102_444_800_i64;
+    for view in [LimitsView::Codex, LimitsView::Overview] {
+        app.open_limits_view(Rect::default(), view);
+        let generation = app.begin_harness_limits_refresh();
+        publish(&mut app, generation, success(future));
+        publish(&mut app, generation - 1, failed());
+        app.confirm_banked_reset();
+        assert!(app.confirming_banked_reset());
+        publish(&mut app, generation, failed());
+        assert!(app.fresh_limit_windows.is_empty());
+        assert!(app.banked_reset_choice().is_err());
+        if view == LimitsView::Overview {
+            render_to_text(&mut app, 120, 36);
+            assert!(!app.confirming_banked_reset());
+        } else {
+            app.finish_banked_reset_confirmation(ConfirmationButton::Confirm, &tx);
+        }
+        assert!(!app.harness_limits_pending);
+        let text = render_to_text(&mut app, 120, 36);
+        assert!(
+            text.contains("stale: sampled") && text.contains("offline"),
+            "{text}"
+        );
+        assert!(app.layout.banked_reset_hits.is_empty());
+        assert_eq!(
+            harness_limits_footer(&app.harness_limits, false).unwrap().0,
+            "Codex 5h reset wk 5% stale"
+        );
+        publish(&mut app, generation, success(future));
+        assert!(app.banked_reset_choice().is_ok());
+        app.confirm_banked_reset();
+        assert!(app.confirming_banked_reset());
+        publish(&mut app, generation, success(200));
+        assert!(app.banked_reset_choice().is_err());
+        if view == LimitsView::Overview {
+            app.finish_banked_reset_confirmation(ConfirmationButton::Confirm, &tx);
+        } else {
+            render_to_text(&mut app, 120, 36);
+            assert!(!app.confirming_banked_reset());
+            assert!(app.layout.banked_reset_hits.is_empty());
+        }
+        assert!(!app.harness_limits_pending);
+    }
 }

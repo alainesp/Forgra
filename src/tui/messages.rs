@@ -961,7 +961,7 @@ impl TuiApp {
                     return;
                 }
                 self.harness_limits_pending = false;
-                let Some(entries) = refresh.entries else {
+                let Some(mut entries) = refresh.entries else {
                     self.fresh_limit_windows.clear();
                     return;
                 };
@@ -972,6 +972,7 @@ impl TuiApp {
                     overlay.codex_read_due = overlay.view == LimitsView::Overview && skipped_codex;
                 }
                 self.codex_limits_warning = harness_limit_error_summary(&entries);
+                self.retain_failed_codex_sample(&mut entries);
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
                 self.harness_limits_warning = refresh.warning;

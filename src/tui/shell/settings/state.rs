@@ -83,6 +83,58 @@ impl SettingsColumn {
     pub(in crate::tui) fn previous(self) -> Self {
         cycle_value(&Self::ORDER, self, -1)
     }
+
+    pub(in crate::tui) const fn index(self) -> usize {
+        match self {
+            Self::Harness => 0,
+            Self::Model => 1,
+            Self::Effort => 2,
+            Self::Speed => 3,
+            Self::Approval => 4,
+        }
+    }
+
+    pub(in crate::tui) const fn from_index(index: usize) -> Self {
+        Self::ORDER[index % 5]
+    }
+
+    pub(in crate::tui) const fn label(self) -> &'static str {
+        match self {
+            Self::Harness => "Harness",
+            Self::Model => "Model",
+            Self::Effort => "Effort",
+            Self::Speed => "Speed",
+            Self::Approval => "Approval",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum PlanDifficultySide {
+    Implement,
+    Review,
+}
+
+impl PlanDifficultySide {
+    pub(in crate::tui) const fn index(self) -> usize {
+        match self {
+            Self::Implement => 0,
+            Self::Review => 1,
+        }
+    }
+
+    pub(in crate::tui) const fn label(self) -> &'static str {
+        match self {
+            Self::Implement => "Implement",
+            Self::Review => "Review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum SettingsLayoutMode {
+    Paired,
+    Stacked,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +145,8 @@ pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) github_help_scroll: usize,
     pub(in crate::tui) selection: SettingsSelection,
     pub(in crate::tui) selected_column: SettingsColumn,
+    pub(in crate::tui) selected_side: PlanDifficultySide,
+    pub(in crate::tui) layout_mode: SettingsLayoutMode,
     pub(in crate::tui) popover: Option<SettingsPopover>,
     pub(super) rendered_full_access: Option<(HarnessRole, Vec<Option<HarnessKind>>)>,
     pub(in crate::tui) prompts: PromptSettingsState,
@@ -107,6 +161,10 @@ impl Default for SettingsState {
             github_help_scroll: 0,
             selection: SettingsSelection::Role(0),
             selected_column: SettingsColumn::Harness,
+            // Preserve the historical Up-from-Preferences target until a
+            // difficulty role in a paired row establishes a side.
+            selected_side: PlanDifficultySide::Review,
+            layout_mode: SettingsLayoutMode::Paired,
             popover: None,
             rendered_full_access: None,
             prompts: PromptSettingsState::default(),

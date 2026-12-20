@@ -100,18 +100,6 @@ pub(in crate::tui) fn settings_previous_action(action: SettingsAction) -> Settin
         .unwrap_or_else(|| SettingsSelection::Role(settings_roles().len().saturating_sub(1)))
 }
 
-pub(in crate::tui) fn settings_cell(
-    value: String,
-    selected: bool,
-    palette: ThemePalette,
-) -> Cell<'static> {
-    if selected {
-        Cell::from(value).style(palette.selection_style())
-    } else {
-        Cell::from(value)
-    }
-}
-
 pub(in crate::tui) fn preference_row_style(selected: bool, palette: ThemePalette) -> Style {
     if selected {
         palette.selection_style()

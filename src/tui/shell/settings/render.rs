@@ -20,22 +20,219 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .min(width.saturating_sub(5))
 }
 
-const FIRST_IMPLEMENT: usize = 5;
-const FIRST_REVIEW: usize = 9;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsCellKind {
+    Plain,
+    Speed,
+    Approval,
+}
 
-fn role_row(index: usize) -> usize {
-    index + 2 * usize::from(index >= FIRST_IMPLEMENT) + usize::from(index >= FIRST_REVIEW)
+struct SettingsRoleDisplay {
+    harness: String,
+    model: String,
+    effort: String,
+    speed: String,
+    approval: String,
+}
+
+impl SettingsRoleDisplay {
+    fn value(&self, column: SettingsColumn) -> &str {
+        match column {
+            SettingsColumn::Harness => &self.harness,
+            SettingsColumn::Model => &self.model,
+            SettingsColumn::Effort => &self.effort,
+            SettingsColumn::Speed => &self.speed,
+            SettingsColumn::Approval => &self.approval,
+        }
+    }
+}
+
+fn compact_speed_label(full: &str, width: usize) -> Option<&'static str> {
+    match full {
+        "Standard" if width >= 3 => Some("Std"),
+        "UltraFast" if width >= 5 => Some("Ultra"),
+        "UltraFast" => Some("Ult"),
+        _ => None,
+    }
+}
+
+fn compact_approval_label(full: &str, width: usize) -> Option<&'static str> {
+    match full {
+        "Ask the User" => Some("Ask"),
+        "Auto (Conservative)" => Some(if width >= 8 {
+            "Auto (C)"
+        } else if width >= 6 {
+            "Auto C"
+        } else {
+            "AutC"
+        }),
+        "Auto (Native)" => Some(if width >= 8 {
+            "Auto (N)"
+        } else if width >= 6 {
+            "Auto N"
+        } else {
+            "AutN"
+        }),
+        "Full Access" => Some(if width >= 4 { "Full" } else { "Ful" }),
+        "Full Access (ignored)" => Some(if width >= 14 {
+            "Full (ignored)"
+        } else if width >= 12 {
+            "Full ignored"
+        } else if width >= 10 {
+            "Full (ign)"
+        } else if width >= 7 {
+            "ignored"
+        } else {
+            "ignor"
+        }),
+        "Read-only" => Some(if width >= 2 { "RO" } else { "R" }),
+        _ => None,
+    }
+}
+
+fn fit_settings_cell(full: &str, width: usize, kind: SettingsCellKind) -> String {
+    if display_width(full) <= width {
+        return full.to_owned();
+    }
+    let compact = match kind {
+        SettingsCellKind::Speed => compact_speed_label(full, width),
+        SettingsCellKind::Approval => compact_approval_label(full, width),
+        SettingsCellKind::Plain => None,
+    };
+    let candidate = compact.unwrap_or(full);
+    truncate_display_width(candidate, width)
+}
+
+fn settings_cell_kind(column: SettingsColumn) -> SettingsCellKind {
+    match column {
+        SettingsColumn::Speed => SettingsCellKind::Speed,
+        SettingsColumn::Approval => SettingsCellKind::Approval,
+        SettingsColumn::Harness | SettingsColumn::Model | SettingsColumn::Effort => {
+            SettingsCellKind::Plain
+        }
+    }
+}
+
+fn difficulty_tier_text(difficulty: crate::artifacts::Difficulty, width: usize) -> String {
+    let full = format!("{} ({})", difficulty.name(), difficulty.range());
+    if display_width(&full) <= width {
+        full
+    } else {
+        truncate_display_width(difficulty.name(), width)
+    }
+}
+
+fn difficulty_header_label(column: SettingsColumn, width: usize) -> String {
+    let label = match column {
+        SettingsColumn::Harness => {
+            if width >= display_width("Harness") {
+                "Harness"
+            } else {
+                "Harn."
+            }
+        }
+        SettingsColumn::Model => "Model",
+        SettingsColumn::Effort => "Effort",
+        SettingsColumn::Speed => {
+            if width >= display_width("Speed") {
+                "Speed"
+            } else {
+                "Spd"
+            }
+        }
+        SettingsColumn::Approval => {
+            if width >= display_width("Approval") {
+                "Approval"
+            } else {
+                "Appr."
+            }
+        }
+    };
+    truncate_display_width(label, width)
+}
+
+fn settings_column_kind(role_index: usize, column: SettingsColumn) -> SettingsCellKind {
+    if settings_role_position(role_index).is_some() {
+        settings_cell_kind(column)
+    } else {
+        SettingsCellKind::Plain
+    }
+}
+
+struct SettingsLineBuilder {
+    width: u16,
+    x: u16,
+    spans: Vec<Span<'static>>,
+}
+
+impl SettingsLineBuilder {
+    fn new(width: u16) -> Self {
+        Self {
+            width,
+            x: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    fn pad_to(&mut self, target: u16) {
+        let target = target.min(self.width);
+        if target > self.x {
+            self.spans
+                .push(Span::raw(" ".repeat(usize::from(target - self.x))));
+            self.x = target;
+        }
+    }
+
+    fn push_cell(&mut self, rect: SettingsColumnRect, text: &str, style: Style) {
+        if rect.x >= self.width {
+            return;
+        }
+        let available = rect.width.min(self.width.saturating_sub(rect.x));
+        if available == 0 {
+            return;
+        }
+        self.pad_to(rect.x);
+        let text = truncate_display_width(text, usize::from(available));
+        let padded = pad_display_width(&text, usize::from(available));
+        self.spans.push(Span::styled(padded, style));
+        self.x = self.x.saturating_add(available);
+    }
+
+    fn push_text_at(&mut self, x: u16, text: &str, style: Style) -> u16 {
+        if x >= self.width {
+            return 0;
+        }
+        self.pad_to(x);
+        let available = usize::from(self.width.saturating_sub(x));
+        let text = truncate_display_width(text, available);
+        let used = display_width(&text) as u16;
+        if !text.is_empty() {
+            self.spans.push(Span::styled(text, style));
+            self.x = self.x.saturating_add(used);
+        }
+        used
+    }
+
+    fn finish(mut self) -> Line<'static> {
+        self.pad_to(self.width);
+        Line::from(self.spans)
+    }
+}
+
+fn centered_text_start(start: u16, width: u16, text_width: u16) -> u16 {
+    start.saturating_add(width.saturating_sub(text_width) / 2)
+}
+
+fn side_block_rect(columns: &[SettingsColumnRect; 5]) -> SettingsColumnRect {
+    let first = columns[0];
+    let last = columns[4];
+    SettingsColumnRect {
+        x: first.x,
+        width: last.x.saturating_add(last.width).saturating_sub(first.x),
+    }
 }
 
 impl TuiApp {
-    fn role_scroll(&self, height: u16) -> usize {
-        let selected = self
-            .settings
-            .selection
-            .selected_role_index(settings_roles().len());
-        (role_row(selected) + 1).saturating_sub(usize::from(height.saturating_sub(3)))
-    }
-
     fn settings_approval_label_for_role(
         &self,
         role: HarnessRole,
@@ -61,6 +258,314 @@ impl TuiApp {
             return format!("{label} (ignored)");
         }
         label
+    }
+
+    fn settings_role_displays(&self) -> Vec<SettingsRoleDisplay> {
+        let raw = settings_roles()
+            .iter()
+            .map(|info| {
+                let profile = self
+                    .effective_role_profile(info.role)
+                    .for_display(&self.model_catalog);
+                let unspecified = match profile.harness.real_kind() {
+                    HarnessKind::Antigravity => "Auto",
+                    HarnessKind::OpenCode => "Default",
+                    _ => "",
+                };
+                let model = profile
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| unspecified.to_owned());
+                (info, profile, unspecified, model)
+            })
+            .collect::<Vec<_>>();
+        let model_labels = model_labels(raw.iter().map(|(_, _, _, model)| model.as_str()));
+        raw.into_iter()
+            .zip(model_labels)
+            .map(|((info, profile, unspecified, _), model)| {
+                let effort = profile
+                    .effort
+                    .as_deref()
+                    .filter(|effort| !is_default_acp_effort(profile.harness, effort))
+                    .unwrap_or(unspecified)
+                    .to_owned();
+                let speed = if profile.harness.real_kind() == HarnessKind::Codex {
+                    profile
+                        .codex_service_tier
+                        .map(CodexServiceTier::display_label)
+                        .unwrap_or("Standard")
+                        .to_owned()
+                } else if profile.harness.real_kind() == HarnessKind::OpenCode
+                    && info.role != HarnessRole::Explain
+                {
+                    profile
+                        .opencode_agent
+                        .clone()
+                        .unwrap_or_else(|| "Default".into())
+                } else {
+                    String::new()
+                };
+                SettingsRoleDisplay {
+                    harness: profile.harness.display_name().to_owned(),
+                    model,
+                    effort,
+                    speed,
+                    approval: self.settings_approval_label_for_role(info.role, &profile),
+                }
+            })
+            .collect()
+    }
+
+    fn settings_panel_title(
+        &self,
+        layout: &SettingsTableFrame,
+        displays: &[SettingsRoleDisplay],
+    ) -> String {
+        let SettingsSelection::Role(role_index) = self.settings.selection else {
+            return "Settings · General".into();
+        };
+        let Some(cell) = layout.cells.iter().find(|cell| {
+            cell.role_index == role_index && cell.column == self.settings.selected_column
+        }) else {
+            return "Settings · General".into();
+        };
+        let Some(display) = displays.get(role_index) else {
+            return "Settings · General".into();
+        };
+        let column = self.settings.selected_column;
+        let full = display.value(column);
+        let fitted = fit_settings_cell(
+            full,
+            usize::from(cell.width),
+            settings_column_kind(role_index, column),
+        );
+        if fitted == full {
+            return "Settings · General".into();
+        }
+        let field = column.label();
+        let Some(info) = settings_roles().get(role_index) else {
+            return "Settings · General".into();
+        };
+        if let Some((difficulty, side)) = settings_role_position(role_index) {
+            format!(
+                "Settings · General · {} · {} · {field}: {full}",
+                side.label(),
+                difficulty.name()
+            )
+        } else {
+            format!("Settings · General · {} · {field}: {full}", info.id)
+        }
+    }
+
+    fn render_settings_table_lines(
+        &self,
+        layout: &SettingsTableFrame,
+        displays: &[SettingsRoleDisplay],
+        pane_focused: bool,
+    ) -> Vec<Line<'static>> {
+        let inner = layout.inner;
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let divider_style = self.palette.muted_style();
+        let selection_style = self.palette.selection_style();
+        let mut lines = Vec::with_capacity(usize::from(inner.height));
+        for row in &layout.rows {
+            let mut builder = SettingsLineBuilder::new(inner.width);
+            match *row {
+                SettingsTableRow::GeneralHeader => {
+                    let labels = ["Role", "Harness", "Model", "Effort", "Speed", "Approval"];
+                    for (rect, label) in layout.general.cells.into_iter().zip(labels) {
+                        builder.push_cell(rect, label, bold);
+                    }
+                }
+                SettingsTableRow::GeneralRole { role_index } => {
+                    let info = &settings_roles()[role_index];
+                    let role_label = if self.follows_ask(info.role) {
+                        "explain (Follow Ask)".to_owned()
+                    } else {
+                        info.id.to_owned()
+                    };
+                    builder.push_cell(layout.general.cells[0], &role_label, Style::default());
+                    if let Some(display) = displays.get(role_index) {
+                        let selected_role = pane_focused
+                            && self.settings.selection == SettingsSelection::Role(role_index);
+                        for (index, column) in [
+                            SettingsColumn::Harness,
+                            SettingsColumn::Model,
+                            SettingsColumn::Effort,
+                            SettingsColumn::Speed,
+                            SettingsColumn::Approval,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let value = display.value(column);
+                            let selected = selected_role && self.settings.selected_column == column;
+                            builder.push_cell(
+                                layout.general.cells[index + 1],
+                                value,
+                                if selected {
+                                    selection_style
+                                } else {
+                                    Style::default()
+                                },
+                            );
+                        }
+                    }
+                }
+                SettingsTableRow::DifficultyHeaderTop => {
+                    let Some(paired) = layout.paired else {
+                        builder.push_text_at(0, "Plan difficulty", bold);
+                        lines.push(builder.finish());
+                        continue;
+                    };
+                    builder.push_text_at(paired.tier.x, "Plan difficulty", bold);
+                    let implement_block = side_block_rect(&paired.implement);
+                    let implement_width = display_width("Implement") as u16;
+                    builder.push_text_at(
+                        centered_text_start(
+                            implement_block.x,
+                            implement_block.width,
+                            implement_width,
+                        ),
+                        "Implement",
+                        bold,
+                    );
+                    builder.push_text_at(paired.divider_x, "│", divider_style);
+                    let review_block = side_block_rect(&paired.review);
+                    let review_width = display_width("Review") as u16;
+                    builder.push_text_at(
+                        centered_text_start(review_block.x, review_block.width, review_width),
+                        "Review",
+                        bold,
+                    );
+                }
+                SettingsTableRow::DifficultyHeaderFields => match layout.mode {
+                    SettingsLayoutMode::Paired => {
+                        if let Some(paired) = layout.paired {
+                            builder.push_cell(paired.tier, "Tier", bold);
+                            for index in 0..5 {
+                                let column = SettingsColumn::from_index(index);
+                                let implement_rect = paired.implement[index];
+                                let label = difficulty_header_label(
+                                    column,
+                                    usize::from(implement_rect.width),
+                                );
+                                builder.push_cell(implement_rect, &label, bold);
+                            }
+                            builder.push_text_at(paired.divider_x, "│", divider_style);
+                            for index in 0..5 {
+                                let column = SettingsColumn::from_index(index);
+                                let review_rect = paired.review[index];
+                                let label =
+                                    difficulty_header_label(column, usize::from(review_rect.width));
+                                builder.push_cell(review_rect, &label, bold);
+                            }
+                        }
+                    }
+                    SettingsLayoutMode::Stacked => {
+                        if let Some(stacked) = layout.stacked {
+                            builder.push_cell(stacked.tier, "Tier", bold);
+                            builder.push_cell(stacked.role, "Role", bold);
+                            for index in 0..5 {
+                                let column = SettingsColumn::from_index(index);
+                                let rect = stacked.fields[index];
+                                let label =
+                                    difficulty_header_label(column, usize::from(rect.width));
+                                builder.push_cell(rect, &label, bold);
+                            }
+                        }
+                    }
+                },
+                SettingsTableRow::DifficultyPair {
+                    difficulty,
+                    implement_index,
+                    review_index,
+                } => {
+                    if let Some(paired) = layout.paired {
+                        let tier = difficulty_tier_text(difficulty, usize::from(paired.tier.width));
+                        builder.push_cell(paired.tier, &tier, Style::default());
+                        for (side_index, role_index) in
+                            [implement_index, review_index].into_iter().enumerate()
+                        {
+                            let side_columns = if side_index == 0 {
+                                paired.implement
+                            } else {
+                                paired.review
+                            };
+                            if let Some(display) = displays.get(role_index) {
+                                let selected_role = pane_focused
+                                    && self.settings.selection
+                                        == SettingsSelection::Role(role_index);
+                                for (index, rect) in side_columns.iter().copied().enumerate() {
+                                    let column = SettingsColumn::from_index(index);
+                                    let fitted = fit_settings_cell(
+                                        display.value(column),
+                                        usize::from(rect.width),
+                                        settings_cell_kind(column),
+                                    );
+                                    let selected =
+                                        selected_role && self.settings.selected_column == column;
+                                    builder.push_cell(
+                                        rect,
+                                        &fitted,
+                                        if selected {
+                                            selection_style
+                                        } else {
+                                            Style::default()
+                                        },
+                                    );
+                                }
+                            }
+                            if side_index == 0 {
+                                builder.push_text_at(paired.divider_x, "│", divider_style);
+                            }
+                        }
+                    }
+                }
+                SettingsTableRow::DifficultyStacked {
+                    difficulty,
+                    role_index,
+                    side,
+                    show_difficulty,
+                } => {
+                    if let Some(stacked) = layout.stacked {
+                        let tier = if show_difficulty {
+                            difficulty_tier_text(difficulty, usize::from(stacked.tier.width))
+                        } else {
+                            String::new()
+                        };
+                        builder.push_cell(stacked.tier, &tier, Style::default());
+                        builder.push_cell(stacked.role, side.label(), Style::default());
+                        if let Some(display) = displays.get(role_index) {
+                            let selected_role = pane_focused
+                                && self.settings.selection == SettingsSelection::Role(role_index);
+                            for index in 0..5 {
+                                let column = SettingsColumn::from_index(index);
+                                let rect = stacked.fields[index];
+                                let fitted = fit_settings_cell(
+                                    display.value(column),
+                                    usize::from(rect.width),
+                                    settings_cell_kind(column),
+                                );
+                                let selected =
+                                    selected_role && self.settings.selected_column == column;
+                                builder.push_cell(
+                                    rect,
+                                    &fitted,
+                                    if selected {
+                                        selection_style
+                                    } else {
+                                        Style::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            lines.push(builder.finish());
+        }
+        lines
     }
 
     pub(in crate::tui) fn render_settings(
@@ -96,8 +601,9 @@ impl TuiApp {
         let footer_fields =
             footer_fields_summary(&self.footer_config.fields, &self.footer_config.right_fields);
         let content = settings_chunks[1];
-        // The row after the last role gives the body height, plus header and borders.
-        let table_height = (role_row(settings_roles().len()) + 3) as u16;
+        let usable_width = content.width.saturating_sub(2);
+        let layout_mode = settings_layout_mode(usable_width);
+        let table_full_height = settings_table_full_height(layout_mode);
         // Keep Preferences reachable by mouse while the role table scrolls.
         let preferences = (PREFERENCES.len() as u16 + 2).min(content.height.saturating_sub(9));
         let reserved = if self.settings.selection.is_role() {
@@ -105,7 +611,7 @@ impl TuiApp {
         } else {
             preferences.max(5)
         };
-        let table_height = table_height.min(content.height.saturating_sub(reserved));
+        let table_height = table_full_height.min(content.height.saturating_sub(reserved));
         let action_height = (PREFERENCES.len() as u16 + 2).min(content.height - table_height);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -115,108 +621,38 @@ impl TuiApp {
                 Constraint::Length(content.height.saturating_sub(table_height + action_height)),
             ])
             .split(content);
-        let roles = settings_roles()
-            .iter()
-            .enumerate()
-            .map(|(index, info)| {
-                let profile = self
-                    .effective_role_profile(info.role)
-                    .for_display(&self.model_catalog);
-                let unspecified = match profile.harness.real_kind() {
-                    HarnessKind::Antigravity => "Auto",
-                    HarnessKind::OpenCode => "Default",
-                    _ => "",
-                };
-                let model = profile
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| unspecified.to_owned());
-                (index, info, profile, unspecified, model)
-            })
-            .collect::<Vec<_>>();
-        let model_labels = model_labels(roles.iter().map(|(_, _, _, _, model)| model.as_str()));
-        let mut rows = roles
-            .into_iter()
-            .zip(model_labels)
-            .map(|((index, info, profile, unspecified, _), model)| {
-                let selected =
-                    pane_focused && self.settings.selection == SettingsSelection::Role(index);
-                Row::new(vec![
-                    Cell::from(match crate::harness_config::role_difficulty(info.role) {
-                        Some(d) if chunks[0].width >= 112 => format!("{} ({})", info.id, d.range()),
-                        _ if self.follows_ask(info.role) => "explain (Follow Ask)".into(),
-                        _ => info.id.to_owned(),
-                    }),
-                    settings_cell(
-                        profile.harness.display_name().to_owned(),
-                        selected && self.settings.selected_column == SettingsColumn::Harness,
-                        self.palette,
-                    ),
-                    settings_cell(
-                        model,
-                        selected && self.settings.selected_column == SettingsColumn::Model,
-                        self.palette,
-                    ),
-                    settings_cell(
-                        profile
-                            .effort
-                            .as_deref()
-                            .filter(|effort| !is_default_acp_effort(profile.harness, effort))
-                            .unwrap_or(unspecified)
-                            .to_owned(),
-                        selected && self.settings.selected_column == SettingsColumn::Effort,
-                        self.palette,
-                    ),
-                    settings_cell(
-                        if profile.harness.real_kind() == HarnessKind::Codex {
-                            profile
-                                .codex_service_tier
-                                .map(CodexServiceTier::display_label)
-                                .unwrap_or("Standard")
-                                .to_owned()
-                        } else if profile.harness.real_kind() == HarnessKind::OpenCode
-                            && info.role != HarnessRole::Explain
-                        {
-                            profile
-                                .opencode_agent
-                                .clone()
-                                .unwrap_or_else(|| "Default".into())
-                        } else {
-                            String::new()
-                        },
-                        selected && self.settings.selected_column == SettingsColumn::Speed,
-                        self.palette,
-                    ),
-                    settings_cell(
-                        self.settings_approval_label_for_role(info.role, &profile),
-                        selected && self.settings.selected_column == SettingsColumn::Approval,
-                        self.palette,
-                    ),
-                ])
-            })
-            .collect::<Vec<_>>();
-        rows.insert(role_row(FIRST_IMPLEMENT) - 2, Row::new([""]));
-        rows.insert(
-            role_row(FIRST_IMPLEMENT) - 1,
-            Row::new(["Plan difficulty"]).style(Style::default().add_modifier(Modifier::BOLD)),
+        self.settings.layout_mode = layout_mode;
+        self.settings_sync_selected_side();
+        let displays = self.settings_role_displays();
+        let inner = inner_panel_rect(chunks[0]);
+        let layout = SettingsTableFrame::compute(
+            inner,
+            self.settings.selection,
+            self.settings.selected_side,
         );
-        rows.insert(role_row(FIRST_REVIEW) - 1, Row::new([""]));
-        let rows = rows.into_iter().skip(self.role_scroll(chunks[0].height));
-        let header = Row::new(["Role", "Harness", "Model", "Effort", "Speed", "Approval"])
-            .style(Style::default().add_modifier(Modifier::BOLD));
-        let table = Table::new(
-            rows,
-            settings_table_columns(chunks[0].width.saturating_sub(2)),
-        )
-        .header(header)
-        .block(focused_panel_block(
-            "Settings · General",
-            pane_focused,
-            self.palette,
-        ));
+        self.settings.layout_mode = layout.mode;
+        let title = self.settings_panel_title(&layout, &displays);
+        frame.render_widget(
+            focused_panel_block(title, pane_focused, self.palette),
+            chunks[0],
+        );
+        let lines = self.render_settings_table_lines(&layout, &displays, pane_focused);
+        if inner.width > 0 && inner.height > 0 {
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
         self.layout.role_panels.push(chunks[0]);
-        self.push_settings_cell_hits(chunks[0], pane_id, tab_id);
-        frame.render_widget(table, chunks[0]);
+        for cell in &layout.cells {
+            self.layout.main_content_hits.push(MainContentHit {
+                pane_id,
+                tab_id,
+                scope: TaskDetailHitScope::Tab,
+                area: cell.area,
+                kind: MainContentHitKind::SettingsCell {
+                    role_index: cell.role_index,
+                    column: cell.column,
+                },
+            });
+        }
 
         let preference_area = chunks[1];
         self.layout.preference_panels.push(preference_area);
@@ -280,7 +716,7 @@ impl TuiApp {
             "refreshing".to_owned()
         } else if let Some(warning) = &self.github_sync_warning {
             format!("warning: {warning}")
-        } else if let Some(warning) = self.connector_config_projection.warning() {
+        } else if let Some(warning) = &self.connector_config_projection.warning() {
             format!("warning: {warning}")
         } else {
             let enabled = connector_config
@@ -396,52 +832,6 @@ impl TuiApp {
                 ),
             ]),
         ]
-    }
-
-    pub(in crate::tui) fn push_settings_cell_hits(
-        &mut self,
-        area: Rect,
-        pane_id: u64,
-        tab_id: u64,
-    ) {
-        let inner = inner_panel_rect(area);
-        if inner.height < 2 || inner.width == 0 {
-            return;
-        }
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .spacing(1)
-            .constraints(settings_table_columns(inner.width))
-            .split(inner);
-        for role_index in 0..settings_roles().len() {
-            let Some(row) = role_row(role_index).checked_sub(self.role_scroll(area.height)) else {
-                continue;
-            };
-            let y = inner.y.saturating_add(1).saturating_add(row as u16);
-            if y >= inner.y.saturating_add(inner.height) {
-                break;
-            }
-            for (column, rect) in [
-                (SettingsColumn::Harness, columns[1]),
-                (SettingsColumn::Model, columns[2]),
-                (SettingsColumn::Effort, columns[3]),
-                (SettingsColumn::Speed, columns[4]),
-                (SettingsColumn::Approval, columns[5]),
-            ] {
-                self.layout.main_content_hits.push(MainContentHit {
-                    pane_id,
-                    tab_id,
-                    scope: TaskDetailHitScope::Tab,
-                    area: Rect {
-                        x: rect.x,
-                        y,
-                        width: rect.width,
-                        height: 1,
-                    },
-                    kind: MainContentHitKind::SettingsCell { role_index, column },
-                });
-            }
-        }
     }
 
     fn render_settings_action_panel(

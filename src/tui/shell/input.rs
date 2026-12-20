@@ -1737,13 +1737,7 @@ impl TuiApp {
             .any(|&area| point_in_rect(column, row, area))
         {
             if self.settings.popover.is_none() {
-                let last = settings_roles().len().saturating_sub(1);
-                let index = match self.settings.selection {
-                    SettingsSelection::Role(index) if delta > 0 => (index + 1).min(last),
-                    SettingsSelection::Role(index) => index.saturating_sub(1),
-                    SettingsSelection::Action(_) => last,
-                };
-                self.settings.selection = SettingsSelection::Role(index);
+                self.settings_scroll_role_selection(delta);
             }
             return;
         }
@@ -2285,9 +2279,7 @@ impl TuiApp {
                 self.toggle_transcript_fold(hit.tab_id, event_index);
             }
             MainContentHitKind::SettingsCell { role_index, column } => {
-                self.settings.selection = SettingsSelection::Role(
-                    role_index.min(settings_roles().len().saturating_sub(1)),
-                );
+                self.settings_select_role_from_hit(role_index);
                 self.settings.selected_column = column;
                 self.open_settings_popover_for_column();
             }

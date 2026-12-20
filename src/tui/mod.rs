@@ -32,7 +32,7 @@ mod deps {
     pub(super) use ratatui::style::{Color, Modifier, Style};
     pub(super) use ratatui::text::{Line, Span, Text};
     pub(super) use ratatui::widgets::{
-        Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
+        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
     };
     pub(super) use serde::{Deserialize, Serialize};
     pub(super) use time::OffsetDateTime;

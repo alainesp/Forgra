@@ -7,6 +7,260 @@ pub(in crate::tui) enum SettingsActionTrigger {
 }
 
 impl TuiApp {
+    pub(in crate::tui) fn settings_sync_selected_side(&mut self) {
+        if let SettingsSelection::Role(index) = self.settings.selection
+            && let Some((_, side)) = settings_role_position(index)
+        {
+            self.settings.selected_side = side;
+        }
+    }
+
+    fn settings_visual_role_count(mode: SettingsLayoutMode) -> usize {
+        let general = settings_general_role_indices().len();
+        let difficulty = crate::artifacts::Difficulty::DESCENDING.len();
+        general
+            + match mode {
+                SettingsLayoutMode::Paired => difficulty,
+                SettingsLayoutMode::Stacked => difficulty * 2,
+            }
+    }
+
+    fn settings_visual_role_position(
+        &self,
+        role_index: usize,
+        mode: SettingsLayoutMode,
+    ) -> Option<(usize, Option<PlanDifficultySide>)> {
+        if let Some(general) = settings_general_role_index(role_index) {
+            return Some((general, None));
+        }
+        let (difficulty, side) = settings_role_position(role_index)?;
+        let rank = settings_difficulty_rank(difficulty);
+        let general_count = settings_general_role_indices().len();
+        Some(match mode {
+            SettingsLayoutMode::Paired => (general_count + rank, Some(side)),
+            SettingsLayoutMode::Stacked => (general_count + rank * 2 + side.index(), Some(side)),
+        })
+    }
+
+    fn settings_role_at_visual_row(
+        &self,
+        row: usize,
+        mode: SettingsLayoutMode,
+        paired_side: PlanDifficultySide,
+    ) -> Option<(usize, Option<PlanDifficultySide>)> {
+        let general = settings_general_role_indices();
+        if row < general.len() {
+            return Some((general[row], None));
+        }
+        let offset = row - general.len();
+        let difficulties = crate::artifacts::Difficulty::DESCENDING;
+        match mode {
+            SettingsLayoutMode::Paired => {
+                let difficulty = *difficulties.get(offset)?;
+                Some((
+                    settings_difficulty_role_index(difficulty, paired_side),
+                    Some(paired_side),
+                ))
+            }
+            SettingsLayoutMode::Stacked => {
+                let difficulty = *difficulties.get(offset / 2)?;
+                let side = if offset.is_multiple_of(2) {
+                    PlanDifficultySide::Implement
+                } else {
+                    PlanDifficultySide::Review
+                };
+                Some((settings_difficulty_role_index(difficulty, side), Some(side)))
+            }
+        }
+    }
+
+    fn settings_set_role_index(&mut self, role_index: usize) {
+        let role_index = role_index.min(settings_roles().len().saturating_sub(1));
+        self.settings.selection = SettingsSelection::Role(role_index);
+        if let Some((_, side)) = settings_role_position(role_index) {
+            self.settings.selected_side = side;
+        }
+    }
+
+    pub(in crate::tui) fn settings_select_role_from_hit(&mut self, role_index: usize) {
+        self.settings_set_role_index(role_index);
+    }
+
+    fn settings_last_role_selection(&self) -> SettingsSelection {
+        let role_index = match self.settings.layout_mode {
+            SettingsLayoutMode::Paired => settings_difficulty_role_index(
+                crate::artifacts::Difficulty::Low,
+                self.settings.selected_side,
+            ),
+            SettingsLayoutMode::Stacked => settings_difficulty_role_index(
+                crate::artifacts::Difficulty::Low,
+                PlanDifficultySide::Review,
+            ),
+        };
+        SettingsSelection::Role(role_index)
+    }
+
+    fn settings_move_selection(&mut self, forward: bool) {
+        self.settings_sync_selected_side();
+        let mode = self.settings.layout_mode;
+        match self.settings.selection {
+            SettingsSelection::Role(index) => {
+                let Some((row, _)) = self.settings_visual_role_position(index, mode) else {
+                    return;
+                };
+                let count = Self::settings_visual_role_count(mode);
+                if forward {
+                    if row + 1 >= count {
+                        self.settings.selection =
+                            SettingsSelection::Action(settings_first_action());
+                        return;
+                    }
+                    let current_is_difficulty = settings_role_position(index).is_some();
+                    let preserved_side = settings_role_position(index)
+                        .map(|(_, side)| side)
+                        .unwrap_or(PlanDifficultySide::Implement);
+                    let target_side = if current_is_difficulty {
+                        preserved_side
+                    } else {
+                        PlanDifficultySide::Implement
+                    };
+                    if let Some((target_index, target_role_side)) =
+                        self.settings_role_at_visual_row(row + 1, mode, target_side)
+                    {
+                        self.settings.selection = SettingsSelection::Role(target_index);
+                        if let Some(side) = target_role_side {
+                            self.settings.selected_side = side;
+                        }
+                    }
+                } else {
+                    let target_row = if row == 0 { count - 1 } else { row - 1 };
+                    let target_side = settings_role_position(index)
+                        .map(|(_, side)| side)
+                        .unwrap_or(self.settings.selected_side);
+                    if let Some((target_index, target_role_side)) =
+                        self.settings_role_at_visual_row(target_row, mode, target_side)
+                    {
+                        self.settings.selection = SettingsSelection::Role(target_index);
+                        if let Some(side) = target_role_side {
+                            self.settings.selected_side = side;
+                        }
+                    }
+                }
+            }
+            SettingsSelection::Action(action) => {
+                if forward {
+                    self.settings.selection =
+                        SettingsSelection::Action(settings_next_action(action));
+                } else {
+                    match settings_previous_action(action) {
+                        SettingsSelection::Action(previous) => {
+                            self.settings.selection = SettingsSelection::Action(previous);
+                        }
+                        SettingsSelection::Role(_) => match self.settings_last_role_selection() {
+                            SettingsSelection::Role(index) => {
+                                self.settings_set_role_index(index);
+                            }
+                            other => self.settings.selection = other,
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::tui) fn settings_scroll_role_selection(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        self.settings_sync_selected_side();
+        let mode = self.settings.layout_mode;
+        let SettingsSelection::Role(index) = self.settings.selection else {
+            match self.settings_last_role_selection() {
+                SettingsSelection::Role(index) => self.settings_set_role_index(index),
+                other => self.settings.selection = other,
+            }
+            return;
+        };
+        let Some((row, current_side)) = self.settings_visual_role_position(index, mode) else {
+            return;
+        };
+        let count = Self::settings_visual_role_count(mode);
+        let target_row = if delta > 0 {
+            (row + 1).min(count.saturating_sub(1))
+        } else {
+            row.saturating_sub(1)
+        };
+        if target_row == row {
+            return;
+        }
+        let target_side = current_side.unwrap_or(if delta > 0 {
+            PlanDifficultySide::Implement
+        } else {
+            self.settings.selected_side
+        });
+        if let Some((target_index, target_role_side)) =
+            self.settings_role_at_visual_row(target_row, mode, target_side)
+        {
+            self.settings.selection = SettingsSelection::Role(target_index);
+            if let Some(side) = target_role_side {
+                self.settings.selected_side = side;
+            }
+        }
+    }
+
+    fn settings_cycle_column(&mut self, forward: bool) {
+        if !self.settings.selection.is_role() {
+            return;
+        }
+        self.settings_sync_selected_side();
+        if let SettingsSelection::Role(index) = self.settings.selection
+            && self.settings.layout_mode == SettingsLayoutMode::Paired
+            && let Some((difficulty, side)) = settings_role_position(index)
+        {
+            let slot = side.index() * 5 + self.settings.selected_column.index();
+            let next_slot = if forward {
+                (slot + 1) % 10
+            } else {
+                (slot + 9) % 10
+            };
+            let next_side = if next_slot >= 5 {
+                PlanDifficultySide::Review
+            } else {
+                PlanDifficultySide::Implement
+            };
+            if next_side != side {
+                let new_index = settings_difficulty_role_index(difficulty, next_side);
+                self.settings.selection = SettingsSelection::Role(new_index);
+                self.settings.selected_side = next_side;
+            }
+            self.settings.selected_column = SettingsColumn::from_index(next_slot % 5);
+            return;
+        }
+        self.settings.selected_column = if forward {
+            self.settings.selected_column.next()
+        } else {
+            self.settings.selected_column.previous()
+        };
+    }
+
+    fn settings_switch_difficulty_side(&mut self, target: PlanDifficultySide) -> bool {
+        if self.settings.layout_mode != SettingsLayoutMode::Paired {
+            return false;
+        }
+        let SettingsSelection::Role(index) = self.settings.selection else {
+            return false;
+        };
+        let Some((difficulty, side)) = settings_role_position(index) else {
+            return false;
+        };
+        if side != target {
+            let new_index = settings_difficulty_role_index(difficulty, target);
+            self.settings.selection = SettingsSelection::Role(new_index);
+            self.settings.selected_side = target;
+        }
+        true
+    }
+
     pub(in crate::tui) fn save_global_defaults(&mut self, replace: bool) {
         if !self.ensure_workspace_owner("save global defaults") {
             return;
@@ -51,6 +305,7 @@ impl TuiApp {
             self.handle_settings_popover_key(key);
             return;
         }
+        self.settings_sync_selected_side();
         match key.code {
             KeyCode::Char('a') if self.settings.selection.is_role() => {
                 self.pick_agent(Some(self.selected_settings_role()))
@@ -61,22 +316,10 @@ impl TuiApp {
             KeyCode::Char('h') => self.settings.page = SettingsPage::GitHub,
             KeyCode::Char('g') => self.settings.page = SettingsPage::General,
             _ if self.settings.page == SettingsPage::GitHub => self.github_key(key.code, app_tx),
-            KeyCode::Down => {
-                self.settings.selection = next_settings_selection(self.settings.selection);
-            }
-            KeyCode::Up => {
-                self.settings.selection = previous_settings_selection(self.settings.selection);
-            }
-            KeyCode::Tab => {
-                if self.settings.selection.is_role() {
-                    self.settings.selected_column = self.settings.selected_column.next();
-                }
-            }
-            KeyCode::BackTab => {
-                if self.settings.selection.is_role() {
-                    self.settings.selected_column = self.settings.selected_column.previous();
-                }
-            }
+            KeyCode::Down => self.settings_move_selection(true),
+            KeyCode::Up => self.settings_move_selection(false),
+            KeyCode::Tab => self.settings_cycle_column(true),
+            KeyCode::BackTab => self.settings_cycle_column(false),
             KeyCode::Enter | KeyCode::Char(' ') => match self.settings.selection {
                 SettingsSelection::Role(_) => self.open_settings_popover_for_column(),
                 SettingsSelection::Action(action) => {
@@ -84,12 +327,16 @@ impl TuiApp {
                 }
             },
             KeyCode::Left | KeyCode::Char('-') => {
-                if let Some(action) = self.settings.selection.action() {
+                if !self.settings_switch_difficulty_side(PlanDifficultySide::Implement)
+                    && let Some(action) = self.settings.selection.action()
+                {
                     self.adjust_settings_action(action, -1);
                 }
             }
             KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
-                if let Some(action) = self.settings.selection.action() {
+                if !self.settings_switch_difficulty_side(PlanDifficultySide::Review)
+                    && let Some(action) = self.settings.selection.action()
+                {
                     self.adjust_settings_action(action, 1);
                 }
             }
@@ -113,6 +360,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         trigger: SettingsActionTrigger,
     ) {
+        self.settings_sync_selected_side();
         if self.settings.page == SettingsPage::GitHub {
             self.select_github_action(action);
         } else {
@@ -676,29 +924,5 @@ fn settings_adjust_owner_action(action: SettingsAction) -> Option<&'static str> 
             Some("update TUI settings")
         }
         _ => None,
-    }
-}
-
-fn next_settings_selection(selection: SettingsSelection) -> SettingsSelection {
-    match selection {
-        SettingsSelection::Role(index) => {
-            if index.saturating_add(1) < settings_roles().len() {
-                SettingsSelection::Role(index + 1)
-            } else {
-                SettingsSelection::Action(settings_first_action())
-            }
-        }
-        SettingsSelection::Action(action) => {
-            SettingsSelection::Action(settings_next_action(action))
-        }
-    }
-}
-
-fn previous_settings_selection(selection: SettingsSelection) -> SettingsSelection {
-    match selection {
-        SettingsSelection::Role(index) => {
-            SettingsSelection::Role(previous_index(index, settings_roles().len()))
-        }
-        SettingsSelection::Action(action) => settings_previous_action(action),
     }
 }

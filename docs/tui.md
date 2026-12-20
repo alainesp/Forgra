@@ -100,7 +100,9 @@ On Dashboard and Archived Tasks, click a badge such as **Difficulty: 8/10 · Hig
 
 Workflows waiting for a worker, dependencies, Git or limit confirmation stay in **Queued**. Once a worker takes a new or resumed task, its card shows **STARTING** in **Active** until task metadata confirms **RUNNING**. A deferred launch returns to **Queued** immediately with its waiting reason.
 
-The Dashboard shows **Queued**, **Active**, **Favorite**, and **Done** in that order and hides empty sections. Press `f` or click the star on a card in the Dashboard or Archived Tasks. A star applies to the parent of a folded group. Starred tasks stay in Queued or Active until they qualify for Done, including while delivery is pending or an Ask reply is running.
+The Dashboard shows **Queued**, **Active**, **Git**, **Favorite**, and **Done** in that order and hides empty sections. Press `f` or click the star on a card in the Dashboard or Archived Tasks. A star applies to the parent of a folded group. Starred tasks stay in Queued, Active, or Git until they qualify for Done, including while delivery is pending or an Ask reply is running.
+
+Completed and completed-pending-delivery workflows appear in **Git** while their task delivery is pending, running, failed, blocked, conflicted, interrupted, or waiting for input. Running workflows, unfinished subtask groups, and active Ask replies keep precedence. Finished patches awaiting manual Apply and cancelled deliveries with a patch ready to apply stay in **Active**. Successful commits and publications move to **Done** or **Favorite**; a separate automatic push pending after commit does not keep a card in Git. Git cards follow their delivery item's position in the Queue tab, never age out or consume any of the 24 regular recent-card slots, and keep starred tasks until delivery succeeds. Folded groups remain one card, showing the parent's delivery status alongside the displayed child's workflow steps and previews. The card keeps its `GIT-QUEUED`, `APPLYING`, or `QUEUE-BLOCKED` label, colors, animation, and actions. Enter or a card click opens task output, while the Queue action or `o` opens the corresponding delivery.
 
 Finished favorites appear only in Favorite, newest started first. They stay on the Dashboard across restarts and leave all 24 regular recent-card slots available. Starring an archived task brings it back immediately. Removing the star reapplies `tasks.dashboard_max_age_hours` using the original activity time. Expired tasks return to Archived Tasks. Recent tasks return to Done, subject to the regular limit. With automatic archiving disabled, the same limit applies regardless of age.
 
@@ -293,7 +295,7 @@ The task stays queued and the warning stays unchanged while you decide. **Contin
 
 Closing an active-task tab detaches the view only. Stopping queued/running work remains explicit. Restored launches start only when dependency, serial, [checkout](#waiting-for-git-commit), limit and capacity checks allow.
 
-Dashboard automatic archiving uses the later of `TaskMetadata.updated_at` and the latest Ask activity. Only unstarred, completed tasks with no running Ask reply can age out. They must have a recorded Git commit or publication, or have no patch requiring delivery.
+Dashboard automatic archiving uses the later of `TaskMetadata.updated_at` and the latest Ask activity. Only unstarred, completed tasks with no running Ask reply can age out. They must have a recorded Git commit or publication, or have no patch requiring delivery. Tasks with an outstanding Git delivery never age out.
 
 ### Task usage warnings
 

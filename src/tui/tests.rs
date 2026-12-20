@@ -5979,7 +5979,7 @@ fn dashboard_git_queued_task_delivery_does_not_create_queued_section() {
     let buffer = render_to_buffer(&mut app, 180, 32);
     let text = buffer_to_text(&buffer);
     let git_queued = text_position(&buffer, "GIT-QUEUED").expect("git queued status label");
-    let active_heading = text_position(&buffer, "Active").expect("active heading");
+    let git_heading = text_position(&buffer, "Git").expect("git heading");
     let done_heading = text_position(&buffer, "Done").expect("done heading");
     let pending_delivery_card = main_hit_with_scope(
         &app,
@@ -5995,7 +5995,8 @@ fn dashboard_git_queued_task_delivery_does_not_create_queued_section() {
     assert!(text.contains("GIT-QUEUED"), "{text}");
     assert_eq!(buffer[git_queued].fg, ThemePalette::default().success);
     assert!(!text.contains("Queued"), "{text}");
-    assert!(active_heading.1 < pending_delivery_card.area.y);
+    assert!(!text.contains("Active"), "{text}");
+    assert!(git_heading.1 < pending_delivery_card.area.y);
     assert!(pending_delivery_card.area.y < done_heading.1);
     assert!(done_heading.1 < applied_card.area.y);
 }
@@ -6022,6 +6023,450 @@ fn dashboard_git_queued_retry_run_preserves_warning_status_and_border() {
 
     assert_eq!(buffer[status].fg, app.palette.warning);
     assert_eq!(buffer[(card.area.x, card.area.y)].fg, app.palette.warning);
+}
+
+#[test]
+fn dashboard_git_section_headings_order_hidden_sections_sticky_and_navigation() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let queued = dashboard_recent_task(&root, "alpha waiting", TaskStatus::WaitingForDependencies);
+    let active = dashboard_recent_task(&root, "beta working", TaskStatus::Running);
+    let git = dashboard_recent_task(&root, "gamma delivering", TaskStatus::Completed);
+    let git_id = git.metadata.id;
+    write_dashboard_final_patch(&git);
+    let git_item = write_task_delivery_queue_item(&root, git_id, QueueItemStatus::Pending);
+    let mut favorite = dashboard_recent_task(&root, "delta pinned", TaskStatus::Completed);
+    favorite.metadata.favorite = true;
+    let done = dashboard_recent_task(&root, "epsilon finished", TaskStatus::Completed);
+    let queued_id = queued.metadata.id;
+    let active_id = active.metadata.id;
+    let favorite_id = favorite.metadata.id;
+    let done_id = done.metadata.id;
+    app.recent_tasks = vec![queued, active, git, favorite, done];
+    app.queue_items = vec![git_item];
+
+    let buffer = render_to_buffer(&mut app, 40, 90);
+    let text = buffer_to_text(&buffer);
+    let rows = ["Queued", "Active", "Git", "Favorite", "Done"].map(|label| {
+        text_position(&buffer, label)
+            .unwrap_or_else(|| panic!("missing {label} heading: {text}"))
+            .1
+    });
+    assert!(
+        rows.windows(2).all(|pair| pair[0] < pair[1]),
+        "{rows:?}: {text}"
+    );
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Recent(queued_id))
+    );
+    for expected in [active_id, git_id, favorite_id, done_id] {
+        app.move_dashboard_selection(1);
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Recent(expected))
+        );
+    }
+    for expected in [favorite_id, git_id, active_id, queued_id] {
+        app.move_dashboard_selection(-1);
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Recent(expected))
+        );
+    }
+
+    let cards = app.dashboard_cards();
+    let git_index = cards
+        .iter()
+        .position(|card| card.selection == TaskCardSelection::Recent(git_id))
+        .expect("git card index");
+    let git_row = app.dashboard_card_rows[git_index];
+    app.selected_task_card = Some(TaskCardSelection::Recent(git_id));
+    app.dashboard_scroll = git_row;
+    let buffer = render_to_buffer(&mut app, 40, 24);
+    let text = buffer_to_text(&buffer);
+    let git_heading = text_position(&buffer, "Git").expect("sticky git heading");
+    let git_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == git_id),
+    );
+    assert!(git_heading.1 < git_card.area.y, "{text}");
+
+    let mut only_git = test_app(root);
+    only_git.set_side_panel_visible(false);
+    only_git.recent_tasks = vec![app.recent_tasks[2].clone()];
+    only_git.queue_items = app.queue_items.clone();
+    let text = render_to_text(&mut only_git, 120, 30);
+    assert!(text.contains("Git"), "{text}");
+    for hidden in ["Queued", "Active", "Favorite", "Done"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+}
+
+#[test]
+fn dashboard_git_section_tracks_delivery_states_and_transitions() {
+    let (_temp, root) = temp_root();
+    let mut run = dashboard_recent_task(&root, "delivery transitions", TaskStatus::Completed);
+    run.metadata.favorite = true;
+    let id = run.metadata.id;
+    write_dashboard_final_patch(&run);
+    let item = write_task_delivery_queue_item(&root, id, QueueItemStatus::Pending);
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.recent_tasks = vec![run];
+    app.queue_items = vec![item];
+    project_fixture_tasks(&mut app);
+
+    for (status, label) in [
+        (QueueItemStatus::Pending, "GIT-QUEUED"),
+        (QueueItemStatus::Running, "APPLYING"),
+        (QueueItemStatus::Failed, "QUEUE-BLOCKED"),
+        (QueueItemStatus::Blocked, "QUEUE-BLOCKED"),
+        (QueueItemStatus::Conflict, "QUEUE-BLOCKED"),
+        (QueueItemStatus::ConfirmationRequired, "QUEUE-BLOCKED"),
+        (QueueItemStatus::WaitingForUser, "QUEUE-BLOCKED"),
+        (QueueItemStatus::Interrupted, "QUEUE-BLOCKED"),
+    ] {
+        app.queue_items[0].status = status;
+        let text = render_to_text(&mut app, 140, 30);
+        assert!(text.contains("Git"), "{status:?}: {text}");
+        assert!(text.contains(label), "{status:?}: {text}");
+        assert!(!text.contains("Favorite"), "{status:?}: {text}");
+        assert_eq!(dashboard_card_recent_ids(&app.dashboard_cards()), vec![id]);
+    }
+
+    app.queue_items[0].status = QueueItemStatus::Blocked;
+    assert!(render_to_text(&mut app, 140, 30).contains("QUEUE-BLOCKED"));
+    app.queue_items[0].status = QueueItemStatus::Pending;
+    assert!(render_to_text(&mut app, 140, 30).contains("GIT-QUEUED"));
+
+    app.queue_items[0].status = QueueItemStatus::Cancelled;
+    let text = render_to_text(&mut app, 140, 30);
+    assert!(!text.contains("Git"), "{text}");
+    assert!(text.contains("Active"), "{text}");
+    assert!(text.contains("COMMIT-READY"), "{text}");
+    assert!(!text.contains("Favorite"), "{text}");
+
+    app.queue_items[0].status = QueueItemStatus::Reworked;
+    app.recent_tasks[0].metadata.status = TaskStatus::Running;
+    let text = render_to_text(&mut app, 140, 30);
+    assert!(!text.contains("Git"), "{text}");
+    assert!(text.contains("Active"), "{text}");
+    assert!(text.contains("RUNNING"), "{text}");
+
+    app.recent_tasks[0].metadata.status = TaskStatus::Completed;
+    app.queue_items[0].status = QueueItemStatus::Succeeded;
+    mark_recent_task_committed(&mut app.recent_tasks[0]);
+    let text = render_to_text(&mut app, 140, 30);
+    assert!(!text.contains("Git"), "{text}");
+    assert!(text.contains("Favorite"), "{text}");
+    assert!(text.contains("COMMITTED"), "{text}");
+    assert!(!text.contains("Done"), "{text}");
+}
+
+#[test]
+fn dashboard_git_section_orders_by_queue_position_not_task_start_time() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let now = OffsetDateTime::now_utc();
+    let mut runs = Vec::new();
+    let mut items = Vec::new();
+    let mut ids = Vec::new();
+    for (index, name) in ["task a", "task b", "task c"].into_iter().enumerate() {
+        let mut run = dashboard_recent_task(&root, name, TaskStatus::Completed);
+        let at = now - time::Duration::minutes(index as i64 * 10);
+        set_dashboard_card_sort_times(&mut run, Some(at), at, at);
+        ids.push(run.metadata.id);
+        write_dashboard_final_patch(&run);
+        items.push(write_task_delivery_queue_item(
+            &root,
+            run.metadata.id,
+            QueueItemStatus::Pending,
+        ));
+        runs.push(run);
+    }
+    app.recent_tasks = runs;
+    app.queue_items = vec![items[2].clone(), items[0].clone(), items[1].clone()];
+
+    let buffer = render_to_buffer(&mut app, 40, 60);
+    assert!(buffer_to_text(&buffer).contains("GIT-QUEUED"));
+    assert_eq!(
+        dashboard_card_recent_ids(&app.dashboard_cards()),
+        vec![ids[2], ids[0], ids[1]]
+    );
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![ids[2], ids[0], ids[1]]
+    );
+
+    app.queue_items = vec![items[1].clone(), items[2].clone(), items[0].clone()];
+    let _ = render_to_buffer(&mut app, 40, 60);
+    assert_eq!(
+        dashboard_card_recent_ids(&app.dashboard_cards()),
+        vec![ids[1], ids[2], ids[0]]
+    );
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![ids[1], ids[2], ids[0]]
+    );
+}
+
+#[test]
+fn dashboard_git_section_keeps_old_starred_and_extra_deliveries_outside_limit() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let now = OffsetDateTime::now_utc();
+    let old = now - time::Duration::hours(24);
+    let mut recent = Vec::new();
+    let mut items = Vec::new();
+    let mut git_ids = Vec::new();
+    for index in 0..30 {
+        let mut run = dashboard_recent_task(
+            &root,
+            &format!("old delivery {index}"),
+            TaskStatus::Completed,
+        );
+        if index == 7 {
+            run.metadata.favorite = true;
+        }
+        let at = old + time::Duration::seconds(index);
+        set_dashboard_card_sort_times(&mut run, Some(at), old, at);
+        write_dashboard_final_patch(&run);
+        git_ids.push(run.metadata.id);
+        items.push(write_task_delivery_queue_item(
+            &root,
+            run.metadata.id,
+            QueueItemStatus::Pending,
+        ));
+        recent.push(run);
+    }
+    let mut done_ids = Vec::new();
+    for index in 0..25 {
+        let mut run = dashboard_recent_task(
+            &root,
+            &format!("recent done {index}"),
+            TaskStatus::Completed,
+        );
+        let at = now - time::Duration::minutes(index);
+        set_dashboard_card_sort_times(&mut run, Some(at), at, at);
+        done_ids.push(run.metadata.id);
+        recent.push(run);
+    }
+    app.recent_tasks = recent;
+    app.queue_items = items;
+
+    let ids = dashboard_card_recent_ids(&app.dashboard_cards());
+    assert_eq!(ids.len(), 54);
+    assert_eq!(&ids[..30], &git_ids[..]);
+    assert_eq!(done_ids.iter().filter(|id| ids.contains(id)).count(), 24);
+    assert!(ids.contains(&git_ids[7]));
+    assert!(app.archived_task_cards().is_empty());
+
+    let mut only_starred = test_app(root);
+    only_starred.set_side_panel_visible(false);
+    only_starred.recent_tasks = vec![app.recent_tasks[7].clone()];
+    only_starred.queue_items = app.queue_items[7..8].to_vec();
+    let text = render_to_text(&mut only_starred, 140, 30);
+    assert!(text.contains("Git"), "{text}");
+    assert!(text.contains("GIT-QUEUED"), "{text}");
+    assert!(!text.contains("Favorite"), "{text}");
+}
+
+#[test]
+fn dashboard_git_section_folds_groups_and_keeps_delivery_actions() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, _) = test_app_with_channels(root.clone());
+    app.set_side_panel_visible(false);
+    let (parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+    );
+    let parent_id = parent.metadata.id;
+    write_dashboard_final_patch(&parent);
+    let item = write_task_delivery_queue_item(&root, parent_id, QueueItemStatus::Pending);
+    let item_id = item.id;
+    app.recent_tasks = vec![parent, first, second];
+    app.queue_items = vec![item];
+    project_fixture_tasks(&mut app);
+
+    for (status, label) in [
+        (QueueItemStatus::Pending, "GIT-QUEUED"),
+        (QueueItemStatus::Running, "APPLYING"),
+        (QueueItemStatus::Conflict, "QUEUE-BLOCKED"),
+    ] {
+        app.queue_items[0].status = status;
+        let text = render_to_text(&mut app, 180, 32);
+        assert!(text.contains(label), "{status:?}: {text}");
+        assert!(text.contains("Parent task"), "{status:?}: {text}");
+        assert!(text.contains("2/2"), "{status:?}: {text}");
+        assert!(text.contains("current"), "{status:?}: {text}");
+        assert!(!text.contains("COMMITTED"), "{status:?}: {text}");
+        assert_eq!(
+            dashboard_card_recent_ids(&app.dashboard_cards()),
+            vec![parent_id]
+        );
+    }
+
+    app.queue_items[0].status = QueueItemStatus::Conflict;
+    let _ = render_to_buffer(&mut app, 180, 32);
+    main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardAction {
+                selection: TaskCardSelection::Recent(id),
+                action: DashboardCardAction::Queue,
+            } if *id == parent_id
+        )
+    });
+    main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::DashboardAction {
+                action: DashboardCardAction::Why(origin),
+                ..
+            } if origin.source == parent_id
+        )
+    });
+
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+    );
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Task(tab)) if tab.task_id == parent_id
+    ));
+
+    app.activate_dashboard_card_action(
+        TaskCardSelection::Recent(parent_id),
+        DashboardCardAction::Queue,
+        &app_tx,
+    );
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Core(MainView::Queue))
+    ));
+    assert_eq!(app.queue_items[app.selected_queue_item].id, item_id);
+
+    drive_core_tab_key(
+        &mut app,
+        MainView::Dashboard,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        &app_tx,
+    );
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Core(MainView::Queue))
+    ));
+    assert_eq!(app.queue_items[app.selected_queue_item].id, item_id);
+}
+
+#[test]
+fn dashboard_git_section_excludes_workflow_steps_unqueued_patches_git_commands_and_pushes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let mut git_step = dashboard_recent_task(&root, "workflow step", TaskStatus::Running);
+    git_step.metadata.steps[0].id = "git".to_owned();
+    git_step.metadata.steps[0].status = StepStatus::Running;
+    let git_step = persist_dashboard_recent_task(&root, git_step);
+    let mut unqueued = dashboard_recent_task(&root, "ready patch", TaskStatus::Completed);
+    write_dashboard_final_patch(&unqueued);
+    let unqueued_id = unqueued.metadata.id;
+    unqueued = persist_dashboard_recent_task(&root, unqueued);
+    let plain = dashboard_recent_task(&root, "plain finished", TaskStatus::Completed);
+    let plain = persist_dashboard_recent_task(&root, plain);
+    let mut committed = dashboard_recent_task(&root, "committed push", TaskStatus::Completed);
+    write_dashboard_final_patch(&committed);
+    mark_recent_task_committed(&mut committed);
+    let committed_id = committed.metadata.id;
+    let git_step_id = git_step.metadata.id;
+    let plain_id = plain.metadata.id;
+
+    let mut git_command = test_queue_item("status");
+    git_command.status = QueueItemStatus::Pending;
+    let mut push = test_queue_item("push");
+    push.kind = QueueItemKind::RemotePush {
+        task_id: committed_id,
+        apply_item_id: uuid::Uuid::new_v4(),
+        target: serde_json::from_value(json!({
+            "commit": "0000000000000000000000000000000000000000",
+            "source_ref": "refs/heads/main"
+        }))
+        .unwrap(),
+    };
+    push.status = QueueItemStatus::Pending;
+    app.recent_tasks = vec![git_step, unqueued, plain, committed];
+    app.queue_items = vec![git_command, push];
+    project_fixture_tasks(&mut app);
+
+    let buffer = render_to_buffer(&mut app, 45, 80);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Git"), "{text}");
+    let active_heading = text_position(&buffer, "Active").expect("active heading");
+    let done_heading = text_position(&buffer, "Done").expect("done heading");
+    for id in [git_step_id, unqueued_id, plain_id, committed_id] {
+        let card = main_hit_with_scope(
+            &app,
+            TaskDetailHitScope::Dashboard,
+            |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(card_id)) if *card_id == id),
+        );
+        assert!(card.area.width > 0);
+    }
+    let unqueued_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == unqueued_id),
+    );
+    let committed_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == committed_id),
+    );
+    assert!(active_heading.1 < unqueued_card.area.y, "{text}");
+    assert!(done_heading.1 < committed_card.area.y, "{text}");
+}
+
+#[test]
+fn dashboard_git_section_renders_without_io_across_lightweight_queue_refreshes() {
+    let (_temp, root) = temp_git_root();
+    let run = dashboard_recent_task(&root, "cold warm delivery", TaskStatus::Completed);
+    let id = run.metadata.id;
+    write_dashboard_final_patch(&run);
+    let item = write_task_delivery_queue_item(&root, id, QueueItemStatus::Pending);
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.recent_tasks = vec![run];
+    app.queue_items = vec![item.clone()];
+
+    let assert_render = |app: &mut TuiApp, label: &str| {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(app, 140, 30);
+            assert!(text.contains("Git"), "{label}: {text}");
+            assert!(text.contains(label), "{label}: {text}");
+        }
+    };
+    assert_render(&mut app, "GIT-QUEUED");
+
+    update_task_delivery_queue_item_status(&root, item.id, QueueItemStatus::Running);
+    app.refresh_queue_lightweight();
+    assert_render(&mut app, "APPLYING");
+
+    let mut blocked =
+        update_task_delivery_queue_item_status(&root, item.id, QueueItemStatus::Conflict);
+    blocked.error = Some("apply conflicted".to_owned());
+    QueueStore::new(root.clone()).write_item(&blocked).unwrap();
+    app.refresh_queue_lightweight();
+    assert_render(&mut app, "QUEUE-BLOCKED");
 }
 
 #[test]

@@ -4208,6 +4208,38 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn task_outstanding_delivery_queue_entry(
+        &self,
+        run: &RecentTask,
+    ) -> Option<(TaskDeliveryQueuePresentation, usize)> {
+        let (queue_item_id, status) = match self.task_delivery_state_for_run_in_memory(run)? {
+            TaskDeliveryState::InFlight {
+                queue_item_id,
+                status,
+            }
+            | TaskDeliveryState::Blocked {
+                queue_item_id,
+                status,
+            } => (queue_item_id, status),
+            TaskDeliveryState::Delivered { .. }
+            | TaskDeliveryState::Ready
+            | TaskDeliveryState::NotRequired
+            | TaskDeliveryState::Problem(_) => return None,
+        };
+        let presentation = TaskDeliveryQueuePresentation::from_status(status)?;
+        let index = self
+            .queue_items
+            .iter()
+            .position(|item| item.id == queue_item_id)
+            .or_else(|| {
+                self.queue_items.iter().position(|item| {
+                    task_delivery_queue_item_matches(item, run.metadata.id)
+                        && task_delivery_queue_status_is_outstanding(item.status)
+                })
+            })?;
+        Some((presentation, index))
+    }
+
     pub(super) fn task_has_outstanding_apply_item(&self, task_id: Uuid) -> bool {
         self.task_delivery_queue_item(task_id).is_some()
     }

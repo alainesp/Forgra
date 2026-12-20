@@ -1,6 +1,6 @@
 use super::*;
 use crate::acp::live_usage::{InvocationKey, LiveUsage};
-use crate::task_delivery::DeliveryChannel;
+use crate::task_delivery::{DeliveryChannel, task_delivery_status_ready};
 use crate::tui::queue_status::queue_blocker_warning;
 
 pub(super) mod empty_state;
@@ -29,6 +29,7 @@ pub(in crate::tui) struct DashboardCard {
     status_color: Option<Color>,
     labels: Vec<String>,
     queue_presentation: Option<TaskDeliveryQueuePresentation>,
+    git_queue_index: Option<usize>,
     task_id: Option<Uuid>,
     action_selection: TaskCardSelection,
     queued_active_fallback: bool,
@@ -45,6 +46,7 @@ pub(in crate::tui) struct DashboardCard {
 enum DashboardCardSection {
     Queued,
     Active,
+    Git,
     Favorite,
     Done,
 }
@@ -54,6 +56,7 @@ impl DashboardCardSection {
         match self {
             Self::Queued => "Queued",
             Self::Active => "Active",
+            Self::Git => "Git",
             Self::Favorite => "Favorite",
             Self::Done => "Done",
         }
@@ -1745,6 +1748,7 @@ impl TuiApp {
             )),
             labels: Vec::new(),
             queue_presentation: None,
+            git_queue_index: None,
             task_id: Some(record.id),
             action_selection: TaskCardSelection::Session(record.id),
             queued_active_fallback: false,
@@ -1811,6 +1815,7 @@ impl TuiApp {
                             .unwrap_or_default(),
                         queue_presentation: recent
                             .and_then(|run| self.task_delivery_queue_presentation_for_run(run)),
+                        git_queue_index: None,
                         task_id: active.task_id,
                         action_selection: TaskCardSelection::Active(*task_key),
                         queued_active_fallback,
@@ -1908,7 +1913,7 @@ impl TuiApp {
             .active_for_run(snapshot.display.metadata.id)
             .map(|(_, active)| active);
         let starting = active.is_some_and(|a| self.task_is_starting(a, Some(snapshot.display)));
-        let section = if replying {
+        let base_section = if replying {
             DashboardCardSection::Active
         } else {
             dashboard_card_section_for_basis(
@@ -1917,6 +1922,21 @@ impl TuiApp {
                 indexes,
                 starting,
             )
+        };
+        let git_queue_index = if !replying
+            && snapshot.basis.metadata.id == snapshot.parent.metadata.id
+            && indexes.active_for_run(snapshot.basis.metadata.id).is_none()
+            && task_delivery_status_ready(snapshot.parent.metadata.status)
+        {
+            self.task_outstanding_delivery_queue_entry(snapshot.parent)
+                .map(|(_, index)| index)
+        } else {
+            None
+        };
+        let section = if git_queue_index.is_some() {
+            DashboardCardSection::Git
+        } else {
+            base_section
         };
         let section = match section {
             DashboardCardSection::Done if snapshot.parent.metadata.favorite => {
@@ -1988,6 +2008,8 @@ impl TuiApp {
                 subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
                 status: if replying {
                     "RUNNING".into()
+                } else if git_queue_index.is_some() {
+                    self.dashboard_status_text_for_task(snapshot.parent)
                 } else if let Some(active) = active {
                     self.dashboard_active_status_text(active, Some(snapshot.display), starting)
                 } else {
@@ -1995,11 +2017,14 @@ impl TuiApp {
                 },
                 status_color: Some(if replying || starting {
                     self.palette.accent
+                } else if git_queue_index.is_some() {
+                    self.dashboard_status_color_for_task(snapshot.parent)
                 } else {
                     self.dashboard_status_color_for_task(snapshot.display)
                 }),
                 labels: snapshot.display.metadata.labels.clone(),
                 queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
+                git_queue_index,
                 task_id: Some(snapshot.display.metadata.id),
                 action_selection: snapshot.action_selection,
                 queued_active_fallback: false,
@@ -2099,6 +2124,9 @@ impl TuiApp {
         dashboard_max_age_hours: usize,
     ) -> bool {
         if run.metadata.favorite || run.metadata.status != TaskStatus::Completed {
+            return false;
+        }
+        if self.task_outstanding_delivery_queue_entry(run).is_some() {
             return false;
         }
         let archive_eligible = DeliveryChannel::from_metadata(&run.metadata).is_some()
@@ -4265,6 +4293,10 @@ fn sort_dashboard_cards(app: &TuiApp, cards: &mut [(DashboardTaskSortKey, Dashbo
                     dashboard_queued_sort_key(app, *left_key, left_card)
                         .cmp(&dashboard_queued_sort_key(app, *right_key, right_card))
                 }
+                DashboardCardSection::Git => left_card
+                    .git_queue_index
+                    .cmp(&right_card.git_queue_index)
+                    .then_with(|| right_key.cmp(left_key)),
                 DashboardCardSection::Active
                 | DashboardCardSection::Favorite
                 | DashboardCardSection::Done => right_key.cmp(left_key),
@@ -7235,6 +7267,7 @@ mod tests {
             status_color: None,
             labels: Vec::new(),
             queue_presentation: None,
+            git_queue_index: None,
             task_id: None,
             action_selection: TaskCardSelection::Recent(Uuid::from_u128(1)),
             queued_active_fallback: false,

@@ -136,8 +136,44 @@ struct ProfileCell {
 }
 
 struct DifficultyProfileRow {
-    difficulty: String,
+    name: String,
+    range: String,
     cells: [ProfileCell; 2],
+}
+
+fn difficulty_name_width(rows: &[DifficultyProfileRow]) -> usize {
+    rows.iter()
+        .map(|row| display_width(&row.name))
+        .max()
+        .unwrap_or_default()
+}
+
+fn difficulty_range_width(rows: &[DifficultyProfileRow]) -> usize {
+    rows.iter()
+        .map(|row| display_width(&row.range))
+        .max()
+        .unwrap_or_default()
+}
+
+fn difficulty_label(row: &DifficultyProfileRow, name_width: usize) -> String {
+    format!("{} {}", pad_display_width(&row.name, name_width), row.range)
+}
+
+fn difficulty_lines(
+    row: &DifficultyProfileRow,
+    name_width: usize,
+    aligned_width: usize,
+    width: usize,
+) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if width >= aligned_width {
+        return vec![difficulty_label(row, name_width)];
+    }
+    let mut lines = wrapped_profile_cell_lines(&row.name, width);
+    lines.extend(wrapped_profile_cell_lines(&row.range, width));
+    lines
 }
 
 fn difficulty_role_headers() -> [String; 2] {
@@ -184,7 +220,8 @@ fn difficulty_profile_rows(app: &TuiApp, primary: HarnessKind) -> Vec<Difficulty
                 }
             });
             DifficultyProfileRow {
-                difficulty: format!("{} ({})", difficulty.name(), difficulty.range()),
+                name: difficulty.name().to_owned(),
+                range: format!("({})", difficulty.range()),
                 cells,
             }
         })
@@ -601,12 +638,9 @@ impl Body {
             return;
         }
 
-        let difficulty_desired = minimums[0].max(
-            rows.iter()
-                .map(|row| display_width(&row.difficulty))
-                .max()
-                .unwrap_or_default(),
-        );
+        let name_width = difficulty_name_width(&rows);
+        let aligned_width = name_width + 1 + difficulty_range_width(&rows);
+        let difficulty_desired = minimums[0].max(aligned_width);
         let difficulty_width = difficulty_desired.min(available - minimum_total + minimums[0]);
         let max_model: [usize; 2] = std::array::from_fn(|column| {
             rows.iter()
@@ -640,7 +674,7 @@ impl Body {
             for row in &rows {
                 let mut line = Row::default();
                 line.pad(indent);
-                line.push(row.difficulty.clone(), p.text_style());
+                line.push(difficulty_label(row, name_width), p.text_style());
                 line.pad(impl_x);
                 line.push(
                     format!(
@@ -682,12 +716,13 @@ impl Body {
         header.push(headers[1].clone(), p.muted_style());
         self.rows.push(header);
         for row in &rows {
-            let difficulty_lines = wrapped_profile_cell_lines(&row.difficulty, difficulty_width);
+            let row_difficulty_lines =
+                difficulty_lines(row, name_width, aligned_width, difficulty_width);
             let role_lines = [
                 profile_cell_lines(&row.cells[0], role_widths[0], false),
                 profile_cell_lines(&row.cells[1], role_widths[1], false),
             ];
-            let height = difficulty_lines
+            let height = row_difficulty_lines
                 .len()
                 .max(role_lines[0].len())
                 .max(role_lines[1].len())
@@ -695,7 +730,7 @@ impl Body {
             for line_index in 0..height {
                 let mut line = Row::default();
                 line.pad(indent);
-                if let Some(part) = difficulty_lines.get(line_index) {
+                if let Some(part) = row_difficulty_lines.get(line_index) {
                     line.push(part.clone(), p.text_style());
                 }
                 line.pad(impl_x);
@@ -724,9 +759,11 @@ impl Body {
             .map(|header| display_width(header))
             .max()
             .unwrap_or_default();
+        let name_width = difficulty_name_width(rows);
+        let aligned_width = name_width + 1 + difficulty_range_width(rows);
         for row in rows {
             let difficulty_width = width.saturating_sub(indent).max(1);
-            for part in wrapped_profile_cell_lines(&row.difficulty, difficulty_width) {
+            for part in difficulty_lines(row, name_width, aligned_width, difficulty_width) {
                 let mut line = Row::default();
                 line.pad(indent);
                 line.push(part, p.text_style());

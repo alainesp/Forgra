@@ -385,21 +385,26 @@ impl TuiApp {
                         Some(ask) => ask.launches.remove(&t.index),
                         None => t.acp_launch.clone(),
                     };
-                    old.insert(t.index, raw);
+                    old.insert(t.index, (raw, t.implement_from_plan));
                     false
                 });
                 let mut fallbacks = items.iter_mut().filter(|s| s.status == Queued);
                 for entry in &mut queue.turns {
                     let opt = &entry.options;
-                    let index = r.push_pending_turn(
+                    let (stored, implement_from_plan) = entry
+                        .turn_index
+                        .and_then(|index| old.remove(&index))
+                        .unwrap_or((None, false));
+                    let index = r.push_pending_turn_with_implement_from_plan(
                         opt.harness_options.model.clone(),
                         (r.harness == InteractiveHarness::Codex)
                             .then(|| codex_requested_service_tier_label(opt).into()),
+                        implement_from_plan,
                     );
                     let turn = r.turns.last_mut().unwrap();
                     turn.requested_effort = requested_effort(r.harness, opt);
-                    let raw = if let Some(index) = entry.turn_index {
-                        old.remove(&index).flatten()
+                    let raw = if entry.turn_index.is_some() {
+                        stored
                     } else {
                         fallbacks.next().map(|s| {
                             s.fallback_turn = Some(index);

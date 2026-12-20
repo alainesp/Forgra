@@ -4809,11 +4809,15 @@ fn interactive_session_step_summaries_with_live(
                 live,
                 PricingPeriod::current(),
             );
-            let label = match turn.acp_launch.as_ref().map(|l| l.preset) {
-                Some(InteractivePreset::Plan) => "Plan".into(),
-                Some(InteractivePreset::Review) => "Review".into(),
-                _ if position == 0 => record.harness.label().to_owned(),
-                _ => format!("turn {}", turn.index),
+            let label = if turn.implement_from_plan {
+                "implement".into()
+            } else {
+                match turn.acp_launch.as_ref().map(|l| l.preset) {
+                    Some(InteractivePreset::Plan) => "plan".into(),
+                    Some(InteractivePreset::Review) => "review".into(),
+                    _ if position == 0 => record.harness.label().to_owned(),
+                    _ => format!("turn {}", turn.index),
+                }
             };
             DashboardStepSummary {
                 label,
@@ -6994,6 +6998,7 @@ mod tests {
                 effective_effort: None,
                 steering: Vec::new(),
                 acp_launch: None,
+                implement_from_plan: false,
                 index,
                 status: InteractiveSessionTurnStatus::Pending,
                 turn_generation: None,
@@ -7022,52 +7027,222 @@ mod tests {
     fn interactive_mixed_turn_labels() {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let launch = |preset| InteractiveLaunchOptions {
+            agent_selection: None,
+            provider_command: false,
+            text_files: vec![],
+            review: None,
+            compact: false,
+            selections: None,
+            native_thread: None,
+            display_prompt: None,
+            submitted: None,
+            prompt: "chat".into(),
+            skill: None,
+            preset,
+            harness_options: HarnessOptions::default(),
+            image_attachments: Vec::new(),
+        };
+        let labels = |record: &InteractiveSessionRecord| {
+            interactive_session_step_summaries(record, OffsetDateTime::now_utc())
+                .into_iter()
+                .map(|step| step.label)
+                .collect::<Vec<_>>()
+        };
+        let add_turn = |record: &mut InteractiveSessionRecord,
+                        preset: InteractivePreset,
+                        implement_from_plan: bool,
+                        status: InteractiveSessionTurnStatus| {
+            record.push_running_turn(None, None);
+            let turn = record.turns.last_mut().unwrap();
+            turn.acp_launch = Some(launch(preset));
+            turn.implement_from_plan = implement_from_plan;
+            turn.status = status;
+        };
         for harness in InteractiveHarness::all() {
-            let mut record = dashboard_test_interactive_session(
-                &root,
-                harness,
-                "Modes",
-                InteractiveSessionStatus::Running,
-            );
-            for preset in [
-                InteractivePreset::Plan,
-                InteractivePreset::Review,
-                InteractivePreset::Default,
-            ] {
-                record.push_running_turn(None, None);
-                record.turns.last_mut().unwrap().acp_launch = Some(InteractiveLaunchOptions {
-                    agent_selection: None,
-                    provider_command: false,
-                    text_files: vec![],
-                    review: None,
-                    compact: false,
-                    selections: None,
-                    native_thread: None,
-                    display_prompt: None,
-                    submitted: None,
-                    prompt: "chat".into(),
-                    skill: None,
-                    preset,
-                    harness_options: HarnessOptions::default(),
-                    image_attachments: Vec::new(),
-                });
-            }
             for status in [
                 InteractiveSessionTurnStatus::Pending,
                 InteractiveSessionTurnStatus::Running,
                 InteractiveSessionTurnStatus::Completed,
+                InteractiveSessionTurnStatus::Failed,
+                InteractiveSessionTurnStatus::Killed,
             ] {
-                for turn in &mut record.turns {
-                    turn.status = status;
+                let mut modes = dashboard_test_interactive_session(
+                    &root,
+                    harness,
+                    "Modes",
+                    InteractiveSessionStatus::Running,
+                );
+                for preset in [
+                    InteractivePreset::Plan,
+                    InteractivePreset::Review,
+                    InteractivePreset::Default,
+                ] {
+                    add_turn(&mut modes, preset, false, status);
                 }
-                let restored =
-                    serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
-                assert_eq!(
-                    interactive_session_step_summaries(&restored, OffsetDateTime::now_utc())
-                        .into_iter()
-                        .map(|s| s.label)
-                        .collect::<Vec<_>>(),
-                    ["Plan", "Review", "turn 3"]
+                let serialized = serde_json::to_value(&modes).unwrap();
+                assert!(serialized["turns"][0].get("implement_from_plan").is_none());
+                let restored: InteractiveSessionRecord =
+                    serde_json::from_value(serialized).unwrap();
+                assert_eq!(labels(&restored), ["plan", "review", "turn 3"]);
+
+                let mut plans = dashboard_test_interactive_session(
+                    &root,
+                    harness,
+                    "Revised plan",
+                    InteractiveSessionStatus::Running,
+                );
+                add_turn(&mut plans, InteractivePreset::Plan, false, status);
+                add_turn(&mut plans, InteractivePreset::Plan, false, status);
+                add_turn(&mut plans, InteractivePreset::Default, true, status);
+                add_turn(&mut plans, InteractivePreset::Default, false, status);
+                let serialized = serde_json::to_value(&plans).unwrap();
+                assert!(serialized["turns"][0].get("implement_from_plan").is_none());
+                assert_eq!(serialized["turns"][2]["implement_from_plan"], true);
+                assert!(serialized["turns"][3].get("implement_from_plan").is_none());
+                let restored: InteractiveSessionRecord =
+                    serde_json::from_value(serialized).unwrap();
+                assert_eq!(labels(&restored), ["plan", "plan", "implement", "turn 4"]);
+
+                let mut implementation = dashboard_test_interactive_session(
+                    &root,
+                    harness,
+                    "Plan implementation",
+                    InteractiveSessionStatus::Running,
+                );
+                add_turn(&mut implementation, InteractivePreset::Plan, false, status);
+                add_turn(
+                    &mut implementation,
+                    InteractivePreset::Default,
+                    true,
+                    status,
+                );
+                let restored: InteractiveSessionRecord =
+                    serde_json::from_value(serde_json::to_value(&implementation).unwrap()).unwrap();
+                assert_eq!(labels(&restored), ["plan", "implement"]);
+
+                let mut review = dashboard_test_interactive_session(
+                    &root,
+                    harness,
+                    "Review",
+                    InteractiveSessionStatus::Running,
+                );
+                add_turn(&mut review, InteractivePreset::Review, false, status);
+                let restored: InteractiveSessionRecord =
+                    serde_json::from_value(serde_json::to_value(&review).unwrap()).unwrap();
+                assert_eq!(labels(&restored), ["review"]);
+
+                let mut chat = dashboard_test_interactive_session(
+                    &root,
+                    harness,
+                    "Chat",
+                    InteractiveSessionStatus::Running,
+                );
+                add_turn(&mut chat, InteractivePreset::Default, false, status);
+                add_turn(&mut chat, InteractivePreset::Default, false, status);
+                let restored: InteractiveSessionRecord =
+                    serde_json::from_value(serde_json::to_value(&chat).unwrap()).unwrap();
+                assert_eq!(labels(&restored), [harness.label(), "turn 2"]);
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_card_step_labels_render_without_io_on_dashboard_and_archived() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.dashboard_max_age_hours = 1;
+        app.dashboard_max_age_hours_config = Some(1);
+        let now = OffsetDateTime::now_utc();
+        let old = now - time::Duration::hours(2);
+        let session = |harness, title: &str, status, updated_at| {
+            let mut record = dashboard_test_interactive_session(&root, harness, title, status);
+            record.updated_at = updated_at;
+            if status == InteractiveSessionStatus::Completed {
+                record.completed_at = Some(updated_at);
+            }
+            let launch = |preset| InteractiveLaunchOptions {
+                agent_selection: None,
+                provider_command: false,
+                text_files: vec![],
+                review: None,
+                compact: false,
+                selections: None,
+                native_thread: None,
+                display_prompt: None,
+                submitted: None,
+                prompt: "chat".into(),
+                skill: None,
+                preset,
+                harness_options: HarnessOptions::default(),
+                image_attachments: Vec::new(),
+            };
+            record.push_running_turn(None, None);
+            record.turns.last_mut().unwrap().acp_launch = Some(launch(InteractivePreset::Plan));
+            record.push_running_turn(None, None);
+            let implement = record.turns.last_mut().unwrap();
+            implement.acp_launch = Some(launch(InteractivePreset::Default));
+            implement.implement_from_plan = true;
+            record.push_running_turn(None, None);
+            record.turns.last_mut().unwrap().acp_launch = Some(launch(InteractivePreset::Default));
+            if status == InteractiveSessionStatus::Completed {
+                for turn in &mut record.turns {
+                    turn.status = InteractiveSessionTurnStatus::Completed;
+                }
+                record.mark_terminal(InteractiveSessionStatus::Completed);
+                record.updated_at = updated_at;
+                record.completed_at = Some(updated_at);
+            }
+            record
+        };
+        for harness in InteractiveHarness::all() {
+            let active = session(
+                harness,
+                "Active labels",
+                InteractiveSessionStatus::Running,
+                now,
+            );
+            let archived = session(
+                harness,
+                "Archived labels",
+                InteractiveSessionStatus::Completed,
+                old,
+            );
+            app.interactive_sessions = vec![active, archived];
+            app.open_core_tab(MainView::Dashboard);
+            #[cfg(feature = "tui-harness-tests")]
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                let buffer = render_dashboard_test_buffer(&mut app, 200, 32);
+                let text = dashboard_buffer_text(&buffer);
+                let steps = text
+                    .lines()
+                    .find(|line| line.contains("plan →"))
+                    .expect("step summary line");
+                assert_eq!(steps.matches('→').count(), 2, "{text}");
+                assert!(
+                    steps.contains("implement") && steps.contains("turn 3"),
+                    "{text}"
+                );
+            }
+            #[cfg(feature = "tui-harness-tests")]
+            drop(_guard);
+            app.open_core_tab(MainView::ArchivedTasks);
+            #[cfg(feature = "tui-harness-tests")]
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for _ in 0..2 {
+                let buffer = render_dashboard_test_buffer(&mut app, 200, 32);
+                let text = dashboard_buffer_text(&buffer);
+                let steps = text
+                    .lines()
+                    .find(|line| line.contains("plan →"))
+                    .expect("step summary line");
+                assert_eq!(steps.matches('→').count(), 2, "{text}");
+                assert!(
+                    steps.contains("implement") && steps.contains("turn 3"),
+                    "{text}"
                 );
             }
         }

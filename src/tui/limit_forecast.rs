@@ -1000,6 +1000,7 @@ mod tests {
             effective_effort: None,
             steering: Vec::new(),
             acp_launch: None,
+            implement_from_plan: false,
             index,
             status,
             turn_generation: None,

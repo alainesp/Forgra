@@ -383,6 +383,13 @@ pub(super) enum SubmissionIntent {
     Review(ReviewTarget),
     Automatic,
     Queue,
+    ImplementInSession,
+}
+
+impl SubmissionIntent {
+    pub(super) fn implement_from_plan(&self) -> bool {
+        matches!(self, Self::ImplementInSession)
+    }
 }
 
 fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
@@ -8765,7 +8772,8 @@ impl TuiApp {
             | SubmissionIntent::Compact
             | SubmissionIntent::ProviderCommand
             | SubmissionIntent::Queue
-            | SubmissionIntent::Review(_) => false,
+            | SubmissionIntent::Review(_)
+            | SubmissionIntent::ImplementInSession => false,
             SubmissionIntent::Automatic => match self.try_steering(options.clone()) {
                 Ok(sent) => sent,
                 Err(error) => {
@@ -8780,7 +8788,9 @@ impl TuiApp {
             return Ok(());
         }
         let options_review = options.review.is_some();
-        if !steering && !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
+        if !steering
+            && !self.submit_focused_codex_session_turn_with_intent(options.clone(), &intent, app_tx)
+        {
             self.open_native_chat(selected_harness, options, app_tx, None);
         }
         if self.error_message.is_some() {

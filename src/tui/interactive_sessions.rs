@@ -65,6 +65,8 @@ pub(super) struct InteractiveSessionTurnRecord {
     pub steering: Vec<SteeringSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp_launch: Option<InteractiveLaunchOptions>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) implement_from_plan: bool,
     pub(super) index: u32,
     pub(super) status: InteractiveSessionTurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +213,7 @@ impl InteractiveSessionTurnRecord {
             approval: None,
             steering: Vec::new(),
             acp_launch: None,
+            implement_from_plan: false,
             index,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
@@ -562,12 +565,27 @@ impl InteractiveSessionRecord {
         requested_model: Option<String>,
         requested_service_tier: Option<String>,
     ) -> u32 {
+        self.push_pending_turn_with_implement_from_plan(
+            requested_model,
+            requested_service_tier,
+            false,
+        )
+    }
+
+    pub(super) fn push_pending_turn_with_implement_from_plan(
+        &mut self,
+        requested_model: Option<String>,
+        requested_service_tier: Option<String>,
+        implement_from_plan: bool,
+    ) -> u32 {
         let index = self.next_turn_index();
-        self.turns.push(InteractiveSessionTurnRecord::pending(
+        let mut turn = InteractiveSessionTurnRecord::pending(
             index,
             normalized_optional_value(requested_model.as_deref()),
             normalized_optional_value(requested_service_tier.as_deref()),
-        ));
+        );
+        turn.implement_from_plan = implement_from_plan;
+        self.turns.push(turn);
         self.updated_at = OffsetDateTime::now_utc();
         index
     }
@@ -1489,9 +1507,14 @@ impl TuiApp {
         requested_service_tier: Option<String>,
         requested_effort: Option<String>,
         acp_launch: Option<InteractiveLaunchOptions>,
+        implement_from_plan: bool,
     ) -> Option<u32> {
         self.update_interactive_session(session_id, |record| {
-            let index = record.push_pending_turn(requested_model, requested_service_tier);
+            let index = record.push_pending_turn_with_implement_from_plan(
+                requested_model,
+                requested_service_tier,
+                implement_from_plan,
+            );
             let turn = record.turns.last_mut().expect("newly appended turn");
             if let Some(launch) = &acp_launch
                 && let Some(settings) = &launch.selections
@@ -2924,6 +2947,7 @@ mod tests {
                     prompt: prompt.into(),
                     ..launch.clone()
                 }),
+                false,
             )
             .unwrap();
         }

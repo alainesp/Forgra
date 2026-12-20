@@ -1112,7 +1112,12 @@ impl TuiApp {
             self.composer.set_prompt(prompt.clone());
             self.focus_pane = FocusPane::Composer;
             self.composer.focus = ComposerFocus::Prompt;
-            self.submit_interactive_launch(None, &prompt, tx, SubmissionIntent::Automatic)?;
+            let intent = if clear {
+                SubmissionIntent::Automatic
+            } else {
+                SubmissionIntent::ImplementInSession
+            };
+            self.submit_interactive_launch(None, &prompt, tx, intent)?;
             return Ok(());
         }
         if !clear {

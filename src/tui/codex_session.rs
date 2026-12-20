@@ -728,7 +728,20 @@ impl TuiApp {
 
     pub(super) fn submit_focused_codex_session_turn(
         &mut self,
+        options: InteractiveLaunchOptions,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        self.submit_focused_codex_session_turn_with_intent(
+            options,
+            &SubmissionIntent::Automatic,
+            app_tx,
+        )
+    }
+
+    pub(super) fn submit_focused_codex_session_turn_with_intent(
+        &mut self,
         mut options: InteractiveLaunchOptions,
+        intent: &SubmissionIntent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> bool {
         let Some(tab_id) = self.active_pane_tab_id() else {
@@ -826,6 +839,7 @@ impl TuiApp {
                 .then(|| codex_requested_service_tier_label(&options).to_owned()),
             requested_effort(harness, &options),
             acp_launch,
+            intent.implement_from_plan(),
         );
         let corrections_before = self.correction_count(session_id);
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
@@ -994,6 +1008,7 @@ impl TuiApp {
                 .then(|| codex_requested_service_tier_label(&options).to_owned()),
             requested_effort(harness, &options),
             acp_launch,
+            true,
         );
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
             return false;

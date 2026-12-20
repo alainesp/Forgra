@@ -1214,6 +1214,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             effective_effort: None,
             steering: Vec::new(),
             acp_launch: None,
+            implement_from_plan: false,
             index: 1,
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(1),
@@ -1235,6 +1236,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             effective_effort: None,
             steering: Vec::new(),
             acp_launch: None,
+            implement_from_plan: false,
             index: 2,
             status: InteractiveSessionTurnStatus::Completed,
             turn_generation: Some(2),
@@ -1256,6 +1258,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             effective_effort: None,
             steering: Vec::new(),
             acp_launch: None,
+            implement_from_plan: false,
             index: 3,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
@@ -1365,6 +1368,7 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
             effective_effort: None,
             steering: Vec::new(),
             acp_launch: None,
+            implement_from_plan: false,
             index,
             status: InteractiveSessionTurnStatus::Pending,
             turn_generation: None,
@@ -70996,6 +71000,7 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         None,
         None,
         None,
+        false,
     );
 
     app.handle_codex_session_event_with_sender(
@@ -71087,6 +71092,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
             None,
             None,
             None,
+            false,
         )
         .expect("persisted queued turn");
     let mut queued_options = codex_launch_options("queued prompt");
@@ -82756,6 +82762,14 @@ fn interactive_proposal_dialog_and_dispatch() {
             assert_eq!(app.focused_chat().unwrap().session_id != session, clear);
             let launch = &app.captured_chat_launches.as_ref().unwrap()[1];
             assert_eq!(launch.prompt, prompt);
+            let implementation_session = app.focused_chat().unwrap().session_id;
+            let implementation_record = app
+                .interactive_sessions
+                .iter()
+                .find(|record| record.id == implementation_session)
+                .unwrap();
+            let implementation_turn = implementation_record.turns.last().unwrap();
+            assert_eq!(implementation_turn.implement_from_plan, !clear);
             assert_eq!(app.focused_chat().unwrap().cwd, cwd);
             assert_eq!(app.focused_chat().unwrap().harness, harness);
             assert_eq!(launch.harness_options.model, displayed.model);
@@ -84229,6 +84243,55 @@ async fn native_approval_codex_verifies_before_submission_and_resets_reviewer() 
     }
 }
 
+fn open_test_seeded_plan(
+    root: Utf8PathBuf,
+    harness: InteractiveHarness,
+    plan_turns: u32,
+) -> (
+    TuiApp,
+    mpsc::UnboundedSender<TuiMessage>,
+    mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+    u64,
+    uuid::Uuid,
+) {
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let session_id = app.codex_session_tab_ref_by_id(id).unwrap().session_id;
+    let mut record = InteractiveSessionRecord::new(
+        harness,
+        "Plan".into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        id,
+    );
+    record.id = session_id;
+    for _ in 0..plan_turns {
+        let index = record.push_running_turn(None, None);
+        let mut launch = codex_launch_options("Plan this");
+        launch.preset = InteractivePreset::Plan;
+        record.turns.last_mut().unwrap().acp_launch = Some(launch);
+        record.mark_turn_terminal(Some(index), InteractiveSessionTurnStatus::Completed);
+    }
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    app.add_interactive_session(record).unwrap();
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.is_draft = false;
+    tab.active_turn_generation = None;
+    tab.status = CodexSessionStatus::Idle;
+    tab.proposal = Some(super::shell::PlanProposal::new(
+        tab.turn_generation,
+        "Plan body".into(),
+    ));
+    let entry = app.palette_entries("Review Proposed Plan").remove(0);
+    app.execute_palette_entry(entry, &tx);
+    let _ = render_to_text(&mut app, 110, 32);
+    (app, tx, logs, id, session_id)
+}
+
 fn open_test_standalone_plan(
     root: Utf8PathBuf,
 ) -> (
@@ -84336,6 +84399,121 @@ fn plan_number_keys_selected_row_is_immediate_and_other_row_retargets() {
     assert_eq!(app.status_message.as_deref(), Some("Copied plan"));
     assert_eq!(take_test_clipboard_text().as_deref(), Some("Plan body"));
     let _ = _logs;
+}
+
+#[test]
+fn plan_implementation_markers_persist_for_foreground_and_background_and_restart() {
+    for harness in InteractiveHarness::all() {
+        for background in [false, true] {
+            for plan_turns in [1, 2] {
+                let (_tmp, root) = temp_git_root();
+                let (mut app, tx, logs, _origin, session_id) =
+                    open_test_seeded_plan(root.clone(), harness, plan_turns);
+                if background {
+                    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+                        .unwrap();
+                    plan_number_key(&mut app, &tx, '1');
+                    let pending = app.pending_plan_choice.clone().unwrap();
+                    assert_eq!(pending.choice, PlanChoice::ImplementCurrent);
+                    app.open_core_tab(MainView::Dashboard);
+                    app.service_pending_plan_choice(pending.deadline, &tx)
+                        .unwrap();
+                } else {
+                    app.handle_key(
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
+                }
+                assert!(
+                    app.error_message.is_none(),
+                    "{harness:?} background={background} plan_turns={plan_turns}: {:?}",
+                    app.error_message
+                );
+                let launches = app.captured_chat_launches.as_ref().unwrap();
+                assert_eq!(launches.len(), 1);
+                assert_eq!(launches[0].preset, InteractivePreset::Default);
+                assert_eq!(launches[0].prompt, "Implement the plan you just proposed.");
+                let record = app
+                    .interactive_sessions
+                    .iter()
+                    .find(|record| record.id == session_id)
+                    .unwrap();
+                assert_eq!(record.turns.len(), plan_turns as usize + 1);
+                assert!(
+                    record.turns[..plan_turns as usize]
+                        .iter()
+                        .all(|turn| !turn.implement_from_plan)
+                );
+                let implemented = record.turns.last().unwrap();
+                assert!(implemented.implement_from_plan);
+                assert_eq!(
+                    implemented.acp_launch.as_ref().unwrap().preset,
+                    InteractivePreset::Default
+                );
+                let loaded = load_interactive_sessions(&root).unwrap();
+                let restored = loaded
+                    .iter()
+                    .find(|record| record.id == session_id)
+                    .unwrap();
+                assert!(restored.turns.last().unwrap().implement_from_plan);
+                app.interactive_sessions = loaded;
+                app.open_core_tab(MainView::Dashboard);
+                let text = render_to_text(&mut app, 180, 32);
+                let steps = text
+                    .lines()
+                    .find(|line| line.contains("plan →"))
+                    .expect("step summary line");
+                assert_eq!(
+                    steps.matches('→').count(),
+                    plan_turns as usize,
+                    "{harness:?} background={background}\n{text}"
+                );
+                assert!(steps.contains("implement"), "{harness:?}\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn manually_typed_builtin_implementation_prompt_keeps_ordinary_label() {
+    for harness in InteractiveHarness::all() {
+        let (_tmp, root) = temp_git_root();
+        let (mut app, tx, logs, _origin, session_id) = open_test_seeded_plan(root, harness, 1);
+        app.set_chat_preset(InteractivePreset::Default);
+        app.focus_pane = FocusPane::Composer;
+        app.composer.focus = ComposerFocus::Prompt;
+        app.composer
+            .set_prompt("Implement the plan you just proposed.".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+        let record = app
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+            .unwrap();
+        assert_eq!(record.turns.len(), 2);
+        assert!(!record.turns[1].implement_from_plan);
+        assert_eq!(
+            record.turns[1].acp_launch.as_ref().unwrap().preset,
+            InteractivePreset::Default
+        );
+        app.open_core_tab(MainView::Dashboard);
+        let text = render_to_text(&mut app, 180, 32);
+        let steps = text
+            .lines()
+            .find(|line| line.contains("plan →"))
+            .expect("step summary line");
+        assert!(steps.contains("turn 2"), "{harness:?}\n{text}");
+        assert!(!steps.contains("implement"), "{harness:?}\n{text}");
+    }
 }
 
 #[test]

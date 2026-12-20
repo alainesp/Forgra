@@ -48,6 +48,41 @@ pub(super) fn has_non_directory_parent(root: &Utf8Path, path: &Utf8Path) -> bool
 }
 
 pub(crate) fn capture(worktree: &Utf8Path, directory: &Utf8Path, task: Uuid) -> Result<()> {
+    let head = capture_files(worktree, directory)?;
+    protect_head(worktree, task, &head)
+}
+
+fn protect_head(worktree: &Utf8Path, task: Uuid, head: &str) -> Result<()> {
+    run_git_status_at(
+        worktree,
+        [
+            "update-ref",
+            &format!("refs/forgra/recovery/{task}"),
+            head.trim(),
+        ],
+    )
+}
+
+// Keep both snapshots reachable until the task metadata selects the winner.
+pub(crate) fn stage_fix_head(repo: &Utf8Path, task: Uuid, head: &str) -> Result<()> {
+    run_git_status_at(
+        repo,
+        ["update-ref", &format!("refs/forgra/fix/{task}"), head],
+    )
+}
+
+pub(crate) fn finish_fix_head(repo: &Utf8Path, task: Uuid, head: Option<&str>) -> Result<()> {
+    if let Some(head) = head {
+        protect_head(repo, task, head)?;
+    }
+    run_git_status_at(
+        repo,
+        ["update-ref", "-d", &format!("refs/forgra/fix/{task}")],
+    )
+}
+
+// Private rehearsals must not replace the durable recovery ref.
+pub(crate) fn capture_files(worktree: &Utf8Path, directory: &Utf8Path) -> Result<String> {
     let files = directory.join("files");
     fs::create_dir(&files)?;
     let stages = run_git_bytes_at(worktree, ["ls-files", "--stage", "-z"])?;
@@ -152,14 +187,7 @@ pub(crate) fn capture(worktree: &Utf8Path, directory: &Utf8Path, task: Uuid) -> 
         String::from_utf8_lossy(&output.stderr)
     );
     pack.sync_all()?;
-    run_git_status_at(
-        worktree,
-        [
-            "update-ref",
-            &format!("refs/forgra/recovery/{task}"),
-            head.trim(),
-        ],
-    )
+    Ok(head)
 }
 
 pub(crate) fn release_head(repo: &Utf8Path, task: Uuid) -> Result<()> {
@@ -354,7 +382,7 @@ pub(super) fn validate_relative(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn copy_entry(source: &Utf8Path, dest: &Utf8Path) -> Result<()> {
+pub(crate) fn copy_entry(source: &Utf8Path, dest: &Utf8Path) -> Result<()> {
     let meta = fs::symlink_metadata(source)?;
     fs::create_dir_all(dest.parent().context("missing recovery file parent")?)?;
     if meta.is_symlink() {

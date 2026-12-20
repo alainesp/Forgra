@@ -104,6 +104,15 @@ pub(super) enum TuiProjectionMessage {
 }
 
 pub(super) enum TuiTaskMessage {
+    FixReview {
+        task_key: TaskKey,
+        review: crate::task_runner::fix::Review,
+    },
+    FixProgress {
+        task_key: TaskKey,
+        source: Uuid,
+        stage: &'static str,
+    },
     Deferred {
         task_key: TaskKey,
         reason: String,
@@ -265,6 +274,7 @@ impl TuiMessage {
 impl TuiTaskMessage {
     fn effects(&self) -> TuiMessageEffects {
         match self {
+            Self::FixReview { .. } | Self::FixProgress { .. } => TuiMessageEffects::redraw(),
             Self::Deferred { .. } | Self::Finished { .. } => {
                 TuiMessageEffects::redraw_and_check_work_queues()
             }
@@ -503,6 +513,8 @@ impl TuiApp {
     ) {
         let task_key = match &message {
             TuiTaskMessage::Finished { task_key, .. }
+            | TuiTaskMessage::FixReview { task_key, .. }
+            | TuiTaskMessage::FixProgress { task_key, .. }
             | TuiTaskMessage::Deferred { task_key, .. }
             | TuiTaskMessage::Event { task_key, .. }
             | TuiTaskMessage::Events { task_key, .. } => task_key,
@@ -519,6 +531,34 @@ impl TuiApp {
         let finished = matches!(message, TuiTaskMessage::Finished { .. });
         self.dashboard_frame_cache.clear();
         match message {
+            TuiTaskMessage::FixReview { review, .. } => {
+                if let Some(task_id) = active.task_id
+                    && !review.approve.is_closed()
+                {
+                    self.completion_result_dialogs
+                        .push_back(CompletionResultDialog {
+                            fix_approval: Some(review.approve),
+                            fix_origin: None,
+                            history: None,
+                            task_id,
+                            step_id: "fix-review".into(),
+                            title: review.title.into(),
+                            difficulty: None,
+                            execution: None,
+                            origin: None,
+                            result: CompletionResult::Markdown(review.markdown),
+                            plan_reading: Default::default(),
+                            body_scroll: 0,
+                        });
+                    self.reveal_pending_modal_dialogs();
+                }
+            }
+            TuiTaskMessage::FixProgress { source, stage, .. } => {
+                active.fix_progress = Some((source, stage));
+                if let Some(projection) = self.dashboard_task_projections.get_mut(&source) {
+                    projection.fix_status = Some(stage);
+                }
+            }
             // A stop can arrive after admission deferred but before we received its result.
             TuiTaskMessage::Deferred { task_key, .. }
             | TuiTaskMessage::Finished {
@@ -688,6 +728,20 @@ impl TuiApp {
             suppress_step_failure_dialog,
         } in std::mem::take(&mut self.pending_finishes)
         {
+            if self
+                .recent_task(task_id)
+                .is_some_and(|run| crate::diagnostic::origin(&run.metadata).is_some())
+                && status != Some(TaskStatus::Completed)
+            {
+                self.enqueue_completion_result_dialog_for_task(task_id);
+                if self
+                    .completion_result_dialogs
+                    .iter()
+                    .any(|d| d.task_id == task_id)
+                {
+                    continue;
+                }
+            }
             if status == Some(TaskStatus::WaitingForDependencies) {
                 // Admission deferred. Keep any extractor for the eventual run.
                 continue;

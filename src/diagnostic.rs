@@ -160,13 +160,15 @@ impl Origin {
                 continue;
             };
             if origin(&m) == Some(self)
-                && matches!(
+                && (matches!(
                     m.status,
                     TaskStatus::Queued
                         | TaskStatus::Running
                         | TaskStatus::WaitingForUser
                         | TaskStatus::WaitingForDependencies
-                )
+                ) || crate::task_runner::fix::repair_pending(&crate::artifacts::task_root(
+                    base, id,
+                )))
             {
                 return Ok(Some(id));
             }
@@ -186,7 +188,7 @@ fn excerpt(text: &str, max: usize) -> String {
     redacted
 }
 
-fn log_excerpt(text: &str) -> String {
+pub(crate) fn log_excerpt(text: &str) -> String {
     // Provider deltas can concatenate command output and patches without separators.
     if [
         "diff --git ",

@@ -4088,7 +4088,7 @@ impl TuiApp {
                 self.publish_session_snapshot(snapshot.interactive_sessions.clone());
                 self.recent_task_cache = snapshot.recent_cache.clone();
                 self.dashboard_audit_cache = snapshot.audit_cache.clone();
-                self.dashboard_task_projections = snapshot.dashboard.clone();
+                self.publish_dashboard_tasks(&snapshot);
                 self.refresh_live_costs();
                 self.refresh_step_preview_histories();
                 self.task_dashboard_projection.publish_now(snapshot);

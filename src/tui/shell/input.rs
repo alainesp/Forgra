@@ -58,8 +58,8 @@ impl TuiApp {
                 }
                 VisibleModalDialog::StepFailure => {
                     self.clear_transient_overlays();
-                    if key.code == KeyCode::Char('w') && key.modifiers.is_empty() {
-                        if self.launch_why(self.popup_why(), app_tx) {
+                    if is_fix_key(key) {
+                        if self.launch_fix(self.popup_fix(), app_tx) {
                             self.dismiss_step_failure_dialog();
                         }
                     } else {
@@ -70,7 +70,24 @@ impl TuiApp {
                 }
                 VisibleModalDialog::CompletionResult => {
                     self.clear_transient_overlays();
-                    self.handle_completion_result_dialog_key(key);
+                    let fix = self
+                        .pending_completion_result_dialog()
+                        .and_then(|d| d.fix_origin);
+                    if let Some(origin) = fix
+                        && is_fix_key(key)
+                    {
+                        if self.launch_fix(Some(origin), app_tx) {
+                            self.dismiss_completion_result_dialog();
+                        }
+                    } else if let Some(id) = fix.and_then(|o| o.item)
+                        && matches!(key.code, KeyCode::Char('q' | 'Q'))
+                    {
+                        if self.open_fix_queue_item(id) {
+                            self.dismiss_completion_result_dialog();
+                        }
+                    } else {
+                        self.handle_completion_result_dialog_key(key);
+                    }
                     self.sync_modal_dialog_reveal_override();
                     return Ok(false);
                 }
@@ -672,11 +689,13 @@ impl TuiApp {
             (MainView::Dashboard, KeyCode::Char('a')) => {
                 self.confirm_abort_selected_dashboard_task();
             }
-            (MainView::Dashboard, KeyCode::Char('f')) => self.toggle_selected_dashboard_favorite(),
-            (MainView::Dashboard, KeyCode::Char('w')) => self.why_selected_card(false, app_tx),
-            (MainView::ArchivedTasks, KeyCode::Char('w')) => self.why_selected_card(true, app_tx),
-            (MainView::Queue, KeyCode::Char('w')) => {
-                self.launch_why(self.queue_why(), app_tx);
+            (MainView::Dashboard, KeyCode::Char('f')) if key.modifiers.is_empty() => {
+                self.toggle_selected_dashboard_favorite()
+            }
+            (MainView::Dashboard, _) if is_fix_key(key) => self.fix_selected_card(false, app_tx),
+            (MainView::ArchivedTasks, _) if is_fix_key(key) => self.fix_selected_card(true, app_tx),
+            (MainView::Queue, _) if is_fix_key(key) => {
+                self.launch_fix(self.queue_fix(), app_tx);
             }
             (MainView::Dashboard, KeyCode::Char('r')) => {
                 self.resume_selected_dashboard_task(app_tx)
@@ -1195,10 +1214,10 @@ impl TuiApp {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }
-                if let Some((area, o)) = self.layout.why_popup
+                if let Some((area, o)) = self.layout.fix_popup
                     && area.contains((column, row).into())
                 {
-                    if self.popup_why() == Some(o) && self.launch_why(Some(o), app_tx) {
+                    if self.popup_fix() == Some(o) && self.launch_fix(Some(o), app_tx) {
                         self.dismiss_step_failure_dialog();
                     }
                 } else {
@@ -2205,8 +2224,8 @@ impl TuiApp {
                 self.selected_queue_item = index.min(self.queue_items.len().saturating_sub(1));
             }
             MainContentHitKind::QueueAction(action) => match action {
-                QueueAction::Why(o) => {
-                    self.launch_why(Some(o), app_tx);
+                QueueAction::Fix(o) => {
+                    self.launch_fix(Some(o), app_tx);
                 }
                 QueueAction::Retry => self.retry_selected_queue_item(app_tx),
                 QueueAction::Confirm => {
@@ -2226,6 +2245,8 @@ impl TuiApp {
                 {
                     let rating = assessment.tier();
                     self.show_step_preview(CompletionResultDialog {
+                        fix_approval: None,
+                        fix_origin: None,
                         history: None,
                         task_id: id,
                         step_id: crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into(),
@@ -2563,4 +2584,10 @@ impl TuiApp {
         self.mouse.last_click = Some((now, target));
         double_click
     }
+}
+
+fn is_fix_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('F')
+        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        || key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::SHIFT
 }

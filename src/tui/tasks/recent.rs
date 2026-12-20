@@ -119,13 +119,14 @@ fn recent_task_metadata_signature(path: &Utf8Path) -> Result<RecentTaskMetadataS
     })
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn recover_running_tasks_on_startup(base: &Utf8Path) -> Result<usize> {
-    recover_orphaned_running_tasks(base, &BTreeSet::new())
+    recover_startup_tasks(base, &mut Vec::new())
 }
 
-fn recover_orphaned_running_tasks(
+pub(in crate::tui) fn recover_startup_tasks(
     base: &Utf8Path,
-    active_task_ids: &BTreeSet<Uuid>,
+    finishes: &mut Vec<crate::tui::app::PendingFinish>,
 ) -> Result<usize> {
     let tasks_dir = tasks_root(base);
     if !tasks_dir.exists() {
@@ -149,6 +150,18 @@ fn recover_orphaned_running_tasks(
         else {
             continue;
         };
+        match crate::task_runner::fix::reconcile_attempt(base, &metadata) {
+            Ok(true) => {
+                recovered += 1;
+                finishes.push(crate::tui::app::PendingFinish {
+                    task_id: metadata.id,
+                    status: Some(metadata.status),
+                    suppress_step_failure_dialog: true,
+                });
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!("Cannot recover Fix for {task_dir}: {error:#}"),
+        }
         for key in ask_executions(&metadata) {
             match key.recover(base) {
                 Ok(true) => recovered += 1,
@@ -162,9 +175,7 @@ fn recover_orphaned_running_tasks(
                 .iter()
                 .any(|record| record.status == crate::artifacts::TranscriptStatus::Running)
         });
-        if (metadata.status == TaskStatus::Running || unfinished)
-            && !active_task_ids.contains(&metadata.id)
-        {
+        if metadata.status == TaskStatus::Running || unfinished {
             let store = ArtifactStore::open(base, metadata.id)?;
             let Some(_owner) = store.try_acquire_execution_lock()? else {
                 continue;

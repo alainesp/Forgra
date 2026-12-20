@@ -341,8 +341,9 @@ impl TuiApp {
         let launch_settings_valid =
             crate::runtime_config::check_launch_harness_settings(&state_dir).is_ok();
 
+        let mut pending_finishes = Vec::new();
         let mut task_recovery_warning = if owns_workspace {
-            recover_running_tasks_on_startup(&state_dir)
+            recover_startup_tasks(&state_dir, &mut pending_finishes)
                 .err()
                 .map(|error| format!("Task recovery failed: {error:#}"))
         } else {
@@ -637,7 +638,7 @@ impl TuiApp {
             chart_loading: false,
             runtime_tx: None,
             awaiting_dependency_refresh: false,
-            pending_finishes: Vec::new(),
+            pending_finishes,
             last_answer_order: 0,
             writer: None,
             charts: ChartsState::from_filters(ui_state.charts.clone()),

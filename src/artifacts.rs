@@ -18,6 +18,7 @@ use crate::workflows::types::{
 
 mod difficulty;
 pub use difficulty::*;
+mod fix_publication;
 mod json;
 mod metadata;
 mod paths;

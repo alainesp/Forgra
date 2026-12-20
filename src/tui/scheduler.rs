@@ -1127,9 +1127,31 @@ impl TuiApp {
         let base = run.base;
         let task_id = run.task_id;
         let serial_predecessors = run.serial_predecessors;
+        let fix = crate::diagnostic::origin(&run.metadata).map(|origin| {
+            // Private execution IDs and transcripts belong to the source. Only
+            // live questions should reach the diagnostic's active task slot.
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    if matches!(
+                        event,
+                        TaskEvent::Harness(
+                            crate::harness_adapters::HarnessStreamEvent::UserQuestion { .. }
+                        )
+                    ) {
+                        let _ =
+                            tx.send(TuiMessage::Task(TuiTaskMessage::Event { task_key, event }));
+                    }
+                }
+            });
+            let mut repair = control.clone();
+            repair.event_sender = Some(sender);
+            (origin, run.metadata.target.clone(), repair)
+        });
         tokio::spawn(async move {
             let result = execute_tui_launch_manifest_with_predecessors(
-                base,
+                base.clone(),
                 task_id,
                 manifest,
                 control,
@@ -1143,6 +1165,37 @@ impl TuiApp {
                 let _ = tx.send(TuiMessage::Task(TuiTaskMessage::Deferred {
                     task_key,
                     reason: reason.to_string(),
+                }));
+                return;
+            }
+            if let Some((origin, target, repair)) = fix
+                && !repair.cancellation_token.is_cancelled()
+                && !matches!(&result, Ok(outcome) if matches!(outcome.status, TaskStatus::Stopped | TaskStatus::WaitingForDependencies | TaskStatus::WaitingForUser))
+                && let Err(error) = crate::task_runner::fix::finish(
+                    &base,
+                    task_id,
+                    origin,
+                    &target,
+                    &repair,
+                    |stage| {
+                        let _ = tx.send(TuiMessage::Task(TuiTaskMessage::FixProgress {
+                            task_key,
+                            source: origin.source,
+                            stage,
+                        }));
+                    },
+                    &|review| {
+                        let _ = tx.send(TuiMessage::Task(TuiTaskMessage::FixReview {
+                            task_key,
+                            review,
+                        }));
+                    },
+                )
+                .await
+            {
+                let _ = tx.send(TuiMessage::Task(TuiTaskMessage::Finished {
+                    task_key,
+                    result: Err(format!("Fix {task_id} failed: {error:#}")),
                 }));
                 return;
             }

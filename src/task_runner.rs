@@ -117,6 +117,7 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 
 pub(crate) mod blocked_worktree;
 mod difficulty;
+pub(crate) mod fix;
 
 pub(crate) struct InteractivePlan {
     pub plan: String,
@@ -948,6 +949,7 @@ pub struct TaskRunner {
 }
 
 struct GraphExecutionOptions {
+    fix_only: bool,
     catalog_root: Utf8PathBuf,
     retry_step: Option<String>,
     recover_original_patch_step: Option<String>,
@@ -2452,6 +2454,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    fix_only: false,
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options: options,
@@ -3000,6 +3003,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    fix_only: false,
                     retry_step: None,
                     recover_original_patch_step: None,
                     run_options,
@@ -3201,6 +3205,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    fix_only: false,
                     retry_step: None,
                     recover_original_patch_step,
                     run_options,
@@ -3322,6 +3327,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    fix_only: false,
                     retry_step: Some(effective_retry_step),
                     recover_original_patch_step,
                     run_options,
@@ -3347,6 +3353,20 @@ impl TaskRunner {
     ) -> Result<(ArtifactStore, TaskMetadata, WorkflowGraph, GitRepo)> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let mut metadata = store.read_metadata()?;
+        let mut graph = Self::validated_resume_graph(&store, &metadata)?;
+        if reconcile_queued_user_question(&store, &mut metadata)?.is_none() {
+            recover_automatic_rework(&store, &mut metadata, &graph)?;
+            graph.bind_implementation(metadata.active_implementation());
+        }
+        let repo = prepare_target(&metadata.target)?;
+        Ok((store, metadata, graph, repo))
+    }
+
+    // Fix checks the same frozen records without consuming a queued answer or rework.
+    fn validated_resume_graph(
+        store: &ArtifactStore,
+        metadata: &TaskMetadata,
+    ) -> Result<WorkflowGraph> {
         let snapshot = metadata
             .prompt_snapshot
             .as_deref()
@@ -3355,7 +3375,7 @@ impl TaskRunner {
             .runtime_options
             .as_ref()
             .context("task metadata does not contain runtime_options")?;
-        let mut graph = metadata
+        let graph = metadata
             .runtime_graph()
             .ok_or_else(|| anyhow!("task metadata does not contain a workflow graph snapshot"))?;
         for step in graph.steps() {
@@ -3364,14 +3384,9 @@ impl TaskRunner {
             {
                 bail!("task snapshot is missing prompt {}", step.prompt_catalog_id);
             }
-            validate_delivery_rework(&store, &metadata, &graph, step)?;
+            validate_delivery_rework(store, metadata, &graph, step)?;
         }
-        if reconcile_queued_user_question(&store, &mut metadata)?.is_none() {
-            recover_automatic_rework(&store, &mut metadata, &graph)?;
-            graph.bind_implementation(metadata.active_implementation());
-        }
-        let repo = prepare_target(&metadata.target)?;
-        Ok((store, metadata, graph, repo))
+        Ok(graph)
     }
 
     fn execute_graph(
@@ -3927,7 +3942,9 @@ impl TaskRunner {
         let plan_preflight_runs = workflow_plan_preflight_applies(step) && !continuing_acp;
         let implement_preflight_runs =
             workflow_implement_preflight_applies(step) || delivery_rework.is_some();
-        let mut preflight_before_attempt = implement_preflight_runs && !continuing_acp;
+        // Fix restored and checked the exact saved index and HEAD before dispatch.
+        let mut preflight_before_attempt =
+            implement_preflight_runs && !continuing_acp && !options.fix_only;
         let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
         let mut effort_recovery = None;
         let mut step_started = false;
@@ -6598,7 +6615,7 @@ impl TaskRunner {
                         execution_sequence,
                     });
                 }
-                Err(error) if !repaired => {
+                Err(error) if !repaired && !options.fix_only => {
                     repaired = true;
                     request.prompt = retry_prompt_for_invalid_output(
                         store,
@@ -8888,16 +8905,18 @@ fn scheduled_tests<'a>(
     metadata: &'a TaskMetadata,
 ) -> Option<&'a [Vec<String>]> {
     let tests = workflow_tests_step(graph)?;
-    let ToolSpec::RunTests { commands } = tests.tool_spec()? else {
-        return None;
+    should_run_step(metadata, &tests.id, None).then(|| configured_tests(tests, metadata))
+}
+
+fn configured_tests<'a>(tests: &'a Step, metadata: &'a TaskMetadata) -> &'a [Vec<String>] {
+    let Some(ToolSpec::RunTests { commands }) = tests.tool_spec() else {
+        return &[];
     };
-    should_run_step(metadata, &tests.id, None).then(|| {
-        metadata
-            .runtime_options
-            .as_ref()
-            .and_then(|options| options.run_test_commands_for_step(&tests.id))
-            .unwrap_or(commands)
-    })
+    metadata
+        .runtime_options
+        .as_ref()
+        .and_then(|options| options.run_test_commands_for_step(&tests.id))
+        .unwrap_or(commands)
 }
 
 fn is_terminal_step_status(status: StepStatus) -> bool {
@@ -21234,6 +21253,1036 @@ exit 1
             combined.role_override(HarnessRole::WorkflowPlan),
             Some(&role_profile)
         );
+    }
+
+    #[tokio::test]
+    async fn fix_git_conflict_uses_resolver_and_pauses_for_manual_review() -> Result<()> {
+        let fixture = start_manual_git_conflict_checkpoint(false).await;
+        let id = fixture.waiting.task_id;
+        let root = &fixture.target;
+        dismiss_plan_approval(root, id, "git")?;
+        let store = ArtifactStore::open(root, id)?;
+        let original = store.read_metadata()?;
+        let head = GitRepo::head_sha_at(root)?;
+        let ask = create_blocked_plan_checkpoint(root);
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "git_conflict_resolution".into(),
+            vec![FakeAction::json_with_effects(
+                json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"Verified README"}),
+                [FakeEffect::write_file_and_stage(
+                    "README.md".into(),
+                    "resolved again".into(),
+                )],
+            )],
+        )]));
+        let runner = fake_builtin_runner(fake.clone());
+        let report = fix::repair::resolve(
+            &runner,
+            &ask,
+            &store,
+            &original,
+            "git",
+            &TaskControl::default(),
+            &|_| panic!("Unexpected scope"),
+            &|_| {},
+        )
+        .await?;
+        assert!(report.contains("Verified README"));
+        assert_eq!(fake.calls(), ["git_conflict_resolution"]);
+        let saved = store.read_metadata()?;
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert_eq!(GitRepo::head_sha_at(root)?, head);
+        assert_eq!(
+            fs::read_to_string(saved.worktree_recovery.unwrap().folder.join("README.md"))?,
+            "resolved again"
+        );
+        assert_eq!(
+            saved.step_executions.len(),
+            original.step_executions.len() + 2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_failed_git_replays_original_and_preserves_live_checkout() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        let store = create_blocked_git_conflict_checkpoint(&target);
+        let mut task = store.read_metadata()?;
+        let path = repo.create_worktree(task.id, TASK_WORKTREE_STEP_ID)?;
+        fs::write(path.join("README.md"), "saved changes")?;
+        let patch = GitRepo::diff_binary(&path)?;
+        fs::write(path.join("README.md"), "unfinished conflict")?;
+        task.status = TaskStatus::Failed;
+        let step = task.step_mut("git")?;
+        step.status = StepStatus::Failed;
+        step.worktree = Some(path.clone());
+        store.replace_metadata(&task)?;
+        fs::remove_file(git_conflict_resolution_result_path(&store, "git"))?;
+        store.write_execution_patch_file("git", "original.patch", &patch)?;
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::default()));
+        let ask = create_blocked_plan_checkpoint(&target);
+        let mut invalid = store.read_metadata()?;
+        invalid.runtime_options = None;
+        assert!(TaskRunner::validated_resume_graph(&store, &invalid).is_err());
+        invalid = store.read_metadata()?;
+        invalid.prompt_snapshot = None;
+        assert!(TaskRunner::validated_resume_graph(&store, &invalid).is_err());
+        let summary = fix::recover(
+            &runner,
+            &ask,
+            &store,
+            &store.read_metadata()?,
+            &TaskControl::default(),
+            &|_| panic!(),
+            &|_| {},
+        )
+        .await?;
+        assert!(summary.contains("replays cleanly"));
+        assert_eq!(
+            fs::read_to_string(path.join("README.md"))?,
+            "unfinished conflict"
+        );
+        let mut incomplete = store.read_metadata()?;
+        incomplete
+            .prompt_snapshot
+            .as_mut()
+            .unwrap()
+            .templates
+            .clear();
+        store.replace_metadata(&incomplete)?;
+        let origin = crate::diagnostic::Origin::workflow(&incomplete).unwrap();
+        let attempt = fix::local_attempt(
+            &target,
+            workflow_input(&target, "Fix"),
+            &TaskOptions::for_diagnostic(origin),
+            &anyhow!("Explain failed"),
+        )?;
+        crate::artifacts::write_json(
+            attempt.task_dir.join("fix-source.json"),
+            &(origin, incomplete.updated_at),
+        )?;
+        fix::finish(
+            &target,
+            attempt.task_id,
+            origin,
+            &target,
+            &TaskControl::default(),
+            |_| {},
+            &|_| panic!("Unexpected review"),
+        )
+        .await?;
+        assert!(!store.root().join("fix-ready.json").exists());
+        assert!(fs::read_to_string(attempt.task_dir.join(fix::REPORT))?.contains("missing prompt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_verified_rework_respects_manual_and_auto_approval() -> Result<()> {
+        for mode in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {
+            let (_temp, target) = temp_git_repo();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+                (
+                    "implement".into(),
+                    vec![implementation_edit("README.md", "broken")],
+                ),
+                (
+                    "rework-1".into(),
+                    vec![
+                        implementation_edit("README.md", "still broken").with_usage(5, 42),
+                        FakeAction::json_with_effects(
+                            json!({"changed_files":[],"summary":"Repaired","validation_summary":"Tests"}),
+                            [
+                                FakeEffect::write_file("README.md".into(), "fixed".into()),
+                                FakeEffect::write_file(
+                                    "additional.txt".into(),
+                                    "extra change".into(),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone());
+            let check = write_test_script(
+                &target,
+                "check-repair",
+                "@echo off\r\nfindstr fixed README.md\r\n",
+                "grep fixed README.md\n",
+            );
+            let options = TaskOptions::with_run_test_commands([("tests".into(), vec![check])])
+                .with_step_automation_overrides([
+                    ("plan".into(), StepAutomationMode::Automatic),
+                    ("implement".into(), mode),
+                    ("tests".into(), StepAutomationMode::Manual),
+                ]);
+            let task = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    options,
+                )
+                .await?;
+            let store = ArtifactStore::open(&target, task.task_id)?;
+            if mode == StepAutomationMode::Manual {
+                accept_plan_approval(&target, task.task_id, "implement")?;
+                runner.resume(&target, task.task_id).await?;
+            }
+            dismiss_plan_approval(&target, task.task_id, "tests")?;
+            for _ in 0..3 {
+                store.append_test_rework_from_value(
+                    "tests",
+                    "implement",
+                    "",
+                    true,
+                    store.read_artifact("tests")?,
+                )?;
+            }
+            if mode == StepAutomationMode::Automatic {
+                let mut task = store.read_metadata()?;
+                task.status = TaskStatus::Failed;
+                task.step_mut("tests")?.status = StepStatus::Failed;
+                store.replace_metadata(&task)?;
+                fs::write(target.join("advance.txt"), "unrelated")?;
+                commit_path(&target, "advance.txt", "advance");
+            }
+            let original = store.read_metadata()?;
+            let origin = crate::diagnostic::Origin::workflow(&original).unwrap();
+            let diagnostic = fix::local_attempt(
+                &target,
+                workflow_input(&target, "Fix"),
+                &TaskOptions::for_diagnostic(origin),
+                &anyhow!("Explain failed"),
+            )?;
+            let rejected = ArtifactStore::open(&target, diagnostic.task_id)?;
+            let failed = fix::recover(
+                &runner,
+                &rejected,
+                &store,
+                &original,
+                &TaskControl::default(),
+                &|_| panic!("Unexpected scope"),
+                &|_| {},
+            )
+            .await;
+            let failure = failed.unwrap_err().to_string();
+            for expected in [
+                "failed verification",
+                "Edited file",
+                "README.md",
+                "Failed",
+                "exit 1",
+            ] {
+                assert!(failure.contains(expected), "{failure}");
+            }
+            assert_eq!(
+                serde_json::to_value(store.read_metadata()?)?,
+                serde_json::to_value(&original)?
+            );
+            let rejected_execution = rejected.latest_execution("rework-1")?;
+            assert!(rejected_execution.harness_invocations_path().is_file());
+            assert_eq!(
+                rejected
+                    .read_metadata()?
+                    .step("ask")
+                    .unwrap()
+                    .usage
+                    .tokens_written,
+                42
+            );
+            assert_eq!(store.test_reworks_for_step("tests")?.len(), 3);
+            let ask = create_blocked_plan_checkpoint(&target);
+            let progress = std::sync::Mutex::new(Vec::new());
+            let report = fix::recover(
+                &runner,
+                &ask,
+                &store,
+                &original,
+                &TaskControl::default(),
+                &|review| {
+                    assert!(review.markdown.contains("additional.txt"));
+                    assert!(review.markdown.contains("extra change"));
+                    review.approve.try_send(()).unwrap();
+                },
+                &|stage| progress.lock().unwrap().push(stage),
+            )
+            .await?;
+            assert!(
+                report.contains("Repaired")
+                    && report.contains("additional.txt")
+                    && report.contains("Passed"),
+                "{report}"
+            );
+            assert_eq!(
+                *progress.lock().unwrap(),
+                ["Verifying", "Fixing", "Verifying"]
+            );
+            let saved = store.read_metadata()?;
+            assert_eq!(
+                fake.calls()
+                    .iter()
+                    .filter(|id| id.as_str() == "rework-1")
+                    .count(),
+                2
+            );
+            assert_eq!(store.test_reworks_for_step("tests")?.len(), 4);
+            assert_eq!(saved.active_implementation(), "rework-1");
+            assert_eq!(saved.graph, original.graph);
+            assert_eq!(saved.runtime_options, original.runtime_options);
+            assert_eq!(saved.step("tests").unwrap().status, StepStatus::Pending);
+            assert_eq!(
+                saved.step_executions.len(),
+                original.step_executions.len() + 1
+            );
+            assert_eq!(
+                saved.status,
+                if mode == StepAutomationMode::Manual {
+                    TaskStatus::Blocked
+                } else {
+                    TaskStatus::Stopped
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(saved.worktree_recovery.unwrap().folder.join("README.md"))?,
+                "fixed"
+            );
+            assert_eq!(
+                fs::read_to_string(original.worktree_recovery.unwrap().folder.join("README.md"))?,
+                "broken"
+            );
+            if mode == StepAutomationMode::Manual {
+                accept_plan_approval(&target, task.task_id, "rework-1")?;
+            }
+            runner.resume(&target, task.task_id).await?;
+            assert_eq!(store.read_artifact("tests")?["passed"], true);
+            assert_eq!(store.read_metadata()?.active_implementation(), "rework-1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fix_reconciles_interrupted_restore_after_verifying_saved_files() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        let store = create_blocked_plan_checkpoint(&target);
+        let mut task = store.read_metadata()?;
+        let path = repo.create_worktree(task.id, TASK_WORKTREE_STEP_ID)?;
+        fs::write(path.join("saved.txt"), "saved")?;
+        task.steps[0].worktree = Some(path);
+        store.replace_metadata(&task)?;
+        blocked_worktree::reconcile(&store)?;
+        let _lock = store.acquire_execution_lock()?;
+        let mut task = store.read_metadata()?;
+        task.worktree_recovery.as_mut().unwrap().restore_in_progress = true;
+        store.replace_metadata(&task)?;
+        let task = store.read_metadata()?;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(fix::reconcile_snapshot(&store, &task, &cancelled).is_err());
+        assert!(
+            store
+                .read_metadata()?
+                .worktree_recovery
+                .unwrap()
+                .restore_in_progress
+        );
+        fix::reconcile_snapshot(&store, &task, &CancellationToken::new())?;
+        let task = store.read_metadata()?;
+        let saved = task.worktree_recovery.as_ref().unwrap();
+        assert!(!saved.restore_in_progress);
+        assert!(actionable_blocked_task_recovery(&store, &task).is_some());
+        assert_eq!(fs::read_to_string(saved.folder.join("saved.txt"))?, "saved");
+        assert!(!target.join("saved.txt").exists());
+        Ok(())
+    }
+
+    async fn fix_with_live_question(
+        adapter: Arc<dyn HarnessAdapter>,
+        ask: &ArtifactStore,
+        store: &ArtifactStore,
+        review: &(dyn Fn(fix::Review) + Sync),
+    ) -> Result<String> {
+        struct QuestionBeforeRepair(Arc<dyn HarnessAdapter>);
+
+        #[async_trait::async_trait]
+        impl HarnessAdapter for QuestionBeforeRepair {
+            async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+                let question = LiveSemanticQuestionAdapter::default();
+                question.execute(request.clone()).await?;
+                assert_eq!(question.answer().unwrap().selected_index, 1);
+                self.0.execute(request).await
+            }
+        }
+
+        let runner = scripted_runner(
+            Box::new(StepsWorkflow { steps: vec![] }),
+            Arc::new(QuestionBeforeRepair(adapter)),
+        );
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let (answers, receiver) = mpsc::unbounded_channel();
+        let control = TaskControl {
+            event_sender: Some(sender),
+            live_answer_receiver: Some(Arc::new(TokioMutex::new(receiver))),
+            ..TaskControl::default()
+        };
+        answers.send(HarnessLiveAnswer {
+            selected_index: 1,
+            selected_indices: vec![],
+            answer: json!({}),
+            notes: None,
+        })?;
+        let result = fix::recover(
+            &runner,
+            ask,
+            store,
+            &store.read_metadata()?,
+            &control,
+            review,
+            &|_| {},
+        )
+        .await?;
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                TaskEvent::Harness(HarnessStreamEvent::UserQuestion { .. })
+            ))
+        );
+        Ok(result)
+    }
+
+    #[tokio::test]
+    async fn fix_grouped_noop_implementation_reviews_entire_repair_with_saved_image() -> Result<()>
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            (
+                "implement".into(),
+                vec![implementation_edit("README.md", "broken")],
+            ),
+            (
+                "rework-1".into(),
+                vec![implementation_edit("README.md", "fixed")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let check = write_test_script(
+            &target,
+            "check-repair",
+            "@echo off\r\nfindstr fixed README.md\r\n",
+            "grep fixed README.md\n",
+        );
+        let options = TaskOptions::with_run_test_commands([("tests".into(), vec![check])])
+            .with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("tests".into(), StepAutomationMode::Manual),
+            ]);
+        let spec = SubtaskSpec::new(
+            "child",
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+        )
+        .with_options(options.clone());
+        let group = runner.prepare_subtask_group("parent", target.clone(), vec![spec])?;
+        let id = group.children[0].task_id;
+        runner
+            .start_prepared_with_options(&target, id, TaskControl::default(), options)
+            .await?;
+        dismiss_plan_approval(&target, id, "tests")?;
+        let store = ArtifactStore::open(&target, id)?;
+        let mut m = store.read_metadata()?;
+        // An edited recovery folder can be clean even after a failed Tests run.
+        fs::copy(
+            target.join("README.md"),
+            m.worktree_recovery
+                .as_ref()
+                .unwrap()
+                .folder
+                .join("README.md"),
+        )?;
+        store.write_final_patch("")?;
+        assert!(fix::restore_patch(&store, &m)?.is_empty());
+        let image = store.attachments_dir().join("image-01.png");
+        fs::create_dir_all(store.attachments_dir())?;
+        fs::write(&image, b"image")?;
+        m.input
+            .as_mut()
+            .unwrap()
+            .image_attachments
+            .push(HarnessImageAttachment {
+                name: "image.png".into(),
+                path: "attachments/image-01.png".into(),
+                mime_type: "image/png".into(),
+                width: 1,
+                height: 1,
+                size_bytes: 5,
+            });
+        store.replace_metadata(&m)?;
+        let ask = create_blocked_plan_checkpoint(&target);
+        let report = fix_with_live_question(fake.clone(), &ask, &store, &|review| {
+            assert!(review.markdown.contains("README.md"));
+            assert!(review.markdown.contains("+fixed"));
+            review.approve.try_send(()).unwrap();
+        })
+        .await?;
+        assert!(report.contains("Passed"));
+        let staged = fake.requests().pop().unwrap().image_attachments.remove(0);
+        assert!(staged.path.starts_with(ask.root()));
+        assert_eq!(fs::read(staged.path)?, b"image");
+        let saved = store.read_metadata()?;
+        assert_eq!(saved.active_implementation(), "rework-1");
+        assert_eq!(
+            saved.parent_subtask.unwrap().parent_task_id,
+            group.parent.task_id
+        );
+        assert_eq!(fs::read(image)?, b"image");
+        assert_eq!(
+            ArtifactStore::open(&target, group.parent.task_id)?
+                .read_metadata()?
+                .status,
+            TaskStatus::Stopped
+        );
+        runner.resume(&target, id).await?;
+        assert_eq!(store.read_artifact("tests")?["passed"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_strict_lifecycle_uses_durable_input_and_resumes_resolved_patch() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        let store = create_stale_head_retry_limit_blocked_task(&target);
+        let mut task = store.read_metadata()?;
+        let path = repo.create_worktree(task.id, TASK_WORKTREE_STEP_ID)?;
+        fs::write(path.join("README.md"), "original implementation\n")?;
+        let tests = Step::tool::<RunTestsResult>(
+            "tests",
+            ToolSpec::RunTests {
+                commands: vec![vec!["unused".into()]],
+            },
+            vec!["implement".into()],
+            StepMode::ReadOnly,
+        )?;
+        let mut steps = task.runtime_graph().unwrap().steps().to_vec();
+        steps.insert(1, tests.clone());
+        task.set_test_graph(WorkflowGraph::new(steps)?);
+        task.steps.insert(
+            1,
+            blocked_step_metadata(&tests, StepStatus::Completed, None, None),
+        );
+        let command = write_test_script(
+            &target,
+            "check-resolution",
+            "@echo off\r\nfindstr verified README.md\r\n",
+            "grep verified README.md\n",
+        );
+        task.runtime_options = Some(TaskOptions::with_run_test_commands([(
+            "tests".into(),
+            vec![command],
+        )]));
+        store.write_final_patch(&GitRepo::diff_binary(&path)?)?;
+        fs::write(path.join("README.md"), "partial conflict edits\n")?;
+        fs::write(path.join("stray.txt"), "do not replay")?;
+        task.step_mut("implement")?.worktree = Some(path);
+        store.replace_metadata(&task)?;
+        blocked_worktree::reconcile(&store)?;
+        fs::write(target.join("README.md"), "upstream\n")?;
+        commit_path(&target, "README.md", "advance");
+        let original = store.read_metadata()?;
+        let attempt = fix::local_attempt(
+            &target,
+            workflow_input(&target, "Fix"),
+            &TaskOptions::for_diagnostic(crate::diagnostic::Origin::workflow(&original).unwrap()),
+            &anyhow!("Explain failed"),
+        )?;
+        let rejected = ArtifactStore::open(&target, attempt.task_id)?;
+        let resolver = fake_builtin_runner(Arc::new(FakeHarnessAdapter::with_actions([(
+            "review_worktree_refresh_conflict_resolution".into(),
+            vec![FakeAction::json_with_effects(
+                json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"Bad merge"}),
+                [FakeEffect::write_file_and_stage(
+                    "README.md".into(),
+                    "wrong".into(),
+                )],
+            )],
+        )])));
+        let error = fix::recover(
+            &resolver,
+            &rejected,
+            &store,
+            &original,
+            &TaskControl::default(),
+            &|_| panic!(),
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Bad merge") && error.to_string().contains("exit 1"),
+            "{error:#}"
+        );
+        assert_eq!(
+            serde_json::to_value(store.read_metadata()?)?,
+            serde_json::to_value(original)?
+        );
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+            (
+                "review_worktree_refresh_conflict_resolution".into(),
+                vec![scripted_action(|request| {
+                    assert!(!request.cwd.join("stray.txt").exists());
+                    assert!(
+                        fs::read_to_string(request.cwd.join("README.md"))?
+                            .contains("original implementation")
+                    );
+                    fs::write(request.cwd.join("README.md"), "verified resolution\n")?;
+                    crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
+                    scripted_json_response(
+                        json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"Combined changes"}),
+                    )
+                })],
+            ),
+            (
+                "review".into(),
+                vec![scripted_action(|request| {
+                    assert_eq!(
+                        fs::read_to_string(request.cwd.join("README.md"))?,
+                        "verified resolution\n"
+                    );
+                    scripted_json_response(json!({"blockers":[]}))
+                })],
+            ),
+        ]));
+        let runner = scripted_runner(
+            Box::new(StepsWorkflow {
+                steps: manual_implement_review_steps(),
+            }),
+            adapter.clone(),
+        );
+        let ask = create_blocked_plan_checkpoint(&target);
+        let mut task = store.read_metadata()?;
+        task.worktree_recovery.as_mut().unwrap().restore_in_progress = true;
+        store.replace_metadata(&task)?;
+        let report = fix::recover(
+            &runner,
+            &ask,
+            &store,
+            &task,
+            &TaskControl::default(),
+            &|_| panic!("Unexpected review"),
+            &|_| {},
+        )
+        .await?;
+        assert!(report.contains("Combined changes"));
+        assert!(
+            report.contains("check-resolution") && report.contains("Passed"),
+            "{report}"
+        );
+        let saved = store.read_metadata()?;
+        assert_eq!(saved.status, TaskStatus::Stopped);
+        assert_eq!(saved.step("review").unwrap().status, StepStatus::Pending);
+        let patch = read_durable_task_patch(&store)?;
+        assert!(patch.contains("verified resolution") && !patch.contains("stray.txt"));
+        assert_eq!(patch, fix::restore_patch(&store, &saved)?);
+        runner.resume(&target, task.id).await?;
+        assert_eq!(
+            adapter.calls(),
+            ["review_worktree_refresh_conflict_resolution", "review"]
+        );
+        assert_eq!(fs::read_to_string(target.join("README.md"))?, "upstream\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_retries_capture_and_resolves_saved_implement_preflight_before_resume() -> Result<()>
+    {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        let step =
+            mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![])?
+                .with_harness_role(HarnessRole::WorkflowImplement);
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+            (
+                "implement_preflight_conflict_resolution".into(),
+                vec![scripted_action(|request| {
+                    assert!(
+                        fs::read_to_string(request.cwd.join("README.md"))?.contains("local edits")
+                    );
+                    fs::write(request.cwd.join("README.md"), "resolved\n")?;
+                    crate::git::run_git_status_at(&request.cwd, ["add", "README.md"])?;
+                    scripted_json_response(json!({
+                        "resolved":true, "remaining_paths":[], "blocker":null, "summary":"Merged edits"
+                    }))
+                })],
+            ),
+            (
+                "implement".into(),
+                vec![scripted_action(|request| {
+                    assert_eq!(
+                        fs::read_to_string(request.cwd.join("README.md"))?,
+                        "resolved\n"
+                    );
+                    scripted_json_response(json!({
+                        "changed_files":[], "summary":"Done", "validation_summary":"Tests"
+                    }))
+                })],
+            ),
+        ]));
+        let runner = scripted_runner(
+            Box::new(SingleStepWorkflow { step: step.clone() }),
+            adapter.clone(),
+        );
+        let resolver = HarnessProfile {
+            harness: HarnessKind::FakeAntigravity,
+            model: None,
+            effort: None,
+            opencode_agent: None,
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+        let prepared = runner.prepare_start_with_options(
+            "single",
+            workflow_input(&target, "implement"),
+            1,
+            TaskOptions::with_role_overrides([(HarnessRole::ConflictResolution, resolver)]),
+        )?;
+        let store = ArtifactStore::open(&target, prepared.task_id)?;
+        let mut m = store.read_metadata()?;
+        let path = repo.create_worktree(m.id, TASK_WORKTREE_STEP_ID)?;
+        mark_step_running(&store, &mut m, &step, &path, None)?;
+        fs::write(path.join("README.md"), "local edits\n")?;
+        let patch = GitRepo::diff_binary(&path)?;
+        crate::artifacts::write_atomic_text(
+            store
+                .latest_execution("implement")?
+                .root()
+                .join(RETRY_PREFLIGHT_PATCH),
+            &patch,
+        )?;
+        fs::write(path.join("README.md"), "unfinished resolver edits")?;
+        fs::write(target.join("README.md"), "upstream\n")?;
+        commit_path(&target, "README.md", "advance");
+        m.step_mut("implement")?.mark_blocked(
+            "implementation preflight conflict-resolution harness reported unresolved conflicts"
+                .into(),
+        );
+        m.worktree_recovery_error = Some("capture interrupted".into());
+        store.set_task_status(&mut m, TaskStatus::Blocked)?;
+        let ask = create_blocked_plan_checkpoint(&target);
+        let summary = fix_with_live_question(adapter.clone(), &ask, &store, &|_| {
+            panic!("Unexpected scope")
+        })
+        .await?;
+        assert!(summary.contains("Merged edits"));
+        let saved = store.read_metadata()?;
+        assert!(saved.worktree_recovery_error.is_none());
+        assert_eq!(saved.status, TaskStatus::Stopped);
+        assert_eq!(adapter.calls(), ["implement_preflight_conflict_resolution"]);
+        assert!(fix::restore_patch(&store, &saved)?.contains("resolved"));
+        runner.resume(&target, m.id).await?;
+        assert_eq!(
+            adapter.calls(),
+            ["implement_preflight_conflict_resolution", "implement"]
+        );
+        assert_eq!(fs::read_to_string(target.join("README.md"))?, "upstream\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_serial_manifest_after_interrupted_restore_checks_dependencies() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let mut dependency = create_run_with_status(&target, "dependency", TaskStatus::Failed);
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::default()));
+        let task = runner.prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "test"),
+            1,
+            TaskOptions::serial().with_depends_on([dependency.id]),
+        )?;
+        let store = ArtifactStore::open(&target, task.task_id)?;
+        let mut m = store.read_metadata()?;
+        assert!(fix::restore_manifest(&store, &m, &CancellationToken::new()).is_err());
+        let upstream = ArtifactStore::open(&target, dependency.id)?;
+        upstream.set_task_status(&mut dependency, TaskStatus::Completed)?;
+        let repo = GitRepo::require(&target)?;
+        m.step_mut("plan")?.worktree = Some(repo.create_worktree(m.id, TASK_WORKTREE_STEP_ID)?);
+        store.replace_metadata(&m)?;
+        blocked_worktree::reconcile(&store)?;
+        let mut m = store.read_metadata()?;
+        m.worktree_recovery.as_mut().unwrap().restore_in_progress = true;
+        store.replace_metadata(&m)?;
+        let ask = create_blocked_plan_checkpoint(&target);
+        fix::recover(
+            &runner,
+            &ask,
+            &store,
+            &m,
+            &TaskControl::default(),
+            &|_| panic!(),
+            &|_| {},
+        )
+        .await?;
+        let manifest = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+        assert_eq!(manifest.workflow_options(), m.runtime_options.as_ref());
+        assert!(
+            !store
+                .read_metadata()?
+                .worktree_recovery
+                .unwrap()
+                .restore_in_progress
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_replays_saved_changes_without_consuming_the_recovery_snapshot() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        let store = create_stale_head_retry_limit_blocked_task(&target);
+        let mut task = store.read_metadata()?;
+        let path = repo.create_worktree(task.id, TASK_WORKTREE_STEP_ID)?;
+        fs::write(path.join("saved.txt"), "saved")?;
+        task.step_mut("implement")?.worktree = Some(path);
+        store.replace_metadata(&task)?;
+        blocked_worktree::reconcile(&store)?;
+        store.write_final_patch(&fix::restore_patch(&store, &store.read_metadata()?)?)?;
+        let task = store.read_metadata()?;
+        let folder = &task.worktree_recovery.as_ref().unwrap().folder;
+        fs::write(target.join("unrelated.txt"), "advance")?;
+        commit_path(&target, "unrelated.txt", "advance");
+        let head = repo.head_sha()?;
+        let runner = fake_builtin_runner(Arc::new(FakeHarnessAdapter::default()));
+        let ask = create_blocked_plan_checkpoint(&target);
+        let summary = fix::repair::resolve(
+            &runner,
+            &ask,
+            &store,
+            &task,
+            "review",
+            &TaskControl::default(),
+            &|_| panic!("Unexpected scope"),
+            &|_| {},
+        )
+        .await?;
+        assert!(summary.contains("replays cleanly"));
+        assert_eq!(repo.head_sha()?, head);
+        assert!(!target.join("saved.txt").exists());
+        assert_eq!(fs::read_to_string(folder.join("saved.txt"))?, "saved");
+        assert_eq!(store.read_metadata()?.status, TaskStatus::Blocked);
+        // A paused replay takes precedence even if the durable patch is stale.
+        let pending = PendingPatchConflict {
+            worktree: folder.clone(),
+            target_head: head,
+            conflicts: vec!["saved.txt".into()],
+            apply: crate::git::GitCommandOutput {
+                status_code: Some(1),
+                stdout: String::new(),
+                stderr: "conflict".into(),
+                success: false,
+            },
+            original_patch: Some(read_durable_task_patch(&store)?),
+        };
+        crate::artifacts::write_json(
+            store
+                .latest_execution("review")?
+                .root()
+                .join(PENDING_CONFLICT),
+            &pending,
+        )?;
+        store.write_final_patch("stale input")?;
+        fix::repair::resolve(
+            &runner,
+            &ask,
+            &store,
+            &task,
+            "review",
+            &TaskControl::default(),
+            &|_| panic!(),
+            &|_| {},
+        )
+        .await?;
+        assert_eq!(
+            read_durable_task_patch(&store)?,
+            pending.original_patch.unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_cleanup_requires_exact_approval_and_preserves_original_snapshot() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        let store = create_blocked_tests_checkpoint(&target);
+        let mut task = store.read_metadata()?;
+        let path = repo.create_worktree(task.id, TASK_WORKTREE_STEP_ID)?;
+        write_untracked_paths_with_measured_size(&path, 24 * 1024 + 1);
+        fs::write(path.join("keep.txt"), "saved")?;
+        task.step_mut("tests")?.error = Some("patch capture rejected".into());
+        task.step_mut("tests")?.worktree = Some(path);
+        store.replace_metadata(&task)?;
+        blocked_worktree::reconcile(&store)?;
+        let mut task = store.read_metadata()?;
+        task.worktree_recovery.as_mut().unwrap().restore_in_progress = true;
+        store.replace_metadata(&task)?;
+        let old = task.worktree_recovery.as_ref().unwrap().folder.clone();
+        let token = CancellationToken::new();
+        let declined = fix::recover(
+            &fake_builtin_runner(Arc::new(FakeHarnessAdapter::default())),
+            &create_blocked_plan_checkpoint(&target),
+            &store,
+            &task,
+            &TaskControl::default(),
+            &|review| {
+                assert!(review.markdown.contains("generated-0000"));
+                assert!(!review.markdown.contains("keep.txt"));
+            },
+            &|_| {},
+        )
+        .await;
+        assert!(declined.unwrap_err().to_string().contains("declined"));
+        let task = store.read_metadata()?;
+        assert!(!task.worktree_recovery.as_ref().unwrap().restore_in_progress);
+        let stale = fix::cleanup(
+            &store,
+            &task,
+            &|review| {
+                fs::write(old.join("keep.txt"), "edited").unwrap();
+                review.approve.try_send(()).unwrap();
+            },
+            &token,
+            &|_| {},
+        )
+        .await;
+        assert!(stale.is_err());
+        assert_eq!(
+            store.read_metadata()?.worktree_recovery.unwrap().folder,
+            old
+        );
+        fix::cleanup(
+            &store,
+            &task,
+            &|review| review.approve.try_send(()).unwrap(),
+            &token,
+            &|_| {},
+        )
+        .await?;
+        let new = store.read_metadata()?.worktree_recovery.unwrap().folder;
+        assert_ne!(old, new);
+        assert_eq!(fs::read_to_string(new.join("keep.txt"))?, "edited");
+        for entry in fs::read_dir(old)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let destination = new.join(name.to_str().unwrap());
+            if name.to_string_lossy().starts_with("generated-") {
+                assert!(!destination.exists());
+            } else {
+                assert_eq!(fs::read(destination)?, fs::read(entry.path())?);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_reproduces_tests_without_consuming_the_checkpoint_or_snapshot() -> Result<()> {
+        for mutates in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let repo = GitRepo::require(&target)?;
+            let store = create_blocked_tests_checkpoint(&target);
+            let mut task = store.read_metadata()?;
+            let path = repo.create_worktree(task.id, TASK_WORKTREE_STEP_ID)?;
+            fs::write(path.join("saved.txt"), "preserve me")?;
+            task.step_mut("implement")?.worktree = Some(path);
+            let command = if mutates {
+                worktree_mutating_test_command(&target)
+            } else {
+                passing_test_command(&target)
+            };
+            task.runtime_options = Some(TaskOptions::with_run_test_commands([(
+                "tests".to_owned(),
+                vec![command.clone()],
+            )]));
+            store.replace_metadata(&task)?;
+            let mut artifact = store.read_artifact("tests")?;
+            artifact["commands"][0]["command"] = json!(command);
+            store.write_artifact("tests", &artifact, &json!({"type": "object"}))?;
+            blocked_worktree::reconcile(&store)?;
+            let task = store.read_metadata()?;
+            let snapshot = task.worktree_recovery.as_ref().unwrap();
+            let result = fix::verify_saved_tests(
+                &target,
+                &store,
+                &task,
+                "tests",
+                &TaskControl::default(),
+                None,
+                &|_| {},
+            )
+            .await;
+            if mutates {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Verification changed")
+                );
+            } else {
+                assert!(result?.contains("passed"));
+            }
+            assert_eq!(
+                fs::read_to_string(snapshot.folder.join("saved.txt"))?,
+                "preserve me"
+            );
+            assert_eq!(store.read_artifact("tests")?, artifact);
+            assert_eq!(store.read_metadata()?.status, TaskStatus::Blocked);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fix_missing_manifest_preserves_blocked_task_until_manual_resume() {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::json(plan_value("resumed"))],
+        )]));
+        let runner = fake_runner(Box::new(TestWorkflow { mutating: false }), fake);
+        let outcome = runner
+            .prepare_start_with_options(
+                "readonly",
+                workflow_input(&target, "plan"),
+                1,
+                TaskOptions::default().with_labels(["saved".to_owned()]),
+            )
+            .unwrap();
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let mut m = store.read_metadata().unwrap();
+        store.set_task_status(&mut m, TaskStatus::Blocked).unwrap();
+        let m = store.read_metadata().unwrap();
+        assert!(actionable_blocked_task_recovery(&store, &m).is_none());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(fix::restore_manifest(&store, &m, &cancelled).is_err());
+        let mut ambiguous = m.clone();
+        ambiguous.runtime_options = None;
+        assert!(fix::restore_manifest(&store, &ambiguous, &CancellationToken::new()).is_err());
+        fix::restore_manifest(&store, &m, &CancellationToken::new()).unwrap();
+        let reopened = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let saved = reopened.read_metadata().unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(&m).unwrap()
+        );
+        assert!(actionable_blocked_task_recovery(&reopened, &saved).is_some());
+        let manifest = crate::launch_manifest::read_tui_launch_manifest(reopened.root()).unwrap();
+        assert_eq!(manifest.workflow_options(), saved.runtime_options.as_ref());
+        let result = runner.resume(&target, saved.id).await.unwrap();
+        assert_eq!(result.task_id, saved.id);
+        assert_eq!(result.status, TaskStatus::Completed);
+        assert_eq!(reopened.read_metadata().unwrap().labels, saved.labels);
     }
 
     #[test]

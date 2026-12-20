@@ -14,7 +14,7 @@ fn ask_override_app(root: &Utf8Path) -> TuiApp {
 }
 
 #[test]
-fn opencode_ask_why_skips_consent_and_reuses_pending() -> anyhow::Result<()> {
+fn opencode_ask_fix_skips_consent_and_reuses_pending() -> anyhow::Result<()> {
     let (_temp, root) = temp_git_root();
     let mut app = ask_override_app(&root);
     let (tx, logs) = test_channels();
@@ -29,9 +29,9 @@ fn opencode_ask_why_skips_consent_and_reuses_pending() -> anyhow::Result<()> {
     show_dashboard_for_modal(&mut app);
     app.reveal_pending_modal_dialogs();
     render_to_text(&mut app, 140, 32);
-    let origin = app.popup_why().unwrap();
+    let origin = app.popup_fix().unwrap();
     app.handle_key(
-        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
         &tx,
         &logs,
     )?;
@@ -48,7 +48,7 @@ fn opencode_ask_why_skips_consent_and_reuses_pending() -> anyhow::Result<()> {
         crate::workflows::types::TaskAutomationMode::Automatic
     );
     assert!(saved.profile_approvals.is_empty());
-    assert!(app.launch_why(Some(origin), &tx));
+    assert!(app.launch_fix(Some(origin), &tx));
     assert!(app.opencode_view.is_none());
     assert!(app.status_message.unwrap().contains(&ask.to_string()));
     Ok(())

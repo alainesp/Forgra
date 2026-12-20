@@ -3,7 +3,7 @@ use crate::artifacts::BlockedWorktreeRecovery;
 use crate::git::recovery;
 
 /// Called under the execution lock.
-fn save_and_release(
+pub(super) fn save_and_release(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     repo: &GitRepo,
@@ -63,7 +63,10 @@ fn save_and_release(
     finish_release(store, metadata, repo)
 }
 
-fn saved_directory(store: &ArtifactStore, saved: &BlockedWorktreeRecovery) -> Result<Utf8PathBuf> {
+pub(super) fn saved_directory(
+    store: &ArtifactStore,
+    saved: &BlockedWorktreeRecovery,
+) -> Result<Utf8PathBuf> {
     let directory = saved
         .folder
         .parent()
@@ -242,6 +245,16 @@ pub(super) fn finish_without_execution(
     Ok(())
 }
 
+/// Called under the execution lock after an isolated restore has succeeded.
+pub(super) fn reconcile_verified_snapshot(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    repo: &GitRepo,
+) -> Result<()> {
+    finish_release(store, metadata, repo)?;
+    discard_interrupted_restore(store, metadata, repo)
+}
+
 pub(super) fn acquire(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -250,10 +263,8 @@ pub(super) fn acquire(
 ) -> Result<Utf8PathBuf> {
     if metadata.worktree_recovery.is_none() && metadata.worktree_recovery_error.is_some() {
         save_and_release(store, metadata, repo)?;
-    } else {
-        finish_release(store, metadata, repo)?;
     }
-    discard_interrupted_restore(store, metadata, repo)?;
+    reconcile_verified_snapshot(store, metadata, repo)?;
     let Some(saved) = metadata.worktree_recovery.as_mut() else {
         return run_worktree(metadata, repo, config);
     };

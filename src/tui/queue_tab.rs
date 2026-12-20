@@ -101,6 +101,10 @@ impl TuiApp {
         self.open_queue_tab_targeting(QueueOpenTarget::OutstandingTaskDelivery(task_id))
     }
 
+    pub(super) fn open_fix_queue_item(&mut self, id: Uuid) -> bool {
+        self.open_queue_tab_targeting(QueueOpenTarget::Fix(id))
+    }
+
     fn open_queue_tab_targeting(&mut self, target: QueueOpenTarget) -> bool {
         self.refresh_queue();
         let target_index = self.queue_target_index(target);
@@ -125,6 +129,7 @@ impl TuiApp {
 
     fn queue_target_index(&self, target: QueueOpenTarget) -> Option<usize> {
         match target {
+            QueueOpenTarget::Fix(id) => self.queue_items.iter().position(|item| item.id == id),
             QueueOpenTarget::OutstandingTaskDelivery(task_id) => {
                 self.queue_items.iter().position(|item| {
                     task_delivery_queue_item_matches(item, task_id)
@@ -155,12 +160,12 @@ impl TuiApp {
         }
         let mut spans = Vec::new();
         let mut x = inner.x;
-        let why = self.queue_why().map(|o| QueueActionSpec {
-            label: "[ Why ]",
-            action: QueueAction::Why(o),
+        let fix = self.queue_fix().map(|o| QueueActionSpec {
+            label: "[ F Fix ]",
+            action: QueueAction::Fix(o),
             style: Style::default().fg(self.palette.accent),
         });
-        for spec in why.into_iter().chain(queue_action_specs(self.palette)) {
+        for spec in fix.into_iter().chain(queue_action_specs(self.palette)) {
             let width = display_width(spec.label) as u16;
             if x.saturating_add(width) > inner.x.saturating_add(inner.width) {
                 break;
@@ -226,6 +231,7 @@ impl TuiApp {
 
 #[derive(Debug, Clone, Copy)]
 enum QueueOpenTarget {
+    Fix(Uuid),
     OutstandingTaskDelivery(Uuid),
     FirstBlocker,
 }
@@ -233,7 +239,7 @@ enum QueueOpenTarget {
 impl QueueOpenTarget {
     fn requires_match(self) -> bool {
         match self {
-            QueueOpenTarget::OutstandingTaskDelivery(_) => true,
+            QueueOpenTarget::OutstandingTaskDelivery(_) | QueueOpenTarget::Fix(_) => true,
             QueueOpenTarget::FirstBlocker => false,
         }
     }

@@ -130,6 +130,9 @@ enum TaskStepDialogKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskStepDialogButtonAction {
+    ApproveFix,
+    TryAgain,
+    OpenQueue,
     Continue,
     OpenRun,
     Dismiss,
@@ -189,7 +192,16 @@ impl TaskStepDialogKind {
 
 impl CompletionResultDialog {
     fn buttons(&self) -> &'static [CompletionResultDialogButton] {
-        if self.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
+        use CompletionResultDialogButton::*;
+        if self.fix_approval.is_some() {
+            &[Close, ApproveFix]
+        } else if let Some(origin) = self.fix_origin {
+            if origin.item.is_some() {
+                &[TryAgain, Continue, OpenQueue, Close]
+            } else {
+                &[TryAgain, Continue, Close]
+            }
+        } else if self.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
             &[CompletionResultDialogButton::Close]
         } else if self.origin.is_some() {
             &STEP_PREVIEW_BUTTONS
@@ -257,6 +269,9 @@ impl CompletionResultDialogButton {
     fn action(self) -> TaskStepDialogButtonAction {
         match self {
             Self::OpenRun => TaskStepDialogButtonAction::OpenRun,
+            Self::ApproveFix => TaskStepDialogButtonAction::ApproveFix,
+            Self::TryAgain => TaskStepDialogButtonAction::TryAgain,
+            Self::OpenQueue => TaskStepDialogButtonAction::OpenQueue,
             Self::Continue => TaskStepDialogButtonAction::Continue,
             Self::Close => TaskStepDialogButtonAction::Dismiss,
         }
@@ -972,6 +987,23 @@ pub(in crate::tui) fn render_completion_result_dialog(
         dialog.plan_reading.button = None;
     }
     let (labels, gap): (&[&str], u16) = match width.saturating_sub(2) {
+        _ if dialog.fix_approval.is_some() => (&["[ Close ]", "[ Approve ]"], 1),
+        57.. if dialog.fix_origin.is_some_and(|o| o.item.is_some()) => (
+            &[
+                "[ Try Again ]",
+                "[ Ask follow-up ]",
+                "[ Open Queue ]",
+                "[ Close ]",
+            ],
+            1,
+        ),
+        _ if dialog.fix_origin.is_some_and(|o| o.item.is_some()) => {
+            (&["Retry", "Ask", "Queue", "Close"], 1)
+        }
+        42.. if dialog.fix_origin.is_some() => {
+            (&["[ Try Again ]", "[ Ask follow-up ]", "[ Close ]"], 1)
+        }
+        _ if dialog.fix_origin.is_some() => (&["Retry", "Ask", "Close"], 1),
         _ if dialog.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION => {
             (&[COMPLETION_RESULT_CLOSE_LABEL], 0)
         }
@@ -2759,6 +2791,22 @@ fn completion_result_dialog_for_run_with_usage(
     run: &RecentTask,
     usage: &BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
 ) -> Option<CompletionResultDialog> {
+    if crate::diagnostic::origin(&run.metadata).is_some()
+        && let Ok(report) =
+            std::fs::read_to_string(run.task_dir.join(crate::task_runner::fix::REPORT))
+    {
+        let mut dialog = CompletionResultDialog::for_step_with_usage(
+            run,
+            "ask",
+            run.metadata.latest_step_execution("ask"),
+            None,
+            usage,
+        );
+        dialog.fix_origin = crate::diagnostic::origin(&run.metadata);
+        dialog.title = "Fix investigation".into();
+        dialog.result = CompletionResult::Markdown(report);
+        return Some(dialog);
+    }
     ask_execution(&run.metadata)?;
     let completion = built_in_registry()
         .ok()?
@@ -7925,6 +7973,37 @@ impl TuiApp {
             (TaskStepDialogKind::StepFailure, TaskStepDialogButtonAction::Dismiss) => {
                 self.dismiss_step_failure_dialog();
             }
+            (_, TaskStepDialogButtonAction::ApproveFix) => {
+                if self.ensure_workspace_owner("approve Fix changes")
+                    && let Some(sender) = self
+                        .pending_completion_result_dialog()
+                        .and_then(|d| d.fix_approval.as_ref())
+                {
+                    if sender.try_send(()).is_err() {
+                        self.error_message = Some("Fix review expired".into());
+                    }
+                    self.dismiss_completion_result_dialog();
+                }
+            }
+            (_, TaskStepDialogButtonAction::TryAgain) => {
+                let origin = self
+                    .pending_completion_result_dialog()
+                    .and_then(|d| d.fix_origin);
+                if let Some(tx) = self.runtime_tx.clone()
+                    && self.launch_fix(origin, &tx)
+                {
+                    self.dismiss_completion_result_dialog();
+                }
+            }
+            (_, TaskStepDialogButtonAction::OpenQueue) => {
+                if let Some(item) = self
+                    .pending_completion_result_dialog()
+                    .and_then(|d| d.fix_origin?.item)
+                    && self.open_fix_queue_item(item)
+                {
+                    self.dismiss_completion_result_dialog();
+                }
+            }
             (_, TaskStepDialogButtonAction::Continue) => {
                 if let Some(dialog) = self.pending_completion_result_dialog() {
                     let id = dialog.task_id;
@@ -8302,7 +8381,7 @@ impl TuiApp {
         )
     }
 
-    fn dismiss_completion_result_dialog(&mut self) {
+    pub(in crate::tui) fn dismiss_completion_result_dialog(&mut self) {
         self.dismiss_task_step_dialog(TaskStepDialogKind::CompletionResult);
     }
 

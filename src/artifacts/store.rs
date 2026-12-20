@@ -545,7 +545,7 @@ impl ArtifactStore {
         Ok(metadata)
     }
 
-    fn persist_metadata(&self, metadata: &TaskMetadata) -> Result<()> {
+    pub(crate) fn persist_metadata(&self, metadata: &TaskMetadata) -> Result<()> {
         self.ensure_metadata_matches_store(metadata)?;
         let mut saved = metadata.clone();
         saved.sync_acp_backed_marker();
@@ -572,6 +572,9 @@ impl ArtifactStore {
                 else {
                     return Ok(None);
                 };
+                if self.fix_publication_pending()? {
+                    self.with_locked_metadata(|_| Ok(()))?;
+                }
                 Ok(Some(TaskExecutionLock {
                     file,
                     _workspace_lease: lease,
@@ -709,9 +712,16 @@ impl ArtifactStore {
         })
     }
 
-    fn with_locked_metadata<T>(&self, update: impl FnOnce(TaskMetadata) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_locked_metadata<T>(
+        &self,
+        update: impl FnOnce(TaskMetadata) -> Result<T>,
+    ) -> Result<T> {
         let _lock = self.acquire_metadata_write_lock()?;
-        update(self.read_metadata()?)
+        let metadata = self.read_metadata()?;
+        if self.fix_publication_pending()? {
+            self.reconcile_fix_publication(&metadata)?;
+        }
+        update(metadata)
     }
 
     pub(crate) fn mutate_current_metadata(

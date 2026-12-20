@@ -449,8 +449,8 @@ impl TuiApp {
                     },
                 )
             };
-            self.layout.why_popup = None;
-            if let Some(o) = self.popup_why()
+            self.layout.fix_popup = None;
+            if let Some(o) = self.popup_fix()
                 && let Some(body) = &hits.body
                 && body.content_area.width >= 15
             {
@@ -461,10 +461,10 @@ impl TuiApp {
                     1,
                 );
                 frame.render_widget(
-                    Paragraph::new("[ w Why ]").style(Style::default().fg(palette.accent)),
+                    Paragraph::new("[ F Fix ]").style(Style::default().fg(palette.accent)),
                     area,
                 );
-                self.layout.why_popup = Some((area, o));
+                self.layout.fix_popup = Some((area, o));
             }
             self.layout.step_failure_button_hits = hits.buttons;
             self.layout.step_failure_body_hit = hits.body;

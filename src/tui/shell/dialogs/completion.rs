@@ -177,6 +177,8 @@ impl CompletionResultDialog {
                 "implement" | "review"
             );
         Self {
+            fix_approval: None,
+            fix_origin: None,
             history: if show_history {
                 model_execution::StepHistory::capture_with_usage(&run.metadata, step_id, usage)
                     .map(std::sync::Arc::new)

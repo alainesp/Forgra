@@ -277,6 +277,26 @@ pub(in crate::tui) fn task_output_entries(
             entries.push(live_transcript());
         }
     }
+    let mut reports = Vec::new();
+    if let Ok(files) = fs::read_dir(&run.task_dir) {
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            if name
+                .strip_prefix("fix-")
+                .and_then(|s| s.strip_suffix(".md"))
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+                && file.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                reports.push(name);
+            }
+        }
+    }
+    reports.sort();
+    entries.extend(reports.into_iter().map(|path| TaskOutputEntry::File {
+        step_id: "fix".into(),
+        label: path.clone(),
+        path,
+    }));
     entries
 }
 

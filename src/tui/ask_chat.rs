@@ -43,6 +43,27 @@ pub(super) fn ask_execution(metadata: &TaskMetadata) -> Option<AskKey> {
         })
 }
 
+// Execution numbers start at one. Reserve zero for a local report written
+// before Explain completed, without creating a workflow execution.
+fn report_execution(store: &ArtifactStore, metadata: &TaskMetadata) -> Option<AskKey> {
+    crate::diagnostic::origin(metadata)?;
+    crate::diagnostic::validate_graph(metadata).ok()?;
+    if !matches!(
+        metadata.status,
+        TaskStatus::Failed | TaskStatus::Blocked | TaskStatus::Completed
+    ) || !store.root().join(crate::task_runner::fix::REPORT).is_file()
+    {
+        return None;
+    }
+    Some(AskKey {
+        task: metadata.id,
+        sequence: metadata
+            .latest_step_execution("ask")
+            .filter(|e| e.completed_at.is_some())
+            .map_or(0, |e| e.sequence),
+    })
+}
+
 pub(super) fn ask_executions(metadata: &TaskMetadata) -> impl Iterator<Item = AskKey> + '_ {
     metadata
         .step_executions
@@ -284,6 +305,16 @@ impl AskKey {
     }
 
     pub(super) fn answer(self, store: &ArtifactStore) -> Result<String> {
+        if report_execution(store, &store.read_metadata()?) == Some(self) {
+            let roots =
+                ContainmentRoots::from_existing_dirs([(store.root(), "Fix investigation")])?;
+            let path = roots.resolve_existing_relative_file(
+                store.root(),
+                Utf8Path::new(crate::task_runner::fix::REPORT),
+                "Fix report",
+            )?;
+            return Ok(fs::read_to_string(path)?);
+        }
         let path = store
             .execution(self.sequence)?
             .output_path(StepArtifactFormat::Markdown);
@@ -356,7 +387,9 @@ impl AskKey {
         let store = ArtifactStore::open(base, self.task)?;
         let metadata = store.read_metadata()?;
         anyhow::ensure!(
-            ask_execution(&metadata).is_some() && ask_executions(&metadata).any(|key| key == self),
+            (ask_execution(&metadata).is_some()
+                && ask_executions(&metadata).any(|key| key == self))
+                || report_execution(&store, &metadata) == Some(self),
             "Ask execution is no longer available"
         );
         let roots = ContainmentRoots::from_existing_dirs([(store.root(), "Ask task")])?;
@@ -433,6 +466,9 @@ impl AskKey {
         store: &ArtifactStore,
         metadata: &TaskMetadata,
     ) -> Result<Option<StepHarnessInvocationSummary>> {
+        if self.sequence == 0 && report_execution(store, metadata) == Some(self) {
+            return Ok(None);
+        }
         let execution = store.execution(self.sequence)?;
         let path = execution.harness_invocations_path();
         let attempt = metadata
@@ -509,7 +545,10 @@ pub(super) fn bounded_ask_history(
     let mut offset = 1usize;
     // One coordinate space across the original execution and reply logs.
     // Keep small conversations together and page larger ones by log section.
-    let mut paths = vec![(None, store.execution(key.sequence)?.transcript_path())];
+    let mut paths = Vec::new();
+    if key.sequence != 0 {
+        paths.push((None, store.execution(key.sequence)?.transcript_path()));
+    }
     for turn in record.turns.iter().filter(|turn| !turn.status.is_pending()) {
         let mut path = ask_turn_paths(&key.dir(base), turn.index).markdown;
         if !path.try_exists()? {
@@ -705,6 +744,15 @@ fn replay_original(
             .collect();
     if !include_prompt {
         result.clear();
+    }
+    if key.sequence == 0 {
+        if include_answer {
+            result.push(TranscriptEvent::agent(format!(
+                "\n\n{}",
+                key.answer(store)?
+            )));
+        }
+        return Ok(result);
     }
     let execution = store.execution(key.sequence)?;
     let mut activity = read(&execution.transcript_path())?;
@@ -1003,9 +1051,13 @@ impl TuiApp {
             ArtifactStore::open(base, id)?
         };
         let metadata = store.read_metadata()?;
-        let latest = ask_execution(&metadata).context("No completed Ask result")?;
+        let report = report_execution(&store, &metadata);
+        let latest = ask_execution(&metadata)
+            .or(report)
+            .context("No completed Ask result")?;
         let key = match sequence {
             None => latest,
+            Some(sequence) if report.is_some() && latest.sequence == sequence => latest,
             Some(sequence) => ask_executions(&metadata)
                 .find(|k| k.sequence == sequence)
                 .context("No completed Ask execution")?,
@@ -1081,7 +1133,9 @@ impl TuiApp {
             r.ask = Some(AskSession {
                 key,
                 settings: initial_settings(role, harness, summary.as_ref()),
-                thread_id: summary.and_then(|s| s.actual_thread_id),
+                thread_id: summary
+                    .filter(|_| report != Some(key))
+                    .and_then(|s| s.actual_thread_id),
                 first_turn: 0,
                 launches: BTreeMap::new(),
                 notices: BTreeMap::new(),
@@ -1339,7 +1393,9 @@ impl AskKey {
             return Ok(false);
         } else {
             let (store, metadata) = self.validated_task(base)?;
-            if ask_execution(&metadata) != Some(self) {
+            if report_execution(&store, &metadata) == Some(self)
+                || ask_execution(&metadata) != Some(self)
+            {
                 return Ok(false);
             }
             let saved = crate::harness_adapters::AcpRecovery::path(&store, "ask")

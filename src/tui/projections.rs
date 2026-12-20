@@ -369,6 +369,7 @@ fn overlay_execution_usage(
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardTaskProjection {
+    pub(in crate::tui) fix_status: Option<&'static str>,
     pub(super) artifact_title: Option<String>,
     pub(super) transcripts: BTreeMap<String, TranscriptUsage>,
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
@@ -482,6 +483,20 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
         };
         project_task_actions(base, task, &batch_heads, &mut projection, &mut gate);
         dashboard.insert(task.metadata.id, projection);
+    }
+    for task in &tasks {
+        if let Some(origin) = crate::diagnostic::origin(&task.metadata)
+            && let Some(source) = dashboard.get_mut(&origin.source)
+        {
+            if crate::task_runner::fix::repair_pending(&task.task_dir) {
+                source.fix_status = Some("Fixing");
+            } else if matches!(
+                task.metadata.status,
+                TaskStatus::Queued | TaskStatus::Running | TaskStatus::WaitingForDependencies
+            ) {
+                source.fix_status = Some("Investigating");
+            }
+        }
     }
     for task in &mut tasks {
         let projection = &dashboard[&task.metadata.id];
@@ -617,6 +632,19 @@ fn project_task_actions(
         && let Ok(store) = ArtifactStore::open(&base, task.metadata.id)
     {
         projection.blocked_recovery = actionable_blocked_task_recovery(&store, &task.metadata);
+    }
+    if (projection.blocked_recovery.is_some()
+        || matches!(
+            task.metadata.status,
+            TaskStatus::Stopped | TaskStatus::Failed
+        ))
+        && let Ok((id, version)) = crate::artifacts::read_json::<(Uuid, OffsetDateTime)>(
+            task.task_dir.join("fix-ready.json"),
+        )
+        && task.metadata.id == id
+        && task.metadata.updated_at == version
+    {
+        projection.fix_status = Some("Ready to resume");
     }
     if matches!(
         task.metadata.status,
@@ -794,11 +822,15 @@ fn load_dashboard_task_projection(
             .or_default()
             .parts
             .own_audit_loaded = true;
-        loaded_steps.insert(execution.step_id.clone());
-        let step = projection
-            .steps
-            .entry(execution.step_id.clone())
-            .or_default();
+        // Unaccepted Fix executions have their own audits but belong to
+        // the diagnostic Ask for task totals. Keep per-execution costs separate.
+        let owner = if crate::diagnostic::origin(&task.metadata).is_some() {
+            "ask"
+        } else {
+            &execution.step_id
+        };
+        loaded_steps.insert(owner.to_owned());
+        let step = projection.steps.entry(owner.to_owned()).or_default();
         for invocation in &invocations {
             if let Some(record) = historical_acp_aggregate(invocation) {
                 step.historical_acp_aggregates.push(record);
@@ -1092,6 +1124,17 @@ impl TuiApp {
         // slower than the polling interval must be able to publish its result.
         if !self.task_dashboard_projection.loading {
             self.invalidate_task_dashboard_projection(Some(app_tx));
+        }
+    }
+
+    pub(super) fn publish_dashboard_tasks(&mut self, snapshot: &TaskDashboardSnapshot) {
+        self.dashboard_task_projections = snapshot.dashboard.clone();
+        for active in self.active_tasks.values().filter(|a| !a.worker_exited) {
+            if let Some((source, stage)) = active.fix_progress
+                && let Some(projection) = self.dashboard_task_projections.get_mut(&source)
+            {
+                projection.fix_status = Some(stage);
+            }
         }
     }
 
@@ -1395,14 +1438,16 @@ impl TuiApp {
                         }
                     }
                     for finish in finishes {
-                        if finish.status != Some(TaskStatus::Completed) {
-                            continue;
-                        }
                         let id = finish.task_id;
                         let Some(run) = snapshot.tasks.iter().find(|run| run.metadata.id == id)
                         else {
                             continue;
                         };
+                        if finish.status != Some(TaskStatus::Completed)
+                            && crate::diagnostic::origin(&run.metadata).is_none()
+                        {
+                            continue;
+                        }
                         let usage = snapshot
                             .dashboard
                             .get(&id)
@@ -1601,7 +1646,7 @@ impl TuiApp {
                     }
                     self.recent_task_cache = snapshot.recent_cache.clone();
                     self.dashboard_audit_cache = snapshot.audit_cache.clone();
-                    self.dashboard_task_projections = snapshot.dashboard.clone();
+                    self.publish_dashboard_tasks(&snapshot);
                     self.refresh_live_costs();
                     self.refresh_step_preview_histories();
                     for (tab_id, entries) in &snapshot.tab_output_entries {

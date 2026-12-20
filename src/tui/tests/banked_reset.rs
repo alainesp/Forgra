@@ -233,6 +233,38 @@ async fn harness_limits_banked_reset_confirms_rechecks_and_refreshes() {
         "Cancel is initially focused"
     );
 
+    let busy = crate::codex_process_pool::CodexProcessPool::global()
+        .borrow(&root)
+        .await
+        .unwrap();
+    tokio::time::pause();
+    app.harness_limits.clear();
+    let generation = app.begin_harness_limits_refresh();
+    let refresh = refresh_harness_limits(root.clone(), true).await;
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        generation, refresh,
+    )));
+    assert!(!app.harness_limits_pending);
+    assert!(matches!(
+        app.harness_limits[0].status,
+        HarnessLimitStatus::Error { .. }
+    ));
+    seed(&mut app);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.confirming_banked_reset());
+    let start = tokio::time::Instant::now();
+    app.finish_banked_reset_confirmation(ConfirmationButton::Confirm, &app_tx);
+    receive_banked_reset_update(&mut app, &mut app_rx).await;
+    let timeout = crate::rate_limits::CODEX_LIMITS_TIMEOUT;
+    assert!((timeout..timeout + Duration::from_secs(1)).contains(&start.elapsed()));
+    assert!(matches!(
+        app.harness_limits[0].status,
+        HarnessLimitStatus::Stale(_, 0, _)
+    ));
+    tokio::time::resume();
+    drop(busy);
+    assert!(!root.join("requests.jsonl").exists());
+
     let mut empty = initial.clone();
     empty["rateLimitResetCredits"] = json!({"availableCount": 0, "credits": []});
     for changed in [snapshot(94, "first"), snapshot(95, "new"), empty] {

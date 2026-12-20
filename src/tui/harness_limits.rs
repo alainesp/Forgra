@@ -4,11 +4,9 @@ mod opencode;
 mod relevance;
 use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
 use crate::codex_process_pool::CodexProcessPool;
-use crate::project_environment::ProjectCommandEnvironment;
 use crate::rate_limits::{
     CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_LIMITS_TIMEOUT, CODEX_WEEKLY_WINDOW_MINS, CodexResetCredits,
     CreditExpiry, ProviderRateLimitDetails, SelectedResetCredit, parse_codex_rate_limit_payload,
-    read_codex_rate_limits,
 };
 pub(super) use antigravity::AntigravityLimits;
 pub(super) use opencode::OpenCodeLimits;
@@ -156,7 +154,7 @@ pub(super) async fn refresh_harness_limits(
 
 async fn refresh_harness_limits_with_snapshot(
     base: Utf8PathBuf,
-    mut snapshot: Option<ProviderRateLimitDetails>,
+    mut snapshot: Option<HarnessLimitStatus>,
     include_codex: bool,
 ) -> HarnessLimitsRefresh {
     let (mut harnesses, warning) = configured_role_harnesses(&base);
@@ -167,7 +165,7 @@ async fn refresh_harness_limits_with_snapshot(
     for harness in harnesses {
         let status = match harness.real_kind() {
             HarnessKind::Codex => match snapshot.take() {
-                Some(limits) => HarnessLimitStatus::CodexUsage(limits, current_epoch_secs()),
+                Some(status) => status,
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
             HarnessKind::Antigravity | HarnessKind::OpenCode => continue,
@@ -630,10 +628,19 @@ impl TuiApp {
             )
             .await
             {
-                Ok(result) => result,
+                Ok((message, snapshot, applied)) => (
+                    message,
+                    snapshot
+                        .map(|limits| HarnessLimitStatus::CodexUsage(limits, current_epoch_secs())),
+                    applied,
+                ),
                 Err(error) => (
                     format!("Could not verify the reset credit: {error:#}"),
-                    None,
+                    error
+                        .is::<tokio::time::error::Elapsed>()
+                        .then(|| HarnessLimitStatus::Error {
+                            message: format!("{error:#}"),
+                        }),
                     false,
                 ),
             };
@@ -655,7 +662,7 @@ async fn recheck_and_consume(
     timeout: Duration,
 ) -> Result<(String, Option<ProviderRateLimitDetails>, bool)> {
     crate::runtime_config::check_launch_harness_settings(base)?;
-    let mut client = CodexProcessPool::global().borrow(base).await?;
+    let mut client = limits_worker(base).await?;
     client.initialize().await?;
     let snapshot = parse_codex_rate_limit_payload(&client.read_rate_limits(timeout).await?)?;
     if !snapshot
@@ -972,13 +979,19 @@ fn footer_tone_severity(tone: FooterTone) -> u8 {
     }
 }
 
-async fn collect_codex_limits(base: &Utf8Path) -> Result<ProviderRateLimitDetails> {
-    let value = read_codex_rate_limits(
-        base.to_path_buf(),
-        None,
-        ProjectCommandEnvironment::default(),
+async fn limits_worker(base: &Utf8Path) -> Result<crate::codex_process_pool::CodexPooledClient> {
+    tokio::time::timeout(
+        CODEX_LIMITS_TIMEOUT,
+        CodexProcessPool::global().borrow(base),
     )
-    .await?;
+    .await
+    .context("Timed out waiting for the Codex limits worker")?
+}
+
+async fn collect_codex_limits(base: &Utf8Path) -> Result<ProviderRateLimitDetails> {
+    let mut client = limits_worker(base).await?;
+    client.initialize().await?;
+    let value = client.read_rate_limits(CODEX_LIMITS_TIMEOUT).await?;
     parse_codex_rate_limit_payload(&value)
 }
 
@@ -1076,7 +1089,7 @@ mod refresh_tests {
             for relevant in [false, true] {
                 let refresh = refresh_harness_limits_with_snapshot(
                     root.clone(),
-                    Some(sample_limits()),
+                    Some(HarnessLimitStatus::CodexUsage(sample_limits(), 0)),
                     relevant,
                 )
                 .await;

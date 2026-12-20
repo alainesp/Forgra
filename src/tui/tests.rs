@@ -71501,6 +71501,7 @@ fn failed_prompt_save_stops_late_completion_and_queue() {
     app.handle_codex_session_event(
         id,
         CodexSessionEvent::Started {
+            owner: None,
             persisted: tokio::sync::oneshot::channel().0,
             thread_id: "saved".into(),
             requested_service_tier: "standard".into(),
@@ -71955,6 +71956,10 @@ async fn codex_reopen_compact_and_queue() {
         app.focused_chat().unwrap().thread_id.as_deref(),
         Some("saved")
     );
+    let _shared = crate::codex_process_pool::CodexProcessPool::global()
+        .borrow(&root)
+        .await
+        .unwrap();
     fs::write(root.join("report-cwd"), "").unwrap();
     fs::write(root.join("unconfirmed"), "").unwrap();
     app.focus_pane = FocusPane::Composer;
@@ -71975,6 +71980,7 @@ async fn codex_reopen_compact_and_queue() {
             .iter()
             .any(|event| event.body().contains("Compaction unconfirmed"))
     );
+    assert!(app.focused_chat().unwrap().codex_process_owner.is_some());
     let idle = app.active_pane_tab_id().unwrap();
     let settings = app.composer.config();
     app.composer.set_prompt("/clear".into());
@@ -72012,6 +72018,7 @@ async fn codex_reopen_compact_and_queue() {
         }
     }
     let requests = fs::read_to_string(&log).unwrap();
+    assert_eq!(requests.matches(r#""method":"initialize""#).count(), 2);
     assert_eq!(requests.matches("thread/compact/start").count(), 2);
     assert_eq!(requests.matches("turn/start").count(), 2);
     assert_eq!(requests.matches("thread/start").count(), 1);
@@ -82052,6 +82059,132 @@ fn review_detached_fresh_failure_restores_read_only_submission() {
 }
 
 #[tokio::test]
+async fn concurrent_codex_chats_keep_private_workers_and_allow_limits() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_tmp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut starts = Vec::new();
+    for prompt in ["first", "second"] {
+        app.open_native_chat(
+            InteractiveHarness::Codex,
+            codex_launch_options(prompt),
+            &tx,
+            None,
+        );
+        // Withhold the persistence acknowledgement while the turn owns its worker.
+        loop {
+            let message = receive_tui_message(&mut rx).await;
+            if matches!(
+                message,
+                TuiMessage::Session(TuiSessionMessage::CodexEvent {
+                    event: CodexSessionEvent::Started { .. },
+                    ..
+                })
+            ) {
+                starts.push((app.active_pane_tab_id().unwrap(), message));
+                break;
+            }
+            app.handle_tui_message_with_sender(message, &tx);
+        }
+    }
+    let refresh = refresh_harness_limits(root.clone(), true).await;
+    assert!(matches!(
+        refresh.entries.unwrap()[0].status,
+        HarnessLimitStatus::CodexUsage(..)
+    ));
+    let (second, started) = starts.pop().unwrap();
+    let (first, held) = starts.pop().unwrap();
+    assert_ne!(first, second);
+    app.handle_tui_message_with_sender(started, &tx);
+    while codex_session_tab_ref(&app, second).status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(codex_session_tab_ref(&app, first).status.is_running());
+    app.close_tab_by_id(second);
+    assert!(app.tab_by_id(second).is_none());
+    app.handle_tui_message_with_sender(held, &tx);
+    while codex_session_tab_ref(&app, first).status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+    assert_eq!(requests.matches("turn/start").count(), 2);
+}
+
+#[tokio::test]
+async fn background_codex_implementation_runs_while_shared_worker_is_busy() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_tmp, root) = temp_root();
+    let _shared = crate::codex_process_pool::CodexProcessPool::global()
+        .borrow(&root)
+        .await
+        .unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let composer = app.composer.clone();
+    app.open_core_tab(MainView::Dashboard);
+    assert!(app.launch_background_implementation_draft(
+        id,
+        composer,
+        codex_launch_options("implement"),
+        false,
+        &tx,
+    ));
+    while codex_session_tab_ref(&app, id).status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(
+        codex_session_tab_ref(&app, id).thread_id.as_deref(),
+        Some("saved")
+    );
+}
+
+#[tokio::test]
+async fn cancelled_codex_checkout_never_initializes_or_opens_logs() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_tmp, root) = temp_root();
+    let owner = crate::codex_process_pool::CodexProcessPool::new()
+        .acquire_owner(&root)
+        .unwrap();
+    let busy = owner.checkout().await.unwrap();
+    for before in [true, false] {
+        let mut chat = codex_session_stub("waiting");
+        chat.cwd = root.clone();
+        chat.state_dir = root.clone();
+        chat.markdown_log_path = root.join("waiting.md");
+        chat.jsonl_log_path = root.join("waiting.jsonl");
+        chat.codex_process_owner = Some(owner.clone());
+        chat.queued_turns.push_back(codex_launch_options("never"));
+        let launch = prepare_next_queued_codex_session_turn(1, &mut chat).unwrap();
+        let cancel = launch.cancellation_token.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let turn = super::codex_session::run_codex_session_turn(launch, tx);
+        tokio::pin!(turn);
+        if !before {
+            tokio::select! {
+                biased;
+                _ = &mut turn => panic!("checkout should be blocked"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, CodexSessionEvent::Stopped));
+    }
+    drop(busy);
+    for file in ["requests.jsonl", "waiting.md", "waiting.jsonl"] {
+        assert!(!root.join(file).exists());
+    }
+}
+
+#[tokio::test]
 async fn review_runs_while_original_codex_worker_is_checked_out() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
     let (_tmp, root) = temp_git_root();
@@ -82773,6 +82906,7 @@ fn interactive_proposal_dialog_and_dispatch() {
                 app.handle_codex_session_event(
                     id,
                     CodexSessionEvent::Started {
+                        owner: None,
                         persisted: tokio::sync::oneshot::channel().0,
                         thread_id: "plan-thread".into(),
                         requested_service_tier: "standard".into(),

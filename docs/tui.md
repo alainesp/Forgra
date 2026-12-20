@@ -382,6 +382,10 @@ Readings belong to the running task or chat and survive detaching its view. A ne
 - Bracketed and clipboard pastes never submit automatically. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text.
 - Visible live buffers are bounded while local terminal bytes and Codex/Antigravity/OpenCode session logs and metadata remain durable under `.forgra/terminal/`, `.forgra/interactive/`, and `.forgra/codex-sessions/`.
 
+### Concurrent Codex chats
+
+Each Codex chat starts a dedicated process on its first turn and keeps it for follow-ups while the chat stays open. This uses more memory as you open more active chats. Replies within one chat run in order. Separate chats can run at the same time in the same folder, including linked chats and background implementations. Writable chats see each other's filesystem changes and can edit the same files. Coordinate overlapping edits or use separate worktrees.
+
 ### Steering and recovering chat messages
 
 In a running Codex, Antigravity, or OpenCode chat, press **Enter** to correct the current turn. This works in Plan, Review and read-only Ask continuation chats. Idle chats submit normally. Workflow steps keep their existing behavior. When advertised, OpenCode corrections use the ACP `_session/steering` extension; Forgra records injected, queued, declined, and uncertain outcomes without automatically resending uncertain input. Without steering support, corrections queue after durable completion. Review corrections remain available for manual recovery.
@@ -429,6 +433,8 @@ For this estimate Forgra counts known Codex workflow and interactive spending, i
 Forgra saves each window's progress in version 5 of `.forgra/usage-limit-estimates.json`. Older caches are ignored with a warning. A failed refresh or omitted window preserves unexpired progress and any usable warning, with the time of the cached reading. A changed reset time, lower reported usage or confirmed reset clears the affected estimate. Each window expires at its reported reset or, if unavailable, one window duration after its first observation.
 
 Quota groups are reported by the harness. A group name does not establish [direct API availability or pricing](model-pricing.md#google-gemini-developer-api). OpenCode limits are optional and come only from OpenCode's native usage-limits response; Forgra does not infer quotas from model names, read upstream provider credentials, or apply speculative allowance estimates. OpenCode Go allowance, Console budget, remaining-quota and limit-forecast calculations include only provider-reported spend and native OpenCode reports, never API-equivalent cost-display estimates.
+
+Codex quota refreshes and banked reset verification wait up to ten seconds for a shared worker. If the wait times out, the refresh ends and the last reading appears as stale. Without a previous reading, usage appears as unavailable. Later refreshes can try again. Forgra never automatically retries spending a reset credit.
 
 Open **Harness Limits** in the command palette for a scrollable overview. Search for `Codex`, `Antigravity`, `OpenCode`, or any of those names followed by `Harness Limits` to find the same command. It always opens at the top with **Codex Usage**, **Antigravity**, and **OpenCode** in that order, even with the footer hidden or only one provider configured. Scroll with the mouse wheel, arrow keys, Page Up, Page Down, Home, or End. Press Esc or click outside to close.
 

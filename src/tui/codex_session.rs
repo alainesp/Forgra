@@ -324,6 +324,7 @@ pub(super) enum CodexSessionEvent {
         session: crate::acp::Session,
     },
     Started {
+        owner: Option<Arc<CodexProcessOwner>>,
         persisted: tokio::sync::oneshot::Sender<Result<()>>,
         thread_id: String,
         requested_service_tier: String,
@@ -570,14 +571,9 @@ impl TuiApp {
         let project_environment = self.project_environment_for_new_session(&cwd);
         let codex_process_owner = match (harness == InteractiveHarness::Codex)
             .then(|| {
-                // A same-directory checkout serializes for the entire turn. A
-                // review must be able to run while the source chat is busy.
-                let pool = if options.review.is_some() {
-                    CodexProcessPool::new()
-                } else {
-                    CodexProcessPool::global()
-                };
-                pool.acquire_owner_with_environment(&cwd, project_environment.clone())
+                // A worker is checked out for the entire turn, even while waiting for input.
+                CodexProcessPool::new()
+                    .acquire_owner_with_environment(&cwd, project_environment.clone())
             })
             .transpose()
         {
@@ -1093,7 +1089,7 @@ impl TuiApp {
         let project_environment = self.project_environment_for_new_session(&cwd);
         let codex_process_owner = match (harness == InteractiveHarness::Codex)
             .then(|| {
-                CodexProcessPool::global()
+                CodexProcessPool::new()
                     .acquire_owner_with_environment(&cwd, project_environment.clone())
             })
             .transpose()
@@ -1248,9 +1244,12 @@ impl TuiApp {
         );
         let generation = tab.turn_generation.saturating_add(1);
         let harness = tab.harness;
-        let owner = if !running && harness == InteractiveHarness::Codex {
+        let owner = if !running
+            && harness == InteractiveHarness::Codex
+            && tab.codex_process_owner.is_none()
+        {
             Some(
-                CodexProcessPool::global()
+                CodexProcessPool::new()
                     .acquire_owner_with_environment(&cwd, tab.project_environment.clone())?,
             )
         } else {
@@ -1307,7 +1306,9 @@ impl TuiApp {
         } else {
             tab.pending_first_send = Some(PendingFirstSend::capture(tab.clone(), input));
             tab.ask_lock = lock;
-            tab.codex_process_owner = owner;
+            if owner.is_some() {
+                tab.codex_process_owner = owner;
+            }
             tab.output_buffer = shared_codex_session_output_buffer(
                 tab_id,
                 ask_turn_paths(&key.dir(&tab.state_dir), index).markdown,
@@ -1506,6 +1507,7 @@ impl TuiApp {
                 });
             }
             CodexSessionEvent::Started {
+                owner,
                 persisted,
                 thread_id,
                 requested_service_tier,
@@ -1513,6 +1515,9 @@ impl TuiApp {
             } => {
                 let session_id = tab.session_id;
                 let turn_index = tab.active_turn_index;
+                if let Some(owner) = owner {
+                    tab.codex_process_owner = Some(owner);
+                }
                 if tab.ask.is_none() {
                     tab.thread_id = Some(thread_id.clone());
                 }
@@ -3614,10 +3619,29 @@ async fn persist_ask_opened(
         .context("Could not save Ask session identity")?
 }
 
-async fn run_codex_session_turn(
+async fn checkout_chat_worker(
+    owner: &Arc<CodexProcessOwner>,
+    cancellation: &CancellationToken,
+) -> Result<Option<CodexPooledClient>> {
+    let mut client = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Ok(None),
+        client = owner.checkout() => client?,
+    };
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    client.initialize().await?;
+    Ok((!cancellation.is_cancelled()).then_some(client))
+}
+
+pub(super) async fn run_codex_session_turn(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionEvent> {
+    if launch.cancellation_token.is_cancelled() {
+        return Ok(CodexSessionEvent::Stopped);
+    }
     verify_review(&launch.cwd, launch.harness, &launch.options)?;
     if let Some(target) = &launch.options.review
         && !target.prepare(&launch.cwd, &mut launch.options.prompt)?
@@ -3656,12 +3680,17 @@ async fn run_codex_session_turn(
     let codex_process_owner = match codex_process_owner {
         Some(owner) => owner,
         None => {
-            CodexProcessPool::global().acquire_owner_with_environment(&cwd, project_environment)?
+            CodexProcessPool::new().acquire_owner_with_environment(&cwd, project_environment)?
         }
     };
-    let mut client = codex_process_owner.checkout().await?;
-    client.initialize().await?;
+    let Some(mut client) = checkout_chat_worker(&codex_process_owner, &cancellation_token).await?
+    else {
+        return Ok(CodexSessionEvent::Stopped);
+    };
     let process_info = client.process_info().await?;
+    if cancellation_token.is_cancelled() {
+        return Ok(CodexSessionEvent::Stopped);
+    }
     let mut log_writer = CodexSessionLogWriter::open(&log_paths)?;
     let prior_request_usage = if let Some(key) = ask {
         key.prior_usage(&state_dir)?
@@ -3756,8 +3785,12 @@ async fn run_codex_session_turn(
                 // workspace. Drop the serialization guard before checkout.
                 client.evict();
                 drop(client);
-                client = codex_process_owner.checkout().await?;
-                client.initialize().await?;
+                let Some(replacement) =
+                    checkout_chat_worker(&codex_process_owner, &cancellation_token).await?
+                else {
+                    return Ok(CodexSessionEvent::Stopped);
+                };
+                client = replacement;
                 None
             }
         }
@@ -3820,6 +3853,7 @@ async fn run_codex_session_turn(
         .send(codex_session_event_message(
             identity,
             CodexSessionEvent::Started {
+                owner: Some(codex_process_owner),
                 persisted,
                 thread_id: thread_id.clone(),
                 requested_service_tier: requested_service_tier.clone(),
@@ -3850,7 +3884,7 @@ async fn run_codex_session_turn(
     if let Some(id) = fallback {
         steering::save_delivery(&app_tx, identity, id, Delivery::Dispatched).await?;
     }
-    if dispatch_claimed.swap(true, Ordering::AcqRel) {
+    if cancellation_token.is_cancelled() || dispatch_claimed.swap(true, Ordering::AcqRel) {
         return Ok(CodexSessionEvent::Stopped);
     }
     let turn = if options.compact {

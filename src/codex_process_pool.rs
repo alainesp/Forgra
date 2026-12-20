@@ -71,7 +71,7 @@ struct CodexProcessPoolEntry {
 
 #[derive(Debug)]
 pub struct CodexProcessOwner {
-    // A review chat can own a private pool. Entries only count leases, so
+    // An interactive chat can own a private pool. Entries only count leases, so
     // retaining the pool here cannot form a reference cycle.
     pool: Arc<CodexProcessPool>,
     key: String,
@@ -1612,6 +1612,9 @@ fn main() {
                     }
                 }
                 write_response(&mut stdout, &id, &response);
+            }
+            "account/rateLimits/read" if ask => {
+                write_response(&mut stdout, &id, "{\"rateLimits\":{\"primary\":{\"usedPercent\":25,\"windowDurationMins\":300}}}");
             }
             "account/rateLimits/read" => {
                 write_response(&mut stdout, &id, "{\"rateLimitsByLimitId\":{}}");

@@ -1148,6 +1148,10 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
             assert!(!key.acp_resume(&root, &root).unwrap());
             write_json(&path, &json!({"session_id":"expired","cwd":root})).unwrap();
         }
+        let _shared = crate::codex_process_pool::CodexProcessPool::global()
+            .borrow(&root)
+            .await
+            .unwrap();
         let mut options = codex_launch_options("first follow-up");
         options.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
         options.harness_options.codex_sandbox = Some(CodexSandboxMode::DangerFullAccess);
@@ -1245,8 +1249,18 @@ async fn native_resume_and_expiry_use_one_submission_per_question_for_both_provi
             store.try_acquire_execution_lock().unwrap().is_some(),
             "{provider:?} still owns the task after completing both replies"
         );
+        let owner = codex_session_tab_ref(&app, tab).codex_process_owner.clone();
         options.prompt = "disconnect".into();
         app.submit_focused_codex_session_turn(options, &tx);
+        if provider == HarnessKind::Codex {
+            assert!(Arc::ptr_eq(
+                owner.as_ref().unwrap(),
+                codex_session_tab_ref(&app, tab)
+                    .codex_process_owner
+                    .as_ref()
+                    .unwrap()
+            ));
+        }
         assert!(
             codex_session_tab_ref(&app, tab).status.is_running(),
             "{provider:?} {:?}",

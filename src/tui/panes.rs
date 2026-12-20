@@ -196,6 +196,27 @@ impl PaneLeaf {
         index
     }
 
+    pub(super) fn insert_tab_background(&mut self, tab_id: u64) -> usize {
+        if let Some(existing) = self.tab_index(tab_id) {
+            self.tab_ids.remove(existing);
+            if self.active > existing {
+                self.active -= 1;
+            }
+        }
+        let index = self.tab_ids.len();
+        self.tab_ids.push(tab_id);
+        self.clamp();
+        index
+    }
+
+    pub(super) fn replace_tab(&mut self, old_tab_id: u64, new_tab_id: u64) -> bool {
+        let Some(index) = self.tab_index(old_tab_id) else {
+            return false;
+        };
+        self.tab_ids[index] = new_tab_id;
+        true
+    }
+
     pub(super) fn remove_tab(&mut self, tab_id: u64) -> Option<LeafTabRemoval> {
         let index = self.tab_index(tab_id)?;
         self.remove_tab_at(index)
@@ -334,6 +355,15 @@ impl PaneNode {
     pub(super) fn replace_active_tab(&mut self, pane_id: u64, id: u64) {
         let leaf = self.leaf_mut(pane_id).expect("active chat pane");
         leaf.tab_ids[leaf.active] = id;
+    }
+
+    pub(super) fn insert_tab_background(&mut self, pane_id: u64, tab_id: u64) -> Option<usize> {
+        Some(self.leaf_mut(pane_id)?.insert_tab_background(tab_id))
+    }
+
+    pub(super) fn replace_tab(&mut self, pane_id: u64, old_tab_id: u64, new_tab_id: u64) -> bool {
+        self.leaf_mut(pane_id)
+            .is_some_and(|leaf| leaf.replace_tab(old_tab_id, new_tab_id))
     }
 
     pub(super) fn set_active_tab_for_pane(

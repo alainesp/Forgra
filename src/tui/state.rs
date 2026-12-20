@@ -8,6 +8,7 @@ pub(super) const ACTIVE_TASK_REFRESH_INTERVAL: Duration = Duration::from_millis(
 pub(super) const PROJECT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const QUIT_AFTER_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const USER_QUESTION_SUBMISSION_FEEDBACK: Duration = Duration::from_millis(400);
+pub(super) const PLAN_CHOICE_ACTIVATION_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MainView {
@@ -642,6 +643,34 @@ pub(super) struct PendingUserQuestionSubmission {
     pub(super) selected_option: usize,
     pub(super) deadline: Instant,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanChoice {
+    ImplementCurrent,
+    ImplementClear,
+    AddDetails,
+    Copy,
+    Destination,
+    ContinueWithoutAttachments,
+    CancelWarning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PlanOrigin {
+    pub(super) tab_id: u64,
+    pub(super) session_id: Uuid,
+    pub(super) generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingPlanChoice {
+    pub(super) origin: PlanOrigin,
+    pub(super) choice: PlanChoice,
+    pub(super) deadline: Instant,
+}
+
+#[allow(dead_code)]
+pub(super) type PendingPlanActivation = PendingPlanChoice;
 
 impl std::ops::Deref for UserQuestionUiState {
     type Target = UserQuestionDraftState;

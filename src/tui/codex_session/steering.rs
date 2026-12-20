@@ -571,7 +571,7 @@ enum Recovery<'a> {
 }
 
 impl TuiApp {
-    pub(super) fn correction_count(&self, session: Uuid) -> usize {
+    pub(in crate::tui) fn correction_count(&self, session: Uuid) -> usize {
         self.interactive_sessions
             .iter()
             .find(|r| r.id == session)

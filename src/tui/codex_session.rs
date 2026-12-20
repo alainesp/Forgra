@@ -36,7 +36,7 @@ pub(super) struct PendingFirstSend {
     draft: CodexSessionTab,
     input: FailedChatInput,
     linked: Option<LinkedStartup>,
-    cleared: bool,
+    pub(super) cleared: bool,
 }
 
 impl PendingFirstSend {
@@ -372,6 +372,13 @@ impl TuiApp {
             MainTabKind::CodexSession(tab) => Some(tab),
             _ => None,
         }
+    }
+
+    pub(super) fn codex_session_tab_ref_by_id(&self, tab_id: u64) -> Option<&CodexSessionTab> {
+        self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+            MainTabKind::CodexSession(tab) => Some(tab.as_ref()),
+            _ => None,
+        })
     }
 
     pub(super) fn open_chat_draft(
@@ -862,6 +869,300 @@ impl TuiApp {
             session_title,
             session_attachments,
         );
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        if let Some(launches) = &mut self.captured_chat_launches {
+            launches.push(launch.options);
+            return true;
+        }
+        spawn_codex_session_turn(launch, app_tx.clone());
+        true
+    }
+
+    pub(super) fn submit_plan_implementation_turn(
+        &mut self,
+        tab_id: u64,
+        composer_harness: InteractiveHarness,
+        selections: HarnessOptions,
+        input: FailedChatInput,
+        mut options: InteractiveLaunchOptions,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return false;
+        };
+        let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
+            return false;
+        };
+        if tab.history.is_none()
+            && tab.pending_history.is_none()
+            && (tab.history_request.is_some() || tab.history_error.is_some())
+        {
+            self.error_message = Some(
+                tab.history_error
+                    .clone()
+                    .unwrap_or_else(|| "Waiting for transcript validation".into()),
+            );
+            return true;
+        }
+        if tab.is_draft {
+            return false;
+        }
+        if tab.pending_first_send.is_some()
+            && !options.compact
+            && !tab.active_options.as_ref().is_some_and(|o| o.compact)
+        {
+            self.error_message = Some("Waiting for the first message to be sent".into());
+            return true;
+        }
+        if tab.ask.is_some() {
+            self.error_message = Some("Cannot send implementation as Ask follow-up".into());
+            return true;
+        }
+        let harness = tab.harness;
+        if harness != composer_harness {
+            return false;
+        }
+        let session_id = tab.session_id;
+        let cwd = tab.cwd.clone();
+        let is_running = tab.status.is_running();
+        if tab.cancellation_token.is_cancelled() && tab.active_turn_generation.is_some() {
+            self.error_message = Some(
+                "The provider is finishing the cancellation. Your prompt is still in the composer."
+                    .into(),
+            );
+            return true;
+        }
+        if harness.is_acp() && (tab.thread_id.is_some() || is_running) {
+            if options.agent_selection.is_none()
+                && let Some(agent) = &tab.acp_edits.opencode_agent
+            {
+                options.harness_options.opencode_agent = Some(agent.clone());
+            }
+            if !tab.resolve_acp_defaults || tab.acp_edits.model.is_some() {
+                options.harness_options.model = tab.acp_edits.model.clone();
+            }
+            if !tab.resolve_acp_defaults || tab.acp_edits.effort.is_some() {
+                options.harness_options.effort = tab.acp_edits.effort.clone();
+            }
+        }
+        let mut replay = options.clone();
+        replay.submitted = Some(false);
+        replay.selections = Some(selections);
+        let acp_launch = Some(replay);
+        let session_title =
+            (!options.compact).then(|| interactive_session_title(harness, &options));
+        let Some(record) = self
+            .interactive_sessions
+            .iter()
+            .find(|record| record.id == session_id)
+        else {
+            self.error_message = Some("Cannot continue without the saved session".into());
+            return true;
+        };
+        let (options, _) = match catalog_interactive_launch_options_from_snapshot(
+            &cwd,
+            options,
+            record.prompt_snapshot.clone(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return true;
+            }
+        };
+        let turn_index = self.add_interactive_session_pending_turn(
+            session_id,
+            options.harness_options.model.clone(),
+            (harness == InteractiveHarness::Codex)
+                .then(|| codex_requested_service_tier_label(&options).to_owned()),
+            requested_effort(harness, &options),
+            acp_launch,
+        );
+        let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
+            return false;
+        };
+        if turn_index.is_none() {
+            self.error_message = Some(if is_running {
+                "Could not persist queued turn".into()
+            } else {
+                "Could not persist the new turn".into()
+            });
+            return true;
+        }
+        if is_running {
+            tab.acp_edits = HarnessOptions::default();
+            let mut input = input;
+            input.review = options
+                .review
+                .clone()
+                .filter(|target| *target != ReviewTarget::Custom);
+            tab.queued_turns
+                .push_back_with_turn_index(options, turn_index)
+                .input = Some(input);
+            tab.follow_tail = true;
+            self.status_message = Some(format!(
+                "queued {} prompt ({})",
+                harness.label(),
+                tab.queued_turns.len()
+            ));
+            return true;
+        }
+        let session_attachments = options.image_attachments.clone();
+        tab.output_buffer = shared_codex_session_output_buffer(
+            tab_id,
+            tab.markdown_log_path.clone(),
+            app_tx.clone(),
+        );
+        tab.proposal = None;
+        if !options.compact {
+            tab.pending_first_send = Some(PendingFirstSend::capture(tab.as_ref().clone(), input));
+        }
+        tab.resolve_acp_defaults = false;
+        tab.acp_edits = HarnessOptions::default();
+        let launch = begin_codex_session_turn(
+            tab_id,
+            tab,
+            options,
+            turn_index,
+            Some(self.live_acp_usage.clone()),
+        );
+        self.mark_interactive_session_running(
+            session_id,
+            tab_id,
+            session_title,
+            session_attachments,
+        );
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        if let Some(launches) = &mut self.captured_chat_launches {
+            launches.push(launch.options);
+            return true;
+        }
+        spawn_codex_session_turn(launch, app_tx.clone());
+        true
+    }
+
+    pub(super) fn launch_background_implementation_draft(
+        &mut self,
+        tab_id: u64,
+        mut composer: ComposerState,
+        options: InteractiveLaunchOptions,
+        active_context: bool,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
+        let Some(original) = self.codex_session_tab_ref_by_id(tab_id).cloned() else {
+            return false;
+        };
+        if !original.is_draft {
+            return false;
+        }
+        let harness = original.harness;
+        let cwd = original.cwd.clone();
+        let project_environment = self.project_environment_for_new_session(&cwd);
+        let codex_process_owner = match (harness == InteractiveHarness::Codex)
+            .then(|| {
+                CodexProcessPool::global()
+                    .acquire_owner_with_environment(&cwd, project_environment.clone())
+            })
+            .transpose()
+        {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return false;
+            }
+        };
+        let log_paths = match codex_session_log_paths(&self.state_dir) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return false;
+            }
+        };
+        let output_buffer =
+            shared_codex_session_output_buffer(tab_id, log_paths.markdown.clone(), app_tx.clone());
+        let selections = composer.chat_selections();
+        let input = composer.snapshot_input(0);
+        let mut replay = options.clone();
+        replay.submitted = Some(false);
+        replay.selections = Some(selections);
+        let acp_launch = Some(replay);
+        let session_title = interactive_session_title(harness, &options);
+        let session_attachments = options.image_attachments.clone();
+        let (options, prompt_snapshot) = match catalog_interactive_launch_options(&cwd, options) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                return false;
+            }
+        };
+        let mut tab = CodexSessionTab::new(
+            harness,
+            Uuid::new_v4(),
+            harness.label().to_owned(),
+            cwd.clone(),
+            self.state_dir.clone(),
+            project_environment,
+            output_buffer,
+            log_paths.markdown,
+            log_paths.jsonl,
+            codex_process_owner,
+        );
+        let mut record = InteractiveSessionRecord::with_snapshot(
+            harness,
+            session_title,
+            cwd,
+            (
+                Some(tab.markdown_log_path.clone()),
+                vec![tab.jsonl_log_path.clone()],
+            ),
+            session_attachments,
+            tab_id,
+            prompt_snapshot,
+        );
+        record.agent_selection.clone_from(&options.agent_selection);
+        let turn_index = record.push_pending_turn(
+            options.harness_options.model.clone(),
+            (harness == InteractiveHarness::Codex)
+                .then(|| codex_requested_service_tier_label(&options).to_owned()),
+        );
+        let first = record.turns.last_mut().expect("first turn");
+        first.acp_launch = acp_launch;
+        first.requested_effort = requested_effort(harness, &options);
+        tab.session_id = record.id;
+        tab.turn_generation = original.turn_generation;
+        tab.pending_first_send = Some(PendingFirstSend::capture(original, input));
+        let launch = begin_codex_session_turn(
+            tab_id,
+            &mut tab,
+            options,
+            Some(turn_index),
+            Some(self.live_acp_usage.clone()),
+        );
+        if harness == InteractiveHarness::Antigravity {
+            self.model_catalog
+                .preview_antigravity_selection(&mut tab.active_quota_model, &mut None);
+        }
+        if let Err(error) = self.add_interactive_session(record) {
+            self.error_message = Some(format!("{error:#}"));
+            return false;
+        }
+        self.bind_implementation_session(tab_id, tab.session_id);
+        let new_session_id = tab.session_id;
+        *self.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
+        composer.clear_submitted_prompt_and_attachments();
+        composer.slash_completion = None;
+        composer.file_completion = None;
+        composer.reset_caret_blink();
+        self.reset_file_mention_candidate_refresh_session();
+        if active_context {
+            if let Some((id, _)) = &mut self.chat_composer {
+                *id = new_session_id;
+            }
+            self.composer = composer;
+        } else {
+            self.chat_drafts.insert(new_session_id, composer);
+        }
+        self.status_message = Some(format!("{} session started", harness.label()));
         #[cfg(all(test, feature = "tui-harness-tests"))]
         if let Some(launches) = &mut self.captured_chat_launches {
             launches.push(launch.options);
@@ -1528,7 +1829,19 @@ impl TuiApp {
         }
     }
 
-    fn chat_input_mut(&mut self, id: Uuid) -> Option<&mut ComposerState> {
+    pub(super) fn chat_input(&self, id: Uuid) -> Option<&ComposerState> {
+        if self
+            .chat_composer
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id)
+        {
+            Some(&self.composer)
+        } else {
+            self.chat_drafts.get(&id)
+        }
+    }
+
+    pub(super) fn chat_input_mut(&mut self, id: Uuid) -> Option<&mut ComposerState> {
         if self
             .chat_composer
             .as_ref()
@@ -1554,6 +1867,20 @@ impl TuiApp {
         }
         if let Some(state) = self.chat_input_mut(id) {
             state.ask_implementation = None;
+        }
+        let active = self
+            .chat_composer
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id);
+        if !active {
+            if let Some(state) = self.chat_input_mut(id) {
+                state.record_prompt_history(pending.input.prompt.clone());
+            }
+            if let Some((_, dashboard)) = &mut self.chat_composer {
+                dashboard.record_prompt_history(pending.input.prompt);
+            }
+            self.persist_tui_state();
+            return;
         }
         let ask = self.focused_ask().is_some();
         if let Some((_, dashboard)) = &mut self.chat_composer {

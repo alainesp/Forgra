@@ -5,7 +5,10 @@ mod actions;
 mod input;
 mod progress;
 mod proposal;
-pub(in crate::tui) use proposal::PlanProposal;
+#[allow(unused_imports)]
+pub(in crate::tui) use super::{PendingPlanActivation, PendingPlanChoice, PlanChoice, PlanOrigin};
+#[allow(unused_imports)]
+pub(in crate::tui) use proposal::{PlanDialog, PlanProposal};
 mod render;
 mod tabs;
 

@@ -7854,16 +7854,28 @@ impl TuiApp {
     }
 
     fn persist_composer_images_to(&self, dir: Utf8PathBuf) -> Result<Vec<HarnessImageAttachment>> {
-        if self.composer.image_attachments.is_empty() {
+        self.persist_composer_images_list_to(
+            &self.composer.image_attachments,
+            dir,
+            self.focused_ask().is_some(),
+        )
+    }
+
+    fn persist_composer_images_list_to(
+        &self,
+        attachments: &[ComposerImageAttachment],
+        dir: Utf8PathBuf,
+        ask: bool,
+    ) -> Result<Vec<HarnessImageAttachment>> {
+        if attachments.is_empty() {
             return Ok(Vec::new());
         }
         fs::create_dir_all(&dir).with_context(|| format!("creating attachment directory {dir}"))?;
-        self.composer
-            .image_attachments
+        attachments
             .iter()
             .enumerate()
             .map(|(index, attachment)| {
-                let file_name = if self.focused_ask().is_some() {
+                let file_name = if ask {
                     let digest = crate::trust_store::sha256_hex(&attachment.png_bytes);
                     format!("image-{:02}-sha256-{digest}.png", index + 1)
                 } else {
@@ -7882,6 +7894,102 @@ impl TuiApp {
                 })
             })
             .collect()
+    }
+
+    pub(super) fn persist_plan_image_attachments(
+        &self,
+        attachments: &[ComposerImageAttachment],
+    ) -> Result<Vec<HarnessImageAttachment>> {
+        self.persist_composer_images_list_to(
+            attachments,
+            interactive_transcript_dir(&self.state_dir)
+                .join("attachments")
+                .join(Uuid::new_v4().to_string()),
+            false,
+        )
+    }
+
+    pub(super) fn build_plan_implementation_options(
+        &mut self,
+        composer: &ComposerState,
+        display: &str,
+        raw_prompt: &str,
+    ) -> Result<Option<InteractiveLaunchOptions>> {
+        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
+            self.error_message = Some(error.to_string());
+            return Ok(None);
+        }
+        let harness = composer.interactive_harness;
+        let preset = composer.interactive_preset.persistent();
+        let prompt = raw_prompt.to_owned();
+        if prompt.trim().is_empty()
+            && composer.image_attachments.is_empty()
+            && composer.text_files.is_empty()
+        {
+            return Ok(None);
+        }
+        let harness_options =
+            self.interactive_harness_options_with(composer, harness, preset, false);
+        if harness == InteractiveHarness::OpenCode
+            && preset == InteractivePreset::Default
+            && harness_options.full_access_requested()
+        {
+            let role = interactive_preset_role(preset);
+            if !crate::opencode_trust::agent_trust(
+                &self.state_dir,
+                role,
+                harness_options.opencode_agent.as_deref(),
+                false,
+            )? {
+                self.error_message =
+                    Some("OpenCode Full Access requires repository trust before sending".into());
+                return Ok(None);
+            }
+        }
+        let image_model = if harness.is_acp() {
+            self.effective_composer_target_config_with(composer, harness, preset, false, None)
+                .model
+        } else {
+            harness_options.model.clone()
+        };
+        if !composer.image_attachments.is_empty()
+            && let Err(error) = self
+                .model_catalog
+                .validate_image_input(harness.harness_kind(), image_model.as_deref())
+        {
+            self.error_message = Some(image_input_message(error));
+            return Ok(None);
+        }
+        let mut options = InteractiveLaunchOptions {
+            agent_selection: (harness == InteractiveHarness::OpenCode)
+                .then(|| composer.active_target_config().agent_selection),
+            provider_command: false,
+            text_files: vec![],
+            review: None,
+            compact: false,
+            selections: None,
+            native_thread: None,
+            display_prompt: Some(display.to_owned()),
+            submitted: None,
+            prompt,
+            skill: None,
+            preset,
+            harness_options,
+            image_attachments: Vec::new(),
+        };
+        if harness == InteractiveHarness::OpenCode {
+            options.text_files.clone_from(&composer.text_files);
+            crate::tui::opencode::persist(&mut options.text_files, &self.state_dir, None)?;
+        } else if !composer.text_files.is_empty() {
+            self.error_message = Some(
+                "Switch back to OpenCode or remove the text attachments before sending.".into(),
+            );
+            return Ok(None);
+        }
+        options.image_attachments =
+            self.persist_plan_image_attachments(&composer.image_attachments)?;
+        self.error_message = None;
+        Ok(Some(options))
     }
 
     fn validate_composer_image_input(&mut self, harness: HarnessKind, model: Option<&str>) -> bool {
@@ -8129,13 +8237,31 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> ComposerTargetConfig {
-        if self.focused_ask().is_some() {
-            return self.composer.active_target_config();
+        self.effective_composer_target_config_with(
+            &self.composer,
+            harness,
+            preset,
+            self.focused_ask().is_some(),
+            self.focused_acp_session(),
+        )
+    }
+
+    pub(super) fn effective_composer_target_config_with(
+        &self,
+        composer: &ComposerState,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        ask: bool,
+        acp_tab: Option<&CodexSessionTab>,
+    ) -> ComposerTargetConfig {
+        if ask {
+            return composer.active_target_config();
         }
-        if harness.is_acp() && self.focused_acp_settings().is_some() {
-            return self.composer_picker_config(harness, preset);
+        if harness.is_acp() && acp_tab.is_some_and(|tab| tab.acp_settings.is_some()) {
+            return self.composer_picker_config_for(composer, harness, preset, acp_tab);
         }
-        let mut config = self.composer_launch_target_config(harness, preset, &self.forgra_config);
+        let mut config =
+            self.composer_launch_target_config_for(composer, harness, preset, &self.forgra_config);
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
                 .preview_antigravity_selection(&mut config.model, &mut config.effort);
@@ -8151,20 +8277,26 @@ impl TuiApp {
         if self.focused_ask().is_some() {
             return self.composer.active_target_config();
         }
-        if !harness.is_acp()
-            || self
-                .focused_acp_session()
-                .is_some_and(|tab| tab.resolve_acp_defaults)
-        {
-            return self.composer_launch_target_config(harness, preset, &self.forgra_config);
+        self.composer_picker_config_for(&self.composer, harness, preset, self.focused_acp_session())
+    }
+
+    fn composer_picker_config_for(
+        &self,
+        composer: &ComposerState,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        acp_tab: Option<&CodexSessionTab>,
+    ) -> ComposerTargetConfig {
+        if !harness.is_acp() || acp_tab.is_none_or(|tab| tab.resolve_acp_defaults) {
+            return self.composer_launch_target_config_for(
+                composer,
+                harness,
+                preset,
+                &self.forgra_config,
+            );
         }
-        let mut config = self
-            .composer
-            .targets
-            .get(&harness)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(tab) = self.focused_acp_session()
+        let mut config = composer.targets.get(&harness).cloned().unwrap_or_default();
+        if let Some(tab) = acp_tab
             && let Some(session) = &tab.acp_settings
         {
             let (model, effort) = session.current_model_selection();
@@ -8188,12 +8320,17 @@ impl TuiApp {
         preset: InteractivePreset,
         profiles: &crate::harness_config::ForgraConfig,
     ) -> ComposerTargetConfig {
-        let mut config = self
-            .composer
-            .targets
-            .get(&harness)
-            .cloned()
-            .unwrap_or_default();
+        self.composer_launch_target_config_for(&self.composer, harness, preset, profiles)
+    }
+
+    fn composer_launch_target_config_for(
+        &self,
+        composer: &ComposerState,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        profiles: &crate::harness_config::ForgraConfig,
+    ) -> ComposerTargetConfig {
+        let mut config = composer.targets.get(&harness).cloned().unwrap_or_default();
         let harness_kind = harness.harness_kind();
         if harness_kind != HarnessKind::Codex {
             config.codex_service_tier = None;
@@ -8256,10 +8393,25 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> HarnessOptions {
-        if self.focused_ask().is_some() {
-            let mut options = self.composer.active_target_config().harness_options();
+        self.interactive_harness_options_with(
+            &self.composer,
+            harness,
+            preset,
+            self.focused_ask().is_some(),
+        )
+    }
+
+    pub(super) fn interactive_harness_options_with(
+        &self,
+        composer: &ComposerState,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        ask: bool,
+    ) -> HarnessOptions {
+        if ask {
+            let mut options = composer.active_target_config().harness_options();
             if harness == InteractiveHarness::Codex && options.codex_service_tier.is_none() {
-                options.codex_service_tier = Some(self.composer_role_speed());
+                options.codex_service_tier = Some(self.composer_role_speed_for(true, preset));
             }
             restrict_ask(&mut options);
             return options;
@@ -8273,11 +8425,11 @@ impl TuiApp {
                 .map(|(config, _trust)| config)
                 .unwrap_or(config);
         let mut options = self
-            .composer_launch_target_config(harness, preset, &config)
+            .composer_launch_target_config_for(composer, harness, preset, &config)
             .harness_options();
         let profile = profile_for_role_or_default(&config, interactive_preset_role(preset));
         options.approval_policy = if preset == InteractivePreset::Default {
-            self.composer.chat_approval.or(profile.approval_policy)
+            composer.chat_approval.or(profile.approval_policy)
         } else {
             profile.approval_policy
         };
@@ -8333,10 +8485,21 @@ impl TuiApp {
     }
 
     pub(super) fn composer_role_speed(&self) -> CodexServiceTier {
-        let role = if self.focused_ask().is_some() {
+        self.composer_role_speed_for(
+            self.focused_ask().is_some(),
+            self.composer.interactive_preset,
+        )
+    }
+
+    pub(super) fn composer_role_speed_for(
+        &self,
+        ask: bool,
+        preset: InteractivePreset,
+    ) -> CodexServiceTier {
+        let role = if ask {
             HarnessRole::WorkflowAsk
         } else {
-            interactive_preset_role(self.composer.interactive_preset)
+            interactive_preset_role(preset)
         };
         profile_for_role_or_default(&self.forgra_config, role)
             .codex_service_tier

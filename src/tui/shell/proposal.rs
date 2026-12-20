@@ -4,21 +4,29 @@ const CLEAR_SESSION_CONTEXT_PERCENT: u128 = 40;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct PlanProposal {
-    generation: u64,
-    text: String,
-    shown: bool,
-    task: Option<Uuid>,
-    chat: Option<(u64, Uuid)>,
-    missing: usize,
-    dialog: Option<PlanDialog>,
+    pub(in crate::tui) generation: u64,
+    pub(in crate::tui) text: String,
+    pub(in crate::tui) shown: bool,
+    pub(in crate::tui) task: Option<Uuid>,
+    pub(in crate::tui) chat: Option<(u64, Uuid)>,
+    pub(in crate::tui) missing: usize,
+    pub(in crate::tui) dialog: Option<PlanDialog>,
 }
 
 #[derive(Debug, Clone)]
-struct PlanDialog {
-    selected: usize,
-    actions: Rect,
-    offset: usize,
+pub(in crate::tui) struct PlanDialog {
+    pub(in crate::tui) selected: PlanChoice,
+    pub(in crate::tui) actions: Rect,
+    pub(in crate::tui) offset: usize,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlanChoiceRow {
+    choice: PlanChoice,
+    number: usize,
+    enabled: bool,
+}
+
 impl PlanProposal {
     pub(in crate::tui) fn new(generation: u64, text: String) -> Self {
         Self {
@@ -30,6 +38,102 @@ impl PlanProposal {
             missing: 0,
             dialog: None,
         }
+    }
+
+    fn rows(&self, ask: bool, blocked: bool) -> Vec<PlanChoiceRow> {
+        let warning = self.missing > 0;
+        let linked = ask && (self.task.is_some() || self.chat.is_some());
+        plan_choice_rows(
+            warning,
+            linked,
+            blocked,
+            self.chat.is_some() || self.task.is_some(),
+        )
+    }
+}
+
+fn plan_choice_rows(
+    warning: bool,
+    linked: bool,
+    blocked: bool,
+    destination_exists: bool,
+) -> Vec<PlanChoiceRow> {
+    let mut rows = Vec::with_capacity(5);
+    let mut push = |choice: PlanChoice, enabled: bool| {
+        let number = rows.len() + 1;
+        rows.push(PlanChoiceRow {
+            choice,
+            number,
+            enabled,
+        });
+    };
+    if warning {
+        push(PlanChoice::ContinueWithoutAttachments, !blocked);
+        push(PlanChoice::CancelWarning, true);
+    } else if linked {
+        push(PlanChoice::AddDetails, true);
+        push(PlanChoice::Copy, true);
+        push(PlanChoice::Destination, destination_exists || !blocked);
+    } else {
+        push(PlanChoice::ImplementCurrent, !blocked);
+        push(PlanChoice::ImplementClear, !blocked);
+        push(PlanChoice::AddDetails, true);
+        push(PlanChoice::Copy, true);
+        push(PlanChoice::Destination, destination_exists || !blocked);
+    }
+    rows
+}
+
+fn normalize_plan_choice(rows: &[PlanChoiceRow], selected: PlanChoice) -> PlanChoice {
+    if rows.iter().any(|row| row.choice == selected && row.enabled) {
+        return selected;
+    }
+    for preferred in [PlanChoice::AddDetails, PlanChoice::CancelWarning] {
+        if rows
+            .iter()
+            .any(|row| row.choice == preferred && row.enabled)
+        {
+            return preferred;
+        }
+    }
+    rows.iter()
+        .find(|row| row.enabled)
+        .map_or(selected, |row| row.choice)
+}
+
+#[derive(Debug, Clone)]
+struct PlanOriginSnapshot {
+    ask: Option<AskKey>,
+    blocked: bool,
+    missing: usize,
+    task: Option<Uuid>,
+    chat: Option<(u64, Uuid)>,
+    text: String,
+}
+
+impl PlanOriginSnapshot {
+    fn rows(&self) -> Vec<PlanChoiceRow> {
+        let warning = self.missing > 0;
+        let linked = self.ask.is_some() && (self.task.is_some() || self.chat.is_some());
+        plan_choice_rows(
+            warning,
+            linked,
+            self.blocked,
+            self.chat.is_some() || self.task.is_some(),
+        )
+    }
+}
+
+fn plain_plan_digit(key: KeyEvent) -> Option<usize> {
+    if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::NONE {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(ch) if ch.is_ascii_digit() => ch
+            .to_digit(10)
+            .and_then(|digit| usize::try_from(digit).ok())
+            .filter(|digit| *digit > 0),
+        _ => None,
     }
 }
 
@@ -59,6 +163,62 @@ impl TuiApp {
             .as_mut()
     }
 
+    fn focused_plan_origin(&self) -> Option<PlanOrigin> {
+        let tab_id = self.active_pane_tab_id()?;
+        let tab = self.focused_chat()?;
+        let plan = self.current_plan()?;
+        Some(PlanOrigin {
+            tab_id,
+            session_id: tab.session_id,
+            generation: plan.generation,
+        })
+    }
+
+    fn resolve_plan_origin(&self, origin: PlanOrigin) -> Option<PlanOriginSnapshot> {
+        let tab = self.codex_session_tab_ref_by_id(origin.tab_id)?;
+        if tab.session_id != origin.session_id || tab.turn_generation != origin.generation {
+            return None;
+        }
+        if tab.detached_by_clear
+            || tab.active_turn_generation.is_some()
+            || tab.pending_first_send.is_some()
+            || !tab.queued_turns.is_empty()
+        {
+            return None;
+        }
+        let plan = tab.proposal.as_ref()?;
+        if plan.generation != origin.generation {
+            return None;
+        }
+        let composer = self.chat_input(origin.session_id)?;
+        if composer.interactive_harness != tab.harness
+            || composer.interactive_preset != InteractivePreset::Plan
+        {
+            return None;
+        }
+        let blocked = composer.has_chat_input() || !composer.collapsed_pastes.is_empty();
+        Some(PlanOriginSnapshot {
+            ask: tab.ask,
+            blocked,
+            missing: plan.missing,
+            task: plan.task,
+            chat: plan.chat,
+            text: plan.text.clone(),
+        })
+    }
+
+    fn plan_proposal_mut(&mut self, origin: PlanOrigin) -> Option<&mut PlanProposal> {
+        let tab = self.codex_session_tab_mut_by_id(origin.tab_id)?;
+        if tab.session_id != origin.session_id {
+            return None;
+        }
+        let plan = tab.proposal.as_mut()?;
+        if plan.generation != origin.generation {
+            return None;
+        }
+        Some(plan)
+    }
+
     fn plan_blocked(&self) -> bool {
         self.composer.has_chat_input() || !self.composer.collapsed_pastes.is_empty()
     }
@@ -71,17 +231,17 @@ impl TuiApp {
             self.follow_chat_tail(id);
         }
         let selected = if self.plan_blocked() {
-            2
+            PlanChoice::AddDetails
         } else if self.focused_ask().is_some() {
-            4
+            PlanChoice::Destination
         } else if self
             .focused_chat()
             .and_then(|tab| tab.progress.context?.percent())
             .is_some_and(|percent| percent >= CLEAR_SESSION_CONTEXT_PERCENT)
         {
-            1
+            PlanChoice::ImplementClear
         } else {
-            0
+            PlanChoice::ImplementCurrent
         };
         if let Some(plan) = self.plan_mut() {
             plan.shown = true;
@@ -99,6 +259,7 @@ impl TuiApp {
             && !self.non_footer_transient_overlay_open()
             && self.harness_limits_overlay.is_none()
             && self.recovery_picker.is_none()
+            && self.opencode_view.is_none()
             && self.onboarding.is_none()
             && self.pending_quit.is_none()
     }
@@ -122,6 +283,7 @@ impl TuiApp {
             self.open_plan();
         }
     }
+
     pub(in crate::tui) fn render_plan(&mut self, frame: &mut Frame<'_>, root: Rect) {
         self.clear_composer_layout_hits();
         let blocked = self.plan_blocked();
@@ -133,14 +295,17 @@ impl TuiApp {
         let palette = self.palette;
         let ascii = self.icon_mode == IconMode::Ascii;
         let Some(plan) = self.plan_mut() else { return };
+        if plan.dialog.is_none() {
+            return;
+        }
+        let warning = plan.missing > 0;
+        let rows = plan.rows(ask, blocked);
         let Some(dialog) = plan.dialog.as_mut() else {
             return;
         };
         let [header, actions] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(root);
         dialog.actions = actions;
-        let warning = plan.missing > 0;
-        let linked = ask && (plan.task.is_some() || plan.chat.is_some());
         let title = if warning {
             "Attachments unavailable"
         } else {
@@ -168,11 +333,19 @@ impl TuiApp {
                 .style(palette.muted_style()),
             header,
         );
-        if blocked
-            && (dialog.selected < 2 || (dialog.selected == 4 && !linked && plan.task.is_none()))
-        {
-            dialog.selected = 2;
-        }
+        dialog.selected = normalize_plan_choice(&rows, dialog.selected);
+        let selected_index = rows
+            .iter()
+            .position(|row| row.choice == dialog.selected)
+            .unwrap_or(0);
+        let height = usize::from(actions.height);
+        let max_offset = rows.len().saturating_sub(height);
+        let offset = if height == 0 {
+            0
+        } else {
+            (selected_index + 1).saturating_sub(height).min(max_offset)
+        };
+        dialog.offset = offset;
         let suffix = context
             .map(|ctx| format!(" ({})", ctx.label()))
             .unwrap_or_default();
@@ -204,30 +377,14 @@ impl TuiApp {
         } else {
             "Send to plan_implement_review"
         };
-        let first = if linked || warning { 2 } else { 0 };
-        let offset = first.max((dialog.selected + 1).saturating_sub(usize::from(actions.height)));
-        dialog.offset = offset;
-        let labels = if warning {
-            [
-                "",
-                "",
-                "Continue without affected attachments",
-                "Cancel",
-                "",
-            ]
-        } else {
-            [current, clear, "Add additional details", "Copy plan", send]
-        };
-        let rows = labels
-            .into_iter()
-            .enumerate()
+        let lines = rows
+            .iter()
             .skip(offset)
-            .filter(|(_, label)| !label.is_empty())
-            .map(|(i, label)| {
-                let selected = dialog.selected == i;
+            .map(|row| {
+                let selected = dialog.selected == row.choice;
                 let style = if selected {
                     palette.composer_accent_style()
-                } else if blocked && (i < 2 || (i == 4 && !linked && plan.task.is_none())) {
+                } else if !row.enabled {
                     palette.muted_style()
                 } else {
                     Style::default()
@@ -237,8 +394,19 @@ impl TuiApp {
                 } else {
                     " "
                 };
-                let mut line = Line::styled(format!("{marker} {}. {label}", i + 1 - first), style);
-                if i == 0
+                let label = match row.choice {
+                    PlanChoice::ImplementCurrent => current,
+                    PlanChoice::ImplementClear => clear,
+                    PlanChoice::AddDetails => "Add additional details",
+                    PlanChoice::Copy => "Copy plan",
+                    PlanChoice::Destination => send,
+                    PlanChoice::ContinueWithoutAttachments => {
+                        "Continue without affected attachments"
+                    }
+                    PlanChoice::CancelWarning => "Cancel",
+                };
+                let mut line = Line::styled(format!("{marker} {}. {label}", row.number), style);
+                if row.choice == PlanChoice::ImplementCurrent
                     && let Some(ctx) = context
                 {
                     let color = if blocked {
@@ -251,8 +419,61 @@ impl TuiApp {
                 line
             })
             .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(rows), actions);
+        frame.render_widget(Paragraph::new(lines), actions);
         self.set_cursor_target(None);
+    }
+
+    fn selected_plan_choice(&self) -> Option<PlanChoice> {
+        self.current_plan()?
+            .dialog
+            .as_ref()
+            .map(|dialog| dialog.selected)
+    }
+
+    fn move_plan_selection(&mut self, up: bool) {
+        let ask = self.focused_ask().is_some();
+        let blocked = self.plan_blocked();
+        let Some(selected) = self.selected_plan_choice() else {
+            return;
+        };
+        let Some(rows) = self.current_plan().map(|plan| plan.rows(ask, blocked)) else {
+            return;
+        };
+        let enabled = rows
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| row.choice)
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = enabled
+            .iter()
+            .position(|choice| *choice == selected)
+            .unwrap_or_else(|| {
+                let normalized = normalize_plan_choice(&rows, selected);
+                enabled
+                    .iter()
+                    .position(|choice| *choice == normalized)
+                    .unwrap_or(0)
+            });
+        let next = if up {
+            if current == 0 {
+                enabled.len() - 1
+            } else {
+                current - 1
+            }
+        } else if current + 1 >= enabled.len() {
+            0
+        } else {
+            current + 1
+        };
+        let choice = enabled[next];
+        if let Some(plan) = self.plan_mut()
+            && let Some(dialog) = plan.dialog.as_mut()
+        {
+            dialog.selected = choice;
+        }
     }
 
     pub(super) fn plan_key(
@@ -263,6 +484,9 @@ impl TuiApp {
         if key.kind != crossterm::event::KeyEventKind::Press {
             return Ok(());
         }
+        if let Some(digit) = plain_plan_digit(key) {
+            return self.plan_digit(digit, tx);
+        }
         if key.code == KeyCode::Char('c')
             && key.modifiers == KeyModifiers::CONTROL
             && !self
@@ -270,50 +494,129 @@ impl TuiApp {
                 .as_ref()
                 .is_some_and(|s| Some(s.tab_id) == self.active_pane_tab_id() && s.has_selection())
         {
-            return self.confirm_plan(3, tx);
+            self.pending_plan_choice = None;
+            return self.confirm_plan_choice(PlanChoice::Copy, tx);
         }
-        let blocked = self.plan_blocked();
-        let ask = self.focused_ask().is_some();
-        let Some(plan) = self.plan_mut() else {
-            return Ok(());
-        };
-        let Some(d) = &mut plan.dialog else {
-            return Ok(());
-        };
+        let warning = self.current_plan().is_some_and(|plan| plan.missing > 0);
         match key.code {
-            KeyCode::Esc if plan.missing > 0 => self.open_plan(),
-            KeyCode::Esc => plan.dialog = None,
-            KeyCode::Up | KeyCode::Down => {
-                let linked = ask && (plan.task.is_some() || plan.chat.is_some());
-                let first = if blocked || linked || plan.missing > 0 {
-                    2
-                } else {
-                    0
-                };
-                let last = if plan.missing > 0 || (blocked && !linked && plan.task.is_none()) {
-                    3
-                } else {
-                    4
-                };
-                d.selected = match key.code {
-                    KeyCode::Up if d.selected <= first => last,
-                    KeyCode::Up => d.selected - 1,
-                    _ if d.selected >= last => first,
-                    _ => d.selected + 1,
-                };
+            KeyCode::Esc if warning => {
+                self.pending_plan_choice = None;
+                self.open_plan();
             }
-            KeyCode::Home
-            | KeyCode::End
-            | KeyCode::PageUp
-            | KeyCode::PageDown
-            | KeyCode::Char('c' | 'a') => self.handle_codex_session_tab_key(key),
+            KeyCode::Esc => {
+                self.pending_plan_choice = None;
+                if let Some(plan) = self.plan_mut() {
+                    plan.dialog = None;
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                self.pending_plan_choice = None;
+                self.move_plan_selection(key.code == KeyCode::Up);
+            }
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                self.pending_plan_choice = None;
+                self.handle_codex_session_tab_key(key);
+            }
+            KeyCode::Char('c' | 'a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.pending_plan_choice = None;
+                self.handle_codex_session_tab_key(key);
+            }
             KeyCode::Enter => {
-                let choice = d.selected;
-                self.confirm_plan(choice, tx)?;
+                self.pending_plan_choice = None;
+                if let Some(choice) = self.selected_plan_choice() {
+                    self.confirm_plan_choice(choice, tx)?;
+                }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn plan_digit(&mut self, digit: usize, tx: &mpsc::UnboundedSender<TuiMessage>) -> Result<()> {
+        if !self.plan_visible() {
+            return Ok(());
+        }
+        let Some(origin) = self.focused_plan_origin() else {
+            return Ok(());
+        };
+        if let Some(pending) = &self.pending_plan_choice
+            && pending.origin != origin
+        {
+            return Ok(());
+        }
+        let ask = self.focused_ask().is_some();
+        let blocked = self.plan_blocked();
+        let Some(rows) = self.current_plan().map(|plan| plan.rows(ask, blocked)) else {
+            return Ok(());
+        };
+        let Some(row) = rows.into_iter().find(|row| row.number == digit) else {
+            return Ok(());
+        };
+        if !row.enabled {
+            return Ok(());
+        }
+        let selected = self.selected_plan_choice();
+        if selected == Some(row.choice) {
+            self.pending_plan_choice = None;
+            return self.confirm_plan_choice(row.choice, tx);
+        }
+        if let Some(plan) = self.plan_mut()
+            && let Some(dialog) = plan.dialog.as_mut()
+        {
+            dialog.selected = row.choice;
+        }
+        let mut deadline = Instant::now() + PLAN_CHOICE_ACTIVATION_DELAY;
+        if let Some(previous) = self.pending_plan_choice.as_ref()
+            && deadline <= previous.deadline
+        {
+            deadline = previous.deadline + Duration::from_nanos(1);
+        }
+        self.pending_plan_choice = Some(PendingPlanChoice {
+            origin,
+            choice: row.choice,
+            deadline,
+        });
+        Ok(())
+    }
+
+    pub(in crate::tui) fn pending_plan_choice_deadline(&self) -> Option<Instant> {
+        self.pending_plan_choice
+            .as_ref()
+            .map(|pending| pending.deadline)
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::tui) fn pending_plan_activation_deadline(&self) -> Option<Instant> {
+        self.pending_plan_choice_deadline()
+    }
+
+    pub(in crate::tui) fn service_pending_plan_choice(
+        &mut self,
+        now: Instant,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<bool> {
+        let Some(pending) = self.pending_plan_choice.as_ref() else {
+            return Ok(false);
+        };
+        if now < pending.deadline {
+            return Ok(false);
+        }
+        let pending = self
+            .pending_plan_choice
+            .take()
+            .expect("pending plan choice");
+        let foreground = self.plan_visible() && self.focused_plan_origin() == Some(pending.origin);
+        self.perform_plan_choice(pending.origin, pending.choice, foreground, app_tx)?;
+        Ok(true)
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::tui) fn service_pending_plan_activation(
+        &mut self,
+        now: Instant,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<bool> {
+        self.service_pending_plan_choice(now, app_tx)
     }
 
     pub(super) fn plan_mouse(
@@ -328,13 +631,26 @@ impl TuiApp {
         }
         let point = (mouse.column, mouse.row).into();
         if self.plan_visible() {
-            if let Some((actions, offset)) = self
+            let Some((actions, offset)) = self
                 .current_plan()
                 .and_then(|p| p.dialog.as_ref())
                 .map(|d| (d.actions, d.offset))
-                && actions.contains(point)
-            {
-                self.confirm_plan(offset + usize::from(mouse.row - actions.y), tx)?;
+            else {
+                return Ok(false);
+            };
+            if actions.contains(point) {
+                let ask = self.focused_ask().is_some();
+                let blocked = self.plan_blocked();
+                let row = self.current_plan().and_then(|plan| {
+                    let index = offset + usize::from(mouse.row - actions.y);
+                    plan.rows(ask, blocked).get(index).copied()
+                });
+                if let Some(row) = row {
+                    self.pending_plan_choice = None;
+                    if row.enabled {
+                        self.confirm_plan_choice(row.choice, tx)?;
+                    }
+                }
                 return Ok(true);
             }
         } else if let Some((id, generation, area)) = self.layout.plan_ready_hit
@@ -349,29 +665,90 @@ impl TuiApp {
         }
         Ok(false)
     }
-    fn confirm_plan(
+
+    fn confirm_plan_choice(
         &mut self,
-        choice: usize,
+        choice: PlanChoice,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         if !self.plan_visible() {
             return Ok(());
         }
-        let ask = self.focused_ask();
-        let plan = self.current_plan().unwrap();
-        if plan.missing > 0 {
+        let Some(origin) = self.focused_plan_origin() else {
+            return Ok(());
+        };
+        self.perform_plan_choice(origin, choice, true, tx)
+    }
+
+    fn perform_plan_choice(
+        &mut self,
+        origin: PlanOrigin,
+        choice: PlanChoice,
+        foreground: bool,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some(snapshot) = self.resolve_plan_origin(origin) else {
+            return Ok(());
+        };
+        let rows = snapshot.rows();
+        let Some(row) = rows.iter().find(|row| row.choice == choice).copied() else {
+            return Ok(());
+        };
+        if !row.enabled {
+            return Ok(());
+        }
+        if snapshot.missing > 0 {
             match choice {
-                2 if !self.plan_blocked() => self.start_ask_implementation(true, true, tx),
-                3 => self.open_plan(),
+                PlanChoice::ContinueWithoutAttachments => {
+                    self.start_ask_implementation(origin, true, true, foreground, tx);
+                }
+                PlanChoice::CancelWarning => {
+                    if foreground {
+                        self.open_plan();
+                    } else {
+                        self.cancel_plan_warning_in_background(origin);
+                    }
+                }
                 _ => {}
             }
             return Ok(());
         }
-        if ask.is_some() && (plan.chat.is_some() || plan.task.is_some()) && choice < 2 {
-            return Ok(());
-        }
-        if choice == 3 {
-            match set_clipboard_text(&self.current_plan().unwrap().text) {
+        match choice {
+            PlanChoice::ImplementCurrent | PlanChoice::ImplementClear => {
+                if snapshot.ask.is_some() && (snapshot.task.is_some() || snapshot.chat.is_some()) {
+                    return Ok(());
+                }
+                if snapshot.blocked || !self.ensure_workspace_owner("implement plan") {
+                    return Ok(());
+                }
+                if snapshot.ask.is_some() {
+                    self.start_ask_implementation(
+                        origin,
+                        choice == PlanChoice::ImplementCurrent,
+                        false,
+                        foreground,
+                        tx,
+                    );
+                } else {
+                    self.start_standalone_implementation(
+                        origin,
+                        choice == PlanChoice::ImplementClear,
+                        foreground,
+                        tx,
+                    )?;
+                }
+            }
+            PlanChoice::AddDetails => {
+                if let Some(plan) = self.plan_proposal_mut(origin) {
+                    plan.dialog = None;
+                }
+                if foreground {
+                    self.focus_pane = FocusPane::Composer;
+                    self.composer.focus = ComposerFocus::Prompt;
+                    self.composer.reset_caret_blink();
+                }
+            }
+            PlanChoice::Copy => match set_clipboard_text(&snapshot.text) {
                 Ok(()) => {
                     self.error_message = None;
                     self.status_message = Some("Copied plan".into());
@@ -379,122 +756,185 @@ impl TuiApp {
                 Err(error) => {
                     self.error_message = Some(format!("clipboard unavailable: {error:#}"))
                 }
+            },
+            PlanChoice::Destination => {
+                self.execute_plan_destination(origin, foreground, tx)?;
             }
-            return Ok(());
+            PlanChoice::ContinueWithoutAttachments | PlanChoice::CancelWarning => {}
         }
-        if choice == 4 {
-            if let Some((tab, session)) = plan.chat {
+        Ok(())
+    }
+
+    fn cancel_plan_warning_in_background(&mut self, origin: PlanOrigin) {
+        let Some(snapshot) = self.resolve_plan_origin(origin) else {
+            return;
+        };
+        let context_percent = self
+            .codex_session_tab_ref_by_id(origin.tab_id)
+            .and_then(|tab| tab.progress.context?.percent());
+        let selected = if snapshot.blocked {
+            PlanChoice::AddDetails
+        } else if snapshot.ask.is_some() {
+            PlanChoice::Destination
+        } else if context_percent.is_some_and(|percent| percent >= CLEAR_SESSION_CONTEXT_PERCENT) {
+            PlanChoice::ImplementClear
+        } else {
+            PlanChoice::ImplementCurrent
+        };
+        if let Some(plan) = self.plan_proposal_mut(origin) {
+            plan.shown = true;
+            plan.missing = 0;
+            plan.dialog = Some(PlanDialog {
+                selected,
+                actions: Rect::default(),
+                offset: 0,
+            });
+        }
+    }
+
+    fn set_origin_plan_warning(&mut self, origin: PlanOrigin, missing: usize) {
+        if let Some(plan) = self.plan_proposal_mut(origin) {
+            plan.missing = missing;
+            match plan.dialog.as_mut() {
+                Some(dialog) => dialog.selected = PlanChoice::CancelWarning,
+                None => {
+                    plan.dialog = Some(PlanDialog {
+                        selected: PlanChoice::CancelWarning,
+                        actions: Rect::default(),
+                        offset: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    fn execute_plan_destination(
+        &mut self,
+        origin: PlanOrigin,
+        foreground: bool,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some(snapshot) = self.resolve_plan_origin(origin) else {
+            return Ok(());
+        };
+        if let Some((tab, session)) = snapshot.chat {
+            if foreground {
                 if self.tabs.iter().any(|t| t.id == tab) {
                     self.activate_tab_by_id(tab);
                 } else {
                     self.open_interactive_session_card(session);
                 }
-                return Ok(());
+            } else {
+                self.prepare_plan_chat_destination_in_background(tab, session);
             }
-            let existing = plan.task;
-            let id = match existing {
-                Some(id) => id,
-                None if self.plan_blocked() || !self.ensure_workspace_owner("send plan") => {
+            return Ok(());
+        }
+        let id = match snapshot.task {
+            Some(id) => id,
+            None => {
+                if snapshot.blocked || !self.ensure_workspace_owner("send plan") {
                     return Ok(());
                 }
-                None => match self.import_proposal() {
+                match self.import_proposal_for(origin) {
                     Ok(id) => {
                         self.error_message = None;
-                        self.plan_mut().unwrap().task = Some(id);
+                        if let Some(plan) = self.plan_proposal_mut(origin) {
+                            plan.task = Some(id);
+                        }
+                        let selection = self.selected_task_card;
+                        let had_confirmation = self.confirmation.is_some();
                         self.refresh_tasks();
                         self.try_start_queued_tasks(tx);
+                        if !foreground {
+                            self.selected_task_card = selection;
+                            if !had_confirmation {
+                                self.confirmation = None;
+                            }
+                        }
                         id
                     }
                     Err(error) => {
                         self.error_message = Some(format!("Cannot send plan: {error:#}"));
                         return Ok(());
                     }
-                },
-            };
+                }
+            }
+        };
+        if foreground {
             self.open_existing_dashboard_or_create();
             self.selected_task_card = Some(
                 self.active_task_key_for_task_id(id)
                     .map_or(TaskCardSelection::Recent(id), TaskCardSelection::Active),
             );
-            return Ok(());
         }
-        if choice > 4 {
-            return Ok(());
-        }
-        if choice == 2 {
-            self.plan_mut().unwrap().dialog = None;
-            self.focus_pane = FocusPane::Composer;
-            self.composer.focus = ComposerFocus::Prompt;
-            self.composer.reset_caret_blink();
-            return Ok(());
-        }
-        if self.plan_blocked() || !self.ensure_workspace_owner("implement plan") {
-            return Ok(());
-        }
-        if ask.is_some() {
-            self.start_ask_implementation(choice == 0, false, tx);
-            return Ok(());
-        }
-        let harness = self.composer.interactive_harness;
-        let mut target = self.effective_composer_target_config(harness, InteractivePreset::Plan);
-        if harness == InteractiveHarness::Codex {
-            target.effort = self.composer.active_target_config().effort;
-            if target.codex_service_tier.is_none() {
-                target.codex_service_tier = Some(self.composer_role_speed());
-            }
-        }
-        let id = self.active_pane_tab_id().unwrap();
-        let tab = self.codex_session_tab_mut_by_id(id).unwrap();
-        let plan = tab.proposal.take().unwrap();
-        let prompt = if choice == 1 {
-            self.clear_chat_in_place();
-            format!("Implement the following plan\n\n{}", plan.text)
-        } else {
-            if harness == InteractiveHarness::Antigravity {
-                tab.acp_edits = target.harness_options();
-            }
-            "Implement the plan you just proposed.".into()
-        };
-        self.composer.interactive_preset = InteractivePreset::Default;
-        self.composer.implementation_target = Some((harness, target.clone()));
-        *self.composer.active_target_config_mut() = target;
-        self.composer.set_prompt(prompt.clone());
-        self.focus_pane = FocusPane::Composer;
-        self.composer.focus = ComposerFocus::Prompt;
-        self.submit_interactive_launch(None, &prompt, tx, SubmissionIntent::Automatic)
+        Ok(())
     }
-}
 
-impl TuiApp {
+    fn prepare_plan_chat_destination_in_background(&mut self, tab_id: u64, session: Uuid) {
+        if self.tab_by_id(tab_id).is_some_and(|tab| {
+            matches!(&tab.kind, MainTabKind::CodexSession(chat) if chat.session_id == session)
+        }) {
+            self.reinsert_plan_destination_tab(tab_id);
+            return;
+        }
+        self.open_interactive_session_card_in_background(session);
+    }
+
+    fn reinsert_plan_destination_tab(&mut self, tab_id: u64) {
+        if self.pane_tree.pane_for_tab(tab_id).is_some() {
+            return;
+        }
+        if let Some(pane_id) = self.background_tab_pane_id() {
+            let _ = self.pane_tree.insert_tab_background(pane_id, tab_id);
+        }
+    }
+
     fn start_ask_implementation(
         &mut self,
+        origin: PlanOrigin,
         include_context: bool,
         confirmed: bool,
+        foreground: bool,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         if !self.ensure_workspace_owner("implement plan") {
             return;
         }
-        let tab = self.focused_chat().unwrap();
-        let key = tab.ask.unwrap();
+        let Some(snapshot) = self.resolve_plan_origin(origin) else {
+            return;
+        };
+        let Some(ask_key) = snapshot.ask else {
+            return;
+        };
+        let Some(tab) = self.codex_session_tab_ref_by_id(origin.tab_id) else {
+            return;
+        };
         let cwd = tab.cwd.clone();
         let harness = tab.harness;
-        let plan = self.current_plan().unwrap();
-        let mut target = self.composer.active_target_config();
+        let state_dir = tab.state_dir.clone();
+        let acp_images_disabled = tab
+            .acp_settings
+            .as_ref()
+            .is_some_and(|settings| settings.images == Some(false));
+        let Some(origin_composer) = self.chat_input(origin.session_id).cloned() else {
+            return;
+        };
+        let mut target = origin_composer.active_target_config();
         target.effort = self
             .interactive_sessions
             .iter()
-            .find(|r| r.id == tab.session_id)
-            .and_then(|r| r.composer_settings.as_ref()?.1.effort.clone());
+            .find(|record| record.id == origin.session_id)
+            .and_then(|record| record.composer_settings.as_ref()?.1.effort.clone());
         if harness == InteractiveHarness::Codex && target.codex_service_tier.is_none() {
-            target.codex_service_tier = Some(self.composer_role_speed());
+            target.codex_service_tier =
+                Some(self.composer_role_speed_for(true, origin_composer.interactive_preset));
         }
         let mut context = if include_context {
-            match key.implementation_context(
-                &tab.state_dir,
-                tab.session_id,
-                plan.generation,
-                &plan.text,
+            match ask_key.implementation_context(
+                &state_dir,
+                origin.session_id,
+                origin.generation,
+                &snapshot.text,
             ) {
                 Ok(context) => context,
                 Err(error) => {
@@ -509,21 +949,16 @@ impl TuiApp {
             .model_catalog
             .validate_image_input(harness.harness_kind(), target.model.as_deref())
             .is_err()
-            || tab
-                .acp_settings
-                .as_ref()
-                .is_some_and(|s| s.images == Some(false))
+            || acp_images_disabled
         {
             context.missing += context.images.len();
             context.images.clear();
         }
-        if context.missing > 0 && (!confirmed || context.missing > plan.missing) {
-            let plan = self.plan_mut().unwrap();
-            plan.missing = context.missing;
-            plan.dialog.as_mut().unwrap().selected = 3;
+        if context.missing > 0 && (!confirmed || context.missing > snapshot.missing) {
+            self.set_origin_plan_warning(origin, context.missing);
             return;
         }
-        let mut display = format!("Implement the following plan\n\n{}", plan.text);
+        let mut display = format!("Implement the following plan\n\n{}", snapshot.text);
         let prompt = if include_context {
             let prompt = format!(
                 "{display}\n\nBackground from a read-only Ask conversation\n{}",
@@ -535,32 +970,283 @@ impl TuiApp {
         } else {
             display.clone()
         };
+        if foreground {
+            let id = self.next_tab_id;
+            let draft = self.new_chat_draft(id, harness, cwd);
+            if let Some(plan) = self.plan_proposal_mut(origin) {
+                plan.chat = Some((id, draft.session_id));
+                if let Some(dialog) = plan.dialog.as_mut() {
+                    dialog.selected = PlanChoice::Destination;
+                    dialog.actions = Rect::default();
+                }
+                plan.missing = 0;
+            }
+            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(draft)));
+            self.composer.interactive_preset = InteractivePreset::Default;
+            self.composer.implementation_target = Some((harness, target.clone()));
+            *self.composer.active_target_config_mut() = target;
+            if include_context {
+                self.composer.ask_implementation = Some((display.clone(), prompt));
+            }
+            self.composer.set_prompt(display.clone());
+            self.composer.image_attachments = context.images;
+            self.composer.text_files = context.files;
+            self.focus_pane = FocusPane::Composer;
+            self.composer.focus = ComposerFocus::Prompt;
+            if let Err(error) =
+                self.submit_interactive_launch(None, &display, tx, SubmissionIntent::Automatic)
+            {
+                self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+            }
+            return;
+        }
+        let base_config = self
+            .chat_composer
+            .as_ref()
+            .map(|(_, composer)| composer.config())
+            .unwrap_or_else(|| self.composer.config());
+        let mut config = base_config;
+        config.mode = ComposerMode::Interactive;
+        config.interactive_harness = harness;
+        let mut composer = ComposerState::from_config_with_history(config, Vec::new());
+        composer.interactive_preset = InteractivePreset::Default;
+        composer.implementation_target = Some((harness, target.clone()));
+        *composer.active_target_config_mut() = target;
+        if include_context {
+            composer.ask_implementation = Some((display.clone(), prompt.clone()));
+        }
+        composer.set_prompt(display.clone());
+        composer.image_attachments = context.images;
+        composer.text_files = context.files;
+        let options = match self.build_plan_implementation_options(&composer, &display, &prompt) {
+            Ok(Some(options)) => options,
+            Ok(None) => return,
+            Err(error) => {
+                self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+                return;
+            }
+        };
         let id = self.next_tab_id;
         let draft = self.new_chat_draft(id, harness, cwd);
-        let plan = self.plan_mut().unwrap();
-        plan.chat = Some((id, draft.session_id));
-        if let Some(dialog) = plan.dialog.as_mut() {
-            dialog.selected = 4;
-            dialog.actions = Rect::default();
+        let draft_session_id = draft.session_id;
+        self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(draft)));
+        if !self.launch_background_implementation_draft(id, composer, options, false, tx) {
+            self.discard_background_draft_tab(id);
+            self.error_message
+                .get_or_insert_with(|| "Cannot start implementation".into());
+            return;
         }
-        plan.missing = 0;
-        self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(draft)));
-        self.composer.interactive_preset = InteractivePreset::Default;
-        self.composer.implementation_target = Some((harness, target.clone()));
-        *self.composer.active_target_config_mut() = target;
-        if include_context {
-            self.composer.ask_implementation = Some((display.clone(), prompt));
+        let session_id = self
+            .codex_session_tab_ref_by_id(id)
+            .map_or(draft_session_id, |tab| tab.session_id);
+        if let Some(plan) = self.plan_proposal_mut(origin) {
+            plan.chat = Some((id, session_id));
+            if let Some(dialog) = plan.dialog.as_mut() {
+                dialog.selected = PlanChoice::Destination;
+                dialog.actions = Rect::default();
+            }
+            plan.missing = 0;
         }
-        self.composer.set_prompt(display.clone());
-        self.composer.image_attachments = context.images;
-        self.composer.text_files = context.files;
-        self.focus_pane = FocusPane::Composer;
-        self.composer.focus = ComposerFocus::Prompt;
-        if let Err(error) =
-            self.submit_interactive_launch(None, &display, tx, SubmissionIntent::Automatic)
-        {
-            self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+    }
+
+    fn discard_background_draft_tab(&mut self, tab_id: u64) {
+        let Some(index) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        self.cleanup_removed_tab(tab_id, index);
+        self.tabs.remove(index);
+        self.remove_tab_from_panes(tab_id);
+        self.sync_active_tab_index_from_pane();
+    }
+
+    fn start_standalone_implementation(
+        &mut self,
+        origin: PlanOrigin,
+        clear: bool,
+        foreground: bool,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let Some(snapshot) = self.resolve_plan_origin(origin) else {
+            return Ok(());
+        };
+        let Some(origin_composer) = self.chat_input(origin.session_id).cloned() else {
+            return Ok(());
+        };
+        let Some(tab) = self.codex_session_tab_ref_by_id(origin.tab_id) else {
+            return Ok(());
+        };
+        let harness = tab.harness;
+        let mut target = self.effective_composer_target_config_with(
+            &origin_composer,
+            harness,
+            InteractivePreset::Plan,
+            false,
+            Some(tab),
+        );
+        if harness == InteractiveHarness::Codex {
+            target.effort = origin_composer.active_target_config().effort;
+            if target.codex_service_tier.is_none() {
+                target.codex_service_tier =
+                    Some(self.composer_role_speed_for(false, origin_composer.interactive_preset));
+            }
         }
+        if foreground {
+            let id = origin.tab_id;
+            let tab = self.codex_session_tab_mut_by_id(id).unwrap();
+            let text = tab
+                .proposal
+                .take()
+                .map_or_else(|| snapshot.text.clone(), |plan| plan.text);
+            let prompt = if clear {
+                self.clear_chat_in_place();
+                format!("Implement the following plan\n\n{}", text)
+            } else {
+                if harness == InteractiveHarness::Antigravity {
+                    tab.acp_edits = target.harness_options();
+                }
+                "Implement the plan you just proposed.".into()
+            };
+            self.composer.interactive_preset = InteractivePreset::Default;
+            self.composer.implementation_target = Some((harness, target.clone()));
+            *self.composer.active_target_config_mut() = target;
+            self.composer.set_prompt(prompt.clone());
+            self.focus_pane = FocusPane::Composer;
+            self.composer.focus = ComposerFocus::Prompt;
+            self.submit_interactive_launch(None, &prompt, tx, SubmissionIntent::Automatic)?;
+            return Ok(());
+        }
+        if !clear {
+            if harness == InteractiveHarness::Antigravity
+                && let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id)
+            {
+                tab.acp_edits = target.harness_options();
+            }
+            let mut composer = origin_composer;
+            composer.interactive_preset = InteractivePreset::Default;
+            composer.implementation_target = Some((harness, target.clone()));
+            *composer.active_target_config_mut() = target;
+            let prompt = "Implement the plan you just proposed.".to_owned();
+            composer.set_prompt(prompt.clone());
+            let options = match self.build_plan_implementation_options(&composer, &prompt, &prompt)
+            {
+                Ok(Some(options)) => options,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+                    return Ok(());
+                }
+            };
+            if let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id) {
+                tab.proposal = None;
+            }
+            let selections = composer.chat_selections();
+            let input = composer.snapshot_input(self.correction_count(origin.session_id));
+            let submitted = self.submit_plan_implementation_turn(
+                origin.tab_id,
+                harness,
+                selections,
+                input,
+                options,
+                tx,
+            );
+            if submitted && self.error_message.is_none() {
+                composer.clear_submitted_prompt_and_attachments();
+                composer.slash_completion = None;
+                composer.file_completion = None;
+                composer.reset_caret_blink();
+                self.reset_file_mention_candidate_refresh_session();
+            }
+            if let Some(state) = self.chat_input_mut(origin.session_id) {
+                *state = composer;
+            }
+            if !submitted {
+                self.error_message = Some("Cannot start implementation in this session".into());
+            }
+            return Ok(());
+        }
+        let Some(origin_tab) = self.codex_session_tab_ref_by_id(origin.tab_id) else {
+            return Ok(());
+        };
+        let cwd = origin_tab.cwd.clone();
+        let acp_settings_present = origin_tab.acp_settings.is_some();
+        let origin_loaded = self
+            .chat_composer
+            .as_ref()
+            .is_some_and(|(id, _)| *id == origin.session_id);
+        let Some(pane_id) = self.pane_tree.pane_for_tab(origin.tab_id) else {
+            return Ok(());
+        };
+        let Some(origin_index) = self.tab_index_by_id(origin.tab_id) else {
+            return Ok(());
+        };
+        let mut config = origin_composer.config();
+        if harness.is_acp() && acp_settings_present {
+            let effective = self.effective_composer_target_config_with(
+                &origin_composer,
+                harness,
+                config.interactive_preset,
+                false,
+                Some(origin_tab),
+            );
+            let target_config = config.targets.entry(harness).or_default();
+            target_config.model = effective.model;
+            target_config.effort = effective.effort;
+        }
+        let mut fresh =
+            ComposerState::from_config_with_history(config, origin_composer.prompt_history.clone());
+        let mut recovery =
+            ComposerState::from_config_with_history(origin_composer.config(), Vec::new());
+        recovery.failed_inputs = origin_composer.failed_inputs.clone();
+        if origin_loaded {
+            fresh.focus = origin_composer.focus;
+        }
+        fresh.interactive_preset = InteractivePreset::Default;
+        fresh.implementation_target = Some((harness, target.clone()));
+        *fresh.active_target_config_mut() = target;
+        let prompt = format!("Implement the following plan\n\n{}", snapshot.text);
+        fresh.set_prompt(prompt.clone());
+        let options = match self.build_plan_implementation_options(&fresh, &prompt, &prompt) {
+            Ok(Some(options)) => options,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+                return Ok(());
+            }
+        };
+        let new_id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.max(new_id.saturating_add(1));
+        let draft = self.new_chat_draft(new_id, harness, cwd);
+        self.tabs.push(MainTab::new(
+            new_id,
+            MainTabKind::CodexSession(Box::new(draft)),
+        ));
+        self.error_message = None;
+        self.status_message = None;
+        if !self.launch_background_implementation_draft(new_id, fresh, options, origin_loaded, tx) {
+            self.discard_background_draft_tab(new_id);
+            self.error_message
+                .get_or_insert_with(|| "Cannot start implementation".into());
+            return Ok(());
+        }
+        let Some(replacement_index) = self.tab_index_by_id(new_id) else {
+            return Ok(());
+        };
+        let replacement = self.tabs.remove(replacement_index);
+        self.clear_codex_session_transcript_selection_for_tab(origin.tab_id);
+        self.reset_file_mention_candidate_refresh_session();
+        self.chat_drafts.insert(origin.session_id, recovery);
+        if let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id) {
+            tab.detached_by_clear = true;
+            tab.proposal = None;
+            if let Some(pending) = tab.pending_first_send.as_mut() {
+                pending.cleared = true;
+            }
+        }
+        let _ = self.pane_tree.replace_tab(pane_id, origin.tab_id, new_id);
+        let original = std::mem::replace(&mut self.tabs[origin_index], replacement);
+        self.tabs.push(original);
+        self.release_saved_chat(origin.tab_id);
+        Ok(())
     }
 
     pub(in crate::tui) fn bind_implementation_session(&mut self, id: u64, session: Uuid) {
@@ -575,9 +1261,16 @@ impl TuiApp {
         }
     }
 
-    fn import_proposal(&self) -> Result<Uuid> {
-        let tab = self.focused_chat().context("Missing planning chat")?;
-        let proposal = self.current_plan().context("Stale proposal")?;
+    fn import_proposal_for(&self, origin: PlanOrigin) -> Result<Uuid> {
+        let tab = self
+            .codex_session_tab_ref_by_id(origin.tab_id)
+            .context("Missing planning chat")?;
+        anyhow::ensure!(
+            tab.session_id == origin.session_id && tab.turn_generation == origin.generation,
+            "Stale proposal"
+        );
+        let proposal = tab.proposal.as_ref().context("Stale proposal")?;
+        anyhow::ensure!(proposal.generation == origin.generation, "Stale proposal");
         let record = self
             .interactive_sessions
             .iter()

@@ -70,6 +70,22 @@ impl TuiApp {
         self.push_tab_with_id_placement(id, kind, TabPlacement::DashboardPane);
     }
 
+    pub(in crate::tui) fn push_tab_with_id_background(&mut self, id: u64, kind: MainTabKind) {
+        self.next_tab_id = self.next_tab_id.max(id.saturating_add(1));
+        self.tabs.push(MainTab::new(id, kind));
+        if let Some(pane_id) = self.background_tab_pane_id() {
+            let _ = self.pane_tree.insert_tab_background(pane_id, id);
+        }
+    }
+
+    pub(in crate::tui) fn background_tab_pane_id(&self) -> Option<u64> {
+        self.first_dashboard_pane_id().or_else(|| {
+            self.pane_tree
+                .contains_pane(self.active_pane_id)
+                .then_some(self.active_pane_id)
+        })
+    }
+
     fn push_tab_with_id_placement(&mut self, id: u64, kind: MainTabKind, placement: TabPlacement) {
         self.clear_transient_tab_pickers();
         self.next_tab_id = self.next_tab_id.max(id.saturating_add(1));

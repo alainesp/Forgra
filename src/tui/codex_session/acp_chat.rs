@@ -669,6 +669,21 @@ impl TuiApp {
         &mut self,
         record: &InteractiveSessionRecord,
     ) -> Result<()> {
+        self.reopen_acp_session_with_presentation(record, true)
+    }
+
+    pub(in crate::tui) fn reopen_acp_session_in_background(
+        &mut self,
+        record: &InteractiveSessionRecord,
+    ) -> Result<()> {
+        self.reopen_acp_session_with_presentation(record, false)
+    }
+
+    fn reopen_acp_session_with_presentation(
+        &mut self,
+        record: &InteractiveSessionRecord,
+        foreground: bool,
+    ) -> Result<()> {
         let id = self.next_tab_id;
         let background = self.runtime_tx.is_some();
         let (markdown, jsonl, mut events) = if background {
@@ -777,29 +792,55 @@ impl TuiApp {
             *r = record;
         }
         self.invalidate_session_usage(tab.session_id);
-        self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        let tab_harness = tab.harness;
+        let tab_session_id = tab.session_id;
+        if foreground {
+            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        } else {
+            self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(tab)));
+        }
         if background {
             self.request_chat_history(id, true);
         }
-        if let Some((preset, settings)) = settings {
-            self.composer.chat_approval = settings.approval_policy;
-            self.composer.interactive_preset = preset.persistent();
-            let target = self.composer.active_target_config_mut();
-            target.agent_selection = selection.unwrap_or_else(|| {
-                settings
-                    .opencode_agent
-                    .map(AgentSelection::Explicit)
-                    .unwrap_or_default()
-            });
-            target.model = settings.model;
-            target.effort = settings.effort;
-            target.codex_service_tier = settings.codex_service_tier;
-        } else if !codex {
-            // Legacy ACP sessions inherit their native choices until explicitly edited.
-            let target = self.composer.active_target_config_mut();
-            target.agent_selection = AgentSelection::Inherit;
-            target.model = None;
-            target.effort = None;
+        let apply_settings = |composer: &mut ComposerState,
+                              settings: &Option<(InteractivePreset, HarnessOptions)>,
+                              selection: &Option<AgentSelection>| {
+            if let Some((preset, settings)) = settings {
+                composer.chat_approval = settings.approval_policy;
+                composer.interactive_preset = preset.persistent();
+                let target = composer.active_target_config_mut();
+                target.agent_selection = selection.clone().unwrap_or_else(|| {
+                    settings
+                        .opencode_agent
+                        .clone()
+                        .map(AgentSelection::Explicit)
+                        .unwrap_or_default()
+                });
+                target.model = settings.model.clone();
+                target.effort = settings.effort.clone();
+                target.codex_service_tier = settings.codex_service_tier;
+            } else if !codex {
+                // Legacy ACP sessions inherit their native choices until explicitly edited.
+                let target = composer.active_target_config_mut();
+                target.agent_selection = AgentSelection::Inherit;
+                target.model = None;
+                target.effort = None;
+            }
+        };
+        if foreground {
+            apply_settings(&mut self.composer, &settings, &selection);
+        } else {
+            let base_config = self
+                .chat_composer
+                .as_ref()
+                .map(|(_, composer)| composer.config())
+                .unwrap_or_else(|| self.composer.config());
+            let mut config = base_config;
+            config.mode = ComposerMode::Interactive;
+            config.interactive_harness = tab_harness;
+            let mut composer = ComposerState::from_config_with_history(config, Vec::new());
+            apply_settings(&mut composer, &settings, &selection);
+            self.chat_drafts.insert(tab_session_id, composer);
         }
         Ok(())
     }

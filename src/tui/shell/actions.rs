@@ -132,10 +132,12 @@ impl TuiApp {
                 self.force_close_pane(pane_id);
             }
             ConfirmAction::QuitWithLiveInteractive => {
+                self.pending_plan_choice = None;
                 self.kill_all_codex_session_tabs();
                 return Ok(true);
             }
             ConfirmAction::QuitWithLiveTerminals => {
+                self.pending_plan_choice = None;
                 self.kill_all_codex_session_tabs();
                 self.kill_all_process_tabs();
                 return Ok(true);
@@ -228,6 +230,7 @@ impl TuiApp {
                 }
             }
             ConfirmAction::QuitAfterAbortAllTasks => {
+                self.pending_plan_choice = None;
                 self.abort_all_active_tasks();
                 self.kill_all_codex_session_tabs();
                 self.kill_all_process_tabs();

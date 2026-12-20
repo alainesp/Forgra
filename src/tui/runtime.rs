@@ -184,6 +184,7 @@ impl TuiApp {
 
     #[cfg(any(unix, test))]
     pub(super) fn begin_signal_shutdown(&mut self, now: Instant, force_if_pending: bool) -> bool {
+        self.pending_plan_choice = None;
         if let Some(pending) = &mut self.pending_quit {
             if force_if_pending || self.active_tasks.is_empty() {
                 return true;
@@ -626,6 +627,11 @@ struct RedrawDeadlines {
     pending_quit: Option<Instant>,
     composer_paste_enter_guard: Option<Instant>,
     user_question_submission: Option<Instant>,
+    pending_plan_choice: Option<Instant>,
+    plan_choice: Option<Instant>,
+    plan_choice_activation: Option<Instant>,
+    plan_activation: Option<Instant>,
+    pending_plan_activation: Option<Instant>,
 }
 
 impl RedrawDeadlines {
@@ -640,6 +646,11 @@ impl RedrawDeadlines {
             self.pending_quit,
             self.composer_paste_enter_guard,
             self.user_question_submission,
+            self.pending_plan_choice,
+            self.plan_choice,
+            self.plan_choice_activation,
+            self.plan_activation,
+            self.pending_plan_activation,
         ]
         .into_iter()
         .flatten()
@@ -1022,6 +1033,7 @@ pub async fn run() -> Result<()> {
     )
     .await;
     let restore_result = terminal_guard.restore();
+    app.pending_plan_choice = None;
     if let Some(token) = app.opencode_read.take() {
         token.cancel();
     }
@@ -1348,6 +1360,9 @@ async fn run_loop(
             if app.service_pending_user_question_submission(now, &app_tx, &log_tx)? {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            if app.service_pending_plan_choice(now, &app_tx)? {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
             if app.owns_workspace()
                 && service_harness_limits_refresh(
                     app,
@@ -1441,6 +1456,8 @@ async fn run_loop(
             pending_quit: app.pending_quit_deadline(),
             composer_paste_enter_guard: composer_paste_enter_guard.pending_deadline(),
             user_question_submission: app.pending_user_question_submission_deadline(),
+            pending_plan_choice: app.pending_plan_choice_deadline(),
+            ..RedrawDeadlines::default()
         };
         let timeout = loop_terminal_poll_timeout(
             redraw.requested(),
@@ -1825,6 +1842,27 @@ mod redraw_scheduler_tests {
             scheduler.next_timeout(now, Some(submission_deadline)),
             TERMINAL_INPUT_POLL_INTERVAL
         );
+    }
+
+    #[test]
+    fn pending_plan_choice_participates_in_loop_deadlines() {
+        let now = Instant::now();
+        let mut scheduler = RedrawScheduler::new(None);
+        assert!(scheduler.take_request());
+        assert_eq!(PLAN_CHOICE_ACTIVATION_DELAY, Duration::from_millis(400));
+        let deadline = now + PLAN_CHOICE_ACTIVATION_DELAY;
+        assert_eq!(
+            scheduler.next_deadline(RedrawDeadlines {
+                pending_plan_choice: Some(deadline),
+                ..RedrawDeadlines::default()
+            }),
+            Some(deadline)
+        );
+        assert_eq!(
+            scheduler.next_timeout(now, Some(deadline)),
+            TERMINAL_INPUT_POLL_INTERVAL
+        );
+        assert!(!scheduler.requested());
     }
 
     #[test]

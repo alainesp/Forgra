@@ -78415,3 +78415,712 @@ async fn native_approval_codex_verifies_before_submission_and_resets_reviewer() 
         }
     }
 }
+
+fn open_test_standalone_plan(
+    root: Utf8PathBuf,
+) -> (
+    TuiApp,
+    mpsc::UnboundedSender<TuiMessage>,
+    mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+    u64,
+) {
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let session_id = app.codex_session_tab_ref_by_id(id).unwrap().session_id;
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Plan".into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        id,
+    );
+    record.id = session_id;
+    app.interactive_sessions.push(record);
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.is_draft = false;
+    tab.proposal = Some(super::shell::PlanProposal::new(
+        tab.turn_generation,
+        "Plan body".into(),
+    ));
+    let entry = app.palette_entries("Review Proposed Plan").remove(0);
+    app.execute_palette_entry(entry, &tx);
+    let _ = render_to_text(&mut app, 110, 32);
+    (app, tx, logs, id)
+}
+
+fn plan_number_key(app: &mut TuiApp, tx: &mpsc::UnboundedSender<TuiMessage>, digit: char) {
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE),
+        tx,
+        &mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+}
+
+#[test]
+fn plan_number_keys_preview_and_background_copy_preserve_other_view() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    plan_number_key(&mut app, &tx, '4');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    let deadline = pending.deadline;
+    assert!(render_to_text(&mut app, 110, 32).contains("❯ 4."));
+    assert!(
+        !app.service_pending_plan_choice(deadline - Duration::from_millis(1), &tx)
+            .unwrap()
+    );
+    assert!(app.pending_plan_choice.is_some());
+    assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 0);
+    app.open_core_tab(MainView::Dashboard);
+    app.command_palette = Some(CommandPalette {
+        query: String::new(),
+        selected: 0,
+    });
+    let active = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+    assert!(app.service_pending_plan_choice(deadline, &tx).unwrap());
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.focus_pane, focus);
+    assert!(app.command_palette.is_some());
+    assert_eq!(app.status_message.as_deref(), Some("Copied plan"));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Plan body"));
+}
+
+#[test]
+fn plan_number_keys_selected_row_is_immediate_and_other_row_retargets() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    // Select ImplementClear without activating it, then arm ImplementCurrent and replace
+    // the pending choice with Copy before expiry.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &tx,
+        &mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    plan_number_key(&mut app, &tx, '1');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::ImplementCurrent
+    );
+    let first_deadline = app.pending_plan_choice.as_ref().unwrap().deadline;
+    plan_number_key(&mut app, &tx, '4');
+    let pending = app.pending_plan_choice.as_ref().unwrap();
+    assert_eq!(pending.choice, PlanChoice::Copy);
+    assert!(pending.deadline >= first_deadline);
+    let deadline = pending.deadline;
+    app.service_pending_plan_choice(deadline, &tx).unwrap();
+    assert_eq!(app.status_message.as_deref(), Some("Copied plan"));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Plan body"));
+    // Pressing the highlighted row's number now activates it immediately.
+    plan_number_key(&mut app, &tx, '4');
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.status_message.as_deref(), Some("Copied plan"));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Plan body"));
+    let _ = _logs;
+}
+
+#[test]
+fn plan_number_background_implementation_preserves_view_and_starts_origin() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    // Move highlight away from ImplementCurrent, then select it with its number.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &tx,
+        &mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    plan_number_key(&mut app, &tx, '1');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::ImplementCurrent);
+    app.open_core_tab(MainView::Dashboard);
+    let active = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+    assert_ne!(Some(origin), active);
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.focus_pane, focus);
+    let launches = app.captured_chat_launches.as_ref().unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].prompt, "Implement the plan you just proposed.");
+    assert!(
+        app.codex_session_tab_ref_by_id(origin)
+            .unwrap()
+            .status
+            .is_running()
+    );
+    assert!(
+        app.codex_session_tab_ref_by_id(origin)
+            .unwrap()
+            .proposal
+            .is_none()
+    );
+}
+
+#[test]
+fn plan_number_blocked_warning_narrow_and_scrolled_layouts_map_displayed_rows() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    // Blocked layout keeps five displayed numbers but ignores unavailable choices.
+    app.composer.set_prompt("draft".into());
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(text.contains("❯ 3. Add additional details"), "{text}");
+    plan_number_key(&mut app, &tx, '1');
+    assert!(app.pending_plan_choice.is_none());
+    plan_number_key(&mut app, &tx, '4');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::Copy
+    );
+    assert!(render_to_text(&mut app, 110, 32).contains("❯ 4. Copy plan"));
+    // A narrow layout keeps displayed numbers while shortening the final label.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    app.icon_mode = IconMode::Ascii;
+    let text = render_to_text(&mut app, 37, 32);
+    assert!(text.contains("5. Send to workflow"), "{text}");
+    plan_number_key(&mut app, &tx, '5');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::Destination
+    );
+    assert!(render_to_text(&mut app, 37, 32).contains("> 5. Send to workflow"));
+    // Warning layout only exposes Continue and Cancel as displayed numbers 1 and 2.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    app.codex_session_tab_mut_by_id(app.active_pane_tab_id().unwrap())
+        .unwrap()
+        .proposal
+        .as_mut()
+        .unwrap()
+        .missing = 1;
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(
+        text.contains("1. Continue without affected attachments") && text.contains("❯ 2. Cancel"),
+        "{text}"
+    );
+    plan_number_key(&mut app, &tx, '1');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::ContinueWithoutAttachments
+    );
+    plan_number_key(&mut app, &tx, '9');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::ContinueWithoutAttachments
+    );
+    plan_number_key(&mut app, &tx, '2');
+    let deadline = app.pending_plan_choice.as_ref().unwrap().deadline;
+    app.service_pending_plan_choice(deadline, &tx).unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    // A short viewport scrolls the row list; number keys still select semantic rows.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    let render_short_plan = |app: &mut TuiApp| {
+        let backend = TestBackend::new(80, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| app.render_plan(frame, Rect::new(0, 0, 80, 3)))
+            .unwrap();
+        buffer_to_text(terminal.backend().buffer())
+    };
+    let text = render_short_plan(&mut app);
+    assert!(text.contains("1. Implement"), "{text}");
+    assert!(!text.contains("5. Send"), "{text}");
+    plan_number_key(&mut app, &tx, '5');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::Destination
+    );
+    let scrolled = render_short_plan(&mut app);
+    assert!(scrolled.contains("5. Send"), "{scrolled}");
+    assert!(!scrolled.contains("1. Implement"), "{scrolled}");
+}
+
+#[test]
+fn plan_number_clear_and_ask_implementations_run_in_background_preserving_view() {
+    // Standalone clear implementation replaces the origin tab in the background.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    plan_number_key(&mut app, &tx, '2');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::ImplementClear);
+    app.open_core_tab(MainView::Dashboard);
+    let active = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.focus_pane, focus);
+    let launches = app.captured_chat_launches.as_ref().unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(
+        launches[0].prompt,
+        "Implement the following plan\n\nPlan body"
+    );
+    assert!(
+        app.codex_session_tab_ref_by_id(origin)
+            .unwrap()
+            .detached_by_clear
+    );
+
+    // Ask implementation creates the destination chat without stealing focus.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    let tab = app.codex_session_tab_mut_by_id(origin).unwrap();
+    tab.ask = Some(super::AskKey {
+        task: uuid::Uuid::new_v4(),
+        sequence: 0,
+    });
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(text.contains("1. Implement with Ask context"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &tx,
+        &mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    plan_number_key(&mut app, &tx, '2');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::ImplementClear);
+    app.open_core_tab(MainView::Dashboard);
+    let active = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.focus_pane, focus);
+    let launches = app.captured_chat_launches.as_ref().unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].preset, InteractivePreset::Default);
+    assert_eq!(
+        launches[0].prompt,
+        "Implement the following plan\n\nPlan body"
+    );
+    let destination = app
+        .codex_session_tab_ref_by_id(origin)
+        .unwrap()
+        .proposal
+        .as_ref()
+        .unwrap()
+        .chat
+        .expect("destination chat");
+    let dest_tab = app
+        .tab_by_id(destination.0)
+        .expect("destination tab exists in background");
+    assert!(matches!(
+        &dest_tab.kind,
+        MainTabKind::CodexSession(chat) if chat.session_id == destination.1 && chat.status.is_running()
+    ));
+}
+
+#[test]
+fn plan_number_invalidated_or_retargeted_actions_do_not_force_work() {
+    // Blocking draft prevents a pending implementation.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    plan_number_key(&mut app, &tx, '2');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::ImplementClear);
+    app.composer.set_prompt("blocking draft".into());
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 0);
+    assert_eq!(app.composer.prompt, "blocking draft");
+
+    // A warning introduced before expiry prevents the old action and never renumbers.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, _origin) = open_test_standalone_plan(root);
+    plan_number_key(&mut app, &tx, '5');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::Destination);
+    let proposal = app
+        .codex_session_tab_mut_by_id(app.active_pane_tab_id().unwrap())
+        .unwrap()
+        .proposal
+        .as_mut()
+        .unwrap();
+    proposal.missing = 1;
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert!(app.active_tasks.is_empty());
+    assert_eq!(
+        app.codex_session_tab_ref_by_id(app.active_pane_tab_id().unwrap())
+            .unwrap()
+            .proposal
+            .as_ref()
+            .unwrap()
+            .missing,
+        1,
+        "warning remains without importing"
+    );
+
+    // Closing the origin tab consumes the pending shortcut without panic.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    plan_number_key(&mut app, &tx, '4');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    app.close_tab_by_id(origin);
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert!(app.error_message.is_none());
+}
+
+#[tokio::test]
+async fn plan_number_background_destination_imports_and_opens_without_stealing_view() {
+    let (_tmp, root) = temp_git_root();
+    fs::write(root.join("proposal-test"), "").unwrap();
+    let (mut app, tx, _logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let origin = app.active_pane_tab_id().unwrap();
+    let session_id = app.codex_session_tab_ref_by_id(origin).unwrap().session_id;
+    let paths = codex_session_log_paths(&root).unwrap();
+    let mut launch = codex_launch_options("Plan this");
+    launch.preset = InteractivePreset::Plan;
+    let marker = encode_transcript_event(&launch_prompt_marker(1, &launch).unwrap()).unwrap();
+    let reply = encode_transcript_event(
+        &TranscriptEvent::tool_output(Some(PLAN_STREAM.into()), None, "Plan body")
+            .with_item_id(Some("plan-revision-1".into())),
+    )
+    .unwrap();
+    fs::write(&paths.markdown, marker + &reply).unwrap();
+    let mut record =
+        completed_plan_record(&root, &paths.markdown, InteractiveHarness::Codex, &launch);
+    record.id = session_id;
+    app.interactive_sessions.push(record);
+    let tab = app.codex_session_tab_mut_by_id(origin).unwrap();
+    tab.is_draft = false;
+    tab.turn_generation = 1;
+    tab.proposal = Some(super::shell::PlanProposal::new(1, "Plan body".into()));
+    let entry = app.palette_entries("Review Proposed Plan").remove(0);
+    app.execute_palette_entry(entry, &tx);
+    let _ = render_to_text(&mut app, 110, 32);
+    plan_number_key(&mut app, &tx, '5');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::Destination);
+    app.open_core_tab(MainView::Dashboard);
+    app.selected_task_card = Some(TaskCardSelection::Session(session_id));
+    app.command_palette = Some(CommandPalette {
+        query: String::new(),
+        selected: 0,
+    });
+    let active = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+    let selection = app.selected_task_card;
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.focus_pane, focus);
+    assert_eq!(app.selected_task_card, selection);
+    assert!(app.command_palette.is_some());
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let task_id = app
+        .codex_session_tab_ref_by_id(origin)
+        .unwrap()
+        .proposal
+        .as_ref()
+        .unwrap()
+        .task
+        .expect("plan prepared task destination in background");
+    assert!(
+        app.recent_tasks
+            .iter()
+            .any(|run| run.metadata.id == task_id)
+    );
+
+    // A later background destination opening preserves the current dashboard selection.
+    let _ = render_to_text(&mut app, 110, 32);
+    app.open_core_tab(MainView::Dashboard);
+}
+
+#[test]
+fn plan_number_warning_and_linked_rows_use_displayed_numbers() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    let tab = app.codex_session_tab_mut_by_id(origin).unwrap();
+    tab.ask = Some(super::AskKey {
+        task: uuid::Uuid::new_v4(),
+        sequence: 0,
+    });
+    tab.proposal.as_mut().unwrap().task = Some(uuid::Uuid::new_v4());
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(text.contains("1. Add additional details"), "{text}");
+    assert!(text.contains("2. Copy plan"), "{text}");
+    assert!(text.contains("3. Open task"), "{text}");
+    plan_number_key(&mut app, &tx, '2');
+    assert_eq!(
+        app.pending_plan_choice.as_ref().unwrap().choice,
+        PlanChoice::Copy
+    );
+    let deadline = app.pending_plan_choice.as_ref().unwrap().deadline;
+    app.service_pending_plan_choice(deadline, &tx).unwrap();
+    assert_eq!(app.status_message.as_deref(), Some("Copied plan"));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("Plan body"));
+}
+
+#[test]
+fn plan_number_background_action_treats_opencode_view_as_covering_shell() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    plan_number_key(&mut app, &tx, '3');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::AddDetails);
+    app.focus_pane = FocusPane::Main;
+    app.opencode_view = Some(crate::tui::opencode::View::Loading(uuid::Uuid::new_v4()));
+    assert!(!app.plan_visible());
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert!(app.opencode_view.is_some());
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert!(
+        app.codex_session_tab_ref_by_id(origin)
+            .unwrap()
+            .proposal
+            .as_ref()
+            .unwrap()
+            .dialog
+            .is_none()
+    );
+}
+
+fn open_test_ask_plan_for_background_clear(
+    root: Utf8PathBuf,
+) -> (
+    TuiApp,
+    mpsc::UnboundedSender<TuiMessage>,
+    mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+    u64,
+) {
+    let (mut app, tx, logs, origin) = open_test_standalone_plan(root);
+    app.codex_session_tab_mut_by_id(origin).unwrap().ask = Some(super::AskKey {
+        task: uuid::Uuid::new_v4(),
+        sequence: 0,
+    });
+    (app, tx, logs, origin)
+}
+
+#[test]
+fn plan_number_ask_background_failures_keep_plan_retryable() {
+    // Option validation failure leaves the plan unlinked and both choices available.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_ask_plan_for_background_clear(root.clone());
+    plan_number_key(&mut app, &tx, '2');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::ImplementClear);
+    app.open_core_tab(MainView::Dashboard);
+    let active = app.active_pane_tab_id();
+    let tabs_before = app.tabs.len();
+    let next_tab_id = app.next_tab_id;
+    let tui_path = tui_config_path(&root);
+    fs::create_dir_all(tui_path.parent().unwrap()).unwrap();
+    fs::write(&tui_path, "{").unwrap();
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    fs::remove_file(&tui_path).unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.tabs.len(), tabs_before);
+    assert_eq!(app.next_tab_id, next_tab_id);
+    assert!(app.error_message.is_some());
+    let plan = app
+        .codex_session_tab_ref_by_id(origin)
+        .unwrap()
+        .proposal
+        .as_ref()
+        .unwrap();
+    assert!(plan.chat.is_none());
+    assert_eq!(
+        plan.dialog.as_ref().unwrap().selected,
+        PlanChoice::ImplementClear
+    );
+    assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+
+    // Launch failure after the destination draft was created discards that draft.
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_ask_plan_for_background_clear(root.clone());
+    plan_number_key(&mut app, &tx, '2');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    app.open_core_tab(MainView::Dashboard);
+    let active = app.active_pane_tab_id();
+    let tabs_before = app.tabs.len();
+    let log_dir = forgra_root(&root).join(CODEX_SESSION_LOG_DIR);
+    if log_dir.exists() {
+        fs::remove_dir_all(&log_dir).unwrap();
+    }
+    fs::create_dir_all(log_dir.parent().unwrap()).unwrap();
+    fs::write(&log_dir, b"blocked").unwrap();
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.tabs.len(), tabs_before);
+    assert!(app.error_message.is_some());
+    let plan = app
+        .codex_session_tab_ref_by_id(origin)
+        .unwrap()
+        .proposal
+        .as_ref()
+        .unwrap();
+    assert!(plan.chat.is_none());
+    assert_eq!(
+        plan.dialog.as_ref().unwrap().selected,
+        PlanChoice::ImplementClear
+    );
+    assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn plan_number_background_clear_failure_preserves_origin_and_composer() {
+    for keep_origin_loaded in [false, true] {
+        let (_tmp, root) = temp_git_root();
+        let (mut app, tx, _logs, origin) = open_test_standalone_plan(root.clone());
+        let session_id = app.codex_session_tab_ref_by_id(origin).unwrap().session_id;
+        let tabs_before = app.tabs.len();
+        let prompt_before = app.chat_input(session_id).unwrap().prompt.clone();
+        let preset_before = app.chat_input(session_id).unwrap().interactive_preset;
+        plan_number_key(&mut app, &tx, '2');
+        let pending = app.pending_plan_choice.clone().unwrap();
+        assert_eq!(pending.choice, PlanChoice::ImplementClear);
+        let active_before;
+        if keep_origin_loaded {
+            app.opencode_view = Some(crate::tui::opencode::View::Loading(uuid::Uuid::new_v4()));
+            active_before = app.active_pane_tab_id();
+        } else {
+            app.open_core_tab(MainView::Dashboard);
+            active_before = app.active_pane_tab_id();
+        }
+        let log_dir = forgra_root(&root).join(CODEX_SESSION_LOG_DIR);
+        if log_dir.exists() {
+            fs::remove_dir_all(&log_dir).unwrap();
+        }
+        fs::create_dir_all(log_dir.parent().unwrap()).unwrap();
+        fs::write(&log_dir, b"blocked").unwrap();
+        app.service_pending_plan_choice(pending.deadline, &tx)
+            .unwrap();
+        assert!(app.pending_plan_choice.is_none());
+        assert_eq!(app.active_pane_tab_id(), active_before);
+        assert!(app.pane_tree.pane_for_tab(origin).is_some());
+        assert_eq!(app.tabs.len(), tabs_before);
+        assert!(app.error_message.is_some());
+        let origin_tab = app.codex_session_tab_ref_by_id(origin).unwrap();
+        assert_eq!(origin_tab.session_id, session_id);
+        assert!(!origin_tab.detached_by_clear);
+        assert!(origin_tab.proposal.is_some());
+        assert_eq!(app.chat_input(session_id).unwrap().prompt, prompt_before);
+        assert_eq!(
+            app.chat_input(session_id).unwrap().interactive_preset,
+            preset_before
+        );
+        assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+        if keep_origin_loaded {
+            assert!(app.opencode_view.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_number_background_destination_import_preserves_selection_and_dialog() {
+    let (_tmp, root) = temp_git_root();
+    fs::write(root.join("proposal-test"), "").unwrap();
+    let (mut app, tx, _logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let origin = app.active_pane_tab_id().unwrap();
+    let session_id = app.codex_session_tab_ref_by_id(origin).unwrap().session_id;
+    let paths = codex_session_log_paths(&root).unwrap();
+    let mut launch = codex_launch_options("Plan this");
+    launch.preset = InteractivePreset::Plan;
+    let marker = encode_transcript_event(&launch_prompt_marker(1, &launch).unwrap()).unwrap();
+    let reply = encode_transcript_event(
+        &TranscriptEvent::tool_output(Some(PLAN_STREAM.into()), None, "Plan body")
+            .with_item_id(Some("plan-revision-1".into())),
+    )
+    .unwrap();
+    fs::write(&paths.markdown, marker + &reply).unwrap();
+    let mut record =
+        completed_plan_record(&root, &paths.markdown, InteractiveHarness::Codex, &launch);
+    record.id = session_id;
+    app.interactive_sessions.push(record);
+    let tab = app.codex_session_tab_mut_by_id(origin).unwrap();
+    tab.is_draft = false;
+    tab.turn_generation = 1;
+    tab.proposal = Some(super::shell::PlanProposal::new(1, "Plan body".into()));
+    let entry = app.palette_entries("Review Proposed Plan").remove(0);
+    app.execute_palette_entry(entry, &tx);
+    let _ = render_to_text(&mut app, 110, 32);
+    plan_number_key(&mut app, &tx, '5');
+    let pending = app.pending_plan_choice.clone().unwrap();
+    assert_eq!(pending.choice, PlanChoice::Destination);
+
+    let mut blocked = queued_recent_task(&root, "blocked-quick", OffsetDateTime::UNIX_EPOCH);
+    let blocked_id = blocked.metadata.id;
+    let blocked_store = ArtifactStore::open(&root, blocked_id).unwrap();
+    blocked_store
+        .set_task_status(&mut blocked.metadata, TaskStatus::Blocked)
+        .unwrap();
+    let blocked_key = insert_scheduler_task(
+        &mut app,
+        &blocked,
+        super::scheduler::ActiveTaskPhase::Queued,
+    );
+    let risk = queued_recent_task(
+        &root,
+        "limit-quick",
+        OffsetDateTime::UNIX_EPOCH - time::Duration::seconds(1),
+    );
+    let risk_key =
+        insert_scheduler_task(&mut app, &risk, super::scheduler::ActiveTaskPhase::Queued);
+    app.active_tasks
+        .get_mut(&risk_key)
+        .unwrap()
+        .pending_limit_risk_confirmation = Some("risk".into());
+
+    app.open_core_tab(MainView::Dashboard);
+    app.selected_task_card = Some(TaskCardSelection::Active(blocked_key));
+    app.command_palette = Some(CommandPalette {
+        query: String::new(),
+        selected: 0,
+    });
+    let active = app.active_pane_tab_id();
+    let focus = app.focus_pane;
+    app.service_pending_plan_choice(pending.deadline, &tx)
+        .unwrap();
+    assert!(app.pending_plan_choice.is_none());
+    assert_eq!(app.active_pane_tab_id(), active);
+    assert_eq!(app.focus_pane, focus);
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Active(blocked_key))
+    );
+    assert!(app.confirmation.is_none());
+    assert!(app.command_palette.is_some());
+    assert!(app.active_task_key_for_task_id(blocked_id).is_none());
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let task_id = app
+        .codex_session_tab_ref_by_id(origin)
+        .unwrap()
+        .proposal
+        .as_ref()
+        .unwrap()
+        .task
+        .expect("plan prepared task destination in background");
+    assert!(
+        app.recent_tasks
+            .iter()
+            .any(|run| run.metadata.id == task_id)
+    );
+}

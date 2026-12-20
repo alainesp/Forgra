@@ -313,6 +313,7 @@ impl TuiApp {
             ));
             false
         } else {
+            self.pending_plan_choice = None;
             true
         }
     }

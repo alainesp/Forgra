@@ -3618,6 +3618,7 @@ async fn run_codex_session_turn(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) -> Result<CodexSessionEvent> {
+    verify_review(&launch.cwd, launch.harness, &launch.options)?;
     if let Some(target) = &launch.options.review
         && !target.prepare(&launch.cwd, &mut launch.options.prompt)?
     {
@@ -3698,6 +3699,7 @@ async fn run_codex_session_turn(
         },
         options.preset == InteractivePreset::Default && ask.is_none() && options.review.is_none(),
     );
+    review_restriction(&cwd, InteractiveHarness::Codex, &options, &mut approval)?;
     approval.apply(&mut options.harness_options);
     let resumed = if let Some(thread_id) = thread_id {
         const RESUME_FAILURE: &str =
@@ -3793,7 +3795,7 @@ async fn run_codex_session_turn(
         (id, thread)
     };
     approval.apply(&mut options.harness_options);
-    if approval.requested == ApprovalPolicy::ProviderAuto {
+    if approval.reason.is_some() || approval.requested == ApprovalPolicy::ProviderAuto {
         let event = crate::artifacts::TranscriptEvent::tool_output(
             Some("approval".into()),
             Some("codex".into()),
@@ -3833,6 +3835,7 @@ async fn run_codex_session_turn(
         let _ = log_writer.flush();
         return Ok(CodexSessionEvent::Stopped);
     }
+    verify_review(&cwd, InteractiveHarness::Codex, &options)?;
     // Once turn/start is sent the provider may already be processing it.
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
     if ask.is_some() {
@@ -4959,11 +4962,19 @@ pub(super) async fn resolve_codex_session_approval(
         output_buffer,
         app_tx,
     } = context;
-    if options.preset == InteractivePreset::Review {
-        return Ok(false);
-    }
-    let policy = options.harness_options.codex_approval_policy();
+    let review = options.preset == InteractivePreset::Review;
+    let elicitation = review && method == "mcpServer/elicitation/request";
+    let policy = if elicitation {
+        ApprovalPolicy::AskUser
+    } else {
+        options.harness_options.codex_approval_policy()
+    };
     let decision = codex_approval_decision(policy, method, params, base_dir);
+    if review && !elicitation && policy != ApprovalPolicy::FullAccess {
+        return Ok(policy == ApprovalPolicy::Auto
+            && method == "item/commandExecution/requestApproval"
+            && decision.approved() == Some(true));
+    }
     if policy != ApprovalPolicy::AskUser {
         let chunk = format!(
             "\nCodex approval {}: {}\n",
@@ -5232,9 +5243,11 @@ fn codex_session_sandbox_label(options: &InteractiveLaunchOptions) -> &'static s
 
 fn codex_session_sandbox_mode(options: &InteractiveLaunchOptions) -> CodexSandboxMode {
     let default = match options.preset {
-        InteractivePreset::Review => return CodexSandboxMode::ReadOnly,
+        InteractivePreset::Review if !options.harness_options.full_access_requested() => {
+            return CodexSandboxMode::ReadOnly;
+        }
+        InteractivePreset::Review | InteractivePreset::Default => CodexSandboxMode::WorkspaceWrite,
         InteractivePreset::Plan => CodexSandboxMode::ReadOnly,
-        InteractivePreset::Default => CodexSandboxMode::WorkspaceWrite,
     };
     options.harness_options.effective_codex_sandbox(default)
 }

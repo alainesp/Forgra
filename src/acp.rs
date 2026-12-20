@@ -494,6 +494,9 @@ pub(crate) trait Host {
     fn resources(&self) -> Result<Vec<Value>> {
         Ok(Vec::new())
     }
+    fn verified_full_review(&self) -> Result<bool> {
+        Ok(false)
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         None
     }
@@ -775,8 +778,12 @@ pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'s
 impl Connection {
     fn spawn(turn: &Turn<'_>, host: &impl Host) -> Result<Self> {
         let provider = host.provider();
-        let spec = provider::launch_spec(provider, turn, host.trust_root().as_deref())?;
-        if provider == Provider::OpenCode && !turn.read_only && turn.options.full_access_requested()
+        let review = host.verified_full_review()?;
+        let spec = provider::launch_spec(provider, turn, host.trust_root().as_deref(), review)?;
+        if provider == Provider::OpenCode
+            && !review
+            && !turn.read_only
+            && turn.options.full_access_requested()
         {
             ensure!(
                 crate::opencode_trust::agent_trust(
@@ -1663,7 +1670,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 "Warning: OpenCode uses its configured primary agent and local permissions. Locally allowed actions can bypass Forgra approval dialogs.".to_owned(),
             ))?;
         }
-        if approval.requested == ApprovalPolicy::ProviderAuto {
+        if approval.requested == ApprovalPolicy::ProviderAuto || approval.reason.is_some() {
             host.event(TranscriptEvent::tool_output(
                 Some("approval".into()),
                 Some(provider.command_name().into()),
@@ -2258,6 +2265,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     Some((id, blocks)) => (Some(id), blocks),
                     None => (None, prompt_blocks(&input, &[])?),
                 };
+                host.verified_full_review()?;
                 check_ask_consent(&turn, host)?;
                 invalidate_balance(&turn, host, &mut session)?;
                 if let Some(id) = submission {

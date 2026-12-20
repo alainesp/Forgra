@@ -1030,11 +1030,39 @@ fn action_input<'a>(
 }
 
 // Use the provider's action inputs. Display titles and summaries do not authorize an action.
+fn extra_command_permissions(tool: &Value) -> bool {
+    let raw = &tool["rawInput"];
+    [
+        "additionalPermissions",
+        "networkApprovalContext",
+        "permissions",
+    ]
+    .iter()
+    .any(|key| !raw[key].is_null() || !tool[key].is_null())
+        || [
+            "cmd",
+            "commandLine",
+            "command_line",
+            "exec",
+            "program",
+            "args",
+        ]
+        .iter()
+        .any(|key| raw.get(key).is_some())
+}
+
 fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
     let raw = &tool["rawInput"];
     let same_path = |a: &str, b: &str| same_path_in_cwd(cwd, a, b);
     match tool["kind"].as_str() {
         Some("execute") => {
+            if extra_command_permissions(tool)
+                || raw
+                    .get("workdir")
+                    .is_some_and(|dir| !dir.as_str().is_some_and(|s| same_path(s, ".")))
+            {
+                return None;
+            }
             let command = action_input(raw, &["CommandLine", "command"], |a, b| a == b)?;
             let dir = if raw.get("Cwd").is_some() || raw.get("cwd").is_some() {
                 action_input(raw, &["Cwd", "cwd"], same_path)?

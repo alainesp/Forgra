@@ -100,6 +100,7 @@ pub(crate) fn launch_spec(
     provider: Provider,
     turn: &Turn<'_>,
     trust_root: Option<&Utf8Path>,
+    verified_full_review: bool,
 ) -> Result<LaunchSpec> {
     let mut env = Vec::new();
     let args = match provider {
@@ -127,7 +128,9 @@ pub(crate) fn launch_spec(
                     "OpenCode writable execution requires repository trust. Run `forgra trust opencode` in the target repository to include project configuration and plugins"
                 );
                 ensure!(
-                    !turn.options.full_access_requested() || trust.full_access,
+                    !turn.options.full_access_requested()
+                        || trust.full_access
+                        || verified_full_review,
                     "OpenCode Full Access requires separate explicit trust. Run `forgra trust opencode` in the target repository to acknowledge Full Access"
                 );
             }
@@ -290,7 +293,7 @@ pub(crate) async fn validate_opencode_read_only(
     turn: &Turn<'_>,
     trust_root: Option<&Utf8Path>,
 ) -> Result<()> {
-    let spec = launch_spec(Provider::OpenCode, turn, trust_root)?;
+    let spec = launch_spec(Provider::OpenCode, turn, trust_root, false)?;
     let mut command =
         crate::commands::background_harness_command(HarnessKind::OpenCode, &spec.executable);
     command

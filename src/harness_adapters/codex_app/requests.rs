@@ -186,7 +186,15 @@ async fn resolve_codex_approval(
         .options
         .approval_policy
         .unwrap_or(ApprovalPolicy::AskUser);
-    let decision = codex_approval_decision(policy, method, params, codex_workspace_root(request));
+    let workspace = codex_workspace_root(request);
+    let decision = if policy == ApprovalPolicy::Auto
+        && method == "item/commandExecution/requestApproval"
+        && request.cwd != workspace
+    {
+        codex_approval::mapped_command_decision(params, workspace, &request.cwd)
+    } else {
+        codex_approval_decision(policy, method, params, workspace)
+    };
     if policy != ApprovalPolicy::AskUser {
         append_stderr(
             request,
@@ -306,10 +314,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[tokio::test]
-    async fn why_denies_contained_writes_without_changing_ordinary_auto() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut request = HarnessRequest {
+    fn auto_request(cwd: Utf8PathBuf) -> HarnessRequest {
+        HarnessRequest {
             harness: HarnessKind::Codex,
             harness_role: Some(HarnessRole::WorkflowAsk),
             step_id: "ask".into(),
@@ -317,7 +323,7 @@ mod tests {
             skill_source: None,
             prompt: String::new(),
             image_attachments: vec![],
-            cwd: Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap(),
+            cwd,
             output_schema: Value::Null,
             output_format: StepArtifactFormat::Markdown,
             timeout: Duration::ZERO,
@@ -329,7 +335,14 @@ mod tests {
                 ..Default::default()
             },
             execution: HarnessExecution::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn why_denies_contained_writes_without_changing_ordinary_auto() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let mut request = auto_request(root);
         for (method, params) in [
             (
                 "item/fileChange/requestApproval",
@@ -351,6 +364,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mapped_command_checks_cwd_and_operands() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let cwd = root.join("package");
+        std::fs::create_dir(&cwd).unwrap();
+        let check = |dir: &Utf8Path, command: &str| {
+            codex_approval::mapped_command_decision(
+                &json!({"cwd":dir,"command":command}),
+                &root,
+                &cwd,
+            )
+            .approved()
+        };
+        let mut request = auto_request(cwd.clone());
+        request.execution.workspace.workspace_writable_root = Some(root.clone());
+        let approved = resolve_codex_approval(
+            &request,
+            &mut BoundedTextTail::default(),
+            "item/commandExecution/requestApproval",
+            &json!({"cwd":cwd,"command":"git diff --stat"}),
+        )
+        .await
+        .unwrap();
+        assert!(approved);
+        assert_eq!(check(&root, "git diff --stat"), Some(true));
+        assert_eq!(check(&root.join("other"), "git diff --stat"), None);
+        assert_ne!(check(&cwd, "git diff -- .env"), Some(true));
     }
 
     #[test]

@@ -26,6 +26,7 @@ fn wires() -> (Wire, Wire) {
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
+        review_revoked: Default::default(),
         provider_defaults: false,
         live: None,
         idle_timeout: None,
@@ -72,6 +73,7 @@ fn test_turn<'a>(
 type ReplySender = oneshot::Sender<Value>;
 type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
+    review_revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     provider_defaults: bool,
     continuation: Option<String>,
     progress: crate::agent_progress::Progress,
@@ -88,6 +90,16 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    fn verified_full_review(&self) -> Result<bool> {
+        ensure!(
+            !self
+                .review_revoked
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "Review authorization revoked"
+        );
+        Ok(false)
+    }
+
     fn provider_defaults(&self) -> bool {
         self.provider_defaults
     }
@@ -311,6 +323,40 @@ async fn agent_progress_resets_on_primary_continuation() {
     assert_eq!(result.unwrap().usage.tokens_read, 10);
     assert_eq!(host.live_tools.len(), 1);
     assert_eq!(host.progress, Default::default());
+}
+
+#[tokio::test]
+async fn revoked_review_blocks_steering_before_dispatch() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let revoked = host.review_revoked.clone();
+    let deliveries = DeliveryLog::default();
+    host.deliveries = Some(deliveries.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let turn = Turn {
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
+        revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        steer.send("correction".into()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let error = result.err().unwrap();
+    assert!(error.to_string().contains("Review authorization revoked"));
+    assert!(deliveries.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -3061,6 +3107,15 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
         "git diff --cached",
         "git diff HEAD",
         "git diff --stat -- .",
+        "git status --porcelain=v1 --untracked-files=all",
+        "git status --ignored=no --untracked-files=all",
+        "git status --porcelain=v2 -uno -b",
+        "git diff --stat",
+        "git diff --cached --stat",
+        "git diff --staged --name-only",
+        "git diff --name-status",
+        "git diff --check",
+        "git ls-files",
         "git status --short",
         "pwd",
     ] {
@@ -3097,6 +3152,7 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
     for raw in [
         json!({"command":"git diff --output=patch"}),
         json!({"command":"git diff && git add ."}),
+        json!({"command":"git remote -v"}),
         json!({"command":"./git status"}),
         json!({"command":"cargo check"}),
     ] {
@@ -3352,10 +3408,42 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
             );
         }
     }
+    let choices = [once.clone(), reject.clone()];
+    for command in [
+        "git status --porcelain=v1 --untracked-files=all",
+        "git status --ignored=no --untracked-files=all",
+        "git diff --stat",
+        "git diff --cached --stat",
+        "git diff --check",
+        "git ls-files",
+        "git remote -v",
+    ] {
+        let tool = json!({"kind":"execute","rawInput":{"CommandLine":command}});
+        let expected = if command == "git remote -v" {
+            None
+        } else {
+            selected("one")
+        };
+        assert_eq!(
+            reply(ApprovalPolicy::Auto, true, &tool, &choices),
+            expected,
+            "{command}"
+        );
+        assert_eq!(
+            reply(ApprovalPolicy::FullAccess, false, &tool, &choices),
+            selected("one")
+        );
+    }
     let conflicting_edit =
         json!({"kind":"edit","rawInput":{"Path":"README.md","TargetFile":"other.md"}});
     for action in [
         &conflicting_edit,
+        &json!({"kind":"execute","rawInput":{"command":"./git ls-files"}}),
+        &json!({"kind":"execute","rawInput":{"command":"./git diff --stat"}}),
+        &json!({"kind":"execute","title":"git diff --stat"}),
+        &json!({"kind":"execute","rawInput":{"command":"git ls-files","additionalPermissions":{"network":true}}}),
+        &json!({"kind":"execute","rawInput":{"command":"git diff --check","workdir":".."}}),
+        &json!({"kind":"execute","rawInput":{"command":"git diff --stat && git add ."}}),
         &json!({"kind":"edit","rawInput":{"AbsolutePath":"README.md","path":"other.md"}}),
         &json!({"kind":"execute","rawInput":{"CommandLine":"git status","command":"cargo check"}}),
         &json!({"kind":"execute","rawInput":{"command":"git status","Cwd":".","cwd":"other"}}),

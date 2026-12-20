@@ -1,5 +1,211 @@
 use super::*;
 
+use crate::harness_config::{load_validated_forgra_config, profile_name_for_role_or_default};
+use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
+
+const ROLE: HarnessRole = HarnessRole::ReviewHigh;
+
+pub(super) fn requested_review_policy(
+    config: &crate::harness_config::ForgraConfig,
+) -> ApprovalPolicy {
+    profile_for_role_or_default(config, ROLE)
+        .approval_policy
+        .unwrap_or(ApprovalPolicy::AskUser)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewGrants {
+    version: u8,
+    fingerprints: std::collections::BTreeSet<String>,
+}
+
+fn grants(path: &Utf8Path) -> Result<ReviewGrants> {
+    let Some(value) = read_trust_json(path)? else {
+        return Ok(ReviewGrants {
+            version: 1,
+            fingerprints: Default::default(),
+        });
+    };
+    let record: ReviewGrants = serde_json::from_value(value)?;
+    anyhow::ensure!(record.version == 1, "Unsupported Review trust record");
+    Ok(record)
+}
+
+fn review_path(root: &Utf8Path) -> Result<Utf8PathBuf> {
+    Ok(trust_path(root, HarnessKind::Codex)?.with_file_name("forgra-review-trust.json"))
+}
+
+pub(super) fn revoke_review(root: &Utf8Path) -> Result<()> {
+    let Some(repo) = crate::git::GitRepo::discover(root)? else {
+        return Ok(());
+    };
+    let path = review_path(&repo.root)?;
+    let _lock = lock_trust(&path, "Review")?;
+    // Revocation clears all grants, even when the previous record is unreadable.
+    if path.try_exists()? {
+        crate::artifacts::write_json(
+            &path,
+            &ReviewGrants {
+                version: 1,
+                fingerprints: Default::default(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+pub(super) struct ReviewScope {
+    pub root: Utf8PathBuf,
+    pub harness: InteractiveHarness,
+    pub agent: Option<String>,
+    pub profile: String,
+    fingerprint: String,
+    path: Utf8PathBuf,
+}
+
+impl ReviewScope {
+    pub fn load(
+        cwd: &Utf8Path,
+        harness: InteractiveHarness,
+        agent: Option<String>,
+    ) -> Result<Self> {
+        let repo = crate::git::GitRepo::require(cwd)?;
+        let config = load_validated_forgra_config(&repo.root)?;
+        anyhow::ensure!(
+            requested_review_policy(&config) == ApprovalPolicy::FullAccess,
+            "Review High approval changed"
+        );
+        let profile = profile_name_for_role_or_default(&config, ROLE);
+        let roles: Vec<_> = config
+            .roles
+            .iter()
+            .filter(|(_, name)| **name == profile)
+            .collect();
+        let identity = serde_json::json!({
+            "repository": repo.common_dir()?,
+            "review_high": profile,
+            "roles": roles,
+            "settings": profile_for_role_or_default(&config, ROLE),
+            "selected": harness.harness_kind(),
+            "agent": agent,
+        });
+        Ok(Self {
+            path: review_path(&repo.root)?,
+            root: repo.root,
+            harness,
+            agent,
+            profile,
+            fingerprint: sha256_hex(identity.to_string().as_bytes()),
+        })
+    }
+
+    pub fn trusted(&self) -> Result<bool> {
+        let config = load_validated_forgra_config(&self.root)?;
+        anyhow::ensure!(
+            requested_review_policy(&config) == ApprovalPolicy::FullAccess,
+            "Review High approval changed"
+        );
+        let configured = profile_for_role_or_default(&config, ROLE)
+            .harness
+            .real_kind();
+        if self.harness == InteractiveHarness::OpenCode {
+            if !crate::opencode_trust::repo_is_trusted(&self.root) {
+                return Ok(false);
+            }
+            if crate::opencode_trust::agent_trust(&self.root, ROLE, self.agent.as_deref(), false)? {
+                return Ok(true);
+            }
+        } else if configured == HarnessKind::Codex
+            && config.roles.get(&ROLE) == Some(&self.profile)
+            && !evaluate_codex_trust(&self.root, &config)?.affects_role(ROLE)
+        {
+            return Ok(true);
+        }
+        Ok(grants(&self.path)?.fingerprints.contains(&self.fingerprint))
+    }
+
+    pub fn grant(&self, cwd: &Utf8Path) -> Result<()> {
+        let _lock = lock_trust(&self.path, "Review")?;
+        anyhow::ensure!(
+            Self::load(cwd, self.harness, self.agent.clone())? == *self,
+            "Review settings or repository changed. Retry the review."
+        );
+        let mut record = grants(&self.path)?;
+        if self.harness == InteractiveHarness::OpenCode {
+            crate::opencode_trust::trust_opencode_repository_only(&self.root)?;
+        }
+        record.fingerprints.insert(self.fingerprint.clone());
+        crate::artifacts::write_json(&self.path, &record)
+    }
+}
+
+pub(super) fn verify_review(
+    cwd: &Utf8Path,
+    harness: InteractiveHarness,
+    options: &InteractiveLaunchOptions,
+) -> Result<bool> {
+    if options.preset != InteractivePreset::Review
+        || !options.harness_options.full_access_requested()
+    {
+        return Ok(false);
+    }
+    if harness == InteractiveHarness::Antigravity {
+        anyhow::ensure!(
+            requested_review_policy(&load_validated_forgra_config(
+                crate::git::GitRepo::discover(cwd)?
+                    .as_ref()
+                    .map_or(cwd, |repo| &repo.root),
+            )?) == ApprovalPolicy::FullAccess,
+            "Review High approval changed"
+        );
+    } else {
+        let scope =
+            ReviewScope::load(cwd, harness, options.harness_options.opencode_agent.clone())?;
+        anyhow::ensure!(
+            scope.trusted()?,
+            "Review Full Access authorization changed. Retry the review."
+        );
+    }
+    Ok(true)
+}
+
+pub(super) fn review_restriction(
+    cwd: &Utf8Path,
+    harness: InteractiveHarness,
+    options: &InteractiveLaunchOptions,
+    approval: &mut crate::harness_adapters::approval::Resolution,
+) -> Result<()> {
+    if options.preset == InteractivePreset::Review
+        && harness != InteractiveHarness::Antigravity
+        && crate::git::GitRepo::discover(cwd)?.is_none()
+    {
+        anyhow::ensure!(
+            approval.effective == ApprovalPolicy::Auto
+                && approval.sandbox == CodexSandboxMode::ReadOnly,
+            "Review repository changed"
+        );
+        approval.requested = requested_review_policy(&load_validated_forgra_config(cwd)?);
+        approval.reason =
+            Some("Outside Git, Review is restricted to read-only Auto (Conservative)".into());
+    }
+    Ok(())
+}
+
+impl TuiApp {
+    pub(super) fn review_cwd(&self) -> Result<Utf8PathBuf> {
+        match self.focused_chat() {
+            Some(chat) => Ok(chat.cwd.clone()),
+            None => codex_session_launch_dir(&self.target_input, &self.base_dir),
+        }
+    }
+
+    pub(super) fn review_policy(&self) -> ApprovalPolicy {
+        requested_review_policy(&self.forgra_config)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ReviewTarget {
@@ -399,6 +605,7 @@ impl TuiApp {
         self.review_key(KeyEvent::new(code, KeyModifiers::NONE), tx)
     }
     pub(super) fn render_review(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let policy = self.review_policy();
         let Some(p) = &mut self.review_picker else {
             return;
         };
@@ -407,12 +614,16 @@ impl TuiApp {
         frame.render_widget(Clear, outer);
         frame.render_widget(
             panel_block(
-                match p.page {
-                    Page::Main => "Review",
-                    Page::Branch => "Base branch",
-                    Page::Recovered => "Recovered review",
-                    Page::Commit => "Commit",
-                },
+                format!(
+                    "{} · Review High · {}",
+                    match p.page {
+                        Page::Main => "Review",
+                        Page::Branch => "Base branch",
+                        Page::Recovered => "Recovered review",
+                        Page::Commit => "Commit",
+                    },
+                    policy.display_label()
+                ),
                 self.palette,
             ),
             outer,

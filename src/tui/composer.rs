@@ -1832,32 +1832,10 @@ impl TuiApp {
                 }
                 if let Some(chat) = self.focused_chat()
                     && chat.ask.is_none()
+                    && let Some((label, style)) = self.interactive_chat_header_access(chat)
                 {
-                    let policy = if chat.status.is_running() {
-                        self.interactive_sessions
-                            .iter()
-                            .find(|r| r.id == chat.session_id)
-                            .and_then(|r| {
-                                r.turns
-                                    .iter()
-                                    .find(|t| Some(t.index) == chat.active_turn_index)
-                            })
-                            .and_then(|t| t.approval.as_ref())
-                            .map(|a| a.effective)
-                    } else {
-                        self.composer.chat_approval.filter(|_| {
-                            self.composer.interactive_preset == InteractivePreset::Default
-                        })
-                    };
-                    if let Some(policy) = policy {
-                        self.push_composer_header_separator(&mut spans, &mut x);
-                        push_styled(
-                            &mut spans,
-                            &mut x,
-                            policy.display_label(),
-                            self.palette.muted_style(),
-                        );
-                    }
+                    self.push_composer_header_separator(&mut spans, &mut x);
+                    push_styled(&mut spans, &mut x, label, style);
                 }
             }
         }
@@ -2057,7 +2035,12 @@ impl TuiApp {
                 );
             }
             if let Some((label, style)) = access {
-                push_field(InteractiveHeaderFieldKind::Access, None, label, style);
+                push_field(
+                    InteractiveHeaderFieldKind::Access,
+                    None,
+                    label.to_owned(),
+                    style,
+                );
             }
             let plan_ready = self.plan_ready();
             let plan_hit = plan_ready
@@ -2296,29 +2279,36 @@ impl TuiApp {
             .is_some_and(|approval| approval.effective == ApprovalPolicy::FullAccess)
     }
 
-    fn interactive_chat_header_access(&self, chat: &CodexSessionTab) -> Option<(String, Style)> {
+    fn interactive_chat_header_access(
+        &self,
+        chat: &CodexSessionTab,
+    ) -> Option<(&'static str, Style)> {
         let palette = self.palette;
         if chat.ask.is_some() {
             if chat.harness == InteractiveHarness::OpenCode
                 && self.interactive_chat_ask_full_access_active(chat)
             {
                 return Some((
-                    ApprovalPolicy::FullAccess.display_label().to_owned(),
+                    ApprovalPolicy::FullAccess.display_label(),
                     palette.muted_style(),
                 ));
             }
-            return Some(("Read-Only".to_owned(), Style::default().fg(palette.skipped)));
+            return Some(("Read-Only", Style::default().fg(palette.skipped)));
         }
         let policy = if chat.status.is_running() {
             self.interactive_chat_active_turn(chat)
                 .and_then(|turn| turn.approval.as_ref())
                 .map(|approval| approval.effective)
+        } else if slash_command_line(&self.composer.prompt)
+            .is_some_and(|line| split_slash_command_line(line).0 == "/review")
+        {
+            Some(self.review_policy())
         } else {
             self.composer
                 .chat_approval
                 .filter(|_| self.composer.interactive_preset == InteractivePreset::Default)
         }?;
-        Some((policy.display_label().to_owned(), palette.muted_style()))
+        Some((policy.display_label(), palette.muted_style()))
     }
 
     fn composer_dialog_notice_spans(&self) -> Option<Vec<Span<'static>>> {
@@ -4767,7 +4757,7 @@ impl TuiApp {
                     matches.push(SlashCommandMetadata {
                         name,
                         description: if preset == InteractivePreset::Review {
-                            "Start a read-only review in a fresh chat".into()
+                            "Start a fresh review with Review High permissions".into()
                         } else {
                             format!("Switch to {} mode", preset.label())
                         },
@@ -8437,8 +8427,7 @@ impl TuiApp {
                     .unwrap_or_else(|| saved.prompt.clone()),
             );
             if saved.preset == InteractivePreset::Review {
-                self.apply_review_preset(harness, &mut options);
-                options.review = saved.review.clone();
+                options.review = Some(saved.review.clone().unwrap_or(ReviewTarget::Custom));
             }
             options.prompt = saved.prompt.clone();
             recovery.text_files = match opencode::recover(&saved.text_files, &self.state_dir) {
@@ -8490,6 +8479,9 @@ impl TuiApp {
                 });
             }
             recovery.images = images;
+            if options.review.is_some() && !self.prepare_review(harness, &mut options, &intent) {
+                return Ok(());
+            }
         } else {
             if !self.validate_composer_image_input(
                 harness.harness_kind(),
@@ -8568,20 +8560,61 @@ impl TuiApp {
         self.submit_interactive_launch(Some(skill), prompt, app_tx, SubmissionIntent::Queue)
     }
 
-    fn apply_review_preset(
-        &self,
+    fn prepare_review(
+        &mut self,
         harness: InteractiveHarness,
         options: &mut InteractiveLaunchOptions,
-    ) {
+        intent: &SubmissionIntent,
+    ) -> bool {
+        match self.apply_review_preset(harness, options) {
+            Ok(None) => return true,
+            Ok(Some(scope)) => {
+                self.opencode_view = Some(opencode::View::review(
+                    scope,
+                    options.skill.clone(),
+                    &options.prompt,
+                    intent.clone(),
+                ));
+            }
+            Err(error) => self.error_message = Some(format!("Cannot prepare review. {error:#}")),
+        }
+        false
+    }
+
+    fn apply_review_preset(
+        &mut self,
+        harness: InteractiveHarness,
+        options: &mut InteractiveLaunchOptions,
+    ) -> Result<Option<ReviewScope>> {
         options.preset = InteractivePreset::Review;
         if harness == InteractiveHarness::Codex {
             options.harness_options.effort = self
                 .effective_composer_target_config(harness, options.preset)
                 .effort;
         }
-        options
-            .harness_options
-            .force_codex_read_only_without_full_access();
+        let cwd = self.review_cwd()?;
+        let repo = crate::git::GitRepo::discover(&cwd)?;
+        let config = crate::harness_config::load_validated_forgra_config(
+            repo.as_ref().map_or(&cwd, |r| &r.root),
+        )?;
+        let policy = requested_review_policy(&config);
+        let settings = &mut options.harness_options;
+        settings.approval_policy = Some(policy);
+        settings.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
+        if harness != InteractiveHarness::Antigravity && repo.is_none() {
+            settings.approval_policy = Some(ApprovalPolicy::Auto);
+            self.status_message =
+                Some("Outside Git, Review is read-only with Auto (Conservative)".into());
+        } else if policy == ApprovalPolicy::FullAccess {
+            settings.codex_sandbox = None;
+            if harness != InteractiveHarness::Antigravity {
+                let scope = ReviewScope::load(&cwd, harness, settings.opencode_agent.clone())?;
+                if !scope.trusted()? {
+                    return Ok(Some(scope));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn submit_interactive_launch(
@@ -8670,8 +8703,17 @@ impl TuiApp {
                 Ok(None) => {}
             }
         }
+        let active_review = self
+            .focused_chat()
+            .and_then(|t| t.active_options.as_ref())
+            .filter(|o| {
+                o.preset == InteractivePreset::Review
+                    && intent == SubmissionIntent::Automatic
+                    && !prompt.trim_start().starts_with('/')
+            });
         if selected_harness == InteractiveHarness::OpenCode
             && preset == InteractivePreset::Default
+            && active_review.is_none()
             && !matches!(intent, SubmissionIntent::Review(_))
             && harness_options.full_access_requested()
             && self.focused_ask().is_none()
@@ -8724,18 +8766,14 @@ impl TuiApp {
             image_attachments: Vec::new(),
         };
         if let SubmissionIntent::Review(target) = &intent {
-            self.apply_review_preset(selected_harness, &mut options);
+            if !self.prepare_review(selected_harness, &mut options, &intent) {
+                return Ok(());
+            }
             if *target != ReviewTarget::Custom {
                 options.display_prompt = Some(target.description());
             }
             options.review = Some(target.clone());
-        } else if intent == SubmissionIntent::Automatic
-            && let Some(active) = self
-                .focused_chat()
-                .and_then(|t| t.active_options.as_ref())
-                .filter(|o| o.preset == InteractivePreset::Review)
-            && !options.prompt.trim_start().starts_with('/')
-        {
+        } else if let Some(active) = active_review {
             options.preset = active.preset;
             options.harness_options = active.harness_options.clone();
         }
@@ -8760,7 +8798,9 @@ impl TuiApp {
             let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
             let images = std::mem::take(&mut self.composer.image_attachments);
             let files = std::mem::take(&mut self.composer.text_files);
+            let reply_approval = self.composer.chat_approval;
             self.clear_chat_in_place();
+            self.composer.chat_approval = reply_approval;
             self.composer.text_files = files;
             self.composer.set_prompt(prompt);
             self.composer.collapsed_pastes = pastes;
@@ -10600,11 +10640,6 @@ pub(super) fn catalog_interactive_launch_options_from_snapshot(
         return Ok((options, snapshot));
     }
     let catalog = PromptCatalog::load_for_target(target)?;
-    if options.preset == InteractivePreset::Review {
-        options
-            .harness_options
-            .force_codex_read_only_without_full_access();
-    }
     let id = match options.preset {
         InteractivePreset::Plan => Some("tui.interactive.plan"),
         InteractivePreset::Review => Some("tui.interactive.review"),

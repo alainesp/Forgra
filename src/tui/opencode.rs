@@ -321,6 +321,7 @@ pub(super) enum View {
     Preview(Snapshot, bool, u16),
     Trust(Box<Trust>, usize),
     AskTrust(Box<AskTrust>),
+    ReviewTrust(Box<ReviewTrust>),
     Forked(Box<InteractiveSessionRecord>),
 }
 pub(super) enum AskAction {
@@ -337,6 +338,15 @@ pub(super) enum AskAction {
         logs: mpsc::UnboundedSender<TaskEvent>,
     },
     Continue(AskKey, Option<String>, String, SubmissionIntent),
+}
+
+pub(super) struct ReviewTrust {
+    scope: ReviewScope,
+    skill: Option<String>,
+    prompt: String,
+    intent: SubmissionIntent,
+    confirm: bool,
+    visible: bool,
 }
 
 pub(super) struct AskTrust {
@@ -373,7 +383,51 @@ fn choices(items: &[String], q: &str, selected: usize) -> String {
     );
     lines.join("\n")
 }
+fn render_trust_confirmation(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    body: Text<'static>,
+) -> bool {
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(area);
+    let wrapped = soft_wrap_text(&body, inner.width);
+    let visible = body
+        .lines
+        .iter()
+        .take(2)
+        .all(|line| line.width() <= usize::from(inner.width))
+        && wrapped.height() <= usize::from(inner.height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if visible {
+        frame.render_widget(Paragraph::new(wrapped), inner);
+    } else {
+        frame.render_widget(
+            Paragraph::new("Resize to confirm · Esc cancels").wrap(Wrap { trim: false }),
+            inner,
+        );
+    }
+    visible
+}
+
 impl View {
+    pub(super) fn review(
+        scope: ReviewScope,
+        skill: Option<String>,
+        prompt: &str,
+        intent: SubmissionIntent,
+    ) -> Self {
+        Self::ReviewTrust(Box::new(ReviewTrust {
+            scope,
+            skill,
+            prompt: prompt.into(),
+            intent,
+            confirm: false,
+            visible: false,
+        }))
+    }
+
     pub(super) fn trust(
         app: &TuiApp,
         role: HarnessRole,
@@ -486,11 +540,33 @@ impl View {
                 format!("{}\n{}", s.label(), s.text),
                 *n,
             ),
+            Self::ReviewTrust(t) => {
+                let scope = &t.scope;
+                let extra = if scope.harness == InteractiveHarness::OpenCode {
+                    format!(
+                        "\nThis also trusts OpenCode repository configuration and plugins. Primary agent {}",
+                        scope.agent.as_deref().unwrap_or("default")
+                    )
+                } else {
+                    String::new()
+                };
+                let body = Text::from(format!(
+                    "{} Cancel\n{} Trust Review Full Access\n\n{} can modify the actual checkout without tool prompts. This choice persists for Review High profile {} in {}.{}",
+                    if t.confirm { " " } else { ">" },
+                    if t.confirm { ">" } else { " " },
+                    scope.harness.label(),
+                    scope.profile,
+                    scope.root,
+                    extra
+                ));
+                t.visible =
+                    render_trust_confirmation(frame, area, "Trust Review Full Access", body);
+                if !t.visible {
+                    t.confirm = false;
+                }
+                return;
+            }
             Self::AskTrust(t) => {
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title("OpenCode Full Access · Ask and Continue");
-                let inner = block.inner(area);
                 let body = Text::from(format!(
                     "{}  Cancel\n{}  Trust Full Access\n\nContinue runs in the actual checkout, including Plan replies.\nShell commands can modify files despite the forgra-readonly agent.\nAsk runs in an isolated worktree.\n\nAsk profile {} · configured agent {}\n{}",
                     if t.confirm { " " } else { "›" },
@@ -499,24 +575,14 @@ impl View {
                     t.scope.agent.as_deref().unwrap_or("provider default"),
                     t.scope.root,
                 ));
-                let wrapped = soft_wrap_text(&body, inner.width);
-                t.visible = body
-                    .lines
-                    .iter()
-                    .take(2)
-                    .all(|line| line.width() <= usize::from(inner.width))
-                    && wrapped.height() <= usize::from(inner.height);
-                frame.render_widget(Clear, area);
-                frame.render_widget(block, area);
-                if t.visible {
-                    frame.render_widget(Paragraph::new(wrapped), inner);
-                } else {
+                t.visible = render_trust_confirmation(
+                    frame,
+                    area,
+                    "OpenCode Full Access · Ask and Continue",
+                    body,
+                );
+                if !t.visible {
                     t.confirm = false;
-                    frame.render_widget(
-                        Paragraph::new("Resize to confirm · Esc cancels")
-                            .wrap(Wrap { trim: false }),
-                        inner,
-                    );
                 }
                 return;
             }
@@ -900,6 +966,26 @@ impl TuiApp {
                         }
                     }
                     return Ok(());
+                }
+                _ => {}
+            },
+            View::ReviewTrust(t) => match key.code {
+                KeyCode::Enter if !t.visible => {}
+                KeyCode::Down | KeyCode::Right => t.confirm = t.visible,
+                KeyCode::Up | KeyCode::Left => t.confirm = false,
+                KeyCode::Enter if !t.confirm => return Ok(()),
+                KeyCode::Enter => {
+                    let cwd = self.review_cwd()?;
+                    if let Err(error) = t.scope.grant(&cwd) {
+                        self.error_message = Some(format!("{error:#}"));
+                        return Ok(());
+                    }
+                    return self.submit_interactive_launch(
+                        t.skill.take(),
+                        &t.prompt,
+                        tx,
+                        t.intent.clone(),
+                    );
                 }
                 _ => {}
             },

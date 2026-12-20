@@ -16,7 +16,10 @@ pub(super) fn read_only_shell_decision(tool: &Value, cwd: &Utf8Path) -> Option<b
         return Some(false);
     }
 
-    // The shared Auto policy requires explicit paths for diffs. OpenCode's
+    if extra_command_permissions(tool) {
+        return None;
+    }
+    // The shared Auto policy requires explicit paths for patches. OpenCode's
     // read-only agent can already read the worktree and needs the whole diff.
     let mut words = command.strip_suffix(" -- .").unwrap_or(command).split(' ');
     if words.next() == Some("git")

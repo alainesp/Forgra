@@ -100,6 +100,24 @@ fn auto_approval_decision(
     }
 }
 
+pub(super) fn mapped_command_decision(
+    params: &Value,
+    workspace: &Utf8Path,
+    cwd: &Utf8Path,
+) -> CodexApprovalDecision {
+    // An explicit worktree root remains valid. Otherwise resolve operands
+    // against the mapped task directory, including for missing or "." cwd.
+    if params["cwd"].as_str().map(Utf8Path::new) == Some(workspace) {
+        return auto_command_decision(params, workspace);
+    }
+    if !cwd.is_absolute() || validate_workspace_path(cwd.as_str(), workspace).is_err() {
+        return CodexApprovalDecision::Ask {
+            reason: "task directory could not be validated inside the workspace".into(),
+        };
+    }
+    auto_command_decision(params, cwd)
+}
+
 fn auto_command_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalDecision {
     let additional = &params["additionalPermissions"];
     if !additional.is_null()
@@ -107,6 +125,14 @@ fn auto_command_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalD
             permission_decision(params, additional, workspace)
     {
         return rejected;
+    }
+    if params.get("cwd").is_some_and(|dir| {
+        dir.as_str()
+            .is_none_or(|path| path != "." && Utf8Path::new(path) != workspace)
+    }) {
+        return CodexApprovalDecision::Ask {
+            reason: "command directory differs from the workspace".into(),
+        };
     }
     let Some(command) = command_text(params) else {
         return CodexApprovalDecision::Ask {
@@ -138,7 +164,12 @@ fn auto_command_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalD
             };
         }
     };
-    match allowlisted_command_decision(&words, workspace) {
+    // Shell parsing can discard Windows path separators. Check the raw Git token too.
+    let executable = lower
+        .trim_start_matches([' ', '\t'])
+        .split([' ', '\t'])
+        .next();
+    match allowlisted_command_decision(executable, &words, workspace) {
         CommandAllowlistDecision::Allowed => {
             if !additional.is_null() || !params["networkApprovalContext"].is_null() {
                 return CodexApprovalDecision::Ask {
@@ -160,6 +191,27 @@ fn auto_command_decision(params: &Value, workspace: &Utf8Path) -> CodexApprovalD
 }
 
 fn command_text(params: &Value) -> Option<String> {
+    let mut commands = ["command", "cmd", "commandLine", "command_line", "exec"]
+        .iter()
+        .filter_map(|key| params.get(key));
+    if let Some(first) = commands.next() {
+        if commands.any(|other| other != first)
+            || params.get("program").is_some()
+            || params.get("args").is_some()
+            || !(first.is_string()
+                || first
+                    .as_array()
+                    .is_some_and(|args| args.iter().all(Value::is_string)))
+        {
+            return None;
+        }
+    } else if params.get("args").is_some_and(|args| {
+        !args
+            .as_array()
+            .is_some_and(|args| args.iter().all(Value::is_string))
+    }) {
+        return None;
+    }
     codex_approval_command_display(params).filter(|command| !command.trim().is_empty())
 }
 
@@ -212,12 +264,15 @@ enum CommandAllowlistDecision {
 }
 
 fn allowlisted_command_decision(
+    executable: Option<&str>,
     words: &[String],
     workspace: &Utf8Path,
 ) -> CommandAllowlistDecision {
     let command = command_name(&words[0]);
     match command.as_str() {
-        "git" => git_read_command_decision(words, workspace),
+        "git" if matches!(executable, Some("git" | "git.exe")) => {
+            git_read_command_decision(words, workspace)
+        }
         "rg" | "ripgrep" => rg_read_command_decision(words, workspace),
         "get-content" | "get-childitem" | "get-location" => {
             powershell_read_command_decision(words, workspace)
@@ -241,6 +296,7 @@ fn git_read_command_decision(words: &[String], workspace: &Utf8Path) -> CommandA
         return command_not_allowlisted();
     };
     match subcommand {
+        "ls-files" if words.len() == 2 => validate_command_path_operands(&[], workspace),
         "status" => git_status_command_decision(words, workspace),
         "diff" => git_diff_command_decision(words, workspace),
         _ => command_not_allowlisted(),
@@ -267,43 +323,54 @@ fn git_status_command_decision(words: &[String], workspace: &Utf8Path) -> Comman
 }
 
 fn git_status_switch(option: &str) -> bool {
-    matches!(option, "--short" | "-s" | "--branch" | "-b")
+    matches!(
+        option,
+        "--short"
+            | "-s"
+            | "--branch"
+            | "-b"
+            | "-sb"
+            | "-bs"
+            | "--porcelain"
+            | "--porcelain=v1"
+            | "--porcelain=v2"
+            | "--porcelain=1"
+            | "--porcelain=2"
+            | "--ignored=no"
+            | "-u"
+            | "-uno"
+            | "-unormal"
+            | "-uall"
+            | "--untracked-files"
+            | "--untracked-files=no"
+            | "--untracked-files=normal"
+            | "--untracked-files=all"
+    )
 }
 
 fn git_diff_command_decision(words: &[String], workspace: &Utf8Path) -> CommandAllowlistDecision {
-    let mut operands = Vec::new();
-    let mut after_double_dash = false;
-    for word in words.iter().skip(2).map(String::as_str) {
-        if after_double_dash {
-            operands.push(word);
-        } else if word == "--" {
-            after_double_dash = true;
-        } else if git_diff_switch(word) {
-            continue;
-        } else {
-            return command_shape_ask();
+    let mut summary = false;
+    let mut requires_paths = false;
+    for (index, word) in words.iter().enumerate().skip(2) {
+        match word.as_str() {
+            "--" => {
+                let paths: Vec<_> = words[index + 1..].iter().map(String::as_str).collect();
+                if !paths.is_empty() {
+                    return validate_content_read_path_operands(&paths, workspace);
+                }
+                break;
+            }
+            "--stat" | "--name-only" | "--name-status" | "--check" => summary = true,
+            "--cached" | "--staged" => {}
+            "--patch" | "-p" | "--color" | "--no-color" => requires_paths = true,
+            _ => return command_shape_ask(),
         }
     }
-    if !after_double_dash || operands.is_empty() {
-        return command_shape_ask();
+    if summary && !requires_paths {
+        validate_command_path_operands(&[], workspace)
+    } else {
+        command_shape_ask()
     }
-    validate_content_read_path_operands(&operands, workspace)
-}
-
-fn git_diff_switch(option: &str) -> bool {
-    matches!(
-        option,
-        "--cached"
-            | "--staged"
-            | "--check"
-            | "--stat"
-            | "--name-only"
-            | "--name-status"
-            | "--patch"
-            | "-p"
-            | "--color"
-            | "--no-color"
-    )
 }
 
 fn powershell_read_command_decision(
@@ -1491,6 +1558,15 @@ mod tests {
     fn auto_approval_keeps_direct_read_only_commands() {
         let (_temp, workspace) = temp_workspace();
         for command in [
+            "git status --porcelain=v1 --untracked-files=all",
+            "git status --ignored=no --untracked-files=all",
+            "git status --porcelain=v2 -uno -b",
+            "git diff --stat",
+            "git diff --cached --stat",
+            "git diff --staged --name-only",
+            "git diff --name-status",
+            "git diff --check",
+            "git ls-files",
             "git status --short",
             "git diff -- src/lib.rs",
             "rg TODO src",
@@ -1601,6 +1677,15 @@ mod tests {
     fn auto_approval_asks_for_narrowed_command_shapes() {
         let (_temp, workspace) = temp_workspace();
         for command in [
+            "git remote -v",
+            "./git ls-files",
+            "/tmp/git diff --stat",
+            r".\git.exe status --porcelain=v1",
+            r"\git diff --check",
+            "git diff --stat -p",
+            "git diff --cached --patch --check",
+            "git ls-files --stage",
+            "git status --ignored=matching",
             "git log --oneline",
             "git show --stat",
             "git diff",

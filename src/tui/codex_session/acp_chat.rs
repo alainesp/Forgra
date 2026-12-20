@@ -53,6 +53,13 @@ impl Host for ChatHost<'_> {
             self.context.ask,
         )
     }
+    fn verified_full_review(&self) -> Result<bool> {
+        verify_review(
+            self.context.base_dir,
+            self.context.harness,
+            self.context.options,
+        )
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         Some(self.context.base_dir.to_path_buf())
     }
@@ -83,6 +90,7 @@ impl Host for ChatHost<'_> {
         self.compact
     }
     async fn before_prompt(&mut self, session: &Session) -> Result<()> {
+        self.verified_full_review()?;
         anyhow::ensure!(
             !self.compact
                 || session
@@ -241,18 +249,20 @@ pub(super) async fn run_acp_chat(
         live_usage: live_handle,
     };
     let mut options = launch.options.clone();
+    let review = launch.options.preset == InteractivePreset::Review;
     let restricted = launch.ask.is_some()
-        || launch.options.preset.read_only_intent()
-        || launch.options.review.is_some();
-    let approval = crate::harness_adapters::approval::Resolution::resolve(
+        || (launch.options.preset.read_only_intent()
+            && !(review && launch.options.harness_options.full_access_requested()));
+    let mut approval = crate::harness_adapters::approval::Resolution::resolve(
         &launch.options.harness_options,
         if restricted {
             CodexSandboxMode::ReadOnly
         } else {
             CodexSandboxMode::WorkspaceWrite
         },
-        !restricted,
+        !restricted && !review,
     );
+    review_restriction(&launch.cwd, launch.harness, &launch.options, &mut approval)?;
     let build_turn = |resume, steer| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,

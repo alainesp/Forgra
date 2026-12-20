@@ -1240,7 +1240,8 @@ fn main() {
     let ask = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").as_deref()==Ok("ask-chat");
     let review_test = ask && std::path::Path::new("review-test").exists();
     let proposal_test = ask && std::path::Path::new("proposal-test").exists();
-    let acp = ask && (args==["acp","--sandbox"] || ((review_test || proposal_test) && args==["acp"]));
+    let full_review = review_test && std::path::Path::new("full-review").exists();
+    let acp = ask && ((full_review && args==["acp","--dangerously-skip-permissions"]) || args==["acp","--sandbox"] || ((review_test || proposal_test) && args==["acp"]));
     if !acp && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
@@ -1263,6 +1264,12 @@ fn main() {
     let mut first_steer = None::<String>;
     for line in stdin.lock().lines() {
         let line = line.expect("read stdin");
+        if full_review && line.contains("\"id\":\"review-permission\"") {
+            assert!(line.contains("\"optionId\":\"once\""));
+            write_response(&mut stdout, &pending_ask.take().unwrap(), "{\"stopReason\":\"end_turn\"}");
+            stdout.flush().unwrap();
+            continue;
+        }
         if ask && line.contains("\"id\":\"native-denial\"") {
             assert!(line.contains("\"decision\":\"decline\"") || line.contains("\"permissions\":{}"));
             stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"No edits\"}]}}}\n").unwrap();
@@ -1457,6 +1464,13 @@ fn main() {
                         stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"plan>Ship it</proposed_plan>\"}}}}\n").unwrap();
                     }
                     "{\"stopReason\":\"end_turn\"}"
+                }
+                "session/prompt" if full_review && line.contains("Inspect all staged")=>{
+                    assert_eq!(args, ["acp","--dangerously-skip-permissions"]);
+                    pending_ask=Some(id);
+                    stdout.write_all(b"{\"id\":\"review-permission\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"saved\",\"toolCall\":{\"kind\":\"execute\",\"title\":\"Git\",\"rawInput\":{\"CommandLine\":\"git remote -v\"}},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"once\",\"name\":\"Allow once\"},{\"kind\":\"reject_once\",\"optionId\":\"deny\",\"name\":\"Deny\"}]}}\n").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
                 }
                 "session/prompt" if review_test && line.contains("Inspect all staged")=>{
                     assert_eq!(args, ["acp","--sandbox"]);

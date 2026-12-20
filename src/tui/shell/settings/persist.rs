@@ -62,6 +62,13 @@ impl TuiApp {
         }
         let previous_name = profile_name_for_role_or_default(&self.forgra_config, role);
         let previous = self.settings_edit_profile(role);
+        if role == HarnessRole::ReviewHigh
+            && previous != profile
+            && let Err(error) = revoke_review(&self.state_dir)
+        {
+            self.error_message = Some(format!("Cannot revoke Review consent. {error:#}"));
+            return;
+        }
         if role == HarnessRole::WorkflowAsk
             && (previous.harness != profile.harness
                 || previous.opencode_agent != profile.opencode_agent

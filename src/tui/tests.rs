@@ -64629,15 +64629,17 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
 
     let mut full = review;
     full.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
-    let (safe, _) = catalog_interactive_launch_options(&root, full).unwrap();
+    let (prepared, _) = catalog_interactive_launch_options(&root, full).unwrap();
     assert_eq!(
-        crate::acp::command_args(true, &safe.harness_options),
-        ["acp", "--sandbox"]
+        crate::acp::command_args(false, &prepared.harness_options),
+        ["acp", "--dangerously-skip-permissions"]
     );
     assert_eq!(
-        safe.harness_options.codex_sandbox,
-        Some(CodexSandboxMode::ReadOnly)
+        codex_session_thread_start_params(&root, &prepared)["sandbox"],
+        "danger-full-access"
     );
+    let turn = codex_session_turn_start_params(&root, &prepared, "thread_fake").unwrap();
+    assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess");
 }
 
 #[test]
@@ -73476,29 +73478,46 @@ async fn review_denies_workspace_approval() {
     let mut options = codex_launch_options("prompt");
     options.harness_options.approval_policy = Some(ApprovalPolicy::Auto);
     options.preset = InteractivePreset::Review;
-    let params = json!({});
-
-    let approved = resolve_codex_session_approval(CodexSessionApprovalRequest {
-        context: CodexSessionApprovalContext {
-            identity: CodexSessionTurnIdentity {
-                tab_id: 7,
-                session_id: uuid::Uuid::new_v4(),
-                turn_index: 1,
-                turn_generation: 3,
+    for (method, params, expected) in [
+        ("item/fileChange/requestApproval", json!({}), false),
+        (
+            "item/commandExecution/requestApproval",
+            json!({"command":"git diff --check"}),
+            true,
+        ),
+        (
+            "item/commandExecution/requestApproval",
+            json!({"command":"git remote -v"}),
+            false,
+        ),
+        (
+            "item/commandExecution/requestApproval",
+            json!({"command":"git ls-files", "cmd":"git add ."}),
+            false,
+        ),
+    ] {
+        let approved = resolve_codex_session_approval(CodexSessionApprovalRequest {
+            context: CodexSessionApprovalContext {
+                identity: CodexSessionTurnIdentity {
+                    tab_id: 7,
+                    session_id: uuid::Uuid::new_v4(),
+                    turn_index: 1,
+                    turn_generation: 3,
+                },
+                base_dir: &root,
+                options: &options,
+                cancellation_token: CancellationToken::new(),
+                output_buffer: None,
+                app_tx: app_tx.clone(),
             },
-            base_dir: &root,
-            options: &options,
-            cancellation_token: CancellationToken::new(),
-            output_buffer: None,
-            app_tx,
-        },
-        method: "item/fileChange/requestApproval",
-        params: &params,
-    })
-    .await
-    .unwrap();
+            method,
+            params: &params,
+        })
+        .await
+        .unwrap();
 
-    assert!(!approved);
+        assert_eq!(approved, expected);
+    }
     assert!(app_rx.try_recv().is_err());
 }
 
@@ -73583,10 +73602,24 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_command() {
-    let (_temp, root) = temp_root();
-    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let mut options = codex_launch_options("prompt");
     options.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
+    assert_codex_prompt(options, "item/commandExecution/requestApproval").await;
+}
+
+#[tokio::test]
+async fn review_elicitation_always_prompts() {
+    for policy in [ApprovalPolicy::FullAccess, ApprovalPolicy::Auto] {
+        let mut options = codex_launch_options("prompt");
+        options.preset = InteractivePreset::Review;
+        options.harness_options.approval_policy = Some(policy);
+        assert_codex_prompt(options, "mcpServer/elicitation/request").await;
+    }
+}
+
+async fn assert_codex_prompt(options: InteractiveLaunchOptions, method: &str) {
+    let (_temp, root) = temp_root();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let params = json!({ "command": "git status" });
     let approval = resolve_codex_session_approval(CodexSessionApprovalRequest {
         context: CodexSessionApprovalContext {
@@ -73602,7 +73635,7 @@ async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_com
             output_buffer: None,
             app_tx,
         },
-        method: "item/commandExecution/requestApproval",
+        method,
         params: &params,
     });
     tokio::pin!(approval);
@@ -82091,6 +82124,7 @@ fn review_once_then_fix_in_same_chat() {
         let (mut app, tx, logs) = test_app_with_channels(root.clone());
         app.captured_chat_launches = Some(vec![]);
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        app.composer.chat_approval = Some(ApprovalPolicy::Auto);
         let id = app.active_pane_tab_id().unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         app.composer.set_prompt("/review".into());
@@ -82113,13 +82147,20 @@ fn review_once_then_fix_in_same_chat() {
             launch.harness_options.codex_sandbox,
             Some(CodexSandboxMode::ReadOnly)
         );
-        assert!(!launch.harness_options.full_access_requested());
+        assert_eq!(
+            launch.harness_options.approval_policy,
+            Some(ApprovalPolicy::AskUser)
+        );
         let index = app.focused_chat().unwrap().active_turn_index.unwrap();
         app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
         assert_eq!(app.composer.prompt_history.last().unwrap(), "/review");
+        if harness == InteractiveHarness::OpenCode {
+            app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
+        }
         // The fake receiver has gone away. Late input must stay recoverable.
         app.composer.set_prompt("Check null handling".into());
         app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(app.opencode_view.is_none());
         assert!(app.focused_chat().unwrap().queued_turns.is_empty());
         app.handle_codex_session_event(
             id,
@@ -82157,10 +82198,20 @@ fn review_once_then_fix_in_same_chat() {
         app.handle_key(enter, &tx, &logs).unwrap();
         assert_eq!(app.composer.prompt, "Check null handling");
         app.composer.set_prompt("Fix findings 1 and 2".into());
+        if harness == InteractiveHarness::OpenCode {
+            assert_eq!(app.composer.chat_approval, Some(ApprovalPolicy::FullAccess));
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(app.opencode_view.take().is_some());
+            app.composer.chat_approval = Some(ApprovalPolicy::Auto);
+        }
         app.handle_key(enter, &tx, &logs).unwrap();
         let fix = &app.captured_chat_launches.as_ref().unwrap()[1];
         assert_eq!(fix.preset, InteractivePreset::Default);
         assert_eq!(fix.prompt, "Fix findings 1 and 2");
+        assert_eq!(
+            fix.harness_options.approval_policy,
+            Some(ApprovalPolicy::Auto)
+        );
         if harness == InteractiveHarness::Codex {
             assert_eq!(app.composer.active_target_config().effort, None);
             let launches = app.captured_chat_launches.as_ref().unwrap();
@@ -82321,6 +82372,158 @@ async fn review_git_targets_clear_on_final_selection_and_restore_command_on_fail
     }
 }
 
+const REVIEW_FULL_CONFIG: &str = r#"{
+    "roles":{"review_high":"audit"},
+    "harness_profiles":{"audit":{"harness":"antigravity","approval_policy":"full_access"}}
+}"#;
+
+#[tokio::test]
+async fn review_antigravity_full_access_persists_permission_without_dialog() {
+    let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+    let (_tmp, root) = temp_git_root();
+    write_forgra_config(&root, REVIEW_FULL_CONFIG);
+    fs::write(root.join("tracked.txt"), "changed").unwrap();
+    fs::write(root.join("review-test"), "").unwrap();
+    fs::write(root.join("full-review"), "").unwrap();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Antigravity, InteractivePreset::Plan, 0);
+    app.composer.chat_approval = Some(ApprovalPolicy::AskUser);
+    app.composer.set_prompt("/review".into());
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for _ in 0..2 {
+        for _ in 0..2 {
+            let _guard = super::guarded_fs::forbid_io();
+            assert!(render_to_text(&mut app, 150, 32).contains("Full Access"));
+        }
+        app.handle_key(enter, &tx, &logs).unwrap();
+    }
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let sessions = load_interactive_sessions(&root).unwrap();
+    let approval = sessions[0].turns[0].approval.as_ref().unwrap();
+    assert_eq!(approval.requested, ApprovalPolicy::FullAccess);
+    assert_eq!(approval.effective, ApprovalPolicy::FullAccess);
+    assert_eq!(
+        approval.provider_sandbox.as_deref(),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(app.composer.chat_approval, Some(ApprovalPolicy::AskUser));
+}
+
+#[test]
+fn review_scope_matches_provider_and_rejects_changed_or_malformed_grants() {
+    let (_tmp, root) = temp_git_root();
+    let (_other, other) = temp_git_root();
+    let harness = InteractiveHarness::Codex;
+    let config = REVIEW_FULL_CONFIG.replace("antigravity", "codex");
+    write_forgra_config(&root, &config);
+    write_forgra_config(&other, &config);
+    let scope = super::ReviewScope::load(&root, harness, None).unwrap();
+    assert!(!scope.trusted().unwrap());
+    let settings = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    crate::codex_trust::trust_codex_profile(&root, &settings, "audit").unwrap();
+    assert!(scope.trusted().unwrap());
+    crate::codex_trust::revoke_codex_profile_trust(&root, "audit").unwrap();
+    assert!(!scope.trusted().unwrap());
+    assert!(scope.grant(&other).is_err());
+    scope.grant(&root).unwrap();
+    assert!(scope.trusted().unwrap());
+    write_forgra_config(&root, REVIEW_FULL_CONFIG);
+    assert!(scope.grant(&root).is_err());
+    let changed = super::ReviewScope::load(&root, harness, None).unwrap();
+    assert!(!changed.trusted().unwrap());
+    let file = crate::codex_trust::trust_path_for_repo(&root)
+        .unwrap()
+        .with_file_name("forgra-review-trust.json");
+    fs::write(&file, "{").unwrap();
+    assert!(changed.trusted().is_err());
+    assert!(changed.grant(&root).is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), "{");
+
+    let mut app = test_app(root.clone());
+    let mut profile = app.effective_role_profile(HarnessRole::ReviewHigh);
+    profile.approval_policy = Some(ApprovalPolicy::Auto);
+    app.set_role_profile(HarnessRole::ReviewHigh, profile);
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert_eq!(super::requested_review_policy(&saved), ApprovalPolicy::Auto);
+    write_forgra_config(&root, REVIEW_FULL_CONFIG);
+    assert!(!changed.trusted().unwrap());
+}
+
+#[test]
+fn review_cross_provider_consent_cancel_grant_revoke_and_outside_git() {
+    for harness in [InteractiveHarness::Codex, InteractiveHarness::OpenCode] {
+        let (_tmp, root) = temp_git_root();
+        write_forgra_config(&root, REVIEW_FULL_CONFIG);
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        app.composer.chat_approval = Some(ApprovalPolicy::Auto);
+        app.composer.set_prompt("/review inspect".into());
+        let key = |app: &mut TuiApp, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        };
+        key(&mut app, KeyCode::Enter);
+        for _ in 0..2 {
+            let _guard = super::guarded_fs::forbid_io();
+            assert!(render_to_text(&mut app, 130, 32).contains("Trust Review Full Access"));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.composer.prompt, "/review inspect");
+        assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+        key(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 130, 32).contains("> Cancel"));
+        key(&mut app, KeyCode::Down);
+        assert!(render_to_text(&mut app, 130, 8).contains("Resize to confirm"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+        let dialog = render_to_text(&mut app, 130, 32);
+        assert!(dialog.contains("> Cancel"));
+        assert!(dialog.contains("audit"));
+        if harness == InteractiveHarness::OpenCode {
+            assert!(dialog.contains("plugins"));
+        }
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
+        assert!(super::verify_review(&root, harness, launch).unwrap());
+        if harness == InteractiveHarness::OpenCode {
+            assert!(crate::opencode_trust::repo_is_trusted(&root));
+            assert!(!crate::opencode_trust::launch_trust_for_repo(&root).full_access);
+        }
+        super::revoke_review(&root).unwrap();
+        assert!(super::verify_review(&root, harness, launch).is_err());
+
+        let (_tmp, outside) = temp_root();
+        write_forgra_config(&outside, REVIEW_FULL_CONFIG);
+        let (mut app, tx, logs) = test_app_with_channels(outside);
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        app.composer.set_prompt("/review inspect".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
+        assert_eq!(
+            launch.harness_options.approval_policy,
+            Some(ApprovalPolicy::Auto)
+        );
+        assert_eq!(
+            launch.harness_options.codex_sandbox,
+            Some(CodexSandboxMode::ReadOnly)
+        );
+    }
+}
+
 #[tokio::test]
 async fn review_provider_replay_and_default_permissions() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
@@ -82342,6 +82545,10 @@ async fn review_provider_replay_and_default_permissions() {
                 assert!(reply.contains("Second finding"), "{harness:?}: {reply}");
             }
             if input == "/fresh" {
+                if harness == InteractiveHarness::Antigravity {
+                    write_forgra_config(&root, REVIEW_FULL_CONFIG);
+                    fs::write(root.join("full-review"), "").unwrap();
+                }
                 assert_eq!(app.interactive_sessions.len(), 2);
                 assert_eq!(app.interactive_sessions[0].turns.len(), 2);
                 assert_eq!(app.interactive_sessions[1].turns.len(), 1);
@@ -82370,6 +82577,13 @@ async fn review_provider_replay_and_default_permissions() {
             app.interactive_sessions[2].linked_session,
             Some(app.interactive_sessions[1].id)
         );
+        if harness == InteractiveHarness::Antigravity {
+            let replay = &app.interactive_sessions[2].turns[0];
+            assert_eq!(
+                replay.approval.as_ref().unwrap().effective,
+                ApprovalPolicy::FullAccess
+            );
+        }
         let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
         let turns: Vec<_> = requests
             .lines()

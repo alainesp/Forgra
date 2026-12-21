@@ -797,7 +797,7 @@ impl TuiApp {
                 png_bytes: fs::read(path)?,
             });
         }
-        if self.focused_chat().is_none() {
+        if self.focused_chat().is_none_or(|tab| tab.transcript_only) {
             anyhow::ensure!(cwd.is_dir(), "Original working directory unavailable");
             let target = std::mem::replace(&mut self.target_input, cwd.to_string());
             self.open_chat_draft(InteractiveHarness::Codex, item.launch.preset, 0);

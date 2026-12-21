@@ -988,7 +988,7 @@ pub(super) fn interactive_sessions_dir(base: &Utf8Path) -> Utf8PathBuf {
     interactive_transcript_dir(base).join(INTERACTIVE_SESSIONS_DIR)
 }
 
-fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
+pub(super) fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
     let record: InteractiveSessionRecord = read_json(path)?;
     if record.ask.is_some()
         || path.parent().and_then(Utf8Path::file_name) != Some(record.id.to_string().as_str())
@@ -1449,6 +1449,18 @@ impl TuiApp {
         for record in &mut records {
             record.live_tab_id = owners.get(&record.id).copied();
         }
+        // Local reports have no execution row. A newly opened Ask may also
+        // still be waiting for its first metadata write.
+        for record in &self.interactive_sessions {
+            if let Some(ask) = &record.ask
+                && record.live_tab_id.is_some()
+                && !records
+                    .iter()
+                    .any(|r| r.ask.as_ref().is_some_and(|a| a.key == ask.key))
+            {
+                records.push(record.clone());
+            }
+        }
         for tab in &mut self.tabs {
             if let MainTabKind::File(file) = &mut tab.kind
                 && let Some(record) = records
@@ -1599,10 +1611,18 @@ impl TuiApp {
     }
 
     pub(super) fn detach_interactive_session_live_tab(&mut self, session_id: Uuid) {
+        let local_only = !self.owns_workspace()
+            || self.tabs.iter().any(|tab| {
+                matches!(&tab.kind, MainTabKind::CodexSession(chat)
+                if chat.session_id == session_id
+                    && (chat.transcript_only
+                        || chat.restoring_history
+                        || chat.awaiting_validation()))
+            });
         if let Some(record) = self
             .interactive_sessions
             .iter_mut()
-            .find(|r| r.id == session_id && r.ask.is_some())
+            .find(|r| r.id == session_id && (local_only || r.ask.is_some()))
         {
             record.detach_live_tab();
             return;
@@ -1682,7 +1702,7 @@ impl TuiApp {
         }
     }
 
-    fn can_reopen_chat(&self, record: &InteractiveSessionRecord) -> bool {
+    pub(super) fn can_reopen_chat(&self, record: &InteractiveSessionRecord) -> bool {
         let native = record.harness == InteractiveHarness::Codex
             && record.turns.iter().any(|t| {
                 t.acp_launch

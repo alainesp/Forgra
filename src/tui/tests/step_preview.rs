@@ -2838,7 +2838,15 @@ fn history_attempt_compact_scroll_and_restart() {
             });
             expanded_output_steps.insert("history".into());
         }
-        let restored = restore_workspace_state(&state, &root, &root, &root, &app.recent_tasks, &[]);
+        let restored = restore_workspace_state(
+            &state,
+            &root,
+            &root,
+            &root,
+            &app.recent_tasks,
+            &[],
+            Default::default(),
+        );
         app.tabs = restored.tabs;
         render_to_text(&mut app, 48, 22);
         let output = history_view(&app);

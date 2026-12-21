@@ -1441,7 +1441,7 @@ impl TuiApp {
         matches!(self.focus_pane, FocusPane::Main | FocusPane::Composer)
             && matches!(
                 self.active_pane_tab().map(|tab| &tab.kind),
-                Some(MainTabKind::CodexSession(_))
+                Some(MainTabKind::CodexSession(tab)) if !tab.transcript_only
             )
     }
 
@@ -8883,6 +8883,19 @@ impl TuiApp {
         let Some(session) = self.focused_chat() else {
             return Ok(());
         };
+        if session.transcript_only {
+            self.error_message = Some("This conversation is read-only".into());
+            return Ok(());
+        }
+        if session.awaiting_validation() {
+            self.error_message = Some(
+                session
+                    .history_error
+                    .clone()
+                    .unwrap_or_else(|| "Waiting for transcript validation".into()),
+            );
+            return Ok(());
+        }
         let harness = session.harness;
         let preset = self.composer.interactive_preset;
         let linked = (session.session_id, session.cwd.clone());
@@ -10281,17 +10294,19 @@ impl TuiApp {
         self.save_composer_selection(false);
     }
 
-    fn save_composer_selection(&mut self, picked_effort: bool) {
-        if !self.ensure_workspace_owner("update composer settings") {
+    pub(super) fn persist_chat_selection(&mut self, id: Uuid, ask: bool, picked_effort: bool) {
+        let composer = if self.chat_composer.as_ref().is_some_and(|c| c.0 == id) {
+            &self.composer
+        } else if let Some(draft) = self.chat_drafts.get(&id) {
+            draft
+        } else {
             return;
-        }
-        if let Some((id, _)) = &self.chat_composer
-            && self.focused_ask().is_some()
-        {
-            let mut settings = self.composer.active_target_config().harness_options();
+        };
+        if ask {
+            let mut settings = composer.active_target_config().harness_options();
             restrict_ask(&mut settings);
-            let preset = self.composer.interactive_preset.persistent();
-            self.update_interactive_session(*id, |r| {
+            let preset = composer.interactive_preset.persistent();
+            self.update_interactive_session(id, |r| {
                 let mut selections = settings.clone();
                 // Ask settings include the inherited workflow effort. Only a
                 // deliberate picker selection carries over to implementation.
@@ -10307,20 +10322,36 @@ impl TuiApp {
                     ask.settings = settings;
                 }
             });
-            return;
-        }
-        if let Some((id, _)) = &self.chat_composer {
-            let selections = (
-                self.composer.interactive_preset,
-                self.composer.chat_selections(),
-            );
-            let selection = self.composer.active_target_config().agent_selection;
-            self.update_interactive_session(*id, |record| {
+        } else {
+            let selections = (composer.interactive_preset, composer.chat_selections());
+            let selection = composer.active_target_config().agent_selection;
+            self.update_interactive_session(id, |record| {
                 if record.harness == InteractiveHarness::OpenCode {
                     record.agent_selection = Some(selection);
                 }
                 record.composer_settings = Some(selections);
             });
+        }
+    }
+
+    fn save_composer_selection(&mut self, picked_effort: bool) {
+        if !self.ensure_workspace_owner("update composer settings") {
+            return;
+        }
+        if let Some((id, _)) = &self.chat_composer {
+            let id = *id;
+            if let Some(tab) = self.active_pane_tab_id()
+                && let Some(chat) = self.codex_session_tab_mut_by_id(tab)
+                && chat.awaiting_validation()
+            {
+                *chat.pending_settings.get_or_insert(false) |= picked_effort;
+                return;
+            }
+            let ask = self.focused_ask().is_some();
+            self.persist_chat_selection(id, ask, picked_effort);
+            if ask {
+                return;
+            }
         }
         let config = if let Some((_, dashboard)) = &mut self.chat_composer {
             dashboard.interactive_harness = self.composer.interactive_harness;

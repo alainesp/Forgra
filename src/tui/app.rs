@@ -324,7 +324,7 @@ impl TuiApp {
             Err(_) if git_warning.is_some() => current_dir.clone(),
             Err(error) => return Err(error).with_context(|| "resolving Forgra state root"),
         };
-        let git_status_dir = git_dir.as_deref().unwrap_or(base_dir.as_path());
+
         let ownership = TuiOwnerLock::acquire(&state_dir, &base_dir);
         let workspace_owner_warning = ownership.warning;
         let workspace_owner = ownership.owner;
@@ -344,9 +344,10 @@ impl TuiApp {
         let launch_settings_valid =
             crate::runtime_config::check_launch_harness_settings(&state_dir).is_ok();
 
+        let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
         let mut pending_finishes = Vec::new();
         let mut task_recovery_warning = if owns_workspace {
-            recover_startup_tasks(&state_dir, &mut pending_finishes)
+            recover_startup_tasks(&state_dir, &mut pending_finishes, &ui_state.tabs)
                 .err()
                 .map(|error| format!("Task recovery failed: {error:#}"))
         } else {
@@ -405,7 +406,6 @@ impl TuiApp {
             order_error = Some(format!("Loading queue order: {error:#}"));
             Default::default()
         });
-        let (ui_state, ui_state_warning) = load_tui_state(&state_dir);
         let mut composer = ComposerState::from_config_with_history(
             config.composer.clone(),
             ui_state.prompt_history.clone(),
@@ -471,14 +471,6 @@ impl TuiApp {
             wizard
         });
         let project_loaded = project_registry_path.is_none();
-        let restored_workspace = restore_workspace_state(
-            &ui_state,
-            &base_dir,
-            &state_dir,
-            git_status_dir,
-            &recent_tasks,
-            &backlog_items,
-        );
         let active_side_panel = restore_side_panel(&ui_state);
         let focus_pane = restore_focus_pane(&ui_state);
         let target_input = base_dir.to_string();
@@ -601,12 +593,12 @@ impl TuiApp {
             backlog_items,
             backlog_selected_line: ui_state.backlog_selected_line.unwrap_or(0),
             backlog_scroll: ui_state.backlog_scroll.unwrap_or(0),
-            tabs: restored_workspace.tabs,
-            active_tab: restored_workspace.active_tab,
-            next_tab_id: restored_workspace.next_tab_id,
-            pane_tree: restored_workspace.pane_tree,
-            active_pane_id: restored_workspace.active_pane_id,
-            next_pane_id: restored_workspace.next_pane_id,
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_tab_id: 1,
+            pane_tree: PaneNode::leaf(1),
+            active_pane_id: 1,
+            next_pane_id: 2,
             progress_dialog: None,
             command_palette: None,
             dismissed_user_questions: BTreeSet::new(),
@@ -688,7 +680,7 @@ impl TuiApp {
             dialog_body_selection: None,
             dashboard_card_text_selection: None,
             codex_session_transcript_selection: None,
-            main_view: restored_workspace.main_view,
+            main_view: MainView::Dashboard,
             dashboard_focus: DashboardFocus::Timeline,
             selected_task_card: None,
             dashboard_scroll: 0,
@@ -743,6 +735,8 @@ impl TuiApp {
             next_task_key: 1,
             run_action_errors: BTreeMap::new(),
         };
+        app.restore_layout(&ui_state);
+        app.sync_chat_composer();
         app.reconcile_shared_composer();
         app.update_side_panel_visibility();
         app.refresh_git_diff_tab_titles();

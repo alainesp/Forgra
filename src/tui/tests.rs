@@ -19211,7 +19211,7 @@ async fn fix_interrupted_repair_is_reported_once_and_missing_source_copy_is_retr
     assert_eq!(recover_running_tasks_on_startup(&root)?, 0);
     drop(lock);
     let mut finishes = Vec::new();
-    assert_eq!(recover_startup_tasks(&root, &mut finishes)?, 1);
+    assert_eq!(recover_startup_tasks(&root, &mut finishes, &[])?, 1);
     assert_eq!(finishes[0].task_id, attempt);
     assert_eq!(origin.pending(&root)?, None);
     let report = fs::read_to_string(ask.root().join(crate::task_runner::fix::REPORT))?;
@@ -19300,6 +19300,8 @@ async fn fix_local_report_without_explain_execution_opens_read_only_follow_up() 
     app.refresh_tasks();
     app.continue_ask(attempt);
     let key = app.focused_ask().expect("local follow-up");
+    app.refresh_tasks();
+    assert!(app.asks_for_task(attempt).any(|r| r.live_tab_id.is_some()));
     assert!(key.answer(&ask)?.contains("local evidence"));
     let mut options = HarnessOptions::default();
     key.apply_approval(&root, InteractiveHarness::Codex, &mut options)?;
@@ -74938,6 +74940,14 @@ fn steering_resolution_failure_persists_recoverable_input() {
     let item = &records[0].turns[0].steering[0];
     assert_eq!(item.status, crate::acp::Delivery::NotSent);
     assert_eq!(item.original, "keep me");
+
+    app.codex_session_tab_mut_by_id(id).unwrap().transcript_only = true;
+    app.sync_chat_composer();
+    assert!(app.handle_recovery_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)));
+    assert!(app.handle_recovery_key(enter));
+    assert!(app.focused_chat().unwrap().is_draft);
+    assert_eq!(app.composer.prompt, "keep me");
+    assert!(app.chat_composer.as_ref().unwrap().1.prompt.is_empty());
 }
 
 #[test]
@@ -79026,6 +79036,469 @@ fn non_transient_composer_tab_batch_persists_workspace_state() {
 }
 
 #[test]
+fn workspace_restore_chat_loading_and_recovery() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    app.composer.set_prompt("first".into());
+    assert!(!capture_tui_state(&app).tabs.iter().any(|t| t.id == id));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(!capture_tui_state(&app).tabs.iter().any(|t| t.id == id));
+    app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    let record = &mut app.interactive_sessions[0];
+    let session = record.id;
+    record.turns[0].acp_launch.as_mut().unwrap().native_thread = Some("thread".into());
+    let answer = encode_transcript_event(&TranscriptEvent::agent("saved answer")).unwrap();
+    fs::write(record.transcript_path.as_ref().unwrap(), answer).unwrap();
+    save_interactive_session(&root, record).unwrap();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt("discard me".into());
+    app.close_active_tab();
+    assert!(app.confirmation.is_some());
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    drop(app);
+
+    let app = test_app(root.clone());
+    assert_eq!(app.active_pane_tab_id(), Some(id));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(
+        app.interactive_sessions[0].status,
+        InteractiveSessionStatus::Killed
+    );
+    assert_eq!(
+        app.focused_chat().unwrap().thread_id.as_deref(),
+        Some("thread")
+    );
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.confirmation.is_none());
+    assert!(app.focused_chat().unwrap().history_request.is_some());
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    drop(app);
+
+    let mut app = test_app(root.clone());
+    app.captured_chat_launches = Some(vec![]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.start_restored_histories();
+    app.composer.interactive_preset = InteractivePreset::Plan;
+    app.persist_composer_config();
+    for _ in 0..2 {
+        let _guard = super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 120, 30);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    assert_eq!(app.composer.prompt, "aa");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+    app.composer.set_prompt("/fresh".into());
+    app.error_message = None;
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("Waiting for transcript validation")
+    );
+    assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+    assert_eq!(app.composer.prompt, "/fresh");
+    app.composer.set_prompt("aa".into());
+    let message = rx.blocking_recv().unwrap();
+    app.handle_tui_message_with_sender(message, &tx);
+    assert!(
+        app.focused_chat().unwrap().history.is_some(),
+        "{:?}",
+        app.error_message
+    );
+    assert_eq!(app.composer.prompt, "aa");
+    assert_eq!(
+        load_interactive_sessions(&root).unwrap()[0]
+            .composer_settings
+            .as_ref()
+            .unwrap()
+            .0,
+        InteractivePreset::Plan
+    );
+    let count = app.tabs.len();
+    app.open_interactive_session_card(session);
+    assert_eq!(app.tabs.len(), count);
+    let transcript = app.interactive_sessions[0].transcript_path.clone().unwrap();
+    app.clear_chat_in_place();
+    assert!(
+        !capture_tui_state(&app)
+            .tabs
+            .iter()
+            .any(|t| matches!(t.kind, WorkspaceTabKindState::Chat { .. }))
+    );
+    drop(app);
+
+    fs::write(transcript, "<!-- forgra:transcript-v2 {} -->").unwrap();
+    let metadata = interactive_session_metadata_path(&root, session);
+    let before = fs::read(&metadata).unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.start_restored_histories();
+    app.composer.set_prompt("keep this".into());
+    app.composer.interactive_preset = InteractivePreset::Default;
+    app.persist_composer_config();
+    assert_eq!(fs::read(&metadata).unwrap(), before);
+    app.handle_tui_message_with_sender(rx.blocking_recv().unwrap(), &tx);
+    assert!(app.focused_chat().unwrap().history_error.is_some());
+    assert_eq!(app.composer.prompt, "keep this");
+    app.persist_composer_config();
+    app.composer.set_prompt(String::new());
+    app.close_active_tab();
+    assert!(app.tab_by_id(id).is_none());
+    assert_eq!(fs::read(metadata).unwrap(), before);
+}
+
+#[test]
+fn workspace_restore_chat_nested_ask_and_passive() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (task, _) = write_completed_ask_task(&root, "ask", "question", "answer");
+    app.continue_ask(task);
+    let key = app.focused_chat().unwrap().ask.unwrap();
+    let mut saved = key.load(&root).unwrap().unwrap();
+    saved.ask.as_mut().unwrap().thread_id = Some("thread".into());
+    save_interactive_session(&root, &saved).unwrap();
+    let mut tabs = vec![
+        WorkspaceTabState {
+            id: 1,
+            kind: WorkspaceTabKindState::Core {
+                view: "dashboard".into(),
+            },
+        },
+        WorkspaceTabState {
+            id: 2,
+            kind: WorkspaceTabKindState::Ask {
+                task_id: task,
+                sequence: key.sequence,
+            },
+        },
+        WorkspaceTabState {
+            id: 3,
+            kind: WorkspaceTabKindState::Chat {
+                session_id: uuid::Uuid::new_v4(),
+            },
+        },
+    ];
+    let dir = forgra_root(&root).join(crate::tui::codex_session::CODEX_SESSION_LOG_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    for (id, harness, status) in [
+        (
+            4,
+            InteractiveHarness::Antigravity,
+            InteractiveSessionStatus::Completed,
+        ),
+        (
+            5,
+            InteractiveHarness::OpenCode,
+            InteractiveSessionStatus::Failed,
+        ),
+        (
+            6,
+            InteractiveHarness::Codex,
+            InteractiveSessionStatus::Killed,
+        ),
+    ] {
+        let path = dir.join(format!("{id}.md"));
+        fs::write(
+            &path,
+            encode_transcript_event(&TranscriptEvent::agent("reply")).unwrap(),
+        )
+        .unwrap();
+        let mut record = InteractiveSessionRecord::new(
+            harness,
+            "saved".into(),
+            root.clone(),
+            Some(path),
+            vec![dir.join(format!("{id}.jsonl"))],
+            vec![],
+            id,
+        );
+        record.mark_terminal(status);
+        if harness == InteractiveHarness::Codex {
+            record.log_paths.clear();
+        }
+        save_interactive_session(&root, &record).unwrap();
+        if harness.is_acp() {
+            let path =
+                interactive_session_metadata_path(&root, record.id).with_file_name("acp.json");
+            crate::artifacts::write_json(
+                path,
+                &json!({
+                    "provider": harness.harness_kind(),
+                    "session_id": format!("provider-{id}"),
+                    "cwd": root,
+                }),
+            )
+            .unwrap();
+        }
+        tabs.push(WorkspaceTabState {
+            id,
+            kind: WorkspaceTabKindState::Chat {
+                session_id: record.id,
+            },
+        });
+    }
+    let leaf = |id, tab_ids, active| {
+        Box::new(WorkspacePaneNode::Leaf {
+            id,
+            tab_ids,
+            active,
+            tab_scroll: 0,
+        })
+    };
+    let state = TuiState {
+        tabs,
+        active_pane_id: Some(2),
+        focus_pane: Some("composer".into()),
+        pane_tree: Some(WorkspacePaneNode::Split {
+            axis: "horizontal".into(),
+            first: leaf(1, vec![1, 4], 1),
+            second: Box::new(WorkspacePaneNode::Split {
+                axis: "vertical".into(),
+                first: leaf(2, vec![3, 2, 5], 1),
+                second: leaf(3, vec![6], 0),
+            }),
+        }),
+        ..Default::default()
+    };
+    save_tui_state(&root, state.clone()).unwrap();
+    let path = key.dir(&root).join("session.json");
+    let original = fs::read(&path).unwrap();
+    let passive = TuiApp::new(root.clone()).unwrap();
+    assert!(!passive.owns_workspace());
+    assert!(passive.focused_chat().unwrap().transcript_only);
+    assert!(codex_session_tab_ref(&passive, 4).transcript_only);
+    drop(passive);
+    assert_eq!(original, fs::read(path).unwrap());
+    assert_eq!(load_tui_state(&root).0.tabs, state.tabs);
+    drop(app);
+    let mut app = test_app(root.clone());
+    assert_eq!(app.pane_tree.leaf_count(), 3);
+    assert_eq!(app.active_pane_tab_id(), Some(2));
+    assert_eq!(app.focused_chat().unwrap().ask, Some(key));
+    assert!(!app.focused_chat().unwrap().transcript_only);
+    assert_eq!(app.pane_tree.tab_id_for_pane(1), Some(4));
+    assert!(app.tab_by_id(3).is_none());
+    for id in [4, 5] {
+        let chat = codex_session_tab_ref(&app, id);
+        assert!(!chat.transcript_only);
+        assert_eq!(chat.thread_id, Some(format!("provider-{id}")));
+    }
+    assert!(codex_session_tab_ref(&app, 6).transcript_only);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.start_restored_histories();
+    app.activate_tab_by_id(4);
+    app.close_tab_by_id(5);
+    for expected in [2, 4, 6, 5] {
+        let message = rx.blocking_recv().unwrap();
+        assert!(matches!(&message, TuiMessage::ChatHistory(_, id, _) if *id == expected));
+        app.handle_tui_message_with_sender(message, &tx);
+    }
+    assert_eq!(app.active_pane_tab_id(), Some(4));
+    assert!(codex_session_tab_ref(&app, 2).history.is_some());
+    assert!(codex_session_tab_ref(&app, 6).history.is_some());
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    drop(app);
+    let app = test_app(root.clone());
+    assert!(app.tab_by_id(5).is_none());
+    assert_eq!(app.active_pane_tab_id(), Some(4));
+    assert!(codex_session_tab_ref(&app, 6).transcript_only);
+    let id = codex_session_tab_ref(&app, 4).session_id;
+    drop(app);
+    for (provider, cwd) in [
+        (HarnessKind::OpenCode, root.clone()),
+        (HarnessKind::Antigravity, root.join("elsewhere")),
+    ] {
+        crate::artifacts::write_json(
+            interactive_session_metadata_path(&root, id).with_file_name("acp.json"),
+            &json!({"provider": provider, "session_id": "provider-4", "cwd": cwd}),
+        )
+        .unwrap();
+        let app = test_app(root.clone());
+        assert!(codex_session_tab_ref(&app, 4).transcript_only);
+    }
+}
+
+#[test]
+fn workspace_restore_chat_ask_requires_matching_acp_session() {
+    let (_temp, root) = temp_root();
+    let (task, _) = write_completed_ask_task(&root, "ask", "question", "answer");
+    let store = ArtifactStore::open(&root, task).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.steps[0].harness = Some(HarnessKind::Antigravity);
+    store.replace_metadata(&metadata).unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(task);
+    let key = app.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    record.ask.as_mut().unwrap().thread_id = Some("saved".into());
+    save_interactive_session(&root, &record).unwrap();
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    drop(app);
+
+    let app = test_app(root.clone());
+    assert!(app.focused_chat().unwrap().transcript_only);
+    drop(app);
+    for id in ["other", "saved"] {
+        crate::artifacts::write_json(
+            key.dir(&root).join("acp.json"),
+            &json!({"session_id": id, "cwd": root}),
+        )
+        .unwrap();
+        let app = test_app(root.clone());
+        assert_eq!(app.focused_chat().unwrap().transcript_only, id != "saved");
+    }
+}
+
+#[test]
+fn workspace_restore_chat_before_first_ask_metadata_write() {
+    let (_temp, root) = temp_root();
+    let (task, _) = write_completed_ask_task(&root, "ask", "question", "answer");
+    let mut app = test_app(root.clone());
+    app.continue_ask(task);
+    let key = app.focused_ask().unwrap();
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    drop(app);
+    fs::remove_file(key.dir(&root).join("session.json")).unwrap();
+
+    let mut app = test_app(root.clone());
+    assert_eq!(app.focused_ask(), Some(key));
+    assert!(app.focused_chat().unwrap().transcript_only);
+    assert!(key.load(&root).unwrap().is_none());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.start_restored_histories();
+    app.handle_tui_message_with_sender(rx.blocking_recv().unwrap(), &tx);
+    assert!(app.focused_chat().unwrap().history.is_some());
+    assert!(key.load(&root).unwrap().is_some());
+    drop(app);
+    let app = test_app(root);
+    assert!(app.focused_chat().unwrap().transcript_only);
+}
+
+#[test]
+fn workspace_restore_chat_defers_ask_recovery_and_validation() {
+    let (_temp, root) = temp_root();
+    let (task, _) = write_completed_ask_task(&root, "ask", "question", "answer");
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.continue_ask(task);
+    let key = app.focused_ask().unwrap();
+    let mut record = key.load(&root).unwrap().unwrap();
+    record.ask.as_mut().unwrap().thread_id = Some("thread".into());
+    app.focus_pane = FocusPane::Composer;
+    record.push_running_turn(None, None);
+    save_interactive_session(&root, &record).unwrap();
+    save_tui_state(&root, capture_tui_state(&app)).unwrap();
+    drop(app);
+
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    assert!(key.load(&root).unwrap().unwrap().status.is_running());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    assert!(app.focused_chat().unwrap().restoring_history);
+    let generation = app.task_dashboard_projection.requested_generation();
+    app.interactive_session_header_usage(record.id, 100);
+    assert!(!app.interactive_session_usage_cache.is_empty());
+    app.start_restored_histories();
+    app.handle_tui_message_with_sender(rx.blocking_recv().unwrap(), &tx);
+    assert!(app.interactive_session_usage_cache.is_empty());
+    assert_ne!(
+        generation,
+        app.task_dashboard_projection.requested_generation()
+    );
+    assert_eq!(app.focused_ask(), Some(key));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(!app.focused_chat().unwrap().transcript_only);
+    assert_eq!(
+        app.asks_for_task(task).next().unwrap().status,
+        InteractiveSessionStatus::Killed
+    );
+    drop(app);
+
+    let path = ArtifactStore::open(&root, task)
+        .unwrap()
+        .step_transcript_path("ask");
+    fs::write(path, "<!-- forgra:transcript-v2 {} -->").unwrap();
+    let mut app = TuiApp::new(root).unwrap();
+    assert_eq!(app.focused_ask(), Some(key));
+    app.runtime_tx = Some(tx.clone());
+    assert!(app.focused_chat().unwrap().restoring_history);
+    assert!(app.asks_for_task(task).next().is_some());
+    app.start_restored_histories();
+    app.handle_tui_message_with_sender(rx.blocking_recv().unwrap(), &tx);
+    assert!(app.focused_ask().is_none());
+}
+
+#[test]
+fn workspace_restore_chat_skips_unsupported_transcript_without_rewriting_it() {
+    let (_temp, root) = temp_root();
+    let dir = forgra_root(&root).join(crate::tui::codex_session::CODEX_SESSION_LOG_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("unsupported.md");
+    let legacy = "<!-- forgra:transcript-v2 {} -->";
+    fs::write(&transcript, legacy).unwrap();
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "legacy".into(),
+        root.clone(),
+        Some(transcript.clone()),
+        vec![dir.join("unsupported.jsonl")],
+        vec![],
+        99,
+    );
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    save_interactive_session(&root, &record).unwrap();
+    let metadata = interactive_session_metadata_path(&root, record.id);
+    let before = fs::read(&metadata).unwrap();
+    save_workspace_tabs(
+        &root,
+        vec![WorkspaceTabState {
+            id: 8,
+            kind: WorkspaceTabKindState::Chat {
+                session_id: record.id,
+            },
+        }],
+        8,
+    );
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    assert!(app.tab_by_id(8).is_some());
+    app.start_restored_histories();
+    app.handle_tui_message_with_sender(rx.blocking_recv().unwrap(), &tx);
+    assert!(app.tab_by_id(8).is_none());
+    assert!(app.error_message.is_none());
+    assert_eq!(fs::read(metadata).unwrap(), before);
+    assert_eq!(fs::read_to_string(transcript).unwrap(), legacy);
+}
+
+#[test]
 fn workspace_state_persists_only_durable_tabs_and_pruned_panes() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -80075,6 +80548,9 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         saved_ask_turns: 0,
         pending_history: None,
         history_request: None,
+        pending_settings: None,
+        restoring_history: false,
+        transcript_only: false,
         history_error: None,
         semantic_transcript: Vec::new(),
         semantic_transcript_version: 0,

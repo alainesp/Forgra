@@ -81,7 +81,42 @@ pub(super) fn workspace_tab_state(tab: &MainTab, app: &TuiApp) -> Option<Workspa
                 expanded_output_steps: run.output.expanded_folders.clone(),
             }
         }
-        MainTabKind::ActiveTask(_) | MainTabKind::CodexSession(_) | MainTabKind::Process(_) => {
+        MainTabKind::CodexSession(chat) => {
+            if chat.is_draft || app.pane_tree.pane_for_tab(tab.id).is_none() {
+                return None;
+            }
+            let record = app
+                .interactive_sessions
+                .iter()
+                .find(|r| r.id == chat.session_id)?;
+            if let Some(key) = chat.ask {
+                WorkspaceTabKindState::Ask {
+                    task_id: key.task,
+                    sequence: key.sequence,
+                }
+            } else {
+                let saved_fork = record.harness == InteractiveHarness::OpenCode
+                    && record.linked_session.is_some()
+                    && chat.has_saved_thread();
+                let provisional = !saved_fork
+                    && record.turns.len() <= 1
+                    && (chat.pending_first_send.is_some()
+                        || (record.status == InteractiveSessionStatus::Running
+                            && record
+                                .turns
+                                .first()
+                                .and_then(|t| t.acp_launch.as_ref())
+                                .and_then(|launch| launch.submitted)
+                                == Some(false)));
+                if record.empty_review || provisional {
+                    return None;
+                }
+                WorkspaceTabKindState::Chat {
+                    session_id: chat.session_id,
+                }
+            }
+        }
+        MainTabKind::ActiveTask(_) | MainTabKind::Process(_) => {
             return None;
         }
     };
@@ -93,6 +128,7 @@ pub(super) fn main_tab_from_state(
     context: &WorkspaceRestoreContext<'_>,
 ) -> Option<MainTab> {
     let kind = match &saved.kind {
+        WorkspaceTabKindState::Chat { .. } | WorkspaceTabKindState::Ask { .. } => return None,
         WorkspaceTabKindState::Core { view } => {
             MainTabKind::Core(parse_main_view_id(view.as_str())?)
         }

@@ -1928,6 +1928,9 @@ async fn opencode_fork_receives_its_own_warning_once() -> anyhow::Result<()> {
     assert_eq!(opencode_warning_count(&child_transcript), 1);
 
     assert!(app.submit_focused_codex_session_turn(codex_launch_options("forked"), &tx));
+    assert!(capture_tui_state(&app).tabs.iter().any(|tab| {
+        matches!(tab.kind, WorkspaceTabKindState::Chat { session_id } if session_id == child)
+    }));
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     assert_eq!(opencode_warning_count(&child_transcript), 2);

@@ -84,6 +84,9 @@ pub(super) struct CodexSessionTab {
     pub(super) saved_ask_turns: usize,
     pub(super) pending_history: Option<(u64, u64)>,
     pub(super) history_request: Option<(Uuid, u64)>,
+    pub(super) pending_settings: Option<bool>,
+    pub(super) restoring_history: bool,
+    pub(super) transcript_only: bool,
     pub(super) history_error: Option<String>,
     pub(super) history: Option<(u64, tasks::SemanticTranscriptSource)>,
     pub(super) semantic_transcript: Vec<crate::artifacts::TranscriptEvent>,
@@ -117,6 +120,20 @@ pub(super) struct PendingFoldReveal {
 }
 
 impl CodexSessionTab {
+    pub(super) fn has_saved_thread(&self) -> bool {
+        let before_send = self.pending_first_send.as_ref().map_or(self, |p| &p.draft);
+        before_send
+            .thread_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+    }
+
+    pub(super) fn awaiting_validation(&self) -> bool {
+        self.history.is_none()
+            && self.pending_history.is_none()
+            && (self.history_request.is_some() || self.history_error.is_some())
+    }
+
     fn active_markdown_path(&self) -> Utf8PathBuf {
         if self.ask.is_some() {
             self.markdown_log_path.with_extension("partial")
@@ -167,6 +184,9 @@ impl CodexSessionTab {
             saved_ask_turns: 0,
             pending_history: None,
             history_request: None,
+            pending_settings: None,
+            restoring_history: false,
+            transcript_only: false,
             history_error: None,
             history: None,
             semantic_transcript: Vec::new(),
@@ -483,7 +503,10 @@ impl TuiApp {
     }
 
     pub(super) fn clear_chat_in_place(&mut self) {
-        let Some(chat) = self.focused_chat().filter(|chat| chat.ask.is_none()) else {
+        let Some(chat) = self
+            .focused_chat()
+            .filter(|chat| chat.ask.is_none() && !chat.transcript_only)
+        else {
             return;
         };
         let old_id = self.active_pane_tab_id().unwrap();
@@ -751,10 +774,13 @@ impl TuiApp {
         let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
             return false;
         };
-        if tab.history.is_none()
-            && tab.pending_history.is_none()
-            && (tab.history_request.is_some() || tab.history_error.is_some())
-        {
+        if tab.transcript_only {
+            if self.ensure_workspace_owner("submit a reply") {
+                self.error_message = Some("This conversation is read-only".into());
+            }
+            return true;
+        }
+        if tab.awaiting_validation() {
             self.error_message = Some(
                 tab.history_error
                     .clone()
@@ -924,10 +950,13 @@ impl TuiApp {
         let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
             return false;
         };
-        if tab.history.is_none()
-            && tab.pending_history.is_none()
-            && (tab.history_request.is_some() || tab.history_error.is_some())
-        {
+        if tab.transcript_only {
+            if self.ensure_workspace_owner("submit a reply") {
+                self.error_message = Some("This conversation is read-only".into());
+            }
+            return true;
+        }
+        if tab.awaiting_validation() {
             self.error_message = Some(
                 tab.history_error
                     .clone()

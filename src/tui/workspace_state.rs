@@ -76,7 +76,9 @@ fn validate_workspace_tab_state(tab: &WorkspaceTabState) -> Result<()> {
                 "file view_mode",
             )?;
         }
-        WorkspaceTabKindState::BacklogDetail { .. } => {}
+        WorkspaceTabKindState::Chat { .. }
+        | WorkspaceTabKindState::Ask { .. }
+        | WorkspaceTabKindState::BacklogDetail { .. } => {}
         WorkspaceTabKindState::GitDiff {
             target,
             layout_mode,
@@ -260,6 +262,76 @@ pub(super) fn apply_explorer_selection_workspace_state(
     }
 }
 
+impl TuiApp {
+    pub(super) fn restore_layout(&mut self, state: &TuiState) {
+        let mut chats = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for saved in &state.tabs {
+            if saved.id == 0 || !seen.insert(saved.id) {
+                continue;
+            }
+            let result = match saved.kind {
+                WorkspaceTabKindState::Chat { session_id } => {
+                    self.restore_standalone(session_id, saved.id)
+                }
+                WorkspaceTabKindState::Ask { task_id, sequence } => {
+                    let key = AskKey {
+                        task: task_id,
+                        sequence,
+                    };
+                    if self
+                        .interactive_sessions
+                        .iter()
+                        .any(|r| r.ask.as_ref().is_some_and(|a| a.key == key))
+                    {
+                        continue;
+                    }
+                    self.restore_ask_tab(key, saved.id)
+                }
+                _ => continue,
+            };
+            if let Ok(mut tab) = result {
+                // Gate submission even before the runtime installs its sender.
+                tab.restoring_history = true;
+                tab.history_request = Some((Uuid::new_v4(), tab.semantic_transcript_version));
+                chats.insert(
+                    saved.id,
+                    MainTab::new(saved.id, MainTabKind::CodexSession(Box::new(tab))),
+                );
+            }
+        }
+        let layout = restore_workspace_state(
+            state,
+            &self.base_dir,
+            &self.state_dir,
+            self.git_base_dir(),
+            &self.recent_tasks,
+            &self.backlog_items,
+            chats,
+        );
+        self.tabs = layout.tabs;
+        self.active_tab = layout.active_tab;
+        self.next_tab_id = layout.next_tab_id;
+        self.pane_tree = layout.pane_tree;
+        self.active_pane_id = layout.active_pane_id;
+        self.next_pane_id = layout.next_pane_id;
+        self.main_view = layout.main_view;
+    }
+
+    fn restore_standalone(&mut self, id: Uuid, tab_id: u64) -> Result<CodexSessionTab> {
+        anyhow::ensure!(!self.interactive_sessions.iter().any(|r| r.id == id));
+        let path = interactive_session_metadata_path(&self.state_dir, id);
+        let roots = crate::path_containment::ContainmentRoots::from_existing_dirs([(
+            self.state_dir.as_path(),
+            "workspace",
+        )])?;
+        roots.resolve_existing_file(&self.state_dir, &path, "session metadata")?;
+        let record = interactive_sessions::read_interactive_session(&path)?;
+        anyhow::ensure!(!record.empty_review);
+        self.build_saved_chat(&record, tab_id, true)
+    }
+}
+
 pub(super) fn restore_workspace_state(
     ui_state: &TuiState,
     base_dir: &Utf8Path,
@@ -267,6 +339,7 @@ pub(super) fn restore_workspace_state(
     git_base_dir: &Utf8Path,
     recent_tasks: &[RecentTask],
     backlog_items: &[BacklogItem],
+    mut chats: BTreeMap<u64, MainTab>,
 ) -> RestoredWorkspace {
     let context = WorkspaceRestoreContext {
         base_dir,
@@ -282,7 +355,10 @@ pub(super) fn restore_workspace_state(
         if saved.id == 0 || !seen_tab_ids.insert(saved.id) {
             continue;
         }
-        let Some(tab) = main_tab_from_state(saved, &context) else {
+        let Some(tab) = chats
+            .remove(&saved.id)
+            .or_else(|| main_tab_from_state(saved, &context))
+        else {
             continue;
         };
         if matches!(tab.kind, MainTabKind::Core(MainView::Dashboard)) {

@@ -1198,6 +1198,7 @@ async fn run_loop(
         });
     }
     app.runtime_tx = Some(app_tx.clone());
+    app.start_restored_histories();
     app.start_project_registration(&app_tx);
     app.start_onboarding_git_check(&app_tx);
     if app.owns_workspace() {

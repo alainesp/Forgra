@@ -112,6 +112,7 @@ impl<'a> PaneRestore<'a> {
                     return None;
                 }
                 self.max_pane_id = self.max_pane_id.max(*id);
+                let selected = tab_ids.get(*active);
                 let tab_ids = tab_ids
                     .iter()
                     .copied()
@@ -121,12 +122,10 @@ impl<'a> PaneRestore<'a> {
                 if tab_ids.is_empty() {
                     return None;
                 }
-                Some(PaneNode::leaf_from_parts(
-                    *id,
-                    tab_ids,
-                    *active,
-                    *tab_scroll,
-                ))
+                let active = selected
+                    .and_then(|id| tab_ids.iter().position(|t| t == id))
+                    .unwrap_or(*active);
+                Some(PaneNode::leaf_from_parts(*id, tab_ids, active, *tab_scroll))
             }
             WorkspacePaneNode::Split {
                 axis,

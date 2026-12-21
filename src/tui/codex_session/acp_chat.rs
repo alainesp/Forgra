@@ -417,6 +417,14 @@ impl TuiApp {
         &self,
         record: &InteractiveSessionRecord,
     ) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
+        self.validated_chat_paths(record, false)
+    }
+
+    fn validated_chat_paths(
+        &self,
+        record: &InteractiveSessionRecord,
+        restoring: bool,
+    ) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
         let log_dir = forgra_root(&self.state_dir).join(CODEX_SESSION_LOG_DIR);
         let checkout = crate::path_containment::ContainmentRoots::from_existing_dirs([(
             self.state_dir.as_path(),
@@ -450,13 +458,12 @@ impl TuiApp {
                 .context("ACP session has no transcript path")?,
             "md",
         )?;
-        let jsonl = validate(
-            record
-                .log_paths
-                .first()
-                .context("ACP session has no log path")?,
-            "jsonl",
-        )?;
+        let jsonl = match record.log_paths.first() {
+            Some(path) => validate(path, "jsonl")?,
+            // A transcript-only tab never writes to the turn log.
+            None if restoring => Utf8PathBuf::new(),
+            None => anyhow::bail!("ACP session has no log path"),
+        };
         Ok((markdown, jsonl))
     }
 
@@ -554,23 +561,55 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn request_chat_history(&mut self, id: u64, initial: bool) {
-        let Some(tx) = self.runtime_tx.clone() else {
-            return;
-        };
+        if let Some(job) = self.chat_history_job(id, initial) {
+            std::thread::spawn(job);
+        }
+    }
+
+    pub(in crate::tui) fn start_restored_histories(&mut self) {
+        let mut ids = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                matches!(&t.kind, MainTabKind::CodexSession(chat) if chat.restoring_history)
+                    .then_some(t.id)
+            })
+            .collect::<Vec<_>>();
+        ids.sort_by_key(|&id| {
+            let visible = self
+                .pane_tree
+                .pane_for_tab(id)
+                .and_then(|pane| self.pane_tree.tab_id_for_pane(pane))
+                == Some(id);
+            (self.active_pane_tab_id() != Some(id), !visible)
+        });
+        let jobs = ids
+            .into_iter()
+            .filter_map(|id| self.chat_history_job(id, true))
+            .collect::<Vec<_>>();
+        if !jobs.is_empty() {
+            std::thread::spawn(move || {
+                for job in jobs {
+                    job();
+                }
+            });
+        }
+    }
+
+    fn chat_history_job(&mut self, id: u64, initial: bool) -> Option<impl FnOnce() + Send + use<>> {
+        let tx = self.runtime_tx.clone()?;
         let folds = self
             .transcript_fold_states
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        let Some(tab) = self.codex_session_tab_mut_by_id(id) else {
-            return;
-        };
+        let tab = self.codex_session_tab_mut_by_id(id)?;
         let boundary = tab
             .pending_history
             .map(|v| v.0)
             .or_else(|| tab.history.as_ref().map(|(size, _)| *size));
         if !initial && boundary.unwrap_or_default() == 0 {
-            return;
+            return None;
         }
         let path = tab.markdown_log_path.clone();
         let session = tab.session_id;
@@ -580,48 +619,63 @@ impl TuiApp {
             .pending_history
             .map_or(tab.saved_ask_turns, |(count, _)| count as usize);
         let version = tab.semantic_transcript_version;
+        let recover = tab.restoring_history && self.owns_workspace();
         let persist_new = initial && self.owns_workspace();
         let request = Uuid::new_v4();
-        let Some(mut record) = self
+        let mut record = self
             .interactive_sessions
             .iter()
-            .find(|r| r.id == session)
-            .cloned()
-        else {
-            return;
-        };
+            .find(|r| r.id == session)?
+            .clone();
         self.codex_session_tab_mut_by_id(id)
             .unwrap()
             .history_request = Some((request, version));
-        std::thread::spawn(move || {
-            let result = if record.ask.is_some() {
+        Some(move || {
+            let mut recovered = None;
+            let mut load = || {
+                let Some(ask) = &record.ask else {
+                    return Self::load_chat_history(&record, &path, &folds, boundary);
+                };
+                let key = ask.key;
+                if recover && record.status.is_running() {
+                    key.recover(&base)?;
+                    let saved = key.load(&base)?.context("Missing Ask conversation")?;
+                    anyhow::ensure!(
+                        saved.id == session
+                            && saved.harness == record.harness
+                            && saved.cwd == record.cwd,
+                        "Ask conversation changed"
+                    );
+                    recovered = Some(saved.clone());
+                    record = saved;
+                }
                 record.turns.truncate(turns);
-                crate::tui::ask_chat::bounded_ask_history(
+                let history = crate::tui::ask_chat::bounded_ask_history(
                     &base,
                     &record,
                     &folds,
                     false,
                     ask_boundary,
-                )
-                .and_then(|history| {
-                    if persist_new
-                        && let Some(ask) = &record.ask
-                        && record.turns.is_empty()
-                    {
-                        let store = ask.key.store(&base)?;
-                        let _lock = store.acquire_execution_lock()?;
-                        if ask.key.load(&base)?.is_none() {
-                            save_interactive_session(&base, &record)?;
-                        }
+                )?;
+                if persist_new && record.turns.is_empty() {
+                    let store = key.store(&base)?;
+                    let _lock = store.acquire_execution_lock()?;
+                    if key.load(&base)?.is_none() {
+                        save_interactive_session(&base, &record)?;
                     }
-                    Ok(history)
-                })
-            } else {
-                Self::load_chat_history(&record, &path, &folds, boundary)
-            }
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(TuiMessage::ChatHistory(request, id, Box::new(result)));
-        });
+                }
+                Ok(history)
+            };
+            let result = load().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(TuiMessage::ChatHistory(
+                request,
+                id,
+                Box::new(crate::tui::messages::ChatHistoryResult {
+                    history: result,
+                    recovered,
+                }),
+            ));
+        })
     }
 
     pub(in crate::tui) fn publish_chat_history(
@@ -641,6 +695,24 @@ impl TuiApp {
             return;
         }
         tab.history_request = None;
+        // A failed validation must never discard input typed while loading.
+        if tab.restoring_history
+            && result.is_err()
+            && let Some(index) = self.tab_index_by_id(id)
+            && !self.has_unsent_chat(&self.tabs[index])
+        {
+            let focus = self.focus_pane;
+            let active = self.active_pane_tab_id();
+            self.remove_tab_by_index(index);
+            if active == self.active_pane_tab_id() {
+                self.focus_pane = focus;
+            }
+            return;
+        }
+        let Some(tab) = self.codex_session_tab_mut_by_id(id) else {
+            return;
+        };
+        tab.restoring_history = false;
         let mut matching_reveal = false;
         if let Some(pending) = tab.pending_fold_reveal.as_mut()
             && pending.history_request == Some(request)
@@ -702,6 +774,13 @@ impl TuiApp {
                 tab.history_error = None;
                 let warning = history.1.warning.clone();
                 tab.history = Some(history);
+                if !tab.transcript_only
+                    && let Some(picked_effort) = tab.pending_settings.take()
+                {
+                    let session = tab.session_id;
+                    let ask = tab.ask.is_some();
+                    self.persist_chat_selection(session, ask, picked_effort);
+                }
                 if warning.is_some() {
                     self.error_message = warning;
                 }
@@ -752,9 +831,30 @@ impl TuiApp {
         foreground: bool,
     ) -> Result<()> {
         let id = self.next_tab_id;
-        let background = self.runtime_tx.is_some();
+        let tab = self.build_saved_chat(record, id, false)?;
+        if foreground {
+            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
+        } else {
+            self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(tab)));
+        }
+        if self.runtime_tx.is_some() {
+            self.request_chat_history(id, true);
+        }
+        Ok(())
+    }
+
+    pub(in crate::tui) fn build_saved_chat(
+        &mut self,
+        record: &InteractiveSessionRecord,
+        id: u64,
+        restoring: bool,
+    ) -> Result<CodexSessionTab> {
+        let background = restoring || self.runtime_tx.is_some();
         let (markdown, jsonl, mut events) = if background {
-            let (markdown, jsonl) = self.chat_paths(record)?;
+            let (markdown, jsonl) = self.validated_chat_paths(record, restoring)?;
+            if restoring {
+                anyhow::ensure!(markdown.is_file(), "Missing conversation transcript");
+            }
             (markdown, jsonl, Vec::new())
         } else {
             self.read_chat_replay(record)?
@@ -776,8 +876,12 @@ impl TuiApp {
                 && !session.opencode_context_matches_current_model()
             {
                 session.opencode_context = None;
-                let _ =
-                    crate::artifacts::write_json(session_file(&self.state_dir, record.id), session);
+                if !restoring {
+                    let _ = crate::artifacts::write_json(
+                        session_file(&self.state_dir, record.id),
+                        session,
+                    );
+                }
             }
             let acp_settings = state.as_ref().ok().cloned();
             let (thread_id, reopen_error) = match state {
@@ -827,7 +931,17 @@ impl TuiApp {
         for event in events {
             append_codex_session_semantic_event(&mut tab, event);
         }
-        if let Some(error) = reopen_error {
+        tab.transcript_only = restoring
+            && (record.log_paths.is_empty()
+                || !self.can_reopen_chat(record)
+                || tab.acp_settings.as_ref().is_some_and(|s| {
+                    s.cwd != record.cwd
+                        || s.provider().harness_kind() != record.harness.harness_kind()
+                })
+                || tab.thread_id.as_deref().is_none_or(|s| s.trim().is_empty()));
+        if tab.transcript_only {
+            tab.title.push_str(" (read-only)");
+        } else if let Some(error) = reopen_error {
             append_codex_session_failure(&mut tab, &error);
             tab.status = CodexSessionStatus::Failed(error);
         }
@@ -850,25 +964,21 @@ impl TuiApp {
         let selection = record.agent_selection.clone();
         let mut record = record.clone();
         record.attach_live_tab(id);
-        save_interactive_session(&self.state_dir, &record)?;
+        if !restoring {
+            save_interactive_session(&self.state_dir, &record)?;
+        }
         if let Some(r) = self
             .interactive_sessions
             .iter_mut()
             .find(|r| r.id == record.id)
         {
             *r = record;
+        } else if restoring {
+            self.interactive_sessions.push(record);
         }
         self.invalidate_session_usage(tab.session_id);
         let tab_harness = tab.harness;
         let tab_session_id = tab.session_id;
-        if foreground {
-            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
-        } else {
-            self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(tab)));
-        }
-        if background {
-            self.request_chat_history(id, true);
-        }
         let apply_settings = |composer: &mut ComposerState,
                               settings: &Option<(InteractivePreset, HarnessOptions)>,
                               selection: &Option<AgentSelection>| {
@@ -894,9 +1004,7 @@ impl TuiApp {
                 target.effort = None;
             }
         };
-        if foreground {
-            apply_settings(&mut self.composer, &settings, &selection);
-        } else {
+        if !tab.transcript_only {
             let base_config = self
                 .chat_composer
                 .as_ref()
@@ -909,7 +1017,7 @@ impl TuiApp {
             apply_settings(&mut composer, &settings, &selection);
             self.chat_drafts.insert(tab_session_id, composer);
         }
-        Ok(())
+        Ok(tab)
     }
 }
 

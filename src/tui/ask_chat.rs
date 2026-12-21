@@ -384,7 +384,14 @@ impl AskKey {
     }
 
     pub(super) fn validated_task(self, base: &Utf8Path) -> Result<(ArtifactStore, TaskMetadata)> {
-        let store = ArtifactStore::open(base, self.task)?;
+        self.check_task(base, ArtifactStore::open(base, self.task)?)
+    }
+
+    fn check_task(
+        self,
+        base: &Utf8Path,
+        store: ArtifactStore,
+    ) -> Result<(ArtifactStore, TaskMetadata)> {
         let metadata = store.read_metadata()?;
         anyhow::ensure!(
             (ask_execution(&metadata).is_some()
@@ -992,7 +999,9 @@ impl TuiApp {
 
     pub(super) fn sync_chat_composer(&mut self) {
         let next = self.active_pane_tab().and_then(|t| match &t.kind {
-            MainTabKind::CodexSession(tab) => Some((tab.session_id, tab.harness, tab.ask)),
+            MainTabKind::CodexSession(tab) if !tab.transcript_only => {
+                Some((tab.session_id, tab.harness, tab.ask))
+            }
             _ => None,
         });
         if next.map(|t| t.0) == self.chat_composer.as_ref().map(|(id, _)| *id) {
@@ -1089,6 +1098,33 @@ impl TuiApp {
             return Ok(());
         }
         let background = self.runtime_tx.is_some();
+        let tab_id = self.next_tab_id;
+        let tab = self.build_ask_tab(key, tab_id, store, metadata, background, false)?;
+        self.invalidate_task_dashboard_projection(None);
+        self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+        if background {
+            self.request_chat_history(tab_id, true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_ask_tab(&mut self, key: AskKey, id: u64) -> Result<CodexSessionTab> {
+        let preview = ArtifactStore::preview_task(&self.state_dir, key.task)?;
+        let (store, metadata) = key.check_task(&self.state_dir, preview)?;
+        self.build_ask_tab(key, id, store, metadata, true, true)
+    }
+
+    fn build_ask_tab(
+        &mut self,
+        key: AskKey,
+        tab_id: u64,
+        store: ArtifactStore,
+        metadata: TaskMetadata,
+        background: bool,
+        restoring: bool,
+    ) -> Result<CodexSessionTab> {
+        let base = &self.state_dir;
+        let report = report_execution(&store, &metadata);
         let original = if background {
             Vec::new()
         } else {
@@ -1123,7 +1159,6 @@ impl TuiApp {
         };
         let cwd = metadata.target.clone();
         let dir = key.dir(base);
-        let tab_id = self.next_tab_id;
         let paths = ask_turn_paths(&dir, 1);
         let mut record = if let Some(saved) = saved {
             anyhow::ensure!(
@@ -1195,7 +1230,13 @@ impl TuiApp {
         tab.saved_ask_turns = record.turns.len();
         tab.thread_id = record.ask.as_ref().and_then(|a| a.thread_id.clone());
         if harness.is_acp() {
-            tab.acp_settings = read_json(dir.join("acp.json")).ok();
+            tab.acp_settings = if restoring {
+                key.resume_session(&self.state_dir, &record.cwd, &record)
+                    .ok()
+                    .flatten()
+            } else {
+                read_json(dir.join("acp.json")).ok()
+            };
         }
         if harness == InteractiveHarness::OpenCode
             && let Some(context) = tab
@@ -1217,13 +1258,15 @@ impl TuiApp {
         self.interactive_sessions
             .retain(|r| r.ask.as_ref().is_none_or(|a| a.key != key));
         self.invalidate_session_usage(record.id);
+        tab.transcript_only = restoring
+            && (!self.owns_workspace()
+                || if harness.is_acp() {
+                    tab.acp_settings.is_none()
+                } else {
+                    tab.thread_id.as_deref().is_none_or(|s| s.trim().is_empty())
+                });
         self.interactive_sessions.push(record);
-        self.invalidate_task_dashboard_projection(None);
-        self.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
-        if background {
-            self.request_chat_history(tab_id, true);
-        }
-        Ok(())
+        Ok(tab)
     }
 }
 
@@ -1392,37 +1435,49 @@ impl AskKey {
     }
 
     pub fn acp_resume(self, base: &Utf8Path, cwd: &Utf8Path) -> Result<bool> {
-        let path = self.dir(base).join("acp.json");
         let record = self.load(base)?.context("Missing Ask session")?;
-        let harness = record.harness;
+        let Some(session) = self.resume_session(base, cwd, &record)? else {
+            return Ok(false);
+        };
+        let path = self.dir(base).join("acp.json");
         let ask = record.ask.context("Missing Ask link")?;
+        if ask.thread_id.is_none() || !path.try_exists()? {
+            write_json(path, &session)?;
+        }
+        Ok(true)
+    }
+
+    fn resume_session(
+        self,
+        base: &Utf8Path,
+        cwd: &Utf8Path,
+        record: &InteractiveSessionRecord,
+    ) -> Result<Option<crate::acp::Session>> {
+        let path = self.dir(base).join("acp.json");
+        let harness = record.harness;
+        let ask = record.ask.as_ref().context("Missing Ask link")?;
         // A prepared ACP session can exist before its first prompt is sent.
         // Only the committed identity may authorize resuming that local file.
         let prior = if path.try_exists()? && ask.thread_id.is_some() {
             Some(read_json::<crate::acp::Session>(&path)?)
         } else if ask.first_turn != 0 {
-            return Ok(false);
+            return Ok(None);
         } else {
             let (store, metadata) = self.validated_task(base)?;
             if report_execution(&store, &metadata) == Some(self)
                 || ask_execution(&metadata) != Some(self)
             {
-                return Ok(false);
+                return Ok(None);
             }
             let saved = crate::harness_adapters::AcpRecovery::path(&store, "ask")
                 .with_extension("session.json");
             read_json::<crate::acp::Session>(saved).ok()
         };
-        let Some(session) = prior.filter(|s| {
-            s.cwd == cwd
+        Ok(prior.filter(|s| {
+            !s.session_id.trim().is_empty()
+                && s.cwd == cwd
                 && s.provider().harness_kind() == harness.harness_kind()
                 && ask.thread_id.as_ref().is_none_or(|id| id == &s.session_id)
-        }) else {
-            return Ok(false);
-        };
-        if ask.thread_id.is_none() || !path.try_exists()? {
-            write_json(path, &session)?;
-        }
-        Ok(true)
+        }))
     }
 }

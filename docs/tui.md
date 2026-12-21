@@ -25,7 +25,7 @@ Launch from the intended target checkout. Startup discovers the nearest Git root
 
 The startup warning “Not inside a git repository” incorrectly says read-only workflows can run there. Every workflow, including Ask, needs a Git target with a commit. In Explorer select a directory inside a valid checkout and press `t` to set the workflow target. Selecting a file won’t work. This changes the target for new work and leaves existing chat directories alone.
 
-Startup tries to acquire the workspace lock at `.forgra/tui-owner.lock`. The owner recovers interrupted tasks, interactive sessions and queue state, reconciles pending deliveries and restores queued `tui-launch.json` manifests as their records arrive. It automatically starts eligible tasks and drains runnable queue items, which can commit or push without further input. Dashboard opens while task, queue, repository, connector, Backlog and audit data load in the background.
+Startup tries to acquire the workspace lock at `.forgra/tui-owner.lock`. The owner recovers interrupted tasks, interactive sessions and queue state, reconciles pending deliveries and restores queued `tui-launch.json` manifests as their records arrive. It automatically starts eligible tasks and drains runnable queue items, which can commit or push without further input. The saved workspace opens while chat history, task, queue, repository, connector, Backlog and audit data load in the background.
 
 If another TUI holds the lock or acquisition fails, the new window shows a warning and opens **passively**. Use it to inspect saved state. It leaves running tasks and sessions alone and cannot launch work, drain or edit the queue, apply onboarding, refresh the model catalog, prune worktrees, change settings or publish Backlog items. Return to the owner to act, or close the owner cleanly and relaunch from the same checkout. See [first run](cli.md#first-run).
 
@@ -44,13 +44,20 @@ Activating an enabled project validates that its folder still exists as a direct
 | Restored from `.forgra/tui-state.json` | Deliberately transient |
 | --- | --- |
 | Selected side panel, visibility, width, and compatible focus | Active-task output tabs |
-| Explorer expansion/selection and Git status/history selection/scroll | Live Codex app-server, Antigravity ACP, and OpenCode ACP tabs |
+| Explorer expansion/selection and Git status/history selection/scroll | Never-sent chat drafts and unsent follow-ups |
 | Backlog selection/scroll and Charts filters | Local `/terminal` process tabs |
 | Prompt history | Preview/render caches and collapsed paste markers |
 | Core tabs; read-only file, Backlog detail, Git diff, and task detail tabs | In-memory app-server and ACP thread/session state |
 | A pane tree pruned to durable tabs, including Markdown source/preview mode | Agent-worktree diff tabs |
+| Saved Codex, Antigravity, OpenCode and Ask conversation tabs | Pending approvals and queued messages |
 
 Invalid or non-durable saved tabs are pruned. Unreferenced valid tabs attach to the first pane, and Dashboard is injected if missing. A Backlog detail tab restores only while its item still exists.
+
+Open conversations return automatically in their saved pane and tab order, with compatible keyboard focus, saved settings and an empty prompt. Ask follow-ups remain tied to the original answer execution and keep their read-only restrictions. History loads at the latest message with normal activity folding, starting with the active chat, then other visible chats, then hidden tabs. You can draft while a resumable chat loads. Sending waits for transcript validation.
+
+Startup recovers interrupted turns without restarting them, launching a chat provider or resending input. Passive windows and conversations missing provider resume data show available history read-only. Missing or unusable conversations are skipped. Closing or detaching a tab, including with `/clear`, keeps it out of the next layout. Discarding an unsent follow-up leaves the saved conversation open on restart.
+
+The layout stores only a session ID or an Ask task ID and execution sequence for each chat. Older layouts remain readable. Chats omitted by earlier versions return only after you reopen them and Forgra saves the layout. After an abrupt exit, restoration uses the last successfully saved layout.
 
 ### Responsive side panel
 

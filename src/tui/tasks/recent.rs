@@ -121,13 +121,26 @@ fn recent_task_metadata_signature(path: &Utf8Path) -> Result<RecentTaskMetadataS
 
 #[cfg(test)]
 pub(in crate::tui) fn recover_running_tasks_on_startup(base: &Utf8Path) -> Result<usize> {
-    recover_startup_tasks(base, &mut Vec::new())
+    recover_startup_tasks(base, &mut Vec::new(), &[])
 }
 
 pub(in crate::tui) fn recover_startup_tasks(
     base: &Utf8Path,
     finishes: &mut Vec<crate::tui::app::PendingFinish>,
+    tabs: &[WorkspaceTabState],
 ) -> Result<usize> {
+    let mut restored = std::collections::HashMap::<_, Vec<_>>::new();
+    for tab in tabs {
+        if let WorkspaceTabKindState::Ask { task_id, sequence } = tab.kind {
+            restored.entry(task_id).or_default().push(sequence);
+        }
+    }
+    let has_unfinished_transcript = |task: &TaskMetadata| {
+        task.step_executions
+            .iter()
+            .flat_map(|e| &e.transcripts)
+            .any(|t| t.status == crate::artifacts::TranscriptStatus::Running)
+    };
     let tasks_dir = tasks_root(base);
     if !tasks_dir.exists() {
         return Ok(0);
@@ -143,6 +156,22 @@ pub(in crate::tui) fn recover_startup_tasks(
         let task_dir = utf8_path_buf(entry.path(), "task path")?;
         let metadata_path = task_metadata_path(&task_dir);
         if !metadata_path.exists() {
+            continue;
+        }
+        // A restored Ask with no other recovery work is validated by the history worker.
+        if !restored.is_empty()
+            && let Some(id) = task_dir
+                .file_name()
+                .and_then(|name| Uuid::parse_str(name).ok())
+            && let Some(sequences) = restored.get(&id)
+            && let Ok(preview) = ArtifactStore::preview_task(base, id)
+            && let Ok(task) = preview.read_metadata()
+            && task.is_user_ask()
+            && crate::diagnostic::origin(&task).is_none()
+            && task.status != TaskStatus::Running
+            && !has_unfinished_transcript(&task)
+            && ask_executions(&task).all(|key| sequences.contains(&key.sequence))
+        {
             continue;
         }
         let Some(metadata) =
@@ -169,12 +198,7 @@ pub(in crate::tui) fn recover_startup_tasks(
                 Err(error) => tracing::warn!("Cannot recover Ask chat for {task_dir}: {error:#}"),
             }
         }
-        let unfinished = metadata.step_executions.iter().any(|execution| {
-            execution
-                .transcripts
-                .iter()
-                .any(|record| record.status == crate::artifacts::TranscriptStatus::Running)
-        });
+        let unfinished = has_unfinished_transcript(&metadata);
         if metadata.status == TaskStatus::Running || unfinished {
             let store = ArtifactStore::open(base, metadata.id)?;
             let Some(_owner) = store.try_acquire_execution_lock()? else {

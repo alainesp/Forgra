@@ -1,6 +1,11 @@
 use super::app::PendingFinish;
 use super::*;
 
+pub(super) struct ChatHistoryResult {
+    pub history: Result<(u64, tasks::SemanticTranscriptSource), String>,
+    pub recovered: Option<InteractiveSessionRecord>,
+}
+
 pub(super) enum TuiMessage {
     CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
     CatalogError(String),
@@ -19,11 +24,7 @@ pub(super) enum TuiMessage {
         TaskKey,
         Box<Result<tasks::SemanticTranscriptSource, String>>,
     ),
-    ChatHistory(
-        Uuid,
-        u64,
-        Box<Result<(u64, tasks::SemanticTranscriptSource), String>>,
-    ),
+    ChatHistory(Uuid, u64, Box<ChatHistoryResult>),
     TranscriptLoaded(
         Uuid,
         u64,
@@ -474,7 +475,25 @@ impl TuiApp {
                 }
             }
             TuiMessage::ChatHistory(request, tab, result) => {
-                self.publish_chat_history(request, tab, *result)
+                if let Some(mut recovered) = result.recovered
+                    && let Some(chat) = self.codex_session_tab_mut_by_id(tab)
+                    && chat.history_request.is_some_and(|(id, _)| id == request)
+                    && chat.session_id == recovered.id
+                {
+                    chat.transcript_only |= recovered.status.is_running();
+                    self.invalidate_session_usage(recovered.id);
+                    self.invalidate_task_dashboard_projection(None);
+                    recovered.attach_live_tab(tab);
+                    if let Some(record) = self
+                        .interactive_sessions
+                        .iter_mut()
+                        .find(|r| r.id == recovered.id)
+                    {
+                        *record = recovered;
+                    }
+                    self.sync_chat_composer();
+                }
+                self.publish_chat_history(request, tab, result.history)
             }
             TuiMessage::TranscriptLoaded(request, tab, path, result) => {
                 self.publish_transcript(request, tab, path, *result)

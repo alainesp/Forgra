@@ -300,6 +300,28 @@ impl TranscriptFoldState {
         paused: bool,
         below: impl ExactSizeIterator<Item = &'a [Span<'static>]>,
     ) -> bool {
+        self.check_new_output(version, paused, below.len(), || {
+            let mut hash = DefaultHasher::new();
+            for row in below {
+                hash_output_row(&mut hash, row);
+            }
+            hash.finish()
+        })
+    }
+
+    pub(super) fn cached_new_output(&mut self, version: u64, paused: bool, below: &[u64]) -> bool {
+        self.check_new_output(version, paused, below.len(), || {
+            below.first().copied().unwrap_or_default()
+        })
+    }
+
+    fn check_new_output(
+        &mut self,
+        version: u64,
+        paused: bool,
+        rows: usize,
+        signature: impl FnOnce() -> u64,
+    ) -> bool {
         if !paused {
             self.paused_version = None;
             self.paused_top = None;
@@ -309,28 +331,12 @@ impl TranscriptFoldState {
         }
         if self.paused_version == Some(version)
             && self.below_signature.is_some()
-            && self.below_rows == below.len()
+            && self.below_rows == rows
         {
             return self.unseen;
         }
-        self.below_rows = below.len();
-        let mut hash = DefaultHasher::new();
-        for row in below {
-            row.len().hash(&mut hash);
-            for span in row {
-                let text = span.content.as_ref();
-                // Animated spinner frames alone are not new content.
-                if span.style.add_modifier.contains(Modifier::BOLD)
-                    && matches!(text, "◐" | "◓" | "◑" | "◒" | "-" | "\\" | "|" | "/")
-                {
-                    continue;
-                }
-                text.split_once(" Running ")
-                    .map_or(text, |(_, tail)| tail)
-                    .hash(&mut hash);
-            }
-        }
-        let signature = hash.finish();
+        self.below_rows = rows;
+        let signature = signature();
         if self.below_rows == 0 {
             self.unseen = false;
         } else if self.paused_version.is_some_and(|v| v != version)
@@ -354,6 +360,47 @@ impl TranscriptFoldState {
         self.pages.hash(&mut hasher);
         hasher.finish()
     }
+}
+
+fn hash_output_row(hash: &mut DefaultHasher, row: &[Span<'static>]) {
+    row.len().hash(hash);
+    for span in row {
+        let text = span.content.as_ref();
+        // Animated spinner frames alone are not new content.
+        if span.style.add_modifier.contains(Modifier::BOLD)
+            && matches!(text, "◐" | "◓" | "◑" | "◒" | "-" | "\\" | "|" | "/")
+        {
+            continue;
+        }
+        text.split_once(" Running ")
+            .map_or(text, |(_, tail)| tail)
+            .hash(hash);
+    }
+}
+
+// Hash from the tail once during layout so each possible viewport bottom
+// has a signature for all the rows below it.
+pub(super) fn transcript_suffix_signatures(text: &Text<'static>) -> Vec<u64> {
+    let mut hash = DefaultHasher::new();
+    let mut signatures = vec![0; text.lines.len()];
+    for (line, signature) in text.lines.iter().zip(&mut signatures).rev() {
+        hash_output_row(&mut hash, &line.spans);
+        *signature = hash.finish();
+    }
+    signatures
+}
+
+#[test]
+fn large_preview_cached_new_output_tracks_only_the_paused_suffix() {
+    let original = transcript_suffix_signatures(&Text::from("first\nsecond\nlast"));
+    let changed = transcript_suffix_signatures(&Text::from("above\nsecond\nlast"));
+    let appended = transcript_suffix_signatures(&Text::from("above\nsecond\nlast\nnew"));
+    let mut state = TranscriptFoldState::default();
+    assert!(!state.cached_new_output(1, true, &original));
+    assert!(!state.cached_new_output(1, true, &original[1..]));
+    assert!(!state.cached_new_output(2, true, &changed[1..]));
+    assert!(state.cached_new_output(3, true, &appended[1..]));
+    assert!(!state.cached_new_output(3, true, &[]));
 }
 
 #[derive(Clone, Copy, Debug)]

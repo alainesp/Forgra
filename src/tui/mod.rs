@@ -156,6 +156,7 @@ mod harness_limits;
 mod interactive;
 mod interactive_sessions;
 mod notifications;
+mod preview_layout;
 use self::ask_chat::*;
 mod limit_forecast;
 mod markdown;

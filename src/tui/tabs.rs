@@ -45,6 +45,7 @@ pub(super) struct FileTab {
     pub(super) path: Utf8PathBuf,
     pub(super) title: String,
     pub(super) content: FileContent,
+    pub(super) layout: Box<FileLayout>,
     pub(super) session_preview: Option<std::sync::Arc<tasks::ArtifactPreviewSource>>,
     pub(super) transcript_max_scroll: Option<usize>,
     pub(super) view_mode: FileViewMode,
@@ -62,6 +63,7 @@ pub(super) enum FileViewMode {
 #[derive(Debug, Clone)]
 pub(super) enum FileContent {
     Text(Vec<String>),
+    Large(std::sync::Arc<Vec<String>>),
     Binary,
     TooLarge(u64),
     Unreadable(String),

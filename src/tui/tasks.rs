@@ -1323,12 +1323,28 @@ impl TuiApp {
         if view.requested.map(|(_, folds)| folds) != Some(view.folds.signature()) {
             return;
         }
-        self.task_transcript_replay_cache.remove(&tab);
         match result {
             Ok(source) => {
                 let initial = !view.loaded;
+                if !initial
+                    && view
+                        .source
+                        .as_ref()
+                        .is_some_and(|old| old.same_preview(&source))
+                {
+                    return;
+                }
+                self.task_transcript_replay_cache.remove(&tab);
                 view.loaded = true;
-                view.source = Some(source);
+                view.revision += 1;
+                if !initial {
+                    view.navigation = Default::default();
+                }
+                let large = source.needs_layout_worker();
+                view.source = Some(source.into());
+                if !large {
+                    self.task_artifact_preview_cache.remove(&tab);
+                }
                 let following = view.folds.section.is_none();
                 if initial
                     && let Some(MainTabKind::File(file)) =
@@ -1348,16 +1364,23 @@ impl TuiApp {
                 if let Some(ArtifactPreviewSource {
                     content: TranscriptAwareContent::Semantic(source),
                     ..
-                }) = &mut view.source
+                }) = view.source.as_mut().and_then(std::sync::Arc::get_mut)
                 {
                     source.warning = Some(message);
                 } else if !view.loaded {
-                    view.source = Some(ArtifactPreviewSource::notice(message));
+                    view.source = Some(ArtifactPreviewSource::notice(message).into());
+                }
+                if !view.loaded
+                    || view
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| !s.needs_layout_worker())
+                {
+                    self.task_artifact_preview_cache.remove(&tab);
                 }
                 self.error_message = Some(error);
             }
         }
-        self.task_artifact_preview_cache.remove(&tab);
     }
 
     pub(in crate::tui) fn task_artifact_preview(
@@ -1371,6 +1394,7 @@ impl TuiApp {
         let file_tab = self.tabs.iter().any(|tab|tab.id==tab_id && matches!(&tab.kind,MainTabKind::File(file) if file.transcript_max_scroll.is_some()));
         let background = self.runtime_tx.is_some();
         let generation = self.task_dashboard_projection.published_generation();
+        let mut revision = 0;
         let mut snapshot = None;
         let fold_state = if background {
             let view = self
@@ -1414,9 +1438,14 @@ impl TuiApp {
                     ));
                 });
             }
-            snapshot = Some(&*view.source.get_or_insert_with(|| {
-                ArtifactPreviewSource::notice("Loading transcript...".into())
-            }));
+            revision = view.revision;
+            snapshot = Some(
+                view.source
+                    .get_or_insert_with(|| {
+                        ArtifactPreviewSource::notice("Loading transcript...".into()).into()
+                    })
+                    .clone(),
+            );
             &mut view.folds
         } else {
             self.task_artifact_views
@@ -1437,11 +1466,11 @@ impl TuiApp {
                 MainTabKind::File(file) if file.path == path => file.session_preview.as_deref(),
                 _ => None,
             });
-        let session = snapshot.or(session);
+        let session = snapshot.as_deref().or(session);
         let key = TaskArtifactPreviewCacheKey {
             path: path.to_path_buf(),
             file: if session.is_some() {
-                FileSignature::Session(if background { 0 } else { generation })
+                FileSignature::Session(if background { revision } else { generation })
             } else {
                 file_signature(path)
             },
@@ -1450,6 +1479,10 @@ impl TuiApp {
             markdown_options,
             transcript_fold_signature: fold_state.signature(),
             preview_width: area.width,
+            terminal_size: snapshot
+                .as_ref()
+                .filter(|source| source.replay.is_some())
+                .map(|_| task_terminal_size_for_content_area(area)),
             animation_frame: cached_has_running_commands.then_some(animation_frame),
         };
         if let Some(cache) = self.task_artifact_preview_cache.get_mut(&tab_id)
@@ -1469,45 +1502,79 @@ impl TuiApp {
             .task_artifact_preview_cache
             .get(&tab_id)
             .is_some_and(|cache| cache.key == key);
+        let large = snapshot.as_ref().is_some_and(|s| s.needs_layout_worker());
+        if !large && let Some(job) = self.artifact_jobs.get_mut(&tab_id) {
+            job.use_cached();
+            if !job.busy() {
+                self.artifact_jobs.remove(&tab_id);
+            }
+        }
         if !cache_valid {
-            let mut render = renderable_artifact_text(
-                &key,
-                session,
-                fold_state,
-                animation_frame,
-                self.task_artifact_preview_cache
-                    .get(&tab_id)
-                    .filter(|cache| cache.key.path == path)
-                    .map_or(&[][..], |cache| cache.semantic_header_lines.as_slice()),
-            );
-            let key = TaskArtifactPreviewCacheKey {
-                transcript_fold_signature: fold_state.signature(),
-                animation_frame: render.has_running_commands.then_some(animation_frame),
-                ..key
-            };
-            let (text, semantic_header_lines) = wrap_calls(
-                &render.text,
-                &render.semantic_header_lines,
-                &render.messages,
-                area.width,
-                &mut render.calls,
-                &mut render.links,
-            );
-            let line_count = text.lines.len();
-            self.task_artifact_preview_cache.insert(
-                tab_id,
-                TaskArtifactPreviewCache {
-                    answer_part: render.answer_part,
-                    links: render.links,
-                    call_rows: render.calls,
-                    key,
-                    text,
-                    line_count,
-                    semantic_header_lines,
-                    has_running_commands: render.has_running_commands,
-                    terminal_stream: render.terminal_stream,
-                },
-            );
+            let previous = self
+                .task_artifact_preview_cache
+                .get(&tab_id)
+                .filter(|cache| cache.key.path == path)
+                .map_or(&[][..], |cache| cache.semantic_header_lines.as_slice());
+            if large {
+                let mut folds = fold_state.clone();
+                let previous = previous.to_vec();
+                let work_key = key.clone();
+                let job = self.artifact_jobs.entry(tab_id).or_default();
+                let request_key = TaskArtifactPreviewCacheKey {
+                    animation_frame: None,
+                    ..key.clone()
+                };
+                if let Some((cache, folds)) = job.request(request_key, move || {
+                    let cache = prepare_artifact(
+                        work_key,
+                        snapshot.as_deref(),
+                        &mut folds,
+                        animation_frame,
+                        &previous,
+                    );
+                    (cache, folds)
+                }) {
+                    *fold_state = folds;
+                    self.task_artifact_preview_cache.insert(tab_id, cache);
+                } else {
+                    if job.failed {
+                        self.error_message = Some("Preview layout failed".into());
+                    }
+                    if self
+                        .task_artifact_preview_cache
+                        .get(&tab_id)
+                        .is_none_or(|cache| {
+                            cache.key.path != path
+                                || matches!(cache.key.file, FileSignature::Session(0))
+                        })
+                    {
+                        let notice = ArtifactPreviewSource::notice(
+                            if job.failed {
+                                "Preview layout failed"
+                            } else {
+                                "Loading preview..."
+                            }
+                            .into(),
+                        );
+                        let key = TaskArtifactPreviewCacheKey {
+                            file: FileSignature::Session(0),
+                            ..key
+                        };
+                        self.task_artifact_preview_cache.insert(
+                            tab_id,
+                            prepare_artifact(key, Some(&notice), fold_state, animation_frame, &[]),
+                        );
+                    }
+                }
+            } else {
+                let cache = prepare_artifact(key, session, fold_state, animation_frame, previous);
+                self.task_artifact_preview_cache.insert(tab_id, cache);
+            }
+        } else if large
+            && let Some(job) = self.artifact_jobs.get_mut(&tab_id)
+            && (job.loading || job.failed)
+        {
+            job.use_cached();
         }
         self.task_artifact_preview_cache
             .get(&tab_id)
@@ -1820,6 +1887,7 @@ impl TuiApp {
     pub(in crate::tui) fn clear_task_output_caches_for_tab(&mut self, tab_id: u64) {
         self.task_output_entries_cache.remove(&tab_id);
         self.task_artifact_preview_cache.remove(&tab_id);
+        self.artifact_jobs.remove(&tab_id);
         self.task_artifact_views.remove(&tab_id);
     }
 
@@ -2212,6 +2280,31 @@ impl TuiApp {
                 {
                     view.scroll = Some(top);
                 }
+                let mut content_scroll = content_scroll;
+                if !self
+                    .artifact_jobs
+                    .get(&tab_id)
+                    .is_some_and(|job| job.loading)
+                    && let Some(view) = self
+                        .task_artifact_views
+                        .get_mut(&tab_id)
+                        .and_then(|v| v.get_mut(&path))
+                    && view.loaded
+                    && view.navigation.pending()
+                {
+                    let start = if artifact_name_is_transcript(path.as_str()) {
+                        view.scroll.unwrap_or(max_scroll)
+                    } else {
+                        content_scroll
+                    };
+                    content_scroll = view.navigation.apply(start, max_scroll);
+                    self.apply_task_output_scroll(
+                        tab_id,
+                        Some(path.clone()),
+                        content_scroll,
+                        max_scroll,
+                    );
+                }
                 let content_scroll = if artifact_name_is_transcript(path.as_str()) {
                     let scroll = self
                         .task_artifact_views
@@ -2237,18 +2330,21 @@ impl TuiApp {
                     && let TaskOutputEntry::File { step_id, .. }
                     | TaskOutputEntry::LiveTranscript { step_id, .. } = entry
                 {
-                    self.layout
-                        .task_link_hits
-                        .extend(preview.links.iter().filter_map(|link| {
-                            link.hit(inner, content_scroll, tab_id, run.metadata.id, step_id)
-                        }));
+                    let links = &preview.links;
+                    let start = links.partition_point(|link| link.row < content_scroll);
+                    let end = content_scroll.saturating_add(inner.height.into());
+                    self.layout.task_link_hits.extend(
+                        links[start..]
+                            .iter()
+                            .take_while(|link| link.row < end)
+                            .filter_map(|link| {
+                                link.hit(inner, content_scroll, tab_id, run.metadata.id, step_id)
+                            }),
+                    );
                 }
                 let headers = &preview.semantic_header_lines;
-                let start = headers.partition_point(|(row, _)| *row < content_scroll);
-                let end = headers.partition_point(|(row, _)| {
-                    *row < content_scroll.saturating_add(usize::from(inner.height))
-                });
-                let mut semantic_header_lines = headers[start..end].to_vec();
+                let mut semantic_header_lines =
+                    preview.viewport_headers(content_scroll, inner.height);
                 pin_call_header(
                     &mut text,
                     &mut semantic_header_lines,
@@ -2259,6 +2355,7 @@ impl TuiApp {
                 );
                 let version = match preview.key.file {
                     FileSignature::Metadata { len, .. } => len,
+                    FileSignature::Session(revision) => revision,
                     _ => 0,
                 };
                 frame.render_widget(Paragraph::new(text), inner);
@@ -2266,15 +2363,13 @@ impl TuiApp {
                     .task_artifact_views
                     .get_mut(&tab_id)
                     .and_then(|v| v.get_mut(&path))
-                    && view.folds.new_output(
+                    && view.folds.cached_new_output(
                         version,
                         view.scroll.is_some(),
                         preview
-                            .text
-                            .lines
-                            .iter()
-                            .skip(content_scroll + usize::from(inner.height))
-                            .map(|line| line.spans.as_slice()),
+                            .suffix_signatures
+                            .get(content_scroll + usize::from(inner.height)..)
+                            .unwrap_or_default(),
                     )
                 {
                     self.paint_new_output(
@@ -2374,6 +2469,40 @@ impl TuiApp {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        if self.runtime_tx.is_some() {
+            let Some(parser) = self
+                .task_artifact_preview_cache
+                .get_mut(&tab_id)
+                .and_then(|preview| preview.terminal.as_mut())
+            else {
+                return;
+            };
+            let screen = parser.screen_mut();
+            let mut scrollback = scrollback;
+            let mut moved = false;
+            if !self
+                .artifact_jobs
+                .get(&tab_id)
+                .is_some_and(|job| job.loading)
+                && let Some(view) = self
+                    .task_artifact_views
+                    .get_mut(&tab_id)
+                    .and_then(|v| v.get_mut(path))
+                && view.navigation.pending()
+            {
+                // Navigation counts down from the top, VT100 counts up from the tail.
+                screen.set_scrollback(SAVED_TASK_SCROLLBACK_LIMIT);
+                let max = screen.scrollback();
+                scrollback = max - view.navigation.apply(max.saturating_sub(scrollback), max);
+                moved = true;
+            }
+            screen.set_scrollback(scrollback);
+            frame.render_widget(PseudoTerminal::new(screen), area);
+            if moved {
+                self.set_task_transcript_scroll_by_id(tab_id, scrollback, scrollback == 0);
+            }
+            return;
+        }
         let terminal_size = task_terminal_size_for_content_area(area);
         if let Some(screen) =
             self.task_transcript_replay_screen(tab_id, path, terminal_size, scrollback)
@@ -2389,11 +2518,7 @@ impl TuiApp {
         terminal_size: HarnessTerminalSize,
         scrollback: usize,
     ) -> Option<&vt100::Screen> {
-        let file_metadata = self
-            .runtime_tx
-            .is_none()
-            .then(|| fs::metadata(path).ok())
-            .flatten();
+        let file_metadata = fs::metadata(path).ok();
         let file_len = file_metadata.as_ref().map_or(0, |metadata| metadata.len());
         let modified = file_metadata
             .as_ref()
@@ -2412,26 +2537,12 @@ impl TuiApp {
                         || cache.animation_frame == Some(animation_frame))
             });
         if !cache_valid {
-            let replay = if self.runtime_tx.is_some() {
-                let source = self
-                    .task_artifact_views
-                    .get(&tab_id)?
-                    .get(path)?
-                    .source
-                    .as_ref()?;
-                let bytes = source.replay.clone()?;
-                TaskTranscriptReplayRender {
-                    bytes,
-                    has_running_commands: false,
-                }
-            } else {
-                transcript_replay::replay_at_width(
-                    path,
-                    self.icon_mode,
-                    animation_frame,
-                    usize::from(terminal_size.cols),
-                )
-            };
+            let replay = transcript_replay::replay_at_width(
+                path,
+                self.icon_mode,
+                animation_frame,
+                usize::from(terminal_size.cols),
+            );
             let mut parser = saved_task_parser(terminal_size);
             parser.process(&replay.bytes);
             self.task_transcript_replay_cache.insert(
@@ -3063,6 +3174,10 @@ impl TuiApp {
         amount: usize,
     ) {
         self.pin_active_task_output_selection(tab_id);
+        if let Some(nav) = self.loading_artifact_navigation(tab_id) {
+            nav.shift(delta, amount);
+            return;
+        }
         let current = self.task_output_content_scroll_for_tab(tab_id);
         let scroll = if delta > 0 {
             current.saturating_add(amount)
@@ -3087,7 +3202,23 @@ impl TuiApp {
         self.update_task_output_scroll(tab_id, scroll, max_scroll);
     }
 
+    fn loading_artifact_navigation(
+        &mut self,
+        tab_id: u64,
+    ) -> Option<&mut preview_layout::Navigation> {
+        let path = self.selected_artifact_preview_path(tab_id)?;
+        let view = self.task_artifact_views.get_mut(&tab_id)?.get_mut(&path)?;
+        (view.navigation.pending()
+            || !view.loaded && view.request.is_some()
+            || self.artifact_jobs.get(&tab_id).is_some_and(|j| j.loading))
+        .then_some(&mut view.navigation)
+    }
+
     fn set_task_output_content_scroll_by_id(&mut self, tab_id: u64, scroll: usize) {
+        if let Some(nav) = self.loading_artifact_navigation(tab_id) {
+            nav.go_to(scroll);
+            return;
+        }
         self.pin_active_task_output_selection(tab_id);
         let max_scroll = self.task_output_content_max_scroll_by_id(tab_id);
         self.update_task_output_scroll(tab_id, scroll, max_scroll);
@@ -3253,6 +3384,17 @@ impl TuiApp {
         }
         let selected = index.min(count - 1);
         let current = state.selected_output.min(count - 1);
+        if current != selected {
+            if let Some(views) = self.task_artifact_views.get_mut(&tab_id) {
+                for view in views.values_mut() {
+                    view.navigation = Default::default();
+                }
+            }
+            if let Some(job) = self.artifact_jobs.get_mut(&tab_id) {
+                job.use_cached();
+                self.task_artifact_preview_cache.remove(&tab_id);
+            }
+        }
         let selected_key = state
             .entries
             .get(selected)

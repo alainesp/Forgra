@@ -33,6 +33,7 @@ pub(super) struct GitDiffTab {
     reading_position: Option<(usize, usize)>,
     height: usize,
     wrapped: Option<Arc<CachedWrap>>,
+    layout: Box<DiffLayout>,
     ensure_visible: bool,
     filter: String,
     pub(super) title: String,
@@ -226,6 +227,7 @@ pub(super) enum GitDiffContent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GitDiffDocument {
+    pub(super) large: bool,
     pub(super) clean: bool,
     pub(super) newline_note: String,
     pub(super) left_title: String,
@@ -346,8 +348,24 @@ impl TuiApp {
         diff: &GitDiffTab,
         pane_focused: bool,
     ) {
+        if let Some(previous) = &diff.layout.previous {
+            let mut preview = (**previous).clone();
+            preview.warning = Some(
+                if diff.layout.job.failed {
+                    "Layout failed"
+                } else {
+                    "Refreshing..."
+                }
+                .into(),
+            );
+            self.render_git_diff_tab(frame, area, tab_id, &preview, pane_focused);
+            return;
+        }
         let mut area = area;
         if let Some(message) = diff.warning.as_deref().or_else(|| {
+            if diff.layout.job.failed {
+                return Some("Layout failed");
+            }
             (diff.pending.is_some() && matches!(diff.content, GitDiffContent::Diff(_)))
                 .then_some("Refreshing…")
         }) {
@@ -458,7 +476,17 @@ impl TuiApp {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(area);
-        let Some(cache) = &diff.wrapped else { return };
+        let Some(cache) = &diff.wrapped else {
+            frame.render_widget(
+                Paragraph::new(if diff.layout.job.failed {
+                    "Layout failed"
+                } else {
+                    "Loading preview..."
+                }),
+                area,
+            );
+            return;
+        };
         let presentation = &cache.presentation;
         let wrapped = &cache.rows;
         let visual = wrapped.visual_map.visual_start(diff.scroll) + diff.continuation;
@@ -592,7 +620,7 @@ impl TuiApp {
             diff.collapse_unchanged,
         );
 
-        let total = diff_hunk_starts(&document.rows).count();
+        let total = diff.wrapped.as_ref().unwrap().hunks.len();
         let current = diff.hunk_index.filter(|index| *index < total);
         let current_display = current.map_or(0, |index| index + 1);
         let previous = diff_previous_icon(self.icon_mode);
@@ -603,7 +631,7 @@ impl TuiApp {
             .x
             .saturating_add(area.width)
             .saturating_sub(nav_width as u16);
-        let totals = diff_line_totals(document);
+        let totals = diff.wrapped.as_ref().unwrap().totals;
         let totals_label = format!("+{} / -{}", totals.0, totals.1);
         let totals_width = display_width(&totals_label);
         if x.saturating_add(totals_width as u16).saturating_add(2) <= nav_x {
@@ -822,7 +850,9 @@ impl TuiApp {
         let GitDiffContent::Diff(document) = &diff.content else {
             return;
         };
-        let presentation = GitDiffPresentation::new(document, diff, width);
+        let Some(presentation) = current_presentation(document, diff, width) else {
+            return;
+        };
         select_git_diff_display_row(diff, &presentation, display_index, viewport_height);
     }
 
@@ -877,41 +907,60 @@ impl TuiApp {
                 && c.collapsed == diff.collapse_unchanged
                 && c.reveals == diff.revealed_ranges
         }) {
-            remap_git_diff_anchors(diff, area.width);
-            let GitDiffContent::Diff(doc) = &diff.content else {
-                return;
-            };
-            let presentation = GitDiffPresentation::new(doc, diff, area.width);
-            let (left, right) = match presentation.layout {
-                EffectiveGitDiffLayout::Split => (area.width.div_ceil(2), area.width / 2),
-                EffectiveGitDiffLayout::Unified => (area.width, area.width),
-            };
-            let rows = WrappedGitDiffRows::new(
-                doc,
-                &presentation,
-                left.saturating_sub(2),
-                right.saturating_sub(2),
-                palette,
-                diff.syntax.as_deref(),
-                ascii,
-            );
-            if let Some((side, offset)) = diff.reading_position
-                && let Some(row) = rows.rows.get(diff.scroll)
-            {
-                diff.continuation = row.starts[side].partition_point(|&start| start <= offset);
+            if doc.large {
+                let key = (
+                    area.width,
+                    palette,
+                    ascii,
+                    diff.layout_mode,
+                    diff.collapse_unchanged,
+                    diff.revealed_ranges.clone(),
+                    // The worker remaps these anchors. Selection and hunk jumps
+                    // on the previous presentation supersede that remapping.
+                    diff.cursor_anchor.clone(),
+                    diff.viewport_anchor.clone(),
+                    diff.reading_position,
+                );
+                let mut snapshot = diff.clone();
+                *snapshot.layout = Default::default();
+                snapshot.wrapped = None;
+                snapshot.pending = None;
+                let Some(prepared) = diff.layout.job.request(key, move || {
+                    snapshot.prepare_syntax(palette);
+                    build_wrap(&mut snapshot, area.width, palette, ascii);
+                    Box::new(snapshot)
+                }) else {
+                    return;
+                };
+                diff.wrapped = prepared.wrapped;
+                diff.cursor = prepared.cursor;
+                diff.scroll = prepared.scroll;
+                diff.continuation = prepared.continuation;
+                diff.cursor_anchor = prepared.cursor_anchor;
+                diff.viewport_anchor = prepared.viewport_anchor;
+                if let Some(cache) = &diff.wrapped
+                    && let Some(row) = cache.presentation.rows.get(diff.cursor)
+                {
+                    diff.hunk_index = cache
+                        .hunks
+                        .partition_point(|&start| start <= row.source_index())
+                        .checked_sub(1);
+                }
+                diff.layout.previous = None;
+            } else {
+                build_wrap(diff, area.width, palette, ascii);
             }
-            diff.wrapped = Some(Arc::new(CachedWrap {
-                ascii,
-                width: area.width,
-                palette,
-                mode: diff.layout_mode,
-                collapsed: diff.collapse_unchanged,
-                reveals: diff.revealed_ranges.clone(),
-                presentation,
-                rows,
-            }));
+        } else if diff.layout.job.loading || diff.layout.job.failed {
+            diff.layout.job.use_cached();
         }
         let cache = diff.wrapped.clone().unwrap();
+        if diff.layout.nav.pending() {
+            let target = diff
+                .layout
+                .nav
+                .apply(diff.cursor, cache.presentation.rows.len().saturating_sub(1));
+            select_git_diff_display_row(diff, &cache.presentation, target, diff.height);
+        }
         let map = &cache.rows.visual_map;
         let mut top = (map.visual_start(diff.scroll) + diff.continuation)
             .min(map.visual_start(diff.scroll + 1).saturating_sub(1));
@@ -921,6 +970,12 @@ impl TuiApp {
                 .min(cursor)
                 .max((cursor + 1).saturating_sub(diff.height));
             diff.ensure_visible = false;
+        }
+        if diff.layout.wheel.delta != 0 {
+            top = diff
+                .layout
+                .wheel
+                .apply(top, map.total_rows.saturating_sub(diff.height));
         }
         set_visual_top(diff, &cache, top);
     }
@@ -1242,13 +1297,15 @@ struct DiffSyntax {
 
 #[derive(Debug)]
 struct CachedWrap {
+    totals: (usize, usize),
+    hunks: Vec<usize>,
     ascii: bool,
     width: u16,
     palette: ThemePalette,
     mode: GitDiffLayoutMode,
     collapsed: bool,
     reveals: Vec<Range<usize>>,
-    presentation: GitDiffPresentation,
+    presentation: Arc<GitDiffPresentation>,
     rows: WrappedGitDiffRows,
 }
 
@@ -1356,7 +1413,9 @@ impl TuiApp {
                     let content = load_diff(&base, &target, &mut snapshot);
                     let mut loaded = GitDiffTab::new(target, content);
                     loaded.snapshot = snapshot;
-                    loaded.prepare_syntax(palette);
+                    if !loaded.large() {
+                        loaded.prepare_syntax(palette);
+                    }
                     if let Some(slot) = weak.upgrade() {
                         let _ = slot.set(loaded);
                     }
@@ -1378,7 +1437,8 @@ impl TuiApp {
                 diff.wrapped = None;
                 changed = true;
             }
-            if diff.recolor.is_none()
+            if !diff.large()
+                && diff.recolor.is_none()
                 && diff.pending.is_none()
                 && diff.syntax.as_ref().is_none_or(|s| s.palette != palette)
                 && let GitDiffContent::Diff(doc) = &diff.content
@@ -1503,6 +1563,7 @@ impl GitDiffTab {
             reading_position: None,
             height: 1,
             wrapped: None,
+            layout: Default::default(),
             ensure_visible: false,
             filter: String::new(),
             title: String::new(),
@@ -1547,6 +1608,18 @@ pub(super) fn apply_reloaded_git_diff_tab(diff: &mut GitDiffTab, reloaded: GitDi
         && old == new
     {
         return;
+    }
+    if matches!(diff.content, GitDiffContent::Diff(_)) {
+        diff.layout.nav = Default::default();
+        diff.layout.wheel = Default::default();
+    }
+    diff.layout.job.use_cached();
+    if reloaded.large() && diff.wrapped.is_some() {
+        let mut previous = diff.clone();
+        *previous.layout = Default::default();
+        diff.layout.previous = Some(Arc::new(previous));
+    } else if !reloaded.large() {
+        diff.layout.previous = None;
     }
     diff.wrapped = None;
     diff.continuation = 0;
@@ -1858,6 +1931,9 @@ fn document_from_lines(
     mut left_lines: Vec<String>,
     mut right_lines: Vec<String>,
 ) -> GitDiffDocument {
+    let large = [&left_lines, &right_lines].iter().any(|lines| {
+        lines.iter().map(String::len).sum::<usize>() > preview_layout::INLINE as usize
+    });
     let normalize = |lines: &mut Vec<String>| {
         let mut endings = Vec::new();
         let mut crlf = 0;
@@ -1932,6 +2008,7 @@ fn document_from_lines(
         }
     }
     GitDiffDocument {
+        large,
         newline_note: notes.join(" · "),
         clean: left_types == right_types
             && left_missing == right_missing
@@ -2589,7 +2666,96 @@ fn update_git_diff_anchors(diff: &mut GitDiffTab, presentation: &GitDiffPresenta
     diff.viewport_anchor = anchored(diff.scroll, diff.viewport_anchor.as_ref());
 }
 
+type DiffKey = (
+    u16,
+    ThemePalette,
+    bool,
+    GitDiffLayoutMode,
+    bool,
+    Vec<Range<usize>>,
+    Option<GitDiffAnchor>,
+    Option<GitDiffAnchor>,
+    Option<(usize, usize)>,
+);
+
+#[derive(Debug, Default, Clone)]
+struct DiffLayout {
+    job: preview_layout::Job<DiffKey, Box<GitDiffTab>>,
+    previous: Option<Arc<GitDiffTab>>,
+    nav: preview_layout::Navigation,
+    wheel: preview_layout::Navigation,
+}
+
+impl GitDiffTab {
+    pub(super) fn large(&self) -> bool {
+        matches!(&self.content,GitDiffContent::Diff(doc) if doc.large)
+    }
+    pub(super) fn preparing(&self) -> bool {
+        self.layout.job.loading
+    }
+    pub(super) fn replace_for_branch(&mut self, mut fresh: Self) {
+        self.layout.job.use_cached();
+        fresh.layout.job = std::mem::take(&mut self.layout.job);
+        *self = fresh;
+    }
+    pub(super) fn evict_layout(&mut self) {
+        self.wrapped = None;
+        self.syntax = None;
+        self.layout.job.use_cached();
+        self.layout.previous = None;
+    }
+    fn waiting(&self) -> bool {
+        (self.large() && (self.wrapped.is_none() || self.preparing()))
+            || ((self.queued || self.pending.is_some()) && self.wrapped.is_none())
+    }
+}
+
+fn build_wrap(diff: &mut GitDiffTab, width: u16, palette: ThemePalette, ascii: bool) {
+    remap_now(diff, width);
+    let GitDiffContent::Diff(doc) = &diff.content else {
+        return;
+    };
+    let presentation = GitDiffPresentation::new(doc, diff, width);
+    let (left, right) = match presentation.layout {
+        EffectiveGitDiffLayout::Split => (width.div_ceil(2), width / 2),
+        EffectiveGitDiffLayout::Unified => (width, width),
+    };
+    let rows = WrappedGitDiffRows::new(
+        doc,
+        &presentation,
+        left.saturating_sub(2),
+        right.saturating_sub(2),
+        palette,
+        diff.syntax.as_deref(),
+        ascii,
+    );
+    if let Some((side, offset)) = diff.reading_position
+        && let Some(row) = rows.rows.get(diff.scroll)
+    {
+        diff.continuation = row.starts[side].partition_point(|&start| start <= offset);
+    }
+    diff.wrapped = Some(Arc::new(CachedWrap {
+        ascii,
+        width,
+        palette,
+        mode: diff.layout_mode,
+        collapsed: diff.collapse_unchanged,
+        reveals: diff.revealed_ranges.clone(),
+        totals: diff_line_totals(doc),
+        hunks: diff_hunk_starts(&doc.rows).collect(),
+        presentation: presentation.into(),
+        rows,
+    }));
+}
+
 fn remap_git_diff_anchors(diff: &mut GitDiffTab, width: u16) -> Option<usize> {
+    if diff.large() {
+        return None;
+    }
+    remap_now(diff, width)
+}
+
+fn remap_now(diff: &mut GitDiffTab, width: u16) -> Option<usize> {
     let GitDiffContent::Diff(document) = &diff.content else {
         return None;
     };
@@ -2647,12 +2813,31 @@ fn select_git_diff_display_row(
 }
 
 fn update_git_diff_hunk_index(diff: &mut GitDiffTab, source: usize) {
-    if let GitDiffContent::Diff(document) = &diff.content {
+    if let Some(cache) = &diff.wrapped {
+        diff.hunk_index = cache
+            .hunks
+            .partition_point(|&start| start <= source)
+            .checked_sub(1);
+    } else if let GitDiffContent::Diff(document) = &diff.content {
         diff.hunk_index = diff_hunk_starts(&document.rows)
             .take_while(|&start| start <= source)
             .count()
             .checked_sub(1);
     }
+}
+
+fn current_presentation(
+    document: &GitDiffDocument,
+    diff: &GitDiffTab,
+    width: u16,
+) -> Option<Arc<GitDiffPresentation>> {
+    if document.large {
+        return diff
+            .wrapped
+            .as_ref()
+            .map(|cache| cache.presentation.clone());
+    }
+    Some(Arc::new(GitDiffPresentation::new(document, diff, width)))
 }
 
 fn move_git_diff_cursor(
@@ -2662,10 +2847,16 @@ fn move_git_diff_cursor(
     viewport_height: usize,
     width: u16,
 ) {
+    if diff.waiting() {
+        diff.layout.nav.shift(delta, amount);
+        return;
+    }
     let GitDiffContent::Diff(document) = &diff.content else {
         return;
     };
-    let presentation = GitDiffPresentation::new(document, diff, width);
+    let Some(presentation) = current_presentation(document, diff, width) else {
+        return;
+    };
     let target = if delta > 0 {
         diff.cursor.saturating_add(amount)
     } else {
@@ -2675,10 +2866,17 @@ fn move_git_diff_cursor(
 }
 
 fn set_git_diff_cursor_edge(diff: &mut GitDiffTab, end: bool, viewport_height: usize, width: u16) {
+    if diff.waiting() {
+        diff.layout.nav.edge(end);
+        diff.layout.wheel = Default::default();
+        return;
+    }
     let GitDiffContent::Diff(document) = &diff.content else {
         return;
     };
-    let presentation = GitDiffPresentation::new(document, diff, width);
+    let Some(presentation) = current_presentation(document, diff, width) else {
+        return;
+    };
     let target = if end {
         presentation.rows.len().saturating_sub(1)
     } else {
@@ -2734,7 +2932,9 @@ fn reveal_selected_placeholder(diff: &mut GitDiffTab, direction: FoldRevealDirec
     let GitDiffContent::Diff(document) = &diff.content else {
         return;
     };
-    let presentation = GitDiffPresentation::new(document, diff, width);
+    let Some(presentation) = current_presentation(document, diff, width) else {
+        return;
+    };
     let Some(GitDiffDisplayRow::Placeholder { start, end }) =
         presentation.rows.get(diff.cursor).cloned()
     else {
@@ -2746,17 +2946,35 @@ fn reveal_selected_placeholder(diff: &mut GitDiffTab, direction: FoldRevealDirec
         FoldRevealDirection::Lower => end.saturating_sub(DIFF_REVEAL_ROWS).max(start)..end,
     };
     diff.revealed_ranges.push(reveal.clone());
-    let next = GitDiffPresentation::new(document, diff, width);
+
     let source = if direction == FoldRevealDirection::Lower {
         reveal.end.saturating_sub(1)
     } else {
         reveal.start
     };
+    if document.large {
+        let row = &document.rows[source];
+        let anchor = GitDiffAnchor {
+            old_line: row.left.as_ref().map(|l| l.number),
+            new_line: row.right.as_ref().map(|l| l.number),
+            side: GitDiffAnchorSide::Both,
+        };
+        diff.cursor_anchor = Some(anchor.clone());
+        diff.viewport_anchor = Some(anchor);
+        diff.ensure_visible = true;
+        return;
+    }
+    let next = GitDiffPresentation::new(document, diff, width);
     let index = next.display_index_for_source(source).unwrap_or(diff.cursor);
     select_git_diff_display_row(diff, &next, index, 1);
 }
 
 fn selection_after_hunk(diff: &GitDiffTab, document: &GitDiffDocument) -> bool {
+    if let Some(cache) = &diff.wrapped
+        && let Some(row) = cache.presentation.rows.get(diff.cursor)
+    {
+        return document.rows[row.source_index()].kind == DiffRowKind::Unchanged;
+    }
     let Some(anchor) = &diff.cursor_anchor else {
         return false;
     };
@@ -2783,10 +3001,17 @@ pub(super) fn navigate_git_diff_hunk(diff: &mut GitDiffTab, delta: isize, width:
     ) else {
         return;
     };
-    let Some(source) = diff_hunk_starts(&document.rows).nth(target) else {
+    let source = if let Some(cache) = &diff.wrapped {
+        cache.hunks.get(target).copied()
+    } else {
+        diff_hunk_starts(&document.rows).nth(target)
+    };
+    let Some(source) = source else {
         return;
     };
-    let presentation = GitDiffPresentation::new(document, diff, width);
+    let Some(presentation) = current_presentation(document, diff, width) else {
+        return;
+    };
     diff.hunk_index = Some(target);
     position_git_diff_at_source(diff, &presentation, source);
 }
@@ -2882,6 +3107,10 @@ pub(super) fn scroll_git_diff_tab(diff: &mut GitDiffTab, delta: isize, amount: u
         } else {
             diff.cursor.saturating_sub(amount)
         };
+        return;
+    }
+    if diff.waiting() {
+        diff.layout.wheel.shift(delta, amount);
         return;
     }
     let GitDiffContent::Diff(document) = &diff.content else {
@@ -3379,6 +3608,7 @@ fn resolve_git_worktree_file_path(base: &Utf8Path, path: &str) -> Result<Utf8Pat
 fn git_side_lines(content: FileContent) -> std::result::Result<Vec<String>, GitSideContentError> {
     match content {
         FileContent::Text(lines) => Ok(lines),
+        FileContent::Large(lines) => Ok(Arc::unwrap_or_clone(lines)),
         FileContent::Binary => Err(GitSideContentError::Binary),
         FileContent::TooLarge(size) => Err(GitSideContentError::TooLarge(size)),
         FileContent::Unreadable(error) => Err(GitSideContentError::Unreadable(error)),
@@ -4451,6 +4681,7 @@ mod presentation_tests {
 
     fn document(rows: Vec<DiffRow>) -> GitDiffDocument {
         GitDiffDocument {
+            large: false,
             clean: false,
             newline_note: String::new(),
             left_title: "base:file.rs".to_owned(),

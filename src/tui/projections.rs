@@ -84,6 +84,7 @@ impl<T> ProjectionStore<T> {
         self.published_generation
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(in crate::tui) fn requested_generation(&self) -> u64 {
         self.generation
     }
@@ -1744,7 +1745,7 @@ impl TuiApp {
                 }
             }
             TuiProjectionMessage::RepositoryTabs { generation, files } => {
-                if self.repository_index_projection.requested_generation() != generation {
+                if self.branch_reload_generation != generation {
                     return;
                 }
                 for (tab_id, content) in files {
@@ -1754,6 +1755,7 @@ impl TuiApp {
                     }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
                     {
                         file.content = content;
+                        file.layout.reloading = false;
                         file.markdown_preview_cache = None;
                     }
                 }

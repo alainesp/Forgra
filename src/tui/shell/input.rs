@@ -2437,6 +2437,7 @@ impl TuiApp {
             return;
         }
         let options = self.markdown_preview_options_for_tab(tab_id);
+        let transcript_pending = self.transcript_layout_pending(tab_id);
         let pane_width = self
             .layout
             .pane_hits
@@ -2446,6 +2447,10 @@ impl TuiApp {
         match self.tabs.get_mut(index).map(|tab| &mut tab.kind) {
             Some(MainTabKind::File(file)) => {
                 let visible_width = usize::from(pane_width.saturating_sub(2));
+                if file.transcript_max_scroll.is_some() && transcript_pending {
+                    file.layout.nav.shift(delta, 3);
+                    return;
+                }
                 if let Some(max) = file.transcript_max_scroll
                     && let Some(cache) = self.task_artifact_preview_cache.get(&tab_id)
                     && let Some(view) = self

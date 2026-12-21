@@ -24198,7 +24198,10 @@ fn dashboard_expanded_command_survives_transcript_preview_limit() {
         "{expanded}"
     );
 
-    append(command("more-output", "y".repeat(230 * 1024)));
+    append(command(
+        "more-output",
+        "y".repeat(FILE_SIZE_LIMIT as usize - 26 * 1024),
+    ));
     let text = render_to_text(&mut app, 140, 30);
     assert!(
         text.contains("Showing last") && text.contains("$ repeat"),
@@ -27082,7 +27085,7 @@ fn task_output_copy_rejects_unreadable_too_large_and_non_utf8_files() {
     assert!(
         app.error_message.as_deref().is_some_and(|message| message
             .starts_with("selected artifact file is too large")
-            && message.contains("limit 256.0 KB")),
+            && message.contains("limit 2.0 MB")),
         "{:?}",
         app.error_message
     );
@@ -27121,7 +27124,7 @@ fn task_output_preview_shows_tail_for_oversized_artifact() {
     let tab_id = app.active_pane_tab_id().unwrap();
     let copy = task_output_action_hit(&app, TaskOutputAction::CopySelectedArtifactFile);
 
-    assert!(text.contains("Showing last 256.0 KB of"), "{text}");
+    assert!(text.contains("Showing last 2.0 MB of"), "{text}");
     assert!(text.contains("tail marker"), "{text}");
     assert!(!text.contains("head marker"), "{text}");
     assert!(!text.contains("File is too large to preview"), "{text}");
@@ -27131,7 +27134,7 @@ fn task_output_preview_shows_tail_for_oversized_artifact() {
     assert!(
         app.error_message.as_deref().is_some_and(|message| message
             .starts_with("selected artifact file is too large")
-            && message.contains("limit 256.0 KB")),
+            && message.contains("limit 2.0 MB")),
         "{:?}",
         app.error_message
     );
@@ -27150,7 +27153,7 @@ fn task_output_preview_renders_complete_semantic_transcript_events_from_oversize
 
     let text = render_to_text(&mut app, 130, 18);
 
-    assert!(text.contains("Showing last 256.0 KB of"), "{text}");
+    assert!(text.contains("Showing last 2.0 MB of"), "{text}");
     assert!(text.contains("tail semantic answer"), "{text}");
     assert!(!text.contains("forgra:transcript-v2"), "{text}");
     assert!(!text.contains("forgra:transcript-v3"), "{text}");
@@ -31827,7 +31830,7 @@ fn saved_task_transcript_replay_tails_oversized_transcript() {
 
     let text = render_to_text(&mut app, 140, 24);
 
-    assert!(text.contains("Showing last 256.0 KB"), "{text}");
+    assert!(text.contains("Showing last 2.0 MB"), "{text}");
     assert!(text.contains("tail-only marker"), "{text}");
     assert!(!text.contains("head-only marker"), "{text}");
 }
@@ -44759,6 +44762,7 @@ fn git_diff_hunk_navigation_advances_through_context_overlap() {
         })
         .collect::<Vec<_>>();
     let document = GitDiffDocument {
+        large: false,
         clean: false,
         newline_note: String::new(),
         left_title: "left.rs".to_owned(),
@@ -45124,6 +45128,7 @@ fn git_diff_wraps_changed_rows_and_preserves_backgrounds() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let document = GitDiffDocument {
+        large: false,
         clean: false,
         newline_note: String::new(),
         left_title: "left.rs".to_owned(),
@@ -45424,6 +45429,7 @@ fn git_diff_placeholder_exposes_upper_all_and_lower_mouse_targets() {
     left.push("old".to_owned());
     right.push("new".to_owned());
     let document = GitDiffDocument {
+        large: false,
         clean: false,
         newline_note: String::new(),
         left_title: "left.rs".to_owned(),
@@ -84679,6 +84685,7 @@ fn synthetic_diff_document(left: &[&str], right: &[&str]) -> GitDiffDocument {
         .map(|line| (*line).to_owned())
         .collect::<Vec<_>>();
     GitDiffDocument {
+        large: false,
         clean: false,
         newline_note: String::new(),
         left_title: "left.rs".to_owned(),
@@ -88141,11 +88148,11 @@ fn git_diff_newlines_unborn_large_and_failed_reads() {
     let doc = diff_document(&root, GitFileStatus::Unstaged, &entry.path, None);
     assert!(doc.newline_note.contains("no final newline"));
     assert_eq!(diff_line_totals(&doc), (1, 1));
-    fs::write(&path, vec![b'x'; 256 * 1024 + 1]).unwrap();
+    fs::write(&path, vec![b'x'; FILE_SIZE_LIMIT as usize + 1]).unwrap();
     crate::git::run_git_status_at(&root, ["add", "test.txt"]).unwrap();
     assert!(matches!(
         load_git_diff_content(&root, &entry),
-        GitDiffContent::TooLarge(262145)
+        GitDiffContent::TooLarge(2_097_153)
     ));
 }
 
@@ -91409,4 +91416,509 @@ fn difficulty_profile_header_lays_out_scrolls_resizes_and_icon_modes() {
     );
     let review = profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
     assert!(implement.area.x.saturating_add(implement.area.width) <= review.area.x);
+}
+
+#[test]
+fn preview_limit_working_staged_history_and_copy() {
+    assert_eq!(FILE_SIZE_LIMIT, 2_097_152);
+    for size in [262_145, 2_097_152, 2_097_153] {
+        let (_temp, root) = temp_git_root();
+        let path = root.join("tracked.txt");
+        fs::write(&path, vec![b'x'; size]).unwrap();
+        let accepted = size <= 2_097_152;
+        assert_eq!(
+            matches!(load_file_content(&path), FileContent::Large(_)),
+            accepted
+        );
+        assert_eq!(
+            read_copyable_artifact_text(&path)
+                .map(|text| text.len())
+                .ok(),
+            accepted.then_some(size)
+        );
+        let check = |content: GitDiffContent| match content {
+            GitDiffContent::Diff(doc) => assert!(accepted && doc.large),
+            GitDiffContent::TooLarge(bytes) => assert!(!accepted && bytes == size as u64),
+            _ => panic!("unexpected diff"),
+        };
+        for status in [GitFileStatus::Unstaged, GitFileStatus::Staged] {
+            if status == GitFileStatus::Staged {
+                crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
+            }
+            check(load_git_diff_content(
+                &root,
+                &GitChangeEntry::new(status, "tracked.txt"),
+            ));
+        }
+        commit_all(&root, "large");
+        let sha = crate::git::run_git_at(&root, ["rev-parse", "HEAD"]).unwrap();
+        let file = load_git_commit_files(&root, sha.trim(), "large")
+            .unwrap()
+            .remove(0);
+        check(load_git_diff_target_content(
+            &root,
+            &GitDiffTarget::CommitFile(Box::new(file)),
+        ));
+        fs::write(&path, "small").unwrap();
+        check(load_git_diff_content(
+            &root,
+            &GitChangeEntry::new(GitFileStatus::Unstaged, "tracked.txt"),
+        ));
+    }
+}
+
+fn finish_large_preview(app: &mut TuiApp, width: u16) -> String {
+    let start = std::time::Instant::now();
+    loop {
+        let text = render_to_text(app, width, 22);
+        if !app.layouts_loading() {
+            return text;
+        }
+        assert!(start.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn large_preview_source_remembers_end_and_scroll_without_io() {
+    let (_temp, root) = temp_root();
+    let path = root.join("many.txt");
+    fs::write(&path, format!("{}secondlast\nlast", "abc\n".repeat(66_000))).unwrap();
+    let mut app = test_app(root);
+    app.open_file_tab(path.clone());
+    let _guard = super::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 110, 22).contains("Loading preview"));
+    for code in [KeyCode::Home, KeyCode::End, KeyCode::Up] {
+        app.handle_file_tab_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert!(finish_large_preview(&mut app, 110).contains("secondlast"));
+    assert_eq!(file_tab_scroll(&app, &path), Some(66_000));
+    assert!(render_to_text(&mut app, 110, 22).contains("secondlast"));
+}
+
+#[test]
+fn large_preview_link_targets_are_resolved_by_layout() {
+    let (_temp, root) = temp_root();
+    let index = root.join("index.md");
+    fs::write(
+        &index,
+        "[Jump](guide.md#repeat-1) [Missing](guide.md#missing) [First](rows.txt#L1) [Next](rows.txt:2)",
+    )
+    .unwrap();
+    fs::write(
+        root.join("guide.md"),
+        format!(
+            "# Repeat\n\n{}# Repeat\n\nDestination",
+            "body text for layout\n\n".repeat(12_000)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("rows.txt"),
+        format!(
+            "First marker\nNext marker\n{}",
+            "source line\n".repeat(22_000)
+        ),
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    app.open_file_tab(index);
+    for (label, expected) in [
+        ("Jump", "Destination"),
+        ("Missing", "Heading unavailable"),
+        ("First", "First marker"),
+        ("Next", "Next marker"),
+    ] {
+        let buffer = render_to_buffer(&mut app, 120, 22);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        assert!(app.activate_document_link(x, y));
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        if label == "Jump" {
+            assert!(
+                matches!(active_tab_kind(&app), Some(MainTabKind::File(file))
+                if matches!(&file.layout.target, Some(FileTarget::Heading(s)) if s == "repeat-1"))
+            );
+        }
+        {
+            let _guard = super::guarded_fs::forbid_io();
+            let text = finish_large_preview(&mut app, 120);
+            assert!(text.contains(expected), "{text}");
+            if label == "Next" {
+                assert!(!text.contains("First marker"));
+            }
+        }
+        app.close_active_tab();
+    }
+}
+
+#[test]
+fn large_preview_markdown_reflow_theme_and_eviction_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let paths: Vec<_> = (0..4).map(|i| root.join(format!("doc{i}.md"))).collect();
+    for path in &paths {
+        fs::write(
+            path,
+            format!(
+                "# Heading\n\n{}",
+                "markdown paragraph with multiple words.\n\n".repeat(6600)
+            ),
+        )
+        .unwrap();
+        app.open_file_tab(path.clone());
+        let _guard = super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 110, 22);
+        app.palette = ThemePalette::light();
+        assert!(finish_large_preview(&mut app, 135).contains("Heading"));
+        assert!(file_tab_markdown_cache_info(&app, path).is_some());
+        render_to_text(&mut app, 135, 22);
+        assert!(!app.layouts_loading());
+    }
+    assert!(file_tab_markdown_cache_info(&app, &paths[0]).is_none());
+    for path in &paths[1..] {
+        assert!(file_tab_markdown_cache_info(&app, path).is_some());
+    }
+}
+
+#[test]
+fn large_preview_diff_layout_and_refresh_failure_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let mut document = synthetic_diff_document(&["old"], &["new", "endmarker"]);
+    document.large = true;
+    app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(document)));
+    let _guard = super::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 130, 22).contains("Loading preview"));
+    app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    app.palette = ThemePalette::light();
+    assert!(finish_large_preview(&mut app, 95).contains("endmarker"));
+    let tab = app.active_tab_id().unwrap();
+    let diff = app.git_diff_tab_mut(tab).unwrap();
+    let failed = GitDiffTab::new(
+        diff.target.clone(),
+        GitDiffContent::Unreadable("gone".into()),
+    );
+    apply_reloaded_git_diff_tab(diff, failed);
+    let text = render_to_text(&mut app, 95, 22);
+    assert!(
+        text.contains("Refresh failed") && text.contains("endmarker"),
+        "{text}"
+    );
+}
+
+#[test]
+fn large_preview_external_branch_reload_survives_index_refresh() {
+    let (_temp, root) = temp_git_root();
+    let path = root.join("tracked.txt");
+    let mut app = test_app(root.clone());
+    fs::write(&path, "old branch\n".repeat(26_000)).unwrap();
+    app.open_file_tab(path.clone());
+    let tab = app.active_tab_id().unwrap();
+    render_to_text(&mut app, 110, 22);
+    assert!(app.layouts_loading());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    crate::git::run_git_status_at(&root, ["switch", "-c", "external"]).unwrap();
+    fs::write(&path, "new branch\n").unwrap();
+    app.refresh_project_state();
+    assert!(!app.layouts_loading());
+    app.repository_index_projection.invalidate();
+    loop {
+        if let TuiMessage::Projection(message @ TuiProjectionMessage::RepositoryTabs { .. }) =
+            rx.blocking_recv().unwrap()
+        {
+            app.handle_projection_message(message, None);
+            break;
+        }
+    }
+    app.handle_projection_message(
+        TuiProjectionMessage::RepositoryTabs {
+            generation: app.branch_reload_generation - 1,
+            files: vec![(tab, FileContent::Text(vec!["stale".into()]))],
+        },
+        None,
+    );
+    let _guard = super::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 110, 22).contains("new branch"));
+}
+
+#[test]
+fn large_preview_branch_read_preserves_position_and_input_until_layout() {
+    let (_temp, root) = temp_root();
+    let path = root.join("branch.txt");
+    fs::write(&path, "branch file\n".repeat(23_000)).unwrap();
+    let mut app = test_app(root.clone());
+    app.push_tab(MainTabKind::File(read_only_file_tab(
+        &root,
+        path.clone(),
+        42,
+        0,
+    )));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for (expected, move_to_end) in [(42, false), (22_998, true), (1, true)] {
+        if expected == 1 {
+            fs::write(&path, "first\nsecond\nthird").unwrap();
+        }
+        app.reload_branch_tabs(Some(&tx));
+        let _guard = super::guarded_fs::forbid_io();
+        assert!(render_to_text(&mut app, 110, 22).contains("Loading preview"));
+        if move_to_end {
+            for code in [KeyCode::End, KeyCode::Up] {
+                app.handle_file_tab_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+        }
+        app.handle_tui_message(rx.blocking_recv().unwrap());
+        finish_large_preview(&mut app, 110);
+        assert_eq!(file_tab_scroll(&app, &path), Some(expected));
+    }
+}
+
+#[test]
+fn large_preview_transcript_file_keeps_wheel_keys_and_evicted_position() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    fs::write(&path, "saved transcript line\n\n".repeat(12_000)).unwrap();
+    let mut file = read_only_file_tab(&root, path.clone(), 0, 0);
+    file.transcript_max_scroll = Some(0);
+    let mut app = test_app(root);
+    let tab = app.push_tab(MainTabKind::File(file));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = super::guarded_fs::forbid_io();
+    render_to_text(&mut app, 110, 22);
+    app.handle_file_tab_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    loop {
+        let message = rx.blocking_recv().unwrap();
+        let loaded = matches!(message, TuiMessage::TranscriptLoaded(..));
+        app.handle_tui_message(message);
+        if loaded {
+            break;
+        }
+    }
+    assert!(render_to_text(&mut app, 110, 22).contains("Loading preview"));
+    let area = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|p| p.tab_id == Some(tab))
+        .unwrap()
+        .content;
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, area.x + 1, area.y + 1));
+    finish_large_preview(&mut app, 110);
+    let max = app.task_artifact_preview_cache[&tab].line_count - usize::from(area.height - 2);
+    assert_eq!(file_tab_scroll(&app, &path), Some(max - 4));
+    app.task_artifact_preview_cache.remove(&tab);
+    render_to_text(&mut app, 110, 22);
+    assert!(app.layouts_loading());
+    assert_eq!(file_tab_scroll(&app, &path), Some(max - 4));
+    finish_large_preview(&mut app, 110);
+    assert_eq!(file_tab_scroll(&app, &path), Some(max - 4));
+    render_to_text(&mut app, 125, 22);
+    app.handle_file_tab_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    finish_large_preview(&mut app, 125);
+    assert_eq!(file_tab_scroll(&app, &path), Some(usize::MAX));
+}
+
+#[test]
+fn large_preview_transcript_file_uses_transcript_scroll_range() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    fs::write(&path, "transcript\n".repeat(25_000)).unwrap();
+    let mut file = read_only_file_tab(&root, path.clone(), 0, 0);
+    assert!(matches!(file.content, FileContent::Large(_)));
+    file.transcript_max_scroll = Some(200);
+    let mut app = test_app(root);
+    app.push_tab(MainTabKind::File(file));
+    let _guard = super::guarded_fs::forbid_io();
+    for (key, expected) in [
+        (KeyCode::End, usize::MAX),
+        (KeyCode::Up, 199),
+        (KeyCode::Home, 0),
+        (KeyCode::Down, 1),
+    ] {
+        app.handle_file_tab_key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert_eq!(file_tab_scroll(&app, &path), Some(expected));
+    }
+}
+
+#[test]
+fn large_preview_diff_reflow_keeps_hunk_and_mouse_selection() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let mut document = synthetic_diff_document(&["a", "b", "c"], &["x", "b", "y"]);
+    document.large = true;
+    let tab = app.push_tab(MainTabKind::GitDiff(synthetic_diff_tab(document)));
+    let _guard = super::guarded_fs::forbid_io();
+    finish_large_preview(&mut app, 140);
+    render_to_text(&mut app, 150, 22);
+    assert!(app.layouts_loading());
+    app.navigate_git_diff_tab_hunk(tab, 1);
+    finish_large_preview(&mut app, 150);
+    assert_eq!(app.git_diff_tab_mut(tab).unwrap().hunk_index, Some(1));
+    app.palette = ThemePalette::light();
+    render_to_text(&mut app, 150, 22);
+    assert!(app.layouts_loading());
+    app.select_git_diff_tab_row(tab, 1);
+    finish_large_preview(&mut app, 150);
+    assert_eq!(app.git_diff_tab_mut(tab).unwrap().cursor, 1);
+}
+
+#[test]
+fn large_preview_deferred_transcript_navigation_and_replay_without_io() {
+    for terminal in [false, true] {
+        let (_temp, root) = temp_root();
+        let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
+        let task = run.metadata.id;
+        let prefix = if terminal { "\x1b[2K" } else { "" };
+        let body = format!(
+            "{prefix}{}last row",
+            "preview transcript row\r\n".repeat(11_000)
+        );
+        write_test_execution_transcript(&store, "plan", &body);
+        let mut app = test_app(root);
+        app.recent_tasks = vec![run];
+        app.open_dashboard_task_step_output_tab(task, "plan");
+        let tab = app.active_tab_id().unwrap();
+        app.set_task_output_focus(tab, TaskOutputFocus::Content);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.runtime_tx = Some(tx);
+        let key = |app: &mut TuiApp, code| {
+            app.handle_task_output_key(tab, KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        let mut publish = |app: &mut TuiApp| loop {
+            let message = rx.blocking_recv().unwrap();
+            let loaded = matches!(message, TuiMessage::TranscriptLoaded(..));
+            app.handle_tui_message(message);
+            if loaded {
+                break;
+            }
+            render_to_text(app, 130, 22);
+        };
+        let guard = super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 130, 22);
+        publish(&mut app);
+        assert!(render_to_text(&mut app, 130, 22).contains("Loading preview"));
+        if terminal {
+            key(&mut app, KeyCode::Home);
+            key(&mut app, KeyCode::End);
+        }
+        key(&mut app, KeyCode::Up);
+        app.task_dashboard_projection
+            .publish_now(Default::default());
+        render_to_text(&mut app, 130, 22);
+        publish(&mut app);
+        finish_large_preview(&mut app, 130);
+        if terminal {
+            assert_eq!(active_task_tab_scroll(&app), Some(1));
+            render_to_text(&mut app, 120, 22);
+            assert!(app.layouts_loading());
+            finish_large_preview(&mut app, 120);
+            key(&mut app, KeyCode::End);
+            assert!(render_to_text(&mut app, 120, 22).contains("last row"));
+            assert_eq!(active_task_tab_scroll(&app), Some(0));
+        } else {
+            let max = app.task_artifact_preview_cache[&tab].line_count
+                - app.task_output_content_viewport_height(tab);
+            assert_eq!(active_task_output_scroll(&app), Some(max - 1));
+            render_to_text(&mut app, 115, 22);
+            assert!(app.layouts_loading());
+            app.scroll_to_document_row(tab, 257);
+            key(&mut app, KeyCode::Down);
+            finish_large_preview(&mut app, 115);
+            assert_eq!(active_task_output_scroll(&app), Some(258));
+            render_to_text(&mut app, 120, 22);
+            key(&mut app, KeyCode::End);
+            finish_large_preview(&mut app, 120);
+            drop(guard);
+            write_test_execution_transcript(&store, "plan", &(body + "\r\nadded output"));
+            let _guard = super::guarded_fs::forbid_io();
+            app.task_dashboard_projection
+                .publish_now(Default::default());
+            render_to_text(&mut app, 130, 22);
+            publish(&mut app);
+            assert!(finish_large_preview(&mut app, 130).contains("added output"));
+        }
+    }
+}
+
+#[test]
+fn large_preview_artifact_switch_waits_for_previous_worker() {
+    let (_temp, root) = temp_root();
+    let (run, store) = single_step_transcript_recent_task(&root, 1, vec![]);
+    store.write_prompt("implement", "prompt").unwrap();
+    write_test_execution_transcript(&store, "implement", "transcript");
+    let task = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task);
+    let tab = app.active_tab_id().unwrap();
+    render_to_text(&mut app, 120, 22);
+    let state = app.task_output_state_for_tab(tab).unwrap();
+    assert!(state.entries.len() > 1);
+    let selected = state.selected_output;
+    let cache = app.task_artifact_preview_cache.remove(&tab).unwrap();
+    let (started, running) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let job = app.artifact_jobs.entry(tab).or_default();
+    job.request(cache.key.clone(), move || {
+        started.send(()).unwrap();
+        wait.recv().unwrap();
+        (cache, Default::default())
+    });
+    running.recv().unwrap();
+    app.move_task_output_selection(tab, if selected == 0 { 1 } else { -1 });
+    assert_ne!(
+        app.task_output_state_for_tab(tab).unwrap().selected_output,
+        selected
+    );
+    assert!(app.artifact_jobs[&tab].busy());
+    assert!(!app.artifact_jobs[&tab].loading);
+    render_to_text(&mut app, 120, 22);
+    assert!(app.artifact_jobs[&tab].busy());
+    release.send(()).unwrap();
+}
+
+#[test]
+fn large_preview_artifact_worker_and_refresh_failure_without_io() {
+    let (_temp, root) = temp_root();
+    let path = root.join("large.txt");
+    fs::write(&path, "large artifact row\n".repeat(15000)).unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let area = Rect::new(0, 0, 100, 20);
+    let _guard = super::guarded_fs::forbid_io();
+    app.task_artifact_preview(1, &path, area);
+    let TuiMessage::TranscriptLoaded(request, tab, loaded, result) = rx.blocking_recv().unwrap()
+    else {
+        panic!()
+    };
+    app.publish_transcript(request, tab, loaded, *result);
+    app.task_artifact_preview(1, &path, area);
+    assert!(app.artifact_jobs[&1].loading);
+    let start = std::time::Instant::now();
+    while app.artifact_jobs[&1].loading {
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.task_artifact_preview(1, &path, area);
+    }
+    let count = app.task_artifact_preview(1, &path, area).line_count;
+    assert!(count >= 15000);
+    let key = app.task_artifact_preview_cache[&1].key.clone();
+    app.task_dashboard_projection
+        .publish_now(Default::default());
+    app.task_artifact_preview(1, &path, area);
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert_eq!(app.task_artifact_preview(1, &path, area).key, key);
+    assert!(!app.artifact_jobs[&1].loading);
+    let request = uuid::Uuid::new_v4();
+    app.task_artifact_views
+        .get_mut(&1)
+        .unwrap()
+        .get_mut(&path)
+        .unwrap()
+        .request = Some(request);
+    app.publish_transcript(request, 1, path.clone(), Err("failed refresh".into()));
+    assert_eq!(app.task_artifact_preview(1, &path, area).line_count, count);
+    assert_eq!(app.error_message.as_deref(), Some("failed refresh"));
 }

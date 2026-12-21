@@ -483,7 +483,12 @@ impl TuiApp {
         None
     }
 
-    pub(in crate::tui) fn invalidate_worktree_diffs(&mut self) {
+    pub(in crate::tui) fn reload_branch_tabs(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        // Index and completion refreshes don't supersede a branch reload.
+        self.branch_reload_generation += 1;
         for tab in &mut self.tabs {
             if let MainTabKind::GitDiff(diff) = &mut tab.kind
                 && matches!(diff.target, GitDiffTarget::Worktree(_))
@@ -497,24 +502,27 @@ impl TuiApp {
                     diff.cursor_anchor.clone(),
                     diff.viewport_anchor.clone(),
                 );
-                *diff = fresh;
+                diff.replace_for_branch(fresh);
+            }
+            if let MainTabKind::File(file) = &mut tab.kind
+                && file.link_task.is_none()
+            {
+                file.begin_branch_reload();
+                if app_tx.is_none() {
+                    file.content = load_file_content(&file.path);
+                    file.layout.reloading = false;
+                }
             }
         }
+        if let Some(tx) = app_tx {
+            self.start_branch_tab_reload(tx);
+        }
     }
+
     fn refresh_after_branch_switch(&mut self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
-        self.invalidate_worktree_diffs();
         #[cfg(test)]
         if tokio::runtime::Handle::try_current().is_err() {
             self.refresh_project_state();
-
-            for tab in &mut self.tabs {
-                if let MainTabKind::File(file) = &mut tab.kind
-                    && file.link_task.is_none()
-                {
-                    file.content = load_file_content(&file.path);
-                    file.markdown_preview_cache = None;
-                }
-            }
             let repository = load_repository_index_projection(
                 &self.base_dir,
                 self.git_base_dir(),
@@ -526,20 +534,17 @@ impl TuiApp {
             self.repository_index_projection.publish_now(repository);
             return;
         }
+        self.reload_branch_tabs(Some(app_tx));
         self.invalidate_pending_project_refresh();
         self.start_project_refresh_worker_if_needed(app_tx, Instant::now());
         self.refresh_git_diff_tab_titles();
         self.file_mention_candidate_refresh_pending = None;
         self.file_mention_candidate_refresh_session = None;
         self.invalidate_repository_index_projection(Some(app_tx));
-        self.start_branch_tab_reload(app_tx);
     }
 
     fn start_branch_tab_reload(&self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return;
-        }
-        let generation = self.repository_index_projection.requested_generation();
+        let generation = self.branch_reload_generation;
         let files = self
             .tabs
             .iter()
@@ -552,19 +557,14 @@ impl TuiApp {
             })
             .collect::<Vec<_>>();
         let tx = app_tx.clone();
-        tokio::spawn(async move {
-            let loaded = tokio::task::spawn_blocking(move || {
-                files
-                    .into_iter()
-                    .map(|(tab_id, path)| (tab_id, load_file_content(&path)))
-                    .collect()
-            })
-            .await;
-            if let Ok(files) = loaded {
-                let _ = tx.send(TuiMessage::Projection(
-                    TuiProjectionMessage::RepositoryTabs { generation, files },
-                ));
-            }
+        std::thread::spawn(move || {
+            let files = files
+                .into_iter()
+                .map(|(tab_id, path)| (tab_id, load_file_content(&path)))
+                .collect();
+            let _ = tx.send(TuiMessage::Projection(
+                TuiProjectionMessage::RepositoryTabs { generation, files },
+            ));
         });
     }
 }

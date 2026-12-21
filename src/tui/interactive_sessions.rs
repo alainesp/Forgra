@@ -1976,7 +1976,7 @@ impl TuiApp {
     }
 
     fn restore_file_steering(record: &InteractiveSessionRecord, tab: &mut FileTab) {
-        if let FileContent::Text(lines) = &mut tab.content
+        if let Some(lines) = tab.content.lines()
             && let Some(mut history) =
                 crate::artifacts::decode_transcript_events_lossy(&lines.join("\n"))
         {
@@ -1989,7 +1989,8 @@ impl TuiApp {
                 .collect::<Result<String>>()
             {
                 tab.markdown_preview_cache = None;
-                *lines = text.lines().map(str::to_owned).collect();
+                *tab.layout = Default::default();
+                tab.content = file_content_from_bytes(text.into_bytes());
             }
         }
     }

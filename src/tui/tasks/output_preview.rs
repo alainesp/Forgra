@@ -22,9 +22,11 @@ impl AnswerPart {
 pub(in crate::tui) struct TaskArtifactView {
     pub(super) retry_after: Option<std::time::Instant>,
     pub(super) loaded: bool,
-    pub(super) request: Option<Uuid>,
+    pub(in crate::tui) request: Option<Uuid>,
     pub(super) requested: Option<(u64, u64)>,
-    pub(super) source: Option<ArtifactPreviewSource>,
+    pub(super) source: Option<std::sync::Arc<ArtifactPreviewSource>>,
+    pub(super) revision: u64,
+    pub(super) navigation: preview_layout::Navigation,
     // None follows the tail. A paused view remembers its top wrapped row.
     pub(in crate::tui::tasks) scroll: Option<usize>,
     pub(in crate::tui) folds: TranscriptFoldState,
@@ -35,7 +37,7 @@ impl TaskArtifactView {
         if let Some(ArtifactPreviewSource {
             content: TranscriptAwareContent::Semantic(source),
             ..
-        }) = &self.source
+        }) = self.source.as_deref()
         {
             self.folds.pin_section(&source.page_counts);
         }
@@ -53,7 +55,7 @@ impl TaskArtifactView {
         let Some(ArtifactPreviewSource {
             content: TranscriptAwareContent::Semantic(source),
             ..
-        }) = &self.source
+        }) = self.source.as_deref()
         else {
             return false;
         };
@@ -95,11 +97,13 @@ pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
     pub(in crate::tui) markdown_options: MarkdownPreviewOptions,
     pub(in crate::tui) transcript_fold_signature: u64,
     pub(in crate::tui) preview_width: u16,
+    pub(super) terminal_size: Option<HarnessTerminalSize>,
     pub(in crate::tui) animation_frame: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
 pub(in crate::tui) struct TaskArtifactPreviewCache {
+    pub(super) suffix_signatures: Vec<u64>,
+    pub(super) terminal: Option<Box<vt100::Parser>>,
     pub(in crate::tui) links: Vec<DocumentLink>,
     pub(in crate::tui) answer_part: Option<AnswerPart>,
     pub(in crate::tui) call_rows: Vec<std::ops::Range<usize>>,
@@ -109,6 +113,15 @@ pub(in crate::tui) struct TaskArtifactPreviewCache {
     pub(in crate::tui) semantic_header_lines: Vec<(usize, FoldId)>,
     pub(in crate::tui) has_running_commands: bool,
     pub(in crate::tui::tasks) terminal_stream: bool,
+}
+
+impl TaskArtifactPreviewCache {
+    pub(in crate::tui) fn viewport_headers(&self, top: usize, height: u16) -> Vec<(usize, FoldId)> {
+        let headers = &self.semantic_header_lines;
+        let start = headers.partition_point(|(row, _)| *row < top);
+        let end = headers.partition_point(|(row, _)| *row < top.saturating_add(height.into()));
+        headers[start..end].to_vec()
+    }
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
@@ -131,6 +144,32 @@ pub(in crate::tui) struct ArtifactPreviewSource {
 }
 
 impl ArtifactPreviewSource {
+    pub(super) fn same_preview(&self, other: &Self) -> bool {
+        self.total_size == other.total_size
+            && self.tail_bytes == other.tail_bytes
+            && self.replay == other.replay
+            && match (&self.content, &other.content) {
+                (TranscriptAwareContent::Plain(a), TranscriptAwareContent::Plain(b)) => a == b,
+                (TranscriptAwareContent::Semantic(a), TranscriptAwareContent::Semantic(b)) => {
+                    a.events == b.events
+                        && a.event_offsets == b.event_offsets
+                        && a.answer_part == b.answer_part
+                        && a.warning == b.warning
+                        && a.page_counts == b.page_counts
+                        && a.indexes.is_empty() == b.indexes.is_empty()
+                        && a.terminal_bytes == b.terminal_bytes
+                }
+                _ => false,
+            }
+    }
+
+    // Indexed transcripts already deliver bounded pages and have their own
+    // fold and detail requests. Their on-disk length isn't the layout size.
+    pub(super) fn needs_layout_worker(&self) -> bool {
+        self.total_size > preview_layout::INLINE
+            && !matches!(&self.content, TranscriptAwareContent::Semantic(source) if !source.indexes.is_empty())
+    }
+
     pub(super) fn notice(message: String) -> Self {
         Self {
             content: TranscriptAwareContent::Plain(message.into_bytes()),
@@ -561,10 +600,11 @@ pub(in crate::tui) fn pin_call_header(
     scroll: usize,
 ) {
     if text.lines.len() > 1
-        && let Some(range) = ranges
-            .iter()
-            .find(|r| r.start < scroll && r.contains(&scroll))
-        && let Some(&(_, id)) = all.iter().find(|(line, _)| *line == range.start)
+        && let Some(range) = ranges.get(ranges.partition_point(|r| r.end <= scroll))
+        && range.start < scroll
+        && let Some(&(_, id)) = all
+            .get(all.partition_point(|(line, _)| *line < range.start))
+            .filter(|(line, _)| *line == range.start)
     {
         text.lines[0] = full.lines[range.start].clone();
         headers.insert(0, (scroll, id));
@@ -635,5 +675,80 @@ fn transcript_stream_preview_style(
     match kind {
         crate::artifacts::TranscriptStreamKind::Stdout => Style::default().fg(palette.accent),
         crate::artifacts::TranscriptStreamKind::Stderr => Style::default().fg(palette.warning),
+    }
+}
+
+pub(super) fn prepare_artifact(
+    key: TaskArtifactPreviewCacheKey,
+    session: Option<&ArtifactPreviewSource>,
+    fold_state: &mut TranscriptFoldState,
+    animation_frame: usize,
+    previous: &[(usize, FoldId)],
+) -> TaskArtifactPreviewCache {
+    let width = key.preview_width;
+    let mut render = renderable_artifact_text(&key, session, fold_state, animation_frame, previous);
+    let key = TaskArtifactPreviewCacheKey {
+        transcript_fold_signature: fold_state.signature(),
+        animation_frame: render.has_running_commands.then_some(animation_frame),
+        ..key
+    };
+    let (text, semantic_header_lines) = wrap_calls(
+        &render.text,
+        &render.semantic_header_lines,
+        &render.messages,
+        width,
+        &mut render.calls,
+        &mut render.links,
+    );
+    let line_count = text.lines.len();
+    let terminal = if render.terminal_stream
+        && let Some(size) = key.terminal_size
+        && let Some(bytes) = session.and_then(|source| source.replay.as_deref())
+    {
+        let mut parser = saved_task_parser(size);
+        parser.process(bytes);
+        Some(Box::new(parser))
+    } else {
+        None
+    };
+    TaskArtifactPreviewCache {
+        suffix_signatures: if artifact_name_is_transcript(key.path.as_str()) {
+            transcript_suffix_signatures(&text)
+        } else {
+            Vec::new()
+        },
+        terminal,
+        answer_part: render.answer_part,
+        links: render.links,
+        call_rows: render.calls,
+        key,
+        text,
+        line_count,
+        semantic_header_lines,
+        has_running_commands: render.has_running_commands,
+        terminal_stream: render.terminal_stream,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_limit_artifact_and_replay_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Utf8Path::from_path(dir.path())
+        .unwrap()
+        .join("transcript.md");
+    for size in [262_145, 2_097_152, 2_097_153] {
+        let bytes = format!("head\n{}\ntail", "x".repeat(size - 10));
+        fs::write(&path, &bytes).unwrap();
+        let preview = read_artifact_preview_source(&path, FILE_SIZE_LIMIT).unwrap();
+        let replay = task_transcript_replay_render(&path, IconMode::default(), 0).bytes;
+        if size <= 2_097_152 {
+            assert!(preview.tail_banner().is_none());
+            assert_eq!(replay, bytes.as_bytes());
+        } else {
+            assert!(preview.tail_banner().is_some());
+            assert!(replay.starts_with(b"Showing last 2.0 MB"));
+            assert!(replay.ends_with(b"tail"));
+        }
     }
 }

@@ -3,7 +3,6 @@ mod patch;
 pub(crate) mod recovery;
 mod repo;
 mod review;
-pub(crate) use review::REVIEW_FILE_LIMIT;
 mod status;
 mod task_cwd;
 #[cfg(test)]

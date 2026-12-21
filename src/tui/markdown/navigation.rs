@@ -353,7 +353,7 @@ impl TuiApp {
                 "Task worktree changed"
             );
         }
-        let FileContent::Text(lines) = &file.content else {
+        let Some(lines) = file.content.lines() else {
             bail!("File is unavailable or not text")
         };
         let target = if anchor.is_empty() {
@@ -373,18 +373,18 @@ impl TuiApp {
                 super::super::explorer::source_scroll_for_line(&mut file, n, width, self.palette);
         } else if !anchor.is_empty() {
             ensure!(is_markdown_path(&file.path), "Expected Markdown heading");
-            let row =
-                heading(lines, &anchor).ok_or_else(|| anyhow::anyhow!("Heading unavailable"))?;
-            let preview = markdown_preview_text_with_source_map(
-                lines,
-                self.palette,
-                self.markdown_preview_options_for_tab(hit.id),
-            );
-            file.scroll = preview
-                .line_source_spans
-                .iter()
-                .position(|s| s.is_some_and(|s| s.start == row))
-                .ok_or_else(|| anyhow::anyhow!("Heading unavailable"))?;
+            if matches!(file.content, FileContent::Large(_)) {
+                file.layout.target = Some(FileTarget::Heading(anchor.into_owned()));
+            } else {
+                let preview = markdown_preview_text_with_source_map(
+                    lines,
+                    self.palette,
+                    self.markdown_preview_options_for_tab(hit.id),
+                );
+                file.scroll = preview
+                    .heading_row(&anchor)
+                    .ok_or_else(|| anyhow::anyhow!("Heading unavailable"))?;
+            }
             file.view_mode = FileViewMode::Preview;
         }
         if current {
@@ -414,6 +414,13 @@ fn split_line(path: &str) -> (&str, Option<usize>) {
 }
 
 impl MarkdownPreviewText {
+    pub(in crate::tui) fn heading_row(&self, anchor: &str) -> Option<usize> {
+        let row = heading(&self.source_lines, anchor)?;
+        self.line_source_spans
+            .iter()
+            .position(|s| s.is_some_and(|s| s.start == row))
+    }
+
     pub(super) fn heading_rows(&self, base: usize) -> std::collections::HashMap<String, usize> {
         let mut rows = std::collections::HashMap::new();
         for (row, span) in self.line_source_spans.iter().enumerate() {
@@ -444,6 +451,7 @@ fn headings(lines: &[String]) -> std::collections::HashMap<String, usize> {
     let text = lines.join("\n");
     let mut title = String::new();
     let mut slugs = std::collections::HashMap::new();
+    let mut suffixes = std::collections::HashMap::new();
     let mut line = 0;
     let mut offset = 0;
     for (event, range) in Parser::new_ext(&text, pulldown_cmark::Options::ENABLE_HEADING_ATTRIBUTES)
@@ -470,10 +478,10 @@ fn headings(lines: &[String]) -> std::collections::HashMap<String, usize> {
                     .collect::<String>()
                     .replace(' ', "-");
                 let mut unique = slug.clone();
-                let mut suffix = 1;
                 while slugs.contains_key(&unique) {
+                    let suffix = suffixes.entry(slug.clone()).or_insert(0usize);
+                    *suffix += 1;
                     unique = format!("{slug}-{suffix}");
-                    suffix += 1;
                 }
                 slugs.insert(unique, line);
             }
@@ -516,6 +524,12 @@ mod tests {
             heading(&["# Title".into(), "## Title".into()], "title-1"),
             Some(1)
         );
+        let mut repeated = vec!["# Title".to_owned(); 1000];
+        repeated[1] = "# Other {#title-1}".into();
+        let rows = headings(&repeated);
+        assert_eq!(rows["title-1"], 1);
+        assert_eq!(rows["title-2"], 2);
+        assert_eq!(rows["title-999"], 999);
         assert_eq!(split_line("src/main.rs:32:2"), ("src/main.rs", Some(32)));
         assert_eq!(
             heading(&["# Hello **World**".into()], "hello-world"),

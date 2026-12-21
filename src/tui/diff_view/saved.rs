@@ -243,6 +243,7 @@ fn render_section(repo: &Utf8Path, section: &Section<'_>) -> Result<GitDiffConte
     {
         return Ok(GitDiffContent::Diff(
             GitDiffDocument {
+                large: false,
                 clean: false,
                 newline_note: format!(
                     "Saved snapshot · Metadata only · {}",
@@ -271,7 +272,18 @@ fn render_section(repo: &Utf8Path, section: &Section<'_>) -> Result<GitDiffConte
             || headers == 0 && lines.peek().is_none() && (added || deleted),
         "missing patch hunks"
     );
-    let hunks = match parse_hunks(lines, added, deleted)? {
+    let original_size = if added {
+        Some(0)
+    } else if let Ok(size) = run_tui_git_bytes_at(repo, ["cat-file", "-s", before]) {
+        let size = std::str::from_utf8(&size)?.trim().parse::<u64>()?;
+        if size > FILE_SIZE_LIMIT {
+            return Ok(GitDiffContent::TooLarge(size));
+        }
+        Some(size)
+    } else {
+        None
+    };
+    let hunks = match parse_hunks(lines, added, deleted, original_size)? {
         ParsedHunks::Text(hunks) => hunks,
         ParsedHunks::Unavailable(content) => return Ok(content),
     };
@@ -284,11 +296,7 @@ fn render_section(repo: &Utf8Path, section: &Section<'_>) -> Result<GitDiffConte
     let right = side(format!("Saved snapshot: {new}"), new);
     let original = if added {
         Some(Vec::new())
-    } else if let Ok(size) = run_tui_git_bytes_at(repo, ["cat-file", "-s", before]) {
-        let size = std::str::from_utf8(&size)?.trim().parse::<u64>()?;
-        if size > FILE_SIZE_LIMIT {
-            return Ok(GitDiffContent::TooLarge(size));
-        }
+    } else if original_size.is_some() {
         match git_side_lines(diff_bytes(run_tui_git_bytes_at(
             repo,
             ["cat-file", "blob", before],
@@ -328,7 +336,11 @@ fn render_section(repo: &Utf8Path, section: &Section<'_>) -> Result<GitDiffConte
         doc.newline_note = "Saved sections only · original blob unavailable".into();
         doc.clean = false;
         let mut last = 0;
+        let mut sizes = [0usize; 2];
         for (x, y, a, b) in hunks {
+            sizes[0] += a.iter().map(String::len).sum::<usize>();
+            sizes[1] += b.iter().map(String::len).sum::<usize>();
+            doc.large = sizes[0].max(sizes[1]) > preview_layout::INLINE as usize;
             if x > last {
                 let gap = DiffLine {
                     number: 0,
@@ -449,10 +461,41 @@ fn parse_hunks(
     mut lines: std::iter::Peekable<std::str::SplitTerminator<'_, char>>,
     added: bool,
     deleted: bool,
+    original_size: Option<u64>,
 ) -> Result<ParsedHunks> {
+    // Measure borrowed lines first. Even a one-byte line would otherwise
+    // allocate a String on each affected side before we reject a large patch.
+    let mut probe = lines.clone();
+    let mut sizes = [0_u64; 2];
+    while let Some(line) = probe.next() {
+        if line.starts_with("@@ ") {
+            continue;
+        }
+        let (tag, text) = line.split_at_checked(1).context("invalid hunk line")?;
+        if text.contains('\0') {
+            return Ok(ParsedHunks::Unavailable(GitDiffContent::Binary));
+        }
+        ensure!(matches!(tag, " " | "-" | "+"), "invalid hunk marker");
+        let newline = probe.next_if_eq(&"\\ No newline at end of file").is_none();
+        let len = text.len() as u64 + u64::from(newline);
+        if tag != "+" {
+            sizes[0] += len;
+        }
+        if tag != "-" {
+            sizes[1] += len;
+        }
+    }
+    // Both sides include the same unchanged bytes outside the saved hunks.
+    let unchanged = original_size
+        .unwrap_or(sizes[0])
+        .checked_sub(sizes[0])
+        .context("hunks exceed original blob")?;
+    let size = unchanged + sizes[0].max(sizes[1]);
+    if size > FILE_SIZE_LIMIT {
+        return Ok(ParsedHunks::Unavailable(GitDiffContent::TooLarge(size)));
+    }
     let mut hunks = Vec::new();
     let mut end = [0, 0];
-    let mut sizes = [0_u64; 2];
     while let Some(header) = lines.next() {
         let ranges = header
             .strip_prefix("@@ -")
@@ -473,25 +516,11 @@ fn parse_hunks(
             }
             lines.next();
             let (tag, text) = line.split_at_checked(1).context("invalid hunk line")?;
-            if text.contains('\0') {
-                return Ok(ParsedHunks::Unavailable(GitDiffContent::Binary));
-            }
             let mut text = text.to_owned();
             if lines.peek() == Some(&"\\ No newline at end of file") {
                 lines.next();
             } else {
                 text.push('\n')
-            }
-            ensure!(matches!(tag, " " | "-" | "+"), "invalid hunk marker");
-            if tag != "+" {
-                sizes[0] += text.len() as u64;
-            }
-            if tag != "-" {
-                sizes[1] += text.len() as u64;
-            }
-            let size = sizes[0].max(sizes[1]);
-            if size > FILE_SIZE_LIMIT {
-                return Ok(ParsedHunks::Unavailable(GitDiffContent::TooLarge(size)));
             }
             if tag != "+" {
                 left.push(text.clone())
@@ -512,4 +541,53 @@ fn parse_hunks(
         hunks.push((x, y, left, right));
     }
     Ok(ParsedHunks::Text(hunks))
+}
+
+#[test]
+fn preview_limit_saved_short_lines_measure_through_final_marker() {
+    let body = format!(
+        "@@ -0,0 +1,2097154 @@\n{}+end\n\\ No newline at end of file\n",
+        "+\n".repeat(2_097_153)
+    );
+    assert!(matches!(
+        parse_hunks(body.split_terminator('\n').peekable(), true, false, Some(0)).unwrap(),
+        ParsedHunks::Unavailable(GitDiffContent::TooLarge(2_097_156))
+    ));
+}
+
+#[test]
+fn preview_limit_saved_hunks_counts_each_side() {
+    for size in [262_145, 2_097_152, 2_097_153] {
+        let body = format!(
+            "@@ -1 +1 @@\n-{}\n+{}\n",
+            "a".repeat(size - 1),
+            "b".repeat(size - 1)
+        );
+        match parse_hunks(body.split_terminator('\n').peekable(), false, false, None).unwrap() {
+            ParsedHunks::Text(_) => assert!(size <= 2_097_152),
+            ParsedHunks::Unavailable(GitDiffContent::TooLarge(n)) => assert_eq!(n, 2_097_153),
+            _ => panic!("unexpected saved patch result"),
+        }
+    }
+}
+
+#[test]
+fn preview_limit_saved_counts_unchanged_bytes_outside_hunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Utf8Path::from_path(dir.path()).unwrap();
+    crate::git::run_git_status_at(repo, ["init", "-q"]).unwrap();
+    let blob = git_with_input(repo, &["hash-object", "-w", "--stdin"], b"keep\nold\n").unwrap();
+    let before = std::str::from_utf8(&blob.stdout).unwrap().trim();
+    for size in [2_097_152, 2_097_153] {
+        let patch = format!(
+            "diff --git a/file b/file\nindex {before}..{}\n--- a/file\n+++ b/file\n@@ -2 +2 @@\n-old\n+{}\n",
+            "1".repeat(before.len()),
+            "x".repeat(size - 1)
+        );
+        let section = file_section(&patch, "file").unwrap();
+        assert!(matches!(
+            render_section(repo, &section).unwrap(),
+            GitDiffContent::TooLarge(n) if n == size as u64 + 5
+        ));
+    }
 }

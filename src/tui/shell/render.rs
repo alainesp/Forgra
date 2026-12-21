@@ -1261,6 +1261,7 @@ impl TuiApp {
             });
             self.render_tab_by_id(frame, pane.content, pane.id, pane.tab_id, pane_focused);
         }
+        self.retain_layouts();
     }
 
     pub(in crate::tui) fn render_pane_frame(
@@ -1325,19 +1326,26 @@ impl TuiApp {
                 let scroll = file.scroll;
                 let inner = inner_panel_rect(area);
                 self.task_artifact_preview(tab_id, &path, inner);
+                let pending = self.transcript_layout_pending(tab_id);
                 let preview = &self.task_artifact_preview_cache[&tab_id];
-                let scroll = self
-                    .task_artifact_views
-                    .get_mut(&tab_id)
-                    .and_then(|views| views.get_mut(&path))
-                    .and_then(|v| v.page_top(preview, inner.height.into()))
-                    .unwrap_or(scroll);
                 let max = preview.line_count.saturating_sub(usize::from(inner.height));
-                let following = scroll == usize::MAX;
-                let scroll = scroll.min(max);
+                let scroll = if !pending && let MainTabKind::File(file) = &mut self.tabs[index].kind
+                {
+                    let top = self
+                        .task_artifact_views
+                        .get_mut(&tab_id)
+                        .and_then(|views| views.get_mut(&path))
+                        .and_then(|v| v.page_top(preview, inner.height.into()))
+                        .unwrap_or(scroll);
+                    file.transcript_max_scroll = Some(max);
+                    file.scroll = file.layout.nav.apply_transcript(top, max);
+                    file.scroll.min(max)
+                } else {
+                    scroll.min(max)
+                };
                 let mut text =
                     tasks::artifact_preview_viewport_text(&preview.text, scroll, inner.height);
-                let mut headers = preview.semantic_header_lines.clone();
+                let mut headers = preview.viewport_headers(scroll, inner.height);
                 tasks::pin_call_header(
                     &mut text,
                     &mut headers,
@@ -1346,10 +1354,6 @@ impl TuiApp {
                     &preview.call_rows,
                     scroll,
                 );
-                if let MainTabKind::File(file) = &mut self.tabs[index].kind {
-                    file.transcript_max_scroll = Some(max);
-                    file.scroll = if following { usize::MAX } else { scroll };
-                }
                 frame.render_widget(
                     Paragraph::new(text).block(focused_panel_block(
                         "read-only",

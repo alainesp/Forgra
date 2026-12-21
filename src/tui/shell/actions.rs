@@ -772,7 +772,7 @@ impl TuiApp {
         match snapshot.git_status {
             Ok(status) => {
                 if self.git_status.branch.is_some() && self.git_status.branch != status.branch {
-                    self.invalidate_worktree_diffs();
+                    self.reload_branch_tabs(self.runtime_tx.clone().as_ref());
                 }
                 self.publish_git_status(status);
             }

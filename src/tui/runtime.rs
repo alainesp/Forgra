@@ -18,6 +18,7 @@ impl TuiApp {
             merge_deadline(&mut deadline, end);
         }
         if self.loading_diffs()
+            || self.layouts_loading()
             || self.dashboard_composer_busy()
             || self.explanations.values().any(explain::Panel::loading)
             || self.has_running_dashboard_animation()

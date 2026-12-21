@@ -5,7 +5,7 @@ pub(in crate::tui) use trace::*;
 use super::*;
 use crate::path_containment::ContainmentRoots;
 
-pub(super) const FILE_SIZE_LIMIT: u64 = crate::git::REVIEW_FILE_LIMIT;
+pub(super) const FILE_SIZE_LIMIT: u64 = 2 * 1024 * 1024;
 pub(super) const HIDDEN_EXPLORER_DIRS: &[&str] = &[".git", ".forgra", "target", "node_modules"];
 
 #[derive(Debug, Clone)]
@@ -250,14 +250,51 @@ impl TuiApp {
         options: MarkdownPreviewOptions,
     ) {
         let inner_width = area.width.saturating_sub(2);
+        if matches!(file.content, FileContent::Large(_)) {
+            if !file.layout.reloading {
+                file.prepare_large((file.view_mode, palette, options, inner_width));
+            }
+            let label = if file.layout.job.failed {
+                "Layout failed"
+            } else if file.layout.reloading || file.layout.job.loading {
+                "Loading preview..."
+            } else if file.layout.heading_missing {
+                "Heading unavailable"
+            } else {
+                "read-only"
+            };
+            let text = file.layout.rows.as_ref().map_or_else(
+                || Text::from(label),
+                |rows| {
+                    tasks::artifact_preview_viewport_text(
+                        rows,
+                        file.scroll,
+                        area.height.saturating_sub(2),
+                    )
+                },
+            );
+            frame.render_widget(
+                Paragraph::new(text).block(focused_panel_block(label, pane_focused, palette)),
+                area,
+            );
+            return;
+        }
         let render_text = file_tab_render_text(file, palette, options);
         let text = wrap_file_tab_text(&render_text, inner_width);
-        file.scroll = file.scroll.min(text.lines.len().saturating_sub(1));
+        if !file.layout.reloading {
+            file.scroll = file
+                .layout
+                .nav
+                .apply(file.scroll, text.lines.len().saturating_sub(1));
+        }
         file.horizontal_scroll = 0;
         frame.render_widget(
-            Paragraph::new(text)
-                .block(focused_panel_block("read-only", pane_focused, palette))
-                .scroll((file.scroll.min(u16::MAX as usize) as u16, 0)),
+            Paragraph::new(tasks::artifact_preview_viewport_text(
+                &text,
+                file.scroll,
+                area.height.saturating_sub(2),
+            ))
+            .block(focused_panel_block("read-only", pane_focused, palette)),
             area,
         );
     }
@@ -355,6 +392,15 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn transcript_layout_pending(&self, tab: u64) -> bool {
+        self.runtime_tx.is_some()
+            && (self.artifact_jobs.get(&tab).is_some_and(|job| job.loading)
+                || self
+                    .task_artifact_preview_cache
+                    .get(&tab)
+                    .is_none_or(|cache| matches!(cache.key.file, FileSignature::Session(0))))
+    }
+
     pub(super) fn handle_file_tab_key(&mut self, key: KeyEvent) {
         let Some(active_tab) = self.active_tab_id() else {
             return;
@@ -363,6 +409,7 @@ impl TuiApp {
             return;
         };
         let options = self.markdown_preview_options_for_tab(active_tab);
+        let transcript_pending = self.transcript_layout_pending(active_tab);
         let Some(MainTab {
             kind: MainTabKind::File(file),
             ..
@@ -394,6 +441,16 @@ impl TuiApp {
                 KeyCode::PageDown => 10,
                 _ => 0,
             };
+            if transcript_pending {
+                if matches!(key.code, KeyCode::Home | KeyCode::End) {
+                    file.layout.nav.edge(key.code == KeyCode::End);
+                    return;
+                }
+                if delta != 0 {
+                    file.layout.nav.shift(delta, delta.unsigned_abs());
+                    return;
+                }
+            }
             if delta != 0
                 && let Some(cache) = self.task_artifact_preview_cache.get(&active_tab)
                 && let Some(view) = self
@@ -419,10 +476,13 @@ impl TuiApp {
                 _ => None,
             };
             if let Some(direction) = direction {
-                file.scroll = file.scroll.min(file.transcript_max_scroll.unwrap_or(0));
                 let Some(cache) = self.task_artifact_preview_cache.get(&active_tab) else {
                     return;
                 };
+                if cache.semantic_header_lines.is_empty() {
+                    return;
+                }
+                file.scroll = file.scroll.min(file.transcript_max_scroll.unwrap_or(0));
                 let height = cache
                     .line_count
                     .saturating_sub(file.transcript_max_scroll.unwrap_or(0));
@@ -455,6 +515,10 @@ impl TuiApp {
                 }
                 return;
             }
+        }
+        if file.defer_navigation() && matches!(key.code, KeyCode::Home | KeyCode::End) {
+            file.layout.nav.edge(key.code == KeyCode::End);
+            return;
         }
         let max_scroll = file_tab_max_scroll(file, self.palette, options, visible_width);
         match key.code {
@@ -513,6 +577,7 @@ pub(super) fn read_only_file_tab(
     };
     FileTab {
         title: relative_path_label(base, &path),
+        layout: Default::default(),
         content: if indexed {
             FileContent::Text(Vec::new())
         } else {
@@ -535,6 +600,112 @@ fn markdown_preview_width_for_area(area: Rect) -> Option<usize> {
     (width > 0).then_some(usize::from(width))
 }
 
+impl FileContent {
+    pub(super) fn lines(&self) -> Option<&[String]> {
+        match self {
+            Self::Text(lines) => Some(lines),
+            Self::Large(lines) => Some(lines),
+            _ => None,
+        }
+    }
+}
+
+type FileKey = (FileViewMode, ThemePalette, MarkdownPreviewOptions, u16);
+type FileRows = (
+    std::sync::Arc<Text<'static>>,
+    Option<MarkdownPreviewCache>,
+    Option<usize>,
+);
+
+#[derive(Debug, Clone)]
+pub(super) enum FileTarget {
+    Source(usize),
+    Heading(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct FileLayout {
+    pub job: preview_layout::Job<FileKey, FileRows>,
+    ready: Option<FileKey>,
+    rows: Option<std::sync::Arc<Text<'static>>>,
+    pub nav: preview_layout::Navigation,
+    pub reloading: bool,
+    pub target: Option<FileTarget>,
+    heading_missing: bool,
+}
+
+impl FileTab {
+    fn defer_navigation(&self) -> bool {
+        self.transcript_max_scroll.is_none()
+            && (self.layout.reloading
+                || self.layout.nav.pending()
+                || (matches!(self.content, FileContent::Large(_))
+                    && (self.layout.ready.is_none() || self.layout.job.loading)))
+    }
+
+    pub(super) fn begin_branch_reload(&mut self) {
+        self.evict_layout();
+        self.layout.reloading = true;
+        self.layout.nav = Default::default();
+        self.layout.target = None;
+        self.layout.heading_missing = false;
+    }
+
+    fn prepare_large(&mut self, key: FileKey) {
+        if self.layout.ready == Some(key) {
+            if self.layout.job.loading || self.layout.job.failed {
+                self.layout.job.use_cached();
+                if let Some(rows) = &self.layout.rows {
+                    self.scroll = self
+                        .layout
+                        .nav
+                        .apply(self.scroll, rows.lines.len().saturating_sub(1));
+                }
+            }
+            return;
+        }
+        let mut snapshot = self.clone();
+        let target = snapshot.layout.target.take();
+        *snapshot.layout = Default::default();
+        snapshot.markdown_preview_cache = None;
+        let Some((rows, markdown, top)) = self.layout.job.request(key, move || {
+            let mut render = file_tab_render_text(&mut snapshot, key.1, key.2);
+            let rows = wrap_file_tab_text(&render, key.3);
+            let top = match target {
+                Some(FileTarget::Heading(anchor)) => snapshot
+                    .markdown_preview_cache
+                    .as_ref()
+                    .and_then(|cache| cache.preview.heading_row(&anchor)),
+                Some(FileTarget::Source(n)) => {
+                    render.text.lines.truncate(n - 1);
+                    Some(wrap_file_tab_text(&render, key.3).lines.len())
+                }
+                None => None,
+            };
+            (rows.into(), snapshot.markdown_preview_cache, top)
+        }) else {
+            return;
+        };
+        self.scroll = self.layout.nav.apply(
+            top.unwrap_or(self.scroll),
+            rows.lines.len().saturating_sub(1),
+        );
+        if self.layout.target.take().is_some() {
+            self.layout.heading_missing = top.is_none();
+        }
+        self.layout.ready = Some(key);
+        self.layout.rows = Some(rows);
+        self.markdown_preview_cache = markdown;
+    }
+
+    pub(super) fn evict_layout(&mut self) {
+        self.layout.ready = None;
+        self.layout.rows = None;
+        self.layout.job.use_cached();
+        self.markdown_preview_cache = None;
+    }
+}
+
 struct FileTabRenderText {
     text: Text<'static>,
     line_number_gutter_width: Option<usize>,
@@ -553,6 +724,10 @@ fn file_tab_render_text(
     }
 
     let (text, line_number_gutter_width) = match &file.content {
+        FileContent::Large(lines) => (
+            highlighted_file_text(&file.path, lines, palette),
+            Some(file_line_number_gutter_width(lines)),
+        ),
         FileContent::Text(lines) => (
             highlighted_file_text(&file.path, lines, palette),
             Some(file_line_number_gutter_width(lines)),
@@ -588,10 +763,14 @@ pub(super) fn source_scroll_for_line(
     width: u16,
     palette: ThemePalette,
 ) -> usize {
-    let mut render = file_tab_render_text(file, palette, MarkdownPreviewOptions::default());
     if n <= 1 {
         return 0;
     }
+    if matches!(file.content, FileContent::Large(_)) {
+        file.layout.target = Some(FileTarget::Source(n));
+        return 0;
+    }
+    let mut render = file_tab_render_text(file, palette, MarkdownPreviewOptions::default());
     render.text.lines.truncate(n - 1);
     wrap_file_tab_text(&render, width).lines.len()
 }
@@ -603,7 +782,7 @@ fn file_line_number_gutter_width(lines: &[String]) -> usize {
 fn file_tab_preview_lines(file: &FileTab) -> Option<&[String]> {
     if file.view_mode == FileViewMode::Preview
         && is_markdown_path(&file.path)
-        && let FileContent::Text(lines) = &file.content
+        && let Some(lines) = file.content.lines()
     {
         return Some(lines);
     }
@@ -753,6 +932,9 @@ pub(super) fn file_content_from_bytes(bytes: Vec<u8>) -> FileContent {
         return FileContent::Binary;
     }
     match String::from_utf8(bytes) {
+        Ok(text) if text.len() as u64 > preview_layout::INLINE => FileContent::Large(
+            std::sync::Arc::new(text.lines().map(str::to_owned).collect()),
+        ),
         Ok(text) => FileContent::Text(text.lines().map(str::to_owned).collect()),
         Err(_) => FileContent::Binary,
     }
@@ -770,6 +952,13 @@ pub(super) fn toggle_file_preview(file: &mut FileTab) {
     if !is_markdown_path(&file.path) {
         return;
     }
+    file.layout.nav = Default::default();
+    file.layout.target = None;
+    file.layout.heading_missing = false;
+    if matches!(file.content, FileContent::Large(_)) {
+        file.layout.ready = None;
+        file.layout.job.use_cached();
+    }
     file.view_mode = match file.view_mode {
         FileViewMode::Source => FileViewMode::Preview,
         FileViewMode::Preview => FileViewMode::Source,
@@ -786,6 +975,13 @@ pub(super) fn file_tab_max_scroll(
 ) -> usize {
     if let Some(max) = file.transcript_max_scroll {
         return max;
+    }
+    if matches!(file.content, FileContent::Large(_)) {
+        return file
+            .layout
+            .rows
+            .as_ref()
+            .map_or(0, |rows| rows.lines.len().saturating_sub(1));
     }
     let render_text = file_tab_render_text(file, palette, options);
     wrap_file_tab_text(
@@ -805,6 +1001,10 @@ pub(super) fn scroll_file_tab(
     options: MarkdownPreviewOptions,
     visible_width: usize,
 ) {
+    if file.defer_navigation() {
+        file.layout.nav.shift(delta, amount);
+        return;
+    }
     let max_scroll = file_tab_max_scroll(file, palette, options, visible_width);
     file.scroll = shifted_scroll(file.scroll.min(max_scroll), delta, amount, max_scroll);
     file.horizontal_scroll = 0;

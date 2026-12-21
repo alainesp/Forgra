@@ -25,30 +25,37 @@ const ONBOARDING_TEST_RUN_STOPPED_MESSAGE: &str = "test run stopped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnboardingStep {
-    Setup,
+    Harnesses,
+    Automation,
+    Models,
+    Tasks,
     Tests,
 }
 
 impl OnboardingStep {
-    fn next(self) -> Self {
-        match self {
-            Self::Setup => Self::Tests,
-            Self::Tests => Self::Tests,
-        }
-    }
+    const ALL: [Self; 5] = [
+        Self::Harnesses,
+        Self::Automation,
+        Self::Models,
+        Self::Tasks,
+        Self::Tests,
+    ];
 
-    fn previous(self) -> Self {
+    fn label(self) -> &'static str {
         match self {
-            Self::Setup => Self::Setup,
-            Self::Tests => Self::Setup,
+            Self::Harnesses => "Harnesses",
+            Self::Automation => "Automation",
+            Self::Models => "Models",
+            Self::Tasks => "Tasks & Review",
+            Self::Tests => "Project Tests",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum OnboardingSetupFocus {
-    #[default]
     Automation,
+    #[default]
     Harnesses,
     Preset,
     MaxActive,
@@ -259,6 +266,7 @@ pub(super) struct OnboardingWizard {
     git_request: Option<u64>,
     git: OnboardingGit,
     local: ProjectDetectionResult,
+    local_pending: bool,
     command_source: CommandSource,
     reveal_focus: bool,
     edit_error: Option<String>,
@@ -299,8 +307,8 @@ struct OnboardingBodyViewport {
 }
 
 impl OnboardingWizard {
-    pub(super) fn new(base: &Utf8Path, doctor_report: Option<&DoctorReport>) -> Self {
-        let fallback = detect_project_locally(base);
+    pub(super) fn new(doctor_report: Option<&DoctorReport>) -> Self {
+        let fallback = unknown_project();
         let mut wizard = Self {
             tests_only: false,
             max_active: None,
@@ -310,13 +318,14 @@ impl OnboardingWizard {
             git_request: None,
             git: OnboardingGit::Pending,
             local: fallback.clone(),
+            local_pending: false,
             command_source: CommandSource::Suggested,
             reveal_focus: false,
             edit_error: None,
             reveal_command: None,
             last_area: None,
             failure_detail: None,
-            step: OnboardingStep::Setup,
+            step: OnboardingStep::Harnesses,
             model_preset: ModelPreset::default(),
             setup_focus: OnboardingSetupFocus::default(),
             automation: OnboardingAutomationChoice::default(),
@@ -358,12 +367,20 @@ impl OnboardingWizard {
         wizard
     }
 
+    fn set_local(&mut self, result: ProjectDetectionResult) {
+        self.local_pending = false;
+        self.local = result;
+        self.set_detection_result(self.local.clone());
+    }
+
     pub(super) fn project_tests_only(
         &mut self,
+        launch_dir: &Utf8Path,
         base: &Utf8Path,
         config: &crate::harness_config::ForgraConfig,
         fresh: bool,
     ) {
+        self.set_local(detect_project_locally(launch_dir));
         self.tests_only = true;
         self.step = OnboardingStep::Tests;
         self.detection_started = !fresh;
@@ -441,18 +458,18 @@ impl OnboardingWizard {
         self.minimum != ReviewMinimum::Disabled
     }
 
-    fn focus_order(&self) -> Vec<OnboardingSetupFocus> {
-        let mut order = vec![
-            OnboardingSetupFocus::Automation,
-            OnboardingSetupFocus::Harnesses,
-            OnboardingSetupFocus::Preset,
-            OnboardingSetupFocus::MaxActive,
-            OnboardingSetupFocus::Review,
-        ];
-        if self.review_effort_controls_enabled() {
-            order.push(OnboardingSetupFocus::Effort);
+    fn focus_order(&self) -> &'static [OnboardingSetupFocus] {
+        use OnboardingSetupFocus::*;
+        match self.step {
+            OnboardingStep::Harnesses => &[Harnesses],
+            OnboardingStep::Automation => &[Automation],
+            OnboardingStep::Models => &[Preset],
+            OnboardingStep::Tasks if self.review_effort_controls_enabled() => {
+                &[MaxActive, Review, Effort]
+            }
+            OnboardingStep::Tasks => &[MaxActive, Review],
+            OnboardingStep::Tests => &[],
         }
-        order
     }
 
     fn apply_enabled(&self) -> bool {
@@ -544,10 +561,33 @@ impl OnboardingWizard {
         }
     }
 
-    fn set_step(&mut self, step: OnboardingStep) {
+    fn can_select(&self, step: OnboardingStep) -> bool {
+        !self.tests_only
+            && !self.test_run_pending
+            && self.editing_command.is_none()
+            && (step == OnboardingStep::Harnesses || self.enabled_primary_harness_exists())
+    }
+
+    fn destination(&self, key: KeyCode) -> Option<OnboardingStep> {
+        use OnboardingStep as Step;
+        let index = self.step as usize;
+        match key {
+            KeyCode::Char(c @ '1'..='5') => Some(Step::ALL[c as usize - '1' as usize]),
+            KeyCode::Enter | KeyCode::Char('n' | 'N') => Step::ALL.get(index + 1).copied(),
+            KeyCode::Backspace if !self.enabled_primary_harness_exists() => Some(Step::Harnesses),
+            KeyCode::Backspace => index.checked_sub(1).map(|i| Step::ALL[i]),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_step(&mut self, step: OnboardingStep) {
         if self.step != step {
             self.step = step;
+            if let Some(first) = self.focus_order().first() {
+                self.setup_focus = *first;
+            }
             self.reset_body_scroll();
+            self.reveal_focus = true;
         }
     }
 
@@ -611,6 +651,7 @@ impl OnboardingWizard {
         self.detection_request_id = detection_request_id;
         self.detection_pending = false;
         self.detection_started = false;
+        self.local_pending = false;
         self.detection_warning = None;
         self.set_detection_result(self.local.clone());
         self.test_run_request_id = test_run_request_id;
@@ -622,6 +663,11 @@ impl OnboardingWizard {
 
     fn stop_defaults_detection(&mut self, request_id: u64) {
         self.cancel_detection_token();
+        // Stop the harness immediately, but keep commands locked until the local
+        // fallback arrives. The scan has no provider side effects.
+        if self.local_pending {
+            return;
+        }
         self.detection_request_id = request_id;
         self.detection_pending = false;
         self.detection_started = true;
@@ -629,7 +675,9 @@ impl OnboardingWizard {
             Some("Defaults detection stopped; using local commands.".to_owned());
         self.set_detection_result(self.local.clone());
         self.clear_test_run_feedback();
-        self.reset_body_scroll();
+        if self.step == OnboardingStep::Tests {
+            self.reset_body_scroll();
+        }
     }
 
     fn stop_test_run(&mut self, request_id: u64) {
@@ -651,8 +699,11 @@ impl OnboardingWizard {
     }
 
     fn start_detection(&mut self, request_id: u64, cancellation_token: CancellationToken) {
+        self.local_pending = !self.tests_only;
         self.set_detection_result(self.local.clone());
-        self.reset_body_scroll();
+        if self.step == OnboardingStep::Tests {
+            self.reset_body_scroll();
+        }
         self.clear_test_run_feedback();
         self.detection_request_id = request_id;
         self.cancel_detection_token();
@@ -664,6 +715,7 @@ impl OnboardingWizard {
 
     fn finish_detection(&mut self, result: ProjectDetectionResult) {
         self.detection_cancellation_token = None;
+        self.local_pending = false;
         self.detection_pending = false;
         self.detection_warning = None;
         let mut result = result;
@@ -674,7 +726,9 @@ impl OnboardingWizard {
         }
         self.set_detection_result(result);
         self.clear_test_run_feedback();
-        self.reset_body_scroll();
+        if self.step == OnboardingStep::Tests {
+            self.reset_body_scroll();
+        }
     }
 
     fn cancel_detection_token(&mut self) {
@@ -963,7 +1017,8 @@ impl TuiApp {
         let (Some(report), Some(onboarding)) = (&self.doctor_report, &mut self.onboarding) else {
             return;
         };
-        if onboarding.step == OnboardingStep::Setup && onboarding.apply_doctor_report(report) {
+        if onboarding.step != OnboardingStep::Tests && onboarding.apply_doctor_report(report) {
+            onboarding.reveal_focus = true;
             self.reset_onboarding_detection();
         }
     }
@@ -1003,7 +1058,7 @@ impl TuiApp {
             {
                 wizard.refresh_suggestion();
             }
-            wizard.reveal_focus = wizard.setup_focus != OnboardingSetupFocus::Automation;
+            wizard.reveal_focus = wizard.step != OnboardingStep::Tests;
         }
     }
 
@@ -1013,7 +1068,7 @@ impl TuiApp {
         if let Some(onboarding) = &mut self.onboarding {
             onboarding.cancel_pending_tokens();
         }
-        let mut wizard = OnboardingWizard::new(&self.base_dir, self.doctor_report.as_ref())
+        let mut wizard = OnboardingWizard::new(self.doctor_report.as_ref())
             .with_effort(Some(
                 self.forgra_config.review.rework_effort.unwrap_or_default(),
             ))
@@ -1032,6 +1087,31 @@ impl TuiApp {
         self.status_message = Some("onboarding opened".to_owned());
     }
 
+    fn select_onboarding_tab(
+        &mut self,
+        step: OnboardingStep,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.layout.onboarding_actions.clear();
+        let Some(w) = self.onboarding.as_mut() else {
+            return;
+        };
+        if w.step == step || w.tests_only || w.test_run_pending || w.editing_command.is_some() {
+            return;
+        }
+        if !w.can_select(step) {
+            self.error_message = Some("enable a primary harness before continuing".into());
+            return;
+        }
+        let leaving_tests = w.step == OnboardingStep::Tests;
+        w.set_step(step);
+        if step == OnboardingStep::Tests {
+            self.start_onboarding_detection_if_needed(tx);
+        } else if leaving_tests {
+            self.sync_onboarding_harnesses_from_doctor();
+        }
+    }
+
     pub(super) fn handle_onboarding_key(
         &mut self,
         key: KeyEvent,
@@ -1048,7 +1128,6 @@ impl TuiApp {
         }
         let mut reset_detection = false;
         let mut apply_onboarding = false;
-        let mut error_message = None;
         if self.handle_onboarding_scroll_key(key) {
             return Ok(());
         }
@@ -1099,9 +1178,16 @@ impl TuiApp {
                 return Ok(());
             }
 
+            if let Some(step) = onboarding.destination(key.code) {
+                self.select_onboarding_tab(step, app_tx);
+                return Ok(());
+            }
             let old_preset = onboarding.model_preset;
             match onboarding.step {
-                OnboardingStep::Setup => match key.code {
+                OnboardingStep::Harnesses
+                | OnboardingStep::Automation
+                | OnboardingStep::Models
+                | OnboardingStep::Tasks => match key.code {
                     KeyCode::BackTab => onboarding.move_focus(-1),
                     KeyCode::Tab => {
                         onboarding.move_focus(if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1136,18 +1222,10 @@ impl TuiApp {
                     {
                         reset_detection = onboarding.make_selected_primary();
                     }
-                    KeyCode::Enter | KeyCode::Char('n') | KeyCode::Char('N') => {
-                        if onboarding.enabled_primary_harness_exists() {
-                            onboarding.set_step(onboarding.step.next());
-                        } else {
-                            error_message =
-                                Some("enable a primary harness before continuing".to_owned());
-                        }
-                    }
                     _ => {}
                 },
                 OnboardingStep::Tests => match key.code {
-                    KeyCode::Up => {
+                    KeyCode::Up | KeyCode::BackTab => {
                         onboarding.move_selected_command(-1);
                     }
                     KeyCode::Down | KeyCode::Tab => {
@@ -1167,9 +1245,6 @@ impl TuiApp {
                     {
                         onboarding.delete_selected_command();
                     }
-                    KeyCode::Backspace if !onboarding.tests_only => {
-                        onboarding.set_step(onboarding.step.previous());
-                    }
                     _ => {}
                 },
             }
@@ -1181,13 +1256,8 @@ impl TuiApp {
         if let Some(wizard) = &mut self.onboarding {
             wizard.reveal_focus = true;
         }
-        if let Some(message) = error_message {
-            self.error_message = Some(message);
-        }
         if apply_onboarding {
             self.apply_onboarding(app_tx);
-        } else {
-            self.start_onboarding_detection_if_needed(app_tx);
         }
         Ok(())
     }
@@ -1310,26 +1380,42 @@ impl TuiApp {
         let tx = app_tx.clone();
         let base = self.base_dir.clone();
         let state_dir = self.state_dir.clone();
+        let tests_only = onboarding.tests_only;
         tokio::spawn(async move {
+            let launch_dir = base.clone();
+            let local_tx = tx.clone();
             let check = tokio::task::spawn_blocking(move || {
-                crate::runtime_config::check_launch_harness_settings(&state_dir)
+                let local = detect_project_locally(&launch_dir);
+                if !tests_only {
+                    let _ = local_tx.send(TuiMessage::Onboarding(
+                        TuiOnboardingMessage::LocalDetected {
+                            request_id,
+                            result: local.clone(),
+                        },
+                    ));
+                }
+                crate::runtime_config::check_launch_harness_settings(&state_dir).map(|_| local)
             })
             .await
             .map_err(anyhow::Error::from)
             .and_then(|result| result);
+            let local = match check {
+                Ok(local) => local,
+                Err(error) => {
+                    let _ = tx.send(TuiMessage::Onboarding(
+                        TuiOnboardingMessage::DetectionBlocked {
+                            request_id,
+                            error: error.to_string(),
+                        },
+                    ));
+                    return;
+                }
+            };
             if cancellation_token.is_cancelled() {
                 return;
             }
-            if let Err(error) = check {
-                let _ = tx.send(TuiMessage::Onboarding(
-                    TuiOnboardingMessage::DetectionBlocked {
-                        request_id,
-                        error: error.to_string(),
-                    },
-                ));
-                return;
-            }
             let result = detect_project_with_harness(
+                local,
                 base,
                 setup_harness,
                 harness_options,
@@ -1343,12 +1429,29 @@ impl TuiApp {
         });
     }
 
+    pub(super) fn handle_onboarding_local_detection(
+        &mut self,
+        request_id: u64,
+        result: ProjectDetectionResult,
+    ) {
+        if let Some(w) = &mut self.onboarding
+            && w.detection_pending
+            && w.detection_request_id == request_id
+        {
+            w.set_local(result);
+            if w.detection_cancellation_token.is_none() {
+                self.stop_pending_onboarding_work();
+            }
+        }
+    }
+
     pub(super) fn handle_onboarding_detection_blocked(&mut self, request_id: u64, error: String) {
         if let Some(wizard) = &mut self.onboarding
             && wizard.detection_request_id == request_id
         {
             wizard.detection_cancellation_token = None;
             wizard.detection_pending = false;
+            wizard.local_pending = false;
             wizard.detection_started = wizard.tests_only;
             wizard.detection_warning = Some(error.clone());
             self.error_message = Some(error);
@@ -1850,14 +1953,14 @@ impl TuiApp {
     }
 }
 
-pub(super) async fn detect_project_with_harness(
+async fn detect_project_with_harness(
+    local: ProjectDetectionResult,
     base: Utf8PathBuf,
     primary_harness: HarnessKind,
     harness_options: HarnessOptions,
     adapters: HarnessAdapterMap,
     cancellation_token: CancellationToken,
 ) -> ProjectDetectionResult {
-    let local = detect_project_locally(&base);
     match prompt_project_detection(
         &base,
         primary_harness,
@@ -2524,6 +2627,10 @@ pub(super) fn detect_project_locally(base: &Utf8Path) -> ProjectDetectionResult 
         };
     }
 
+    unknown_project()
+}
+
+fn unknown_project() -> ProjectDetectionResult {
     ProjectDetectionResult {
         project_type_label: "Unknown".to_owned(),
         commands: vec![command(["git", "status", "--short"])],
@@ -2992,7 +3099,7 @@ mod tests {
         let id = app.next_onboarding_request_id();
         let token = CancellationToken::new();
         let wizard = app.onboarding.as_mut().unwrap();
-        wizard.setup_focus = OnboardingSetupFocus::Preset;
+        wizard.set_step(OnboardingStep::Models);
         wizard.start_detection(id, token.clone());
         wizard.editing_command = Some("cargo test".into());
         wizard.commit_command_edit().unwrap();
@@ -3031,8 +3138,7 @@ mod tests {
             OnboardingGit::from_checks(true, || true),
             OnboardingGit::Ready
         );
-        let (_temp, root) = temp_utf8_dir();
-        let mut wizard = OnboardingWizard::new(&root, None);
+        let mut wizard = OnboardingWizard::new(None);
         assert_eq!(wizard.command_source, CommandSource::Omitted);
         let mut result = wizard.local.clone();
         result.source = "harness".into();
@@ -3296,6 +3402,7 @@ mod tests {
         adapters.insert(HarnessKind::Codex, fake);
 
         let result = detect_project_with_harness(
+            detect_project_locally(&root),
             root,
             HarnessKind::Codex,
             HarnessOptions::default(),
@@ -3330,6 +3437,7 @@ mod tests {
         adapters.insert(HarnessKind::Codex, fake);
 
         let result = detect_project_with_harness(
+            detect_project_locally(&root),
             root,
             HarnessKind::Codex,
             HarnessOptions::default(),
@@ -3377,6 +3485,7 @@ mod tests {
         adapters.insert(HarnessKind::Codex, fake);
 
         let result = detect_project_with_harness(
+            detect_project_locally(&root),
             root,
             HarnessKind::Codex,
             HarnessOptions::default(),
@@ -3401,6 +3510,7 @@ mod tests {
         adapters.insert(HarnessKind::Codex, fake);
 
         let result = detect_project_with_harness(
+            detect_project_locally(&root),
             root,
             HarnessKind::Codex,
             HarnessOptions::default(),
@@ -3415,8 +3525,7 @@ mod tests {
 
     #[test]
     fn harness_choices_toggle_and_primary_follow_availability() {
-        let (_temp, root) = temp_utf8_dir();
-        let mut wizard = OnboardingWizard::new(&root, None);
+        let mut wizard = OnboardingWizard::new(None);
         let mut report = DoctorReport {
             tools: Vec::new(),
             harnesses: vec![
@@ -3457,7 +3566,7 @@ mod tests {
         );
         report.harnesses[0].auth = "codex login".into();
         assert_eq!(
-            OnboardingWizard::new(&root, Some(&report)).primary_harness,
+            OnboardingWizard::new(Some(&report)).primary_harness,
             Some(HarnessKind::Antigravity)
         );
         report.harnesses[1].available = true;
@@ -3474,7 +3583,7 @@ mod tests {
             report.harnesses[0].auth = codex.into();
             report.harnesses[1].auth = agy.into();
             assert_eq!(
-                OnboardingWizard::new(&root, Some(&report)).primary_harness,
+                OnboardingWizard::new(Some(&report)).primary_harness,
                 Some(primary)
             );
         }
@@ -3483,7 +3592,7 @@ mod tests {
             wizard.enabled_harnesses(),
             vec![HarnessKind::Codex, HarnessKind::Antigravity]
         );
-        let mut automatic = OnboardingWizard::new(&root, Some(&report));
+        let mut automatic = OnboardingWizard::new(Some(&report));
         report.harnesses[1].auth = "signed in".into();
         automatic.apply_doctor_report(&report);
         assert_eq!(automatic.primary_harness, Some(HarnessKind::Antigravity));

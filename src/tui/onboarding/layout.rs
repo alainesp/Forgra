@@ -5,6 +5,7 @@ use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum OnboardingAction {
+    SelectTab(OnboardingStep),
     Key(KeyCode),
     Automation(OnboardingAutomationChoice),
     Preset(ModelPreset),
@@ -32,6 +33,10 @@ impl TuiApp {
             return Ok(());
         };
         let key = match action {
+            Action::SelectTab(step) => {
+                self.select_onboarding_tab(step, tx);
+                return Ok(());
+            }
             Action::Key(key) => key,
             Action::Command(i) => {
                 if w.step == OnboardingStep::Tests
@@ -43,7 +48,7 @@ impl TuiApp {
                 }
                 return Ok(());
             }
-            _ if w.step != OnboardingStep::Setup => return Ok(()),
+            _ if w.step == OnboardingStep::Tests => return Ok(()),
             Action::Preset(preset) => {
                 w.setup_focus = Focus::Preset;
                 w.reveal_focus = true;
@@ -434,9 +439,13 @@ impl Body {
             _ => {}
         }
     }
-    fn setup(&mut self, w: &OnboardingWizard, app: &TuiApp) {
+    fn automation(&mut self, w: &OnboardingWizard) {
         let p = self.p;
-        self.heading("Automation");
+        self.wrap(
+            0,
+            "Choose how much control agents have over approvals and workflow progress.",
+            p.text_style(),
+        );
         use OnboardingAutomationChoice::*;
         for (choice, description) in [
             (Manual, "Review each step before continuing."),
@@ -450,8 +459,13 @@ impl Body {
             let selected = choice == w.automation;
             let focused = selected && w.setup_focus == Focus::Automation;
             let mut row = self.row(focused);
+            let label = format!("{} {}", self.marker(selected), choice.label());
             row.control(
-                &format!("{} {}", self.marker(selected), choice.label()),
+                if row.line.width() + display_width(&label) > self.width {
+                    choice.label()
+                } else {
+                    &label
+                },
                 if selected {
                     primary_dialog_button_style(p)
                 } else {
@@ -466,7 +480,15 @@ impl Body {
             }
         }
         self.permissions(w);
-        self.heading("Harnesses");
+    }
+
+    fn harnesses(&mut self, w: &OnboardingWizard, app: &TuiApp) {
+        let p = self.p;
+        self.wrap(
+            0,
+            "Enable the tools you want to use and choose a primary harness.",
+            p.text_style(),
+        );
         let narrow = self.width < 55;
         let on = if narrow { 14 } else { 17 };
         let primary = on + if narrow { 4 } else { 6 };
@@ -500,7 +522,7 @@ impl Body {
             row.push(h.harness.display_name(), style);
             if self.width < primary + 4 {
                 self.rows.push(row);
-                row = Row::default();
+                row = self.row(focused);
                 row.pad(2)
             } else {
                 row.pad(on)
@@ -574,7 +596,15 @@ impl Body {
             }
             self.rows.push(row);
         }
-        self.heading("Model preset");
+    }
+
+    fn models(&mut self, w: &OnboardingWizard) {
+        let p = self.p;
+        self.wrap(
+            0,
+            "Choose how to balance model quality, speed and quota usage.",
+            p.text_style(),
+        );
         for (preset, label) in [
             (ModelPreset::Quality, "Quality"),
             (ModelPreset::Balance, "Balance"),
@@ -596,10 +626,24 @@ impl Body {
             ModelPreset::Quality => "Prioritize correctness with more reasoning for difficult work. Uses more quota.",
             ModelPreset::Balance => "Save time and quota. Keep top models for planning, conflicts and xHigh work.",
         }, p.muted_style());
-        if w.primary_harness.is_some() {
-            self.warning("Applying onboarding resets model and effort for 12 roles. Customized Explain settings stay unchanged.");
+        if let Some(primary) = w.primary_harness {
+            self.role_profiles(w.model_preset, primary);
+            self.difficulty_profiles(w.model_preset, primary);
+            self.model_warning();
         }
-        self.heading("Task & review settings");
+    }
+
+    fn model_warning(&mut self) {
+        self.warning("Applying onboarding resets model and effort for 12 roles. Customized Explain settings stay unchanged.");
+    }
+
+    fn tasks(&mut self, w: &OnboardingWizard) {
+        let p = self.p;
+        self.wrap(
+            0,
+            "Set how many tasks can run together and how review findings are handled.",
+            p.text_style(),
+        );
         let count = w.active_count();
         let noun = if count == 1 { "task" } else { "tasks" };
         let limit = if w.max_active.is_none() {
@@ -667,7 +711,7 @@ impl Body {
             row.push(if self.width < 59 { short } else { label }, text_style);
             if self.width < 43 {
                 self.rows.push(row);
-                row = Row::default();
+                row = self.row(focused);
                 row.pad(2)
             } else {
                 row.pad(if self.width < 59 { 10 } else { 27 })
@@ -704,10 +748,6 @@ impl Body {
             if focused {
                 self.focus = start..self.rows.len()
             }
-        }
-        if let Some(primary) = w.primary_harness {
-            self.role_profiles(w.model_preset, primary);
-            self.difficulty_profiles(w.model_preset, primary);
         }
     }
 
@@ -1040,6 +1080,25 @@ impl Body {
 
     fn tests(&mut self, w: &OnboardingWizard, app: &TuiApp, commands: &[String]) {
         let p = self.p;
+        if !w.tests_only {
+            if let Some(primary) = w.primary_harness {
+                self.wrap(
+                    0,
+                    &format!(
+                        "Primary {}  |  {}  |  {:?}",
+                        primary.display_name(),
+                        w.automation.label(),
+                        w.model_preset
+                    ),
+                    primary_dialog_button_style(p),
+                );
+                self.model_warning();
+            }
+            self.permissions(w);
+            if w.uses_opencode() {
+                self.warning("Saving grants OpenCode repository trust for project configuration and plugins.");
+            }
+        }
         let d = &w.detection_result;
         let indent = if d.environment_setup.is_some() {
             13
@@ -1089,9 +1148,7 @@ impl Body {
         if let Some(message) = &w.detection_warning {
             self.warning(message)
         }
-        if !w.tests_only {
-            self.permissions(w);
-        }
+
         self.heading("Test Commands");
         if commands.is_empty() {
             self.wrap(
@@ -1201,7 +1258,8 @@ fn feedback(w: &OnboardingWizard) -> Option<String> {
         return w.edit_error.clone();
     }
     if w.step != OnboardingStep::Tests {
-        return None;
+        return (w.step != OnboardingStep::Harnesses && !w.enabled_primary_harness_exists())
+            .then(|| "Back to Harnesses to enable a primary harness.".into());
     }
     if w.detection_pending {
         return Some("[Detecting]".into());
@@ -1243,26 +1301,35 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
         row.control(label, style, enabled.then_some(Action::Key(key)));
     };
     let small = width < 42;
-    if w.step == OnboardingStep::Setup {
+    if w.step != OnboardingStep::Tests {
         if w.detection_pending {
             button(&mut left, "[S Stop]", Char('s'), true, true);
         } else {
             left.push(
                 if small {
-                    "Tab  Arrows"
+                    match w.setup_focus {
+                        Focus::Harnesses => "Arrows  Space Toggle  P Primary",
+                        Focus::Automation => "Arrows Change",
+                        Focus::Preset => "Arrows Change  Space Quality",
+                        _ => "Tab Focus  Arrows Change  Space Reset",
+                    }
                 } else {
                     match w.setup_focus {
                         Focus::Harnesses => "Tab Focus  Arrows Move  Space Toggle  P Primary",
-                        Focus::Automation => "Tab Focus  Arrows Change",
+                        Focus::Automation => "Arrows Change  N Next",
+                        Focus::Preset => "Arrows Change  Space Quality  N Next",
                         _ => "Tab Focus  Arrows Change  Space Reset",
                     }
                 },
                 p.muted_style(),
             );
         }
+        if w.step != OnboardingStep::Harnesses {
+            button(&mut right, "[Back]", Backspace, true, false);
+        }
         button(
             &mut right,
-            if small { "[Next]" } else { "[Enter Next]" },
+            if width < 70 { "[Next]" } else { "[Enter Next]" },
             Enter,
             w.enabled_primary_harness_exists(),
             true,
@@ -1317,9 +1384,37 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
             button(&mut right, save, Enter, owner && w.apply_enabled(), true);
         }
     }
+    let setup = w.step != OnboardingStep::Tests;
+    if setup && width < 36 {
+        if w.detection_pending && width < 22 {
+            let mut compact = Row::default();
+            button(&mut compact, "[S]", Char('s'), true, false);
+            if w.step != OnboardingStep::Harnesses {
+                button(&mut compact, "[<]", Backspace, true, false);
+            } else {
+                compact.pad(7);
+            }
+            button(
+                &mut compact,
+                "[>]",
+                Enter,
+                w.enabled_primary_harness_exists(),
+                true,
+            );
+            return vec![compact];
+        }
+        if !w.detection_pending {
+            left = Row::default();
+        }
+    }
     let offset = width.saturating_sub(right.line.width());
     let mut rows = vec![];
-    if right.line.width() > 0 && left.line.width() + 3 > offset {
+    let split = if setup {
+        (36..70).contains(&width)
+    } else {
+        right.line.width() > 0 && left.line.width() + 3 > offset
+    };
+    if split {
         rows.push(std::mem::take(&mut left))
     }
     left.pad(offset);
@@ -1361,7 +1456,7 @@ impl TuiApp {
             .unwrap_or_default();
         let outer = if area.width >= 90 { 4 } else { 0 };
         let requested_popup_width = (longest + 10).clamp(100, 65535) as u16;
-        let desired_popup_width = if w.step == OnboardingStep::Setup {
+        let desired_popup_width = if w.step != OnboardingStep::Tests {
             match w.primary_harness {
                 Some(primary) => {
                     requested_popup_width.max(role_profiles_popup_width(w.model_preset, primary))
@@ -1383,33 +1478,46 @@ impl TuiApp {
         if width == 0 || area.height < 3 {
             return;
         }
-        let mut body = Body {
-            width,
-            ascii,
-            p,
-            rows: vec![],
-            focus: 0..0,
-            commands: vec![],
+        let build_body = |step| {
+            let mut body = Body {
+                width,
+                ascii,
+                p,
+                rows: vec![],
+                focus: 0..0,
+                commands: vec![],
+            };
+            match w.git {
+                OnboardingGit::Unavailable => {
+                    body.warning(
+                        "Git is unavailable. Install Git or add it to PATH, then restart Forgra.",
+                    );
+                }
+                OnboardingGit::NoRepository => {
+                    body.warning("No usable Git repository detected. Open Forgra inside a Git repository to run workflows.");
+                }
+                _ => {}
+            }
+            if !owner {
+                body.warning("Saving requires workspace ownership. Esc dismisses onboarding for this session.")
+            }
+            match step {
+                OnboardingStep::Harnesses => body.harnesses(w, self),
+                OnboardingStep::Automation => body.automation(w),
+                OnboardingStep::Models => body.models(w),
+                OnboardingStep::Tasks => body.tasks(w),
+                OnboardingStep::Tests => body.tests(w, self, &commands),
+            }
+            body
         };
-        match w.git {
-            OnboardingGit::Unavailable => {
-                body.warning(
-                    "Git is unavailable. Install Git or add it to PATH, then restart Forgra.",
-                );
+        let body = build_body(w.step);
+        let mut rows = body.rows.len();
+        if w.step != OnboardingStep::Tests {
+            for step in OnboardingStep::ALL {
+                if step != w.step && step != OnboardingStep::Tests {
+                    rows = rows.max(build_body(step).rows.len());
+                }
             }
-            OnboardingGit::NoRepository => {
-                body.warning("No usable Git repository detected. Open Forgra inside a Git repository to run workflows.");
-            }
-            _ => {}
-        }
-        if !owner {
-            body.warning(
-                "Saving requires workspace ownership. Esc dismisses onboarding for this session.",
-            )
-        }
-        match w.step {
-            OnboardingStep::Setup => body.setup(w, self),
-            OnboardingStep::Tests => body.tests(w, self, &commands),
         }
         let mut footer = footer(w, width, p, owner);
         let mut status = feedback(w);
@@ -1418,17 +1526,43 @@ impl TuiApp {
         let mut spare = height - 3;
         let header = usize::from(spare > 0);
         spare -= header;
+        if spare == 1
+            && footer.len() == 2
+            && (w.step != OnboardingStep::Tests
+                || (!w.tests_only && !w.busy() && w.editing_command.is_none()))
+        {
+            footer.remove(0);
+        }
         footer.truncate(spare);
         spare -= footer.len();
         if spare == 0 {
+            if w.step != OnboardingStep::Tests
+                && status.is_some()
+                && let Some(row) = footer.last_mut()
+            {
+                *row = Row::default();
+                row.control(
+                    "[Back]",
+                    p.text_style(),
+                    Some(Action::Key(KeyCode::Backspace)),
+                );
+                row.push(
+                    if width < 17 {
+                        " No main"
+                    } else {
+                        " No primary"
+                    },
+                    Style::default().fg(p.warning),
+                );
+            }
             status = None
         }
         spare -= usize::from(status.is_some());
-        let spacing = spare.saturating_add(1).saturating_sub(body.rows.len());
+        let spacing = spare.saturating_add(1).saturating_sub(rows);
         let gap = usize::from(spacing >= 2);
         let edge = usize::from(spacing >= 4);
-        let visible = body.rows.len().min(spare + 1 - 2 * (gap + edge));
-        let max_scroll = body.rows.len() - visible;
+        let visible = rows.min(spare + 1 - 2 * (gap + edge));
+        let max_scroll = body.rows.len().saturating_sub(visible);
         let h = (2
             + 2 * (gap + edge)
             + visible
@@ -1446,7 +1580,10 @@ impl TuiApp {
         let mut body_area = line(top + (header + gap) as u16);
         body_area.height = visible as u16;
         let w = self.onboarding.as_mut().unwrap();
-        let resized = w.last_area.replace(area).is_some_and(|old| old != area);
+        let resized = match w.last_area.replace(area) {
+            Some(old) => old != area,
+            None => w.step != OnboardingStep::Tests,
+        };
         let target = w.reveal_command.take().or_else(|| {
             if resized && w.test_run_pending {
                 w.test_run_command_statuses
@@ -1502,36 +1639,45 @@ impl TuiApp {
         }
         if header > 0 {
             let mut row = Row::default();
-            let setup = w.step == OnboardingStep::Setup;
-            let unlocked = !w.test_run_pending && w.editing_command.is_none();
-            if !w.tests_only {
-                row.control(
-                    if width < 18 { "1" } else { "1 Setup" },
-                    if setup {
-                        primary_dialog_button_style(p)
-                    } else {
-                        p.muted_style()
-                    },
-                    (!setup && unlocked).then_some(Action::Key(KeyCode::Backspace)),
-                );
-                row.push(if ascii { "  ->  " } else { "  →  " }, p.muted_style());
+            if w.tests_only {
+                row.push("Project Tests", primary_dialog_button_style(p));
+            } else {
+                let steps = OnboardingStep::ALL;
+                let full = steps
+                    .iter()
+                    .map(|step| step.label().len() + 2)
+                    .sum::<usize>();
+                let gap = if width >= full + 8
+                    || (width < full + 4 && width >= 14 + w.step.label().len())
+                {
+                    "  "
+                } else if width >= 9 {
+                    " "
+                } else {
+                    ""
+                };
+                let available = width.saturating_sub(4 * gap.len());
+                for (index, step) in steps.into_iter().enumerate() {
+                    if index > 0 {
+                        row.push(gap, p.muted_style());
+                    }
+                    let active = step == w.step;
+                    let mut label = (index + 1).to_string();
+                    if available >= full || (active && available >= 6 + step.label().len()) {
+                        label.push(' ');
+                        label.push_str(step.label());
+                    }
+                    row.control(
+                        &label,
+                        if active {
+                            primary_dialog_button_style(p)
+                        } else {
+                            p.muted_style()
+                        },
+                        (!active && w.can_select(step)).then_some(Action::SelectTab(step)),
+                    );
+                }
             }
-            row.control(
-                if w.tests_only {
-                    "Project Tests"
-                } else if width < 28 {
-                    "2 Tests"
-                } else {
-                    "2 Project Tests"
-                },
-                if setup {
-                    p.muted_style()
-                } else {
-                    primary_dialog_button_style(p)
-                },
-                (setup && unlocked && w.enabled_primary_harness_exists())
-                    .then_some(Action::Key(KeyCode::Enter)),
-            );
             if max_scroll > 0 {
                 let count = format!("{}-{}/{}", scroll + 1, scroll + visible, body.rows.len());
                 if row.line.width() + count.len() < width {

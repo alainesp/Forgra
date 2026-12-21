@@ -456,12 +456,13 @@ impl TuiApp {
         let crash_warning = crate::crash::tui_recent_crash_warning(&state_dir);
         let worktree_snapshot = WorktreeSnapshot::default();
         let onboarding = (!config.onboarding.completed_v1()).then(|| {
-            let mut wizard = OnboardingWizard::new(&base_dir, None)
+            let mut wizard = OnboardingWizard::new(None)
                 .with_effort(forgra_config.review.rework_effort)
                 .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact);
             wizard.model_preset = config.onboarding.model_preset;
             if config.project_tests_pending && owns_workspace && git_dir.is_some() {
                 wizard.project_tests_only(
+                    &base_dir,
                     &state_dir,
                     &forgra_config,
                     imported && launch_settings_valid,

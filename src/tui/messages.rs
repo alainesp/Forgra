@@ -173,6 +173,10 @@ pub(super) enum TuiOnboardingMessage {
         request_id: u64,
         status: OnboardingGit,
     },
+    LocalDetected {
+        request_id: u64,
+        result: ProjectDetectionResult,
+    },
     DetectionBlocked {
         request_id: u64,
         error: String,
@@ -1136,6 +1140,9 @@ impl TuiApp {
         match message {
             TuiOnboardingMessage::GitChecked { request_id, status } => {
                 self.finish_onboarding_git_check(request_id, status)
+            }
+            TuiOnboardingMessage::LocalDetected { request_id, result } => {
+                self.handle_onboarding_local_detection(request_id, result);
             }
             TuiOnboardingMessage::DetectionBlocked { request_id, error } => {
                 self.handle_onboarding_detection_blocked(request_id, error);

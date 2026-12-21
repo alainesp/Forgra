@@ -930,13 +930,23 @@ When defaults create `tui.json`, **Project Tests** opens directly. Saved queue t
 
 On first launch without a [Project Tests import](#global-defaults) and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. The primary starts as the enabled harness with the best readiness—ready, then unknown, then attention—and ties keep Codex, then Antigravity, then OpenCode. Missing harnesses stay disabled.
 
-On **1 Setup**, the pointer and highlighted row show keyboard focus. Radio markers show the automation choice and primary harness. Click an automation choice, a harness checkbox or a primary marker to change it. Choosing a primary also enables it. Click the adjustment buttons or **Reset** beside a setting. Reset restores automatic concurrency, Medium impact or Adaptive effort. Disabled impact explains that Tests proceed directly to Git and grays out Review rework effort, skipping it in keyboard and mouse navigation while preserving its saved value. Scroll the body with the wheel, **Page Up**, **Page Down**, **Home** or **End**.
+The full wizard has five tabs. Choices stay temporary until you apply them.
+
+1. **Harnesses** shows availability, readiness and versions. Use the arrows to select a row, **Space** to toggle it or **P** to make it primary and enable it. You can also click the checkbox or primary marker.
+2. **Automation** offers Manual, Semi-auto and Full Access. Check the permission warnings for your enabled harnesses.
+3. **Models** explains Quality and Balance. Both live preview tables follow the choices in the same scrolling area.
+4. **Tasks & Review** sets the active task limit, minimum review impact and rework effort. Click the adjustment buttons or **Reset**. Disabled impact skips review and disables the effort control while retaining its value.
+5. **Project Tests** starts project detection and shows the primary harness, automation choice and model preset. Check the permission warnings, the twelve-role reset and the repository trust notice when OpenCode is enabled, even as a secondary harness. Standalone Project Tests from global defaults omits the tabs and setup summary.
+
+Press **1** through **5** or click a tab to jump. **Enter**, **N** or **Next** advances one setup tab. **Backspace** or **Back** returns one tab. **Tab** and **Shift+Tab** cycle through enabled controls on the current setup tab. The highlighted row shows focus. Doctor continues refreshing all four setup tabs. If no enabled primary remains, the wizard stays on the current tab and only allows navigation to Harnesses. **Back** goes straight there.
+
+The four setup tabs share the size of the tallest page within the terminal. At 80 × 24 all editable setup choices fit on their respective tabs. Project Tests sizes itself to its contents. Narrow terminals show the active title with all five numbers, then just the numbers with the active one highlighted. Scroll with the wheel, **Page Up**, **Page Down**, **Home** or **End**. Switching tabs resets scrolling and brings the focused control into view.
 
 Onboarding preserves customized Explain settings. If Explain follows Ask, it picks up the new Ask settings.
 
 ### Model presets
 
-Use **Tab** and **Shift+Tab** to move through Automation, Harnesses, Model preset, Max active tasks, Minimum review impact and Review rework effort. Disabled impact skips Review rework effort. Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the settings updates immediately for all twelve roles. Scroll down to see the difficulty table.
+Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the presets updates immediately for all twelve roles. Scroll down to see the difficulty table.
 
 **Quality** starts selected. It prioritizes correctness and scales reasoning with difficulty. **Balance** reduces quota use, cost and latency by reserving the strongest models for planning, conflicts and xHigh work. Automation and approvals are independent of this choice.
 
@@ -967,13 +977,13 @@ Codex stores `gpt-6.3-astra` and `gpt-6.2-sol`. Antigravity stores `Gemini Neon`
 
 The count and impact start at the current project values. Arrows adjust the count or cycle Low, Medium, High and Disabled. **Space** restores automatic concurrency or Medium. Selecting a number fixes `tasks.max_active` in `.forgra/tui.json`, even when it equals today's default. Automatic mode omits the key so the limit follows available CPUs. Apply updates the live scheduler and `review.minimum_impact` in `.forgra/config.json`; Disabled proceeds directly from Tests to Git. Background automation keeps its own limit.
 
-Click **2 Project Tests** or press **Enter** or **N** to continue. Click **1 Setup** or **Back**, or press **Backspace**, to return. On Project Tests, click any line of a command or use **Up** and **Down** to select it. Choose **Edit** (**E** or clicking **Edit**), **Add** (**A**) or **Remove** (**D** or **Delete**). Type, paste or backspace at the end of the inline draft. **Enter** accepts it, keeping invalid text open for correction. **Esc** cancels the draft. **Enter** on the command list applies.
+You can leave Project Tests during detection. Changing the primary harness or model preset invalidates detection and keeps manual commands. Tab switching is disabled during verification and command editing. Digits in the editor enter text. On Project Tests, click any line of a command or use **Up** and **Down** to select it. Choose **Edit** (**E** or clicking **Edit**), **Add** (**A**) or **Remove** (**D** or **Delete**). Type, paste or backspace at the end of the inline draft. **Enter** accepts it, keeping invalid text open for correction. **Esc** cancels the draft. **Enter** on the command list applies.
 
 Choose **Run tests & save** (**Enter**) to verify commands locally, or **Save setup** for an empty list. Running and failed commands scroll into view. During detection or verification, **Stop** (**S**) cancels the work and keeps the wizard open. **Esc Skip setup** exits even during background work. Passive windows use **Esc Dismiss** to close for this session without saving a marker. Saving requires workspace ownership. Existing version 1 completion markers remain valid.
 
-Each opening checks Git and the launch directory in the background. Both steps warn if Git needs installing or adding to PATH (restart Forgra afterward), or if you need to open Forgra inside a usable repository. These warnings are advisory. While Git is pending or unusable, Forgra withholds a sole suggested `git status --short` from either detector and preserves existing workflow and delivery tests on Apply. Mixed lists and manual commands still run. Deliberately clearing the list clears both saved lists.
+Each opening checks Git and the launch directory in the background. All tabs warn if Git needs installing or adding to PATH (restart Forgra afterward), or if you need to open Forgra inside a usable repository. These warnings are advisory. While Git is pending or unusable, Forgra withholds a sole suggested `git status --short` from either detector and preserves existing workflow and delivery tests on Apply. Mixed lists and manual commands still run. Deliberately clearing the list clears both saved lists.
 
-In the harness list, press **Space** to toggle a harness or **P** to make it primary. Disabling the primary promotes the next enabled harness. You need an enabled primary to continue.
+Disabling the primary promotes the next enabled harness. You need an enabled primary to continue.
 
 The owner can apply or skip onboarding. Skip saves a completion marker and leaves the existing harness configuration unchanged. Apply saves the enabled harnesses, assigns the primary harness to the workflow roles and Ask, and updates workflow overrides and the current-branch push preference.
 

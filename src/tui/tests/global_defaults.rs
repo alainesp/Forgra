@@ -80,7 +80,10 @@ fn saved_tests_including_empty_take_precedence_and_skip_preserves_config() {
         let config = load_tui_config(&root).0;
         assert!(config.onboarding.completed_v1() && !config.project_tests_pending);
         app.start_onboarding_from_settings();
-        assert_eq!(app.onboarding.as_ref().unwrap().step, OnboardingStep::Setup);
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().step,
+            OnboardingStep::Harnesses
+        );
     }
 }
 

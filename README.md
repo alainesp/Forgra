@@ -6,6 +6,21 @@
 
 [![Forgra dashboard showing the file explorer, active and completed tasks, and the workflow from Plan through Git](docs/images/forgra.png)](docs/images/forgra.png)
 
+## Features at a Glance
+
+- **[Resumable Workflows](#built-in-workflows)** — Plan, implement, test, review, and resume interrupted tasks.
+- **[Isolated Git Delivery](#worktree-isolation--git-delivery-queue)** — Work in isolated worktrees and deliver through a verified queue.
+- **[`/for-each`](#for-each-batch-fanout)** — Turn one prompt into multiple independent, isolated workflows.
+- **[Prompt Templates](#prompt-templating)** — Customize and preview agent instructions with reusable variables.
+- **[Explain Button](#explain-button)** — Get repository-aware explanations before answering agent questions.
+- **[Automatic Test Detection](#project-tests)** — Discover, verify, and repair project test commands during onboarding.
+- **[Multiple AI Harnesses](#supported-ai-harnesses)** — Mix Codex, Antigravity, and OpenCode across workflow roles.
+- **[Adaptive Model Routing](#smart-routing--adaptive-quality)** — Match models and reasoning effort to task difficulty.
+- **[Terminal Workspace & Chats](#terminal-workspace-tui--interactive-chats)** — Manage tasks, files, diffs, terminals, and interactive sessions.
+- **[AI-Powered Helpers](#smart-composer-commands--ai-helpers)** — Audit codebases, discover features, and diagnose failed tasks.
+- **[Usage & Cost Charts](#provider-limits-codex-banked-resets--charts)** — Monitor quotas, token consumption, costs, and code changes.
+- **[Integrations & Automation](#trackers-publication--unattended-automation)** — Connect issue trackers, publish pull requests, and schedule workflows.
+
 ## License
 
 **Copyright © 2026 Alain Espinosa**
@@ -48,7 +63,7 @@ flowchart LR
 Workflow graphs are compiled Rust modules in Forgra's built-in registry; project configuration selects harnesses, models, approvals, and runtime policy without replacing the graph. See [Workflows](docs/workflows.md#built-in-workflows).
 
 - **`plan_implement_review`** (`plan -> implement -> tests -> review -> git`):
-  - **Plan** runs a read-only planning interview (using Codex's native Plan collaboration mode or Antigravity/OpenCode ACP elicitation and structured Ask User question dialogs, with an inline **Explain** button when you need extra codebase context before answering) and writes `plan.md`.
+  - **Plan** runs a read-only planning interview (using Codex's native Plan collaboration mode or Antigravity/OpenCode ACP elicitation and structured Ask User question dialogs, with an inline **[Explain](#explain-button)** button when you need extra codebase context before answering) and writes `plan.md`.
   - **Implement** executes in the isolated task worktree against the approved plan and captures cumulative diffs directly from Git.
   - **Tests** runs your configured verification commands (formatting, linting, builds, tests) in order against a shared deadline. Failures can automatically route back to Implement with structured failure output (up to **3 automatic Tests reworks** per task).
   - **Review** performs a fresh read-only inspection of the worktree against the accepted plan and emits typed `ReviewResultV3` findings (`HIGH`, `MEDIUM`, `LOW`). Blocking findings can trigger scoped rework (automatically once per review step, or interactively through a finding checklist).
@@ -56,7 +71,35 @@ Workflow graphs are compiled Rust modules in Forgra's built-in registry; project
   - Plan, Implement, and Review pause at manual checkpoints by default, or advance automatically under per-step or task-wide Auto mode.
 - **`ask`**: A single read-only Markdown step using the dedicated `ask` role in an isolated worktree, saving `01-ask/output.md`. Completed answers can be continued interactively in the TUI (**Continue**) as read-only follow-up chats — including read-only Plan mode whose approved proposal can be promoted directly into a fresh `plan_implement_review` task.
 
-Every task uses Forgra's durable `execution_v1` layout: frozen graph, `TaskOptions`, and v2 prompt snapshots captured at task creation, flat execution-ordered directories (`01-plan/`, `02-implement/`, `03-tests/`, `04-rework-1/`, displayed as `04-rework` in the TUI Artifacts tree), and `readable_v3` transcripts. Failed, stopped, waiting, and interrupted tasks remain inspectable and resumable with exact step history intact. See [Artifacts and persistence](docs/workflows.md#artifacts-and-persistence).
+Every task uses Forgra's durable `execution_v1` layout: frozen graph, `TaskOptions`, and v2 [prompt snapshots](#prompt-templating) captured at task creation, flat execution-ordered directories (`01-plan/`, `02-implement/`, `03-tests/`, `04-rework-1/`, displayed as `04-rework` in the TUI Artifacts tree), and `readable_v3` transcripts. Failed, stopped, waiting, and interrupted tasks remain inspectable and resumable with exact step history intact. See [Artifacts and persistence](docs/workflows.md#artifacts-and-persistence).
+
+### Prompt Templating
+
+Forgra stores every built-in workflow, lifecycle, context, transport, queue, TUI, and configured automation instruction in an editable **Prompt Catalog** rather than hiding prompts inside opaque binaries. Open **Settings → Prompts** (`p` in Settings) to customize templates per repository without changing Forgra's compiled workflow graphs (see [Prompt catalog settings](docs/tui.md#prompt-catalog-settings)).
+
+- **Three-Region Editor & Variable Inspector**: Wide terminals display the grouped **Catalog List** (`Workflows`, `Shared`, `Task lifecycle`, `Context`, `Transport`, `Queue`, `TUI`, `Automation`, plus orphaned entries, filterable with `/`), a **Multiline Editor** (with `Ctrl+Z` undo, warning-free debounced autosave, `Ctrl+S` save/unification, `Ctrl+R`/`Alt+R`/`R` resets, and external-change conflict handling), and a five-tab **Inspector** (**Members**, **Variables**, **Preview**, **Default**, and **Info**). On narrow terminals, switch regions with `Tab` / `Shift+Tab`. Browse supported variables with descriptions in **Variables** and press `Enter` or double-click to insert `{{name}}`; switch to **Preview** to inspect deterministic sample-value rendering per call site before saving.
+- **Project Overrides & Shared Families**: Edits save per repository in `.forgra/prompts.json` (version 3, excluded via `.git/info/exclude`, never copied through global defaults), while configured automation prompts (`automation.<rule_id>.action`) save back to `.forgra/config.json`. Compatible built-ins — such as Plan, Commit message, Conflict resolution, and Validation repair — edit together under `Shared` (while preserving differing member overrides as `Mixed` until unified or reset). Invalid externally edited entries fall back independently with a warning without discarding valid overrides, and overrides whose compiled default has updated are marked `Drifted` while remaining active.
+- **Strict Syntax, Conditionals & Validation**: Templates use `{{name}}` for raw, non-recursive variable substitution (values stay literal and single-brace `{name}` is rejected), `{{#if name}}...{{/if}}` for conditional and nested conditional sections (truthy when non-empty and not `false`, `null`, or `0`), and `\{{` for a literal opening delimiter. Unknown variables, malformed or unmatched sections, loops, includes, expressions, and environment expansion are rejected, and call-site length caps truncate oversized inputs with an explicit marker. Syntax errors stay as unsaved drafts, required structural variables (such as `{{prompt}}`, `{{schema}}`, or `{{question_context}}`) cannot be removed, and missing recommended variables, empty sample previews, or risk-sensitive edits require explicit hash-bound confirmation (**Apply Anyway**).
+- **Frozen Task Snapshots**: At task preparation, Forgra freezes every effective template needed for that workflow into an immutable v2 snapshot inside `task.json`. Resumed runs, retries, and rework rounds always reuse their captured snapshot even if `.forgra/prompts.json` is edited or reset later.
+
+For example, editing `workflow.ask.ask` in **Settings → Prompts** lets you tailor **Ask** answers to your repository conventions using `{{user_prompt}}` while preserving Forgra's read-only constraint and non-empty Markdown output contract:
+
+```markdown
+## User Prompt
+{{user_prompt}}
+
+## Response Guidelines
+- Cite exact repository file paths and symbol names when explaining behavior.
+- Separate observed facts from inferences and note any gaps you could not verify.
+
+## Constraints
+Read only; do not edit repository files.
+
+## Output Contract
+Return a non-empty Markdown answer.
+```
+
+The same strict `{{name}}` renderer also powers [`/for-each`](#for-each-batch-fanout) batch commands (`--do` templates and `tui.for_each.item` using `{{item}}`, one-based `{{item_number}}`, `{{item_count}}`, and `{{source_prompt}}`) and [Unattended Automation Operator](#unattended-automation-operator) rules (`{{schedule.due_at}}` for schedules or `{{issue.*}}` / `{{tracker.*}}` for tracker triggers, keeping remote issue content inside quoted untrusted blocks).
 
 ### Smart Routing & Adaptive Quality
 
@@ -171,16 +214,40 @@ Standalone interactive chats and Ask continuations live alongside workflows in t
 
 ### Smart Composer Commands & AI Helpers
 
-Beyond single prompts, the workflow composer and TUI dialogs include built-in batch orchestration and in-context AI helpers (see [Composer workflows](docs/tui.md#composer-workflows) and [Explain a question](docs/tui.md#explain-a-question)):
+Beyond single prompts, the workflow composer and TUI dialogs include built-in batch orchestration and in-context AI helpers — [`/for-each`](#for-each-batch-fanout), [`/audit-codebase`](#audit-codebase-multi-module-audits), [`/suggest-features`](#suggest-features-feature-discovery), **[Explain](#explain-button)**, and **[Fix](#fix-diagnostics)** (see [Composer workflows](docs/tui.md#composer-workflows) and [Explain a question](docs/tui.md#explain-a-question)).
 
-- **Two `/for-each` Batch Fanout Commands**: Typing `/for-each` offers two syntax-highlighted composer templates that expand the selected workflow (`plan_implement_review` or `ask`) across multiple isolated tasks:
-  - **`/for-each --items [a, b, ...] --do 'Do {{item}}'`**: Fans out directly over an explicit comma-separated bracket list (supporting spaces and escaped delimiters such as `\,` and `\]`).
-  - **`/for-each --from-prompt '<prompt>' --do 'Do {{item}}'`**: Runs a read-only item extractor against your repository first to derive the item list dynamically from a natural-language prompt, then queues one task per extracted item.
-  - Both templates render `--do` through Forgra's strict template engine with `{{item}}`, one-based `{{item_number}}`, `{{item_count}}`, and `{{source_prompt}}`; run items in parallel by default or ordered and exclusively with `--serial`; accept leading `--depends-on <task>` flags; and ask for confirmation above `--max-items` (default `50`) without truncating items.
-- **Multi-Module Codebase Audits (`/audit-codebase`)**: Extracts repository modules (default cap `6`, configurable with `--max-modules`), fans out parallel read-only inventory and per-module/category Ask audits — or inserts per-pair prompt-refinement steps with `--deep` — and synthesizes a structured summary with optional `--min-severity` filtering. Keep findings in a dialog or send them straight to Backlog or queued fixes via `--findings-action dialog|backlog|queue-now`.
-- **Ranked Feature Discovery (`/suggest-features [focus]`)**: Inspects the repository to generate up to 10 ranked feature proposals and lets you send selected items directly into your Backlog without closing the result dialog.
-- **Explain Button on Ask User Question Dialogs (`[ E Explain ]`)**: Whenever Codex, Antigravity, or OpenCode opens an **Ask User** question dialog (during workflow steps, Plan interviews, or interactive chats), click the **[ E Explain ]** button on the top-right border (or press `E`; `Alt+E` while editing notes) to ask `roles.explain` for a separate read-only explanation backed by repository inspection — optionally using a different provider or model than the asking agent. Results open in a scrollable inline panel with estimated cost and stay cached while you keep your selection and draft intact.
-- **Fix Diagnostics (`Shift+F`)**: On any failed or blocked task or delivery, press `Shift+F` (**Fix**) to run a read-only diagnostic investigation over redacted failure evidence — and, for eligible workflow failures, attempt verified isolated recovery (with explicit review for any proposed cleanup or extra changes) before leaving the card **Ready to resume**.
+#### `/for-each` Batch Fanout
+
+`/for-each` is a distinctive Forgra workflow capability that works identically across **Codex**, **Antigravity**, and **OpenCode**. Typing `/for-each` in the workflow composer offers two syntax-highlighted forms that expand the selected workflow (`plan_implement_review` or `ask`) into multiple isolated tasks:
+
+- **Explicit item list** — `/for-each --items [a, b, ...] --do 'Do {{item}}'`: Fans out directly over a comma-separated bracket list (supporting spaces and escaped delimiters such as `\,` and `\]`).
+- **Prompt-extracted items** — `/for-each --from-prompt '<prompt>' --do 'Do {{item}}'`: Runs a read-only item extractor (`__for_each_items`) against your repository first to derive the item list from a natural-language prompt, then queues one task per extracted item.
+
+For example, with the **Ask** workflow selected in the composer:
+
+```text
+/for-each --from-prompt 'List the main modules in this repository' --do 'Identify missing test coverage in {{item}}'
+```
+
+Forgra extracts the repository's main modules first, then prepares an independent, resumable Ask task with its own isolated Git worktree for each extracted module — letting you inspect, resume, or **Continue** every module's answer independently without tasks interfering with one another.
+
+Both forms render `--do` (and the customizable `tui.for_each.item` template in [Prompt Templating](#prompt-templating)) through Forgra's strict template engine with `{{item}}`, one-based `{{item_number}}`, `{{item_count}}`, and `{{source_prompt}}`. Items run in parallel by default or ordered and exclusively with `--serial`, accept leading `--depends-on <task>` flags, and ask for confirmation above `--max-items` (default `50`) without truncating the list.
+
+#### `/audit-codebase` Multi-Module Audits
+
+`/audit-codebase` extracts repository modules (default cap `6`, configurable with `--max-modules`), fans out parallel read-only inventory and per-module/category Ask audits — or inserts per-pair prompt-refinement steps with `--deep` — and synthesizes a structured summary with optional `--min-severity` filtering. Keep findings in a dialog or send them straight to Backlog or queued fixes via `--findings-action dialog|backlog|queue-now`.
+
+#### `/suggest-features` Feature Discovery
+
+`/suggest-features [focus]` inspects the repository to generate up to 10 ranked feature proposals and lets you send selected items directly into your Backlog without closing the result dialog.
+
+#### Explain Button
+
+Whenever Codex, Antigravity, or OpenCode opens an **Ask User** question dialog (during workflow steps, Plan interviews, or interactive chats), click the **`[ E Explain ]`** button on the top-right border (or press `E`; `Alt+E` while editing notes) to ask `roles.explain` for a separate read-only explanation backed by repository inspection — optionally using a different provider or model than the asking agent. Results open in a scrollable inline panel with estimated cost and stay cached while you keep your selection and draft intact. You can customize the explanation instructions via `tui.question.explain` in [Prompt Templating](#prompt-templating) (keeping `{{question_context}}`).
+
+#### Fix Diagnostics
+
+On any failed or blocked task or delivery, press `Shift+F` (**Fix**) to run a read-only diagnostic investigation over redacted failure evidence — and, for eligible workflow failures, attempt verified isolated recovery (with explicit review for any proposed cleanup or extra changes) before leaving the card **Ready to resume**. Its investigation prompt is editable as `tui.task.why` in [Prompt Templating](#prompt-templating).
 
 ### Provider Limits, Codex Banked Resets & Charts
 
@@ -249,7 +316,7 @@ Forgra keeps project runtime state, security trust grants, and portable user pre
 | `.git/info/` | `forgra-codex-trust.json`, `forgra-opencode-trust.json`, `forgra-opencode-ask-trust.json`, `forgra-jira-host-trust.json` | Explicit per-repository trust grants; never synced or transferred through global defaults. |
 | `~/.forgra/` | `defaults.json`, `projects.json` | Portable [global defaults](docs/tui.md#global-defaults) (seeded into missing project files only by the owning TUI, stripping Full Access and unrestricted sandboxes) and the workspace switcher registry. |
 
-One owning TUI holds `.forgra/tui-owner.lock`; any second TUI launched in the same checkout opens **passively** for read-only inspection. Retained logs and transcripts redact secrets automatically, and the editable **Prompt Catalog** (`.forgra/prompts.json`) lets you customize workflow, lifecycle, queue, and automation templates while freezing each task's snapshot at preparation so resumed runs stay reproducible.
+One owning TUI holds `.forgra/tui-owner.lock`; any second TUI launched in the same checkout opens **passively** for read-only inspection. Retained logs and transcripts redact secrets automatically, and project overrides in `.forgra/prompts.json` stay local and snapshot-frozen per task (see [Prompt Templating](#prompt-templating)).
 
 ---
 
@@ -302,8 +369,17 @@ forgra
 ```
 
 1. **1 Setup**: Forgra detects available harnesses via Doctor, selects your primary harness, lets you choose **Quality** or **Balance** role presets, and configures default automation, concurrency, minimum review impact, and adaptive review rework effort. *(Applying setup with OpenCode enabled grants repository trust for project OpenCode configuration and plugins — review them first.)*
-2. **2 Project Tests**: Review, edit, and locally verify the test commands saved for both the `plan_implement_review` **Tests** step and delivery `queue.tests` (or save an empty list to configure later).
+2. **2 Project Tests**: Automatically discover, review, locally verify, and save test commands for both the `plan_implement_review` **Tests** step and delivery `queue.tests` — or save an empty list to configure later (see [Project Tests](#project-tests) below).
 3. **Start Working**: Launch `plan_implement_review` or `ask` from the Dashboard composer, or type `/codex`, `/agy`, or `/opencode` to open an interactive chat tab.
+
+#### Project Tests
+
+During step **2 Project Tests** (or when onboarding opens directly to Project Tests after seeding [global defaults](docs/tui.md#global-defaults)), Forgra guides you from command discovery through local verification before saving:
+
+- **Automatic discovery & local fallback**: Forgra runs a read-only project check using your selected Ask profile (`tui.onboarding.project_detection`) to detect the project type and recommend conservative formatting, linting, build, and test commands (including Windows Visual Studio Developer Shell setup for Visual Studio C++ projects). If harness detection is unavailable, fails, or returns invalid commands, Forgra falls back to local root-manifest heuristics (Rust `Cargo.toml`, Node `package.json`, Python, Go `go.mod`, Visual Studio C++ `.vcxproj`, and `.NET` `.sln`/`.csproj`). Existing saved `queue.tests` take priority in the tests-only wizard.
+- **User review**: Nothing runs or saves without your review. Select any command to **Edit** (`E`), **Add** (`A`), or **Remove** (`D`/`Delete`) entries — or clear the list and choose **Save setup** to configure commands later.
+- **Local verification**: Choose **Run tests & save** (`Enter`) to execute the reviewed commands locally in order before saving them to both `workflow_overrides.plan_implement_review.tests.commands` (`.forgra/tui.json`) and `queue.tests` (`.forgra/config.json`). Press **Stop** (`S`) at any time to cancel discovery or verification and stay in the wizard.
+- **Single repair attempt & retry**: If the initial verification run fails, Forgra tries one bounded recovery pass and retries the revised command list locally before saving. When plain `cargo nextest run` fails solely because `cargo-nextest` is missing, onboarding automatically retries once with `cargo test` (leaving custom aliases or extra flags open for your edits). For other failures, when a conflict-resolution profile is enabled, Forgra runs one read-only repair request (`tui.onboarding.test_command_repair`) over the failure summary to propose revised commands and retries them once locally. If the retry still fails, the wizard stays open with the failure details so you can adjust the commands and rerun. See [Onboarding and validation](docs/tui.md#onboarding-and-validation).
 
 > [!IMPORTANT]
 > Opening the owning TUI (`forgra` / `forgra tui`) in a repository that already has `.forgra/` state automatically recovers eligible tasks and drains runnable delivery queue items — which can commit or push without further input. A second window opened on the same checkout runs passively in inspection-only mode.

@@ -45452,11 +45452,14 @@ fn git_history_parses_refs_and_graph_prefixes() {
             "not a commit line\n",
         ),
         &refs,
-        &BTreeSet::new(),
+        &BTreeMap::from([
+            ("a".repeat(40), GitHistoryCommitStatus::LocalOnly),
+            ("b".repeat(40), GitHistoryCommitStatus::UpstreamOnly),
+        ]),
     );
 
     assert_eq!(commits.len(), 2);
-    assert!(!commits[0].ahead);
+    assert_eq!(commits[0].status, GitHistoryCommitStatus::LocalOnly);
     assert_eq!(
         commits[0]
             .refs
@@ -45474,7 +45477,7 @@ fn git_history_parses_refs_and_graph_prefixes() {
             .iter()
             .any(|reference| reference.kind == GitHistoryRefKind::Remote)
     );
-    assert!(!commits[1].ahead);
+    assert_eq!(commits[1].status, GitHistoryCommitStatus::UpstreamOnly);
     assert!(parse_git_history_refs("").is_empty());
 }
 
@@ -45674,13 +45677,13 @@ fn git_history_upstream_ancestor_commits_use_normal_text_color() {
         .iter()
         .find(|commit| commit.subject == "initial")
         .unwrap();
-    assert!(!ancestor.ahead);
+    assert_eq!(ancestor.status, GitHistoryCommitStatus::Unmarked);
     let local = history
         .commits
         .iter()
         .find(|commit| commit.subject == "local only")
         .unwrap();
-    assert!(local.ahead);
+    assert_eq!(local.status, GitHistoryCommitStatus::LocalOnly);
 }
 
 #[test]
@@ -45710,7 +45713,12 @@ fn git_history_without_upstream_never_marks_ahead() {
             .iter()
             .any(|r| r.kind == GitHistoryRefKind::Remote)
     );
-    assert!(history.commits.iter().all(|c| !c.ahead));
+    assert!(
+        history
+            .commits
+            .iter()
+            .all(|c| c.status == GitHistoryCommitStatus::Unmarked)
+    );
 }
 
 #[test]

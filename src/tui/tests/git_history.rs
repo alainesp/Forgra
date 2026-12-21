@@ -39,13 +39,13 @@ fn fixture(root: Utf8PathBuf) -> TuiApp {
                 kind: GitHistoryRefKind::Tag,
             },
         ],
-        ahead: true,
+        status: GitHistoryCommitStatus::LocalOnly,
     };
     let mut second = commit.clone();
     second.sha = "b".repeat(40);
     second.short_sha = "bbbbbbb".into();
     second.subject = "Other".into();
-    second.ahead = false;
+    second.status = GitHistoryCommitStatus::Unmarked;
     app.git_history_file_cache.insert(
         commit.sha.clone(),
         vec![
@@ -321,6 +321,117 @@ fn git_history_widths_styles_and_hints_without_io() {
                 key(&mut app, KeyCode::Left);
                 key(&mut app, KeyCode::Left);
                 assert!(app.git_history_expanded_commit.is_none());
+            }
+        }
+    }
+}
+
+fn status_fixture(root: Utf8PathBuf) -> TuiApp {
+    let mut app = fixture(root);
+    let mut upstream = app.git_history.commits[1].clone();
+    upstream.status = GitHistoryCommitStatus::UpstreamOnly;
+    upstream.subject = "Upstream only".into();
+    let mut shared = upstream.clone();
+    shared.sha = "c".repeat(40);
+    shared.short_sha = "ccccccc".into();
+    shared.subject = "Shared".into();
+    shared.refs.clear();
+    shared.status = GitHistoryCommitStatus::Unmarked;
+    let local = app.git_history.commits[0].clone();
+    app.apply_git_history_refresh(GitHistorySnapshot {
+        commits: vec![local, upstream, shared],
+        error: None,
+    });
+    app
+}
+
+#[test]
+fn git_history_renders_up_and_down_arrows_across_themes_modes_and_widths() {
+    let (_temp, root) = temp_root();
+    let mut app = status_fixture(root);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for theme in THEME_INFOS {
+        let palette = (theme.palette)();
+        app.palette = palette;
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            app.icon_mode = mode;
+            let ascii = mode == IconMode::Ascii;
+            let local_arrow = if ascii { "^" } else { "↑" };
+            let upstream_arrow = if ascii { "v" } else { "↓" };
+            let local_prefix = if ascii {
+                "+ ^ Improve"
+            } else {
+                "▸ ↑ Improve"
+            };
+            let upstream_prefix = if ascii {
+                "+ v Upstream"
+            } else {
+                "▸ ↓ Upstream"
+            };
+            let shared_prefix = if ascii { "+ Shared" } else { "▸ Shared" };
+            let expanded_local_prefix = if ascii {
+                "- ^ Improve"
+            } else {
+                "▾ ↑ Improve"
+            };
+            let expanded_upstream_prefix = if ascii {
+                "- v Upstream"
+            } else {
+                "▾ ↓ Upstream"
+            };
+            for width in [20, 32, 56] {
+                app.focus_pane = FocusPane::Side;
+                app.git_panel_focus = GitPanelFocus::History;
+                app.git_history_expanded_commit = None;
+                app.git_history_selected_line = 2;
+                let buffer = panel(&mut app, width, 49);
+                let first = app.layout.git_history_splitter_y.unwrap() + 1;
+                let local_row = buffer_row_text(&buffer, first, 1, width - 2);
+                let upstream_row = buffer_row_text(&buffer, first + 1, 1, width - 2);
+                let shared_row = buffer_row_text(&buffer, first + 2, 1, width - 2);
+                assert!(local_row.starts_with(local_prefix), "{local_row}");
+                assert!(upstream_row.starts_with(upstream_prefix), "{upstream_row}");
+                assert!(shared_row.starts_with(shared_prefix), "{shared_row}");
+                assert_eq!(buffer[(3, first)].symbol(), local_arrow);
+                assert_eq!(buffer[(3, first)].fg, palette.success);
+                assert_eq!(buffer[(3, first + 1)].symbol(), upstream_arrow);
+                assert_eq!(buffer[(3, first + 1)].fg, palette.accent);
+                assert_eq!(buffer[(1, first + 2)].bg, palette.selection_bg);
+                assert_ne!(buffer[(1, first)].bg, palette.selection_bg);
+                assert_ne!(buffer[(1, first + 1)].bg, palette.selection_bg);
+
+                for (selected, y, arrow) in
+                    [(0, first, local_arrow), (1, first + 1, upstream_arrow)]
+                {
+                    app.git_history_selected_line = selected;
+                    let buffer = panel(&mut app, width, 49);
+                    assert_eq!(buffer[(1, y)].bg, palette.selection_bg);
+                    assert_eq!(buffer[(3, y)].symbol(), arrow);
+                    if selected == 0 {
+                        assert_eq!(buffer[(3, first + 2)].fg, palette.text);
+                    }
+                }
+
+                for (index, prefix, arrow, color) in [
+                    (0, expanded_local_prefix, local_arrow, palette.success),
+                    (1, expanded_upstream_prefix, upstream_arrow, palette.accent),
+                ] {
+                    let sha = app.git_history.commits[index].sha.clone();
+                    app.git_history_expanded_commit = Some(sha);
+                    app.git_history_selected_line = if index == 0 { 1 } else { 0 };
+                    let buffer = panel(&mut app, width, 49);
+                    let y = first + index as u16;
+                    let header = buffer_row_text(&buffer, y, 1, width - 2);
+                    assert!(header.starts_with(prefix), "{header}");
+                    assert_eq!(buffer[(3, y)].symbol(), arrow);
+                    assert_eq!(buffer[(3, y)].fg, color);
+
+                    app.git_history_selected_line = index;
+                    let buffer = panel(&mut app, width, 49);
+                    assert_eq!(buffer[(1, y)].bg, palette.selection_bg);
+                    assert_eq!(buffer[(3, y)].symbol(), arrow);
+                    assert!(buffer_row_text(&buffer, y, 1, width - 2).starts_with(prefix));
+                }
             }
         }
     }
@@ -608,18 +719,131 @@ fn git_history_diverged_upstream_only_and_detached() {
     crate::git::run_git_status_at(&root, ["reset", "--hard", "HEAD~"]).unwrap();
     let behind = try_load_git_history(&root).unwrap();
     assert_eq!(behind.commits.len(), 2);
-    assert!(behind.commits.iter().all(|c| !c.ahead));
+    for c in &behind.commits {
+        let expected = if c.subject == "upstream only" {
+            GitHistoryCommitStatus::UpstreamOnly
+        } else {
+            GitHistoryCommitStatus::Unmarked
+        };
+        assert_eq!(c.status, expected, "{}", c.subject);
+    }
     fs::write(root.join("local"), "local").unwrap();
     commit_all(&root, "local only");
     let diverged = try_load_git_history(&root).unwrap();
     assert_eq!(diverged.commits.len(), 3);
     for c in diverged.commits {
-        assert_eq!(c.ahead, c.subject == "local only");
+        let expected = match c.subject.as_str() {
+            "local only" => GitHistoryCommitStatus::LocalOnly,
+            "upstream only" => GitHistoryCommitStatus::UpstreamOnly,
+            _ => GitHistoryCommitStatus::Unmarked,
+        };
+        assert_eq!(c.status, expected, "{}", c.subject);
     }
     crate::git::run_git_status_at(&root, ["checkout", "--detach"]).unwrap();
     let detached = try_load_git_history(&root).unwrap();
     assert_eq!(detached.commits.len(), 2);
-    assert!(detached.commits.iter().all(|c| !c.ahead));
+    assert!(
+        detached
+            .commits
+            .iter()
+            .all(|c| c.status == GitHistoryCommitStatus::Unmarked)
+    );
+}
+
+#[test]
+fn git_history_ahead_only_synchronized_and_multiple_upstream_only() {
+    let (_temp, root) = temp_git_root();
+    let branch = update_origin_tracking_ref_to_head(&root);
+    configure_origin_upstream(&root, &branch);
+    let synchronized = try_load_git_history(&root).unwrap();
+    assert!(
+        synchronized
+            .commits
+            .iter()
+            .all(|c| c.status == GitHistoryCommitStatus::Unmarked)
+    );
+
+    fs::write(root.join("local"), "one").unwrap();
+    commit_all(&root, "local one");
+    fs::write(root.join("local"), "two").unwrap();
+    commit_all(&root, "local two");
+    let ahead = try_load_git_history(&root).unwrap();
+    assert_eq!(ahead.commits.len(), 3);
+    for c in &ahead.commits {
+        let expected = if c.subject == "initial" {
+            GitHistoryCommitStatus::Unmarked
+        } else {
+            GitHistoryCommitStatus::LocalOnly
+        };
+        assert_eq!(c.status, expected, "{}", c.subject);
+    }
+
+    let (_temp, root) = temp_git_root();
+    fs::write(root.join("remote"), "one").unwrap();
+    commit_all(&root, "upstream one");
+    fs::write(root.join("remote"), "two").unwrap();
+    commit_all(&root, "upstream two");
+    let branch = update_origin_tracking_ref_to_head(&root);
+    configure_origin_upstream(&root, &branch);
+    crate::git::run_git_status_at(&root, ["reset", "--hard", "HEAD~2"]).unwrap();
+    let behind = try_load_git_history(&root).unwrap();
+    assert_eq!(behind.commits.len(), 3);
+    let upstream_only = behind
+        .commits
+        .iter()
+        .filter(|c| c.status == GitHistoryCommitStatus::UpstreamOnly)
+        .map(|c| c.subject.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(upstream_only, vec!["upstream two", "upstream one"]);
+    assert!(
+        behind
+            .commits
+            .iter()
+            .all(|c| c.status != GitHistoryCommitStatus::LocalOnly)
+    );
+}
+
+#[test]
+fn git_history_follows_locally_tracked_upstream() {
+    let (_temp, root) = temp_git_root();
+    let branch = current_git_branch(&root);
+    crate::git::run_git_status_at(&root, ["branch", "local-upstream"]).unwrap();
+    crate::git::run_git_status_at(&root, ["checkout", "local-upstream"]).unwrap();
+    fs::write(root.join("tracked.txt"), "upstream local tip\n").unwrap();
+    commit_all(&root, "local upstream only");
+    crate::git::run_git_status_at(&root, ["checkout", branch.as_str()]).unwrap();
+    crate::git::run_git_status_at(
+        &root,
+        [
+            "branch",
+            "--set-upstream-to=local-upstream",
+            branch.as_str(),
+        ],
+    )
+    .unwrap();
+
+    let behind = try_load_git_history(&root).unwrap();
+    assert_eq!(behind.commits.len(), 2);
+    for c in &behind.commits {
+        let expected = if c.subject == "local upstream only" {
+            GitHistoryCommitStatus::UpstreamOnly
+        } else {
+            GitHistoryCommitStatus::Unmarked
+        };
+        assert_eq!(c.status, expected, "{}", c.subject);
+    }
+
+    fs::write(root.join("tracked.txt"), "local tip\n").unwrap();
+    commit_all(&root, "local only");
+    let diverged = try_load_git_history(&root).unwrap();
+    for c in &diverged.commits {
+        let expected = match c.subject.as_str() {
+            "local upstream only" => GitHistoryCommitStatus::UpstreamOnly,
+            "local only" => GitHistoryCommitStatus::LocalOnly,
+            _ => GitHistoryCommitStatus::Unmarked,
+        };
+        assert_eq!(c.status, expected, "{}", c.subject);
+    }
 }
 
 #[test]

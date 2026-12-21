@@ -288,7 +288,14 @@ pub(in crate::tui) struct GitHistoryCommit {
     pub(in crate::tui) short_sha: String,
     pub(in crate::tui) subject: String,
     pub(in crate::tui) refs: Vec<GitHistoryRef>,
-    pub(in crate::tui) ahead: bool,
+    pub(in crate::tui) status: GitHistoryCommitStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum GitHistoryCommitStatus {
+    Unmarked,
+    LocalOnly,
+    UpstreamOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -26,12 +26,31 @@ pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistory
         return Ok(GitHistorySnapshot::default());
     };
     let upstream = resolve_history_revision(base, "@{upstream}^{commit}")?;
-    let mut ahead = BTreeSet::new();
+    let mut statuses = BTreeMap::new();
     if let Some(upstream) = &upstream {
-        let range = format!("{upstream}..{head}");
-        let output =
-            run_tui_git_checked_at(base, ["rev-list", "--date-order", "--max-count=50", &range])?;
-        ahead.extend(output.stdout.lines().map(str::to_owned));
+        let range = format!("{head}...{upstream}");
+        let output = run_tui_git_checked_at(
+            base,
+            [
+                "rev-list",
+                "--left-right",
+                "--date-order",
+                "--max-count=50",
+                &range,
+            ],
+        )?;
+        for line in output.stdout.lines() {
+            let line = line.trim();
+            let status = match line.chars().next() {
+                Some('<') => GitHistoryCommitStatus::LocalOnly,
+                Some('>') => GitHistoryCommitStatus::UpstreamOnly,
+                _ => continue,
+            };
+            let sha = line[1..].trim();
+            if !sha.is_empty() {
+                statuses.insert(sha.to_owned(), status);
+            }
+        }
     }
 
     let mut args = vec![
@@ -46,7 +65,7 @@ pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistory
 
     let output = run_tui_git_checked_at(base, args)?;
     Ok(GitHistorySnapshot {
-        commits: parse_git_history_log(&output.stdout, &refs, &ahead),
+        commits: parse_git_history_log(&output.stdout, &refs, &statuses),
         error: None,
     })
 }
@@ -121,7 +140,7 @@ impl GitHistoryRef {
 pub(in crate::tui) fn parse_git_history_log(
     output: &str,
     refs: &BTreeMap<String, Vec<GitHistoryRef>>,
-    ahead: &BTreeSet<String>,
+    statuses: &BTreeMap<String, GitHistoryCommitStatus>,
 ) -> Vec<GitHistoryCommit> {
     output
         .lines()
@@ -142,7 +161,10 @@ pub(in crate::tui) fn parse_git_history_log(
                 short_sha: short_sha.to_owned(),
                 subject: subject.to_owned(),
                 refs: refs.get(sha).cloned().unwrap_or_default(),
-                ahead: ahead.contains(sha),
+                status: statuses
+                    .get(sha)
+                    .copied()
+                    .unwrap_or(GitHistoryCommitStatus::Unmarked),
             })
         })
         .collect()

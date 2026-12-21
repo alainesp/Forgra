@@ -35,11 +35,16 @@ impl HistoryStyle {
         let palette = self.palette;
         let marker = tree_expansion_marker(true, expanded, self.mode);
         let mut prefix = vec![Span::styled(marker, palette.focus_border_style())];
-        if commit.ahead {
-            prefix.push(Span::styled(
+        match commit.status {
+            GitHistoryCommitStatus::LocalOnly => prefix.push(Span::styled(
                 self.symbol("↑ ", "^ "),
                 Style::default().fg(palette.success),
-            ));
+            )),
+            GitHistoryCommitStatus::UpstreamOnly => prefix.push(Span::styled(
+                self.symbol("↓ ", "v "),
+                Style::default().fg(palette.accent),
+            )),
+            GitHistoryCommitStatus::Unmarked => {}
         }
         let labels = commit.refs.iter().map(|r| match r.kind {
             GitHistoryRefKind::Tag => format!("tag:{}", r.name),

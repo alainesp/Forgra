@@ -807,7 +807,7 @@ Group commands affect every member even when folded. **More** lists the affected
 
 Choose **Generate Commit** or press `m` to focus the dashboard composer. A spinner and **Cancel** replace the prompt while generation runs. Click **Cancel** or press `Esc` with the composer focused to stop. Cancellation and failure leave the draft and attachments intact. Success replaces them with an editable `/git commit` command. Review it and press `Enter` to submit it to the queue. You can switch to chats, Ask sessions, or terminals while you wait. Their input stays available, and completion leaves focus where you moved it.
 
-History shows up to 50 commits from HEAD and its configured upstream. An `↑` (`^` in ASCII mode) marks commits reachable from HEAD alone when the upstream resolves. A collapsed subject shows complete branch and tag labels when space allows. Expand one commit to read its full subject, all refs, short hash, file count and changed paths. The letters `A`, `M`, `D` and `R` mean added, modified, deleted and renamed. Select a path to see it in full, including both names for a rename.
+History shows up to 50 commits from HEAD and its configured upstream. When the upstream resolves, `↑` (`^` in ASCII mode) marks commits reachable from HEAD alone and `↓` (`v` in ASCII mode) marks commits reachable from the upstream alone; shared commits stay unmarked. A collapsed subject shows complete branch and tag labels when space allows. Expand one commit to read its full subject, all refs, short hash, file count and changed paths. The letters `A`, `M`, `D` and `R` mean added, modified, deleted and renamed. Select a path to see it in full, including both names for a rename.
 
 | History input | Action |
 | --- | --- |

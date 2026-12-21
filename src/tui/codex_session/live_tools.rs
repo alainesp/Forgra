@@ -15,45 +15,8 @@ impl LiveTools {
         thread_id: &str,
         turn_id: &str,
     ) -> Option<usize> {
-        let matches_scope = |key: &str, alias: &str, expected: &str| {
-            params
-                .get(key)
-                .or_else(|| params.get(alias))
-                .is_some_and(|id| id == expected)
-        };
-        if !matches_scope("threadId", "thread_id", thread_id)
-            || !matches_scope("turnId", "turn_id", turn_id)
-        {
-            return None;
-        }
-        let item = crate::codex_semantic::codex_notification_item(params)?;
-        let (start, end) = match method {
-            "item/started" => (true, false),
-            "item/updated" => (false, false),
-            "item/completed" => (false, true),
-            // A completed raw request can precede the actual execution.
-            "rawResponseItem/completed"
-                if matches!(
-                    item["type"].as_str(),
-                    Some("function_call_output" | "custom_tool_call_output")
-                ) =>
-            {
-                (false, true)
-            }
-            _ => return None,
-        };
-        if !crate::codex_semantic::codex_item_is_tool(item) {
-            return None;
-        }
-        let id = item
-            .get("id")
-            .or_else(|| item.get("itemId"))
-            .or_else(|| item.get("item_id"))
-            .or_else(|| params.get("itemId"))
-            .or_else(|| params.get("item_id"))
-            .or_else(|| item.get("call_id"))?
-            .as_str()?;
-        self.update(id, &item["status"], start, end)
+        let event = crate::codex_semantic::tool_event(method, params, thread_id, turn_id)?;
+        self.transition(event.id, event.phase)
     }
 
     pub(super) fn acp(&mut self, update: &Value) -> Option<usize> {
@@ -75,24 +38,18 @@ impl LiveTools {
     }
 
     fn update(&mut self, id: &str, status: &Value, start: bool, end: bool) -> Option<usize> {
+        self.transition(id, crate::codex_semantic::tool_phase(status, start, end))
+    }
+
+    fn transition(&mut self, id: &str, phase: crate::codex_semantic::ToolPhase) -> Option<usize> {
+        use crate::codex_semantic::ToolPhase;
         if id.trim().is_empty() || self.finished.contains(id) {
             return None;
         }
-        let changed = if end
-            || matches!(
-                status.as_str(),
-                Some(
-                    "completed" | "failed" | "cancelled" | "canceled" | "interrupted" | "declined"
-                )
-            ) {
+        let changed = if phase == ToolPhase::Finished {
             self.finished.insert(id.to_owned());
             self.active.remove(id)
-        } else if (start && status.is_null())
-            || matches!(
-                status.as_str(),
-                Some("started" | "running" | "pending" | "in_progress" | "inProgress")
-            )
-        {
+        } else if matches!(phase, ToolPhase::Pending | ToolPhase::Running) {
             self.active.insert(id.to_owned())
         } else {
             false

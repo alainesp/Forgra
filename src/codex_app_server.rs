@@ -311,6 +311,7 @@ impl CodexAppServerRawJsonlTail {
 #[derive(Debug, Clone)]
 pub struct CodexAppServerInterleavedMessages {
     messages: Vec<CodexAppServerMessage>,
+    heartbeat: bool,
     retained_bytes: usize,
     dropped: CodexAppServerDroppedMessageStats,
     cap: usize,
@@ -320,6 +321,7 @@ impl Default for CodexAppServerInterleavedMessages {
     fn default() -> Self {
         Self {
             messages: Vec::new(),
+            heartbeat: false,
             retained_bytes: 0,
             dropped: CodexAppServerDroppedMessageStats::default(),
             cap: HARNESS_OUTPUT_TAIL_CAP,
@@ -338,7 +340,7 @@ impl CodexAppServerInterleavedMessages {
         );
         // With itemsView=notLoaded, even one missing delta can turn a suffix
         // into the final artifact. Hand the batch back intact before eviction.
-        if (oversized && is_turn_output(&message))
+        if (oversized && must_replay(&message, self.heartbeat))
             || (total > target_cap && self.would_drop_output(&message, total - target_cap))
         {
             return Err(Box::new(message));
@@ -368,7 +370,7 @@ impl CodexAppServerInterleavedMessages {
             if codex_app_server_message_is_control(event) {
                 continue;
             }
-            if is_turn_output(event) {
+            if must_replay(event, self.heartbeat) {
                 return true;
             }
             if event.raw_len() >= excess {
@@ -379,10 +381,12 @@ impl CodexAppServerInterleavedMessages {
         false
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.dropped.is_empty()
     }
 
+    #[cfg(test)]
     pub fn messages(&self) -> &[CodexAppServerMessage] {
         &self.messages
     }
@@ -419,7 +423,7 @@ pub struct CodexAppServerResponseWithInterleaved {
 pub(crate) struct LiveThreadReadMessage {
     pub message: CodexAppServerMessage,
     pub received_at: std::time::Instant,
-    pub pending_read: Option<PendingThreadRead>,
+    pub pending_read: PendingThreadRead,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -577,10 +581,23 @@ fn codex_app_server_message_is_control(message: &CodexAppServerMessage) -> bool 
     }
 }
 
-fn is_turn_output(message: &CodexAppServerMessage) -> bool {
+fn must_replay(message: &CodexAppServerMessage, heartbeat: bool) -> bool {
     let CodexAppServerMessage::Notification { method, params, .. } = message else {
         return false;
     };
+    // Only thread/read can yield and resume. Leave scope, lifecycle and
+    // snapshot checks to the turn handler while replaying in arrival order.
+    if heartbeat {
+        return method.starts_with("item/")
+            || matches!(
+                method.as_str(),
+                "rawResponseItem/completed"
+                    | "command/exec/outputDelta"
+                    | "process/outputDelta"
+                    | "turn/plan/updated"
+                    | "turn/diff/updated"
+            );
+    }
     match method.as_str() {
         "item/plan/delta" | "item/agentMessage/delta" => params["delta"].is_string(),
         "item/completed" => codex_notification_item(params).is_some_and(|item| {
@@ -941,7 +958,10 @@ impl CodexAppServerClient {
         deadline: tokio::time::Instant,
         mode: CodexAppServerRequestWaitMode,
     ) -> Result<CodexAppServerResponseWithInterleaved> {
-        let mut interleaved = CodexAppServerInterleavedMessages::default();
+        let mut interleaved = CodexAppServerInterleavedMessages {
+            heartbeat: method == "thread/read",
+            ..Default::default()
+        };
         loop {
             let message = match self.read_message_before_deadline(method, deadline).await {
                 Ok(message) => message,
@@ -1012,45 +1032,30 @@ impl CodexAppServerClient {
                 }
                 CodexAppServerRequestWaitMode::Interleaved(yield_on) => {
                     // Hand the live event to the turn after the bounded prefix.
-                    // A control event may end the turn or need the client, so
-                    // discard the late reply unless the caller resumes this read.
-                    if yield_on(&message) {
-                        let control = codex_app_server_message_is_control(&message)
-                            || interleaved
-                                .messages()
-                                .iter()
-                                .any(codex_app_server_message_is_control);
-                        let pending_read = (!control).then_some(PendingThreadRead { id, deadline });
-                        self.abandoned_heartbeat = Some(id);
-                        return Ok(CodexAppServerResponseWithInterleaved {
-                            result: Value::Null,
-                            interleaved,
-                            live: Some(LiveThreadReadMessage {
-                                message,
-                                received_at: std::time::Instant::now(),
-                                pending_read,
-                            }),
-                        });
-                    }
-                    if let Err(pending) = interleaved.push(message) {
-                        if method != "thread/read" {
-                            bail!("Codex {method} exceeded the interleaved turn output limit");
+                    // Discard the late reply unless the caller resumes this read.
+                    let message = if yield_on(&message) {
+                        message
+                    } else {
+                        match interleaved.push(message) {
+                            Ok(()) => continue,
+                            Err(pending) if method == "thread/read" => *pending,
+                            Err(_) => {
+                                bail!("Codex {method} exceeded the interleaved turn output limit")
+                            }
                         }
-                        self.pending_messages.push_front(*pending);
-                        self.abandoned_heartbeat = Some(id);
-                        let reason = "yielding thread/read to stream Codex turn output";
-                        if interleaved.is_empty() {
-                            interleaved.messages.push(CodexAppServerMessage::Invalid {
-                                raw: reason.to_owned(),
-                            });
-                        }
-                        return Err(CodexAppServerInterleavedError::failed(
-                            method,
-                            reason,
-                            interleaved,
-                        )
-                        .into());
-                    }
+                    };
+                    // Only the turn handler can distinguish a current question
+                    // or completion from stale or unsupported control traffic.
+                    self.abandoned_heartbeat = Some(id);
+                    return Ok(CodexAppServerResponseWithInterleaved {
+                        result: Value::Null,
+                        interleaved,
+                        live: Some(LiveThreadReadMessage {
+                            message,
+                            received_at: std::time::Instant::now(),
+                            pending_read: PendingThreadRead { id, deadline },
+                        }),
+                    });
                 }
             }
         }
@@ -1726,6 +1731,21 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_replay_protects_progress_under_pressure() {
+        for raw in [
+            r#"{"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"id":"a","type":"commandExecution"}}}"#,
+            r#"{"method":"item/updated","params":{"turnId":"u","item":{"type":"commandExecution","aggregated_output":"a"}}}"#,
+            r#"{"method":"rawResponseItem/completed","params":{"turnId":"u","item":{"type":"function_call_output","call_id":"a"}}}"#,
+            r#"{"method":"item/reasoning/textDelta","params":{"turnId":"u","delta":"step"}}"#,
+            r#"{"method":"item/commandExecution/outputDelta","params":{"turnId":"u","delta":"work"}}"#,
+            r#"{"method":"item/fileChange/patchUpdated","params":{"turnId":"u","changes":[{"path":"a"}]}}"#,
+            r#"{"method":"turn/diff/updated","params":{"turnId":"u","diff":"diff"}}"#,
+        ] {
+            assert_replay_yields(raw, true);
+        }
+    }
+
+    #[test]
     fn replay_yields_before_evicting_or_discarding_final_output() {
         for raw in [
             r#"{"method":"item/plan/delta","params":{"delta":"first"}}"#,
@@ -1733,25 +1753,31 @@ mod tests {
             r#"{"method":"item/completed","params":{"item":{"type":"plan","text":"full"}}}"#,
             r#"{"method":"item/completed","params":{"type":"agentMessage","text":"full"}}"#,
         ] {
-            let output = CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned());
-            let mut messages = CodexAppServerInterleavedMessages {
-                cap: raw.len(),
-                ..Default::default()
-            };
-            let pending = messages.push(output).unwrap_err();
-            assert!(messages.is_empty());
-            assert_eq!(pending.raw(), raw);
-
-            messages.cap = 1024;
-            messages.push(*pending).unwrap();
-            let noise = CodexAppServerMessage::Invalid {
-                raw: "x".repeat(1000),
-            };
-            let pending = messages.push(noise).unwrap_err();
-            assert_eq!(pending.raw().len(), 1000);
-            assert!(messages.dropped.is_empty());
-            assert_eq!(messages.into_replay_messages()[0].raw(), raw);
+            assert_replay_yields(raw, false);
+            assert_replay_yields(raw, true);
         }
+    }
+
+    fn assert_replay_yields(raw: &str, heartbeat: bool) {
+        let output = CodexAppServerMessage::parse_raw_json_rpc(raw.to_owned());
+        let mut messages = CodexAppServerInterleavedMessages {
+            cap: raw.len(),
+            heartbeat,
+            ..Default::default()
+        };
+        let pending = messages.push(output).unwrap_err();
+        assert!(messages.is_empty());
+        assert_eq!(pending.raw(), raw);
+
+        messages.cap = 1024;
+        messages.push(*pending).unwrap();
+        let noise = CodexAppServerMessage::Invalid {
+            raw: "x".repeat(1000),
+        };
+        let pending = messages.push(noise).unwrap_err();
+        assert_eq!(pending.raw().len(), 1000);
+        assert!(messages.dropped.is_empty());
+        assert_eq!(messages.into_replay_messages()[0].raw(), raw);
     }
 
     #[test]

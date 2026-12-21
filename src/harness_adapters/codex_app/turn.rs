@@ -1,3 +1,4 @@
+use super::idle::Idle;
 use std::collections::VecDeque;
 
 use super::super::common::{
@@ -131,7 +132,9 @@ pub(super) async fn run_codex_app_server_turn(
             compaction_notice_tracker: &mut compaction_notice_tracker,
             idle_recoveries,
             deadline,
-            last_activity: tokio::time::Instant::now(),
+            idle: Idle::new(),
+            heartbeat: None,
+            obsolete_read: false,
             rate_limited: false,
             pending_read: None,
             pending_messages: VecDeque::new(),
@@ -349,7 +352,9 @@ struct CodexTurnRuntime<'a> {
     compaction_notice_tracker: &'a mut CodexContextCompactionTracker,
     idle_recoveries: &'a mut u32,
     deadline: Option<tokio::time::Instant>,
-    last_activity: tokio::time::Instant,
+    idle: Idle,
+    heartbeat: Option<CodexThreadHeartbeatStatus>,
+    obsolete_read: bool,
     rate_limited: bool,
     pending_read: Option<PendingThreadRead>,
     pending_messages: VecDeque<PendingCodexTurnMessage>,
@@ -398,9 +403,21 @@ impl CodexTurnRuntime<'_> {
             .context("missing interrupted question")
     }
 
+    fn progress(&mut self) {
+        self.idle.progress();
+        *self.idle_recoveries = 0;
+        // Progress supersedes a stale status, but cannot revive an evicted worker.
+        if !self.client.is_poisoned() {
+            self.heartbeat = None;
+        }
+        self.obsolete_read = self.pending_read.is_some();
+    }
+
     fn resume_after_input(&mut self, paused_at: tokio::time::Instant) {
-        self.last_activity = tokio::time::Instant::now();
-        let paused_for = self.last_activity.saturating_duration_since(paused_at);
+        // The original read deadline may have passed during human input.
+        self.pending_read = None;
+        self.progress();
+        let paused_for = paused_at.elapsed();
         if let Some(current) = &mut self.deadline
             && let Some(adjusted) = current.checked_add(paused_for)
         {
@@ -468,21 +485,35 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
             pending
         } else {
             let wall_remaining = codex_wall_remaining(runtime.deadline, now);
-            let idle_remaining =
-                (runtime.question_interrupt.is_none() && policy.enabled()).then(|| {
-                    (runtime.last_activity + policy.idle_timeout).saturating_duration_since(now)
-                });
+            let idle_remaining = (runtime.question_interrupt.is_none() && policy.enabled())
+                .then(|| runtime.idle.remaining(policy.idle_timeout));
             let read_timeout = wall_remaining
                 .unwrap_or(Duration::MAX)
                 .min(idle_remaining.unwrap_or(Duration::MAX))
                 .min(Duration::from_millis(250));
             // A heartbeat can yield live events before its reply. Drain them
             // through the normal turn handler, then resume the same request.
-            let incoming = if runtime.pending_read.is_some() {
-                Ok(None)
-            } else {
-                runtime.client.read_message(read_timeout).await
-            };
+            if let Some(status) = runtime.heartbeat.take() {
+                if let Some(outcome) = act_on_heartbeat(runtime, policy, status).await? {
+                    return Ok(outcome);
+                }
+                continue;
+            }
+            if runtime.pending_read.is_some() || idle_remaining == Some(Duration::ZERO) {
+                if policy.max_recoveries == 0 {
+                    runtime.heartbeat = Some(CodexThreadHeartbeatStatus::NeedsRecovery(
+                        "idle timeout".into(),
+                    ));
+                } else {
+                    let timeout = wall_remaining
+                        .unwrap_or(policy.idle_timeout)
+                        .min(policy.idle_timeout)
+                        .min(CODEX_APP_SERVER_METHOD_TIMEOUT);
+                    codex_thread_heartbeat(runtime, timeout).await;
+                }
+                continue;
+            }
+            let incoming = runtime.client.read_message(read_timeout).await;
             match incoming {
                 Err(_) if runtime.question_interrupt.is_some() => {
                     return Ok(CodexTurnOutcome::UserQuestion(
@@ -496,59 +527,6 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                     deferred_heartbeat_timeout: false,
                 },
                 Ok(None) => {
-                    let now = tokio::time::Instant::now();
-                    if runtime.pending_read.is_some()
-                        || (runtime.question_interrupt.is_none()
-                            && policy.enabled()
-                            && now.saturating_duration_since(runtime.last_activity)
-                                >= policy.idle_timeout)
-                    {
-                        let heartbeat_timeout = codex_wall_remaining(runtime.deadline, now)
-                            .unwrap_or(policy.idle_timeout)
-                            .min(policy.idle_timeout)
-                            .min(CODEX_APP_SERVER_METHOD_TIMEOUT);
-                        // With no retries, an active heartbeat must not extend silence forever.
-                        let heartbeat = if policy.max_recoveries == 0 {
-                            CodexThreadHeartbeatStatus::NeedsRecovery("idle timeout".into())
-                        } else {
-                            codex_thread_heartbeat(runtime, heartbeat_timeout).await
-                        };
-                        match heartbeat {
-                            CodexThreadHeartbeatStatus::Active => {
-                                runtime.last_activity = tokio::time::Instant::now();
-                            }
-                            CodexThreadHeartbeatStatus::Idle => {
-                                let action = "thread/read reported idle; starting a continuation turn on the same thread";
-                                if let Some(outcome) = recover_codex_after_idle(
-                                    runtime,
-                                    policy,
-                                    action,
-                                    CodexTurnRecoveryMode::StartContinuation,
-                                )
-                                .await?
-                                {
-                                    return Ok(outcome);
-                                }
-                                runtime.last_activity = tokio::time::Instant::now();
-                            }
-                            CodexThreadHeartbeatStatus::NeedsRecovery(reason) => {
-                                let action = format!(
-                                    "thread/read {reason}; interrupting the stalled Codex turn and starting a continuation turn"
-                                );
-                                if let Some(outcome) = recover_codex_after_idle(
-                                    runtime,
-                                    policy,
-                                    &action,
-                                    CodexTurnRecoveryMode::InterruptThenStartContinuation,
-                                )
-                                .await?
-                                {
-                                    return Ok(outcome);
-                                }
-                                runtime.last_activity = tokio::time::Instant::now();
-                            }
-                        }
-                    }
                     continue;
                 }
             }
@@ -628,7 +606,6 @@ async fn handle_codex_turn_message(
     runtime: &mut CodexTurnRuntime<'_>,
     pending: PendingCodexTurnMessage,
 ) -> Result<CodexTurnMessageOutcome> {
-    let received_at = tokio::time::Instant::now();
     match pending.message {
         CodexAppServerMessage::Notification {
             method,
@@ -647,7 +624,13 @@ async fn handle_codex_turn_message(
             {
                 return Ok(CodexTurnMessageOutcome::Continue);
             }
-            runtime.last_activity = received_at;
+            if runtime.request.execution.idle_recovery.policy.enabled()
+                && runtime
+                    .idle
+                    .observe(&method, &params, runtime.thread_id, runtime.turn_id)
+            {
+                runtime.progress();
+            }
             if runtime.question_interrupt.is_none() && is_rate_limit_retry(&method, &params) {
                 runtime.set_rate_limit(Some(pending.received_at));
             } else if runtime.rate_limited && ends_rate_limit_wait(&method, &params) {
@@ -731,6 +714,8 @@ async fn handle_codex_turn_message(
                 return Ok(CodexTurnMessageOutcome::Completed(turn.clone()));
             }
             if runtime.questions.pending() && runtime.question_interrupt.is_none() {
+                runtime.pending_read = None;
+                runtime.progress();
                 let Ok(id) = runtime
                     .client
                     .begin_turn_interrupt(runtime.thread_id, runtime.turn_id)
@@ -764,7 +749,6 @@ async fn handle_codex_turn_message(
                 runtime.client.respond_unsupported(&id, &method).await?;
                 return Ok(CodexTurnMessageOutcome::Continue);
             }
-            runtime.last_activity = received_at;
             if request_ends_rate_limit_wait(&method) {
                 runtime.set_rate_limit(None);
             }
@@ -797,7 +781,13 @@ async fn handle_codex_turn_message(
                 &params,
             )
             .await;
-            runtime.resume_after_input(paused_at);
+            if request_ends_rate_limit_wait(&method)
+                && method != "item/tool/call"
+                && params.is_object()
+                && runtime.idle.request(&id)
+            {
+                runtime.resume_after_input(paused_at);
+            }
             match result {
                 Ok(CodexServerRequestOutcome::Responded) => {}
                 Ok(CodexServerRequestOutcome::UserQuestion(user_question)) => {
@@ -820,7 +810,6 @@ async fn handle_codex_turn_message(
             }
         }
         CodexAppServerMessage::Response { raw, .. } | CodexAppServerMessage::Invalid { raw } => {
-            runtime.last_activity = received_at;
             append_stderr(runtime.request, runtime.stderr, &format!("{raw}\n")).await?;
         }
     }
@@ -842,6 +831,38 @@ enum CodexTurnMessageOutcome {
     Continue,
     Completed(Value),
     UserQuestion(HarnessQuestionBatch),
+}
+
+async fn act_on_heartbeat(
+    runtime: &mut CodexTurnRuntime<'_>,
+    policy: HarnessIdleRecoveryPolicy,
+    status: CodexThreadHeartbeatStatus,
+) -> Result<Option<CodexTurnOutcome>> {
+    use CodexThreadHeartbeatStatus::*;
+    let reason = match status {
+        Active if !runtime.idle.grace => {
+            runtime.idle.grace = true;
+            let note = format!(
+                "[forgra] Codex thread/read reported active after {}s without meaningful progress. Next check in {}s.\n",
+                runtime.idle.elapsed().as_secs(),
+                runtime.idle.remaining(policy.idle_timeout).as_secs()
+            );
+            append_stderr(runtime.request, runtime.stderr, &note).await?;
+            return Ok(None);
+        }
+        Active => "still reported active".to_owned(),
+        Idle => {
+            return recover_codex_after_idle(
+                runtime,
+                policy,
+                "thread/read reported idle; starting a continuation turn on the same thread",
+                CodexTurnRecoveryMode::StartContinuation,
+            )
+            .await;
+        }
+        NeedsRecovery(reason) => reason,
+    };
+    recover_codex_after_idle(runtime,policy,&format!("thread/read {reason}; interrupting the stalled Codex turn and starting a continuation turn"),CodexTurnRecoveryMode::InterruptThenStartContinuation).await
 }
 
 async fn recover_codex_after_idle(
@@ -872,7 +893,7 @@ async fn recover_codex_after_idle(
             "{}{}",
             harness_idle_stall_error(
                 runtime.request.harness,
-                policy.idle_timeout,
+                runtime.idle.elapsed(),
                 *runtime.idle_recoveries
             ),
             format_harness_error_tail(runtime.stderr.as_str())
@@ -881,7 +902,7 @@ async fn recover_codex_after_idle(
     *runtime.idle_recoveries += 1;
     let note = harness_idle_recovery_note(
         runtime.request.harness,
-        policy.idle_timeout,
+        runtime.idle.elapsed(),
         *runtime.idle_recoveries,
         policy.max_recoveries,
         action,
@@ -953,10 +974,7 @@ fn ends_retry(message: &CodexAppServerMessage) -> bool {
     }
 }
 
-async fn codex_thread_heartbeat(
-    runtime: &mut CodexTurnRuntime<'_>,
-    timeout: Duration,
-) -> CodexThreadHeartbeatStatus {
+async fn codex_thread_heartbeat(runtime: &mut CodexTurnRuntime<'_>, timeout: Duration) {
     let yield_on = if runtime.rate_limited {
         ends_retry
     } else {
@@ -967,37 +985,34 @@ async fn codex_thread_heartbeat(
         .client
         .thread_read(runtime.thread_id, timeout, pending, yield_on)
         .await;
-    let (messages, deferred_heartbeat_timeout, live) = match response {
-        Ok(response) => {
-            if pending.is_none() && response.live.is_none() && response.interleaved.is_empty() {
-                return codex_thread_heartbeat_status(&response.result);
-            }
-            (
-                response.interleaved.into_replay_messages(),
-                false,
-                response.live,
-            )
-        }
+    // Hold the actual decision until the bounded prefix and any live event
+    // have passed through the turn handler. Progress invalidates this read.
+    let (messages, deferred_heartbeat_timeout, live, status) = match response {
+        Ok(response) => (
+            response.interleaved.into_replay_messages(),
+            false,
+            response.live,
+            codex_thread_heartbeat_status(&response.result, runtime.thread_id),
+        ),
         Err(error) => {
             let interleaved = error.downcast_ref::<CodexAppServerInterleavedError>();
             let messages = interleaved
                 .map(CodexAppServerInterleavedError::replay_interleaved)
                 .unwrap_or_default();
-            if pending.is_none() && messages.is_empty() {
-                let reason = interleaved
-                    .map(codex_thread_read_error_reason)
-                    .unwrap_or_else(|| format!("request failed: {error:#}"));
-                return CodexThreadHeartbeatStatus::NeedsRecovery(reason);
-            }
+            let reason = interleaved
+                .map(codex_thread_read_error_reason)
+                .unwrap_or_else(|| format!("request failed: {error:#}"));
             let deferred = interleaved.is_some_and(
                 CodexAppServerInterleavedError::timed_out_thread_read_with_recoverable_request,
             );
-            (messages, deferred, None)
+            (
+                messages,
+                deferred,
+                None,
+                CodexThreadHeartbeatStatus::NeedsRecovery(reason),
+            )
         }
     };
-
-    // Any interleaved traffic takes precedence over the heartbeat status,
-    // including traffic already delivered before this response.
     let received_at = std::time::Instant::now();
     runtime
         .pending_messages
@@ -1007,14 +1022,15 @@ async fn codex_thread_heartbeat(
             deferred_heartbeat_timeout,
         }));
     if let Some(live) = live {
-        runtime.pending_read = live.pending_read;
+        runtime.pending_read = Some(live.pending_read);
         runtime.pending_messages.push_back(PendingCodexTurnMessage {
             message: live.message,
             received_at: live.received_at,
             deferred_heartbeat_timeout: false,
         });
+    } else if !std::mem::take(&mut runtime.obsolete_read) || runtime.client.is_poisoned() {
+        runtime.heartbeat = Some(status);
     }
-    CodexThreadHeartbeatStatus::Active
 }
 
 fn codex_thread_read_error_reason(error: &CodexAppServerInterleavedError) -> String {
@@ -1025,7 +1041,10 @@ fn codex_thread_read_error_reason(error: &CodexAppServerInterleavedError) -> Str
     }
 }
 
-fn codex_thread_heartbeat_status(response: &Value) -> CodexThreadHeartbeatStatus {
+fn codex_thread_heartbeat_status(response: &Value, thread: &str) -> CodexThreadHeartbeatStatus {
+    if response["thread"].get("id").is_some_and(|id| id != thread) {
+        return CodexThreadHeartbeatStatus::NeedsRecovery("returned a different thread".into());
+    }
     let Some(status) = response
         .get("thread")
         .and_then(|thread| thread.get("status"))
@@ -1149,7 +1168,10 @@ async fn start_continuation(
         bail!("Codex continuation reused the previous turn id");
     }
     *runtime.final_message = CodexFinalMessageTracker::default();
-    runtime.last_activity = tokio::time::Instant::now();
+    runtime.idle = Idle::new();
+    runtime.heartbeat = None;
+    runtime.pending_read = None;
+    runtime.obsolete_read = false;
     runtime.evidence.continue_with(&started, runtime.thread_id);
     let selection = actual_invocation_from_turn_start(&started);
     emit_progress(
@@ -1289,6 +1311,20 @@ fn effective_model_from_settings(params: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_idle_malformed_heartbeats_never_grant_grace() {
+        for response in [
+            serde_json::json!({}),
+            serde_json::json!({"thread":{"status":true}}),
+            serde_json::json!({"thread":{"id":"wrong","status":{"type":"active"}}}),
+        ] {
+            assert!(matches!(
+                codex_thread_heartbeat_status(&response, "t"),
+                CodexThreadHeartbeatStatus::NeedsRecovery(_)
+            ));
+        }
+    }
 
     #[test]
     fn answer_continuation_resets_on_a_reported_model_change() {

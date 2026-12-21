@@ -111,6 +111,7 @@ mod tests {
         CodexAppIdleRecoveryStaleTurn,
         CodexAppRateLimit,
         CodexAppHeartbeatRateLimit,
+        CodexAppHeartbeatStalls,
         CodexAppHeartbeatActiveCompletes,
         CodexAppHeartbeatInterleavedCompleted,
         CodexAppHeartbeatTruncatedPlan,
@@ -118,6 +119,8 @@ mod tests {
         CodexAppHeartbeatInterleavedApproval,
         CodexAppHeartbeatTimeoutUserInput,
         CodexAppHeartbeatTimeoutApproval,
+        CodexAppHeartbeatTimeoutProgress,
+        CodexAppHeartbeatTimeoutYield,
         CodexAppHeartbeatReadError,
         CodexAppHeartbeatSystemErrorRestart,
         CodexAppContextCompaction,
@@ -157,6 +160,7 @@ mod tests {
                 Self::CodexAppIdleRecoveryStaleTurn => "codex-app-idle-recovery-stale-turn",
                 Self::CodexAppRateLimit => "codex-app-rate-limit",
                 Self::CodexAppHeartbeatRateLimit => "codex-app-heartbeat-rate-limit",
+                Self::CodexAppHeartbeatStalls => "codex-app-heartbeat-stalls",
                 Self::CodexAppHeartbeatActiveCompletes => "codex-app-heartbeat-active-completes",
                 Self::CodexAppHeartbeatInterleavedCompleted => {
                     "codex-app-heartbeat-interleaved-completed"
@@ -170,6 +174,8 @@ mod tests {
                 }
                 Self::CodexAppHeartbeatTimeoutUserInput => "codex-app-heartbeat-timeout-user-input",
                 Self::CodexAppHeartbeatTimeoutApproval => "codex-app-heartbeat-timeout-approval",
+                Self::CodexAppHeartbeatTimeoutProgress => "codex-app-heartbeat-timeout-progress",
+                Self::CodexAppHeartbeatTimeoutYield => "codex-app-heartbeat-timeout-yield",
                 Self::CodexAppHeartbeatReadError => "codex-app-heartbeat-read-error",
                 Self::CodexAppHeartbeatSystemErrorRestart => {
                     "codex-app-heartbeat-system-error-restart"
@@ -2848,6 +2854,54 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_server_disabled_idle_still_obeys_wall_deadline() {
+        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatActiveCompletes);
+        let mut request = harness_request_for_command_contract(
+            workdir(&shim),
+            None,
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        request.execution = short_idle_execution();
+        request.execution.idle_recovery.policy.idle_timeout = Duration::ZERO;
+        request.timeout = Duration::from_secs(1);
+        let notes = request.execution.idle_recovery_notes_handle();
+        let error = CodexAdapter.execute(request).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("turn timed out after 1s"),
+            "{error:#}"
+        );
+        assert!(notes.snapshot().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_server_heartbeat_rearms_only_after_output() {
+        let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatStalls);
+        let mut request = harness_request_for_command_contract(
+            workdir(&shim),
+            None,
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Json,
+        );
+        request.execution = short_idle_execution();
+        let notes = request.execution.idle_recovery_notes_handle();
+        let response = CodexAdapter.execute(request).await.unwrap();
+        assert_eq!(response.stderr.matches("Next check in").count(), 1);
+        assert!(response.stdout.contains("work"));
+        let notes = notes.snapshot();
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("still reported active"));
+        assert!(notes[1].contains("reported idle"));
+        assert!(
+            notes
+                .iter()
+                .all(|note| note.contains("no meaningful progress"))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn codex_app_server_active_heartbeat_waits_without_recovery_note() {
         let shim = HarnessCliShim::new(ShimMode::CodexAppHeartbeatActiveCompletes);
         let cwd = workdir(&shim);
@@ -2881,6 +2935,7 @@ mod tests {
             Some(HarnessOutput::Json(json!({"harness": "codex", "ok": true})))
         );
         assert_eq!(shim.records().len(), 1);
+        assert!(response.stderr.contains("Next check in"));
         assert!(!response.stderr.contains("idle recovery"));
         assert!(idle_notes.snapshot().is_empty());
     }
@@ -3107,6 +3162,30 @@ mod tests {
         let notes = idle_notes.snapshot();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("thread read failed"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_app_server_heartbeat_progress_cannot_revive_evicted_worker() {
+        for mode in [
+            ShimMode::CodexAppHeartbeatTimeoutProgress,
+            ShimMode::CodexAppHeartbeatTimeoutYield,
+        ] {
+            let shim = HarnessCliShim::new(mode);
+            let mut request = harness_request_for_command_contract(
+                workdir(&shim),
+                None,
+                HarnessOptions::default(),
+                PermissionPosture::ReadOnly,
+                StepArtifactFormat::Json,
+            );
+            request.execution = short_idle_execution();
+            let notes = request.execution.idle_recovery_notes_handle();
+            let response = CodexAdapter.execute(request).await.unwrap();
+            assert!(response.stdout.contains("work"));
+            assert_eq!(shim.records().len(), 2);
+            assert_eq!(notes.snapshot().len(), 1);
+            assert!(notes.snapshot()[0].contains("request timed out"));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

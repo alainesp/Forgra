@@ -3,6 +3,7 @@ use super::*;
 use crate::artifacts::StepUsageMetrics;
 use crate::harness_output::BoundedTextTail;
 
+mod idle;
 mod messages;
 pub(crate) use messages::CodexFinalMessageTracker;
 mod params;

@@ -372,6 +372,14 @@ For each automation fire, the operator prepares a normal durable task, writes it
 
 After dependency checks, starts, resumes and retries (including Ask) wait only for relevant direct prerequisite owners under [checkout delivery coordination](worktrees.md#checkout-delivery-coordination). Recorded serial predecessors also count. Running work continues and independent launches remain eligible. Grouped children use their parent’s aggregate delivery. A validated **Fix** diagnostic can inspect a held source or direct blocker. See [Git wait recovery](cli.md#resolving-a-git-wait).
 
+## Codex workflow inactivity
+
+Forgra checks `thread/read` after 10 minutes without meaningful progress. While any tool is executing, the interval is 60 minutes. All calls share one clock. Pending calls and a child agent running independently use ordinary timing. An executing collaboration or wait call counts as a tool. When the last tool finishes, a fresh ordinary interval begins.
+
+An active thread gets one extra interval from the original deadline. If still active after 20 minutes of ordinary silence or 120 minutes of tool silence, Forgra interrupts and continues. An idle thread continues immediately on the same thread. Failed or unhealthy checks trigger interruption and recovery. A second stall without progress fails the step, even after an app-server restart.
+
+New output, tool transitions, changed plans, diffs, patches or child statuses, and new questions or approvals restore the allowance. Repeated snapshots, usage, diagnostics and HTTP 429 retries do not. Continuous output can keep a turn running until an explicit step deadline. Human input pauses the timers. Invocation history keeps every recovery. The extra wait appears only in stderr. These rules apply only to workflows.
+
 ## OpenCode selection and stalled turns
 
 Writable steps use `opencode_agent` from the mapped profile when configured. Read-only steps always require the validated `forgra-readonly` agent. The session must confirm the agent before Forgra checks the provider-qualified model and its effort options. Switching models clears inherited effort. An explicit effort must be available on the destination model.

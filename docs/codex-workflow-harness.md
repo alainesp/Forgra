@@ -86,6 +86,14 @@ After observation, encode the smallest deterministic protocol fixture and focuse
 - Every app-server is attached to the kill-on-close process-tree container at spawn. Explicit worker shutdown terminates the entire descendant tree, waits for process exit and stderr closure, and reports failure if app-server shutdown does not complete within five seconds. The worker wrapper allows five additional seconds only for the app-server shutdown result to reach the caller. Bounded command timeout and cancellation likewise wait for termination before a retry can begin, so validation descendants cannot retain executable or artifact locks.
 - Task dependencies, labels, tracker source, and subtask state belong to task metadata, not the Codex adapter.
 
+### Workflow heartbeat
+
+The [idle tracker](../src/harness_adapters/codex_app/idle.rs) implements [workflow inactivity](workflows.md#codex-workflow-inactivity). A credentialed read-only probe on December 21, 2026 observed `commandExecution` with `inProgress` and `completed` statuses, an item ID, `threadId` and `turnId`. During execution `thread/read` returned `thread.status.type = active`. After `turn/completed` it returned `idle`.
+
+Check deadlines before reading more traffic. Require a matching turn for output and both scope IDs plus a nonempty call ID for tool timing. Keep transcript, usage and artifact processing independent. Identical appended chunks count separately. Compare snapshots by item and apply the same child status ordering as the TUI.
+
+Replay the bounded prefix before applying a heartbeat decision. Resume a yielded read with its original deadline. Completion and questions take precedence, and progress invalidates the old decision. Only a confirmed active response grants grace. Zero idle timeout disables checks and zero recovery budget fails at the first deadline. Keep the consecutive count outside the turn and record each actual recovery separately, including after progress resets the count.
+
 ### Selection evidence
 
 A workflow adapter emits a selection snapshot at turn start and when evidence changes. The runner consumes the invocation’s own event channel and publishes through the existing metadata projection. A continuation starts fresh. Only a matching turn can confirm the model or effort. Conflicting observations withdraw the affected field for the rest of that turn. A thread model is shown separately as **Thread default**. The backend identifier is distinct from the Codex workflow provider.

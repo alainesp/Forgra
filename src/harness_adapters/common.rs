@@ -26,8 +26,13 @@ pub(super) fn harness_idle_stall_error(
     idle_timeout: Duration,
     recoveries: u32,
 ) -> String {
+    let silence = if harness == HarnessKind::Codex {
+        "no meaningful progress"
+    } else {
+        "no harness data was received"
+    };
     format!(
-        "{} idle stall: no harness data was received for {}s after {} idle recovery attempt(s)",
+        "{} idle stall: {silence} for {}s after {} idle recovery attempt(s)",
         harness.display_name(),
         idle_timeout.as_secs(),
         recoveries
@@ -41,8 +46,13 @@ pub(super) fn harness_idle_recovery_note(
     max_recoveries: u32,
     action: &str,
 ) -> String {
+    let silence = if harness == HarnessKind::Codex {
+        "no meaningful progress"
+    } else {
+        "no harness data received"
+    };
     format!(
-        "[forgra] {} idle recovery {}/{}: no harness data received for {}s; {}.\n",
+        "[forgra] {} idle recovery {}/{}: {silence} for {}s; {}.\n",
         harness.display_name(),
         recovery_index,
         max_recoveries,

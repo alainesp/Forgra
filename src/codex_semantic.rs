@@ -402,6 +402,93 @@ pub(crate) fn codex_item_is_turn_progress(item: &Value) -> bool {
         || (item["type"] == "message" && item["role"] == "assistant")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolPhase {
+    Pending,
+    Running,
+    Finished,
+    Unknown,
+}
+
+pub(crate) struct ToolEvent<'a> {
+    pub id: &'a str,
+    pub phase: ToolPhase,
+}
+
+pub(crate) fn tool_phase(status: &Value, start: bool, end: bool) -> ToolPhase {
+    if end
+        || matches!(
+            status.as_str(),
+            Some("completed" | "failed" | "cancelled" | "canceled" | "interrupted" | "declined")
+        )
+    {
+        ToolPhase::Finished
+    } else if (start && status.is_null())
+        || matches!(
+            status.as_str(),
+            Some("started" | "running" | "pending" | "in_progress" | "inProgress")
+        )
+    {
+        if status == "pending" {
+            ToolPhase::Pending
+        } else {
+            ToolPhase::Running
+        }
+    } else {
+        ToolPhase::Unknown
+    }
+}
+
+pub(crate) fn tool_event<'a>(
+    method: &str,
+    params: &'a Value,
+    thread_id: &str,
+    turn_id: &str,
+) -> Option<ToolEvent<'a>> {
+    let matches_scope = |key: &str, alias: &str, expected: &str| {
+        params
+            .get(key)
+            .or_else(|| params.get(alias))
+            .is_some_and(|id| id == expected)
+    };
+    if !matches_scope("threadId", "thread_id", thread_id)
+        || !matches_scope("turnId", "turn_id", turn_id)
+    {
+        return None;
+    }
+    let item = crate::codex_semantic::codex_notification_item(params)?;
+    let (start, end) = match method {
+        "item/started" => (true, false),
+        "item/updated" => (false, false),
+        "item/completed" => (false, true),
+        // A completed raw request can precede the actual execution.
+        "rawResponseItem/completed"
+            if matches!(
+                item["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output")
+            ) =>
+        {
+            (false, true)
+        }
+        _ => return None,
+    };
+    if !crate::codex_semantic::codex_item_is_tool(item) {
+        return None;
+    }
+    let id = item
+        .get("id")
+        .or_else(|| item.get("itemId"))
+        .or_else(|| item.get("item_id"))
+        .or_else(|| params.get("itemId"))
+        .or_else(|| params.get("item_id"))
+        .or_else(|| item.get("call_id"))?
+        .as_str()?;
+    (!id.trim().is_empty()).then(|| ToolEvent {
+        id,
+        phase: tool_phase(&item["status"], start, end),
+    })
+}
+
 pub(crate) fn codex_item_is_tool(item: &Value) -> bool {
     codex_item_is_command(item)
         || matches!(

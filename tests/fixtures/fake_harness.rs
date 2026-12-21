@@ -276,6 +276,7 @@ fn run_fake_codex_app_server(mode: &str) {
     let mut pending_mcp_elicitation = false;
     let mut thread_effort = None;
     let mut turn_start_count = 0_u32;
+    let mut reads = 0;
     let mut limit_reads = 0;
     let mut interrupted = false;
     for line in stdin.lock().lines() {
@@ -371,7 +372,32 @@ fn run_fake_codex_app_server(mode: &str) {
         } else if line.contains("\"method\":\"turn/steer\"") {
             panic!("workflow must not send turn/steer");
         } else if line.contains("\"method\":\"thread/read\"") {
-            if mode == "codex-app-heartbeat-rate-limit" {
+            if mode == "codex-app-heartbeat-stalls" {
+                reads += 1;
+                println!(
+                    r#"{{"method":"thread/status/changed","params":{{"threadId":"thread_fake"}}}}"#
+                );
+                match reads {
+                    1 | 2 => {
+                        assert_eq!(turn_start_count, 1);
+                        println!(
+                            r#"{{"method":"error","params":{{"willRetry":true,"error":{{"codexErrorInfo":{{"http":{{"httpStatusCode":429}}}}}}}}}}"#
+                        );
+                        write_thread_read_response(&mut stdout, &id, "active");
+                    }
+                    3 | 4 => {
+                        assert_eq!(turn_start_count, 2);
+                        assert!(interrupted);
+                        if reads == 3 {
+                            println!(
+                                r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"thread_fake","turnId":"turn_fake_2","delta":"work"}}}}"#
+                            );
+                        }
+                        write_thread_read_response(&mut stdout, &id, "idle");
+                    }
+                    _ => panic!("unexpected heartbeat"),
+                }
+            } else if mode == "codex-app-heartbeat-rate-limit" {
                 write_rate_limit_turn(Some(&id));
             } else if mode == "codex-app-heartbeat-interleaved-completed" {
                 let turn_id = codex_turn_id(turn_start_count);
@@ -404,6 +430,10 @@ fn run_fake_codex_app_server(mode: &str) {
                 .unwrap();
                 write_thread_read_response(&mut stdout, &id, "active");
             } else if mode == "codex-app-heartbeat-active-completes" {
+                // Ignored controls must not turn a retry yield into a failed read.
+                println!(r#"{{"method":"turn/completed","params":{{"turn":{{"id":"stale"}}}}}}"#);
+                println!(r#"{{"id":"unknown","method":"future/request","params":{{}}}}"#);
+                println!("{}", include_str!("codex-rate-limit.json").trim());
                 write_thread_read_response(&mut stdout, &id, "active");
                 let turn_id = codex_turn_id(turn_start_count);
                 write_success_codex_turn(&mut stdout, mode, &turn_id);
@@ -423,6 +453,17 @@ fn run_fake_codex_app_server(mode: &str) {
                 )
                 .unwrap();
                 write_thread_read_response(&mut stdout, &id, "active");
+            } else if matches!(
+                mode,
+                "codex-app-heartbeat-timeout-progress" | "codex-app-heartbeat-timeout-yield"
+            ) {
+                println!(
+                    r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","delta":"work"}}}}"#
+                );
+                if mode == "codex-app-heartbeat-timeout-yield" {
+                    println!("{}", include_str!("codex-rate-limit.json").trim());
+                }
+                // Leave the read unanswered, with progress buffered or already replayed.
             } else if mode == "codex-app-heartbeat-timeout-async" {
                 println!(
                     r#"{{"method":"item/started","params":{{"threadId":"thread_fake","turnId":"turn_fake_1","item":{ASYNC_ITEM}}}}}"#
@@ -621,6 +662,16 @@ fn run_fake_codex_app_server(mode: &str) {
                 stdout.flush().unwrap();
                 continue;
             }
+            if mode == "codex-app-heartbeat-stalls" {
+                if turn_start_count < 3 {
+                    continue;
+                }
+                assert_eq!(reads, 4);
+            }
+            // Only the original turn streams output. The continuation stalls silently.
+            if mode == "streamed-json-no-turn-completed" && turn_start_count > 1 {
+                continue;
+            }
             if (mode == "codex-app-idle-recovery"
                 || mode == "codex-app-idle-recovery-stale-turn"
                 || mode == "codex-app-heartbeat-rate-limit"
@@ -631,6 +682,8 @@ fn run_fake_codex_app_server(mode: &str) {
                 || mode == "codex-app-heartbeat-interleaved-approval"
                 || mode == "codex-app-heartbeat-timeout-user-input"
                 || mode == "codex-app-heartbeat-timeout-async"
+                || mode == "codex-app-heartbeat-timeout-progress"
+                || mode == "codex-app-heartbeat-timeout-yield"
                 || mode == "codex-app-heartbeat-timeout-approval"
                 || mode == "codex-app-heartbeat-read-error"
                 || mode == "codex-app-heartbeat-system-error-restart")

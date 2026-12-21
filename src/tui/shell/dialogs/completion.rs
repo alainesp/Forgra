@@ -322,7 +322,9 @@ impl CompletionResult {
             Self::Markdown(markdown) => {
                 return completion_markdown_body(markdown, width, palette, icon_mode);
             }
-            Self::Implementation(result) => implementation_checkpoint_body_text(result, palette),
+            Self::Implementation(result) => {
+                return implementation_checkpoint_body(result, width, palette, icon_mode);
+            }
             Self::Tests(result) => result.text(palette),
             Self::Review(review, _) => {
                 let rows = review.checklist();

@@ -6429,3 +6429,198 @@ fn implement_row_reuses_expired_bulk_tab_with_saved_fallback() {
     assert!(doc.right_title.contains("Saved snapshot"));
     assert_side_text(doc, DiffSideForTest::Right, &["saved"]);
 }
+
+#[test]
+fn implementation_preview_markdown_history_copy_preserves_fields_without_io() {
+    let (_temp, root) = temp_root();
+    let summary = "## Result\n\nRendered **bold** item with `code`.\n\n- parent\n  - child\n\n```rust\nfn main() {}\n```";
+    let validation = "| Check | Result |\n|---|---|\n| tests | pass |\n\n[jump](#result)";
+    let (mut run, _) = single_artifact_recent_task(
+        &root,
+        "implement",
+        "output.json",
+        &json!({
+            "summary": summary,
+            "validation_summary": validation,
+            "changed_files": ["src/lib.rs"]
+        })
+        .to_string(),
+    );
+    let mut request = recorded_request();
+    request.selection.step = "implement".into();
+    request.selection.role = Some(HarnessRole::WorkflowImplement);
+    run.metadata.step_executions[0].requests.push(request);
+    let card = TaskCardSelection::Recent(run.metadata.id);
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.recent_tasks = vec![run];
+    app.open_core_tab(MainView::Dashboard);
+    click_step(&mut app, TaskDetailHitScope::Dashboard, card);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let buffer = render_to_buffer(&mut app, 140, 48);
+        let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+        let text = buffer_area_text(&buffer, hit.text_area);
+        assert!(text.contains("Step"), "{text}");
+        assert!(text.contains("Result"), "{text}");
+        assert!(text.contains("bold"), "{text}");
+        assert!(text.contains("tests"), "{text}");
+    }
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let copied = take_test_clipboard_text().unwrap();
+    let (table, body) = copied.split_once("\n\n").unwrap();
+    assert!(table.starts_with("| Step |"), "{table}");
+    assert!(body.contains(summary), "{body}");
+    assert!(body.contains(validation), "{body}");
+    assert!(body.contains("Changed files (1) · cumulative"), "{body}");
+    assert!(body.contains("- src/lib.rs"), "{body}");
+}
+
+#[test]
+fn implementation_preview_markdown_narrow_resize_links_and_partial_copy_without_io() {
+    let (_temp, root) = temp_root();
+    fs::write(root.join("guide.md"), "# Guide\n\nDetails").unwrap();
+    let summary = format!(
+        "[jump](#checks) [guide](guide.md)\n\nRendered **bold** verification.\n\n{}\n\n## Checks",
+        "filler\n\n".repeat(20)
+    );
+    let (run, _) = single_artifact_recent_task(
+        &root,
+        "implement",
+        "output.json",
+        &json!({
+            "summary": summary,
+            "validation_summary": "| Check | Result |\n|---|---|\n| tests | pass |",
+            "changed_files": ["src/lib.rs"]
+        })
+        .to_string(),
+    );
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "implement",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for width in [120u16, 50, 120] {
+        render_to_text(&mut app, width, 40);
+    }
+    let buffer = render_to_buffer(&mut app, 120, 40);
+    let (x, y) = text_position(&buffer, "jump").expect("anchor link");
+    assert!(app.activate_document_link(x, y));
+    assert!(app.pending_completion_result_dialog().unwrap().body_scroll > 0);
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 120, 40);
+    let body_area = app
+        .layout
+        .completion_result_body_hit
+        .as_ref()
+        .unwrap()
+        .text_area;
+    let (x, y) = text_position_in_area(&buffer, body_area, "Rendered").expect("summary text");
+    let end_x = x + "Rendered bold".len() as u16;
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), end_x, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), end_x, y));
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let selected = take_test_clipboard_text().unwrap();
+    assert!(selected.contains("Rendered bold"), "{selected}");
+    assert!(!selected.contains("Validation summary"), "{selected}");
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains(&summary), "{copied}");
+    assert!(
+        copied.contains("| Check | Result |\n|---|---|\n| tests | pass |"),
+        "{copied}"
+    );
+    drop(_guard);
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 120, 40);
+    let body_area = app
+        .layout
+        .completion_result_body_hit
+        .as_ref()
+        .unwrap()
+        .text_area;
+    let (x, y) = text_position_in_area(&buffer, body_area, "guide.md").expect("file link hint");
+    assert!(
+        app.activate_document_link(x, y),
+        "{}",
+        buffer_to_text(&buffer)
+    );
+    let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+        panic!("{:?}", app.error_message)
+    };
+    assert_same_path(&tab.path, &root.join("guide.md"));
+}
+
+#[test]
+fn implementation_preview_rejects_blank_summaries_and_renders_compact_narrow_markdown() {
+    for (summary, validation) in [("", "ok"), ("ok", "  \n")] {
+        let (_temp, root) = temp_root();
+        let (run, _) = single_artifact_recent_task(
+            &root,
+            "implement",
+            "output.json",
+            &json!({
+                "summary": summary,
+                "validation_summary": validation,
+                "changed_files": []
+            })
+            .to_string(),
+        );
+        let (mut app, _, _) = test_app_with_channels(root);
+        app.show_step_preview(CompletionResultDialog::for_step(
+            &run,
+            "implement",
+            Some(&run.metadata.step_executions[0]),
+            None,
+        ));
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Result unavailable."), "{text}");
+        let body = app
+            .layout
+            .completion_result_body_hit
+            .as_ref()
+            .expect("unavailable result body");
+        let body_text = buffer_area_text(&buffer, body.text_area);
+        let compact = body_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact.contains("Implementation and validation summaries must be non-empty."),
+            "{body_text}"
+        );
+    }
+
+    let (_temp, root) = temp_root();
+    let (run, _) = single_artifact_recent_task(
+        &root,
+        "implement",
+        "output.json",
+        &json!({
+            "summary": "## Result\n\nRendered **bold** text.",
+            "validation_summary": "| A | B |\n|---|---|\n| one | two |",
+            "changed_files": ["src/lib.rs"]
+        })
+        .to_string(),
+    );
+    let (mut app, _, _) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "implement",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for width in [120u16, 40, 120] {
+        let buffer = render_to_buffer(&mut app, width, 40);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Result"), "{text}");
+        assert!(text.contains("Rendered"), "{text}");
+        assert!(text.contains("one"), "{text}");
+        assert!(text.contains("Changed files (1)"), "{text}");
+        assert!(text.contains("- src/lib.rs"), "{text}");
+    }
+}

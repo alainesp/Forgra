@@ -167,6 +167,7 @@ pub(super) struct TableFragment {
 struct TablePrefix {
     markdown: std::sync::Arc<str>,
     lines: usize,
+    body_row: usize,
     fragments: Vec<TableFragment>,
 }
 
@@ -178,12 +179,14 @@ impl SelectableTextBody {
         markdown: std::sync::Arc<str>,
         fragments: Vec<TableFragment>,
     ) {
+        let lines = text.lines.len() + 1;
+        let body_row = self.prepend_text(text, width);
         self.table = Some(Box::new(TablePrefix {
             markdown,
-            lines: text.lines.len() + 1,
+            lines,
+            body_row,
             fragments,
         }));
-        self.prepend_text(text, width);
     }
 
     pub(super) fn animate_headers(
@@ -308,13 +311,15 @@ impl SelectableTextBody {
         self.documents.push((base, preview));
     }
 
-    fn prepend_text(&mut self, mut header: Text<'static>, width: usize) {
+    fn prepend_text(&mut self, mut header: Text<'static>, width: usize) -> usize {
         header.push_line(Line::default());
         let mut prefix = Self::from_exact_text(header, width);
         let SelectableTextCopySource::Exact(mut source) = prefix.copy_source else {
             unreachable!()
         };
         let offset = source.len();
+        let markdown_copy_source =
+            matches!(&self.copy_source, SelectableTextCopySource::Markdown { .. });
         for line in &mut self.cue_lines {
             *line += offset;
         }
@@ -336,29 +341,31 @@ impl SelectableTextBody {
         for row in &mut self.rows {
             match &mut row.source {
                 SelectableTextRowSource::Exact { line, .. } => *line += offset,
-                SelectableTextRowSource::Markdown(Some(span)) => {
+                SelectableTextRowSource::Markdown(Some(span)) if markdown_copy_source => {
                     span.start += offset;
                     span.end += offset;
                 }
-                SelectableTextRowSource::Markdown(None) => {}
+                SelectableTextRowSource::Markdown(_) => {}
             }
         }
+        let prepended_rows = prefix.rows.len();
         for range in self
             .call_rows
             .iter_mut()
             .chain(self.focus.iter_mut().map(|(range, _)| range))
             .chain(self.fold_rows.iter_mut().map(|(_, range)| range))
         {
-            range.start += prefix.rows.len();
-            range.end += prefix.rows.len();
+            range.start += prepended_rows;
+            range.end += prepended_rows;
         }
         source.append(lines);
         *lines = source;
         for (row, _) in &mut self.documents {
-            *row += prefix.rows.len();
+            *row += prepended_rows;
         }
         prefix.rows.append(&mut self.rows);
         self.rows = prefix.rows;
+        prepended_rows
     }
 
     pub(in crate::tui) fn row_count(&self) -> usize {
@@ -431,77 +438,29 @@ impl SelectableTextBody {
 
     pub(in crate::tui) fn selected_text(&self, range: SelectableTextRange) -> Option<String> {
         let (start, end) = self.normalized_selection(range)?;
+        let all = self.select_all_positions() == Some((start, end));
         if let Some(table) = &self.table
-            && self.select_all_positions() == Some((start, end))
+            && all
         {
-            let lines = match &self.copy_source {
-                SelectableTextCopySource::Exact(lines)
-                | SelectableTextCopySource::Markdown { lines, .. } => lines,
-            };
-            return Some(format!(
-                "{}\n\n{}",
-                table.markdown,
-                lines[table.lines..].join("\n")
-            ));
-        }
-        if self
-            .documents
-            .first()
-            .is_some_and(|(base, _)| self.table.is_none() || start.row >= *base)
-        {
-            let mut cursor = start;
-            let mut parts = Vec::new();
-            for (base, doc) in &self.documents {
-                let limit = base + doc.layout.len();
-                if limit <= cursor.row || *base > end.row || limit > self.rows.len() {
-                    continue;
-                }
-                if cursor.row < *base {
-                    let last = *base - 1;
-                    if let SelectableTextCopySource::Exact(lines) = &self.copy_source {
-                        parts.push(
-                            self.selected_exact_text(
-                                lines,
-                                cursor,
-                                SelectableTextPosition {
-                                    row: last,
-                                    column: self.rows[last].display_width,
-                                },
-                            )
-                            .unwrap_or_default(),
-                        );
-                    }
-                    cursor = SelectableTextPosition {
-                        row: *base,
-                        column: 0,
-                    };
-                }
-                let stop = if end.row >= limit {
+            let body = self
+                .selected_rows_text(
                     SelectableTextPosition {
-                        row: limit - 1,
-                        column: self.rows[limit - 1].display_width,
-                    }
-                } else {
-                    end
-                };
-                let all = self.select_all_positions() == Some((start, end));
-                parts.push(doc.copy_fragment(*base, cursor, stop, all));
-                cursor = SelectableTextPosition {
-                    row: limit,
-                    column: 0,
-                };
-            }
-            if !parts.is_empty() {
-                if cursor <= end
-                    && let SelectableTextCopySource::Exact(lines) = &self.copy_source
-                {
-                    parts.push(
-                        self.selected_exact_text(lines, cursor, end)
-                            .unwrap_or_default(),
-                    );
-                }
-                return Some(parts.join("\n"));
-            }
+                        row: table.body_row,
+                        column: 0,
+                    },
+                    SelectableTextPosition {
+                        row: self.rows.len().saturating_sub(1),
+                        column: self.rows.last().map_or(0, |row| row.display_width),
+                    },
+                    true,
+                )
+                .unwrap_or_default();
+            return Some(format!("{}\n\n{}", table.markdown, body));
+        }
+        if !self.documents.is_empty()
+            && let Some(text) = self.selected_rows_text(start, end, all)
+        {
+            return Some(text);
         }
         match &self.copy_source {
             SelectableTextCopySource::Exact(lines) => self.selected_exact_text(lines, start, end),
@@ -509,12 +468,88 @@ impl SelectableTextBody {
                 lines,
                 verbatim_select_all,
             } => {
-                if *verbatim_select_all && self.select_all_positions() == Some((start, end)) {
+                if *verbatim_select_all && all {
                     return Some(lines.join("\n"));
                 }
                 self.selected_markdown_source_text(lines, start, end)
             }
         }
+    }
+
+    fn selected_rows_text(
+        &self,
+        start: SelectableTextPosition,
+        end: SelectableTextPosition,
+        all: bool,
+    ) -> Option<String> {
+        if self.documents.is_empty() {
+            return match &self.copy_source {
+                SelectableTextCopySource::Exact(lines) => {
+                    self.selected_exact_text(lines, start, end)
+                }
+                SelectableTextCopySource::Markdown { lines, .. } => {
+                    self.selected_markdown_source_text(lines, start, end)
+                }
+            };
+        }
+        let mut cursor = start;
+        let mut parts = Vec::new();
+        for (base, doc) in &self.documents {
+            let limit = base + doc.layout.len();
+            if doc.layout.is_empty()
+                || limit <= cursor.row
+                || *base > end.row
+                || limit > self.rows.len()
+            {
+                continue;
+            }
+            if cursor.row < *base {
+                let last = *base - 1;
+                if let SelectableTextCopySource::Exact(lines) = &self.copy_source {
+                    parts.push(
+                        self.selected_exact_text(
+                            lines,
+                            cursor,
+                            SelectableTextPosition {
+                                row: last,
+                                column: self.rows[last].display_width,
+                            },
+                        )
+                        .unwrap_or_default(),
+                    );
+                }
+                cursor = SelectableTextPosition {
+                    row: *base,
+                    column: 0,
+                };
+            }
+            let stop = if end.row >= limit {
+                SelectableTextPosition {
+                    row: limit - 1,
+                    column: self.rows[limit - 1].display_width,
+                }
+            } else {
+                end
+            };
+            parts.push(doc.copy_fragment(*base, cursor, stop, all));
+            cursor = SelectableTextPosition {
+                row: limit,
+                column: 0,
+            };
+            if end.row < limit {
+                break;
+            }
+        }
+        if cursor.row <= end.row
+            && cursor.row < self.rows.len()
+            && let SelectableTextCopySource::Exact(lines) = &self.copy_source
+        {
+            parts.push(
+                self.selected_exact_text(lines, cursor, end)
+                    .unwrap_or_default(),
+            );
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
     }
 
     fn normalized_selection(

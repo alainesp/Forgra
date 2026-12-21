@@ -295,6 +295,12 @@ pub(in crate::tui) struct DialogReading {
     pub(super) rendered: usize,
 }
 
+fn markdown_document_index(body: &SelectableDialogBody, row: usize) -> Option<usize> {
+    body.documents
+        .iter()
+        .position(|(base, doc)| (*base..*base + doc.layout.len()).contains(&row))
+}
+
 fn reflow_reading(
     reading: &mut DialogReading,
     width: u16,
@@ -322,11 +328,36 @@ fn reflow_reading(
             return mapped;
         }
         // Markdown preview rows can share a source passage, including generated whitespace.
-        let span = previous
-            .rows
-            .iter()
-            .skip(pos.row)
-            .find_map(|r| match r.source {
+        // Match spans only inside the row's own document so document-local source maps from
+        // separate fields cannot remap into another document.
+        let document = markdown_document_index(&previous, pos.row);
+        let (previous_scope, new_scope) = match document {
+            Some(index) => {
+                let Some((previous_base, previous_doc)) = previous.documents.get(index) else {
+                    return pos;
+                };
+                let Some((new_base, new_doc)) = body.documents.get(index) else {
+                    return pos;
+                };
+                let previous_source = previous_doc.source_lines.join("\n");
+                let new_source = new_doc.source_lines.join("\n");
+                if previous_source != new_source && !new_source.starts_with(&previous_source) {
+                    return pos;
+                }
+                (
+                    *previous_base
+                        ..(*previous_base + previous_doc.layout.len()).min(previous.rows.len()),
+                    *new_base..(*new_base + new_doc.layout.len()).min(body.rows.len()),
+                )
+            }
+            None => (0..previous.rows.len(), 0..body.rows.len()),
+        };
+        let in_scope = |bodies: &SelectableDialogBody, row: usize| {
+            document.is_some() || markdown_document_index(bodies, row).is_none()
+        };
+        let span = (previous_scope.start.max(pos.row)..previous_scope.end)
+            .filter(|&index| in_scope(&previous, index))
+            .find_map(|index| match previous.rows[index].source {
                 SelectableTextRowSource::Markdown(span) => span,
                 _ => None,
             });
@@ -339,7 +370,12 @@ fn reflow_reading(
             // and spaces dropped at wrap boundaries.
             let mut remaining = 0;
             let mut after_word = false;
-            for (index, row) in previous.rows.iter().enumerate().take(pos.row + 1) {
+            let previous_end = previous_scope.end.min(pos.row.saturating_add(1));
+            for index in previous_scope.start..previous_end {
+                if !in_scope(&previous, index) {
+                    continue;
+                }
+                let row = &previous.rows[index];
                 if overlaps(row) {
                     let mut column = 0;
                     for ch in row.text.chars() {
@@ -353,7 +389,11 @@ fn reflow_reading(
                 }
             }
             let mut last = None;
-            for (index, row) in body.rows.iter().enumerate() {
+            for index in new_scope {
+                if !in_scope(body, index) {
+                    continue;
+                }
+                let row = &body.rows[index];
                 if !overlaps(row) {
                     continue;
                 }
@@ -3696,76 +3736,335 @@ mod tests {
         );
     }
 
-    #[test]
-    fn implementation_validation_summary_splits_sentence_like_paragraphs() {
-        let actual = implementation_validation_summary_lines(
-            "  cargo fmt passed. cargo test passed! Review queued? Done  ",
-        );
-
-        assert_eq!(
-            actual.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec![
-                "cargo fmt passed.",
-                "cargo test passed!",
-                "Review queued?",
-                "Done"
-            ]
-        );
-    }
-
-    #[test]
-    fn implementation_validation_summary_splits_semicolon_tests() {
-        let actual = implementation_validation_summary_lines(
-            "cargo fmt --check passed; cargo clippy passed; cargo test passed",
-        );
-
-        assert_eq!(
-            actual.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec![
-                "cargo fmt --check passed;",
-                "cargo clippy passed;",
-                "cargo test passed"
-            ]
-        );
-    }
-
-    #[test]
-    fn implementation_validation_summary_preserves_explicit_newlines() {
-        let actual = implementation_validation_summary_lines(
-            "cargo fmt passed. cargo clippy passed.\n\ncargo test passed; doc tests passed",
-        );
-
-        assert_eq!(
-            actual.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec![
-                "cargo fmt passed.",
-                "cargo clippy passed.",
-                "",
-                "cargo test passed;",
-                "doc tests passed"
-            ]
-        );
-    }
-
-    #[test]
-    fn implementation_checkpoint_body_uses_muted_fallback_for_empty_summary() {
-        let palette = ThemePalette::default();
-        let result = ImplementationResult {
-            summary: " ".to_owned(),
-            validation_summary: "not run".to_owned(),
-            changed_files: Vec::new(),
+    fn implementation_result_for_body(
+        summary: &str,
+        validation_summary: &str,
+    ) -> ImplementationResult {
+        ImplementationResult {
+            summary: summary.to_owned(),
+            validation_summary: validation_summary.to_owned(),
+            changed_files: vec!["src/lib.rs".to_owned()],
             file_line_stats: None,
             patch_artifact: None,
+        }
+    }
+
+    fn body_rows(body: &SelectableDialogBody) -> Vec<String> {
+        body.rows.iter().map(|row| row.text.clone()).collect()
+    }
+
+    #[test]
+    fn implementation_checkpoint_body_renders_markdown_formatting() {
+        let palette = ThemePalette::default();
+        let result = implementation_result_for_body(
+            "## Outcome\n\n- **bold** and *italic* and `code`\n  - nested item\n\n```rust\nfn main() {}\n```\n\n| A | B |\n|---|---|\n| one | two |\n\n[docs](https://example.org)",
+            "Plain verification prose.",
+        );
+        let body = implementation_checkpoint_body(&result, 80, palette, IconMode::Ascii);
+        let rows = body_rows(&body);
+        assert!(rows.iter().any(|row| row == "Outcome"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("bold") && row.contains("italic") && row.contains("code")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("- ") && row.contains("nested item")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("fn main() {}")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("one") && row.contains("two")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("docs")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("**") && !row.contains("```"))
+        );
+        let bold = body
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .find(|span| span.content.contains("bold"))
+            .expect("bold span");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        let italic = body
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .find(|span| span.content.contains("italic"))
+            .expect("italic span");
+        assert!(italic.style.add_modifier.contains(Modifier::ITALIC));
+        let link = body
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .find(|span| span.content.contains("docs"))
+            .expect("link span");
+        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn implementation_checkpoint_body_follows_markdown_breaks_and_indentation() {
+        let palette = ThemePalette::default();
+        let result = implementation_result_for_body(
+            "soft\nbreak and explicit  \nhard break and backslash\\\nnext line",
+            "second field",
+        );
+        let body = implementation_checkpoint_body(&result, 100, palette, IconMode::Unicode);
+        let rows = body_rows(&body);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("soft break and explicit")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row == "hard break and backslash"),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "next line"), "{rows:?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("soft break and explicit hard break")),
+            "{rows:?}"
+        );
+
+        let nested = implementation_result_for_body("- parent\n  - child\n    - grandchild", "");
+        let body = implementation_checkpoint_body(&nested, 80, palette, IconMode::Unicode);
+        let rows = body_rows(&body);
+        let parent = rows.iter().position(|row| row.contains("parent")).unwrap();
+        let child = rows.iter().position(|row| row.contains("child")).unwrap();
+        let grandchild = rows
+            .iter()
+            .position(|row| row.contains("grandchild"))
+            .unwrap();
+        assert!(parent < child && child < grandchild, "{rows:?}");
+        assert!(rows[child].starts_with("  "), "{rows:?}");
+        assert!(rows[grandchild].starts_with("    "), "{rows:?}");
+    }
+
+    #[test]
+    fn implementation_checkpoint_body_uses_standard_prose_and_trims_rendered_edges() {
+        let palette = ThemePalette::default();
+        let result = implementation_result_for_body(
+            "\n\nFirst sentence. Second sentence; third? Fourth!\n\n\n",
+            "Verified successfully.",
+        );
+        let body = implementation_checkpoint_body(&result, 100, palette, IconMode::Unicode);
+        let rows = body_rows(&body);
+        assert!(
+            rows.iter()
+                .any(|row| row == "First sentence. Second sentence; third? Fourth!"),
+            "{rows:?}"
+        );
+        let summary = rows.iter().position(|row| row == "Summary").unwrap();
+        let validation = rows
+            .iter()
+            .position(|row| row == "Validation summary")
+            .unwrap();
+        let changed = rows
+            .iter()
+            .position(|row| row.starts_with("Changed files (1)"))
+            .unwrap();
+        assert_eq!(
+            rows[summary + 1],
+            "First sentence. Second sentence; third? Fourth!"
+        );
+        assert_eq!(rows[validation + 1], "Verified successfully.");
+        assert_eq!(
+            rows[summary..changed]
+                .iter()
+                .filter(|row| row.is_empty())
+                .count(),
+            2,
+            "{rows:?}"
+        );
+        assert!(rows[changed - 1].is_empty());
+        assert_eq!(body.documents.len(), 2);
+        let (anchor, focus) = body.select_all_positions().unwrap();
+        let copied = body
+            .selected_text(SelectableTextRange { anchor, focus })
+            .unwrap();
+        assert!(copied.contains("\n\nFirst sentence. Second sentence; third? Fourth!\n\n\n"));
+        assert!(copied.contains("Verified successfully."));
+    }
+
+    #[test]
+    fn implementation_checkpoint_body_renders_fields_independently() {
+        let palette = ThemePalette::default();
+        let mut result = implementation_result_for_body("```\nunclosed fence", "validation okay");
+        result.changed_files = vec!["src/lib.rs".to_owned()];
+        let body = implementation_checkpoint_body(&result, 80, palette, IconMode::Unicode);
+        let rows = body_rows(&body);
+        assert!(
+            rows.iter().any(|row| row.contains("unclosed fence")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "validation okay"), "{rows:?}");
+        assert!(
+            rows.iter().any(|row| row.starts_with("Changed files (1)")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("- src/lib.rs")),
+            "{rows:?}"
+        );
+        assert_eq!(body.documents.len(), 2);
+        let validation = body
+            .documents
+            .iter()
+            .find(|(_, doc)| doc.source_lines.join("\n") == "validation okay")
+            .expect("validation document");
+        assert_eq!(
+            validation.1.source_lines,
+            vec!["validation okay".to_owned()]
+        );
+    }
+
+    #[test]
+    fn implementation_resize_keeps_generated_markdown_rows_in_their_document() {
+        let palette = ThemePalette::default();
+        let result = implementation_result_for_body(
+            "Intro\n\n| A | B |\n|---|---|\n| one | two |",
+            "Intro\n\nSecond\n\nFourth",
+        );
+        let wide = implementation_checkpoint_body(&result, 80, palette, IconMode::Unicode);
+        let narrow = implementation_checkpoint_body(&result, 10, palette, IconMode::Unicode);
+        let wide_doc_range = |index: usize| {
+            let (base, doc) = &wide.documents[index];
+            *base..*base + doc.layout.len()
+        };
+        let validation_wide = wide_doc_range(1);
+        let second = validation_wide
+            .clone()
+            .find(|&row| wide.rows[row].text == "Second")
+            .expect("validation paragraph");
+        let validation_blank = second + 1;
+        assert!(wide.rows[validation_blank].text.is_empty());
+        let summary_wide = wide_doc_range(0);
+        let intro = summary_wide
+            .clone()
+            .find(|&row| wide.rows[row].text == "Intro")
+            .expect("summary paragraph");
+        let summary_blank = intro + 1;
+        assert!(wide.rows[summary_blank].text.is_empty());
+        let narrow_range = |index: usize| {
+            let (base, doc) = &narrow.documents[index];
+            *base..*base + doc.layout.len()
+        };
+        let summary_range = narrow_range(0);
+        let validation_range = narrow_range(1);
+        let reflow = |row: usize| {
+            let position = SelectableTextPosition { row, column: 0 };
+            assert!(
+                wide.remap_position(&wide, position).is_none(),
+                "{:?}",
+                wide.rows[row]
+            );
+            let mut reading = DialogReading {
+                width: Some(80),
+                desired: row,
+                rendered: row,
+                ..Default::default()
+            };
+            let mut scroll = row;
+            let mut selection = DialogBodySelectionState {
+                target: DialogBodySelectionTarget::Approval {
+                    task_id: Uuid::nil(),
+                    step_id: "implement".into(),
+                },
+                anchor: SelectableTextPosition { row: 0, column: 0 },
+                focus: position,
+                dragging: false,
+                body_area: Rect::default(),
+                scroll,
+                row_count: wide.row_count(),
+            };
+            reflow_reading(
+                &mut reading,
+                10,
+                &narrow,
+                |w| implementation_checkpoint_body(&result, w, palette, IconMode::Unicode),
+                &mut scroll,
+                Some(&mut selection),
+            );
+            (scroll, selection)
         };
 
-        let text = implementation_checkpoint_body_text(&result, palette);
-        let fallback = text
-            .lines
-            .iter()
-            .find(|line| line_plain_text(line) == "No summary reported.")
-            .expect("fallback line");
+        let (scroll, selection) = reflow(validation_blank);
+        assert!(
+            validation_range.contains(&scroll),
+            "scroll {scroll} outside {validation_range:?}: {:?}",
+            body_rows(&narrow)
+        );
+        assert!(
+            narrow.rows[scroll].text.contains("Fourth"),
+            "{:?}",
+            narrow.rows[scroll].text
+        );
+        assert!(!summary_range.contains(&scroll));
+        assert!(
+            validation_range.contains(&selection.focus.row),
+            "focus {:?} outside {validation_range:?}",
+            selection.focus
+        );
+        assert!(!summary_range.contains(&selection.focus.row));
+        assert!(!summary_range.contains(&selection.anchor.row));
 
-        assert_eq!(fallback.spans[0].style, palette.muted_style());
+        let (scroll, selection) = reflow(summary_blank);
+        assert!(
+            summary_range.contains(&scroll),
+            "scroll {scroll} outside {summary_range:?}: {:?}",
+            body_rows(&narrow)
+        );
+        assert!(!validation_range.contains(&scroll));
+        assert!(
+            summary_range.contains(&selection.focus.row),
+            "focus {:?} outside {summary_range:?}",
+            selection.focus
+        );
+        assert!(!validation_range.contains(&selection.focus.row));
+        assert!(!validation_range.contains(&selection.anchor.row));
+    }
+
+    #[test]
+    fn implementation_checkpoint_body_uses_muted_fallbacks_for_empty_fields() {
+        let palette = ThemePalette::default();
+        let result = implementation_result_for_body(" \n\t", "");
+        let body = implementation_checkpoint_body(&result, 80, palette, IconMode::Unicode);
+        for message in ["No summary reported.", "No validation summary reported."] {
+            let row = body
+                .rows
+                .iter()
+                .find(|row| row.text == message)
+                .unwrap_or_else(|| panic!("missing {message}"));
+            assert_eq!(row.spans[0].style, palette.muted_style());
+        }
+        let heading_style = Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD);
+        for heading in ["Summary", "Validation summary"] {
+            let row = body.rows.iter().find(|row| row.text == heading).unwrap();
+            assert_eq!(row.spans[0].style, heading_style);
+        }
+        let rows = body_rows(&body);
+        let summary = rows.iter().position(|row| row == "Summary").unwrap();
+        let validation = rows
+            .iter()
+            .position(|row| row == "Validation summary")
+            .unwrap();
+        assert_eq!(rows[summary + 1], "No summary reported.");
+        assert_eq!(rows[summary + 2], "");
+        assert_eq!(rows[validation - 1], rows[summary + 2]);
+        assert_eq!(rows[validation + 1], "No validation summary reported.");
+        assert!(body.documents.is_empty());
     }
 
     fn conflict_checkpoint_with_stats(
@@ -6386,10 +6685,9 @@ fn approval_dialog_body(
             document: Some(plan),
             ..
         }) => plan.body(body_width, palette, icon_mode),
-        Some(CheckpointBody::Implementation(result)) => SelectableDialogBody::from_exact_text(
-            implementation_checkpoint_body_text(result, palette),
-            body_width as usize,
-        ),
+        Some(CheckpointBody::Implementation(result)) => {
+            implementation_checkpoint_body(result, body_width, palette, icon_mode)
+        }
         Some(CheckpointBody::Tests(result)) => SelectableDialogBody::from_exact_text(
             completion::tests_checkpoint_text(&question.question, result, palette),
             body_width as usize,
@@ -6592,32 +6890,35 @@ fn checkpoint_subsection_heading(text: impl Into<String>, palette: ThemePalette)
     ))
 }
 
-fn implementation_checkpoint_body_text(
+fn implementation_checkpoint_body(
     result: &ImplementationResult,
+    width: u16,
     palette: ThemePalette,
-) -> Text<'static> {
+    icon_mode: IconMode,
+) -> SelectableDialogBody {
     let mut lines = Vec::new();
+    let mut documents = Vec::new();
     lines.push(checkpoint_subsection_heading("Summary", palette));
-    let validation_summary_lines = implementation_validation_summary_lines(&result.summary);
-    if validation_summary_lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No summary reported.",
-            palette.muted_style(),
-        )));
-    } else {
-        for line in validation_summary_lines {
-            if line.is_empty() {
-                lines.push(Line::from(""));
-            } else {
-                lines.push(Line::from(Span::styled(line, palette.text_style())));
-            }
-        }
-    }
+    push_implementation_markdown_field(
+        &mut lines,
+        &mut documents,
+        &result.summary,
+        "No summary reported.",
+        width,
+        palette,
+        icon_mode,
+    );
     lines.push(Line::from(""));
     lines.push(checkpoint_subsection_heading("Validation summary", palette));
-    for line in implementation_validation_summary_lines(&result.validation_summary) {
-        lines.push(Line::from(Span::styled(line, palette.text_style())));
-    }
+    push_implementation_markdown_field(
+        &mut lines,
+        &mut documents,
+        &result.validation_summary,
+        "No validation summary reported.",
+        width,
+        palette,
+        icon_mode,
+    );
     lines.push(Line::from(""));
 
     lines.push(checkpoint_subsection_heading(
@@ -6690,60 +6991,85 @@ fn implementation_checkpoint_body_text(
         }
     }
 
-    Text::from(lines)
-}
-
-fn implementation_validation_summary_lines(summary: &str) -> Vec<String> {
-    let summary = summary.trim();
-    if summary.is_empty() {
-        return Vec::new();
+    let mut builder = ExactTextBuilder::new(usize::from(width));
+    builder.push_block(lines, None);
+    let mut body = builder.finish();
+    for (line, preview) in documents {
+        body.attach_markdown(line, preview);
     }
-
-    let mut lines: Vec<String> = Vec::new();
-    for raw_line in summary.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            if lines.last().is_some_and(|previous| !previous.is_empty()) {
-                lines.push(String::new());
+    let markdown_rows = body
+        .documents
+        .iter()
+        .map(|(base, preview)| {
+            (
+                *base,
+                preview.layout.len(),
+                preview.line_source_spans.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (base, row_count, spans) in markdown_rows {
+        for (offset, span) in spans.into_iter().take(row_count).enumerate() {
+            if let Some(row) = body.rows.get_mut(base + offset) {
+                row.source = SelectableTextRowSource::Markdown(span);
             }
-            continue;
         }
-
-        lines.extend(implementation_validation_summary_line_fragments(line));
     }
-    lines
+    body
 }
 
-fn implementation_validation_summary_line_fragments(line: &str) -> Vec<String> {
-    let mut fragments = Vec::new();
-    let mut start = 0;
-    for (index, ch) in line.char_indices() {
-        if !matches!(ch, '.' | '!' | '?' | ';') {
-            continue;
-        }
-
-        let punctuation_end = index + ch.len_utf8();
-        let whitespace_end = line[punctuation_end..]
-            .char_indices()
-            .take_while(|(_, ch)| ch.is_whitespace())
-            .last()
-            .map(|(offset, ch)| punctuation_end + offset + ch.len_utf8());
-        let Some(next_start) = whitespace_end else {
-            continue;
-        };
-
-        let fragment = line[start..punctuation_end].trim();
-        if !fragment.is_empty() {
-            fragments.push(fragment.to_owned());
-        }
-        start = next_start;
+fn push_implementation_markdown_field(
+    lines: &mut Vec<Line<'static>>,
+    documents: &mut Vec<(usize, crate::tui::markdown::MarkdownPreviewText)>,
+    source: &str,
+    fallback: &'static str,
+    width: u16,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+) {
+    if source.trim().is_empty() {
+        lines.push(Line::from(Span::styled(fallback, palette.muted_style())));
+        return;
     }
-
-    let fragment = line[start..].trim();
-    if !fragment.is_empty() {
-        fragments.push(fragment.to_owned());
+    let mut preview = trim_markdown_preview_edge_blanks(completion_markdown_preview(
+        source, width, palette, icon_mode,
+    ));
+    if preview.layout.is_empty() {
+        lines.push(Line::from(Span::styled(fallback, palette.muted_style())));
+        return;
     }
-    fragments
+    let line = lines.len();
+    lines.extend(std::mem::take(&mut preview.text.lines));
+    preview.text = Text::default();
+    documents.push((line, preview));
+}
+
+fn trim_markdown_preview_edge_blanks(
+    mut preview: crate::tui::markdown::MarkdownPreviewText,
+) -> crate::tui::markdown::MarkdownPreviewText {
+    let blank = |line: &Line<'static>| {
+        line.spans
+            .iter()
+            .all(|span| span.content.as_ref().trim().is_empty())
+    };
+    let Some(start) = preview.text.lines.iter().position(|line| !blank(line)) else {
+        preview.text = Text::default();
+        preview.layout.clear();
+        preview.line_source_spans.clear();
+        return preview;
+    };
+    let end = preview
+        .text
+        .lines
+        .iter()
+        .rposition(|line| !blank(line))
+        .unwrap_or(start);
+    if start > 0 || end + 1 < preview.text.lines.len() {
+        preview.text.lines = preview.text.lines.drain(start..=end).collect();
+        preview.layout = preview.layout.drain(start..=end).collect();
+        preview.line_source_spans = preview.line_source_spans.drain(start..=end).collect();
+    }
+    preview
 }
 
 fn line_stat_slot_widths(stats: &[ImplementationFileLineStats]) -> (usize, usize, usize) {

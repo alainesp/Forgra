@@ -17200,14 +17200,20 @@ fn implementation_checkpoint_dialog_renders_structured_result() {
 
     assert!(text.contains("Implementation Result"));
     assert!(text.contains("Validation summary"));
-    let fmt_summary_row =
-        row_containing(&buffer, "cargo fmt --check passed.").expect("fmt summary row");
-    let clippy_summary_row =
-        row_containing(&buffer, "cargo clippy passed;").expect("clippy summary row");
-    let validation_summary_row =
-        row_containing(&buffer, "cargo test passed!").expect("test summary row");
-    assert_eq!(clippy_summary_row, fmt_summary_row + 1);
-    assert_eq!(validation_summary_row, clippy_summary_row + 1);
+    let body_text = buffer_area_text(
+        &buffer,
+        app.layout
+            .approval_body_hit
+            .as_ref()
+            .expect("approval body")
+            .text_area,
+    );
+    assert!(
+        body_text.contains("cargo fmt --check passed.")
+            && body_text.contains("cargo clippy passed")
+            && body_text.contains("cargo test passed!"),
+        "{body_text}"
+    );
     assert!(text.contains("Changed files (5)"));
     assert!(text.contains("src/lib.rs"));
     assert!(text.contains("-1  +12  ~3"));
@@ -17273,6 +17279,89 @@ fn implementation_checkpoint_dialog_renders_structured_result() {
     assert!(zero_stats_text.contains("README.md"));
     assert!(!zero_stats_text.contains("line stats unavailable"));
     assert_approval_body_starts_inside_margin(&buffer, &app);
+}
+
+#[test]
+fn implementation_checkpoint_markdown_live_approval_fallbacks_copy_and_resize_without_io() {
+    for (summary, validation, expect_summary, expect_validation) in [
+        (
+            " \n\t",
+            "```\nunclosed fence\n```",
+            "No summary reported.",
+            "unclosed fence",
+        ),
+        (
+            "## Outcome\n\n- **bold** item and `code`\n\n[jump](#details)\n\n## Details\n\nMore",
+            " ",
+            "Outcome",
+            "No validation summary reported.",
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let prompt = "Step completed. Continue, retry, or stop the workflow.";
+        let run = waiting_question_task_with_id(
+            &root,
+            None,
+            "checkpoint",
+            "implement",
+            prompt,
+            UserQuestionPresentation::Checkpoint {
+                step: "implement".to_owned(),
+            },
+            OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+        );
+        write_json(
+            step_artifact_path(&run, "implement"),
+            &json!({
+                "summary": summary,
+                "validation_summary": validation,
+                "changed_files": ["src/lib.rs"],
+                "file_line_stats": null,
+                "patch_artifact": null
+            }),
+        )
+        .unwrap();
+        let question_path = pending_question_path(&run, "implement");
+        let mut question: serde_json::Value = read_json(&question_path).unwrap();
+        question["output_schema"] = json!({
+            "title": "ImplementationResult",
+            "type": "object"
+        });
+        write_json(&question_path, &question).unwrap();
+
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for width in [100u16, 44, 100] {
+            let text = render_to_text(&mut app, width, 30);
+            assert!(text.contains("Implementation Result"), "{text}");
+            assert!(text.contains("Summary"), "{text}");
+            assert!(!text.contains("```"), "{text}");
+            if width == 100 {
+                assert!(text.contains("Validation summary"), "{text}");
+                assert!(text.contains(expect_summary), "{text}");
+                assert!(text.contains(expect_validation), "{text}");
+                assert!(text.contains("Changed files (1)"), "{text}");
+                assert!(text.contains("- src/lib.rs"), "{text}");
+            }
+        }
+        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        let copied = take_test_clipboard_text().unwrap();
+        assert!(copied.contains(expect_summary), "{copied}");
+        assert!(copied.contains(expect_validation), "{copied}");
+        if summary.trim().is_empty() {
+            assert!(copied.contains("No summary reported."), "{copied}");
+            assert!(copied.contains(validation), "{copied}");
+        } else {
+            assert!(copied.contains(summary), "{copied}");
+            assert!(
+                copied.contains("No validation summary reported."),
+                "{copied}"
+            );
+        }
+        assert!(copied.contains("Changed files (1)"), "{copied}");
+    }
 }
 
 #[test]

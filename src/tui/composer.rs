@@ -2697,23 +2697,87 @@ impl TuiApp {
         );
     }
 
-    fn composer_workflow_graph_layout_for_preview(
+    pub(super) fn composer_workflow_graph_layout_for_preview(
         &self,
         workflow_id: &str,
         graph: &WorkflowGraph,
         area_width: u16,
     ) -> ComposerWorkflowGraphLayout {
+        let resolver = self.composer_workflow_layout_resolver(workflow_id, graph);
+        let available_width = usize::from(area_width);
+        let step_count = graph.steps().len();
         let mut fallback = None;
-        let area_width = usize::from(area_width);
+        let mut uniform = None;
         for density in ComposerWorkflowLabelDensity::FIT_ORDER {
-            let layout =
-                self.composer_workflow_graph_layout_with_density(workflow_id, graph, density);
-            if composer_workflow_preview_content_width(graph, &layout) <= area_width {
-                return layout;
+            let densities = vec![density; step_count];
+            let layout = resolver.layout(graph, &densities);
+            if composer_workflow_preview_content_width(graph, &layout) <= available_width {
+                uniform = Some((density, densities, layout));
+                break;
             }
             fallback = Some(layout);
         }
-        fallback.unwrap_or_else(|| self.composer_workflow_graph_layout(workflow_id, graph))
+        let Some((density, densities, layout)) = uniform else {
+            return fallback.unwrap_or_else(|| {
+                let densities = vec![ComposerWorkflowLabelDensity::Minimal; step_count];
+                resolver.layout(graph, &densities)
+            });
+        };
+        let Some(next_density) = density.next_richer() else {
+            return layout;
+        };
+        let (densities, layout, upgraded_all) = Self::upgrade_composer_workflow_steps(
+            &resolver,
+            graph,
+            densities,
+            layout,
+            next_density,
+            available_width,
+        );
+        if upgraded_all && next_density == ComposerWorkflowLabelDensity::Tight {
+            return Self::upgrade_composer_workflow_steps(
+                &resolver,
+                graph,
+                densities,
+                layout,
+                ComposerWorkflowLabelDensity::Full,
+                available_width,
+            )
+            .1;
+        }
+        layout
+    }
+
+    fn upgrade_composer_workflow_steps(
+        resolver: &ComposerWorkflowLayoutResolver,
+        graph: &WorkflowGraph,
+        mut densities: Vec<ComposerWorkflowLabelDensity>,
+        mut layout: ComposerWorkflowGraphLayout,
+        next_density: ComposerWorkflowLabelDensity,
+        available_width: usize,
+    ) -> (
+        Vec<ComposerWorkflowLabelDensity>,
+        ComposerWorkflowGraphLayout,
+        bool,
+    ) {
+        for &step_index in resolver.eligible_step_indices() {
+            if densities.get(step_index).copied() == Some(next_density) {
+                continue;
+            }
+            let mut candidate_densities = densities.clone();
+            let Some(density) = candidate_densities.get_mut(step_index) else {
+                continue;
+            };
+            *density = next_density;
+            let candidate = resolver.layout(graph, &candidate_densities);
+            if composer_workflow_preview_content_width(graph, &candidate) <= available_width {
+                densities = candidate_densities;
+                layout = candidate;
+            } else {
+                return (densities, layout, false);
+            }
+        }
+        (densities, layout, true)
     }
 
     fn push_composer_workflow_mermaid_hits(

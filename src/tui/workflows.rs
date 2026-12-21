@@ -276,6 +276,7 @@ impl TuiApp {
         registry.require(workflow_id)?.graph(&input)
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn composer_workflow_graph_layout(
         &self,
         workflow_id: &str,
@@ -288,41 +289,57 @@ impl TuiApp {
         )
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn composer_workflow_graph_layout_with_density(
         &self,
         workflow_id: &str,
         graph: &WorkflowGraph,
         density: ComposerWorkflowLabelDensity,
     ) -> ComposerWorkflowGraphLayout {
+        let resolver = self.composer_workflow_layout_resolver(workflow_id, graph);
+        let densities = vec![density; graph.steps().len()];
+        resolver.layout(graph, &densities)
+    }
+
+    pub(super) fn composer_workflow_layout_resolver(
+        &self,
+        workflow_id: &str,
+        graph: &WorkflowGraph,
+    ) -> ComposerWorkflowLayoutResolver {
         let profiles = self.workflow_preview_profiles(workflow_id);
         let review_minimum = profiles.review_minimum();
-        let nodes = graph
-            .steps()
-            .iter()
-            .map(|step| {
-                let automation = self.effective_workflow_step_automation(workflow_id, step);
-                let disabled = crate::task_options::builtin_review_step_disabled(
-                    workflow_id,
-                    &step.id,
-                    review_minimum,
-                );
-                let candidates = if !disabled && composer_workflow_step_has_profile(step) {
-                    profiles.candidates(step)
-                } else {
-                    Vec::new()
-                };
-                composer_workflow_node_visual(
-                    step,
-                    automation,
-                    self.icon_mode,
-                    &candidates,
-                    density,
-                    disabled,
-                )
-            })
-            .collect::<Vec<_>>();
-        let layout = workflow_graph_layout(graph, &nodes, self.palette, self.icon_mode);
-        ComposerWorkflowGraphLayout { layout, nodes }
+        let mut steps = Vec::with_capacity(graph.steps().len());
+        let mut eligible_steps = Vec::new();
+        for (index, step) in graph.steps().iter().enumerate() {
+            let automation = self.effective_workflow_step_automation(workflow_id, step);
+            let disabled = crate::task_options::builtin_review_step_disabled(
+                workflow_id,
+                &step.id,
+                review_minimum,
+            );
+            let has_profile = composer_workflow_step_has_profile(step);
+            let candidates = if !disabled && has_profile {
+                profiles.candidates(step)
+            } else {
+                Vec::new()
+            };
+            if !disabled && has_profile {
+                eligible_steps.push(index);
+            }
+            steps.push(ResolvedComposerWorkflowStep::new(
+                step,
+                automation,
+                self.icon_mode,
+                &candidates,
+                disabled,
+            ));
+        }
+        ComposerWorkflowLayoutResolver {
+            steps,
+            eligible_steps,
+            palette: self.palette,
+            icon_mode: self.icon_mode,
+        }
     }
 
     pub(super) fn effective_workflow_step_profile(
@@ -762,6 +779,72 @@ pub(super) enum ComposerWorkflowLabelDensity {
 
 impl ComposerWorkflowLabelDensity {
     pub(super) const FIT_ORDER: [Self; 3] = [Self::Full, Self::Tight, Self::Minimal];
+
+    pub(super) fn next_richer(self) -> Option<Self> {
+        match self {
+            Self::Minimal => Some(Self::Tight),
+            Self::Tight => Some(Self::Full),
+            Self::Full => None,
+        }
+    }
+
+    fn detail_index(self) -> usize {
+        match self {
+            Self::Minimal => 0,
+            Self::Tight => 1,
+            Self::Full => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComposerWorkflowDetailRow {
+    detail: String,
+    segments: Vec<ComposerWorkflowDetailSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedComposerWorkflowStep {
+    step_id: String,
+    title: String,
+    connector_label: String,
+    disabled: bool,
+    style: WorkflowNodeStyle,
+    details: [ComposerWorkflowDetailRow; 3],
+}
+
+pub(super) struct ComposerWorkflowLayoutResolver {
+    steps: Vec<ResolvedComposerWorkflowStep>,
+    eligible_steps: Vec<usize>,
+    palette: ThemePalette,
+    icon_mode: IconMode,
+}
+
+impl ComposerWorkflowLayoutResolver {
+    pub(super) fn eligible_step_indices(&self) -> &[usize] {
+        &self.eligible_steps
+    }
+
+    pub(super) fn layout(
+        &self,
+        graph: &WorkflowGraph,
+        densities: &[ComposerWorkflowLabelDensity],
+    ) -> ComposerWorkflowGraphLayout {
+        let nodes = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let density = densities
+                    .get(index)
+                    .copied()
+                    .unwrap_or(ComposerWorkflowLabelDensity::Full);
+                step.visual(density)
+            })
+            .collect::<Vec<_>>();
+        let layout = workflow_graph_layout(graph, &nodes, self.palette, self.icon_mode);
+        ComposerWorkflowGraphLayout { layout, nodes }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1000,36 +1083,65 @@ enum WorkflowNodeStyle {
     Disabled,
 }
 
-fn composer_workflow_node_visual(
-    step: &Step,
-    automation: StepAutomationMode,
-    icon_mode: IconMode,
-    profiles: &[HarnessProfile],
-    density: ComposerWorkflowLabelDensity,
-    disabled: bool,
-) -> ComposerWorkflowNodeVisual {
-    let (detail, detail_segments) = if disabled {
-        ("Disabled".to_owned(), Vec::new())
-    } else {
-        composer_workflow_detail_row(step, profiles, density)
-    };
-    let title = composer_workflow_title_row(step_display_name(&step.id));
-    let style = if disabled {
-        WorkflowNodeStyle::Disabled
-    } else if step.mode == StepMode::Mutating {
-        WorkflowNodeStyle::Mutating
-    } else {
-        WorkflowNodeStyle::ReadOnly
-    };
+impl ResolvedComposerWorkflowStep {
+    fn new(
+        step: &Step,
+        automation: StepAutomationMode,
+        icon_mode: IconMode,
+        profiles: &[HarnessProfile],
+        disabled: bool,
+    ) -> Self {
+        let details = if disabled {
+            let row = ComposerWorkflowDetailRow {
+                detail: "Disabled".to_owned(),
+                segments: Vec::new(),
+            };
+            [row.clone(), row.clone(), row]
+        } else if composer_workflow_step_has_profile(step) {
+            let labels = workflow_profile_labels(step, profiles, true);
+            [
+                composer_workflow_harness_detail_row(
+                    &labels,
+                    ComposerWorkflowLabelDensity::Minimal,
+                ),
+                composer_workflow_harness_detail_row(&labels, ComposerWorkflowLabelDensity::Tight),
+                composer_workflow_harness_detail_row(&labels, ComposerWorkflowLabelDensity::Full),
+            ]
+        } else {
+            let (detail, segments) = composer_workflow_fixed_detail_row(step);
+            let row = ComposerWorkflowDetailRow { detail, segments };
+            [row.clone(), row.clone(), row]
+        };
+        let title = composer_workflow_title_row(step_display_name(&step.id));
+        let style = if disabled {
+            WorkflowNodeStyle::Disabled
+        } else if step.mode == StepMode::Mutating {
+            WorkflowNodeStyle::Mutating
+        } else {
+            WorkflowNodeStyle::ReadOnly
+        };
 
-    ComposerWorkflowNodeVisual {
-        step_id: step.id.clone(),
-        title,
-        detail,
-        detail_segments,
-        connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
-        disabled,
-        style,
+        Self {
+            step_id: step.id.clone(),
+            title,
+            connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
+            disabled,
+            style,
+            details,
+        }
+    }
+
+    fn visual(&self, density: ComposerWorkflowLabelDensity) -> ComposerWorkflowNodeVisual {
+        let row = &self.details[density.detail_index()];
+        ComposerWorkflowNodeVisual {
+            step_id: self.step_id.clone(),
+            title: self.title.clone(),
+            detail: row.detail.clone(),
+            detail_segments: row.segments.clone(),
+            connector_label: self.connector_label.clone(),
+            disabled: self.disabled,
+            style: self.style,
+        }
     }
 }
 
@@ -1040,18 +1152,8 @@ fn composer_workflow_title_row(step_id: &str) -> String {
     )
 }
 
-fn composer_workflow_detail_row(
-    step: &Step,
-    profiles: &[HarnessProfile],
-    density: ComposerWorkflowLabelDensity,
-) -> (String, Vec<ComposerWorkflowDetailSegment>) {
+fn composer_workflow_fixed_detail_row(step: &Step) -> (String, Vec<ComposerWorkflowDetailSegment>) {
     match &step.kind {
-        StepKind::Harness => composer_workflow_harness_detail_row(step, profiles, density),
-        StepKind::Tool {
-            tool: ToolSpec::Git { .. },
-        } if composer_workflow_step_has_profile(step) => {
-            composer_workflow_harness_detail_row(step, profiles, density)
-        }
         StepKind::Tool { tool } => (
             truncate_display_width_ascii(
                 &tool.id().replace('_', " "),
@@ -1060,6 +1162,7 @@ fn composer_workflow_detail_row(
             Vec::new(),
         ),
         StepKind::AskUser { .. } => ("ask user".to_owned(), Vec::new()),
+        StepKind::Harness => (String::new(), Vec::new()),
     }
 }
 
@@ -1124,15 +1227,13 @@ pub(super) fn workflow_profile_labels(
 }
 
 fn composer_workflow_harness_detail_row(
-    step: &Step,
-    profiles: &[HarnessProfile],
+    labels: &[String; 3],
     density: ComposerWorkflowLabelDensity,
-) -> (String, Vec<ComposerWorkflowDetailSegment>) {
-    let [provider, model, effort] = workflow_profile_labels(step, profiles, true);
+) -> ComposerWorkflowDetailRow {
     let all_parts = [
-        (ComposerWorkflowDetailField::Harness, provider),
-        (ComposerWorkflowDetailField::Model, model),
-        (ComposerWorkflowDetailField::Effort, effort),
+        (ComposerWorkflowDetailField::Harness, labels[0].as_str()),
+        (ComposerWorkflowDetailField::Model, labels[1].as_str()),
+        (ComposerWorkflowDetailField::Effort, labels[2].as_str()),
     ];
     let parts = match density {
         ComposerWorkflowLabelDensity::Full | ComposerWorkflowLabelDensity::Tight => &all_parts[..],
@@ -1174,7 +1275,7 @@ fn composer_workflow_harness_detail_row(
             })
         })
         .collect();
-    (detail, segments)
+    ComposerWorkflowDetailRow { detail, segments }
 }
 
 fn composer_workflow_harness_label(harness: HarnessKind) -> &'static str {

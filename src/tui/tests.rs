@@ -60794,6 +60794,40 @@ fn terminal_width_for_composer_workflow_preview_content(
         .min(usize::from(u16::MAX)) as u16
 }
 
+fn workflow_composer_density_vector(
+    graph: &WorkflowGraph,
+    default: ComposerWorkflowLabelDensity,
+    overrides: &[(&str, ComposerWorkflowLabelDensity)],
+) -> Vec<ComposerWorkflowLabelDensity> {
+    let mut densities = vec![default; graph.steps().len()];
+    for (step_id, density) in overrides {
+        let index = graph
+            .steps()
+            .iter()
+            .position(|step| step.id == *step_id)
+            .unwrap();
+        densities[index] = *density;
+    }
+    densities
+}
+
+fn set_manual_workflow_step_profile(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    harness: HarnessKind,
+    model: &str,
+    effort: &str,
+) {
+    app.update_workflow_node_override(workflow_id, step_id, |node| {
+        node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+        node.follow_opencode_role = false;
+        node.harness = Some(harness);
+        node.model = Some(model.to_owned());
+        node.effort = Some(effort.to_owned());
+    });
+}
+
 #[test]
 fn difficulty_composer_modes_restore_selections_and_render_without_io() {
     use crate::task_options::RoleSelection;
@@ -62391,6 +62425,766 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     assert_eq!(
         buffer_row_text(&buffer, harness.area.y, harness.area.x, harness.area.width),
         "Codex"
+    );
+}
+
+#[test]
+fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
+    let (_temp, root) = temp_root();
+    let app = test_app(root);
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let step_index = |step_id: &str| {
+        graph
+            .steps()
+            .iter()
+            .position(|step| step.id == step_id)
+            .unwrap()
+    };
+    let eligible_steps = ["plan", "implement", "review", "git"];
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    assert_eq!(
+        resolver.eligible_step_indices().to_vec(),
+        eligible_steps
+            .iter()
+            .map(|step_id| step_index(step_id))
+            .collect::<Vec<_>>()
+    );
+    let mut densities = vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()];
+    let mut states = vec![resolver.layout(&graph, &densities)];
+    for target in [
+        ComposerWorkflowLabelDensity::Tight,
+        ComposerWorkflowLabelDensity::Full,
+    ] {
+        for step_id in eligible_steps {
+            densities[step_index(step_id)] = target;
+            states.push(resolver.layout(&graph, &densities));
+        }
+    }
+    assert_eq!(states.len(), 9);
+    let tests_index = step_index("tests");
+    for state in &states {
+        assert_eq!(state.nodes[tests_index].title, "TESTS");
+        assert_eq!(state.nodes[tests_index].detail, "run tests");
+        assert!(state.nodes[tests_index].detail_segments.is_empty());
+    }
+    assert_eq!(
+        states[0].nodes[step_index("plan")].detail,
+        "Astra 6.3/xhigh"
+    );
+    assert_eq!(
+        states[0].nodes[step_index("implement")].detail,
+        "Multiple/Multiple"
+    );
+    assert_eq!(
+        states[0].nodes[step_index("review")].detail,
+        "Astra 6.3/High"
+    );
+    assert_eq!(states[0].nodes[step_index("git")].detail, "Sol 6.2/high");
+    assert_eq!(
+        states[4].nodes[step_index("plan")].detail,
+        "Codex/Astra 6.3/xhigh"
+    );
+    assert_eq!(
+        states[4].nodes[step_index("git")].detail,
+        "Codex/Sol 6.2/high"
+    );
+    assert_eq!(
+        states[5].nodes[step_index("plan")].detail,
+        "Codex / Astra 6.3 / xhigh"
+    );
+    assert_eq!(
+        states[8].nodes[step_index("git")].detail,
+        "Codex / Sol 6.2 / high"
+    );
+
+    for (index, state) in states.iter().enumerate().skip(1) {
+        let previous = &states[index - 1];
+        let width = composer_workflow_preview_content_width_for_test(&graph, state);
+        let previous_width = composer_workflow_preview_content_width_for_test(&graph, previous);
+        assert!(
+            width > previous_width,
+            "state {index}: width {width} should exceed {previous_width}"
+        );
+        let exact = app.composer_workflow_graph_layout_for_preview(
+            &workflow_id,
+            &graph,
+            u16::try_from(width).unwrap(),
+        );
+        assert_eq!(exact, *state, "exact fit for state {index}");
+        let below = app.composer_workflow_graph_layout_for_preview(
+            &workflow_id,
+            &graph,
+            u16::try_from(width - 1).unwrap(),
+        );
+        assert_eq!(below, *previous, "one column below state {index}");
+    }
+
+    let minimal_width = composer_workflow_preview_content_width_for_test(&graph, &states[0]);
+    let below_minimal = app.composer_workflow_graph_layout_for_preview(
+        &workflow_id,
+        &graph,
+        u16::try_from(minimal_width - 1).unwrap(),
+    );
+    assert_eq!(below_minimal, states[0]);
+    let full_icon = composer_workflow_final_automation_icon(&graph, &states[8]).unwrap();
+    assert!(
+        full_icon.x.saturating_add(full_icon.width) >= states[8].layout.width,
+        "final automation icon must be included in the fit width"
+    );
+}
+
+#[test]
+fn workflow_composer_progressive_labels_do_not_bypass_blocked_providers_or_space_early() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow_id = app.composer.workflow_id.clone();
+    set_manual_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "plan",
+        HarnessKind::OpenCode,
+        "opencode-go/long-earlier-model",
+        "high",
+    );
+    set_manual_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "implement",
+        HarnessKind::Codex,
+        "gpt-6.3-astra",
+        "xhigh",
+    );
+    set_manual_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "review",
+        HarnessKind::Antigravity,
+        "Gemini Neon",
+        "low",
+    );
+    set_manual_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "git",
+        HarnessKind::Codex,
+        "gpt-6.2-sol",
+        "high",
+    );
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let step_index = |step_id: &str| {
+        graph
+            .steps()
+            .iter()
+            .position(|step| step.id == step_id)
+            .unwrap()
+    };
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    let minimal = vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()];
+    let all_minimal = resolver.layout(&graph, &minimal);
+    let plan_tight = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(
+            &graph,
+            ComposerWorkflowLabelDensity::Minimal,
+            &[("plan", ComposerWorkflowLabelDensity::Tight)],
+        ),
+    );
+    let review_tight_only = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(
+            &graph,
+            ComposerWorkflowLabelDensity::Minimal,
+            &[("review", ComposerWorkflowLabelDensity::Tight)],
+        ),
+    );
+    let git_tight_only = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(
+            &graph,
+            ComposerWorkflowLabelDensity::Minimal,
+            &[("git", ComposerWorkflowLabelDensity::Tight)],
+        ),
+    );
+    let plan_tight_width = composer_workflow_preview_content_width_for_test(&graph, &plan_tight);
+    let available = plan_tight_width - 1;
+    assert!(composer_workflow_preview_content_width_for_test(&graph, &all_minimal) <= available);
+    assert!(
+        composer_workflow_preview_content_width_for_test(&graph, &review_tight_only) <= available,
+        "a later Antigravity step would fit on its own"
+    );
+    assert!(
+        composer_workflow_preview_content_width_for_test(&graph, &git_tight_only) <= available,
+        "a later Git step would fit on its own"
+    );
+    let blocked = app.composer_workflow_graph_layout_for_preview(
+        &workflow_id,
+        &graph,
+        u16::try_from(available).unwrap(),
+    );
+    assert_eq!(blocked, all_minimal);
+    assert_eq!(
+        blocked.nodes[step_index("plan")].detail,
+        "long-earlier-model/high"
+    );
+    assert_eq!(
+        blocked.nodes[step_index("implement")].detail,
+        "Astra 6.3/xhigh"
+    );
+    assert_eq!(blocked.nodes[step_index("review")].detail, "Neon/Low");
+    assert_eq!(blocked.nodes[step_index("git")].detail, "Sol 6.2/high");
+    for step_id in ["plan", "implement", "review", "git"] {
+        assert!(
+            !blocked.nodes[step_index(step_id)].detail.contains(" / "),
+            "spacing began before every provider was visible for {step_id}"
+        );
+    }
+
+    let all_tight = resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Tight; graph.steps().len()],
+    );
+    let all_tight_width = composer_workflow_preview_content_width_for_test(&graph, &all_tight);
+    for step_id in ["plan", "implement", "review", "git"] {
+        let detail = &all_tight.nodes[step_index(step_id)].detail;
+        assert!(detail.contains('/'), "{step_id}: {detail}");
+        assert!(!detail.contains(" / "), "{step_id}: {detail}");
+    }
+    assert_eq!(
+        app.composer_workflow_graph_layout_for_preview(
+            &workflow_id,
+            &graph,
+            u16::try_from(all_tight_width).unwrap(),
+        ),
+        all_tight
+    );
+    let all_tight_minus_one = app.composer_workflow_graph_layout_for_preview(
+        &workflow_id,
+        &graph,
+        u16::try_from(all_tight_width - 1).unwrap(),
+    );
+    for step_id in ["plan", "implement", "review", "git"] {
+        assert!(
+            !all_tight_minus_one.nodes[step_index(step_id)]
+                .detail
+                .contains(" / "),
+            "Full spacing must wait until every provider is visible: {step_id}"
+        );
+    }
+
+    let plan_full_layout = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(
+            &graph,
+            ComposerWorkflowLabelDensity::Tight,
+            &[("plan", ComposerWorkflowLabelDensity::Full)],
+        ),
+    );
+    let plan_full_width =
+        composer_workflow_preview_content_width_for_test(&graph, &plan_full_layout);
+    let exact_plan_full = app.composer_workflow_graph_layout_for_preview(
+        &workflow_id,
+        &graph,
+        u16::try_from(plan_full_width).unwrap(),
+    );
+    assert_eq!(exact_plan_full, plan_full_layout);
+    assert_eq!(
+        exact_plan_full.nodes[step_index("plan")].detail,
+        "OpenCode / long-earlier-model / high"
+    );
+    let below_plan_full = app.composer_workflow_graph_layout_for_preview(
+        &workflow_id,
+        &graph,
+        u16::try_from(plan_full_width - 1).unwrap(),
+    );
+    assert_eq!(below_plan_full, all_tight);
+    for step_id in ["plan", "implement", "review", "git"] {
+        assert!(
+            !below_plan_full.nodes[step_index(step_id)]
+                .detail
+                .contains(" / "),
+            "spacing began one column before the first Full upgrade fit for {step_id}"
+        );
+    }
+}
+
+#[test]
+fn workflow_composer_progressive_labels_skip_disabled_review() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.forgra_config.review.minimum_impact = ReviewMinimum::Disabled;
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let step_index = |step_id: &str| {
+        graph
+            .steps()
+            .iter()
+            .position(|step| step.id == step_id)
+            .unwrap()
+    };
+    let eligible_steps = ["plan", "implement", "git"];
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    assert_eq!(
+        resolver.eligible_step_indices().to_vec(),
+        eligible_steps
+            .iter()
+            .map(|step_id| step_index(step_id))
+            .collect::<Vec<_>>()
+    );
+    let mut densities = vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()];
+    let mut states = vec![resolver.layout(&graph, &densities)];
+    for target in [
+        ComposerWorkflowLabelDensity::Tight,
+        ComposerWorkflowLabelDensity::Full,
+    ] {
+        for step_id in eligible_steps {
+            densities[step_index(step_id)] = target;
+            states.push(resolver.layout(&graph, &densities));
+        }
+    }
+    assert_eq!(states.len(), 7);
+    let review_index = step_index("review");
+    for state in &states {
+        assert_eq!(state.nodes[review_index].title, "REVIEW");
+        assert_eq!(state.nodes[review_index].detail, "Disabled");
+        assert!(state.nodes[review_index].detail_segments.is_empty());
+    }
+    for (index, state) in states.iter().enumerate().skip(1) {
+        let previous = &states[index - 1];
+        let width = composer_workflow_preview_content_width_for_test(&graph, state);
+        let twice_previous = composer_workflow_preview_content_width_for_test(&graph, previous);
+        assert!(width > twice_previous);
+        assert_eq!(
+            app.composer_workflow_graph_layout_for_preview(
+                &workflow_id,
+                &graph,
+                u16::try_from(width).unwrap(),
+            ),
+            *state,
+            "exact fit for disabled-review state {index}"
+        );
+        assert_eq!(
+            app.composer_workflow_graph_layout_for_preview(
+                &workflow_id,
+                &graph,
+                u16::try_from(width - 1).unwrap(),
+            ),
+            *previous,
+            "one column below disabled-review state {index}"
+        );
+    }
+    let full_width = composer_workflow_preview_content_width_for_test(&graph, &states[6]);
+    let terminal_width = terminal_width_for_composer_workflow_preview_content(&mut app, full_width);
+    render_to_text(&mut app, terminal_width, 30);
+    assert!(
+        app.layout
+            .composer_workflow_field_hits
+            .iter()
+            .all(|hit| hit.step_id != "review")
+    );
+    assert!(
+        app.layout
+            .composer_workflow_title_hits
+            .iter()
+            .all(|hit| hit.step_id != "review")
+    );
+}
+
+#[test]
+fn workflow_composer_progressive_layout_recalculates_on_resize_and_config_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let step_index = |step_id: &str| {
+        graph
+            .steps()
+            .iter()
+            .position(|step| step.id == step_id)
+            .unwrap()
+    };
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    let plan_tight = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(
+            &graph,
+            ComposerWorkflowLabelDensity::Minimal,
+            &[("plan", ComposerWorkflowLabelDensity::Tight)],
+        ),
+    );
+    let all_tight = resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Tight; graph.steps().len()],
+    );
+    let all_minimal = resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()],
+    );
+    let all_full = resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Full; graph.steps().len()],
+    );
+    let minimal_width = composer_workflow_preview_content_width_for_test(&graph, &all_minimal);
+    let plan_tight_width = composer_workflow_preview_content_width_for_test(&graph, &plan_tight);
+    let all_tight_width = composer_workflow_preview_content_width_for_test(&graph, &all_tight);
+    let full_width = composer_workflow_preview_content_width_for_test(&graph, &all_full);
+    let minimal_terminal =
+        terminal_width_for_composer_workflow_preview_content(&mut app, minimal_width);
+    let plan_tight_terminal =
+        terminal_width_for_composer_workflow_preview_content(&mut app, plan_tight_width);
+    let all_tight_terminal =
+        terminal_width_for_composer_workflow_preview_content(&mut app, all_tight_width);
+    let full_terminal = terminal_width_for_composer_workflow_preview_content(&mut app, full_width);
+
+    let _guard = super::guarded_fs::forbid_io();
+    let cold = render_to_buffer(&mut app, plan_tight_terminal, 30);
+    assert_eq!(
+        usize::from(app.layout.composer_workflow_preview_area.unwrap().width),
+        plan_tight_width
+    );
+    let cold_text = buffer_to_text(&cold);
+    let cold_strip = composer_workflow_preview_strip_text(&app, &cold_text);
+    assert!(cold_strip.contains("Codex/Astra 6.3/xhigh"), "{cold_strip}");
+    assert!(cold_strip.contains("Sol 6.2/high"), "{cold_strip}");
+    assert!(!cold_strip.contains("Codex/Sol 6.2/high"), "{cold_strip}");
+    assert!(
+        !cold_strip.contains("Codex / Astra 6.3 / xhigh"),
+        "{cold_strip}"
+    );
+    let warm = render_to_buffer(&mut app, plan_tight_terminal, 30);
+    assert_eq!(cold_text, buffer_to_text(&warm));
+
+    let tight_text = render_to_text(&mut app, all_tight_terminal, 30);
+    assert_eq!(
+        usize::from(app.layout.composer_workflow_preview_area.unwrap().width),
+        all_tight_width
+    );
+    let tight_strip = composer_workflow_preview_strip_text(&app, &tight_text);
+    assert!(tight_strip.contains("Codex/Sol 6.2/high"), "{tight_strip}");
+    assert!(
+        !tight_strip.contains("Codex / Astra 6.3 / xhigh"),
+        "{tight_strip}"
+    );
+
+    let full_text = render_to_text(&mut app, full_terminal, 30);
+    assert_eq!(
+        usize::from(app.layout.composer_workflow_preview_area.unwrap().width),
+        full_width
+    );
+    let full_strip = composer_workflow_preview_strip_text(&app, &full_text);
+    assert!(
+        full_strip.contains("Codex / Astra 6.3 / xhigh"),
+        "{full_strip}"
+    );
+    assert!(
+        full_strip.contains("Codex / Sol 6.2 / high"),
+        "{full_strip}"
+    );
+
+    let resized_back = render_to_text(&mut app, plan_tight_terminal, 30);
+    let resized_back_strip = composer_workflow_preview_strip_text(&app, &resized_back);
+    assert!(
+        resized_back_strip.contains("Codex/Astra 6.3/xhigh"),
+        "{resized_back_strip}"
+    );
+    assert!(
+        !resized_back_strip.contains("Codex / Astra 6.3 / xhigh"),
+        "{resized_back_strip}"
+    );
+
+    let minimal_text = render_to_text(&mut app, minimal_terminal, 30);
+    assert_eq!(
+        usize::from(app.layout.composer_workflow_preview_area.unwrap().width),
+        minimal_width
+    );
+    let minimal_strip = composer_workflow_preview_strip_text(&app, &minimal_text);
+    assert!(minimal_strip.contains("Astra 6.3/xhigh"), "{minimal_strip}");
+    assert!(minimal_strip.contains("Sol 6.2/high"), "{minimal_strip}");
+    assert!(
+        !minimal_strip.contains("Codex/Sol 6.2/high"),
+        "{minimal_strip}"
+    );
+    let full_again = render_to_text(&mut app, full_terminal, 30);
+    assert!(
+        full_again.contains("Codex / Astra 6.3 / xhigh"),
+        "{full_again}"
+    );
+    assert!(app.composer.workflow_preview_scroll_x == 0);
+
+    let plan = app
+        .workflow_overrides
+        .entry(workflow_id.clone())
+        .or_default()
+        .entry("plan".to_owned())
+        .or_default();
+    plan.role_selection = Some(crate::task_options::RoleSelection::Manual);
+    plan.follow_opencode_role = false;
+    plan.harness = Some(HarnessKind::Codex);
+    plan.model = Some("longmodelname123".to_owned());
+    plan.effort = Some("xhigh".to_owned());
+    let changed_text = render_to_text(&mut app, full_terminal, 30);
+    assert!(changed_text.contains("longmodelname123"), "{changed_text}");
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    let selected =
+        app.composer_workflow_graph_layout_for_preview(&workflow_id, &graph, preview.width);
+    assert!(
+        selected.nodes[step_index("plan")]
+            .detail
+            .contains("longmodelname123")
+    );
+    let changed_resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    let changed_full = changed_resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Full; graph.steps().len()],
+    );
+    assert!(composer_workflow_preview_content_width_for_test(&graph, &changed_full) > full_width);
+    assert_ne!(selected, changed_full);
+}
+
+#[test]
+fn workflow_composer_partial_expansion_controls_follow_selected_layout() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    let plan_tight = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(
+            &graph,
+            ComposerWorkflowLabelDensity::Minimal,
+            &[("plan", ComposerWorkflowLabelDensity::Tight)],
+        ),
+    );
+    let width = composer_workflow_preview_content_width_for_test(&graph, &plan_tight);
+    let terminal_width = terminal_width_for_composer_workflow_preview_content(&mut app, width);
+    let text = render_to_text(&mut app, terminal_width, 30);
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    assert_eq!(usize::from(preview.width), width);
+    assert_eq!(preview.height, COMPOSER_WORKFLOW_PREVIEW_ROWS);
+    assert_eq!(app.composer.workflow_preview_scroll_x, 0);
+    let strip_text = composer_workflow_preview_strip_text(&app, &text);
+    assert!(strip_text.contains("Codex/Astra 6.3/xhigh"), "{strip_text}");
+    assert!(strip_text.contains("Multiple/Multiple"), "{strip_text}");
+    assert!(
+        !strip_text.contains("Codex/Multiple/Multiple"),
+        "{strip_text}"
+    );
+    assert!(strip_text.contains("Sol 6.2/high"), "{strip_text}");
+
+    let plan_harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        plan_harness.area.x,
+        plan_harness.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowHarness { ref step_id, .. }) if step_id == "plan"
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    assert!(
+        !app.layout.composer_workflow_field_hits.iter().any(|hit| {
+            hit.step_id == "implement" && hit.field == ComposerWorkflowField::Harness
+        })
+    );
+    let implement_model =
+        composer_workflow_field_hit(&app, "implement", ComposerWorkflowField::Model);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        implement_model.area.x,
+        implement_model.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowModel { ref step_id, .. }) if step_id == "implement"
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    let implement_title = composer_workflow_title_hit(&app, "implement");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        implement_title.area.x,
+        implement_title.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowTitleMenu { ref step_id, .. }) if step_id == "implement"
+    ));
+    let implement_entries = app.composer_workflow_title_menu_entries_for_step_id("implement");
+    let menu_debug = format!("{implement_entries:?}");
+    assert!(menu_debug.contains("Harness: Codex"), "{menu_debug}");
+    assert!(!menu_debug.contains("Model: Multiple"), "{menu_debug}");
+    assert!(!menu_debug.contains("Effort: Multiple"), "{menu_debug}");
+    let plan_debug = format!(
+        "{:?}",
+        app.composer_workflow_title_menu_entries_for_step_id("plan")
+    );
+    assert!(!plan_debug.contains("Harness:"), "{plan_debug}");
+    assert!(!plan_debug.contains("Model:"), "{plan_debug}");
+    assert!(!plan_debug.contains("Effort:"), "{plan_debug}");
+    let harness_index = implement_entries
+        .iter()
+        .position(|entry| format!("{entry:?}").contains("Harness: Codex"))
+        .unwrap();
+    app.composer.popover = Some(ComposerPopover::WorkflowTitleMenu {
+        step_id: "implement".to_owned(),
+        selected: harness_index,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowHarness { ref step_id, .. }) if step_id == "implement"
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    render_to_text(&mut app, terminal_width, 30);
+    for step_id in ["implement", "review"] {
+        let title = composer_workflow_title_hit(&app, step_id);
+        let profile =
+            profile_header_hit(&app, step_id, ComposerWorkflowProfileAction::OpenProfiles);
+        let title_center = title.area.x + title.area.width / 2;
+        let profile_center = profile.area.x + profile.area.width / 2;
+        assert!(
+            profile_center.abs_diff(title_center) <= 1,
+            "{step_id}: profile center {profile_center} vs title center {title_center}"
+        );
+    }
+
+    let git_automation =
+        composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Automation);
+    let buffer = render_to_buffer(&mut app, terminal_width, 30);
+    assert_eq!(
+        buffer_row_text(
+            &buffer,
+            git_automation.area.y,
+            git_automation.area.x,
+            git_automation.area.width
+        )
+        .trim_end(),
+        "⚡"
+    );
+    let icon = composer_workflow_final_automation_icon(&graph, &plan_tight).unwrap();
+    assert_eq!(icon.x.saturating_add(icon.width), width);
+    let profile_header = app
+        .layout
+        .composer_workflow_profile_hits
+        .iter()
+        .find(|hit| hit.step_id == "implement")
+        .unwrap();
+    assert!(profile_header.area.width > 0);
+}
+
+#[test]
+fn workflow_composer_progressive_layout_keeps_icon_modes_and_truncation() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let step_index = |step_id: &str| {
+        graph
+            .steps()
+            .iter()
+            .position(|step| step.id == step_id)
+            .unwrap()
+    };
+    for (icon_mode, plan_icon, tests_icon, git_icon) in [
+        (IconMode::Unicode, "✋", "⚡", "⚡"),
+        (IconMode::Nerd, "✋", "⚡", "⚡"),
+        (IconMode::Ascii, "M", "A", "A"),
+    ] {
+        app.icon_mode = icon_mode;
+        let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+        let partial = resolver.layout(
+            &graph,
+            &workflow_composer_density_vector(
+                &graph,
+                ComposerWorkflowLabelDensity::Minimal,
+                &[
+                    ("plan", ComposerWorkflowLabelDensity::Tight),
+                    ("implement", ComposerWorkflowLabelDensity::Tight),
+                ],
+            ),
+        );
+        let width = composer_workflow_preview_content_width_for_test(&graph, &partial);
+        assert_eq!(
+            app.composer_workflow_graph_layout_for_preview(
+                &workflow_id,
+                &graph,
+                u16::try_from(width).unwrap(),
+            ),
+            partial,
+            "exact fit in {icon_mode:?}"
+        );
+        assert!(partial.layout.height <= COMPOSER_WORKFLOW_PREVIEW_ROWS as usize);
+        assert_eq!(partial.nodes[step_index("plan")].connector_label, plan_icon);
+        assert_eq!(
+            partial.nodes[step_index("tests")].connector_label,
+            tests_icon
+        );
+        let terminal_width = terminal_width_for_composer_workflow_preview_content(&mut app, width);
+        let buffer = render_to_buffer(&mut app, terminal_width, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        assert_eq!(preview.height, COMPOSER_WORKFLOW_PREVIEW_ROWS);
+        let git = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Automation);
+        assert_eq!(
+            buffer_row_text(&buffer, git.area.y, git.area.x, git.area.width).trim_end(),
+            git_icon,
+            "final automation icon in {icon_mode:?}"
+        );
+        assert!(app.composer.workflow_preview_scroll_x == 0);
+    }
+
+    app.icon_mode = IconMode::Unicode;
+    set_manual_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "plan",
+        HarnessKind::Codex,
+        "abcdefghijklmnopqrstuvwxyz1234",
+        "xhigh",
+    );
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    let minimal = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(&graph, ComposerWorkflowLabelDensity::Minimal, &[]),
+    );
+    let tight = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(&graph, ComposerWorkflowLabelDensity::Tight, &[]),
+    );
+    let full = resolver.layout(
+        &graph,
+        &workflow_composer_density_vector(&graph, ComposerWorkflowLabelDensity::Full, &[]),
+    );
+    let plan_index = step_index("plan");
+    assert_eq!(
+        UnicodeWidthStr::width(minimal.nodes[plan_index].detail.as_str()),
+        36
+    );
+    assert_eq!(
+        UnicodeWidthStr::width(tight.nodes[plan_index].detail.as_str()),
+        42
+    );
+    assert!(full.nodes[plan_index].detail.ends_with("..."));
+    assert_eq!(
+        UnicodeWidthStr::width(full.nodes[plan_index].detail.as_str()),
+        COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH
+    );
+    for layout in [&minimal, &tight, &full] {
+        for segment in &layout.nodes[plan_index].detail_segments {
+            assert!(segment.end <= COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH);
+            assert!(segment.start < segment.end);
+        }
+        assert!(layout.layout.height <= COMPOSER_WORKFLOW_PREVIEW_ROWS as usize);
+    }
+    assert_eq!(
+        full.nodes[plan_index]
+            .detail_segments
+            .last()
+            .map(|segment| segment.field),
+        Some(ComposerWorkflowDetailField::Effort)
     );
 }
 
